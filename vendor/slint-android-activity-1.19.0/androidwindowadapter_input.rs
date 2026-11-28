@@ -15,17 +15,18 @@ fn long_press_timeout() {
             if !geometry.contains(i_slint_core::lengths::logical_point_from_api(current.position)) {
                 return;
             };
-            let (cursor, anchor) = text_input.selection_anchor_and_cursor();
-            if cursor == anchor {
-                let text = text_input.text();
-                if text.len() > cursor && text.as_bytes()[cursor] != b'\n' {
-                    let adaptor = adaptor.clone() as Rc<dyn WindowAdapter>;
-                    text_input.select_word(&adaptor, &focus_item);
-                }
-            }
+            // The handles show for a selection made by touch, even if the input method moved the
+            // cursor and hid them since the finger went down.
+            adaptor.show_cursor_handles.set(true);
+            text_input.select_word_on_long_press(
+                &(adaptor.clone() as Rc<dyn WindowAdapter>),
+                &focus_item,
+            );
+            // Like in native text fields, the menu shows once the finger lifts.
+            adaptor.show_menu_on_release.set(true);
             adaptor
                 .java_helper
-                .show_action_menu()
+                .defer_action_menu(true)
                 .unwrap_or_else(|e| print_jni_error(&adaptor.app, e))
         }
     };
@@ -107,17 +108,84 @@ fn button_for_event(
     return PointerEventButton::Other;
 }
 
-fn map_key_event(key_event: &android_activity::input::KeyEvent) -> Option<WindowEvent> {
-    let text = map_key_code(key_event.key_code())?;
-    let repeat = key_event.repeat_count() > 0;
-    match key_event.action() {
-        KeyAction::Down if repeat => Some(WindowEvent::KeyPressRepeated { text }),
-        KeyAction::Down => Some(WindowEvent::KeyPressed { text }),
-        KeyAction::Up => Some(WindowEvent::KeyReleased { text }),
-        KeyAction::Multiple if repeat => Some(WindowEvent::KeyPressRepeated { text }),
-        KeyAction::Multiple => Some(WindowEvent::KeyPressed { text }),
-        _ => None,
+impl AndroidWindowAdapter {
+    fn map_key_event(&self, key_event: &android_activity::input::KeyEvent) -> Option<WindowEvent> {
+        let text = match self.layout_aware_text(key_event) {
+            LayoutKey::Text(t) => t,
+            // Dead-key press/release: the accent is stashed until the next key.
+            // Swallow the event so nothing gets typed in the meantime.
+            LayoutKey::Consumed => return None,
+            LayoutKey::Fallback => map_key_code(key_event.key_code())?,
+        };
+        let repeat = key_event.repeat_count() > 0;
+        match key_event.action() {
+            KeyAction::Down if repeat => Some(WindowEvent::KeyPressRepeated { text }),
+            KeyAction::Down => Some(WindowEvent::KeyPressed { text }),
+            KeyAction::Up => Some(WindowEvent::KeyReleased { text }),
+            KeyAction::Multiple if repeat => Some(WindowEvent::KeyPressRepeated { text }),
+            KeyAction::Multiple => Some(WindowEvent::KeyPressed { text }),
+            _ => None,
+        }
     }
+
+    /// Translate the key event into the Unicode character actually produced by the
+    /// device's keyboard layout, honoring the active meta state (Shift, AltGr, …)
+    /// and composing pending dead-key accents. Returns [`LayoutKey::Fallback`] for
+    /// keys that don't produce Unicode (arrows, function keys, modifiers, …), so
+    /// the caller can fall back to [`map_key_code`] for the special-key mapping.
+    fn layout_aware_text(&self, key_event: &android_activity::input::KeyEvent) -> LayoutKey {
+        let device_id = key_event.device_id();
+        // Virtual devices (soft keyboard, injected events) have device_id == 0
+        // and no character map — let the caller handle them via `map_key_code`.
+        if device_id == 0 {
+            return LayoutKey::Fallback;
+        }
+        let map = match self.app.device_key_character_map(device_id) {
+            Ok(m) => m,
+            Err(_) => return LayoutKey::Fallback,
+        };
+        let is_down = matches!(key_event.action(), KeyAction::Down | KeyAction::Multiple);
+        match map.get(key_event.key_code(), key_event.meta_state()) {
+            Ok(KeyMapChar::Unicode(c)) => {
+                let composed = if let Some(accent) = self.pending_dead_key.get() {
+                    if is_down {
+                        self.pending_dead_key.set(None);
+                    }
+                    map.get_dead_char(accent, c).ok().flatten().unwrap_or(c)
+                } else {
+                    c
+                };
+                // Non-printable control chars (aside from Tab/CR/LF) are better
+                // handled through `map_key_code`, which turns e.g. Backspace into
+                // Key::Backspace rather than U+0008.
+                if composed.is_control() && !matches!(composed, '\t' | '\n' | '\r') {
+                    LayoutKey::Fallback
+                } else {
+                    LayoutKey::Text(SharedString::from(composed))
+                }
+            }
+            Ok(KeyMapChar::CombiningAccent(a)) => {
+                if is_down {
+                    self.pending_dead_key.set(Some(a));
+                }
+                LayoutKey::Consumed
+            }
+            Ok(KeyMapChar::None) => LayoutKey::Fallback,
+            Err(_) => LayoutKey::Fallback,
+        }
+    }
+}
+
+/// Outcome of [`AndroidWindowAdapter::layout_aware_text`].
+enum LayoutKey {
+    /// The layout produced a Unicode character (possibly the result of composing
+    /// a pending dead-key accent with this key).
+    Text(SharedString),
+    /// The event was a dead-key press/release; the accent is being held for the
+    /// next key. No event should be dispatched.
+    Consumed,
+    /// The layout has no Unicode for this key; use [`map_key_code`] instead.
+    Fallback,
 }
 
 fn map_key_code(code: android_activity::input::Keycode) -> Option<SharedString> {
