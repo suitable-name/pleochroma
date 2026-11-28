@@ -14,6 +14,7 @@ mod metrics;
 mod optimize;
 mod render_job;
 mod retarget;
+mod sapphire;
 mod snap_meets;
 mod solve;
 mod sweep;
@@ -53,6 +54,7 @@ pub fn dispatch(command: &Command) -> CommandResult {
         Command::Export(args) => export::run(args),
         Command::Census(args) => census::run(args),
         Command::ImageCompare(args) => image_compare::run(args),
+        Command::Sapphire(args) => sapphire::run(args),
         Command::Render(_) | Command::TiltVideo(_) => Err(CliError::usage(
             "internal: render commands need dispatch_streaming",
         )),

@@ -22,7 +22,7 @@ use pleochroma_render_jobs::{
     state::JobState,
 };
 use pleochroma_vault::{
-    db::sqlite::{Database, ExpectedRow},
+    db::sqlite::{Database, ExpectedRow, RenderJobState},
     model::render_job::{NewRenderJob, RenderJobMeta},
 };
 use std::{
@@ -111,10 +111,7 @@ fn reload(db: &Database, id: i64) -> (RenderJobMeta, RenderJobFile) {
 }
 
 fn expected(meta: &RenderJobMeta) -> ExpectedRow {
-    ExpectedRow {
-        state: meta.state.clone(),
-        frames_done: i64::from(meta.frames_done),
-    }
+    ExpectedRow::from_meta(meta)
 }
 
 fn save(db: &Database, id: i64, edit: &JobEdit, requeue: Requeue) -> SaveOutcome {
@@ -124,8 +121,10 @@ fn save(db: &Database, id: i64, edit: &JobEdit, requeue: Requeue) -> SaveOutcome
 
 /// Puts the row in `state` with `frames` finished.
 fn put(db: &Database, id: i64, state: &str, frames: u32) {
+    let state = RenderJobState::parse(state).expect("a known state");
     db.set_render_job_state(id, state, None, 1).expect("state");
-    db.set_render_job_progress(id, frames, 1).expect("progress");
+    db.set_render_job_progress(id, state, frames, 1)
+        .expect("progress");
 }
 
 fn label_edit() -> JobEdit {

@@ -12,6 +12,9 @@ use slint::{ComponentHandle, Model};
 
 #[path = "scripts_actions.rs"]
 mod actions;
+/// The library design the Adopt Imported Meets lesson opens (checked on the data, not the UI).
+#[path = "adopt_pick.rs"]
+mod adopt_pick;
 #[path = "annotation_routes.rs"]
 mod annotation_routes;
 #[path = "batch_routes.rs"]
@@ -57,6 +60,8 @@ mod setup_routes;
 mod table_routes;
 #[path = "tuning_routes.rs"]
 mod tuning_routes;
+#[path = "viewport_overlays.rs"]
+mod viewport_overlays;
 #[path = "welcome_routes.rs"]
 mod welcome_routes;
 
@@ -130,8 +135,10 @@ impl Film<'_> {
             ("output-cutting-mode", 2) => self.film_cutting_mode_ticks_and_reset()?,
             ("new-design-walkthrough", 8) => self.film_yield(6.5)?,
             ("solving-yield-carat", 2) => self.film_yield(8.0)?,
-            // The design to adopt from is loaded from the library, as the step's actions offer.
-            ("tiers-adopt-imported-meets", 0) => self.open_imported_library_design()?,
+            // The design to adopt from is loaded from the library, as the step's actions offer: of
+            // the top rows that adopt without a warning, the one whose two Adopt clicks switch the
+            // most tiers (`adopt_pick.rs`).
+            ("tiers-adopt-imported-meets", 0) => self.open_clean_adopting_design()?,
             // Any one row's Adopt button that is on view in the table; it repeats the label on
             // every imported row, and the table is turned sideways until one is in view
             // (`open_routes.rs`).
@@ -258,7 +265,7 @@ impl Film<'_> {
             ("optimizing-retarget-shift", 1) => {
                 self.hold(pacing::RESULT_HOLD)?;
             }
-            ("optimizing-retarget-shift", 2) => self.retarget_shift_to_topaz()?,
+            ("optimizing-retarget-shift", 2) => self.retarget_shift_to_quartz()?,
             ("optimizing-retarget-shift", 3) => self.film_command(CMD_UNDO)?,
             ("optimizing-retarget-shift", 4) => {
                 self.hold(pacing::RESULT_HOLD)?;
@@ -266,7 +273,7 @@ impl Film<'_> {
             ("optimizing-retarget-optimize", 1) => {
                 self.hold(pacing::RESULT_HOLD)?;
             }
-            ("optimizing-retarget-optimize", 2) => self.retarget_optimize_to_sapphire()?,
+            ("optimizing-retarget-optimize", 2) => self.retarget_optimize_to_quartz()?,
             ("optimizing-retarget-optimize", 3) => self.film_command(CMD_UNDO)?,
             ("optimizing-retarget-optimize", 4) => {
                 self.hold(pacing::RESULT_HOLD)?;
@@ -390,12 +397,12 @@ impl Film<'_> {
     fn script_viewing(&mut self, n: usize) -> Result<bool, String> {
         match (self.id.as_str(), n) {
             ("viewing-diagram", 5) => self.film_diagram_return_and_undo()?,
-            ("viewing-live-render", 1) => self.film_live_mouse_controls()?,
+            ("viewing-live-render", 1) => self.film_traced_mouse_controls()?,
             // The lesson teaches the keys themselves (`key_routes.rs`), not the pills, the palette
             // command or the Help menu that reach the same views.
             ("app-keyboard-shortcuts", 1) => self.press_view_key("4", 3)?,
             ("app-keyboard-shortcuts", 2) => self.press_view_key("1", 0)?,
-            ("app-keyboard-shortcuts", 3) => self.swap_tabs_with_keys()?,
+            ("app-keyboard-shortcuts", 3) => self.fold_panel_with_keys()?,
             ("app-keyboard-shortcuts", 4) => self.open_shortcuts_with_key()?,
             // The step asks for a facet of another tier; the event route picks a Crown Main facet.
             ("viewing-solid-picking", 1) => self.hover_crown_facet()?,
@@ -405,7 +412,7 @@ impl Film<'_> {
             ("viewing-solid-picking", 5) => {
                 self.film_select_tier("Pavilion Main")?;
             }
-            ("viewing-live-render", 5) => self.return_to_edit_from_live_render()?,
+            ("viewing-live-render", 5) => self.return_to_tiers_tab()?,
             // The wizard's pages the reading steps describe: one pill click per page of the strip
             // (`rough_color_routes.rs`).
             ("library-rough-color-wizard", 2) => self.film_rough_color_pages(&[0, 1, 2])?,
@@ -478,9 +485,9 @@ impl Film<'_> {
     )]
     fn script_render_jobs(&mut self, n: usize) -> Result<bool, String> {
         match (self.id.as_str(), n) {
-            ("output-render-jobs", 2) => self.film_render_export_open()?,
-            ("output-render-jobs", 3) => self.film_render_job_add()?,
-            ("output-render-jobs", 4) => self.film_render_jobs_open()?,
+            ("output-render-jobs", 1) => self.film_render_export_open()?,
+            ("output-render-jobs", 2) => self.film_render_job_add()?,
+            ("output-render-jobs", 3) => self.film_render_jobs_open()?,
             ("output-render-jobs-queue", 0) => self.film_render_job_queue_picture()?,
             ("output-render-jobs-queue", 1) => self.film_render_jobs_open()?,
             ("output-render-jobs-queue", 2) => self.film_render_queue_start()?,

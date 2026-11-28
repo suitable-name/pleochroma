@@ -7,9 +7,12 @@
 )]
 
 use super::{FORM, FORM_ADVANCED, TABLE_ADVANCED, check, meets_named, position, tier_called};
-use crate::guide::{
-    Goal, GoalContext, Group, Guide, GuideCategory, GuideStep, MeetKind, StartingState,
-    goal::tier_has_meet_pick,
+use crate::{
+    adoption::adoptable,
+    guide::{
+        Goal, GoalContext, Group, Guide, GuideCategory, GuideStep, MeetKind, StartingState,
+        goal::tier_has_meet_pick,
+    },
 };
 use pleochroma_cut_core::{ConstraintTier, Design, TierTarget};
 
@@ -29,13 +32,6 @@ fn target_of(design: &Design, name: &str) -> Option<TierTarget> {
     position(design, name).and_then(|at| design.tier_target(at))
 }
 
-/// Whether a tier still holds a meet instruction its file stated that it has not adopted.
-fn is_adoptable(tier: &ConstraintTier) -> bool {
-    tier.imported_meet
-        .as_ref()
-        .is_some_and(|stated| *stated != tier.constraint)
-}
-
 /// Whether a tier has adopted the meet instruction its file stated.
 fn is_adopted(tier: &ConstraintTier) -> bool {
     tier.imported_meet
@@ -43,9 +39,10 @@ fn is_adopted(tier: &ConstraintTier) -> bool {
         .is_some_and(|stated| *stated == tier.constraint)
 }
 
-/// Some tier has an imported meet to adopt.
+/// Some tier offers Adopt: it has an imported meet it does not follow yet, and it is not the
+/// one tier of its block that must stay pinned to a depth (`crate::adoption::adoptable`).
 fn has_adoptable(ctx: &GoalContext<'_>) -> bool {
-    ctx.design.tiers.iter().any(is_adoptable)
+    adoptable(ctx.design).contains(&true)
 }
 
 /// Some tier has adopted its imported meet.
@@ -53,7 +50,8 @@ fn has_adopted(ctx: &GoalContext<'_>) -> bool {
     ctx.design.tiers.iter().any(is_adopted)
 }
 
-/// Every imported meet has been adopted, and there was at least one.
+/// Every imported meet that can be adopted has been, and there was at least one. The one tier
+/// each block keeps pinned to a depth does not count: no row offers Adopt for it.
 fn all_adopted(ctx: &GoalContext<'_>) -> bool {
     has_adopted(ctx) && !has_adoptable(ctx)
 }
@@ -380,7 +378,7 @@ fn adopt_imported_meets() -> Guide {
         )
         .actions(["Open the \u{2026} menu of one row of the tier table and click Adopt."])
         .check("that row's detail line changes from a pinned scale value to a meet, and its menu no longer offers Adopt.")
-        .why("A tier that meets other facets can be moved by Solve and Optimize; a pinned tier cannot.")
+        .why("A tier that meets other facets can be moved by Solve and Optimize; a pinned tier cannot. A message says how far the meet lands from the pinned depth: a file's meet text and its depth do not always agree.")
         .goal(
             check("a tier has adopted its imported meet", has_adopted),
             "one tier adopted",
@@ -395,7 +393,7 @@ fn adopt_imported_meets() -> Guide {
         )
         .actions(["Open the Tier List Menu above the tier list and click Adopt All."])
         .check("no row's \u{2026} menu offers Adopt any more.")
-        .why("Adopt All is one Undo step, so a single Ctrl+Z brings every pinned value back.")
+        .why("Adopt All is one Undo step, so a single Ctrl+Z brings every pinned value back. One tier of each block keeps its pinned depth, because the solver needs one fixed depth in every block: the message names the tiers that stay pinned, and their rows offer no Adopt.")
         .goal(
             check("every imported meet is adopted", all_adopted),
             "every imported meet adopted",

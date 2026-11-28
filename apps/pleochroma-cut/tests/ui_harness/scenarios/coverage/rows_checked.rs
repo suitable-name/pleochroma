@@ -222,7 +222,7 @@ fn light_move_turns_the_map(ui: &MainWindow) -> Result<(), String> {
 }
 
 /// The Empty form's Create with a readable form: the editor holds a design afterwards, and the
-/// window shows the Edit view for it (the app starts on Live Render).
+/// window shows the Design place on its Tiers tab for it.
 fn new_design_create(ui: &MainWindow) -> Result<(), String> {
     clear_toast(ui);
     ui.global::<EditorModel>().invoke_new_design_create(
@@ -245,16 +245,18 @@ fn new_design_create(ui: &MainWindow) -> Result<(), String> {
             "no design was created from a readable form ({toast})"
         ));
     }
-    // The view changes one event-loop turn after the design is there.
+    // The place and the tab are shown one event-loop turn after the design is there.
+    let panel = ui.global::<ParametersModel>();
     if wait_until(Duration::from_secs(5), || {
-        ui.get_active_tab() == 0 && ui.get_render_view_tab() == 1
+        ui.get_active_tab() == 0 && panel.get_panel_tab() == 0 && panel.get_open()
     }) {
         Ok(())
     } else {
         Err(format!(
-            "the new design did not bring up the Edit view (top tab {}, view {})",
+            "the new design did not bring up the Tiers tab (top tab {}, panel tab {}, panel open {})",
             ui.get_active_tab(),
-            ui.get_render_view_tab()
+            panel.get_panel_tab(),
+            panel.get_open()
         ))
     }
 }

@@ -1,7 +1,10 @@
 //! [`History`]: the undo/redo stack itself, built entirely on
 //! [`crate::design::Design::apply_edit`]'s command/inverse pairs.
 
-use super::edit_type::{Edit, EditError};
+use super::{
+    check::Mode,
+    edit_type::{Edit, EditError},
+};
 use crate::design::Design;
 use std::time::Duration;
 
@@ -83,6 +86,33 @@ impl std::fmt::Display for JumpError {
     }
 }
 
+/// Whether `new`, the inverse a coalesced call just produced, reaches the same places as
+/// `kept`, the inverse on the undo stack: the same variant, on the same tiers. Only then does
+/// `kept` undo everything `new` would.
+fn inverse_reaches_same_targets(kept: &Edit, new: &Edit) -> bool {
+    match (kept, new) {
+        (Edit::RetargetAngles { changes: a }, Edit::RetargetAngles { changes: b }) => {
+            let tiers = |changes: &[(usize, f64, f64)]| -> Vec<usize> {
+                let mut tiers: Vec<usize> = changes.iter().map(|&(index, _, _)| index).collect();
+                tiers.sort_unstable();
+                tiers.dedup();
+                tiers
+            };
+            tiers(a) == tiers(b)
+        }
+        (Edit::SetConstraint { index: a, .. }, Edit::SetConstraint { index: b, .. })
+        | (Edit::SetIndices { index: a, .. }, Edit::SetIndices { index: b, .. })
+        | (Edit::ModifyTier { index: a, .. }, Edit::ModifyTier { index: b, .. }) => a == b,
+        (Edit::Batch(a), Edit::Batch(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(a, b)| inverse_reaches_same_targets(a, b))
+        }
+        (a, b) => std::mem::discriminant(a) == std::mem::discriminant(b),
+    }
+}
+
 impl std::error::Error for JumpError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -95,8 +125,10 @@ impl std::error::Error for JumpError {
 /// An undo/redo stack of [`Edit`]s over one [`Design`].
 ///
 /// Holds no copy of the design itself -- only the sequence of edits needed to move it
-/// backward or forward -- so its memory cost is proportional to how much has actually
-/// changed, not to the design's size or the schedule's tier count.
+/// backward or forward. Most steps are a delta (one tuple per nudged tier, one tier for
+/// `ModifyTier`); a gear remap, a schedule replacement or a material change holds the whole
+/// list it replaced. The undo stack holds at most [`Self::MAX_UNDO_STEPS`] steps; past that
+/// the oldest is dropped.
 #[derive(Debug, Clone, PartialEq)]
 pub struct History {
     undo: Vec<Step>,
@@ -136,6 +168,10 @@ impl History {
 
     /// The bound on [`Self::log`] -- see that field's own doc comment.
     const MAX_LOG_ENTRIES: usize = 200;
+
+    /// The most steps the undo stack holds. Beyond it the oldest step is dropped, and the
+    /// design before that step is no longer reachable.
+    const MAX_UNDO_STEPS: usize = 1000;
 
     /// A fresh, empty history (nothing to undo or redo), coalescing with the
     /// default [`Self::COALESCE_WINDOW`] (500ms).
@@ -220,7 +256,7 @@ impl History {
         let description = own_words.map_or_else(|| edit.describe(design), str::to_owned);
         let inverse = design.apply_edit(edit)?;
         let revision = self.take_revision();
-        self.undo.push(Step {
+        self.push_undo(Step {
             edit: inverse,
             label: description.clone(),
             revision,
@@ -286,9 +322,17 @@ impl History {
     ) -> Result<(), EditError> {
         let description = edit.describe(design);
         let inverse = design.apply_edit(edit)?;
-        let merges = self.last_coalesce.is_some_and(|(last_key, last_time)| {
+        let in_run = self.last_coalesce.is_some_and(|(last_key, last_time)| {
             last_key == key && now.saturating_sub(last_time) <= self.coalesce_window
         });
+        // Only an edit whose inverse reaches the same places as the kept one may be folded
+        // into it: the kept inverse is all one undo restores. A call that wrote something the
+        // first did not starts a step of its own.
+        let merges = in_run
+            && self
+                .undo
+                .last()
+                .is_some_and(|step| inverse_reaches_same_targets(&step.edit, &inverse));
         let revision = self.take_revision();
         if merges {
             // The undo entry recorded by the FIRST nudge in this run already reverts
@@ -310,7 +354,7 @@ impl History {
                 self.push_log_entry(description);
             }
         } else {
-            self.undo.push(Step {
+            self.push_undo(Step {
                 edit: inverse,
                 label: description.clone(),
                 revision,
@@ -321,6 +365,16 @@ impl History {
         self.redo.clear();
         self.last_coalesce = Some((key, now));
         Ok(())
+    }
+
+    /// Pushes `step` onto the undo stack, dropping the oldest step once the stack would
+    /// exceed [`Self::MAX_UNDO_STEPS`]. The positions of [`Self::entries`] count from the
+    /// oldest step still held.
+    fn push_undo(&mut self, step: Step) {
+        self.undo.push(step);
+        if self.undo.len() > Self::MAX_UNDO_STEPS {
+            self.undo.remove(0);
+        }
     }
 
     /// Appends `description` to [`Self::log`], dropping the oldest entry once
@@ -335,7 +389,7 @@ impl History {
     /// The bounded trail of human-readable edit descriptions recorded by
     /// [`Self::apply`]/[`Self::apply_coalescing`], oldest first -- see [`Self::log`]'s
     /// own doc comment. Feeds a design file's `[history]` table (via
-    /// `pleochroma_cut_core::native::SaveExtras::history_entries`).
+    /// `pleochroma_cut_core::native::DesignExtras::history_entries`).
     #[must_use]
     pub fn description_log(&self) -> &[String] {
         &self.log
@@ -355,6 +409,9 @@ impl History {
     /// caller can surface the error without corrupting the stack -- a caller
     /// relying on this never failing should report the error
     /// (e.g. a toast) rather than unwrap/expect it.
+    ///
+    /// The inverse puts back a state the design held, so it is not held to the rules a new edit
+    /// has to pass: only a position that no longer exists refuses it.
     pub fn undo(&mut self, design: &mut Design) -> Result<bool, EditError> {
         let Some(step) = self.undo.pop() else {
             return Ok(false);
@@ -362,22 +419,33 @@ impl History {
         // An undo must never merge into a LATER apply_coalescing call as if nothing
         // happened in between.
         self.last_coalesce = None;
-        match design.apply_edit(step.edit.clone()) {
+        let Step {
+            edit,
+            label,
+            revision,
+            named,
+        } = step;
+        match design.apply_edit_in(edit, Mode::Restore) {
             Ok(inverse) => {
                 // The step keeps its words and revision: it is the same step, now undone.
                 self.redo.push(Step {
                     edit: inverse,
-                    label: step.label,
-                    revision: step.revision,
-                    named: step.named,
+                    label,
+                    revision,
+                    named,
                 });
                 Ok(true)
             }
-            Err(err) => {
+            Err(rejected) => {
                 // Put the edit back rather than dropping it -- a failed replay must not
-                // silently lose the undo entry.
-                self.undo.push(step);
-                Err(err)
+                // silently lose the undo entry. The refusal hands it back, so nothing is cloned.
+                self.undo.push(Step {
+                    edit: *rejected.edit,
+                    label,
+                    revision,
+                    named,
+                });
+                Err(rejected.error)
             }
         }
     }
@@ -396,19 +464,30 @@ impl History {
         };
         // Same reasoning as `Self::undo`'s matching line.
         self.last_coalesce = None;
-        match design.apply_edit(step.edit.clone()) {
+        let Step {
+            edit,
+            label,
+            revision,
+            named,
+        } = step;
+        match design.apply_edit_in(edit, Mode::Restore) {
             Ok(inverse) => {
-                self.undo.push(Step {
+                self.push_undo(Step {
                     edit: inverse,
-                    label: step.label,
-                    revision: step.revision,
-                    named: step.named,
+                    label,
+                    revision,
+                    named,
                 });
                 Ok(true)
             }
-            Err(err) => {
-                self.redo.push(step);
-                Err(err)
+            Err(rejected) => {
+                self.redo.push(Step {
+                    edit: *rejected.edit,
+                    label,
+                    revision,
+                    named,
+                });
+                Err(rejected.error)
             }
         }
     }
@@ -480,18 +559,18 @@ impl History {
         // stack from its top. The inverses `apply_edit` returns are not needed here.
         if position < current {
             for (walked, step) in self.undo.iter().rev().take(current - position).enumerate() {
-                copy.apply_edit(step.edit.clone())
-                    .map_err(|error| JumpError::Replay {
+                copy.apply_edit_in(step.edit.clone(), Mode::Restore)
+                    .map_err(|rejected| JumpError::Replay {
                         at: current - walked,
-                        error,
+                        error: rejected.error,
                     })?;
             }
         } else {
             for (walked, step) in self.redo.iter().rev().take(position - current).enumerate() {
-                copy.apply_edit(step.edit.clone())
-                    .map_err(|error| JumpError::Replay {
+                copy.apply_edit_in(step.edit.clone(), Mode::Restore)
+                    .map_err(|rejected| JumpError::Replay {
                         at: current + walked,
-                        error,
+                        error: rejected.error,
                     })?;
             }
         }

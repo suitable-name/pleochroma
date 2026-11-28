@@ -1,18 +1,13 @@
-//! Environment-sampling / CMF-integration / white-balance GPU self-tests: per-function
-//! ULP budgets.
+//! Environment-sampling / CMF-integration GPU self-tests: per-function ULP budgets.
 //!
 //! Five independent checks, one per ported function, all dispatched from
 //! `shaders/environment.wgsl`:
 //! - [`cmf::run_cmf`][]: `color::cie1931::cie_1931_cmf`.
 //! - [`blackbody::run_blackbody`][]: `optics::raytracer::blackbody_spectrum`.
 //! - [`studio_env::run_studio_env`][]: `optics::raytracer::sample_studio_environment`
-//!   (across all four [`LightingPreset`](crate::optics::raytracer::LightingPreset)
-//!   variants).
+//!   (across every [`LightingPreset`](crate::optics::raytracer::LightingPreset)).
 //! - [`sun_nee::run_sun_nee`][]: the analytic sun's NEE sampler, pdf and radiance factor
 //!   (`DaylightSun`), against `optics::raytracer::environment::rig`'s CPU twins.
-//! - [`white_balance::run_white_balance`][]:
-//!   `optics::raytracer::compute_illuminant_white_balance`'s 401-point (380..=780nm)
-//!   quadrature.
 //! - [`hdr_env::run_hdr_env_radiance`][]: `hdr_env_radiance_at` against
 //!   `renderer::env_map::EnvironmentMap::radiance_at`.
 //!
@@ -34,7 +29,6 @@ mod tray_shadow;
 #[cfg(any(test, feature = "stone-shadow"))]
 pub use tray_shadow::build_tray_shadow_check_map;
 pub use tray_shadow::{TrayShadowCase, run_tray_shadow_lookup};
-mod white_balance;
 
 pub use blackbody::{BLACKBODY_ABS_FLOOR, BLACKBODY_ULP_BUDGET, BlackbodyCase, run_blackbody};
 pub use cmf::{CMF_ABS_FLOOR, CMF_ULP_BUDGET, build_cmf_lambdas, run_cmf};
@@ -49,7 +43,6 @@ pub use studio_env::{
 pub use sun_nee::{
     SUN_NEE_ABS_FLOOR, SUN_NEE_ULP_BUDGET, SunNeeCase, build_sun_nee_cases, run_sun_nee,
 };
-pub use white_balance::{WHITE_BALANCE_ABS_FLOOR, WHITE_BALANCE_ULP_BUDGET, run_white_balance};
 
 const SHADER_SRC: &str = include_str!("../../shaders/environment.wgsl");
 

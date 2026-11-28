@@ -5,7 +5,7 @@
 
 use super::{
     BRILLIANCE_CHECK_BELOW_PCT, BRILLIANCE_PROBLEM_BELOW_PCT, EXTINCTION_CHECK_PCT,
-    EXTINCTION_PROBLEM_PCT, FixAction, Level, MAX_LISTED_WINDOWING_TIERS, ProportionFact,
+    EXTINCTION_PROBLEM_PCT, FixAction, Level, MAX_LISTED_WINDOWING_TIERS, ProportionFact, Reason,
     ReasonKind, SolveFacts, TierWindowing, VerdictInputs, WINDOWING_CHECK_PCT,
     WINDOWING_CHECK_READS_TILT, WINDOWING_PROBLEM_PCT, WINDOWING_TILT_CHECK_PCT,
     WINDOWING_TILT_PROBLEM_PCT, evaluate, gather, measured::optics_reasons_with,
@@ -305,7 +305,10 @@ fn the_windowing_check_ignores_the_tilt_while_the_constant_is_off() {
 
     // The same holds with the switch given explicitly.
     let optics = column(9.0, 70.0, 12.0);
-    assert!(optics_reasons_with(&optics, Some(40.0), false).is_empty());
+    assert_eq!(
+        optics_reasons_with(&optics, Some(40.0), false),
+        [] as [Reason; 0]
+    );
     assert_eq!(
         optics_reasons_with(&optics, None, false),
         optics_reasons_with(&optics, None, true)

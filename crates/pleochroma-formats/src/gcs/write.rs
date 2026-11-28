@@ -13,6 +13,7 @@ use std::fmt;
 
 /// Everything that can stop [`to_gcs_string`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum GcsWriteError {
     /// The schedule's gear has zero teeth, so no index maps to an angle.
     ZeroGear,
@@ -152,7 +153,9 @@ impl Frame {
 
 /// Escapes an attribute value: the five XML specials as named entities and every
 /// non-printable or non-ASCII character as a numeric reference, so the output is
-/// plain ASCII.
+/// plain ASCII. A character XML 1.0 forbids even as a reference (a control character
+/// other than tab, line feed and carriage return, and U+FFFE and U+FFFF) is written as
+/// a space.
 fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -163,6 +166,12 @@ fn escape(text: &str) -> String {
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
             ' '..='~' => out.push(c),
+            '\t' | '\n' | '\r' => {
+                out.push_str("&#");
+                out.push_str(&u32::from(c).to_string());
+                out.push(';');
+            }
+            '\u{0}'..='\u{1F}' | '\u{FFFE}' | '\u{FFFF}' => out.push(' '),
             _ => {
                 out.push_str("&#");
                 out.push_str(&u32::from(c).to_string());
@@ -175,7 +184,9 @@ fn escape(text: &str) -> String {
 
 /// Appends one CRLF-terminated line at `depth` levels of 4-space indentation.
 fn line(out: &mut String, depth: usize, text: &str) {
-    out.push_str(&"    ".repeat(depth));
+    for _ in 0..depth {
+        out.push_str("    ");
+    }
     out.push_str(text);
     out.push_str("\r\n");
 }
@@ -236,10 +247,17 @@ fn write_tiers(
     frame: &Frame,
     frosting: &[(usize, GcsTierFrosting)],
 ) {
+    // `facet_rows` emits the rows tier by tier, so each tier's rows are the next run.
+    let mut next_row = 0usize;
     for (tier_index, tier) in schedule.tiers.iter().enumerate() {
-        let tier_rows: Vec<usize> = (0..rows.len())
-            .filter(|&k| rows[k].tier_index == tier_index)
-            .collect();
+        let first_row = next_row;
+        while rows
+            .get(next_row)
+            .is_some_and(|row| row.tier_index == tier_index)
+        {
+            next_row += 1;
+        }
+        let tier_rows: Vec<usize> = (first_row..next_row).collect();
         let depth = tier_rows
             .first()
             .map_or(0.0, |&k| frame.depth(rows[k].mast, rows[k].normal));
@@ -312,6 +330,10 @@ fn write_tiers(
 /// and `mirror="0"` (UI state only); `<render>` the schedule's refractive index (1.54
 /// when it has none) with the manual's example defaults; `<info>` the headers and
 /// footnotes.
+///
+/// Every plane of the schedule is written as a `<facet>`. A plane that does not bound the stone
+/// (a redundant plane) is written with no `<vertex>` children, so the file keeps the facet count
+/// of the design.
 ///
 /// # Errors
 ///

@@ -354,8 +354,12 @@ fn sun_disc_preimage_rejects_the_antipodal_sun_and_bad_inputs() {
     assert_eq!(sun_disc_preimage(setup.dir_map, setup.sun, 0.0), None);
     assert_eq!(sun_disc_preimage(setup.dir_map, setup.sun, f64::NAN), None);
     // A sun far off to the side of the picture: the disc is not in the image's field of view
-    // as a bounded ellipse on the right nappe, or it is one far away; either way no panic.
-    let _ = sun_disc_preimage(setup.dir_map, DVec3::new(1.0, 0.0, 0.0), tan);
+    // as a bounded ellipse on the right nappe, or it is one far away; when there is one it is a
+    // real ellipse.
+    if let Some(ellipse) = sun_disc_preimage(setup.dir_map, DVec3::new(1.0, 0.0, 0.0), tan) {
+        assert!(ellipse.area().is_finite() && ellipse.area() > 0.0);
+        assert!(ellipse.centre.is_finite());
+    }
 }
 
 #[test]

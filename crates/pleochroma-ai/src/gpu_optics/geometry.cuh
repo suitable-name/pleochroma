@@ -24,7 +24,7 @@ __device__ Range interval(const float* p,V origin,V dir){
  float rz=fmaf(k,z,rm),rate=k*dz;
  float qa=fmaf(rate,-rate,dot(r,r)),qb=fmaf(-rate,rz,dot(q,r)),qc=fmaf(rz,-rz,dot(q,q));
  if(fabsf(qa)<=1e-7f){if(fabsf(qb)<=1e-7f)return {s0,s1,qc<=0};float t=-qc/(2*qb);return qb>0?clip(-1e30f,t,s0,s1):clip(t,1e30f,s0,s1);}
- Range rr=roots(qa,qb,qc);if(!rr.valid)return rr;
+ Range rr=roots(qa,qb,qc);if(!rr.valid)return qa<0?Range{s0,s1,true}:rr;
  if(qa>0)return clip(rr.lo,rr.hi,s0,s1);
  Range x=clip(-1e30f,rr.lo,s0,s1),y=clip(rr.hi,1e30f,s0,s1);
  if(x.valid&&y.valid)return {fminf(x.lo,y.lo),fmaxf(x.hi,y.hi),true};return x.valid?x:y;

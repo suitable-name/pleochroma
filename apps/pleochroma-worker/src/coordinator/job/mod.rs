@@ -211,7 +211,7 @@ impl LaneKey {
         Self::Worker(
             info.label
                 .clone()
-                .map_or_else(|| WorkerIdentity::Id(info.worker_id), WorkerIdentity::Label),
+                .map_or(WorkerIdentity::Id(info.worker_id), WorkerIdentity::Label),
         )
     }
 }

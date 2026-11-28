@@ -19,9 +19,7 @@ use pleochroma_web_core::library_measure::SolvedSolid;
 
 use super::design_source::design_of;
 
-pub(super) use pleochroma_vault::local::{
-    fill_designer_info, merge_reimport_metadata as merge_existing_metadata,
-};
+pub(super) use pleochroma_vault::local::fill_designer_info;
 
 /// Fills the proportion fields and, when the file named none, the shape, from the
 /// design's own solved planes. A design that does not read, solve or close leaves every

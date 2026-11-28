@@ -135,26 +135,17 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Milliseconds since the first call in this process (0 on wasm32).
+/// Milliseconds since the first call in this process (`performance.now()` based on
+/// wasm32, where `std::time::Instant` has no clock).
 #[must_use]
-#[cfg_attr(
-    target_arch = "wasm32",
-    allow(
-        clippy::missing_const_for_fn,
-        reason = "the native arm reads a clock; one signature for both targets"
-    )
-)]
 pub fn process_ms() -> u64 {
     #[cfg(not(target_arch = "wasm32"))]
-    {
-        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-        let start = *START.get_or_init(std::time::Instant::now);
-        u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
-    }
+    use std::time::Instant;
     #[cfg(target_arch = "wasm32")]
-    {
-        0
-    }
+    use web_time::Instant;
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let start = *START.get_or_init(Instant::now);
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// The step in flight, or `step == Idle`; returns the override while one is set.

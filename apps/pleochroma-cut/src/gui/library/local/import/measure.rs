@@ -1,11 +1,9 @@
-//! Derives a design's measured proportions and shape from its own planes, and merges a
-//! re-import's metadata over an existing row.
+//! Derives a design's measured proportions and shape from its own planes.
 //!
-//! Hand-entered fields are kept by the merge.
-//!
-//! The rule that turns a measured solid into the stored fields, the shape classification
-//! and the merge are `pleochroma_vault::local`'s (shared with the Android core and the
-//! browser); this module supplies the one thing the vault does not own, the geometry:
+//! The rule that turns a measured solid into the stored fields and the shape classification
+//! are `pleochroma_vault::local`'s (shared with the Android core and the browser); the merge
+//! of a re-import over an existing row is `pleochroma_vault::local::reconcile_import`. This
+//! module supplies the one thing the vault does not own, the geometry:
 //! [`FlatPlanes`] reconstructs the planes the viewport shows and measures them.
 
 use crate::gui::library::detail::reconstruct_planes;
@@ -15,8 +13,6 @@ use pleochroma_vault::{
     local::{SolidMeasure, SolidSource},
     model::{angle::AngleSetting, detail::FacetingDiagramDetail},
 };
-
-pub use pleochroma_vault::local::merge_reimport_metadata;
 
 /// Fills in the proportion fields that the vault's `.asc` import leaves `None`.
 ///
@@ -58,19 +54,15 @@ pub fn apply_concave_rows(detail: &mut FacetingDiagramDetail) {
     };
     let first = detail.angle_settings_table.len();
     for (i, tier) in loaded.design.concave_tiers.iter().enumerate() {
+        let [angle, index, tool, tool_line] = tier.table_cells();
         detail.angle_settings_table.push(AngleSetting {
             order_index: u32::try_from(first + i).expect("tier row count fits u32"),
             facet: tier.name.clone(),
-            angle: format!("{}\u{b0}", tier.angle_deg),
-            index: tier
-                .indices
-                .iter()
-                .map(f64::to_string)
-                .collect::<Vec<_>>()
-                .join(", "),
+            angle,
+            index,
             notes: tier.instructions.clone(),
-            tool: Some(tier.tool.code().to_owned()),
-            tool_line: Some(pleochroma_editor::view_model::rows::concave_tool_line(tier)),
+            tool: Some(tool),
+            tool_line: Some(tool_line),
         });
         detail.concave_facets +=
             u32::try_from(tier.indices.len()).expect("facet index count fits u32");

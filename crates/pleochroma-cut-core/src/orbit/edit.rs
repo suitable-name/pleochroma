@@ -5,16 +5,20 @@
 //! orbit units while detach/reattach operate per occurrence.
 
 use super::model::{
-    INDEX_TOLERANCE, OrbitUnit, expected_orbit, mirror_indices, orbit_units, ring_distance,
-    rotate_indices,
+    OrbitUnit, expected_orbit, mirror_indices, orbit_units, ring_distance, rotate_indices,
 };
 use crate::{
-    design::Design,
-    edit::{Edit, EditError},
+    design::{Design, TierFrosting, TierSurface},
+    edit::{Edit, EditError, EditRefusal},
 };
 
+/// Two index-wheel positions closer than this on the gear ring are the same occurrence. This
+/// is the crate's one rule for "the same position": position `0` and position `gear_teeth_abs`
+/// are the same tooth.
+const SAME_POSITION_EPSILON: f64 = 1e-6;
+
 /// `true` iff `a` and `b` are the same index-wheel occurrence, within
-/// [`INDEX_TOLERANCE`]. Index values live on the gear ring (size
+/// [`SAME_POSITION_EPSILON`]. Index values live on the gear ring (size
 /// `gear_teeth_abs`), so this compares them with [`ring_distance`] --
 /// a linear `(a - b).abs()` would miss the wrap where a position pinned
 /// at (or near) `0` and one at `gear_teeth_abs - epsilon` are the same
@@ -25,9 +29,21 @@ use crate::{
 fn same_index(a: f64, b: f64, gear_teeth_abs: u32) -> bool {
     let gear = f64::from(gear_teeth_abs);
     if gear > 0.0 {
-        ring_distance(a, b, gear) < INDEX_TOLERANCE
+        ring_distance(a, b, gear) < SAME_POSITION_EPSILON
     } else {
-        (a - b).abs() < INDEX_TOLERANCE
+        (a - b).abs() < SAME_POSITION_EPSILON
+    }
+}
+
+/// `edit` alone when `extras` is empty, else `edit` followed by `extras` as one batch.
+fn with_extras(edit: Edit, extras: Vec<Edit>) -> Edit {
+    if extras.is_empty() {
+        edit
+    } else {
+        let mut steps = Vec::with_capacity(extras.len() + 1);
+        steps.push(edit);
+        steps.extend(extras);
+        Edit::Batch(steps)
     }
 }
 
@@ -40,11 +56,23 @@ impl Design {
     /// [`EditError`] if `tier_index` is out of range.
     pub fn orbit_units(&self, tier_index: usize) -> Result<Vec<OrbitUnit>, EditError> {
         let tier_count = self.tiers.len();
-        let tier = self.tiers.get(tier_index).ok_or(EditError {
-            index: tier_index,
-            tier_count,
-        })?;
+        let tier = self
+            .tiers
+            .get(tier_index)
+            .ok_or_else(|| EditError::at(tier_index, tier_count))?;
         Ok(orbit_units(&tier.indices, &self.meta))
+    }
+
+    /// `true` when every position of an orbit lies on a whole tooth of the index wheel, that
+    /// is, when `symmetry_order` divides the gear. [`Self::add_orbit_member`] writes
+    /// fractional positions (`22.2`, `41.4`, ...) when it is `false`, and a caller can warn
+    /// before it applies the edit. A schedule with no usable gear or symmetry has no orbit to
+    /// spread, so it counts as whole.
+    #[must_use]
+    pub const fn orbit_step_is_whole(&self) -> bool {
+        let gear = self.meta.gear_teeth_abs();
+        let order = self.meta.symmetry_order;
+        gear == 0 || order == 0 || gear.is_multiple_of(order)
     }
 
     /// Builds the [`Edit`] that adds one facet occurrence at `position` to the
@@ -62,10 +90,10 @@ impl Design {
     /// [`EditError`] if `tier_index` is out of range.
     pub fn add_orbit_member(&self, tier_index: usize, position: f64) -> Result<Edit, EditError> {
         let tier_count = self.tiers.len();
-        let tier = self.tiers.get(tier_index).ok_or(EditError {
-            index: tier_index,
-            tier_count,
-        })?;
+        let tier = self
+            .tiers
+            .get(tier_index)
+            .ok_or_else(|| EditError::at(tier_index, tier_count))?;
         let wanted = expected_orbit(
             position,
             self.meta.symmetry_order,
@@ -74,12 +102,16 @@ impl Design {
         );
         let gear_teeth_abs = self.meta.gear_teeth_abs();
         let mut indices = tier.indices.clone();
+        // A list the file wrote in its own order keeps that order; the new positions follow it.
+        let was_sorted = indices.is_sorted_by(|a, b| a <= b);
         for w in wanted {
             if !indices.iter().any(|&v| same_index(v, w, gear_teeth_abs)) {
                 indices.push(w);
             }
         }
-        indices.sort_by(f64::total_cmp);
+        if was_sorted {
+            indices.sort_by(f64::total_cmp);
+        }
         Ok(Edit::SetIndices {
             index: tier_index,
             indices,
@@ -104,20 +136,19 @@ impl Design {
     /// currently among that tier's `indices`.
     pub fn remove_orbit_member(&self, tier_index: usize, position: f64) -> Result<Edit, EditError> {
         let tier_count = self.tiers.len();
-        let tier = self.tiers.get(tier_index).ok_or(EditError {
-            index: tier_index,
-            tier_count,
-        })?;
+        let tier = self
+            .tiers
+            .get(tier_index)
+            .ok_or_else(|| EditError::at(tier_index, tier_count))?;
         let gear_teeth_abs = self.meta.gear_teeth_abs();
         if !tier
             .indices
             .iter()
             .any(|&v| same_index(v, position, gear_teeth_abs))
         {
-            return Err(EditError {
-                index: tier_index,
-                tier_count,
-            });
+            return Err(
+                EditError::at(tier_index, tier_count).because(EditRefusal::PositionNotInTier)
+            );
         }
         let is_detached = tier
             .detached
@@ -178,11 +209,15 @@ impl Design {
             .copied()
             .filter(|&v| !to_remove.iter().any(|&r| same_index(r, v, gear_teeth_abs)))
             .collect();
-        Ok(Edit::SetIndices {
-            index: tier_index,
-            indices,
-            detached,
-        })
+        let extras = self.dropped_facet_annotations(tier_index, &to_remove);
+        Ok(with_extras(
+            Edit::SetIndices {
+                index: tier_index,
+                indices,
+                detached,
+            },
+            extras,
+        ))
     }
 
     /// Builds the [`Edit`] that marks `position` (an occurrence in the tier at
@@ -197,20 +232,19 @@ impl Design {
     /// currently among that tier's `indices`.
     pub fn detach_orbit_member(&self, tier_index: usize, position: f64) -> Result<Edit, EditError> {
         let tier_count = self.tiers.len();
-        let tier = self.tiers.get(tier_index).ok_or(EditError {
-            index: tier_index,
-            tier_count,
-        })?;
+        let tier = self
+            .tiers
+            .get(tier_index)
+            .ok_or_else(|| EditError::at(tier_index, tier_count))?;
         let gear_teeth_abs = self.meta.gear_teeth_abs();
         if !tier
             .indices
             .iter()
             .any(|&v| same_index(v, position, gear_teeth_abs))
         {
-            return Err(EditError {
-                index: tier_index,
-                tier_count,
-            });
+            return Err(
+                EditError::at(tier_index, tier_count).because(EditRefusal::PositionNotInTier)
+            );
         }
         let mut detached = tier.detached.clone();
         if !detached
@@ -240,10 +274,10 @@ impl Design {
         position: f64,
     ) -> Result<Edit, EditError> {
         let tier_count = self.tiers.len();
-        let tier = self.tiers.get(tier_index).ok_or(EditError {
-            index: tier_index,
-            tier_count,
-        })?;
+        let tier = self
+            .tiers
+            .get(tier_index)
+            .ok_or_else(|| EditError::at(tier_index, tier_count))?;
         let gear_teeth_abs = self.meta.gear_teeth_abs();
         let detached: Vec<f64> = tier
             .detached
@@ -268,10 +302,10 @@ impl Design {
     /// [`EditError`] if `tier_index` is out of range.
     pub fn detach_all_in_tier(&self, tier_index: usize) -> Result<Edit, EditError> {
         let tier_count = self.tiers.len();
-        let tier = self.tiers.get(tier_index).ok_or(EditError {
-            index: tier_index,
-            tier_count,
-        })?;
+        let tier = self
+            .tiers
+            .get(tier_index)
+            .ok_or_else(|| EditError::at(tier_index, tier_count))?;
         Ok(Edit::SetIndices {
             index: tier_index,
             indices: tier.indices.clone(),
@@ -288,10 +322,10 @@ impl Design {
     /// [`EditError`] if `tier_index` is out of range.
     pub fn reattach_all_in_tier(&self, tier_index: usize) -> Result<Edit, EditError> {
         let tier_count = self.tiers.len();
-        let tier = self.tiers.get(tier_index).ok_or(EditError {
-            index: tier_index,
-            tier_count,
-        })?;
+        let tier = self
+            .tiers
+            .get(tier_index)
+            .ok_or_else(|| EditError::at(tier_index, tier_count))?;
         Ok(Edit::SetIndices {
             index: tier_index,
             indices: tier.indices.clone(),
@@ -310,20 +344,26 @@ impl Design {
     /// [`EditError`] if `tier_index` is out of range.
     pub fn rotate_indices(&self, tier_index: usize, k_teeth: f64) -> Result<Edit, EditError> {
         let tier_count = self.tiers.len();
-        let tier = self.tiers.get(tier_index).ok_or(EditError {
-            index: tier_index,
-            tier_count,
-        })?;
+        let tier = self
+            .tiers
+            .get(tier_index)
+            .ok_or_else(|| EditError::at(tier_index, tier_count))?;
         let gear_teeth_abs = self.meta.gear_teeth_abs();
         let mut indices = rotate_indices(&tier.indices, k_teeth, gear_teeth_abs);
         let mut detached = rotate_indices(&tier.detached, k_teeth, gear_teeth_abs);
         indices.sort_by(f64::total_cmp);
         detached.sort_by(f64::total_cmp);
-        Ok(Edit::SetIndices {
-            index: tier_index,
-            indices,
-            detached,
-        })
+        let extras = self.moved_facet_annotations(tier_index, |position| {
+            rotate_indices(&[position], k_teeth, gear_teeth_abs)[0]
+        });
+        Ok(with_extras(
+            Edit::SetIndices {
+                index: tier_index,
+                indices,
+                detached,
+            },
+            extras,
+        ))
     }
 
     /// Builds the [`Edit`] that mirrors every index-wheel position of the
@@ -335,19 +375,109 @@ impl Design {
     /// [`EditError`] if `tier_index` is out of range.
     pub fn mirror_indices(&self, tier_index: usize) -> Result<Edit, EditError> {
         let tier_count = self.tiers.len();
-        let tier = self.tiers.get(tier_index).ok_or(EditError {
-            index: tier_index,
-            tier_count,
-        })?;
+        let tier = self
+            .tiers
+            .get(tier_index)
+            .ok_or_else(|| EditError::at(tier_index, tier_count))?;
         let gear_teeth_abs = self.meta.gear_teeth_abs();
         let mut indices = mirror_indices(&tier.indices, gear_teeth_abs);
         let mut detached = mirror_indices(&tier.detached, gear_teeth_abs);
         indices.sort_by(f64::total_cmp);
         detached.sort_by(f64::total_cmp);
-        Ok(Edit::SetIndices {
-            index: tier_index,
-            indices,
-            detached,
-        })
+        let extras = self.moved_facet_annotations(tier_index, |position| {
+            mirror_indices(&[position], gear_teeth_abs)[0]
+        });
+        Ok(with_extras(
+            Edit::SetIndices {
+                index: tier_index,
+                indices,
+                detached,
+            },
+            extras,
+        ))
+    }
+
+    /// The steps that move every per-facet annotation naming a facet of the tier at
+    /// `tier_index` through `map` (a rotation or mirror of its index-wheel positions): the
+    /// tier's own per-facet frosting and surface finish, and every picked corner that names one
+    /// of its facets. Empty for a design without any of them.
+    fn moved_facet_annotations(&self, tier_index: usize, map: impl Fn(f64) -> f64) -> Vec<Edit> {
+        let mut steps = Vec::new();
+        let Some(id) = self.tier_id_at(tier_index) else {
+            return steps;
+        };
+        if let Some(frosting @ TierFrosting::Facets(_)) = self.tier_frosting.get(&id) {
+            steps.push(Edit::SetTierFrosting {
+                index: tier_index,
+                frosting: frosting.with_positions_mapped(&map),
+            });
+        }
+        if let Some(surface) = self
+            .tier_surfaces
+            .get(&id)
+            .filter(|surface| !surface.facets.is_empty())
+        {
+            steps.push(Edit::SetTierSurface {
+                index: tier_index,
+                surface: surface.with_positions_mapped(&map),
+            });
+        }
+        for (owner, pick) in &self.tier_meet_picks {
+            if pick.facets.iter().all(|facet| facet.tier != id) {
+                continue;
+            }
+            let Some(owner_index) = self.index_of_tier_id(*owner) else {
+                continue;
+            };
+            let mut moved = *pick;
+            for facet in &mut moved.facets {
+                if facet.tier == id {
+                    facet.index = map(facet.index);
+                }
+            }
+            steps.push(Edit::SetTierMeetPick {
+                index: owner_index,
+                pick: Some(moved),
+            });
+        }
+        steps
+    }
+
+    /// The steps that drop the positions in `removed` from the per-facet frosting and the
+    /// per-facet surface finish of the tier at `tier_index`, so a removed facet leaves no
+    /// entry behind. Empty when neither names a removed position.
+    fn dropped_facet_annotations(&self, tier_index: usize, removed: &[f64]) -> Vec<Edit> {
+        let mut steps = Vec::new();
+        let Some(id) = self.tier_id_at(tier_index) else {
+            return steps;
+        };
+        let gear = self.meta.gear_teeth_abs();
+        let is_removed = |position: f64| removed.iter().any(|&r| same_index(r, position, gear));
+        if let Some(TierFrosting::Facets(list)) = self.tier_frosting.get(&id)
+            && list.iter().any(|&p| is_removed(p))
+        {
+            steps.push(Edit::SetTierFrosting {
+                index: tier_index,
+                frosting: TierFrosting::of_facets(list.iter().copied().filter(|&p| !is_removed(p))),
+            });
+        }
+        if let Some(surface) = self.tier_surfaces.get(&id)
+            && surface.facets.iter().any(|&(p, _)| is_removed(p))
+        {
+            let kept = TierSurface {
+                finish: surface.finish,
+                facets: surface
+                    .facets
+                    .iter()
+                    .copied()
+                    .filter(|&(p, _)| !is_removed(p))
+                    .collect(),
+            };
+            steps.push(Edit::SetTierSurface {
+                index: tier_index,
+                surface: kept.normalised(),
+            });
+        }
+        steps
     }
 }

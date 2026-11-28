@@ -118,7 +118,7 @@ fn cpu_accumulate_diamond_light_tent_pin() {
     assert_pinned(
         "diamond, light tent",
         &scene,
-        [0x3041_320e_bd4e_51fa, 0xbd11_5d18_f76d_f08b],
+        [0x245a_19f3_52f3_bc9d, 0x84a3_8a81_ae75_1184],
     );
 }
 
@@ -142,7 +142,7 @@ fn cpu_accumulate_zircon_frosted_daylight_pin() {
     assert_pinned(
         "zircon, frosted girdle, daylight",
         &scene,
-        [0xfa23_d8b3_f1fa_36fd, 0x2fb2_72f4_142b_6fc1],
+        [0xe840_1fe0_0c8f_47d6, 0x8562_efd1_72ec_d817],
     );
 }
 

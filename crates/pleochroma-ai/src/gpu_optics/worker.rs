@@ -1,7 +1,10 @@
 //! One persistent CUDA owner with a bounded cross-candidate microbatch queue.
 use super::{
-    OpticalDiagnostics, OpticalError, ScoredOptics, diagnostics::Counters, fan::FanGeometry,
-    runtime::CudaState, submission::OpticalWork,
+    OpticalDiagnostics, OpticalError, ScoredOptics,
+    diagnostics::Counters,
+    fan::{FanGeometry, StoneExtent},
+    runtime::CudaState,
+    submission::OpticalWork,
 };
 use pleochroma::{
     color::metrics::FinishedStone,
@@ -111,14 +114,14 @@ impl Worker {
         material: &GemMaterial,
         fidelity: ObjectiveFidelity,
         preset: LightingPreset,
-        half_width: Option<f32>,
+        extent: Option<StoneExtent>,
     ) -> Result<OpticalWork, OpticalError> {
         if let Some(reason) = self.counters.error() {
             return Err(OpticalError::Runtime(reason));
         }
-        let fan = half_width.map_or_else(
+        let fan = extent.map_or_else(
             || FanGeometry::for_planes(stone.geom.planes),
-            FanGeometry::from_half_width,
+            FanGeometry::from_extent,
         );
         let (reply, receive) = mpsc::sync_channel(1);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -182,12 +185,12 @@ impl Worker {
         fidelity: ObjectiveFidelity,
         preset: LightingPreset,
         cancel: &AtomicBool,
-        half_width: Option<f32>,
+        extent: Option<StoneExtent>,
     ) -> Result<ScoredOptics, OpticalError> {
         if cancel.load(Ordering::Relaxed) {
             return Err(OpticalError::Cancelled);
         }
-        let mut work = self.prepare(stone, material, fidelity, preset, half_width)?;
+        let mut work = self.prepare(stone, material, fidelity, preset, extent)?;
         loop {
             if cancel.load(Ordering::Relaxed) {
                 work.cancel();

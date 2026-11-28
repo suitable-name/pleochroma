@@ -12,7 +12,7 @@ Pleochroma Cut (this manual calls it "the diagram editor" or "the
 app") is a desktop program for lapidaries — gem cutters — that does three
 things:
 
-1. It is a **catalogue browser**: it stores a library of faceting designs
+1. It is a **catalog browser**: it stores a library of faceting designs
    (cutting diagrams) and lets you search, filter, and inspect them.
 2. It is a **spectral renderer**: it can show a physically based 3D render of
    any design in the library, in a chosen gem material and lighting, and
@@ -31,14 +31,14 @@ carries the same "Pleochroma Cut" name next to a small gem icon.
 A **menu bar** (File / Edit / View / Library / Help) runs above everything else. File
 mirrors the editor's New Design... / Open... / Save / Save As... / Export Edited .asc,
 plus an **Open Recent** submenu of design files you have saved or opened
-(Chapters 3 and 11; greyed out while the list is empty), **Render Jobs...**
+(Chapters 3 and 11; grayed out while the list is empty), **Render Jobs...**
 (Chapter 23) and **Remote Rendering...** (Chapter 10); Edit mirrors Undo/Redo, each says what it
 will actually do once there is something to act on, and also opens
 **Edit as Text...** and **Angle Sweep...** (Advanced interface only),
 **Cutting Mode...** (Chapter 20), **Preferences...** (Chapter 17) and the
-**Command Palette...** (Chapter 19); View opens the Parameters dock on its
+**Command Palette...** (Chapter 19); View opens the side panel on its
 **Stone Properties...**, **Lighting & Environment...** and **Render & Output...**
-tabs (Ctrl+Alt+1, 2 and 3) and shows or folds the panel away; Library runs the whole-catalogue
+tabs (Ctrl+Alt+1, 2 and 3) and shows or folds the panel away; Library runs the whole-catalog
 batches (regenerate preview images and tilt curves; Advanced interface only),
 has a **Selected Design** submenu with the card actions for the design you
 selected (Chapter 2), and opens the Rough
@@ -47,11 +47,11 @@ opens this manual in a help window of its own, with a chapter list, search, Back
 Forward (see "Help Inside the App" in the manual's `README.md`). Help → **Help for
 This Screen** (F1) opens the manual at the page for whatever is on screen.
 Appendix B lists the keyboard shortcuts that work alongside it. While the
-Edit tab has unsaved changes, the window title carries a leading "* " so
+open design has unsaved changes, the window title carries a leading "* " so
 you always know at a glance whether the file on disk matches what's on
 screen (Chapter 11).
 
-![The main window with the design library on the left and the path-traced Live Render of the selected design.](../../../../assets/main.png)
+![The main window with the design library on the left and the path-traced picture of the selected design.](../../../../assets/main.png)
 
 Below the menu bar, the window is divided into three areas:
 
@@ -61,23 +61,24 @@ Below the menu bar, the window is divided into three areas:
   a Filters button (for the advanced range filters) and an Import button on the
   right. Remote rendering is set up from **File > Remote Rendering...**
   (Chapter 10).
-- A **catalogue panel** on the left, listing every design that matches your
+- A **catalog panel** on the left, listing every design that matches your
   current search and filters. You can collapse this panel to a thin rail to
   give the render viewport more room, using the collapse control at its edge;
   click the rail to bring the panel back.
 - A **detail area** on the right, which shows the design you have selected.
   This area has its own header (title, designer, shape, and a menu of
-  per-design actions) and, at its right end, the **places segment** with four
+  per-design actions) and, at its right end, the **places segment** with three
   places:
-  - **Live Render** — the render viewport, described in Chapter 2.
-  - **Edit** — the cutting-design editor covered in Chapters 3–8.
-    The app always starts on Edit in its Solid view; click **Live Render** to
-    see the traced picture.
+  - **Design** — the stone and its design in one place: the picture of the
+    stone (Chapter 2) with a side panel of four tabs, **Tiers** (the cutting-design
+    editor covered in Chapters 3–8), **Stone**, **Lighting** and **Render**.
+    The app always starts on Design in its Solid view; choose **Path-Traced** on the
+    picture's view switch to see the traced picture.
   - **Cutting Instructions** — the step cards of every facet's angle, index and
     notes, filterable to All Steps / Pavilion / Crown, with **Copy as Text**,
     **Print / PDF...** and **Start Cut Mode** (Chapters 2 and 20).
   - **Files & Downloads** — any original file(s) attached to the design in
-    the catalogue (typically the source `.asc`), as cards with a "Save a Copy..."
+    the catalog (typically the source `.asc`), as cards with a "Save a Copy..."
     button and a "Copy URL" button, and an **Open Exports Folder** button.
 
 **Simple or Advanced.** The **Simple | Advanced** pill in the top toolbar chooses
@@ -96,8 +97,8 @@ relative to wherever you launched the program.
 
 ## Starting from Nothing: The Empty State
 
-Opening the Edit sub-tab (Chapter 3) before any design has been created,
-loaded or opened shows a card grid titled "Nothing to Show Yet" instead of a
+The Design place (Chapter 3) before any design has been created,
+loaded or opened shows over its picture a card grid titled "Nothing to Show Yet" instead of a
 blank viewport, with five ways in and a link to the tutorials. Once a design exists the grid is gone for good -- a brand-new design with
 no tiers yet shows its preform with a small "no tiers yet" hint and a
 **+ Add Tier** button instead. Every card can be reached with Tab and pressed
@@ -111,12 +112,11 @@ with Space or Enter, and the **?** in the corner opens this section:
   shows a small solid picture of it, drawn in the background the first time
   you open the dialog (the picture tile stays empty for a moment until it is
   ready). Picking a stone lets you choose the material, the index gear and
-  the stone's width in millimetres before you create it; Chapter 7 describes
+  the stone's width in millimeters before you create it; Chapter 7 describes
   the options. Every card is selectable.
 - **Start from a Library Design** takes you to the library list and puts the
-  cursor in the search box; a hint line under the cards tells you to type a name,
-  click a design in the list and then click **Load Selected** on the command bar
-  (Chapter 3). It is greyed out while a guide step has file actions locked.
+  cursor in the search box; a hint line under the cards tells you to type a name
+  and click a design in the list, which opens it for editing (Chapter 3). It is grayed out while a guide step has file actions locked.
 - **Open the Worked Example** opens the in-app guide panel at its first step,
   which walks you through building Chapter 7's stone yourself: an Empty design
   from the New Design dialog, then the girdle, pavilion, crown and table tier
@@ -129,22 +129,23 @@ with Space or Enter, and the **?** in the corner opens this section:
   your library, with the same progress and summary as an import started from the
   Import button in the top toolbar (see "Bringing Your Own Designs In" below).
   Subfolders are not included from this card; use the Import button's panel and
-  turn on "Include Subfolders" first if you want them. It is greyed out while a
+  turn on "Include Subfolders" first if you want them. It is grayed out while a
   guide step has file actions locked.
 
 Under the cards, **Browse All Tutorials...** opens the tutorial browser (Chapter 22).
 
 A design that arrives in the editor (a new one, one you open or reopen, or a
-library design you load) brings up the **Edit** view of the 3D tab, whichever
-page you were on, because that is where you work on it. Chapter 3 has the
+library design you open with Load Selected) brings up the **Design** place on its
+**Tiers** tab, whichever page you were on, because that is where you work on it.
+A click on a library design opens it where you are. Chapter 3 has the
 details.
 
 ## The Worked-Example Guide and the Keyboard-Shortcuts Overlay
 
 Help > **Guide: New Design Walkthrough** (or the empty state's "Open the
-Worked Example" card) opens a step panel beside the Edit tab's tier table
-(floating near the window's bottom-right corner on a narrow window, the Live
-Render tab or the catalogue tabs -- drag it by its header to move it), walking
+Worked Example" card) opens a step panel beside the tier table of the Tiers tab
+(floating near the window's bottom-right corner on a narrow window, another tab of
+the side panel or the other places -- drag it by its header to move it), walking
 through Chapter 7's worked example one step at a time. Each step lists
 numbered actions, outlines the control it is about, moves on by itself once
 its goal is reached, and locks the controls it does not need. The ▾ button
@@ -165,7 +166,7 @@ starts as that template: undoing does not take it back to an empty schedule.
 
 ## Whether the Editor Is Available to You
 
-The cutting-design editor (the Edit sub-tab, and everything in Chapters
+The cutting-design editor (the Tiers tab of the Design place, and everything in Chapters
 3–8 of this manual) is always available.
 
 GPU-accelerated rendering (Chapter 2) is **off in an ordinary build** and
@@ -174,7 +175,7 @@ Compute" choice appears in the Render & Output tab; if not, rendering always use
 
 ## The Design Library and Where It Lives
 
-The catalogue you browse and search is a local database file,
+The catalog you browse and search is a local database file,
 `facet_diagrams.sqlite`. The program looks for it in this order:
 
 1. the file named by the `PLEOCHROMA_LIBRARY` environment variable, if set;
@@ -246,14 +247,14 @@ in automatically rather than being left blank.
 
 When the import finishes, a summary popup reports how many files were
 imported, plus any that were skipped (e.g. a read error), any that replaced an
-existing catalogue entry with the same file name, and any `.gem`/`.gcs` file
+existing catalog entry with the same file name, and any `.gem`/`.gcs` file
 that was converted with notes ("Converted with notes: ..."). The popup names at
 most 8 files in each of those lists before switching to "and N more" — the
 complete list always goes to the app's own log, this is only about keeping the
 popup itself from turning into a wall of file names on a large folder import.
 
 When designs were imported, the library list is unfolded if it was folded, so
-you see the new rows. The exception is the Edit view with a design open: the
+you see the new rows. The exception is the Design place with a design open in the editor: the
 list stays as it is there, so the editor keeps its layout while you work, and
 the summary tells you what arrived.
 
@@ -264,7 +265,7 @@ exposure, lighting, the remote coordinator, saved lighting, and more — Chapter
 2, 9, and 10 cover what each one does) are saved automatically to a settings
 file, so they come back the next time you start the app. (The stone's width and
 material effects are not among them: they are saved in each design, Chapter 2. The
-open Parameters dock tab and the Export and Tilt Video dialogs' last-used settings
+open tab of the side panel, whether it is folded, and the Export and Tilt Video dialogs' last-used settings
 are.) Its location
 depends on your operating system:
 
@@ -286,6 +287,6 @@ save (see [settings.md](../settings.md) for the exact renamed name).
 
 ## Next Steps
 
-Continue to Chapter 2 to search the catalogue and view a design in 3D, or
+Continue to Chapter 2 to search the catalog and view a design in 3D, or
 jump to Chapter 3 if you already have a design open and want to start
 editing it.

@@ -80,18 +80,31 @@ fn cube_face(w: Vec3) -> Vec3 {
 }
 
 /// Unpolarised Fresnel transmittance and refracted cosine for a ray leaving index `n` at
-/// `cos_i`, `None` on total internal reflection -- `hg_nee::exit_transmittance`'s formula,
-/// written out again so the oracle does not call the code under test.
+/// `cos_i`, `None` on total internal reflection. Fresnel's sine and tangent laws in `f64`, a
+/// different form from the amplitude coefficients `hg_nee::exit_transmittance` uses, so the oracle
+/// does not repeat the code under test.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::suboptimal_flops,
+    reason = "the oracle is the formula, written out in f64 and returned as f32"
+)]
 fn fresnel_t(n: f32, cos_i: f32) -> Option<(f32, f32)> {
-    let sin2_t = (n * n * cos_i.mul_add(-cos_i, 1.0)).min(1.0);
-    if sin2_t >= 1.0 {
+    let (n, cos_i) = (f64::from(n), f64::from(cos_i));
+    let sin_i = (1.0 - cos_i * cos_i).max(0.0).sqrt();
+    let sin_t = n * sin_i;
+    if sin_t >= 1.0 {
         return None;
     }
-    let cos_t = (1.0 - sin2_t).max(0.0).sqrt();
-    let r_s = n.mul_add(cos_i, -cos_t) / n.mul_add(cos_i, cos_t);
-    let r_p = n.mul_add(-cos_t, cos_i) / n.mul_add(cos_t, cos_i);
-    let r_unpol = (0.5 * r_p.mul_add(r_p, r_s * r_s)).clamp(0.0, 1.0);
-    Some((1.0 - r_unpol, cos_t))
+    let cos_t = (1.0 - sin_t * sin_t).max(0.0).sqrt();
+    let reflectance = if sin_i < 1e-6 {
+        ((n - 1.0) / (n + 1.0)).powi(2)
+    } else {
+        let (theta_i, theta_t) = (cos_i.acos(), sin_t.asin());
+        let r_s = (theta_i - theta_t).sin().powi(2) / (theta_i + theta_t).sin().powi(2);
+        let r_p = (theta_i - theta_t).tan().powi(2) / (theta_i + theta_t).tan().powi(2);
+        f64::midpoint(r_s, r_p)
+    };
+    Some(((1.0 - reflectance.clamp(0.0, 1.0)) as f32, cos_t as f32))
 }
 
 /// The light sample `nee_contribution_hg_scatter` draws for `(rng_seed, bounce)`: the same

@@ -82,15 +82,36 @@ pub fn nearest_edge(poly: &[DVec2], point: DVec2) -> Option<EdgeHit> {
 
 /// Removes consecutive ring vertices closer than `eps` (including across the wrap-around).
 pub fn dedupe_ring(ring: &mut Vec<RingPoint>, eps: f64) {
+    dedupe_ring_keeping(ring, eps, |_| false);
+}
+
+/// [`dedupe_ring`] that keeps a vertex for which `keep` is `true` when it is within `eps` of one
+/// for which it is not; otherwise the first of the pair goes, as in [`dedupe_ring`].
+pub fn dedupe_ring_keeping(ring: &mut Vec<RingPoint>, eps: f64, keep: impl Fn(&RingPoint) -> bool) {
     let mut i = 0;
     while ring.len() >= 2 && i < ring.len() {
         let next = (i + 1) % ring.len();
         if next != i && ring[i].q.distance(ring[next].q) <= eps {
-            ring.remove(i);
+            if keep(&ring[i]) && !keep(&ring[next]) {
+                ring.remove(next);
+                if next < i {
+                    i -= 1;
+                }
+            } else {
+                ring.remove(i);
+            }
         } else {
             i += 1;
         }
     }
+}
+
+/// The rounding noise of an orientation test of three points: it scales with the largest absolute
+/// coordinate (the points sit at pixel coordinates, not near their own centre) and with the two
+/// legs of the test.
+fn orient_noise(a: DVec2, b: DVec2, c: DVec2) -> f64 {
+    let reach = a.abs().max(b.abs()).max(c.abs()).max_element();
+    4.0 * f64::EPSILON * reach * ((b - a).length() + (c - b).length())
 }
 
 /// Builds the rings on the left and on the right of a chord polyline that crosses a polygon.
@@ -134,7 +155,8 @@ fn is_reflex(ring: &[RingPoint], i: usize) -> bool {
     let prev = ring[(i + n - 1) % n].q;
     let b = ring[i].q;
     let next = ring[(i + 1) % n].q;
-    orient2(prev, b, next) < -1e-12 * (b - prev).length() * (next - b).length()
+    orient2(prev, b, next)
+        < -(1e-12 * (b - prev).length()).mul_add((next - b).length(), orient_noise(prev, b, next))
 }
 
 /// The number of reflex vertices of a ring.
@@ -151,7 +173,8 @@ fn left_on(a: DVec2, b: DVec2, c: DVec2) -> bool {
 }
 
 fn collinear(a: DVec2, b: DVec2, c: DVec2) -> bool {
-    orient2(a, b, c).abs() <= 1e-14 * (b - a).length() * (c - a).length()
+    orient2(a, b, c).abs()
+        <= (1e-14 * (b - a).length()).mul_add((c - a).length(), orient_noise(a, b, c))
 }
 
 /// Whether `c` lies on the closed segment `a b` (collinear and between).

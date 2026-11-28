@@ -26,6 +26,18 @@ const LANE_STACK_BYTES: usize = 8 * 1024 * 1024;
 /// Where a lane reports progress; returns `false` once the plan is cancelled.
 pub type Report<'a> = dyn FnMut(PlanProgress) -> bool + 'a;
 
+/// Sets the shared stop flag when the lane that holds it unwinds, so the other lanes end at
+/// their next report instead of finishing every job they have left.
+struct StopOnPanic<'a>(&'a AtomicBool);
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// `len` items split into at most `lanes` consecutive ranges of near-equal size, none
 /// empty.
 #[must_use]
@@ -38,31 +50,6 @@ pub fn even_chunks(len: usize, lanes: usize) -> Vec<Range<usize>> {
         .collect()
 }
 
-/// The `a0` slices of the clipped table for `lanes` threads.
-///
-/// Plane `a0` holds `planes - a0` ranges of the a axis, so equal plane counts would leave
-/// the first lane with the most work. The slices are consecutive, cover
-/// `0..planes` and each ends where the running range count first reaches its share.
-#[must_use]
-pub fn balanced_slices(planes: usize, lanes: usize) -> Vec<Range<usize>> {
-    let lanes = lanes.clamp(1, planes.max(1));
-    let total = planes * (planes + 1) / 2;
-    let before = |plane: usize| plane * planes - plane * plane.saturating_sub(1) / 2;
-    let mut slices = Vec::with_capacity(lanes);
-    let mut start = 0;
-    for lane in 1..=lanes {
-        let mut end = start;
-        while end < planes && before(end) * lanes < total * lane {
-            end += 1;
-        }
-        if end > start {
-            slices.push(start..end);
-            start = end;
-        }
-    }
-    slices
-}
-
 /// Runs `work` once per job and returns the results in job order; `None` when a job
 /// gave up or `on_progress` cancelled.
 ///
@@ -70,7 +57,9 @@ pub fn balanced_slices(planes: usize, lanes: usize) -> Vec<Range<usize>> {
 /// joined. A job reports through the callback it is given: the event travels to
 /// `on_progress`, which runs on the calling thread, and the callback returns `false` once
 /// `on_progress` has cancelled. A single job runs on the calling thread with `on_progress`
-/// itself. A panic in a job is re-raised on the calling thread.
+/// itself. A panic in a job stops the other lanes at their next report and is re-raised on
+/// the calling thread. When the operating system cannot start a thread, the lanes already
+/// running are stopped and the result is `None`.
 pub fn run_lanes<J, T, F>(
     jobs: Vec<J>,
     work: F,
@@ -92,23 +81,28 @@ where
     thread::scope(|scope| {
         let work = &work;
         let stop = &stop;
-        let handles: Vec<_> = jobs
-            .into_iter()
-            .enumerate()
-            .map(|(lane, job)| {
-                let sender = sender.clone();
-                thread::Builder::new()
-                    .name(format!("rough-plan-lane-{lane}"))
-                    .stack_size(LANE_STACK_BYTES)
-                    .spawn_scoped(scope, move || {
-                        let mut report = |event: PlanProgress| {
-                            !stop.load(Ordering::Relaxed) && sender.send(event).is_ok()
-                        };
-                        work(job, &mut report)
-                    })
-                    .expect("the operating system could not start a planner thread")
-            })
-            .collect();
+        let mut handles = Vec::new();
+        let mut spawn_failed = false;
+        for (lane, job) in jobs.into_iter().enumerate() {
+            let sender = sender.clone();
+            let spawned = thread::Builder::new()
+                .name(format!("rough-plan-lane-{lane}"))
+                .stack_size(LANE_STACK_BYTES)
+                .spawn_scoped(scope, move || {
+                    let _guard = StopOnPanic(stop);
+                    let mut report = |event: PlanProgress| {
+                        !stop.load(Ordering::Relaxed) && sender.send(event).is_ok()
+                    };
+                    work(job, &mut report)
+                });
+            if let Ok(handle) = spawned {
+                handles.push(handle);
+            } else {
+                stop.store(true, Ordering::Relaxed);
+                spawn_failed = true;
+                break;
+            }
+        }
         drop(sender);
 
         // The channel closes when the last lane ends, also by a panic.
@@ -127,7 +121,7 @@ where
                     .unwrap_or_else(|payload| panic::resume_unwind(payload))
             })
             .collect();
-        if cancelled {
+        if cancelled || spawn_failed {
             None
         } else {
             results.into_iter().collect()
@@ -172,42 +166,46 @@ where
         let stop = &stop;
         let next = &next;
         let slots = &slots;
-        let handles: Vec<_> = (0..threads)
-            .map(|lane| {
-                let sender = sender.clone();
-                thread::Builder::new()
-                    .name(format!("rough-plan-lane-{lane}"))
-                    .stack_size(LANE_STACK_BYTES)
-                    .spawn_scoped(scope, move || {
-                        let mut report = |event: PlanProgress| {
-                            !stop.load(Ordering::Relaxed) && sender.send(event).is_ok()
-                        };
-                        let mut done: Vec<(usize, T)> = Vec::new();
-                        loop {
-                            if stop.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            let index = next.fetch_add(1, Ordering::Relaxed);
-                            if index >= count {
-                                break;
-                            }
-                            let job = slots[index]
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .take()
-                                .expect("every job index is handed out once");
-                            if let Some(result) = work(job, &mut report) {
-                                done.push((index, result));
-                            } else {
-                                stop.store(true, Ordering::Relaxed);
-                                break;
-                            }
+        let mut handles = Vec::new();
+        for lane in 0..threads {
+            let sender = sender.clone();
+            let spawned = thread::Builder::new()
+                .name(format!("rough-plan-lane-{lane}"))
+                .stack_size(LANE_STACK_BYTES)
+                .spawn_scoped(scope, move || {
+                    let _guard = StopOnPanic(stop);
+                    let mut report = |event: PlanProgress| {
+                        !stop.load(Ordering::Relaxed) && sender.send(event).is_ok()
+                    };
+                    let mut done: Vec<(usize, T)> = Vec::new();
+                    loop {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
                         }
-                        done
-                    })
-                    .expect("the operating system could not start a planner thread")
-            })
-            .collect();
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        if index >= count {
+                            break;
+                        }
+                        let job = slots[index]
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .take()
+                            .expect("every job index is handed out once");
+                        if let Some(result) = work(job, &mut report) {
+                            done.push((index, result));
+                        } else {
+                            stop.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                    done
+                });
+            // A lane that could not start only means fewer lanes: the others take its jobs,
+            // and when none started the result is short and becomes `None`.
+            if let Ok(handle) = spawned {
+                handles.push(handle);
+            }
+        }
         drop(sender);
 
         // The channel closes when the last lane ends, also by a panic.
@@ -237,10 +235,6 @@ where
 mod tests {
     use super::*;
 
-    fn weight(planes: usize, slice: &Range<usize>) -> usize {
-        slice.clone().map(|plane| planes - plane).sum()
-    }
-
     #[test]
     fn even_chunks_tile_the_items_without_gaps_or_empty_parts() {
         for len in [0, 1, 2, 5, 7, 12, 100] {
@@ -254,33 +248,6 @@ mod tests {
                     cursor = chunk.end;
                 }
                 assert_eq!(cursor, len, "len {len}, lanes {lanes}");
-            }
-        }
-    }
-
-    #[test]
-    fn balanced_slices_tile_the_planes_and_share_the_range_count() {
-        for planes in [1, 2, 3, 8, 16, 20] {
-            for lanes in [1, 2, 3, 4, 8] {
-                let slices = balanced_slices(planes, lanes);
-                let mut cursor = 0;
-                for slice in &slices {
-                    assert_eq!(slice.start, cursor, "planes {planes}, lanes {lanes}");
-                    assert!(slice.end > slice.start);
-                    cursor = slice.end;
-                }
-                assert_eq!(cursor, planes, "planes {planes}, lanes {lanes}");
-                assert!(slices.len() <= lanes.max(1));
-
-                // No lane carries more than its share plus one plane's weight.
-                let total = planes * (planes + 1) / 2;
-                let ideal = total.div_ceil(slices.len().max(1));
-                for slice in &slices {
-                    assert!(
-                        weight(planes, slice) <= ideal + planes,
-                        "planes {planes}, lanes {lanes}, slice {slice:?}"
-                    );
-                }
             }
         }
     }
@@ -473,6 +440,22 @@ mod tests {
             |job, _report| {
                 assert!(job != 1, "job failed");
                 Some(job)
+            },
+            &mut |_| true,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "job failed")]
+    fn a_panic_in_one_lane_stops_the_others() {
+        // The other lanes run until their report says stop; without the panic stopping
+        // them this test never ends.
+        let _ = run_lanes(
+            vec![0_usize, 1, 2],
+            |job, report| {
+                assert!(job != 0, "job failed");
+                while report(PlanProgress::Pareto) {}
+                None::<usize>
             },
             &mut |_| true,
         );

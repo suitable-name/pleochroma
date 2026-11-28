@@ -519,7 +519,7 @@ impl ControlState {
             id,
             token: issued.token,
             link,
-            expires_at,
+            expires_at: expires_unix,
         })
     }
 
@@ -1005,7 +1005,7 @@ fn find_entry(path: &Path, hex: &str) -> Option<String> {
 mod tests {
     use super::{
         ClaimEvent, ControlParts, ControlState, EnrollRegistry, EnrollTokenId, PUMP_INTERVAL,
-        TokenRecord, clean_device_name, find_entry, fit_link_name, link_addresses,
+        TokenRecord, clean_device_name, find_entry, fit_link_name, link_addresses, unix_seconds,
     };
     use crate::pki;
     use pleochroma_net::{
@@ -1087,7 +1087,7 @@ mod tests {
         let issued = control
             .issue(PeerRole::Viewer, "Attic", Some(serve), Some(enroll))
             .unwrap();
-        assert!(issued.expires_at > std::time::SystemTime::now());
+        assert!(issued.expires_at > unix_seconds(std::time::SystemTime::now()));
         let debug = format!("{issued:?}");
         assert!(!debug.contains(&issued.token), "{debug}");
         assert!(!debug.contains(&issued.link), "{debug}");
@@ -1198,7 +1198,10 @@ mod tests {
                 events.try_recv().unwrap(),
                 CoordinatorEvent::TokenCancelled { id: issued.id }
             );
-            assert!(control.pending_tokens().is_empty());
+            assert_eq!(
+                control.pending_tokens(),
+                [] as [pleochroma_net::admin::status::PendingToken; 0]
+            );
         }
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1258,7 +1261,7 @@ mod tests {
         );
         let only_virtual = [lan([172, 17, 0, 1], false, true)];
         assert_eq!(link_addresses(any, &only_virtual).len(), 1);
-        assert!(link_addresses(any, &[]).is_empty());
+        assert_eq!(link_addresses(any, &[]), [] as [SocketAddr; 0]);
 
         let many: Vec<LanAddress> = (1..=5).map(|n| lan([10, 0, 0, n], false, false)).collect();
         assert_eq!(link_addresses(any, &many).len(), 3);
@@ -1266,7 +1269,7 @@ mod tests {
         let specific: SocketAddr = "192.168.1.9:7878".parse().unwrap();
         assert_eq!(link_addresses(specific, &list), vec![specific]);
         let v6: SocketAddr = "[::1]:7878".parse().unwrap();
-        assert!(link_addresses(v6, &list).is_empty());
+        assert_eq!(link_addresses(v6, &list), [] as [SocketAddr; 0]);
         let v6_any: SocketAddr = "[::]:7878".parse().unwrap();
         assert_eq!(link_addresses(v6_any, &list).len(), 2);
     }
@@ -1432,7 +1435,10 @@ mod tests {
         let control = state(Some(dir.clone()), Vec::new(), false);
         let serve: SocketAddr = "127.0.0.1:7890".parse().unwrap();
         let enroll: SocketAddr = "127.0.0.1:7891".parse().unwrap();
-        assert!(control.pending_tokens().is_empty());
+        assert_eq!(
+            control.pending_tokens(),
+            [] as [pleochroma_net::admin::status::PendingToken; 0]
+        );
 
         let issued = control
             .issue(PeerRole::Viewer, "Attic", Some(serve), Some(enroll))
@@ -1447,7 +1453,10 @@ mod tests {
         assert!(!text.contains(&issued.token), "{text}");
 
         control.cancel(issued.id);
-        assert!(control.pending_tokens().is_empty());
+        assert_eq!(
+            control.pending_tokens(),
+            [] as [pleochroma_net::admin::status::PendingToken; 0]
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

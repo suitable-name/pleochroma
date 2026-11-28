@@ -5,7 +5,7 @@ use std::fmt;
 use super::{ColorVariant, VariantProvenance};
 use crate::{
     optics::{
-        absorption::{AbsorptionBand, AbsorptionTensor},
+        absorption::{AbsorptionBand, AbsorptionTensor, BandShape},
         materials::{GemMaterial, OpticalCharacter},
     },
     renderer::buffers::MAX_ABSORPTION_BANDS,
@@ -15,6 +15,12 @@ use crate::{
 ///
 /// The constant is the GPU layout's own (`renderer::buffers`), so it cannot drift from the buffer.
 pub const MAX_VARIANT_BANDS: usize = MAX_ABSORPTION_BANDS;
+
+/// Shortest band centre (nm) a checked variant may carry.
+pub const MIN_BAND_CENTRE_NM: f32 = 250.0;
+
+/// Longest band centre (nm) a checked variant may carry.
+pub const MAX_BAND_CENTRE_NM: f32 = 1300.0;
 
 /// The absorption rank of a material or a tensor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +41,11 @@ pub enum VariantProblem {
     /// A peak is negative, a centre or width is not above zero, or the reference path is not
     /// above zero.
     Negative,
+    /// A band centre lies outside [`MIN_BAND_CENTRE_NM`] to [`MAX_BAND_CENTRE_NM`].
+    CentreOutOfRange,
+    /// A band is wider than its own centre allows: its sigma is not below the energy of its
+    /// centre (energy bands, in cm^-1) or not below the centre wavelength (wavelength bands).
+    WidthTooLarge,
     /// A ray carries more bands than the GPU holds ([`MAX_VARIANT_BANDS`]).
     TooManyBands {
         /// Which band set: `"o_ray"`, `"e_ray"` or `"beta_ray"`.
@@ -61,6 +72,11 @@ impl fmt::Display for VariantProblem {
             Self::Negative => {
                 f.write_str("a peak is negative, or a centre, width or path is not above zero")
             }
+            Self::CentreOutOfRange => write!(
+                f,
+                "a band centre lies outside {MIN_BAND_CENTRE_NM} to {MAX_BAND_CENTRE_NM} nm"
+            ),
+            Self::WidthTooLarge => f.write_str("a band is wider than the energy of its own centre"),
             Self::TooManyBands { ray, count } => write!(
                 f,
                 "the {ray} has {count} bands, at most {MAX_VARIANT_BANDS} are allowed"
@@ -141,6 +157,23 @@ fn named_sets(tensor: &AbsorptionTensor) -> Vec<(&'static str, &[AbsorptionBand]
     sets
 }
 
+/// Checks one band against the centre range and the width limit (see
+/// [`VariantProblem::CentreOutOfRange`] and [`VariantProblem::WidthTooLarge`]). The band's
+/// numbers must already be finite and above zero.
+pub(super) fn check_band_bounds(band: &AbsorptionBand) -> Result<(), VariantProblem> {
+    if !(MIN_BAND_CENTRE_NM..=MAX_BAND_CENTRE_NM).contains(&band.center_nm) {
+        return Err(VariantProblem::CentreOutOfRange);
+    }
+    let limit = match band.shape {
+        BandShape::GaussianEnergy => 1.0e7 / band.center_nm,
+        BandShape::GaussianWavelength => band.center_nm,
+    };
+    if band.width_nm >= limit {
+        return Err(VariantProblem::WidthTooLarge);
+    }
+    Ok(())
+}
+
 /// Checks the numbers and the band counts of a tensor (everything but the rank).
 fn validate_tensor(tensor: &AbsorptionTensor) -> Result<(), VariantProblem> {
     let sets = named_sets(tensor);
@@ -182,9 +215,19 @@ impl ColorVariant {
     /// # Errors
     ///
     /// The first [`VariantProblem`] found, in the order `NonFinite`, `Negative`, `TooManyBands`,
-    /// `Empty`, `RankMismatch`.
+    /// `Empty`, `CentreOutOfRange`, `WidthTooLarge`, `RankMismatch`.
+    ///
+    /// The band bounds (centre within [`MIN_BAND_CENTRE_NM`] to [`MAX_BAND_CENTRE_NM`], sigma
+    /// below the energy of the centre) apply to a [`VariantProvenance::User`] variant. A built-in
+    /// entry is held to them when its data file is parsed, where a band marked `stand_in` is
+    /// exempt; the Material Default is the material's own tensor.
     pub fn validate_for(&self, host: &GemMaterial) -> Result<(), VariantProblem> {
         validate_tensor(&self.absorption)?;
+        if matches!(self.provenance, VariantProvenance::User) {
+            for (_, bands) in named_sets(&self.absorption) {
+                bands.iter().try_for_each(check_band_bounds)?;
+            }
+        }
         if !self.reference_path_mm.is_finite() {
             return Err(VariantProblem::NonFinite);
         }

@@ -4,12 +4,14 @@
 //! Kept apart from the rest of the `gui` module to keep that module smaller.
 
 use crate::{
-    LibraryModel, MainWindow, PerformanceFilterRow, ViewportModel,
+    LibraryModel, MainWindow, PerformanceFilterRow, SolidPreviewModel, ViewportModel,
     bridge::{library::source::LibrarySource, render_thread::RenderContext},
     gui::{
         external_links::open_external_url,
         library::{
-            detail::{export_diagram_file_via_source, load_diagram_detail_via_source},
+            detail::{
+                export_diagram_file_via_source, load_diagram_detail_via_source, shows_solid_layer,
+            },
             read_access::with_read_db,
             search::{
                 bump_search_seq, cancel_pending_searches, is_current_search, refresh_diagram_list,
@@ -17,7 +19,7 @@ use crate::{
             },
             tutorial_state::{NarrowingMemory, library_is_narrowed, search_event},
         },
-        render::camera_lighting::resubmit_live_solid,
+        render::camera_lighting::resubmit_at_current_pose,
         show_toast,
         solid_preview::preview_state::SolidPreviewState,
         tutorial_events::raise,
@@ -25,10 +27,11 @@ use crate::{
 };
 use pleochroma_editor::guide::viewing_events as events;
 use pleochroma_vault::{db::sqlite::Database, model::filter::AttributeRanges};
-use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::{
     rc::Rc,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tracing::warn;
 
@@ -218,7 +221,7 @@ pub fn fetch_attribute_ranges(db: &Arc<Mutex<Database>>) -> Option<AttributeRang
 /// A catalogue range bound (stored as `f64`) as the `f32` a Slint slider property takes.
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "Slint slider properties are f32; catalogue bounds are small values in the normal float range"
+    reason = "Slint slider properties are f32; catalog bounds are small values in the normal float range"
 )]
 const fn to_f32(value: f64) -> f32 {
     value as f32
@@ -535,6 +538,55 @@ pub(in crate::gui) fn setup_performance_filter_callbacks(ui: &MainWindow) {
         });
 }
 
+/// How long a selection must rest before the design opens for editing, so stepping through the
+/// list with the arrow keys does not open every row.
+const SELECTION_REST: Duration = Duration::from_millis(250);
+
+thread_local! {
+    /// The one timer of that rest: every selection restarts it.
+    static SELECTION_REST_TIMER: Timer = Timer::default();
+}
+
+/// Opens the design of library row `entry_id` for editing once the selection has rested.
+///
+/// A new selection restarts the rest. When the rest ends and the row is still the selected one, the
+/// editor decides whether the design can be opened without losing anything
+/// (`gui::editor::open_selection_if_safe`; the row the editor's design came from is never covered
+/// or reloaded); an explicit load drops a pending rest ([`cancel_open_for_editing`]). The place and
+/// the open tab never change. The sentence
+/// about a design that could not be opened (`ViewportModel.view_only_reason` 3) belongs to the
+/// row before this one, so it goes with the new selection.
+pub(in crate::gui::library) fn schedule_open_for_editing(ui: &MainWindow, entry_id: i32) {
+    let viewport = ui.global::<ViewportModel>();
+    if viewport.get_view_only_reason() == VIEW_ONLY_CANNOT_OPEN {
+        viewport.set_view_only_reason(0);
+        viewport.set_view_only_text(SharedString::new());
+    }
+    let ui_weak = ui.as_weak();
+    SELECTION_REST_TIMER.with(|timer| {
+        timer.start(TimerMode::SingleShot, SELECTION_REST, move || {
+            if let Some(ui) = ui_weak.upgrade()
+                && ui.global::<LibraryModel>().get_selected_entry_id() == entry_id
+            {
+                crate::gui::editor::open_selection_if_safe(&ui);
+            }
+        });
+    });
+}
+
+/// Drops a selection that has not rested yet: nothing opens for it ([`schedule_open_for_editing`]).
+///
+/// The editor calls it when an explicit load starts (Load Selected, the Rough Planner's "Open in
+/// Editor") and when a design the cutter asked for lands (New Design, Open, the restore prompt:
+/// `editor::landing::design_landed`), so the row selected just before is not judged against the
+/// design that load brings. A selection made afterwards schedules its own rest again.
+pub(in crate::gui) fn cancel_open_for_editing() {
+    SELECTION_REST_TIMER.with(Timer::stop);
+}
+
+/// `ViewportModel.view_only_reason` for a design the loader could not open.
+const VIEW_ONLY_CANNOT_OPEN: i32 = 3;
+
 /// Wires the diagram-selection, open-URL and file-export callbacks.
 ///
 /// Selection and export dispatch on `source`, so a design picked from a remote library is
@@ -566,16 +618,24 @@ pub(in crate::gui) fn setup_diagram_selection_and_export_callbacks(
                 );
                 // A tutorial step may wait for a design to be selected.
                 raise(&ui, events::LIBRARY_DESIGN_SELECTED);
-                // Live Render tab in Solid mode: redraw now, so the previous design does not
-                // stay on screen. The planes resolve asynchronously and redraw again when they
-                // land. Harmless if superseded: the solid preview keeps only the last request.
-                if ui.get_render_view_tab() == 0
-                    && ui.global::<ViewportModel>().get_live_view_mode() == 0
-                {
+                // The solid layer shown: redraw now, so the previous design does not stay on
+                // screen. The planes resolve asynchronously and redraw again when they land.
+                // Harmless if superseded: the solid preview keeps only the last request.
+                if shows_solid_layer(ui.global::<SolidPreviewModel>().get_view_mode()) {
                     let ctx = render_ctx_select
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    resubmit_live_solid(&ui, &ctx, &preview_state_select);
+                    resubmit_at_current_pose(&ui, &ctx, &preview_state_select);
+                }
+                // A remote row's selection lands with its reply, which schedules its own open
+                // (see `schedule_open_for_editing`'s caller in `detail::remote_load`).
+                let is_local = source_select
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .worker()
+                    .is_none();
+                if is_local {
+                    schedule_open_for_editing(&ui, id);
                 }
             }
         });

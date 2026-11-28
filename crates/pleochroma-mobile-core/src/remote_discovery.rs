@@ -14,7 +14,7 @@
 //! fixed certificate name, so a new address still verifies.
 
 use crate::settings::RemoteSettings;
-use pleochroma_net::discovery::txt;
+use pleochroma_net::{discovery::txt, netinfo};
 use std::net::{IpAddr, SocketAddr};
 
 /// How many addresses are kept, as in a pairing link.
@@ -46,7 +46,8 @@ pub struct Moved {
 ///
 /// `version` and `ca` are the TXT values, `addresses` is a comma-separated list of `ip:port`
 /// texts. `None` when the TXT record is malformed or no usable address is left: an address
-/// must be IPv4 with a port, and not loopback, unspecified, multicast or broadcast.
+/// must be IPv4 with a port, and a LAN address by [`netinfo::usable`] (not loopback,
+/// link-local, unspecified, multicast or broadcast).
 #[must_use]
 pub fn read_announcement(
     name: &str,
@@ -67,12 +68,7 @@ pub fn read_announcement(
         let IpAddr::V4(ip) = address.ip() else {
             continue;
         };
-        if address.port() == 0
-            || ip.is_loopback()
-            || ip.is_unspecified()
-            || ip.is_multicast()
-            || ip.is_broadcast()
-        {
+        if address.port() == 0 || !netinfo::usable(ip) {
             continue;
         }
         let text = address.to_string();
@@ -189,7 +185,7 @@ mod tests {
     fn unusable_addresses_are_dropped() {
         let found = announced(
             1,
-            "127.0.0.1:7879,0.0.0.0:7879,224.0.0.1:7879,192.168.1.20:0,[fe80::1]:7879,nonsense,192.168.1.20:7879,192.168.1.20:7879",
+            "127.0.0.1:7879,0.0.0.0:7879,224.0.0.1:7879,169.254.3.4:7879,192.168.1.20:0,[fe80::1]:7879,nonsense,192.168.1.20:7879,192.168.1.20:7879",
         )
         .expect("one address is left");
         assert_eq!(found.addresses, ["192.168.1.20:7879"]);

@@ -44,6 +44,7 @@ fn solve_real(job: &SolveJob) -> Option<SolveResult> {
         job.reference_path_mm,
         &job.locked,
         &job.cancel,
+        job.fermi,
     )
 }
 
@@ -119,6 +120,7 @@ mod tests {
             target_lab: [50.0, 0.0, 0.0],
             reference_path_mm: 5.0,
             locked: Vec::new(),
+            fermi: None,
             cancel: Arc::new(AtomicBool::new(false)),
         }
     }

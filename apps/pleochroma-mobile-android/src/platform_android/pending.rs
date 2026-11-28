@@ -93,12 +93,13 @@ pub(super) fn push_file(id: u64, file: PickedFile) {
         lock(&INCOMING).staged.push(file);
         return;
     }
-    match lock(&TABLE).get_mut(&id) {
-        Some(Pending::Documents { files, .. }) => files.push(file),
-        _ => tracing::warn!(
+    if let Some(Pending::Documents { files, .. }) = lock(&TABLE).get_mut(&id) {
+        files.push(file);
+    } else {
+        tracing::warn!(
             id,
             "a picked file arrived for a request that is not waiting"
-        ),
+        );
     }
 }
 
@@ -182,13 +183,12 @@ fn finish_incoming(error: Option<String>) {
         if batch.is_empty() {
             return;
         }
-        match incoming.handler.clone() {
-            Some(handler) => (handler, batch),
-            None => {
-                incoming.backlog.extend(batch);
-                return;
-            }
-        }
+        let Some(handler) = incoming.handler.clone() else {
+            incoming.backlog.extend(batch);
+            return;
+        };
+        drop(incoming);
+        (handler, batch)
     };
     handler(batch);
 }

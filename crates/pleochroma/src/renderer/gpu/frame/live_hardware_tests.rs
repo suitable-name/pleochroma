@@ -85,7 +85,7 @@ fn run_pass(
 }
 
 /// A live pass cut into many small chunks and resumed one chunk per turn equals the same pass
-/// in big chunks: chunk boundaries and turn boundaries change nothing.
+/// in big chunks, bit for bit: chunk boundaries and turn boundaries change nothing.
 #[test]
 fn a_live_pass_in_many_chunks_and_turns_equals_one_in_big_chunks() {
     let name = "a_live_pass_in_many_chunks_and_turns_equals_one_in_big_chunks";
@@ -107,8 +107,9 @@ fn a_live_pass_in_many_chunks_and_turns_equals_one_in_big_chunks() {
     ] {
         let diff = compare_frames(a, b, pass.1);
         println!("{label}: {diff:?}");
-        assert!(
-            diff.tol_passed(a.len()),
+        // One kernel over the same tuples: chunk and turn boundaries move no bit.
+        assert_eq!(
+            diff.differing_pixels, 0,
             "{label} changed with the chunking: {diff:?}"
         );
     }

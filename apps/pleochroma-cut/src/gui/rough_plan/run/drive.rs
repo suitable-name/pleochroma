@@ -16,17 +16,18 @@ use super::{
 use pleochroma_cut_core::rough_plan::{
     CandidateDesign, CutOrder, FINAL_LAYOUTS, LayoutGroup, PLAIN_SINGLE_FITS, PlanInput, PlanPath,
     PlanProgress, PlanSettings, REFINE_TOP, RoughBlock, RoughLayout, SHAPED_SINGLE_FITS,
-    SHAPED_SINGLE_LAYOUTS, best_layout, build_piece_table_lanes, choose_grid, final_ranking_within,
-    finish_plan_lanes, flatten_groups, merge_and_rank_within, own_pool, pareto_front,
-    partial_ranking_within, plan_alternatives_lanes, plan_design_cap, plan_rough_for_order,
-    rank_indices_within,
+    SHAPED_SINGLE_LAYOUTS, SINGLE_DESIGN_DPS, best_layout_valued, build_piece_table_lanes,
+    choose_grid, final_ranking_valued, finish_plan_lanes, flatten_groups, merge_and_rank_valued,
+    own_pool, pareto_front, partial_ranking_valued, plan_alternatives_lanes, plan_design_cap,
+    plan_design_cap_branch, plan_rough_for_order, plan_single_designs, rank_indices_valued,
     shaped::{
         ShapedAltParams, ShapedCtx, ShapedGrid, grid_poll_events, plan_shaped_alternatives,
-        plan_shaped_design_cap, plan_shaped_for_order, refine_shaped_capped,
-        shaped_uniform_layouts,
+        plan_shaped_design_cap, plan_shaped_design_cap_branch, plan_shaped_for_order,
+        plan_shaped_single_designs, refine_shaped_capped_cancellable, shaped_uniform_layouts,
     },
     single_fit_layouts, uniform_layouts_lanes, uniform_pool,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// DP ticks the plain planner reports per cell of the first cut axis and order.
 const PLAIN_TICKS_PER_CELL: usize = 1;
@@ -137,10 +138,11 @@ fn plan_plain_block(
         PLAIN_SINGLE_FITS,
         rough.volume_mm3(),
     ));
-    Some(merge_and_rank_within(
+    Some(merge_and_rank_valued(
         layouts,
         FINAL_LAYOUTS,
         settings.caps(),
+        input.designs,
     ))
 }
 
@@ -170,21 +172,33 @@ fn plan_block_layouts(
         plan_rough_for_order(&grid, &table, &front, order, on)
     })?;
     note_found(progress, &mixed);
-    let (capped, alternatives) = match best_layout(&mixed) {
-        Some(best) => (
-            plan_design_cap(
-                &grid,
-                designs,
-                best,
-                settings.max_designs_usize(),
-                lanes,
-                &mut on_progress,
-            )?,
+    let (capped, alternatives, singles) = match best_layout_valued(&mixed, designs) {
+        Some(best) => {
+            let max_designs = settings.max_designs_usize();
+            let mut capped =
+                plan_design_cap(&grid, designs, best, max_designs, lanes, &mut on_progress)?;
             // The FULL candidate list, not the front: a design dominated only by a removed
             // one may be needed once that one is gone.
-            plan_alternatives_lanes(&grid, designs, best, lanes, &mut on_progress)?,
-        ),
-        None => (Vec::new(), Vec::new()),
+            let alternatives =
+                plan_alternatives_lanes(&grid, designs, best, lanes, &mut on_progress)?;
+            // With a cap of one design the best designs are also solved alone; a larger cap
+            // branches the chain on the second least contributing design.
+            let singles = if max_designs == 1 {
+                plan_single_designs(&grid, designs, SINGLE_DESIGN_DPS, lanes, &mut on_progress)?
+            } else {
+                capped.extend(plan_design_cap_branch(
+                    &grid,
+                    designs,
+                    best,
+                    max_designs,
+                    lanes,
+                    &mut on_progress,
+                )?);
+                Vec::new()
+            };
+            (capped, alternatives, singles)
+        }
+        None => (Vec::new(), Vec::new(), Vec::new()),
     };
 
     let mut groups = vec![LayoutGroup {
@@ -193,6 +207,7 @@ fn plan_block_layouts(
     }];
     groups.extend(capped);
     groups.extend(alternatives);
+    groups.extend(singles);
     if !on_progress(PlanProgress::Uniform { done: 0, total: 1 }) {
         return None;
     }
@@ -226,7 +241,7 @@ fn plan_shaped(
     let settings = input.settings;
     let caps = settings.caps();
     let partial = |groups: &[LayoutGroup], extra: Vec<RoughLayout>| {
-        partial_ranking_within(groups, extra, caps)
+        partial_ranking_valued(groups, extra, caps, designs)
     };
     let inset = settings.skin_mm + settings.allowance_mm;
     let (Ok(ctx), Ok(coarse_region)) = (
@@ -285,8 +300,19 @@ fn plan_shaped(
     });
 
     let (flat, group_of) = flatten_groups(&groups);
-    let ranked = rank_indices_within(&flat, REFINE_TOP, caps);
-    let Some(mut refined) = refine_parallel(ranked.len(), lanes, progress, |slot| {
+    let ranked = rank_indices_valued(&flat, REFINE_TOP, caps, designs);
+    // A refinement asks `should_stop` before every boundary, so a cancel or the time limit
+    // ends it inside one layout and not only between layouts. A layout refined that way is
+    // incomplete, so one stop discards the whole refinement.
+    let interrupted = AtomicBool::new(false);
+    let should_stop = || {
+        let stop = progress.should_stop();
+        if stop {
+            interrupted.store(true, Ordering::Relaxed);
+        }
+        stop
+    };
+    let refined = refine_parallel(ranked.len(), lanes, progress, |slot| {
         let index = ranked[slot];
         let group = &groups[group_of[index]];
         let pool = if group.pool.is_empty() {
@@ -294,12 +320,13 @@ fn plan_shaped(
         } else {
             group.pool.clone()
         };
-        refine_shaped_capped(&ctx, flat[index], &pool, designs, settings)
-    }) else {
+        refine_shaped_capped_cancellable(&ctx, flat[index], &pool, designs, settings, &should_stop)
+    });
+    let Some(mut refined) = refined.filter(|_| !interrupted.load(Ordering::Relaxed)) else {
         return stopped_layouts(progress, || partial(&groups, single_layouts()));
     };
     refined.extend(single_layouts());
-    Some(final_ranking_within(refined, &flat, &ranked, caps))
+    Some(final_ranking_valued(refined, &flat, &ranked, caps, designs))
 }
 
 /// What a stage that returned `None` means: the time limit stopped the plan (the layouts
@@ -324,6 +351,12 @@ fn shaped_dp_groups(
     let settings = input.settings;
     let mut on_progress = |event: PlanProgress| progress.event(event);
     let grid = ctx.choose_grid(settings);
+    if grid.resolution_capped {
+        tracing::info!(
+            "Rough planner: the shaped grid {:?} has fewer cells than the rough's size asks for; the DP cuts at multiples of the cell and only the refinement moves a cut off the grid",
+            grid.cells
+        );
+    }
     progress.note(Note::Grid(shaped_grid_events(&grid)));
     progress.note(Note::Dp(
         dp_ticks(grid.cells, SHAPED_TICKS_PER_CELL) * dp_passes(settings),
@@ -344,10 +377,12 @@ fn shaped_dp_groups(
     })?;
     note_found(progress, &mixed);
     let mut extra = Vec::new();
-    if let Some(best) = best_layout(&mixed) {
+    if let Some(best) = best_layout_valued(&mixed, input.designs) {
+        // The alternatives and the design cap reuse the classes of the clipped table only.
+        let classes = clipped.into_classes();
         let params = ShapedAltParams {
             grid: &grid,
-            table: &clipped,
+            classes: &classes,
             ctx,
             all_designs: input.designs,
             best,
@@ -360,9 +395,25 @@ fn shaped_dp_groups(
             None if progress.time_stopped() => {}
             None => return None,
         }
+        // A cap above one branches the chain on the second least contributing design.
+        if settings.max_designs_usize() != 1 && !progress.time_stopped() {
+            match plan_shaped_design_cap_branch(&params, &mut on_progress) {
+                Some(branch) => extra.extend(branch),
+                None if progress.time_stopped() => {}
+                None => return None,
+            }
+        }
         if !progress.time_stopped() {
             match plan_shaped_alternatives(&params, &mut on_progress) {
                 Some(alternatives) => extra.extend(alternatives),
+                None if progress.time_stopped() => {}
+                None => return None,
+            }
+        }
+        // With a cap of one design the best designs are also solved alone.
+        if settings.max_designs_usize() == 1 && !progress.time_stopped() {
+            match plan_shaped_single_designs(&params, SINGLE_DESIGN_DPS, &mut on_progress) {
+                Some(singles) => extra.extend(singles),
                 None if progress.time_stopped() => {}
                 None => return None,
             }

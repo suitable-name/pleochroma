@@ -103,8 +103,13 @@ pub fn sort_material_names(names: &mut [String]) {
 }
 
 /// Every built-in material name (the catalogue's own set), alphabetical.
+///
+/// Read from the cached built-in table, so a list of names builds no catalogue entries.
 fn built_in_names_alphabetical() -> Vec<String> {
-    let mut names = pleochroma_cut_core::MaterialCatalogue::build(&[]).names();
+    let mut names: Vec<String> = GemMaterial::built_in()
+        .iter()
+        .map(|gem| gem.name.clone())
+        .collect();
     sort_material_names(&mut names);
     names
 }
@@ -220,7 +225,7 @@ pub fn ri_source_text(material: &MaterialSelection, custom: &[GemMaterial]) -> S
     }
     if let Some(name) = material.name.as_deref() {
         if custom.iter().any(|gem| gem.name.eq_ignore_ascii_case(name)) {
-            return format!("custom catalogue material '{name}'");
+            return format!("custom catalog material '{name}'");
         }
         if pleochroma_cut_core::built_in_refractive_index(name).is_some() {
             return format!("built-in material '{name}'");
@@ -577,9 +582,8 @@ pub fn gear_remap_preview(
         })
         .is_err()
     {
-        // `RemapIndices` names no tier index, so `apply_edit` cannot fail for it.
-        // Defensive only: an empty preview reads as "nothing to remap" rather than
-        // panicking on a future change to that contract.
+        // `apply_edit` refuses a `from_gear` other than the design's and a `to_gear` of zero.
+        // An empty preview reads as "nothing to remap" for either.
         return Vec::new();
     }
 

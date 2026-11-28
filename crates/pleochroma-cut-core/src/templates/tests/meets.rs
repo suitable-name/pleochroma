@@ -4,6 +4,7 @@
 use super::*;
 use crate::{
     CutMeet, CutMeetAnchor,
+    design::MeetPlace,
     proportions_windows::{MaterialClass, Metric, ShapeClass, Verdict, verdict_for},
 };
 use pleochroma::geometry::meet_solver::SolvedTier;
@@ -104,15 +105,15 @@ fn the_round_brilliants_reach_a_point_at_every_tier() {
             "{:?}: tiers with no meet point (tier, miss): {floating:?}",
             spec.name
         );
-        // The first tier is an anchor: nothing to meet yet, or cut to the centerpoint.
-        assert!(
-            matches!(
-                meets.tiers[0],
-                CutMeet::Anchor(CutMeetAnchor::NothingToMeet | CutMeetAnchor::CutToCenterpoint)
-            ),
-            "{:?}: {:?}",
-            spec.name,
-            meets.tiers[0]
+        // The first tier has no stone to meet. It is not cut to the centerpoint either: the
+        // culet is a pin-prick above the point where the pavilion mains meet, so in the finished
+        // stone the mains' facets do not share one corner on the axis, and the culet is what
+        // meets that point (`Meet P1 at centerpoint`).
+        assert_eq!(
+            meets.tiers[0],
+            CutMeet::Anchor(CutMeetAnchor::NothingToMeet),
+            "{:?}",
+            spec.name
         );
         let expected = [
             CutMeet::Anchor(CutMeetAnchor::SetStoneSize),
@@ -131,7 +132,9 @@ fn the_round_brilliants_reach_a_point_at_every_tier() {
 #[test]
 fn the_round_brilliants_sheet_names_a_meet_for_every_tier() {
     let (design, solved) = solved_on_its_rough(&TEMPLATES[0]);
-    let sheet = design.cutting_sheet(&solved);
+    let sheet = design
+        .try_cutting_sheet(&solved)
+        .expect("the solve has one entry per tier");
     let rows: Vec<(&str, &str)> = sheet
         .rows
         .iter()
@@ -139,16 +142,15 @@ fn the_round_brilliants_sheet_names_a_meet_for_every_tier() {
         .collect();
     let (first, rest) = rows.split_first().expect("eight rows");
     assert_eq!(first.0, "P1");
-    assert!(
-        ["Set to mast depth 0.6700", "Cut to centerpoint."].contains(&first.1),
-        "{first:?}"
-    );
+    // Nothing to meet at the first tier, and the template has no girdle diameter, so the sheet
+    // prints the mast.
+    assert_eq!(first.1, "Set to mast depth 0.6700", "{first:?}");
     assert_eq!(
         rest,
         [
             ("G1", "Set stone size."),
-            ("P2", "Meet P1, G1"),
-            ("Culet", "Meet P1"),
+            ("P2", "Cut to level girdle."),
+            ("Culet", "Meet P1 at centerpoint"),
             ("C1", "Set girdle width."),
             ("C2", "Meet G1, C1"),
             ("C3", "Meet C1, C2"),
@@ -245,7 +247,8 @@ fn the_teaching_designs_are_anchored_at_every_tier() {
             .cut_meets(&solved)
             .unwrap_or_else(|| panic!("{name:?}: the stone closes"));
         let sheet = design
-            .cutting_sheet(&solved)
+            .try_cutting_sheet(&solved)
+            .expect("the solve has one entry per tier")
             .rows
             .into_iter()
             .map(|row| (row.code, row.meet_instruction))
@@ -491,10 +494,12 @@ fn the_princess_meets_a_point_at_every_tier() {
     );
 }
 
-/// What the cutting sheet prints for `meet`, the tier codes being `codes`: an anchor's sentence,
+/// What the cutting sheet prints for `meet`, the tier codes being `codes` and `place` where the
+/// meet's points lie ([`crate::design::CutMeets::place`]): an anchor's sentence, "Meet <codes> at
+/// centerpoint" for a meet on the axis, "Cut to level girdle." for a tier cut to the girdle line,
 /// or "Meet" and the codes of the tiers met. `None` for a tier cut to its depth (the text holds
 /// the mast).
-fn sheet_text(meet: &CutMeet, codes: &[String]) -> Option<String> {
+fn sheet_text(meet: &CutMeet, place: MeetPlace, codes: &[String]) -> Option<String> {
     match meet {
         CutMeet::Anchor(CutMeetAnchor::SetStoneSize) => Some("Set stone size.".to_string()),
         CutMeet::Anchor(CutMeetAnchor::CutToCenterpoint) => Some("Cut to centerpoint.".to_string()),
@@ -504,7 +509,11 @@ fn sheet_text(meet: &CutMeet, codes: &[String]) -> Option<String> {
         CutMeet::Anchor(CutMeetAnchor::NothingToMeet) | CutMeet::Floats { .. } => None,
         CutMeet::Meets(tiers) => {
             let named: Vec<&str> = tiers.iter().map(|&tier| codes[tier].as_str()).collect();
-            Some(format!("Meet {}", named.join(", ")))
+            Some(match place {
+                MeetPlace::Centerpoint => format!("Meet {} at centerpoint", named.join(", ")),
+                MeetPlace::GirdleLine => "Cut to level girdle.".to_string(),
+                MeetPlace::Other => format!("Meet {}", named.join(", ")),
+            })
         }
     }
 }
@@ -523,11 +532,13 @@ fn every_template_sheet_prints_the_meet_of_every_tier() {
             .into_iter()
             .map(|label| label.code)
             .collect();
-        let sheet = design.cutting_sheet(&solved);
+        let sheet = design
+            .try_cutting_sheet(&solved)
+            .expect("the solve has one entry per tier");
         assert_eq!(sheet.rows.len(), design.tiers.len(), "{:?}", spec.name);
         for (tier, row) in sheet.rows.iter().enumerate() {
             assert_eq!(row.code, codes[tier], "{:?} row {tier}", spec.name);
-            match sheet_text(&meets.tiers[tier], &codes) {
+            match sheet_text(&meets.tiers[tier], meets.place[tier], &codes) {
                 Some(text) => {
                     assert_eq!(row.meet_instruction, text, "{:?} {}", spec.name, row.code);
                 }
@@ -568,17 +579,18 @@ fn the_emerald_keeps_every_meet_on_every_gear_it_offers() {
     }
 }
 
-/// The oval's, the cushion's and the princess's break facets sit one tooth off a main, so a
-/// remap to another gear turns them (and the tiers that meet them) off their points: the stones
-/// keep every facet (`every_allowed_gear_keeps_the_stone_intact`), but they are not meet-point
-/// designs there. Every floating tier misses its nearest point by no more than the default snap
-/// reach ([`crate::DEFAULT_SNAP_MAX_MOVE_FRACTION`] of the stone's size).
+/// The oval's, the cushion's, the princess's and the three round brilliants' break facets sit one
+/// tooth off a main, so a remap to another gear turns them (and the tiers that meet them) off
+/// their points: the stones keep every facet (`every_allowed_gear_keeps_the_stone_intact`), but
+/// they are not meet-point designs there. Every floating tier misses its nearest point by no more
+/// than the default snap reach ([`crate::DEFAULT_SNAP_MAX_MOVE_FRACTION`] of the stone's size).
+/// The teaching designs are anchored at every tier and are not part of this.
 #[test]
 fn the_other_shapes_float_off_their_points_on_other_gears_within_snap_reach() {
-    for spec in TEMPLATES
-        .iter()
-        .filter(|spec| is_strict(spec) && !EXACT_ON_EVERY_GEAR.contains(&spec.name))
-    {
+    for spec in TEMPLATES.iter().filter(|spec| {
+        (is_strict(spec) || ROUND_BRILLIANTS.contains(&spec.name))
+            && !EXACT_ON_EVERY_GEAR.contains(&spec.name)
+    }) {
         for gear in spec
             .allowed_gears_among(&DIALOG_GEARS)
             .into_iter()

@@ -170,6 +170,10 @@ pub fn parse_seed(text: &str) -> Result<u64, String> {
 
 /// The Optimize tab's state when "Optimize" is clicked, as plain values.
 #[derive(Debug, Clone, Copy)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the check boxes are independent facts of the Optimize tab's state, read as plain values"
+)]
 pub struct RunForm<'a> {
     /// The combo box position: a preset, or [`CUSTOM_PRESET_INDEX`].
     pub preset_index: usize,
@@ -188,6 +192,8 @@ pub struct RunForm<'a> {
     pub vary_anchored: bool,
     /// "Keep the girdle": reject a candidate that thins the girdle below half.
     pub keep_girdle: bool,
+    /// "Keep the Design's Look": fine-tune angles only (keep-look mode).
+    pub keep_look: bool,
     /// The budget box.
     pub budget_text: &'a str,
     /// "Starts": how many starting arrangements to try, clamped to 1..=[`MAX_STARTS`].
@@ -269,10 +275,12 @@ pub fn build_run_plan(
         min_girdle_thinnest_fraction: None,
         keep_candidates: form.candidates.clamp(1, MAX_CANDIDATES),
         candidate_separation_deg: Some(CANDIDATE_SEPARATION_DEG),
-        // The Optimize tab has no "keep the look" choice: it ranks by the objective alone.
+        // The design's look is kept by the keep-look gates (`with_look_mode`), not by a score
+        // penalty.
         shape_target: None,
         ..OptimizeOptions::default()
-    };
+    }
+    .with_look_mode(form.keep_look);
     Ok(RunPlan {
         config,
         options,
@@ -421,7 +429,7 @@ pub fn estimate_run_seconds(
         (evaluations, 1)
     };
     let per_evaluation_ms = measured_ms_per_evaluation
-        .unwrap_or_else(|| SMALL_DESIGN_EVALUATION_MS * scale * scale / lanes as f64);
+        .unwrap_or(SMALL_DESIGN_EVALUATION_MS * scale * scale / lanes as f64);
     (searched as f64).mul_add(per_evaluation_ms / 1000.0, scorings * FULL_SCORING_SECONDS)
 }
 

@@ -33,6 +33,9 @@ pub(super) struct GemDataForm {
     pub(super) care: String,
     /// The source text.
     pub(super) source: String,
+    /// The stored material the fields were filled from; blank when the dialog was filled empty.
+    /// Not an entry: a save under a new name reads the keys a newer build stored for it.
+    pub(super) origin: String,
 }
 
 /// The Mohs figure typed in `text`: `Ok(None)` for a blank field, an error for anything that is
@@ -76,6 +79,7 @@ impl GemDataForm {
             fracture: model.get_gem_data_fracture().to_string(),
             care: model.get_gem_data_care().to_string(),
             source: model.get_gem_data_source().to_string(),
+            origin: model.get_gem_data_origin().to_string(),
         }
     }
 
@@ -90,6 +94,7 @@ impl GemDataForm {
         model.set_gem_data_fracture(self.fracture.as_str().into());
         model.set_gem_data_care(self.care.as_str().into());
         model.set_gem_data_source(self.source.as_str().into());
+        model.set_gem_data_origin(self.origin.as_str().into());
     }
 
     /// The form of a stored table: a Mohs figure off the scale and an unknown toughness word
@@ -100,12 +105,10 @@ impl GemDataForm {
         };
         let (mohs_from, mohs_to) = table
             .mohs_range()
-            .map(|(from, to)| (from.to_string(), to.to_string()))
-            .unwrap_or_default();
+            .map_or_default(|(from, to)| (from.to_string(), to.to_string()));
         let (toughness_from, toughness_to) = table
             .toughness_ranks()
-            .map(|(from, to)| (i32::from(from) + 1, i32::from(to) + 1))
-            .unwrap_or_default();
+            .map_or_default(|(from, to)| (i32::from(from) + 1, i32::from(to) + 1));
         Self {
             mohs_from,
             mohs_to,
@@ -115,6 +118,7 @@ impl GemDataForm {
             fracture: table.fracture.clone().unwrap_or_default(),
             care: table.care.clone().unwrap_or_default(),
             source: table.source.clone().unwrap_or_default(),
+            origin: String::new(),
         }
     }
 
@@ -165,6 +169,7 @@ impl GemDataForm {
             fracture: trimmed(&self.fracture),
             care,
             source: trimmed(&self.source),
+            unknown: toml::Table::new(),
         };
         Ok((!table.is_empty()).then_some(table))
     }
@@ -172,15 +177,45 @@ impl GemDataForm {
     /// The text for `MaterialSaveFields::gem_data_json`: the JSON of [`Self::to_table`], blank
     /// when nothing was entered (which clears the stored data).
     ///
+    /// `stored` is the JSON the material holds now. Its keys this build does not read, and the
+    /// values of fields it could not read, are written back with the entered fields, so an edit
+    /// never drops what a newer build stored. A key whose field was entered is not kept.
+    ///
     /// # Errors
     ///
     /// The sentence [`Self::to_table`] gives.
-    pub(super) fn to_json(&self) -> Result<String, String> {
-        Ok(self
-            .to_table()?
+    pub(super) fn to_json(&self, stored: Option<&str>) -> Result<String, String> {
+        Ok(keep_unread_keys(self.to_table()?, stored)
             .and_then(|table| LibraryMaterial::encode_gem_data(&table))
             .unwrap_or_default())
     }
+}
+
+/// `table` with the keys of the `stored` JSON that no form field covers (the table's
+/// `unknown`), except those whose field `table` holds a value for. `None` when nothing is left.
+fn keep_unread_keys(
+    table: Option<CustomGemDataTable>,
+    stored: Option<&str>,
+) -> Option<CustomGemDataTable> {
+    let Some(stored) = stored.and_then(LibraryMaterial::decode_gem_data) else {
+        return table;
+    };
+    let mut table = table.unwrap_or_default();
+    for (key, value) in stored.unknown {
+        let entered = match key.as_str() {
+            "mohs" => table.mohs.is_some(),
+            "toughness" => table.toughness.is_some(),
+            "cleavage" => table.cleavage.is_some(),
+            "fracture" => table.fracture.is_some(),
+            "care" => table.care.is_some(),
+            "source" => table.source.is_some(),
+            _ => false,
+        };
+        if !entered {
+            table.unknown.insert(key, value);
+        }
+    }
+    (!table.is_empty()).then_some(table)
 }
 
 #[cfg(test)]
@@ -197,6 +232,7 @@ mod tests {
             fracture: "Conchoidal".into(),
             care: "Avoid sudden temperature changes while dopping.".into(),
             source: "My notes, 2026".into(),
+            origin: String::new(),
         }
     }
 
@@ -217,7 +253,7 @@ mod tests {
     /// The table read back gives the form it came from (the toughness through its rank).
     #[test]
     fn a_stored_table_fills_the_form_it_was_made_from() {
-        let json = entered().to_json().expect("valid");
+        let json = entered().to_json(None).expect("valid");
         let form = GemDataForm::from_json(Some(&json));
         assert_eq!(form.mohs_from, "7.5");
         assert_eq!(form.mohs_to, "8");
@@ -229,12 +265,40 @@ mod tests {
     #[test]
     fn a_blank_form_is_blank_text() {
         assert_eq!(GemDataForm::default().to_table(), Ok(None));
-        assert_eq!(GemDataForm::default().to_json(), Ok(String::new()));
+        assert_eq!(GemDataForm::default().to_json(None), Ok(String::new()));
         assert_eq!(GemDataForm::from_json(None), GemDataForm::default());
         assert_eq!(
             GemDataForm::from_json(Some("not json")),
             GemDataForm::default()
         );
+    }
+
+    /// A key this build does not read survives an edit of the form and a save; a parked value
+    /// of a field the form now holds is replaced by the entered one.
+    #[test]
+    fn keys_a_newer_build_stored_survive_an_edit() {
+        let stored = r#"{"mohs":[7.0,8.0],"future_key":"kept","care":{"unreadable":true}}"#;
+        let form = GemDataForm {
+            mohs_from: "6".into(),
+            care: "Dry with a cloth".into(),
+            ..GemDataForm::default()
+        };
+        let json = form.to_json(Some(stored)).expect("valid");
+        let table = pleochroma_cut_core::material::LibraryMaterial::decode_gem_data(&json)
+            .expect("a table");
+        assert_eq!(table.mohs, Some([6.0, 6.0]));
+        assert_eq!(table.care.as_deref(), Some("Dry with a cloth"));
+        assert_eq!(
+            table
+                .unknown
+                .get("future_key")
+                .and_then(toml::Value::as_str),
+            Some("kept")
+        );
+        assert!(!table.unknown.contains_key("care"), "the entered note wins");
+        // A blank form still keeps what it cannot read.
+        let blank = GemDataForm::default().to_json(Some(stored)).expect("valid");
+        assert!(blank.contains("future_key"));
     }
 
     /// One figure is a range of one value; so is one toughness grade.

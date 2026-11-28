@@ -5,7 +5,11 @@
 //! construction; the fixture is the one of the solver's tests (a 10 mm cube, orthographic
 //! cameras, polished surface).
 
-use std::sync::atomic::AtomicBool;
+use std::{
+    io::Write,
+    sync::atomic::AtomicBool,
+    time::{Duration, Instant},
+};
 
 use glam::DVec3;
 use pleochroma::optics::{
@@ -15,7 +19,8 @@ use pleochroma::optics::{
 
 use super::{
     NO_LABEL, RefineOptions, SuggestError, SuggestKind, SuggestOptions, SuggestView, ZoneLocks,
-    ZoneParameter, parameter_value, refine_zone_geometry, segment_views, suggest_zones,
+    ZoneParameter, parameter_value, refine_zone_geometry, segment::segment_views, suggest_zones,
+    test_support::Rng,
 };
 use crate::rough_plan::{
     camera_spectral::{BacklightSpectrum, CameraResponse},
@@ -83,8 +88,10 @@ impl Fixture {
             surfaces: SurfaceMap::polished(),
             index: StoneIndex::Rig,
             zones,
-            camera: CameraResponse::from_srgb().expect("the sRGB fallback"),
-            backlight: BacklightSpectrum::from_cct_k(5000.0).expect("an LED spectrum"),
+            camera: CameraResponse::from_srgb(),
+            backlight: BacklightSpectrum::from_led(
+                pleochroma::color::led::LedKind::closest_to_cct(5000.0),
+            ),
             options: ForwardOptions {
                 samples: 64,
                 max_sample_factor: 1,
@@ -142,28 +149,6 @@ fn bicolour(offset: f64) -> ZonedAbsorption {
     zoned
 }
 
-/// `SplitMix64` with Box-Muller normals: the seeded noise of the synthetic photos.
-struct Noise(u64);
-
-impl Noise {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn uniform(&mut self) -> f64 {
-        ((self.next() >> 11) as f64 + 0.5) / (1_u64 << 53) as f64
-    }
-
-    fn gauss(&mut self) -> f64 {
-        let (u, v) = (self.uniform(), self.uniform());
-        (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()
-    }
-}
-
 /// Photos of `records` for the absorption `alpha(zone, lambda)`, the per-view `gains` and the
 /// noise standard deviation `sigma` (also the stated variance).
 #[expect(
@@ -181,7 +166,7 @@ fn synthesize(
         .iter()
         .enumerate()
         .map(|(slot, prediction)| {
-            let mut noise = Noise(seed.wrapping_mul(0x1000_0001).wrapping_add(slot as u64 + 1));
+            let mut noise = Rng(seed.wrapping_mul(0x1000_0001).wrapping_add(slot as u64 + 1));
             let n = prediction.rgb.len();
             let mut values = vec![[0.0_f32; 3]; n];
             for p in 0..n {
@@ -256,7 +241,348 @@ fn two_colours_are_segmented_with_the_darker_cluster_first() {
         }
     }
     assert!(segmentation.centres[0][0] < segmentation.centres[1][0]);
-    assert_eq!(segmentation.inertia.len(), 3, "k = 2, 3 and 4 were tried");
+    // The rule runs a count only when it needs it: k = 1 and 2 were run, and 2 explains all but
+    // 5 % of the variance, so 3 and 4 were not.
+    let tried: Vec<usize> = segmentation.inertia.iter().map(|&(k, _)| k).collect();
+    assert_eq!(tried, [1, 2]);
+}
+
+/// A residual image of `side` x `side` pixels of seeded Gaussian noise with unit variance: a
+/// stone without zones, as the residual map of a good fit shows it.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the synthetic residuals are stored as f32 like real maps"
+)]
+fn noise_only_view(side: usize) -> SuggestView {
+    let mut noise = Rng(11);
+    let values: Vec<[f32; 3]> = (0..side * side)
+        .map(|_| {
+            [
+                noise.gauss() as f32,
+                noise.gauss() as f32,
+                noise.gauss() as f32,
+            ]
+        })
+        .collect();
+    SuggestView {
+        view: 0,
+        grid: WorkingGrid {
+            width: side,
+            height: side,
+            origin: [0.0, 0.0],
+            scale: 1.0,
+        },
+        valid: vec![true; values.len()],
+        values,
+        kind: SuggestKind::Residual,
+    }
+}
+
+#[test]
+fn images_without_structure_give_one_cluster_and_no_suggestion() {
+    let view = noise_only_view(40);
+    let segmentation = segment_views(std::slice::from_ref(&view), &SuggestOptions::default())
+        .expect("a segmentation");
+    assert_eq!(
+        segmentation.k, 1,
+        "two clusters of noise do not explain 30 % more of the variance than one"
+    );
+    let fixture = Fixture::new(&[(0.0, -100.0, 0.0)], 10, None);
+    let report =
+        suggest_zones(&fixture.scene(), &[view], &SuggestOptions::default()).expect("a report");
+    assert!(
+        report.suggestions.is_empty(),
+        "structureless images give no suggestion"
+    );
+}
+
+#[test]
+fn a_fit_without_structure_silences_the_suggestions() {
+    let fixture = Fixture::new(&[(0.0, -100.0, 0.0)], 10, None);
+    let views = [two_colour_view()];
+    let silent = SuggestOptions {
+        structure_evidence: Some(false),
+        ..SuggestOptions::default()
+    };
+    let report = suggest_zones(&fixture.scene(), &views, &silent).expect("a report");
+    assert_eq!(report.segmentation.k, 2, "the segmentation is still made");
+    assert!(
+        report.suggestions.is_empty(),
+        "a fit without structure gives no suggestion"
+    );
+}
+
+#[test]
+fn a_disc_on_one_face_is_not_suggested_as_the_plane_of_that_face() {
+    // One camera in front of the cube sees a darker disc in the photo, as the thickness contours
+    // of an unzoned stone look. Every boundary point enters the mesh on the front face (y = -5),
+    // so the plane through them is that face: it divides nothing inside the stone, and the mesh
+    // normal at every point is the plane's normal, which the skin test drops. Without the test
+    // the plane fits the points without a residual and scores 1.
+    let fixture = Fixture::new(&[(0.0, -100.0, 0.0)], 10, None);
+    let grid = fixture.views[0].grid;
+    let (w, h) = (grid.width, grid.height);
+    let mut values = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            let (dx, dy) = (
+                x as f64 + 0.5 - w as f64 / 2.0,
+                y as f64 + 0.5 - h as f64 / 2.0,
+            );
+            values.push(if dx.hypot(dy) < 3.0 {
+                [0.2, 0.3, 0.1]
+            } else {
+                [0.8, 0.8, 0.8]
+            });
+        }
+    }
+    let view = SuggestView {
+        view: 0,
+        grid,
+        values,
+        valid: vec![true; w * h],
+        kind: SuggestKind::Transmittance,
+    };
+    let options = SuggestOptions {
+        k: Some(2),
+        ..SuggestOptions::default()
+    };
+    let report = suggest_zones(&fixture.scene(), &[view], &options).expect("a report");
+    assert_eq!(report.segmentation.k, 2, "the disc is one cluster");
+    assert!(
+        report
+            .suggestions
+            .iter()
+            .all(|s| !matches!(s.shape, ZoneShape::HalfSpace { .. })),
+        "the face of the stone is not a zone: {:?}",
+        report.suggestions
+    );
+}
+
+#[test]
+fn a_boundary_that_follows_the_skin_is_not_a_zone() {
+    use super::suggest::{BoundaryPoint, lies_in_skin};
+    // Points on the cylinder of radius 3 about Z, on a mesh whose normals there are radial: the
+    // boundary is the skin. The same points against normals along Z (the cap): the boundary
+    // crosses the surface.
+    let ring: Vec<(DVec3, DVec3)> = (0..12)
+        .map(|i| {
+            let angle = std::f64::consts::TAU * f64::from(i) / 12.0;
+            let radial = DVec3::new(angle.cos(), angle.sin(), 0.0);
+            (radial * 3.0, radial)
+        })
+        .collect();
+    let shape = ZoneShape::CoaxialCylinder {
+        axis_point: DVec3::ZERO,
+        axis_dir: DVec3::Z,
+        r_in: 0.0,
+        r_out: 3.0,
+    };
+    let make = |normal_of: &dyn Fn(DVec3) -> DVec3| -> Vec<BoundaryPoint> {
+        ring.iter()
+            .map(|&(point, radial)| BoundaryPoint {
+                point,
+                view: 0,
+                normal: normal_of(radial),
+            })
+            .collect()
+    };
+    let kept = vec![true; ring.len()];
+    assert!(lies_in_skin(&shape, &make(&|radial| radial), &kept));
+    assert!(!lies_in_skin(&shape, &make(&|_| DVec3::Z), &kept));
+    // A plane through the ring's middle crosses a radial skin: its normal is X, the skin's
+    // normals are radial, so the plane is tangent only to the two points on the X axis.
+    let plane = ZoneShape::HalfSpace {
+        normal: DVec3::X,
+        offset: 0.0,
+    };
+    assert!(!lies_in_skin(&plane, &make(&|radial| radial), &kept));
+}
+
+/// Boundary points of which thirty lie in the plane x = 0 and twenty-four near the rim on one
+/// side, as a stone with flat faces gives them (it shows its other half in the faces near the
+/// rim). The half space through all of them follows neither; the plane most of them agree on is
+/// the boundary, and only its own points are kept.
+#[test]
+fn stray_points_do_not_hide_the_plane_most_points_agree_on() {
+    use super::suggest::{BoundaryPoint, half_space_candidate};
+    let on_mesh = |point: DVec3| BoundaryPoint {
+        point,
+        view: 0,
+        normal: DVec3::Y,
+    };
+    let mut points: Vec<BoundaryPoint> = (0..30)
+        .map(|i| {
+            on_mesh(DVec3::new(
+                0.0,
+                f64::from(i % 6) - 2.5,
+                f64::from(i / 6) - 2.0,
+            ))
+        })
+        .collect();
+    points.extend((0..24).map(|i| {
+        on_mesh(DVec3::new(
+            0.07f64.mul_add(-f64::from(i), -3.0),
+            1.3f64.mul_add(f64::from(i % 5), -2.6),
+            0.9f64.mul_add(f64::from(i % 7), -2.7),
+        ))
+    }));
+    let zone_side = Some(DVec3::new(-3.0, 0.0, 0.0));
+    // No surface points of the clusters: the plane with the most points wins.
+    let no_surface: (&[DVec3], &[DVec3]) = (&[], &[]);
+    let (shape, rms, kept) =
+        half_space_candidate(&points, zone_side, no_surface, 0.5, 12).expect("a half space");
+    let ZoneShape::HalfSpace { normal, offset } = shape.clone() else {
+        panic!("not a half space: {shape:?}");
+    };
+    assert!(
+        normal.x < -0.999,
+        "the normal points to the zone: {normal:?}"
+    );
+    assert!(offset.abs() < 1e-9, "offset {offset}");
+    assert!(rms < 1e-9, "rms {rms}");
+    assert!(
+        kept[..30].iter().all(|k| *k),
+        "the points of the plane are kept"
+    );
+    assert!(
+        kept[30..].iter().all(|k| !*k),
+        "the stray points are left out"
+    );
+}
+
+/// A half space that fits all its points within the tolerance is taken as it is: the plane most
+/// points agree on is looked for only when the plain fit is poor.
+#[test]
+fn a_plane_that_fits_its_points_keeps_all_of_them() {
+    use super::suggest::{BoundaryPoint, half_space_candidate};
+    // The points scatter by 0.2 mm about the plane x = 0, in a fixed pattern.
+    let points: Vec<BoundaryPoint> = (0..30)
+        .map(|i| BoundaryPoint {
+            point: DVec3::new(
+                0.2 * (f64::from(i % 3) - 1.0),
+                f64::from(i % 6) - 2.5,
+                f64::from(i / 6) - 2.0,
+            ),
+            view: 0,
+            normal: DVec3::Y,
+        })
+        .collect();
+    let no_surface: (&[DVec3], &[DVec3]) = (&[], &[]);
+    let (shape, rms, kept) =
+        half_space_candidate(&points, None, no_surface, 0.5, 12).expect("a half space");
+    assert!(matches!(shape, ZoneShape::HalfSpace { .. }), "{shape:?}");
+    assert!(rms > 0.05 && rms < 0.5, "rms {rms}");
+    assert!(kept.iter().all(|k| *k), "every point is kept");
+}
+
+/// A line of stray points can gather more boundary points in one plane than the boundary has.
+/// That plane does not divide the stone the way the two clusters do, so it loses to the plane
+/// that does: fourteen points in the plane x = 0, between the pixels of one cluster at negative
+/// x and of the other at positive x, and sixteen stray points in the plane x = -2.4, which
+/// cuts through the first cluster.
+#[test]
+fn a_plane_with_more_points_loses_to_the_plane_that_divides_the_clusters() {
+    use super::suggest::{BoundaryPoint, half_space_candidate};
+    let on_mesh = |point: DVec3| BoundaryPoint {
+        point,
+        view: 0,
+        normal: DVec3::Y,
+    };
+    let mut points: Vec<BoundaryPoint> = (0..14)
+        .map(|i| {
+            on_mesh(DVec3::new(
+                0.0,
+                f64::from(i % 7) - 3.0,
+                3.0 * f64::from(i / 7),
+            ))
+        })
+        .collect();
+    points.extend((0..16).map(|i| {
+        on_mesh(DVec3::new(
+            -2.4,
+            f64::from(i % 8) - 3.5,
+            1.5 * f64::from(i / 8),
+        ))
+    }));
+    // Four columns of pixels on each side, 0.8 mm apart, the first 0.4 mm from the boundary.
+    let cluster_on = |side: f64| -> Vec<DVec3> {
+        (0..84)
+            .map(|i| {
+                let (column, rest) = (i % 4, i / 4);
+                DVec3::new(
+                    side * 0.8f64.mul_add(f64::from(column), 0.4),
+                    f64::from(rest % 7) - 3.0,
+                    1.5 * f64::from(rest / 7),
+                )
+            })
+            .collect()
+    };
+    let (zone, rest) = (cluster_on(-1.0), cluster_on(1.0));
+    let zone_side = Some(DVec3::new(-1.6, 0.0, 1.5));
+
+    // With the clusters the boundary's plane wins, although the stray plane holds more points.
+    let surface = (zone.as_slice(), rest.as_slice());
+    let (shape, rms, kept) =
+        half_space_candidate(&points, zone_side, surface, 0.5, 12).expect("a half space");
+    let ZoneShape::HalfSpace { normal, offset } = shape.clone() else {
+        panic!("not a half space: {shape:?}");
+    };
+    assert!(normal.x.abs() > 0.999, "the plane x = 0: {normal:?}");
+    assert!(offset.abs() < 1e-9, "offset {offset}");
+    assert!(rms < 1e-9, "rms {rms}");
+    assert!(
+        kept[..14].iter().all(|k| *k),
+        "the points of the boundary are kept"
+    );
+    assert!(
+        kept[14..].iter().all(|k| !*k),
+        "the stray points are left out"
+    );
+
+    // Without them the count alone decides, and the stray plane is the answer.
+    let no_surface: (&[DVec3], &[DVec3]) = (&[], &[]);
+    let (shape, _, kept) =
+        half_space_candidate(&points, zone_side, no_surface, 0.5, 12).expect("a half space");
+    let ZoneShape::HalfSpace { normal, offset } = shape.clone() else {
+        panic!("not a half space: {shape:?}");
+    };
+    assert!(
+        normal.x.abs() > 0.999 && offset.mul_add(normal.x, 2.4).abs() < 1e-9,
+        "the plane x = -2.4: {normal:?}, offset {offset}"
+    );
+    assert!(
+        kept[..14].iter().all(|k| !*k) && kept[14..].iter().all(|k| *k),
+        "the stray points are the ones kept"
+    );
+}
+
+#[test]
+fn unusable_axes_and_side_counts_are_refused() {
+    let view = two_colour_view();
+    for options in [
+        SuggestOptions {
+            c_axis: Some(DVec3::ZERO),
+            ..SuggestOptions::default()
+        },
+        SuggestOptions {
+            c_axis: Some(DVec3::new(f64::NAN, 0.0, 1.0)),
+            ..SuggestOptions::default()
+        },
+        SuggestOptions {
+            prism_sides: vec![2],
+            ..SuggestOptions::default()
+        },
+        SuggestOptions {
+            prism_sides: vec![13],
+            ..SuggestOptions::default()
+        },
+    ] {
+        assert!(matches!(
+            segment_views(std::slice::from_ref(&view), &options),
+            Err(SuggestError::BadOptions(_))
+        ));
+    }
 }
 
 #[test]
@@ -267,7 +593,7 @@ fn unused_pixels_keep_no_label_and_bad_input_is_refused() {
     assert_eq!(segmentation.views[0].labels[0], NO_LABEL);
 
     let bad_k = SuggestOptions {
-        k: Some(1),
+        k: Some(0),
         ..SuggestOptions::default()
     };
     assert!(matches!(
@@ -336,14 +662,15 @@ fn a_bicolour_boundary_is_found_in_synthetic_forward_data() {
         assert_ne!(left, right);
     }
 
+    // Where the suggested boundary lies is checked on the same scene by
+    // `suggested_boundary_is_within_0_2_mm` of the validation suite; here the labels and the
+    // support of the best suggestion.
     let best = report.suggestions.first().expect("a suggestion");
-    match &best.shape {
-        ZoneShape::HalfSpace { normal, offset } => {
-            assert!(normal.dot(DVec3::X) > 0.95, "normal {normal:?}");
-            assert!(offset.abs() < 0.2, "offset {offset}");
-        }
-        other => panic!("not a half space: {other:?}"),
-    }
+    assert!(
+        matches!(best.shape, ZoneShape::HalfSpace { .. }),
+        "not a half space: {:?}",
+        best.shape
+    );
     assert!(best.score > 0.5, "score {}", best.score);
     assert!(
         best.views_supporting >= 2,
@@ -359,6 +686,41 @@ fn a_bicolour_boundary_is_found_in_synthetic_forward_data() {
 // ---------------------------------------------------------------------------------------------
 // Refinement against the photos
 // ---------------------------------------------------------------------------------------------
+
+/// Writes one progress line to stderr at most every 20 seconds, straight to the handle so the
+/// test harness does not hold it back until the test ends.
+struct Heartbeat {
+    label: &'static str,
+    start: Instant,
+    last: Instant,
+}
+
+impl Heartbeat {
+    /// A heartbeat for the test `label`, counting from now.
+    fn new(label: &'static str) -> Self {
+        let now = Instant::now();
+        Self {
+            label,
+            start: now,
+            last: now,
+        }
+    }
+
+    /// Prints the label, the seconds since the start and `progress` when 20 seconds have passed
+    /// since the last line.
+    fn beat(&mut self, progress: &impl std::fmt::Debug) {
+        if self.last.elapsed() < Duration::from_secs(20) {
+            return;
+        }
+        self.last = Instant::now();
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "{}: {} s, {progress:?}",
+            self.label,
+            self.start.elapsed().as_secs()
+        );
+    }
+}
 
 #[test]
 #[ignore = "slow colour-fit test (over 60 s); run with --ignored"]
@@ -391,6 +753,8 @@ fn the_refinement_moves_a_boundary_offset_of_0_3_mm_to_within_0_1_mm() {
         config: &config,
         surfaces_for_roughness: None,
     };
+    let mut heartbeat =
+        Heartbeat::new("the_refinement_moves_a_boundary_offset_of_0_3_mm_to_within_0_1_mm");
     let result = refine_zone_geometry(
         &inputs,
         &bicolour(0.0),
@@ -400,7 +764,7 @@ fn the_refinement_moves_a_boundary_offset_of_0_3_mm_to_within_0_1_mm() {
             ..RefineOptions::default()
         },
         &AtomicBool::new(false),
-        &mut |_| {},
+        &mut |progress| heartbeat.beat(&progress),
     )
     .expect("the refinement runs");
     let offset =

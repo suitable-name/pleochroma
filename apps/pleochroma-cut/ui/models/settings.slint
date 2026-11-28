@@ -1,5 +1,5 @@
-// Rendering-quality/device settings behind the Parameters dock's three tabs
-// (`ui/components/parameters_panel/`; whether the dock is open and which tab shows is
+// Rendering-quality/device settings behind the Design panel's three look tabs
+// (`ui/components/parameters_panel/`; whether the panel is open and which tab shows is
 // `ParametersModel`): sample count, resolution, local-preview scale, compute-target
 // split, ray bounces, exposure/light, inclusion scattering, crystal-axis override,
 // girdle finish, edge rounding, physical size, and the HDR environment map.
@@ -21,7 +21,7 @@ export global SettingsModel {
     // `gui::sample_scale` converts to/from the persisted count. Default 8.0 => 256
     // samples (`settings::model::DEFAULT_TARGET_SAMPLES`).
     in-out property <float> target_samples_exponent: 8.0;
-    // 12 Bounces default -- see the Parameters panel's pill ladder (4/8/12/24/64/128).
+    // 12 Bounces default -- see the Render tab's pill ladder (4/8/12/24/64/128).
     in-out property <int> bounce_index: 2;
     in-out property <float> exposure_val: 1.0;
     // Backdrop pill index: 0 = as lit, 1 = grey, 2 = white (default), 3 = black.
@@ -34,8 +34,8 @@ export global SettingsModel {
     // tray under the stone in the path-traced view and exports. Studio lights with a backdrop
     // only; the Lighting tab dims the slider elsewhere.
     in-out property <float> tray_reflection_pct: 0.0;
-    // The Stone Pose (degrees): how the stone stands on the tray in the Live Render view and the
-    // exports. Tilt 0-180 (0 = the stone as designed), turn and spin 0-360. Rust keeps them in
+    // The Stone Pose (degrees): how the stone stands on the tray in the picture
+    // and in the exports. Tilt 0-180 (0 = the stone as designed), turn and spin 0-360. Rust keeps them in
     // step with the render context and the settings file (`gui::render::stone_pose`); the
     // Lighting tab's STONE POSE group edits them.
     in-out property <float> stone_tilt_deg: 0.0;
@@ -49,10 +49,10 @@ export global SettingsModel {
     in property <string> stone_pose_detail: "";
     // Surface glare, percent (0-100, default 100 = unscaled): the share of the white
     // mirror image of the light kept in the path-traced view and exports. Built-in
-    // lighting presets only; the Parameters panel greys it out for an HDR map.
+    // lighting presets only; the Lighting tab greys it out for an HDR map.
     in-out property <float> surface_glare_pct: 100.0;
     // Head-shadow radius in degrees (0 = off, 16 default): the lit lighting presets'
-    // observer head. the Parameters panel greys it out for an HDR map.
+    // observer head. The Lighting tab greys it out for an HDR map.
     in-out property <float> head_shadow_deg: 16.0;
     in-out property <float> light_yaw_deg: 48.0;
     in-out property <float> light_pitch_deg: 72.0;
@@ -92,7 +92,7 @@ export global SettingsModel {
     // (0-90 from the table normal) and `c_axis_azimuth_deg` (0-360 around the table
     // normal) only apply while enabled (`gui::optics::c_axis` for the angle-to-vector mapping).
     // `c_axis_override_available` (Rust-driven) is `false` for an isotropic material,
-    // whose optic axis is meaningless; the Parameters panel greys the control out
+    // whose optic axis is meaningless; the Stone tab greys the control out
     // rather than letting the user drag a slider that does nothing.
     in-out property <bool> c_axis_override_enabled: false;
     in-out property <float> c_axis_tilt_deg: 0.0;
@@ -177,7 +177,7 @@ export global SettingsModel {
     callback clear_env_map();
 
     // `reset_defaults`/`open_performance_graph` are not declared here:
-    // the Parameters panel's own same-named local function/callback do the
+    // the Design panel's own same-named local function/callback do the
     // real work directly against this global's other callbacks instead.
     callback target_samples_changed(int);
     // Carries the resolved (width, height) directly; a fixed pill list rather than a
@@ -235,7 +235,7 @@ export global SettingsModel {
     // Whether any control that Simple mode hides is off its default: preview size and
     // samples, motion preview, live compute, the final-picture share switch, local compute and
     // the bounce cap, in that order (`gui::render::advanced_in_use`, which answers it and holds
-    // the defaults). The live transfer is per remote and not part of it. The Parameters panel
+    // the defaults). The live transfer is per remote and not part of it. The Render tab
     // shows "Some advanced settings are in use" in Simple mode while this is true.
     pure callback advanced_in_use(int, int, int, int, bool, int, int) -> bool;
 

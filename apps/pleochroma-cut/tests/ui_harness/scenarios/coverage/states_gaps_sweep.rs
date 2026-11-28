@@ -77,7 +77,7 @@ fn one_degree_range(
     ))
 }
 
-/// Opens the Angle Sweep dialog over the Edit view, switches it to Two Tiers and narrows both
+/// Opens the Angle Sweep dialog over the Design place, switches it to Two Tiers and narrows both
 /// tiers to two angles each (step 1). `false` when the dialog did not open, the mode did not
 /// switch or the narrowed form cannot run.
 fn open_small_form(a: &HarnessApp) -> bool {

@@ -1,10 +1,12 @@
 //! Native CUDA source-parity fixtures against the CPU objective. They are ignored by default
 //! because they need a CUDA device and NVRTC.
-use super::{CudaOpticalScorer, OpticalError};
+use super::{CudaOpticalScorer, FanExtent, OpticalError};
+use crate::gpu_solid::GpuSolid;
 use glam::Vec3;
 use pleochroma::{
     color::metrics::{FaceUpTone, FinishedStone},
     geometry::{
+        GpuFacetPlane,
         cuts::StandardGemCuts,
         tool::{StoneGeometry, ToolPrimitive, ToolSweep},
     },
@@ -114,6 +116,92 @@ fn native_cuda_all_materials_lights_and_supported_shapes_match_cpu_bits() {
             }
         }
     }
+}
+
+/// An axis-aligned box with the given half extents, as outward-facing planes.
+fn box_planes(hx: f32, hy: f32, hz: f32) -> Vec<GpuFacetPlane> {
+    vec![
+        GpuFacetPlane::new(Vec3::X, -hx),
+        GpuFacetPlane::new(Vec3::NEG_X, -hx),
+        GpuFacetPlane::new(Vec3::Y, -hy),
+        GpuFacetPlane::new(Vec3::NEG_Y, -hy),
+        GpuFacetPlane::new(Vec3::Z, -hz),
+        GpuFacetPlane::new(Vec3::NEG_Z, -hz),
+    ]
+}
+
+#[test]
+#[ignore = "requires native CUDA/NVRTC; stand-off from the bounding sphere and interior offset from the girdle half-width, against the CPU tracer"]
+fn native_cuda_elongated_and_large_stones_match_cpu_bits() {
+    let scorer = CudaOpticalScorer::new(0, 32).unwrap_or_else(|e| panic!("{e}"));
+    // Length over width of 4 puts the stand-off on the bounding sphere (1.01 * R beyond
+    // 2.5 half-widths); the scale 10 moves the interior offset away from the unscaled 1e-4.
+    for scale in [1.0_f32, 10.0] {
+        let planes = box_planes(4.0 * scale, scale, scale);
+        for material in [GemMaterial::diamond(), GemMaterial::sapphire()] {
+            compare(
+                &scorer,
+                FinishedStone::polished(StoneGeometry::planes_only(&planes)),
+                &material,
+                ObjectiveFidelity::Fast,
+                LightingPreset::RingLights,
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires native CUDA/NVRTC; extent measured on the GPU solid service equals the fan the scorer measures itself"]
+fn native_cuda_supplied_fan_extent_equals_the_measured_one() {
+    let scorer = CudaOpticalScorer::new(0, 32).unwrap_or_else(|e| panic!("{e}"));
+    let solid = GpuSolid::new_cuda(0).unwrap_or_else(|e| panic!("{e}"));
+    let planes = box_planes(4.0, 1.0, 1.0);
+    let widened: Vec<_> = planes
+        .iter()
+        .copied()
+        .map(GpuFacetPlane::to_halfspace_f64)
+        .collect();
+    let measured = solid
+        .measure_extent(&widened)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|| panic!("box is bounded"));
+    let extent = FanExtent {
+        half_width: (measured.width * 0.5) as f32,
+        bounding_radius: measured.radius as f32,
+    };
+    let stone = FinishedStone::polished(StoneGeometry::planes_only(&planes));
+    let cancel = AtomicBool::new(false);
+    let own = scorer
+        .evaluate(
+            stone,
+            &GemMaterial::diamond(),
+            ObjectiveFidelity::Fast,
+            LightingPreset::RingLights,
+            &cancel,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    let supplied = scorer
+        .evaluate_with_width(
+            stone,
+            &GemMaterial::diamond(),
+            ObjectiveFidelity::Fast,
+            LightingPreset::RingLights,
+            &cancel,
+            extent,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        own.components.tilt_brilliance_pct.to_bits(),
+        supplied.components.tilt_brilliance_pct.to_bits()
+    );
+    assert_eq!(
+        own.components.extinction_pct.to_bits(),
+        supplied.components.extinction_pct.to_bits()
+    );
+    assert_eq!(
+        own.components.windowing_pct.to_bits(),
+        supplied.components.windowing_pct.to_bits()
+    );
 }
 
 #[test]

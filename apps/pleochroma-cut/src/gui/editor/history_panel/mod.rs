@@ -42,7 +42,7 @@ mod thumbs;
 mod worker;
 
 use super::{
-    callbacks::{HistoryMove, refresh_after_renumbering_move},
+    callbacks::{HistoryMove, refresh_after_jump},
     state::EditorState,
 };
 use crate::{
@@ -309,7 +309,7 @@ fn jump(ui: &MainWindow, deps: &Deps, position: i32) {
         // The map is every undo or redo of the jump composed into one, so the selected
         // row follows its tier across the whole jump (also one that stopped early).
         let (result, renumbering) = state.jump_to_mapped(position);
-        let change = match result {
+        let change = match &result {
             Ok(outcome) => outcome.change,
             Err(failure) => {
                 show_toast(
@@ -321,12 +321,15 @@ fn jump(ui: &MainWindow, deps: &Deps, position: i32) {
             }
         };
         if let Some(change) = change {
-            refresh_after_renumbering_move(
+            // A jump over finish-only steps alone keeps a solved design solved; any geometry
+            // step crossed, or a failed replay, refreshes in full.
+            refresh_after_jump(
                 ui,
                 &deps.render_ctx,
                 &deps.preview_state,
                 &deps.solid_last_solved,
-                &state,
+                &mut state,
+                &result,
                 &HistoryMove::new(change, renumbering),
             );
         }

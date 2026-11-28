@@ -13,7 +13,7 @@
 //! changes the design, a saved lighting is applied, the job is deleted, or the cutter goes back.
 
 use crate::{
-    MainWindow, RenderJobsModel, SettingsModel, ViewportModel,
+    MainWindow, RenderJobsModel, SettingsModel, SolidPreviewModel, ViewportModel,
     bridge::render_thread::RenderContext,
     gui::{
         editor::push_viewport_owner,
@@ -36,7 +36,7 @@ pub(in crate::gui) enum EndReason {
     DesignOpened,
     /// A library row was selected (the caller claims the viewport next).
     LibrarySelected,
-    /// The editor changed the design, or the Edit view took the viewport back.
+    /// The editor changed the design, or the picture was handed back to the editor's design.
     EditorEdit,
     /// A saved lighting was applied or the lighting tab was reset: the cutter chose a new look.
     LightingChosen,
@@ -167,8 +167,8 @@ fn capture_camera(ctx: &RenderContext) -> Restore {
 /// The controls the job view changes, as the cutter had them before the first Load.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct ControlsLook {
-    /// `ViewportModel.live_view_mode` (the engine pill of the live view).
-    pub live_view_mode: i32,
+    /// `SolidPreviewModel.view_mode` (the engine pill of the picture).
+    pub view_mode: i32,
     /// `ViewportModel.selected_material_index`.
     pub material_index: i32,
     /// `SettingsModel.bounce_index`.
@@ -195,7 +195,7 @@ impl ControlsLook {
         let settings = ui.global::<SettingsModel>();
         let viewport = ui.global::<ViewportModel>();
         Self {
-            live_view_mode: viewport.get_live_view_mode(),
+            view_mode: ui.global::<SolidPreviewModel>().get_view_mode(),
             material_index: viewport.get_selected_material_index(),
             bounce_index: settings.get_bounce_index(),
             quality_preset_index: settings.get_quality_preset_index(),
@@ -222,7 +222,8 @@ impl ControlsLook {
         settings.set_ray_fire(self.ray_fire);
         push_stone_pose_to_controls(ui, StonePose::from_array(self.stone_pose), false);
         viewport.set_selected_material_index(self.material_index);
-        viewport.set_live_view_mode(self.live_view_mode);
+        ui.global::<SolidPreviewModel>()
+            .set_view_mode(self.view_mode);
     }
 }
 
@@ -326,6 +327,8 @@ pub(super) fn publish_banner(
     model.set_job_view_title(title.into());
     model.set_job_view_subtitle(subtitle.into());
     model.set_job_view_notes(notes_model(notes));
+    ui.global::<ViewportModel>()
+        .set_view_only_reason(VIEW_ONLY_JOB_VIEW);
 }
 
 /// Adds `note` to the banner when the answer it belongs to is still current.
@@ -362,7 +365,15 @@ fn clear_banner(ui: &MainWindow) {
     model.set_job_view_notes(ModelRc::default());
     model.set_job_view_can_update(false);
     model.set_job_view_update_reason(SharedString::new());
+    // Only this view's own reason goes: a reason a library click set meanwhile stays.
+    let viewport = ui.global::<ViewportModel>();
+    if viewport.get_view_only_reason() == VIEW_ONLY_JOB_VIEW {
+        viewport.set_view_only_reason(0);
+    }
 }
+
+/// `ViewportModel.view_only_reason` while a render job's view shows.
+const VIEW_ONLY_JOB_VIEW: i32 = 4;
 
 /// Ends the view of a render job: restores the normal look and hides the banner.
 ///

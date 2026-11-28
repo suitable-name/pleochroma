@@ -38,8 +38,9 @@ component FieldError inherits Text {
 //   gears the shape's facets still land on) and stone width in millimetres. Rust
 //   (`TemplateGalleryModel.create`, `gui::editor::callbacks::tier_actions::new_design`) builds the
 //   template on its own preform, remaps it to the gear and sets the width. If the material's
-//   refractive index differs from the template's, the facet angles are adapted with the retarget
-//   engine. The template's angles are kept, with a note, when the adapted stone would be invalid.
+//   refractive index differs from the template's, the retarget engine's Shift makes the pavilion
+//   as steep as it needs to stay safe (no angle moves for a higher index). The template's angles
+//   are kept, with a note, when the adapted stone would be invalid.
 // - Empty: the full form (preform, gear, symmetry, mirror, material), parsed by
 //   `pleochroma_editor::loading::parse_new_design_form` on `EditorModel.new_design_create`.
 //   The worked-example guide starts here.
@@ -255,10 +256,10 @@ export component NewDesignDialog inherits Rectangle {
                                 alignment: start;
                                 FieldCaption {
                                     text: "Material";
-                                    hint: "The material the stone is cut from. Its refractive index decides the facet angles: a material unlike the one the shape was designed for gets adapted angles. See the glossary.";
+                                    hint: "The material the stone is cut from. Its refractive index decides how steep the pavilion must be: a material with a lower index than the one the shape was designed for gets a steeper pavilion where it needs one to stay safe, and the crown follows. See the glossary.";
                                 }
                                 TipBox {
-                                    hint: "The material the stone is cut from. Pick another to adapt the facet angles to it.";
+                                    hint: "The material the stone is cut from. The line below says what another material does to the facet angles.";
                                     ComboBox {
                                         min-width: 0px;
                                         accessible-label: "Material";
@@ -294,15 +295,15 @@ export component NewDesignDialog inherits Rectangle {
                                 alignment: start;
                                 FieldCaption {
                                     text: "Stone Width (mm)";
-                                    hint: "The finished stone's width across the girdle, in millimetres. It scales weights and the cutting instructions; leave it empty to set it later in the Edit tab.";
+                                    hint: "The finished stone's width across the girdle, in millimeters. It scales weights and the cutting instructions; leave it empty to set it later in the Stone tab.";
                                 }
                                 TipBox {
-                                    hint: "The finished stone's width in millimetres. Leave empty to set it later.";
+                                    hint: "The finished stone's width in millimeters. Leave empty to set it later.";
                                     LineEdit {
                                         min-width: 0px;
                                         // As tall as the Material and Index Gear boxes beside it.
                                         height: max(gear-box.min-height, gear-box.preferred-height);
-                                        accessible-label: "Stone Width in Millimetres";
+                                        accessible-label: "Stone Width in Millimeters";
                                         text <=> TemplateGalleryModel.width_text;
                                         changed has-focus => { EditorModel.text_focus = self.has-focus; }
                                     }
@@ -479,7 +480,7 @@ export component NewDesignDialog inherits Rectangle {
 
                         FieldCaption {
                             text: "Starting Material";
-                            hint: "A starting material -- change it any time afterward in the Edit tab's Design Settings panel, including custom catalogue materials.";
+                            hint: "A starting material -- change it any time afterward in the Tiers tab's Design Settings panel or the Stone tab, including custom catalog materials.";
                         }
                         TipBox {
                             hint: "The material the new design starts with. You can change it later in Design Settings.";

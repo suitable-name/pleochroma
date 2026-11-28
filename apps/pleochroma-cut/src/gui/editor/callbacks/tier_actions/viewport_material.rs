@@ -24,8 +24,8 @@ use crate::{
         editor::{
             state::EditorState,
             view::{
-                SolidLastSolved, refresh_editor_panel_stale, submit_preview_replan,
-                sync_viewport_material_link, traced_c_axis_available,
+                SolidLastSolved, refresh_editor_panel_finish_only, refresh_editor_panel_stale,
+                submit_preview_replan, sync_viewport_material_link, traced_c_axis_available,
             },
         },
         render::{render_body_color, stone_effects},
@@ -106,8 +106,8 @@ fn commit_effects(commit: Rc<EffectsCommit>) {
                 false
             }
         };
-        // Effects never move a tier's own mast.
-        refresh_editor_panel_stale(&ui, &commit.render_ctx, &st, &BTreeSet::new());
+        // Effects never move a mast: a solved design stays solved.
+        refresh_editor_panel_finish_only(&ui, &commit.render_ctx, &mut st);
         let after = st.design.render_effects;
         drop(st);
         if applied {
@@ -348,7 +348,7 @@ fn setup_effects_reset_callback(ui: &MainWindow, commit: &Rc<EffectsCommit>) {
                         show_toast(&ui, &error.to_string(), "error");
                         return;
                     }
-                    refresh_editor_panel_stale(&ui, &reset.render_ctx, &st, &BTreeSet::new());
+                    refresh_editor_panel_finish_only(&ui, &reset.render_ctx, &mut st);
                 }
             } else {
                 stone_effects::clear_live_edit_pending();

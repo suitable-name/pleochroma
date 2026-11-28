@@ -78,6 +78,10 @@ pub fn wheel_direction(phi: f32, mirrored: bool) -> (f32, f32) {
 /// Projects a world point to `(screen_x, screen_y, depth)` for the crown panel
 /// (looking down `-Y`). `depth` is smaller for a point nearer the camera (larger
 /// `y`), matching `raster.rs`'s "smaller depth wins" convention.
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "runs per vertex in the browser, where wasm32 has no fused multiply-add and `mul_add` is a library call; a fused form would also move the coordinates in the last bit"
+)]
 pub const fn crown_project(p: DVec3, layout: &PanelLayout) -> (f32, f32, f32) {
     let (world_x, world_y, world_z) = (narrow(p.x), narrow(p.y), narrow(p.z));
     let screen_x = layout.center_x + world_z * layout.scale;
@@ -87,6 +91,10 @@ pub const fn crown_project(p: DVec3, layout: &PanelLayout) -> (f32, f32, f32) {
 
 /// The pavilion panel's mirror of [`crown_project`] (looking up `+Y`; see the
 /// parent module's doc comment for why the horizontal axis flips).
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "runs per vertex in the browser, where wasm32 has no fused multiply-add and `mul_add` is a library call; a fused form would also move the coordinates in the last bit"
+)]
 pub const fn pavilion_project(p: DVec3, layout: &PanelLayout) -> (f32, f32, f32) {
     let (world_x, world_y, world_z) = (narrow(p.x), narrow(p.y), narrow(p.z));
     let screen_x = layout.center_x - world_z * layout.scale;
@@ -96,6 +104,10 @@ pub const fn pavilion_project(p: DVec3, layout: &PanelLayout) -> (f32, f32, f32)
 
 /// The profile (side elevation) panel: `world_x` horizontal, `world_y` vertical, `world_z` as
 /// depth (near wins). Facets reach it through [`profile_visible`].
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "runs per vertex in the browser, where wasm32 has no fused multiply-add and `mul_add` is a library call; a fused form would also move the coordinates in the last bit"
+)]
 pub const fn profile_project(p: DVec3, layout: &PanelLayout) -> (f32, f32, f32) {
     let (world_x, world_y, world_z) = (narrow(p.x), narrow(p.y), narrow(p.z));
     let screen_x = layout.center_x + world_x * layout.scale;

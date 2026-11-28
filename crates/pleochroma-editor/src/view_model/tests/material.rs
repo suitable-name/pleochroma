@@ -580,7 +580,7 @@ fn ri_source_text_names_a_custom_catalogue_material_before_a_same_named_built_in
         color_variant_override: None,
     };
     let text = ri_source_text(&material, std::slice::from_ref(&custom));
-    assert!(text.contains("custom catalogue material"));
+    assert!(text.contains("custom catalog material"));
     assert!(text.contains("My Custom Garnet"));
 }
 

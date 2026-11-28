@@ -28,13 +28,7 @@ fn batch_applies_every_sub_edit_and_undoes_them_all_in_one_step() {
                 Edit::SetMaterial {
                     material: Box::new(MaterialSelection {
                         name: Some("Quartz".to_string()),
-                        specific_gravity_override: None,
-                        refractive_index_override: None,
-                        body_color_override: None,
-                        body_color_bands_override: None,
-                        absorption_path_scale_override: None,
-                        color_pattern_override: None,
-                        color_variant_override: None,
+                        ..MaterialSelection::none()
                     }),
                 },
             ]),
@@ -73,13 +67,7 @@ fn batch_rejects_a_partially_invalid_batch_without_mutating_the_design() {
             Edit::RemoveTier { index: 5 },
         ]))
         .expect_err("index 5 is out of range");
-    assert_eq!(
-        err,
-        EditError {
-            index: 5,
-            tier_count: 1
-        }
-    );
+    assert_eq!(err, EditError::at(5, 1));
     assert_eq!(
         design, before,
         "a batch that fails partway must not leave the design half-applied"
@@ -123,7 +111,42 @@ fn describe_reads_as_a_cutters_sentence_for_representative_variants() {
             changes: optimize_changes,
         }
         .describe(&design),
-        "Optimize 12 tiers"
+        "Change angles of 12 tiers"
+    );
+    // The undo of removing a tier that carried a note: the add and what it brings back.
+    assert_eq!(
+        Edit::Batch(vec![
+            Edit::AddTier {
+                index: 1,
+                tier: tier("C1", 30.0, MeetConstraint::ScaleReference(0.5), &[]),
+            },
+            Edit::RestoreTierId {
+                index: 1,
+                id: crate::design::TierId(7),
+            },
+            Edit::SetTierNote {
+                index: 1,
+                note: Some("check".to_owned()),
+            },
+        ])
+        .describe(&design),
+        "Add tier C1"
+    );
+    // The undo of a removal as `RemoveTier` records it: the tier comes back under its own id.
+    assert_eq!(
+        Edit::Batch(vec![
+            Edit::InsertTier {
+                index: 1,
+                tier: tier("C1", 30.0, MeetConstraint::ScaleReference(0.5), &[]),
+                id: crate::design::TierId(7),
+            },
+            Edit::SetTierNote {
+                index: 1,
+                note: Some("check".to_owned()),
+            },
+        ])
+        .describe(&design),
+        "Add tier C1"
     );
     assert_eq!(
         Edit::Batch(vec![
@@ -133,13 +156,7 @@ fn describe_reads_as_a_cutters_sentence_for_representative_variants() {
             Edit::SetMaterial {
                 material: Box::new(MaterialSelection {
                     name: Some("Quartz".to_string()),
-                    specific_gravity_override: None,
-                    refractive_index_override: None,
-                    body_color_override: None,
-                    body_color_bands_override: None,
-                    absorption_path_scale_override: None,
-                    color_pattern_override: None,
-                    color_variant_override: None,
+                    ..MaterialSelection::none()
                 })
             },
         ])

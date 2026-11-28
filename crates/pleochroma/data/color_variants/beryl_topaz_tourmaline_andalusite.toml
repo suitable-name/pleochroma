@@ -23,7 +23,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (Caltech Miku, Zambia).",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: beryl, Miku, Zambia, light green emerald (M. N. Taran), 2.148 mm, E perpendicular / parallel to c, http://minerals.gps.caltech.edu/FILES/Visible/Beryl/taran/Emerald_Zambia.a and .c (reference_spectra/variant_emerald_zambian_miku_{eperpc,eparc}.csv)",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: beryl, Miku, Zambia, light green emerald (M. N. Taran), 2.148 mm, E perpendicular / parallel to c, http://minerals.gps.caltech.edu/FILES/Visible/Beryl/taran/Emerald_Zambia.a and .c (data/reference_spectra/variant_emerald_zambian_miku_{eperpc,eparc}.csv)",
   "Bands refitted per ray with bounded energy Gaussians (Cr3+ 4T1 and 4T2, Fe2+ near 825-880 nm, absorption edge below 400 nm), constant baseline removed; scaled to a medium-dark bluish green stone (fit record, emerald.zambian)",
 ]
 fit_record = "docs/color_variants/fit_records/beryl_topaz_tourmaline_andalusite.md#emerald-zambian"
@@ -52,7 +52,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (Caltech Jos, Nigeria).",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: beryl, Jos, Nigeria, light green emerald (M. N. Taran), 0.95 mm, both rays (reference_spectra/variant_emerald_light_jos_nigeria_{eperpc,eparc}.csv)",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: beryl, Jos, Nigeria, light green emerald (M. N. Taran), 0.95 mm, both rays (data/reference_spectra/variant_emerald_light_jos_nigeria_{eperpc,eparc}.csv)",
   "Bands refitted per ray (Cr3+ 4T1 / 4T2, Fe2+ near 808 nm, absorption edge below 400 nm), baseline removed; scaled to a pale green stone (fit record, emerald.light)",
 ]
 fit_record = "docs/color_variants/fit_records/beryl_topaz_tourmaline_andalusite.md#emerald-light"
@@ -80,7 +80,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (GRR 309, sparse digitised traces).",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: beryl GRR 309, golden heliodor, Goias, 3.306 mm, baseline corrected (reference_spectra/variant_heliodor_golden_grr309_{eperpc,eparc}.csv; sparse digitised traces, o-ray 374-1295 nm, e-ray from 410 nm)",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: beryl GRR 309, golden heliodor, Goias, 3.306 mm, baseline corrected (data/reference_spectra/variant_heliodor_golden_grr309_{eperpc,eparc}.csv; sparse digitised traces, o-ray 374-1295 nm, e-ray from 410 nm)",
   "Fe3+ (absorption edge below 400 nm, 427 nm line); minor Fe2+ near 800 nm (Caltech beryl index page). The color is defined relative to the c axis (o = E perpendicular to c, e = E parallel to c): the stone's own c axis decides the face-up look",
 ]
 fit_record = "docs/color_variants/fit_records/beryl_topaz_tourmaline_andalusite.md#heliodor"
@@ -106,7 +106,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (GRR 602).",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: beryl GRR 602, red beryl, Wah Wah Mountains, Utah, 1.559 mm (reference_spectra/variant_red_beryl_grr602_{eperpc,eparc}.csv)",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: beryl GRR 602, red beryl, Wah Wah Mountains, Utah, 1.559 mm (data/reference_spectra/variant_red_beryl_grr602_{eperpc,eparc}.csv)",
   "Mn3+ on the Al site (Nassau and Wood 1968, Am. Mineral. 53:801). The color is defined relative to the c axis (o = E perpendicular to c, e = E parallel to c): the stone's own c axis decides the face-up look",
 ]
 fit_record = "docs/color_variants/fit_records/beryl_topaz_tourmaline_andalusite.md#red-beryl"
@@ -153,8 +153,8 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (GRR 1780).",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: beryl GRR 1780, deep blue aquamarine (Tatu mine, Minas Gerais; stand-in for Santa Maria, there is no Santa Maria sample on the server), 2.449 mm (reference_spectra/variant_aquamarine_santa_maria_grr1780_{eperpc,eparc}.csv)",
-  "Refitted 2026-10-27 per ray (absorption edge below 400 nm, Fe3+ 428 nm, IVCT 660 nm, Fe2+ 830-860 nm, near-infrared band) with the header's visible pedestal (A 0.16 o / 0.40 e) removed first; ONE factor 0.5 over every band, the edge included (owner rule). The crystal's o-ray is yellow-green and its face-up color a teal blue, greener than the trade name suggests",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: beryl GRR 1780, deep blue aquamarine (Tatu mine, Minas Gerais; stand-in for Santa Maria, there is no Santa Maria sample on the server), 2.449 mm (data/reference_spectra/variant_aquamarine_santa_maria_grr1780_{eperpc,eparc}.csv)",
+  "Refitted 2026-10-27 per ray (absorption edge below 400 nm, Fe3+ 428 nm, IVCT 660 nm, Fe2+ 830-860 nm, near-infrared band) with the header's visible pedestal (A 0.16 o / 0.40 e) removed first; ONE factor 0.5 over every band, the edge included. The crystal's o-ray is yellow-green and its face-up color a teal blue, greener than the trade name suggests",
 ]
 fit_record = "docs/color_variants/fit_records/beryl_topaz_tourmaline_andalusite.md#aquamarine-santa-maria"
 
@@ -183,7 +183,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Blue part measured (GRR 1488) at a chosen strength; the Fe3+ amount is estimated.",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: beryl GRR 1488 Lajes Pintada, 5.531 mm (reference_spectra/caltech_aquamarine_grr1488_{eperpc,eparc}_5p531mm.csv) refitted per mm for the Fe2+ / Fe2+-Fe3+ blue; GRR 309 golden heliodor (variant_heliodor_golden_grr309_*.csv) for the added Fe3+ absorption",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: beryl GRR 1488 Lajes Pintada, 5.531 mm (data/reference_spectra/caltech_aquamarine_grr1488_{eperpc,eparc}_5p531mm.csv) refitted per mm for the Fe2+ / Fe2+-Fe3+ blue; GRR 309 golden heliodor (variant_heliodor_golden_grr309_*.csv) for the added Fe3+ absorption",
   "Estimated: the Fe3+ amount of a greenish aquamarine is a free parameter (GIA: unheated aquamarine leans greenish; Caltech GRR 1754: heating turns greenish-yellow to blue)",
 ]
 fit_record = "docs/color_variants/fit_records/beryl_topaz_tourmaline_andalusite.md#aquamarine-greenish"
@@ -217,7 +217,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (GRR 309, sparse digitised traces).",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: beryl GRR 309, golden heliodor, Goias, 3.306 mm, baseline corrected (reference_spectra/variant_heliodor_golden_grr309_{eperpc,eparc}.csv; sparse digitised traces, o-ray 374-1295 nm, e-ray from 410 nm)",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: beryl GRR 309, golden heliodor, Goias, 3.306 mm, baseline corrected (data/reference_spectra/variant_heliodor_golden_grr309_{eperpc,eparc}.csv; sparse digitised traces, o-ray 374-1295 nm, e-ray from 410 nm)",
   "Fe3+ (absorption edge below 400 nm, 427 nm line); minor Fe2+ near 800 nm (Caltech beryl index page). The color is defined relative to the c axis (o = E perpendicular to c, e = E parallel to c): the stone's own c axis decides the face-up look",
 ]
 fit_record = "docs/color_variants/fit_records/beryl_topaz_tourmaline_andalusite.md#heliodor"
@@ -243,7 +243,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (GRR 602).",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: beryl GRR 602, red beryl, Wah Wah Mountains, Utah, 1.559 mm (reference_spectra/variant_red_beryl_grr602_{eperpc,eparc}.csv)",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: beryl GRR 602, red beryl, Wah Wah Mountains, Utah, 1.559 mm (data/reference_spectra/variant_red_beryl_grr602_{eperpc,eparc}.csv)",
   "Mn3+ on the Al site (Nassau and Wood 1968, Am. Mineral. 53:801). The color is defined relative to the c axis (o = E perpendicular to c, e = E parallel to c): the stone's own c axis decides the face-up look",
 ]
 fit_record = "docs/color_variants/fit_records/beryl_topaz_tourmaline_andalusite.md#red-beryl"
@@ -347,7 +347,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (GRR 309, sparse digitised traces).",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: beryl GRR 309, golden heliodor, Goias, 3.306 mm, baseline corrected (reference_spectra/variant_heliodor_golden_grr309_{eperpc,eparc}.csv; sparse digitised traces, o-ray 374-1295 nm, e-ray from 410 nm)",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: beryl GRR 309, golden heliodor, Goias, 3.306 mm, baseline corrected (data/reference_spectra/variant_heliodor_golden_grr309_{eperpc,eparc}.csv; sparse digitised traces, o-ray 374-1295 nm, e-ray from 410 nm)",
   "Fe3+ (absorption edge below 400 nm, 427 nm line); minor Fe2+ near 800 nm (Caltech beryl index page). The color is defined relative to the c axis (o = E perpendicular to c, e = E parallel to c): the stone's own c axis decides the face-up look",
 ]
 fit_record = "docs/color_variants/fit_records/beryl_topaz_tourmaline_andalusite.md#heliodor"
@@ -373,7 +373,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (GRR 602).",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: beryl GRR 602, red beryl, Wah Wah Mountains, Utah, 1.559 mm (reference_spectra/variant_red_beryl_grr602_{eperpc,eparc}.csv)",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: beryl GRR 602, red beryl, Wah Wah Mountains, Utah, 1.559 mm (data/reference_spectra/variant_red_beryl_grr602_{eperpc,eparc}.csv)",
   "Mn3+ on the Al site (Nassau and Wood 1968, Am. Mineral. 53:801). The color is defined relative to the c axis (o = E perpendicular to c, e = E parallel to c): the stone's own c axis decides the face-up look",
 ]
 fit_record = "docs/color_variants/fit_records/beryl_topaz_tourmaline_andalusite.md#red-beryl"
@@ -487,6 +487,7 @@ unit = "per_mm"
 reference_path_mm = 7.0
 estimated = false
 sources = [
+  "Measured spectrum of a Cr-bearing pink topaz.",
   "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: topaz, Bobrovka, Ural (M. N. Taran), 3.0 mm, Cr2O3 0.36, FeO 0.03, MnO 0.02 wt%, E parallel alpha / beta / gamma (variant_topaz_pink_cr_ural_bobrovka_{alpha,beta,gamma}.csv)",
   "Cr3+ 4T2 near 530-560 nm and 4T1 near 390-410 nm; Katlang pink topaz has Cr2O3 0.01-0.03 wt% (Gubelin et al. 1986, G&G 22(3)): the crystal is 12-36 times stronger than a pink gem",
 ]
@@ -620,7 +621,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Colorless: no visible absorption assumed; host edge near 220 nm.",
-  "Colorless topaz: host edge near 220 nm, no absorption in 380-780 nm (repo Report)",
+  "Colorless topaz: host edge near 220 nm, no absorption in 380-780 nm",
 ]
 fit_record = "docs/color_variants/fit_records/beryl_topaz_tourmaline_andalusite.md#topaz-colorless"
 
@@ -628,7 +629,6 @@ fit_record = "docs/color_variants/fit_records/beryl_topaz_tourmaline_andalusite.
   pleochroic = false
   o_ray = []
   e_ray = []
-  beta_ray = []
 
 [[variant]]
 material = "Tourmaline"
@@ -639,9 +639,9 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (GRR 1368).",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: elbaite GRR 1368, dark pink, Otjimbinque, Namibia, 2.188 mm (reference_spectra/variant_tourmaline_rubellite_grr1368_{eperpc,eparc}.csv)",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: elbaite GRR 1368, dark pink, Otjimbinque, Namibia, 2.188 mm (data/reference_spectra/variant_tourmaline_rubellite_grr1368_{eperpc,eparc}.csv)",
   "Mn3+ (5E to 5T2) near 540 nm; GIA tourmaline description",
-  "Single factor 0.8 over every fitted band, the edge included (2026-10-27, owner rule; the earlier 0.79 / 1.04 split differed by 1.3 times)",
+  "Single factor 0.8 over every fitted band, the edge included",
 ]
 fit_record = "docs/color_variants/fit_records/beryl_topaz_tourmaline_andalusite.md#tourmaline-rubellite"
 
@@ -668,7 +668,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Measured rubellite spectrum (GRR 1368) scaled down to a light pink; no light pink spectrum exists.",
-  "the measured rubellite spectrum (GRR 1368, as in tourmaline.rubellite) scaled down to a light pink; no light pink spectrum is available as data (Caltech GRR 565 natural is a figure)",
+  "the measured rubellite spectrum (GRR 1368, as in tourmaline.rubellite) scaled down to a light pink by one factor of 0.2208 over every band, the edge included; no light pink spectrum is available as data (Caltech GRR 565 natural is a figure)",
   "Mn3+, often radiation induced (Caltech tourmaline index page)",
 ]
 fit_record = "docs/color_variants/fit_records/beryl_topaz_tourmaline_andalusite.md#tourmaline-pink"
@@ -676,13 +676,13 @@ fit_record = "docs/color_variants/fit_records/beryl_topaz_tourmaline_andalusite.
   [variant.absorption]
   pleochroic = true
   o_ray = [
-    { center_nm = 285.0, width_nm = 4209.2, peak = 1.324, shape = "energy" },
+    { center_nm = 285.0, width_nm = 4209.2, peak = 0.3405, shape = "energy" },
     { center_nm = 453.6, width_nm = 2459.7, peak = 0.0447, shape = "energy" },
     { center_nm = 542.2, width_nm = 1119.5, peak = 0.1005, shape = "energy" },
     { center_nm = 1028.3, width_nm = 1426.2, peak = 0.02274, shape = "energy" },
   ]
   e_ray = [
-    { center_nm = 307.4, width_nm = 3500.0, peak = 0.3369, shape = "energy" },
+    { center_nm = 307.4, width_nm = 3500.0, peak = 0.0867, shape = "energy" },
     { center_nm = 479.6, width_nm = 2918.8, peak = 0.04735, shape = "energy" },
     { center_nm = 539.3, width_nm = 883.2, peak = 0.0341, shape = "energy" },
   ]
@@ -697,7 +697,7 @@ estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (GRR 3770).",
   "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: elbaite GRR 3770, pure blue, 2.00 mm (variant_tourmaline_indicolite_grr3770_{eperpc,eparc}.csv), checked against GRR 1935 blue, Usakos, 3.641 mm (variant_tourmaline_indicolite_grr1935_blue_*.csv)",
-  "Refitted 2026-10-27 (absorption edge below 400 nm, a weak 640 nm shoulder, Fe2+ 720 nm, near-infrared Fe2+ band per ray) with the visible floor (A 0.394 o / 0.341 e) removed; ONE factor 3.0 over every band, the edge included (owner rule). The measured crystal is a teal green (face-up hue about 155), greener than the trade name suggests; the factor gives a saleable face-up lightness",
+  "Refitted 2026-10-27 (absorption edge below 400 nm, a weak 640 nm shoulder, Fe2+ 720 nm, near-infrared Fe2+ band per ray) with the visible floor (A 0.394 o / 0.341 e) removed; ONE factor 3.0 over every band, the edge included. The measured crystal is a teal green (face-up hue about 155), greener than the trade name suggests; the factor gives a saleable face-up lightness",
   "Fe2+ at 713-720 nm and 1120 nm; the Fe2+ band is almost unpolarized in both crystals (o:e 0.95:0.94 and 0.91:0.98), unlike the 3:1 of the Tourmaline built-in (R2 section 0.2). The o and e sets are stored separately (pleochroic) but nearly equal in the Fe2+ band",
 ]
 fit_record = "docs/color_variants/fit_records/beryl_topaz_tourmaline_andalusite.md#tourmaline-indicolite"
@@ -757,7 +757,7 @@ estimated = true
 sources = [
   "Built from published band positions; strength estimated.",
   "no Chrome tourmaline spectrum is available as data (Caltech GRR 2128, 2467, 1719, 768 are figures). Cr3+ / V3+ bands at 432 nm and 607 nm (green Brumado uvite, 16 400 and 23 140 cm^-1) with the polarization e = 0.4 o (Amstall tourmaline Cr epsilon 39.7 / 15.9)",
-  "Band widths and strengths from docs/chromophores/beryl_topaz_tourmaline_andalusite.md (Report p.22, secondary): Cr2O3 0.2 wt%; GIA: intense green colored mostly by vanadium",
+  "Band widths and strengths from docs/chromophores/beryl_topaz_tourmaline_andalusite.md (Report p.22, secondary): the stored peaks are the catalogue coefficients of 18 and 20 cm^-1 per wt% Cr2O3 at 0.284 wt%; GIA: intense green colored mostly by vanadium",
 ]
 fit_record = "docs/color_variants/fit_records/beryl_topaz_tourmaline_andalusite.md#tourmaline-chrome"
 
@@ -783,7 +783,7 @@ sources = [
   "Strength chosen for a typical face-up color; spectrum measured (GIA R030, a thin Cu-rich section scaled down).",
   "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57 and Rossman, Fritsch and Shigley 1991, Am. Mineral. 76:1479: GIA R030, Sao Jose da Batalha, 0.200 mm thin section (variant_tourmaline_paraiba_r030_{eperpc,eparc}.csv)",
   "Cu2+ (about 700 nm and 900-950 nm, strongest E parallel c; Merkel and Breeding 2009, G&G 45(2)); the o-ray is baseline corrected, the e-ray is not (pedestal fitted and removed)",
-  "Single factor 0.31 over every fitted band, the edge included (2026-10-27, owner rule; the earlier 0.31 / 0.32 split was the same within 4 percent). The e-ray plateau (0.4 mm^-1 raw, visible 700-1000 nm) is deconvolved into three bands and a 1100 nm plateau; the thin section's fit RMS (0.47 mm^-1) equals the visible signal there, so the e-ray is the least certain part",
+  "Single factor 0.31 over every fitted band, the edge included. The e-ray plateau (0.4 mm^-1 raw, visible 700-1000 nm) is deconvolved into three bands and a 1100 nm plateau; the thin section's fit RMS (0.47 mm^-1) equals the visible signal there, so the e-ray is the least certain part",
 ]
 fit_record = "docs/color_variants/fit_records/beryl_topaz_tourmaline_andalusite.md#tourmaline-paraiba"
 
@@ -865,7 +865,7 @@ estimated = true
 sources = [
   "Measured Fe-Ti spectrum plus an estimated Mn3+ part, both at chosen strengths.",
   "Caltech Mineral Spectroscopy Server (G. R. Rossman), CC BY-NC 4.0, DOI 10.7907/jywr-qq57: andalusite, color-zoned crystal, Brazil, FeO 0.35 wt% (M. N. Taran), light zone, normalized 1.0 cm, E parallel c = alpha, b = beta, a = gamma (variant_andalusite_fe_ti_brazil_light_zone_{alpha,beta,gamma}.csv): Fe2+-Ti4+ in alpha",
-  "Estimated: Mn3+ on the Al1 site, bands at 702, 455 and 426 nm (Halenius 1978, Can. Mineral. 16:567); widths and polarization from the repo Report (secondary); the viridine spectra GRR 305 are not available (404 on the server)",
+  "Estimated: Mn3+ on the Al1 site, bands at 702, 455 and 426 nm (Halenius 1978, Can. Mineral. 16:567); widths and polarization from the Report (secondary); the viridine spectra GRR 305 are not available (404 on the server)",
 ]
 fit_record = "docs/color_variants/fit_records/beryl_topaz_tourmaline_andalusite.md#andalusite-greener"
 

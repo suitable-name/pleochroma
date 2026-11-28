@@ -1,0 +1,153 @@
+import { Theme } from "../../theme.slint";
+import { SolidPreviewModel } from "../../models/solid_preview.slint";
+import { ViewportModel } from "../../models/viewport.slint";
+import { ExportModel } from "../../models/export.slint";
+import { EditorModel } from "../../models/editor.slint";
+import { OpticalModel } from "../../models/optical.slint";
+import { TiltModel } from "../../models/tilt.slint";
+import { ManipulateModel } from "../../models/manipulate.slint";
+import { CrystalAxisModel } from "../../models/crystal_axis.slint";
+import { SurfaceModel } from "../../models/surface.slint";
+import { OpticalPanel } from "../gem_viewport/optical_panel.slint";
+import { LiveFigures } from "../gem_viewport/live_figures.slint";
+import { ManipulateOverlay, SliceLineOverlay } from "manipulate_overlay.slint";
+import { ManipulateHintBar } from "hint_bar.slint";
+import { MeetPickOverlay } from "meet_pick_overlay.slint";
+import { EditFigures } from "edit_figures.slint";
+import { CrystalAxisOverlay } from "crystal_axis_overlay.slint";
+import { SurfaceFinishOverlay } from "surface_finish_overlay.slint";
+import { OpticalStrip, ViewportChips } from "overlays.slint";
+import { DesignBanners } from "banners.slint";
+
+// Everything the design viewport draws over its pictures except the toolbar: the drag handles,
+// the crystal axis, the surface finish marks, the Slice line and the Pick Meet rings, then the
+// stack under the toolbar rows (the banners, the hint line, the figures card), the chips at the
+// right and the optical diagnostics. Mounted by `SolidViewportView` (`components/solid_viewport.slint`)
+// over its pictures and under the toolbar. Pointer input is never handled here: the viewport's
+// `drag_area` stays the only TouchArea.
+//
+// The gesture state the viewport owns comes in as properties: the Diagram's zoom and pan, which
+// map the model's unzoomed positions to the screen, and what the picture allows (`handles_on`,
+// `slice_on`, `pick_on`). `top_height` and `bottom_inset` are the toolbar's own.
+export component DesignOverlays inherits Rectangle {
+    // Explicit geometry: an overlay positioned by default would propagate its constraints to the
+    // viewport (see "Sizing notes" in `app.slint`).
+    x: 0px;
+    y: 0px;
+    width: 100%;
+    height: 100%;
+
+    in property <float> diagram_zoom: 1.0;
+    in property <length> diagram_pan_x: 0px;
+    in property <length> diagram_pan_y: 0px;
+    in property <bool> handles_on: false;
+    in property <bool> slice_on: false;
+    in property <bool> pick_on: false;
+    // The toolbar's rows' bottom edge, and the room its Cut To scrubber takes at the bottom.
+    in property <length> top_height: 48px;
+    in property <length> bottom_inset: 0px;
+
+    property <bool> view_only: ViewportModel.view_only;
+    // No design is open and the picture is the placeholder: the start cards (`EditorViewportOverlay`)
+    // lie over the picture, and a figures card has nothing to show there.
+    property <bool> start_cards_shown: EditorModel.enabled && !EditorModel.has_design && ViewportModel.view_owner == 0;
+    property <bool> hint_on: !root.view_only && (ManipulateModel.hint_text != "" || ManipulateModel.provisional_active || root.pick_on);
+    // The hint line is one or two lines (24 or 38 px) and 8 px of gap; the room is the larger.
+    property <length> hint_room: root.hint_on ? 46px : 0px;
+    // The top of the editor's figures card, and whether the view leaves it room above the bottom
+    // row. The folded card is 36px tall: with the Cut To slider mounted and less room than that,
+    // the card would lie over the slider, so it is not mounted (a short view of the narrow stack).
+    property <length> edit_figures_y: root.top_height + 8px + banners.room + root.hint_room;
+    property <bool> edit_figures_fit: root.bottom_inset == 0px || root.height - 64px - root.edit_figures_y >= 36px;
+
+    // The angle/depth/index drag handles of the selected facet, above the images
+    // (`ManipulateModel`, pushed by `gui::editor::manipulate`). In the Diagram view the overlay
+    // maps the model's unzoomed positions through the viewport's zoom and pan.
+    if root.handles_on: ManipulateOverlay {
+        zoom: SolidPreviewModel.view_mode == 3 ? root.diagram_zoom : 1.0;
+        pan_x: SolidPreviewModel.view_mode == 3 ? root.diagram_pan_x : 0px;
+        pan_y: SolidPreviewModel.view_mode == 3 ? root.diagram_pan_y : 0px;
+    }
+
+    // The crystal axis (and a biaxial stone's Second Axis) over the stone, with their drag
+    // handles (`CrystalAxisModel`, pushed by `gui::editor::manipulate::crystal_axis_overlay`). In
+    // the Diagram view the overlay maps the model's unzoomed positions through the zoom and pan.
+    if CrystalAxisModel.overlay_visible && !root.view_only: CrystalAxisOverlay {
+        zoom: SolidPreviewModel.view_mode == 3 ? root.diagram_zoom : 1.0;
+        pan_x: SolidPreviewModel.view_mode == 3 ? root.diagram_pan_x : 0px;
+        pan_y: SolidPreviewModel.view_mode == 3 ? root.diagram_pan_y : 0px;
+    }
+    // A picture of another design: its crystal axis as a read-only line, without handles
+    // (`CrystalAxisModel.live_*`, pushed by `gui::editor::manipulate::live_crystal_axis`).
+    if root.view_only && CrystalAxisModel.live_overlay_visible: CrystalAxisOverlay {
+        live: true;
+    }
+
+    // The Show Surface Finish marks (`SurfaceModel`, pushed by
+    // `gui::editor::manipulate::surface_overlay`).
+    if SurfaceModel.overlay_visible && !root.view_only: SurfaceFinishOverlay { }
+
+    // The Slice tool's rubber band while a line is being drawn.
+    if ManipulateModel.slice_line_visible && root.slice_on && SolidPreviewModel.view_mode != 3: SliceLineOverlay { }
+
+    // The corners Pick mode offers, as rings with a plate on the lit one.
+    if ManipulateModel.pick_rings.length > 0 && root.pick_on && SolidPreviewModel.view_mode != 3: MeetPickOverlay { }
+
+    // The banners: a problem with the solid, a problem with the traced picture, facets cut away,
+    // the view of a render job; centred under the toolbar rows.
+    banners := DesignBanners {
+        x: 0px;
+        y: root.top_height + 8px;
+        width: root.width;
+        height: self.preferred-height;
+        avail: root.width - 24px;
+    }
+
+    // The one-line hint under the toolbar row (with the Slice tool's buttons at its
+    // right end); hidden while it has nothing to say.
+    if root.hint_on: ManipulateHintBar { toolbar_height: root.top_height + banners.room; }
+
+    // The figures: against the Baseline for the editor's design, the face-up figures for any other
+    // picture. Not in the Diagram, which draws no stone to read them against.
+    if SolidPreviewModel.view_mode != 3 && !root.view_only && root.edit_figures_fit: EditFigures {
+        x: 12px;
+        y: root.edit_figures_y;
+        narrow: root.width < 900px;
+        // Down to the bottom row (the Cut slider, the status line): the card folds when its
+        // open height does not fit, as in the short view of the narrow stack.
+        room: root.height - 64px - self.y;
+        view_right: root.absolute-position.x + root.width - 12px;
+        view_bottom: root.absolute-position.y + root.height - 64px;
+    }
+    if SolidPreviewModel.view_mode != 3 && root.view_only && !root.start_cards_shown: LiveFigures {
+        x: 12px;
+        y: root.top_height + 8px + banners.room;
+        narrow: root.width < 900px;
+        view_right: root.absolute-position.x + root.width - 12px;
+        view_bottom: root.absolute-position.y + root.height - 64px;
+    }
+
+    // The chips at the right, under the toolbar rows and the banners, clear of the figures card.
+    chips := ViewportChips {
+        x: root.width - self.width - 12px;
+        y: root.top_height + 8px + banners.room + root.hint_room;
+        width: min(380px, root.width - 24px);
+        height: self.preferred-height;
+    }
+
+    // The Optical Diagnostics popover, toggled from the toolbar. It sits under the chips on the
+    // right, clear of the figures card and the status pill.
+    if SolidPreviewModel.path_selected && OpticalModel.panel_open && !TiltModel.dialog_open && !ExportModel.is_open && !ViewportModel.material_editor_open: OpticalPanel {
+        x: root.width - self.width - 12px;
+        y: chips.y + chips.height + 6px;
+        width: min(460px, root.width - 24px);
+        height: min(420px, max(160px, root.height - chips.y - chips.height - 130px));
+    }
+
+    // The legend strip of the diagnostics, above the bottom row.
+    if OpticalModel.enabled && SolidPreviewModel.path_selected: OpticalStrip {
+        x: 12px;
+        y: root.height - self.height - 56px - root.bottom_inset;
+        width: root.width - 24px;
+    }
+}

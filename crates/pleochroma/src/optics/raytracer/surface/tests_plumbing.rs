@@ -6,9 +6,9 @@ use glam::Vec3;
 use super::{
     EdgeAbrasion, FacetSurface, FacetingMachine, PolishPreset, SurfaceScene,
     dispatch::{SurfaceQuery, begin_facet_surface},
-    edge::{EdgeBand, edge_distance},
+    edge::{EdgeBand, edge_distance, in_edge_band},
     merged_facet_finishes,
-    tis::tis_reflection,
+    tis::{tis_reflection, tis_transmission},
 };
 use crate::{
     geometry::plane::GpuFacetPlane,
@@ -113,6 +113,25 @@ fn the_edge_distance_is_the_nearest_other_plane() {
     assert_eq!(edge_distance(&planes[..1], Vec3::ZERO, 0), f32::INFINITY);
 }
 
+/// Two facets meeting at a shallow angle: the band is `width` wide on the facet, not
+/// `width / sin(angle)`.
+#[test]
+fn the_edge_band_is_measured_along_the_facet() {
+    let (sin, cos) = 10.0f32.to_radians().sin_cos();
+    let tilted = Vec3::new(sin, 0.0, cos);
+    // The top facet is `z = 0.5`; the tilted one meets it along `x = 0.5`.
+    let planes = [
+        GpuFacetPlane::new(Vec3::Z, -0.5),
+        GpuFacetPlane::new(tilted, -0.5f32.mul_add(cos, 0.5 * sin)),
+    ];
+    let point = |x: f32| Vec3::new(x, 0.0, 0.5);
+    assert!((edge_distance(&planes, point(0.4), 0) - 0.1).abs() < 1e-5);
+    assert!((edge_distance(&planes, point(0.5), 0)).abs() < 1e-5);
+    // 0.1 from the edge is outside a 0.05 band; the plane distance alone (0.017) would be inside.
+    assert!(!in_edge_band(&planes, point(0.4), 0, 0.05));
+    assert!(in_edge_band(&planes, point(0.46), 0, 0.05));
+}
+
 #[test]
 fn a_roughness_floor_raises_a_polish_and_keeps_the_rest() {
     let ideal = FacetSurface::IDEAL.with_rq_at_least(12.0);
@@ -196,17 +215,24 @@ fn the_tis_boost_dulls_the_polish_next_to_the_band() {
         halo as f64 / f64::from(seeds)
     };
 
-    // 5 mm from the +X face: the full boost.
+    // 0.005 model units from the +X face: the full boost.
+    let n_hero = material.dispersion.evaluate(LAMBDAS[0]);
+    let halo_at = |rq: f32| {
+        f64::from(
+            tis_reflection(rq, 1.0, cos_i, LAMBDAS[0])
+                .max(tis_transmission(rq, 1.0, n_hero, cos_i, LAMBDAS[0])),
+        )
+    };
     let rim = fraction_at(Vec3::new(0.495, 0.5, 0.0));
-    let expected = f64::from(tis_reflection(25.0, 1.0, cos_i, LAMBDAS[0]));
+    let expected = halo_at(25.0);
     let sigma = (expected * (1.0 - expected) / f64::from(seeds)).sqrt();
     assert!(
         (rim - expected).abs() < 5.0 * sigma,
         "rim halo fraction {rim}, expected {expected}"
     );
-    // 15 mm: half the boost, so less scatter.
+    // 0.015 model units: half the boost, so less scatter.
     let outer = fraction_at(Vec3::new(0.485, 0.5, 0.0));
-    let expected_outer = f64::from(tis_reflection(12.5, 1.0, cos_i, LAMBDAS[0]));
+    let expected_outer = halo_at(12.5);
     let sigma_outer = (expected_outer * (1.0 - expected_outer) / f64::from(seeds)).sqrt();
     assert!(
         (outer - expected_outer).abs() < 5.0 * sigma_outer,

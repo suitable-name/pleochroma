@@ -661,10 +661,7 @@ pub fn adopt_stone(db: &Database, request: &AdoptRequest<'_>) -> Result<AdoptOut
     {
         bail!("'{name}' is the name of a built-in material; rename the rough first");
     }
-    let replaced = db
-        .get_custom_materials()?
-        .iter()
-        .any(|row| row.name.eq_ignore_ascii_case(&name));
+    let replaced = db.get_custom_material(&name)?.is_some();
 
     let row = adopted_row(&name, request.host, &adopted);
     let zoning_row = MaterialZoningRow {

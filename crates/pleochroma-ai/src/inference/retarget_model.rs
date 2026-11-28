@@ -25,8 +25,9 @@ use crate::{
     env::{RetargetEnv, RetargetEnvConfig},
     model::{Checkpoint, GemstoneSetAttentionNetwork, TrainingMode},
 };
-use pleochroma_cut_core::meet_preservation::PreservationFacts;
-use pleochroma_cut_core::{Design, ObjectiveWeights, ResolvedMaterial};
+use pleochroma_cut_core::{
+    Design, ObjectiveWeights, ResolvedMaterial, meet_preservation::PreservationFacts,
+};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 

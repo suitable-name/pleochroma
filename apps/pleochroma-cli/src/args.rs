@@ -28,6 +28,7 @@ mod batch;
 mod image_compare;
 mod materials;
 mod parsers;
+mod sapphire;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -46,6 +47,8 @@ mod tests_path_cache;
 #[cfg(test)]
 mod tests_render_accel;
 #[cfg(test)]
+mod tests_sapphire;
+#[cfg(test)]
 mod tests_snap_meets;
 mod types;
 mod values;
@@ -56,6 +59,7 @@ use parsers::{
     parse_census, parse_export, parse_info, parse_metrics, parse_optimize, parse_render_job,
     parse_retarget, parse_snap_meets, parse_solve, parse_sweep, parse_validate,
 };
+use sapphire::parse_sapphire;
 #[cfg(test)]
 #[cfg(feature = "adaptive-sampling")]
 pub use types::AdaptiveArgs;
@@ -63,11 +67,11 @@ pub use types::AdaptiveArgs;
 #[cfg(feature = "beam")]
 pub use types::BeamArgs;
 pub use types::{
-    Batch, CensusArgs, Command, ExportArgs, ExportFormat, Exposure, ImageCompareArgs, InfoArgs,
-    JobCommandKind, MarkdownTable, MaterialArg, MaterialColumn, MaterialFilter, MaterialScale,
-    MaterialsArgs, MaterialsFormat, MetricsArgs, Mode, OptimizeArgs, RenderJobArgs, ReportFormat,
-    ReportStyle, RetargetArgs, SnapLimit, SnapMeetsArgs, SolveArgs, SweepArgs, Topic, ValidateArgs,
-    lighting_name, preset_name,
+    Anneal, Batch, CensusArgs, Command, ExportArgs, ExportFormat, Exposure, ImageCompareArgs,
+    InfoArgs, JobCommandKind, MarkdownTable, MaterialArg, MaterialColumn, MaterialFilter,
+    MaterialScale, MaterialsArgs, MaterialsFormat, MetricsArgs, Mode, OptimizeArgs, RenderJobArgs,
+    ReportFormat, ReportStyle, RetargetArgs, SapphireArgs, SnapLimit, SnapMeetsArgs, SolveArgs,
+    SweepArgs, Topic, ValidateArgs, lighting_name, preset_name,
 };
 #[cfg(test)]
 pub use types::{CensusBuiltins, CensusOutput, PathCacheArgs};
@@ -107,10 +111,11 @@ pub fn parse(argv: &[String]) -> Result<Command, String> {
         "render" => parse_render_job(JobCommandKind::Render, rest).map(Command::Render),
         "tilt-video" => parse_render_job(JobCommandKind::TiltVideo, rest).map(Command::TiltVideo),
         "image-compare" => parse_image_compare(rest),
+        "sapphire" => parse_sapphire(rest),
         other => Err(format!(
             "unknown command {other:?} (expected info, materials, solve, metrics, validate, \
-             optimize, retarget, sweep, snap-meets, export, census, render, tilt-video or \
-             image-compare; see --help)"
+             optimize, retarget, sweep, snap-meets, export, census, render, tilt-video, \
+             image-compare or sapphire; see --help)"
         )),
     }
 }

@@ -50,7 +50,7 @@ use pleochroma::{
     simd::PlanesSoA32,
 };
 use pleochroma_cut_core::native::{
-    SnapshotColor, gem_material_from_custom_snapshot, snapshot_color,
+    DesignFileError, SnapshotColor, snapshot_color, try_gem_material_from_custom_snapshot,
 };
 use pleochroma_editor::material_lookup::{EditorMaterialLookup, traced_gem_material_at_width};
 use pleochroma_formats::native::{ColorRecipeDto, CustomMaterialSnapshot, RayBandsTable};
@@ -172,7 +172,7 @@ impl RayBandsSpec {
 }
 
 /// A custom material as the design file's `[material.custom]` table records it --
-/// the fields `native::gem_material_from_custom_snapshot` reads.
+/// the fields `native::try_gem_material_from_custom_snapshot` reads.
 ///
 /// A mirror rather than `CustomMaterialSnapshot` itself: that type flattens unknown TOML
 /// keys into a map, which postcard (not self-describing) cannot encode.
@@ -210,7 +210,7 @@ pub struct CustomMaterialSpec {
     /// The snapshot's per-ray body color (`absorption_ray_bands_per_mm`): the rows of each
     /// direction of a material whose color depends on it. `None` for an isotropic color. It wins
     /// over [`Self::absorption_bands`] when it fits the material's optical character, as in
-    /// `native::gem_material_from_custom_snapshot`. Wire version 31 (appended last; one `00`
+    /// `native::try_gem_material_from_custom_snapshot`. Wire version 31 (appended last; one `00`
     /// tag byte when `None`).
     #[serde(default)]
     pub absorption_ray_bands: Option<RayBandsSpec>,
@@ -267,11 +267,15 @@ impl CustomMaterialSpec {
         )
     }
 
-    /// Builds the material through `native::gem_material_from_custom_snapshot`, the
+    /// Builds the material through `native::try_gem_material_from_custom_snapshot`, the
     /// same conversion the desktop uses when it restores a file's custom material.
-    #[must_use]
-    pub fn to_gem_material(&self) -> GemMaterial {
-        gem_material_from_custom_snapshot(&self.name, &self.to_snapshot())
+    ///
+    /// # Errors
+    ///
+    /// The snapshot holds a number the material cannot use (the conversion's own
+    /// [`DesignFileError`]).
+    pub fn try_to_gem_material(&self) -> Result<GemMaterial, DesignFileError> {
+        try_gem_material_from_custom_snapshot(&self.name, &self.to_snapshot())
     }
 
     /// Whether this material's color renders from its physics recipe (which also decides
@@ -344,7 +348,7 @@ pub struct MaterialSpec {
     pub name: String,
     /// The session's custom materials (the desktop's `custom_materials`), as built
     /// materials; they win over a built-in with the same name. A file's custom-material
-    /// snapshot becomes one through [`CustomMaterialSpec::to_gem_material`].
+    /// snapshot becomes one through [`CustomMaterialSpec::try_to_gem_material`].
     pub custom_materials: Vec<GemMaterial>,
     /// `Some` when the render is linked to the editor's design (the desktop's
     /// `material_override`): the material is then `traced_gem_material(name, ..)` with

@@ -89,9 +89,10 @@ fn the_census_policy_accepts_what_the_constant_retarget_refuses_on_a_ten_degree_
     assert!((deltas.junction_disp - 0.214).abs() < 0.005, "{deltas:?}");
     assert!((deltas.travel_scale - 0.214).abs() < 0.005, "{deltas:?}");
     assert!(deltas.excess_junction().abs() < 0.01, "{deltas:?}");
-    // The depth is measured in width units and the travel in the same units.
+    // The depth is measured in width units and the travel in the same units, so a pure hinge
+    // turn leaves no excess there either.
     if let Some(excess) = deltas.excess_depth() {
-        assert!(excess.is_finite(), "{deltas:?}");
+        assert!(excess.abs() < 0.01, "{deltas:?}");
     }
 }
 
@@ -119,7 +120,8 @@ fn the_octahedron_baseline_reports_its_structure() {
     assert!(structure.reach_fallbacks_possible <= 8);
     // An exact design misses its own meets by rounding only.
     assert!(baseline.max_slack() <= 2e-6, "{}", baseline.max_slack());
-    assert!((baseline.identify_radius() - 5e-5).abs() <= 1e-18);
+    // The product identifies meets at three ten-thousandths of the stone.
+    assert!((baseline.identify_radius() - 3e-4).abs() <= 1e-18);
     assert!(baseline.width() > 0.0);
     assert!(baseline.shape().aspect.is_finite());
 }
@@ -128,13 +130,6 @@ fn the_octahedron_baseline_reports_its_structure() {
 fn kinds_are_stable_strings() {
     let every = [
         (PreservationViolation::Cancelled, "cancelled"),
-        (
-            PreservationViolation::AtSurfaces {
-                detail: "x".into(),
-                surfaces: Vec::new(),
-            },
-            "at_surfaces",
-        ),
         (
             PreservationViolation::InvalidBaseline(String::new()),
             "invalid_baseline",
@@ -173,19 +168,21 @@ fn kinds_are_stable_strings() {
         assert!(!seen.contains(expected), "{expected} repeats");
         seen.push(*expected);
     }
-    // The surface-annotated forms keep the kind of the failure they annotate.
-    for (detail, expected) in [
-        ("Original junction #1 would separate.", "detached_junction"),
-        ("Original facet #1 would disappear.", "lost_facet"),
-        (
-            "Original edge #1 would collapse or disconnect.",
-            "collapsed_edge",
-        ),
+    // The surface-annotated forms keep the kind of the failure they annotate, as `annotate`
+    // wraps it, and print its text before the surface names.
+    for wrapped in [
+        PreservationViolation::DetachedJunction(0),
+        PreservationViolation::LostFacet(0),
+        PreservationViolation::CollapsedEdge(0),
     ] {
         let annotated = PreservationViolation::AtSurfaces {
-            detail: detail.into(),
-            surfaces: Vec::new(),
+            inner: Box::new(wrapped.clone()),
+            surfaces: vec!["name".into()],
         };
-        assert_eq!(annotated.kind(), expected);
+        assert_eq!(annotated.kind(), wrapped.kind(), "{wrapped}");
+        assert_eq!(
+            annotated.to_string(),
+            format!("{wrapped} Affected surfaces: name."),
+        );
     }
 }

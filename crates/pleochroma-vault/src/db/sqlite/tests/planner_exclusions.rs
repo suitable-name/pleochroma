@@ -244,14 +244,14 @@ fn an_excluded_design_is_still_listed_and_searchable_and_the_flag_is_orthogonal_
 
     assert_eq!(db.all_entry_ids().unwrap(), vec![cube, round]);
     let listed: Vec<i64> = db
-        .search_diagrams("", "All", "All", &RangeFilter::default())
+        .search_diagrams("", None, None, &RangeFilter::default())
         .unwrap()
         .iter()
         .map(|item| item.id)
         .collect();
     assert_eq!(listed, vec![cube, round]);
     let by_title: Vec<i64> = db
-        .search_diagrams("cube", "All", "All", &RangeFilter::default())
+        .search_diagrams("cube", None, None, &RangeFilter::default())
         .unwrap()
         .iter()
         .map(|item| item.id)

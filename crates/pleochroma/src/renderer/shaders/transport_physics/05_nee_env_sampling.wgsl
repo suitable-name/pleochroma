@@ -88,15 +88,16 @@ fn pdf_uv_to_solid_angle_from_sin(pdf_uv: f32, sin_theta: f32) -> f32 {
 }
 
 fn hdr_wrap_x(x: i32, width: i32) -> u32 {
-    return u32(((x % width) + width) % width);
+    let w = max(width, 1);
+    return u32(((x % w) + w) % w);
 }
 
 fn hdr_clamp_y(y: i32, height: i32) -> u32 {
-    return u32(clamp(y, 0, height - 1));
+    return u32(clamp(y, 0, max(height, 1) - 1));
 }
 
 fn asymmetric_gaussian(x: f32, mu: f32, sigma_lo: f32, sigma_hi: f32) -> f32 {
-    var sigma: f32;
+    var sigma: f32 = sigma_hi;
     if (x < mu) {
         sigma = sigma_lo;
     } else {
@@ -174,7 +175,7 @@ struct Dist2dSample {
 // ---------------------------------------------------------------------------------
 
 const NUM_CHANNELS: u32 = 8u;
-const NORM_FACTOR: f32 = (400.0 / 8.0) / 106.856;
+const NORM_FACTOR: f32 = (400.0 / 8.0) / 106.85547;
 
 // cie_1931_cmf -- color::cie1931::cie_1931_cmf: CIE 1931 2-degree observer, tabulated at
 // 5nm (380-780nm, CIE_15_2004_CMF_TABLE) and linearly interpolated -- ported identically

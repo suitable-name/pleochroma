@@ -325,8 +325,7 @@ impl Parser<'_> {
             .iter()
             .filter(|section| !section.title.is_empty())
             .min_by_key(|section| section.level)
-            .map(|section| section.title.clone())
-            .unwrap_or_default();
+            .map_or_default(|section| section.title.clone());
         Chapter {
             title,
             sections,

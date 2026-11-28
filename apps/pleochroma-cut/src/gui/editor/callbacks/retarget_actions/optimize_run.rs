@@ -33,7 +33,7 @@ use crate::{
     gui::editor::{
         auto_solve,
         retarget::{
-            CrownShift, GirdleAllowance, RetargetPlan, build_plan,
+            CrownShift, GirdleAllowance, RetargetPlan, build_shift_plan,
             check::RetargetCheck,
             search::{
                 EFFORT_CHOICES, RANGE_CHOICES_DEG, SearchError, SearchInputs, SearchReport,
@@ -170,6 +170,7 @@ fn progress_text(
         SearchStage::Polish => "Fine-tuning",
         SearchStage::FinalFull => "Scoring the results",
         SearchStage::Screening => "Choosing starting points",
+        SearchStage::Rows => "Moving the rows together",
     };
     let seconds = elapsed.as_secs_f64();
     let left = if evaluations >= 10 && seconds >= 2.0 && evaluations < total_steps {
@@ -468,7 +469,7 @@ pub(super) fn start_search(
         scale_by_ratio: model.get_scale_crown_by_ratio(),
         follow_pavilion: model.get_crown_follows_pavilion(),
     };
-    let plan = build_plan(&design, &target, crown, &custom);
+    let plan = build_shift_plan(&design, &target, crown, &custom);
     if plan.moving_count() == 0 {
         model.set_search_error(NOTHING_TO_SEARCH.into());
         return;
@@ -575,8 +576,7 @@ fn spawn_worker(job: SearchJob, ui_weak: slint::Weak<MainWindow>) {
         let edits = catch_unwind(AssertUnwindSafe(|| {
             outcome
                 .as_ref()
-                .map(|report| pick::prevalidated_edits(report, &design))
-                .unwrap_or_default()
+                .map_or_default(|report| pick::prevalidated_edits(report, &design))
         }))
         .unwrap_or_default();
         let _ = ui_weak.upgrade_in_event_loop(move |ui| {

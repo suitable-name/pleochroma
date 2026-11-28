@@ -288,9 +288,8 @@ fn apply_save(
     let existing = usize::try_from(form.index)
         .ok()
         .and_then(|i| design.tiers.get(i));
-    let (imported_meet, original_notes) = existing
-        .map(|t| (t.imported_meet.clone(), t.original_notes.clone()))
-        .unwrap_or_default();
+    let (imported_meet, original_notes) =
+        existing.map_or_default(|t| (t.imported_meet.clone(), t.original_notes.clone()));
     let other_tier_names = other_tier_names_excluding(design, form.index);
     let mut tier = parse_tier_form(TierFormFields {
         angle: &form.angle,
@@ -345,8 +344,7 @@ fn apply_save(
         .design
         .tiers
         .get(index)
-        .map(|tier| tier_nudge_label(tier, index))
-        .unwrap_or_default();
+        .map_or_default(|tier| tier_nudge_label(tier, index));
     Ok(Saved {
         index,
         added: form.index < 0,

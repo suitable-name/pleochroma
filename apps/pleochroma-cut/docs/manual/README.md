@@ -1,6 +1,6 @@
 # Pleochroma Cut — User Manual
 
-Pleochroma Cut is a desktop program for lapidaries: a catalogue
+Pleochroma Cut is a desktop program for lapidaries: a catalog
 browser for faceting designs, a physically based spectral renderer that
 shows any design in a chosen gem material and reports its optical
 performance, and a cutting-design editor that
@@ -15,8 +15,8 @@ exporting a design of your own.
 1. [Getting Started](01-getting-started.md) — the main window, where your
    library and settings live, and whether the editor is available on your
    build.
-2. [Browsing the Catalogue and Viewing a Design](02-catalogue-and-viewing.md)
-   — searching and filtering, the 3D viewport's controls, and the
+2. [Browsing the Catalog and Viewing a Design](02-catalogue-and-viewing.md)
+   — searching and filtering, the picture's controls, and the
    tilt-performance graph.
 3. [Loading a Design into the Editor and Understanding the Tier List](03-loading-and-tier-list.md)
    — cutting-instructions terms, loading a design, starting a new one, and
@@ -36,7 +36,7 @@ exporting a design of your own.
 7. [Creating a New Design from Scratch: A Worked Example](07-new-design-worked-example.md)
    — a full walkthrough building an 8-fold stone tier by tier.
 8. [Deep Solve, Optimize, Adopt, and Apply](08-deep-solve-optimize-adopt.md)
-   — verifying a solve against catalogue proportions, every Optimize
+   — verifying a solve against catalog proportions, every Optimize
    control (weights, budget/starts/seed, Polish, Only Selected Tiers, Preview),
    Adopt/Adopt All/Adopt Sel., and fixing a tier whose solve is uncertain.
    Also Tune, the hand-driven mode of the Optimize tab.
@@ -45,7 +45,7 @@ exporting a design of your own.
    work.
 10. [Remote Worker Setup](10-remote-worker-setup.md) — certificates,
     setting up the remote coordinator, testing the connection, full data vs.
-    final picture transfer, how many pictures a catalogue batch keeps in
+    final picture transfer, how many pictures a catalog batch keeps in
     flight on it, HDR scenes, troubleshooting a connection gone quiet, and running
     a coordinator as a Linux service. Chapter 30 covers the coordinator's own window.
 11. [Saving and File Formats](11-saving-and-file-formats.md) — `.asc`
@@ -55,8 +55,8 @@ exporting a design of your own.
     — a consolidated symptom/cause/fix table, where to find the app's log
     file and how to raise its verbosity, and every current limitation in
     one place.
-13. [The Solid Inspection View](13-solid-inspection-view.md) — the Edit
-    tab's second viewport: view modes, orbiting, hover/click facet
+13. [The Solid Inspection View](13-solid-inspection-view.md) — the picture of the
+    Design place in all its views: view modes, orbiting, hover/click facet
     picking, dragging a facet's angle/depth/index handles, slicing a new
     facet with the mouse, the critical-angle and pending-edit overlays, and
     its own "Not solved" banner.
@@ -153,7 +153,7 @@ exporting a design of your own.
 - [Appendix A: Glossary](appendix-a-glossary.md) — faceting and optics
   terms used throughout this manual.
 - [Appendix B: Keyboard Shortcuts](appendix-b-keyboard-shortcuts.md) —
-  every global shortcut, plus the tier list's, the Solid viewport's and the
+  every global shortcut, plus the tier list's, the picture's and the
   angle fields' own keyboard and mouse shortcuts.
 - [Appendix C: Built-in Render Materials](appendix-c-render-materials.md)
   — every built-in material's refractive index, birefringence, optical

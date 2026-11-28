@@ -49,7 +49,7 @@ fn a_turned_box_gets_its_width_on_x_and_its_length_on_z_and_is_centred() {
     let planes = turned_box(DVec3::new(1.0, 1.5, 3.0), 30.0, DVec3::new(0.7, 0.2, -0.4));
     let mesh = design_mesh_from_planes(&planes, &[]).expect("a box closes");
     let (low, high) = bounds(&mesh);
-    assert!((low + high).length() < 1e-9, "bounding box is centred");
+    assert!((low + high).length() < 1e-9, "bounding box is centered");
     // The frame comes from f32-rounded corners (like the planner's cached hull), so the
     // box is axis-aligned to about 1e-7 rad.
     assert!((high - low - DVec3::new(2.0, 3.0, 6.0)).length() < 1e-5);
@@ -150,7 +150,7 @@ fn the_caliper_frame_agrees_with_the_hull_pipeline_on_a_turned_box() {
         for &corner in &facet.ring {
             assert!(
                 hull_corners.iter().any(|&h| (h - corner).length() < 1e-5),
-                "mesh corner {corner:?} is not a centred hull corner"
+                "mesh corner {corner:?} is not a centered hull corner"
             );
         }
     }

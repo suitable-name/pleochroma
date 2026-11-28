@@ -4,9 +4,11 @@ use super::{
     super::{per_axis_dispersion_to_json, structure_spec_to_json},
     *,
 };
-use crate::native::{dispersion_model_to_json, gem_material_from_custom_snapshot};
+use crate::{
+    material::test_fixtures::{cauchy, ruby},
+    native::{dispersion_model_to_json, gem_material_from_custom_snapshot},
+};
 use pleochroma::optics::{
-    chromophore::{ChromophoreCatalogue, ColorRecipe, ResolvedBands, resolve},
     dispersion::DispersionModel,
     inclusions::{
         CrystalDir, Family, FamilyKind,
@@ -37,15 +39,6 @@ fn plain(name: &str) -> LibraryMaterial<'_> {
         structure_json: None,
         gem_data_json: None,
     }
-}
-
-fn ruby() -> ColorRecipe {
-    let catalogue = ChromophoreCatalogue::global();
-    let mut recipe = ColorRecipe::new("corundum", catalogue.data_version);
-    recipe.set_amount("Cr", 0.3);
-    let (tensor, _) = resolve(&recipe, catalogue).expect("ruby resolves");
-    recipe.resolved_bands = ResolvedBands::from_tensor(&tensor);
-    recipe
 }
 
 #[test]
@@ -148,7 +141,7 @@ fn a_stored_dispersion_model_builds_the_curve_and_a_bad_one_takes_the_plain_path
 #[test]
 fn a_physics_recipe_renders_from_its_bands_and_a_fantasy_colour_does_not() {
     let mode = ColorMode::physics(ruby(), [0.4, 0.9, 1.8]);
-    let json = mode.to_json();
+    let json = mode.try_to_json().expect("serialises");
     let physics = LibraryMaterial {
         absorption_rgb: [0.4, 0.9, 1.8],
         color_recipe_json: Some(&json),
@@ -156,7 +149,9 @@ fn a_physics_recipe_renders_from_its_bands_and_a_fantasy_colour_does_not() {
     };
     assert_eq!(physics.gem_material().absorption, mode.resolve_tensor());
 
-    let fantasy_json = ColorMode::fantasy([0.4, 0.9, 1.8]).to_json();
+    let fantasy_json = ColorMode::fantasy([0.4, 0.9, 1.8])
+        .try_to_json()
+        .expect("serialises");
     let fantasy = LibraryMaterial {
         absorption_rgb: [0.4, 0.9, 1.8],
         color_recipe_json: Some(&fantasy_json),
@@ -345,7 +340,7 @@ fn the_snapshot_carries_a_stored_model_and_a_recipe_with_its_fallback_colour() {
     };
     let model_json = dispersion_model_to_json(&model);
     let mode = ColorMode::physics(ruby(), [0.4, 0.9, 1.8]);
-    let recipe_json = mode.to_json();
+    let recipe_json = mode.try_to_json().expect("serialises");
     let row = LibraryMaterial {
         absorption_rgb: [0.1, 0.2, 0.3],
         color_recipe_json: Some(&recipe_json),
@@ -367,7 +362,9 @@ fn the_snapshot_carries_a_stored_model_and_a_recipe_with_its_fallback_colour() {
     assert_eq!(ColorMode::from_json(&dto.recipe_json), Some(mode));
 
     // A fantasy colour (a payload with no recipe) writes no recipe at all.
-    let fantasy_json = ColorMode::fantasy([0.4, 0.9, 1.8]).to_json();
+    let fantasy_json = ColorMode::fantasy([0.4, 0.9, 1.8])
+        .try_to_json()
+        .expect("serialises");
     let fantasy = LibraryMaterial {
         color_recipe_json: Some(&fantasy_json),
         ..plain("Ruby")
@@ -424,136 +421,6 @@ fn a_row_with_bands_is_coloured_by_them_and_without_bands_by_the_triple() {
         ..triple_only
     };
     assert_eq!(broken.gem_material(), triple_only.gem_material());
-}
-
-// ---- per-ray colors of a custom material that is not isotropic ----
-
-fn two_rays() -> RayBandRows {
-    RayBandRows {
-        o: vec![[460.0, 2500.0, 0.25]],
-        e: vec![[540.0, 2500.0, 0.1], [620.0, 40.0, 0.05]],
-        beta: None,
-    }
-}
-
-fn three_rays() -> RayBandRows {
-    RayBandRows {
-        beta: Some(vec![[500.0, 2500.0, 0.2]]),
-        ..two_rays()
-    }
-}
-
-/// A uniaxial row (`optical_character` stored) that carries `json` as its band column.
-fn uniaxial_with(json: &str) -> LibraryMaterial<'_> {
-    LibraryMaterial {
-        birefringence: 0.008,
-        optical_character: Some("UniaxialNegative"),
-        crystal_system: Some("Trigonal"),
-        absorption_rgb: [0.2, 0.4, 0.6],
-        absorption_bands_json: Some(json),
-        ..plain("Pleochroic")
-    }
-}
-
-#[test]
-fn ray_rows_round_trip_through_their_json() {
-    for rays in [two_rays(), three_rays()] {
-        let json = absorption_ray_bands_to_json(&rays).expect("rows serialise");
-        assert_eq!(absorption_ray_bands_from_json(&json), Some(rays));
-    }
-    assert_ne!(absorption_ray_bands_to_json(&three_rays()).unwrap(), "");
-    // A ray without usable rows, blank and malformed text are refused.
-    let mut empty = two_rays();
-    empty.e.clear();
-    assert_eq!(absorption_ray_bands_to_json(&empty), None);
-    let mut bad = two_rays();
-    bad.o[0][2] = -1.0;
-    assert_eq!(absorption_ray_bands_to_json(&bad), None);
-    for text in ["", "{}", "not json", "{\"o\":[],\"e\":[[1.0,2.0,3.0]]}"] {
-        assert_eq!(absorption_ray_bands_from_json(text), None, "{text:?}");
-    }
-}
-
-#[test]
-fn the_two_stored_forms_are_told_apart() {
-    let list = absorption_bands_to_json(&BANDS).expect("rows serialise");
-    assert_eq!(absorption_ray_bands_from_json(&list), None);
-    let rays = absorption_ray_bands_to_json(&two_rays()).expect("rows serialise");
-    assert_eq!(absorption_bands_from_json(&rays), None);
-}
-
-#[test]
-fn a_per_ray_row_builds_a_pleochroic_material_of_its_own_rank() {
-    let json = absorption_ray_bands_to_json(&two_rays()).expect("rows serialise");
-    let material = uniaxial_with(&json).gem_material();
-    assert!(material.absorption.is_pleochroic);
-    assert!(material.absorption.beta_ray.is_none());
-    assert_eq!(material.absorption, two_rays().to_tensor());
-    assert_eq!(material.absorption_unit, AbsorptionUnit::PerMm);
-    assert!(material.absorption_path_scale > 1.0);
-    // The optics of the stone are the row's own.
-    let triple_only = LibraryMaterial {
-        absorption_bands_json: None,
-        ..uniaxial_with("")
-    }
-    .gem_material();
-    assert_eq!(material.optical_character, triple_only.optical_character);
-    assert_eq!(material.crystal_system, triple_only.crystal_system);
-    assert_eq!(
-        material.birefringence_delta,
-        triple_only.birefringence_delta
-    );
-}
-
-#[test]
-fn per_ray_rows_that_do_not_fit_the_optical_character_fall_back_to_the_triple() {
-    // Three directions on a uniaxial material, two on a biaxial one, any on an isotropic one.
-    let three = absorption_ray_bands_to_json(&three_rays()).expect("rows serialise");
-    let triple_only = LibraryMaterial {
-        absorption_bands_json: None,
-        ..uniaxial_with("")
-    }
-    .gem_material();
-    assert_eq!(uniaxial_with(&three).gem_material(), triple_only);
-    let two = absorption_ray_bands_to_json(&two_rays()).expect("rows serialise");
-    let isotropic = LibraryMaterial {
-        optical_character: Some("Isotropic"),
-        crystal_system: Some("Cubic"),
-        birefringence: 0.0,
-        ..uniaxial_with(&two)
-    };
-    assert!(!isotropic.gem_material().absorption.is_pleochroic);
-    assert!(two_rays().fits(OpticalCharacter::UniaxialPositive));
-    assert!(three_rays().fits(OpticalCharacter::BiaxialNegative));
-    assert!(!two_rays().fits(OpticalCharacter::BiaxialPositive));
-    assert!(!three_rays().fits(OpticalCharacter::UniaxialNegative));
-    assert!(!two_rays().fits(OpticalCharacter::Isotropic));
-}
-
-#[test]
-fn a_row_saved_as_isotropic_bands_still_renders_as_saved_on_a_uniaxial_material() {
-    let json = absorption_bands_to_json(&BANDS).expect("rows serialise");
-    let material = uniaxial_with(&json).gem_material();
-    assert!(
-        !material.absorption.is_pleochroic,
-        "the old isotropic color"
-    );
-    assert_eq!(
-        material.absorption,
-        GemMaterial::new_custom("x", 1.75, 0.02, 0.008, [0.2, 0.4, 0.6])
-            .with_body_color_bands(&BANDS, 3.5)
-            .absorption
-    );
-}
-
-#[test]
-fn ray_rows_come_back_from_a_pleochroic_tensor_and_not_from_an_isotropic_one() {
-    let tensor = two_rays().to_tensor();
-    assert_eq!(RayBandRows::from_tensor(&tensor), Some(two_rays()));
-    let tensor = three_rays().to_tensor();
-    assert_eq!(RayBandRows::from_tensor(&tensor), Some(three_rays()));
-    let flat = AbsorptionTensor::isotropic(bands_from_rows(&BANDS));
-    assert_eq!(RayBandRows::from_tensor(&flat), None);
 }
 
 #[test]
@@ -619,7 +486,7 @@ fn a_banded_row_and_its_snapshot_build_the_same_per_mm_material() {
 #[test]
 fn a_physics_recipe_row_is_per_mm_and_scales_with_the_model_width() {
     let mode = ColorMode::physics(ruby(), [0.0; 3]);
-    let json = mode.to_json();
+    let json = mode.try_to_json().expect("serialises");
     let row = LibraryMaterial {
         color_recipe_json: Some(&json),
         ..plain("Physics Ruby")
@@ -672,261 +539,170 @@ fn the_default_orientation_rides_in_the_snapshot_and_a_plain_row_writes_none() {
     assert_eq!(bare.default_orientation(), (None, None, None));
 }
 
-// --- render-physics columns: per-axis curves, inclusion families, structure ---
-
-fn cauchy(a: f32, b: f32) -> DispersionModel {
-    DispersionModel::Cauchy { a, b, c: 0.0 }
-}
-
-fn uniaxial(name: &str) -> LibraryMaterial<'_> {
-    LibraryMaterial {
-        refractive_index: 1.77,
-        birefringence: -0.008,
-        crystal_system: Some("Trigonal"),
+/// A stored delta reaches the material only for a biaxial character, and only when the optic-sign
+/// rule accepts it; a biaxial material holds the magnitude of its birefringence.
+#[test]
+fn a_stored_delta_reaches_only_a_biaxial_material_that_the_rule_accepts() {
+    // A uniaxial character with a leftover delta.
+    let leftover = LibraryMaterial {
         optical_character: Some("UniaxialNegative"),
-        ..plain(name)
-    }
-}
-
-#[test]
-fn stored_per_axis_curves_reach_only_the_character_that_reads_them() {
-    let e_curve = cauchy(1.762, 0.006);
-    let e_json = per_axis_dispersion_to_json(&PerAxisDispersion::Uniaxial(e_curve)).unwrap();
-    let row = LibraryMaterial {
-        per_axis_dispersion_json: Some(&e_json),
-        ..uniaxial("Corundum-like")
-    };
-    let material = row.gem_material();
-    assert_eq!(material.uniaxial_extraordinary_dispersion, Some(e_curve));
-    assert_eq!(material.biaxial_principal_dispersion, None);
-
-    // The same text on an isotropic row (a leftover of a material switched back) is ignored.
-    let isotropic = LibraryMaterial {
-        per_axis_dispersion_json: Some(&e_json),
-        ..plain("Glass-like")
-    };
-    assert_eq!(isotropic.gem_material(), plain("Glass-like").gem_material());
-
-    // The row's base curve (nd 1.745, dispersion 0.02) is Cauchy a = 1.714855, b = 0.010468:
-    // 1.7423 at 380 nm and 1.7320 at 780 nm. The pair sits a constant 0.0099 below and 0.0201
-    // above it (b differs by only 3e-5), so alpha < beta < gamma holds at every sample of
-    // 380-780 nm.
-    let pair = [cauchy(1.705, 0.0105), cauchy(1.735, 0.0105)];
-    let pair_json = per_axis_dispersion_to_json(&PerAxisDispersion::Biaxial(pair)).unwrap();
-    let biaxial = LibraryMaterial {
-        refractive_index: 1.745,
-        birefringence: 0.01,
-        crystal_system: Some("Orthorhombic"),
-        optical_character: Some("BiaxialPositive"),
+        crystal_system: Some("Trigonal"),
+        birefringence: -0.008,
         biaxial_delta_beta_alpha: Some(0.004),
-        per_axis_dispersion_json: Some(&pair_json),
-        ..plain("Alexandrite-like")
+        ..plain("Leftover")
     };
-    let material = biaxial.gem_material();
-    assert_eq!(material.biaxial_principal_dispersion, Some(pair));
-    assert_eq!(material.uniaxial_extraordinary_dispersion, None);
-
-    // A biaxial pair on a uniaxial row, and an e curve on a biaxial one, are ignored too.
-    let mismatched = LibraryMaterial {
-        per_axis_dispersion_json: Some(&pair_json),
-        ..uniaxial("Mismatch")
-    };
+    let material = leftover.gem_material();
     assert_eq!(
-        mismatched.gem_material(),
-        uniaxial("Mismatch").gem_material()
+        material.optical_character,
+        OpticalCharacter::UniaxialNegative
     );
+    assert_eq!(material.biaxial_delta_beta_alpha, None);
+    assert_eq!(material.birefringence_delta, -0.008);
+
+    // No names, and a delta above the birefringence: the rule rejects it, the inferred
+    // character stays and the delta is not installed.
+    let too_big = LibraryMaterial {
+        birefringence: 0.005,
+        biaxial_delta_beta_alpha: Some(0.009),
+        ..plain("Too Big")
+    };
+    let material = too_big.gem_material();
+    assert_eq!(
+        material.optical_character,
+        OpticalCharacter::UniaxialPositive
+    );
+    assert_eq!(material.biaxial_delta_beta_alpha, None);
+
+    // A named biaxial character keeps its name, and a rejected delta is not installed.
+    let named = LibraryMaterial {
+        optical_character: Some("BiaxialNegative"),
+        crystal_system: Some("Orthorhombic"),
+        ..too_big
+    };
+    let material = named.gem_material();
+    assert_eq!(
+        material.optical_character,
+        OpticalCharacter::BiaxialNegative
+    );
+    assert_eq!(material.biaxial_delta_beta_alpha, None);
+
+    // A negative birefringence of a biaxial row is a magnitude, so gamma lies above alpha.
+    let negative = LibraryMaterial {
+        optical_character: Some("BiaxialPositive"),
+        crystal_system: Some("Orthorhombic"),
+        birefringence: -0.011,
+        biaxial_delta_beta_alpha: Some(0.003),
+        ..plain("Negative")
+    };
+    let material = negative.gem_material();
+    assert_eq!(material.birefringence_delta, 0.011);
+    assert_eq!(material.biaxial_delta_beta_alpha, Some(0.003));
 }
 
+/// The plain numbers of a row are made safe: a refractive index the dispersion model refuses
+/// gives the curve of Diamond, and a negative or missing dispersion, color component or
+/// birefringence reads as zero.
 #[test]
-fn a_row_with_no_usable_physics_text_builds_the_plain_material() {
-    let plain_material = uniaxial("Plain").gem_material();
-    for text in ["", "not json", "{}", "[]"] {
+fn unusable_plain_numbers_do_not_reach_the_material() {
+    let diamond = GemMaterial::diamond().dispersion;
+    for refractive_index in [f32::NAN, f32::INFINITY, 0.5, 1.0, -2.0] {
         let row = LibraryMaterial {
-            per_axis_dispersion_json: Some(text),
-            inclusion_families_json: Some(text),
-            structure_json: Some(text),
-            ..uniaxial("Plain")
+            refractive_index,
+            ..plain("Bad Index")
         };
-        assert_eq!(row.gem_material(), plain_material, "{text:?}");
+        let material = row.gem_material();
+        assert_eq!(material.dispersion, diamond, "{refractive_index}");
+        assert_eq!(material.dispersion.validate(), Ok(()));
+    }
+    let row = LibraryMaterial {
+        dispersion: f32::NAN,
+        birefringence: f32::NAN,
+        absorption_rgb: [-1.0, f32::NAN, 0.2],
+        ..plain("Bad Numbers")
+    };
+    assert_eq!(
+        row.gem_material(),
+        GemMaterial::new_custom("Bad Numbers", 1.75, 0.0, 0.0, [0.0, 0.0, 0.2])
+    );
+    let negative = LibraryMaterial {
+        dispersion: -0.5,
+        ..plain("Bad Numbers")
+    };
+    assert_eq!(
+        negative.gem_material(),
+        GemMaterial::new_custom("Bad Numbers", 1.75, 0.0, 0.0, [0.0; 3])
+    );
+    // A specific gravity of zero or less is not written into a design file.
+    for sg in [0.0, -3.0, f32::NAN] {
+        let row = LibraryMaterial {
+            specific_gravity: Some(sg),
+            ..plain("No Weight")
+        };
+        assert_eq!(row.snapshot().specific_gravity, None, "{sg}");
     }
 }
 
+/// A physics row takes the path scale of every other per-millimeter color, and the stone it
+/// builds agrees with the one the snapshot of a row with both columns builds.
 #[test]
-fn stored_inclusion_families_follow_the_default_crystal_axis() {
-    let families = [Family {
-        kind: FamilyKind::Needle,
-        dir: CrystalDir::AlongC,
-        sigma: 0.2,
-        p: 2,
-        lobe: 0.05,
-        rho: 0.0,
-    }];
-    let json = inclusion_families_to_json(&families).unwrap();
+fn a_physics_row_has_the_path_scale_of_a_banded_one() {
+    let physics_json = ColorMode::physics(ruby(), [0.0; 3])
+        .try_to_json()
+        .expect("serialises");
+    let bands_json = absorption_bands_to_json(&BANDS).expect("rows serialise");
+    let physics = LibraryMaterial {
+        color_recipe_json: Some(&physics_json),
+        ..plain("Physics")
+    }
+    .gem_material();
+    let banded = LibraryMaterial {
+        absorption_bands_json: Some(&bands_json),
+        ..plain("Banded")
+    }
+    .gem_material();
+    assert_eq!(physics.absorption_path_scale, banded.absorption_path_scale);
+    assert_eq!(physics.absorption_path_scale, PER_MM_PATH_SCALE);
+
+    let both = LibraryMaterial {
+        color_recipe_json: Some(&physics_json),
+        absorption_bands_json: Some(&bands_json),
+        ..plain("Both")
+    };
+    let from_file = gem_material_from_custom_snapshot("Both", &both.snapshot());
+    assert_eq!(
+        both.gem_material().absorption_path_scale,
+        from_file.absorption_path_scale
+    );
+}
+
+/// The snapshot writes the default orientation under the rule of `default_orientation`: both
+/// angles stored and finite.
+#[test]
+fn a_non_finite_orientation_angle_is_not_written_to_the_snapshot() {
     let row = LibraryMaterial {
-        inclusion_families_json: Some(&json),
-        c_axis_tilt_deg: Some(30.0),
+        c_axis_tilt_deg: Some(f32::NAN),
         c_axis_azimuth_deg: Some(45.0),
-        ..uniaxial("Silky")
+        ..plain("Bad Tilt")
     };
-    let material = row.gem_material();
-    let set = material
-        .oriented_inclusions()
-        .expect("the families resolve");
-    assert_eq!(set.families().len(), 1);
-    let dir = set.families()[0].dir;
-    assert!(
-        (dir - material.c_axis.normalize()).length() < 1e-5,
-        "{dir:?}"
-    );
-    assert!(material.scatters());
-
-    // Without the text the same row has none.
-    assert!(
-        uniaxial("Clean")
-            .gem_material()
-            .oriented_inclusions()
-            .is_none()
-    );
+    assert!(row.default_orientation().is_none());
+    assert_eq!(row.snapshot().default_orientation(), (None, None, None));
 }
 
+/// The writer of the isotropic band list leaves out the rows its reader would refuse, so the list
+/// it writes reads back whole.
 #[test]
-fn the_physics_columns_ride_in_the_snapshot_and_a_plain_row_writes_none() {
-    let e_json =
-        per_axis_dispersion_to_json(&PerAxisDispersion::Uniaxial(cauchy(1.762, 0.006))).unwrap();
-    let families = [Family {
-        kind: FamilyKind::Platelet,
-        dir: CrystalDir::AlongC,
-        sigma: 0.5,
-        p: 1,
-        lobe: 0.25,
-        rho: 0.0,
-    }];
-    let families_json = inclusion_families_to_json(&families).unwrap();
-    let structure = StructureSpec {
-        pattern: StructurePattern::Harlequin,
-        seed: 12345,
-        size: None,
-        color_low_nm: 440.0,
-        color_high_nm: 680.0,
-        purity: 0.05,
-        coverage: 0.8,
-    };
-    let structure_json = structure_spec_to_json(&structure).unwrap();
-    let row = LibraryMaterial {
-        per_axis_dispersion_json: Some(&e_json),
-        inclusion_families_json: Some(&families_json),
-        structure_json: Some(&structure_json),
-        ..uniaxial("Full")
-    };
-    let snapshot = row.snapshot();
-    assert!(snapshot.dispersion_model_e.is_some());
-    assert!(snapshot.dispersion_model_alpha.is_none() && snapshot.dispersion_model_gamma.is_none());
-    assert_eq!(snapshot.inclusions.as_deref(), Some(families_json.as_str()));
-    assert_eq!(snapshot.structure.as_deref(), Some(structure_json.as_str()));
-
-    let bare = uniaxial("Bare").snapshot();
-    assert!(bare.dispersion_model_e.is_none());
-    assert!(bare.inclusions.is_none() && bare.structure.is_none());
-    assert_eq!(row.structure_spec(), Some(structure));
+fn the_band_writer_leaves_out_unusable_rows() {
+    let rows = [
+        [460.0, 45.0, 0.25],
+        [500.0, 45.0, 0.0],
+        [f32::NAN, 45.0, 0.25],
+        [540.0, 45.0, 0.1],
+    ];
+    let json = absorption_bands_to_json(&rows).expect("two rows are usable");
+    assert_eq!(absorption_bands_from_json(&json), Some(BANDS.to_vec()));
+    assert_eq!(absorption_bands_to_json(&[[500.0, 45.0, 0.0]]), None);
 }
 
-#[test]
-fn a_stored_structure_that_names_a_kind_is_applied_and_survives_the_snapshot() {
-    let spec = StructureSpec::default_for("Precious Opal (White)").unwrap();
-    let kindless = structure_spec_to_json(&spec).unwrap();
-    let named = custom_structure_to_json(&CustomStructure {
-        kind: Some(StructureKind::Opal),
-        spec,
-    })
-    .unwrap();
-
-    let without = LibraryMaterial {
-        structure_json: Some(&kindless),
-        ..uniaxial("Opalish")
-    };
-    assert_eq!(without.gem_material(), uniaxial("Opalish").gem_material());
-
-    let row = LibraryMaterial {
-        structure_json: Some(&named),
-        ..uniaxial("Opalish")
-    };
-    assert_ne!(row.gem_material(), uniaxial("Opalish").gem_material());
-    assert_eq!(row.snapshot().structure.as_deref(), Some(named.as_str()));
-    let opened = gem_material_from_custom_snapshot("Opalish", &row.snapshot());
-    assert_ne!(
-        opened,
-        gem_material_from_custom_snapshot("Opalish", &uniaxial("Opalish").snapshot())
-    );
-}
-
-#[test]
-fn absorption_bands_from_json_rejects_non_positive_centres() {
-    for centre in ["0.0", "-10.0"] {
-        let text = format!("[[{centre},2000.0,0.25]]");
-        assert_eq!(absorption_bands_from_json(&text), None, "centre {centre}");
-    }
-    // One bad centre refuses the whole set, like any other unusable row.
-    assert_eq!(
-        absorption_bands_from_json("[[460.0,45.0,0.25],[0.0,2000.0,0.1]]"),
-        None
-    );
-    // `null` is how serde_json writes a non-finite number; it does not parse as a row either.
-    assert_eq!(absorption_bands_from_json("[[null,45.0,0.25]]"), None);
-    assert_eq!(
-        absorption_bands_from_json("[[460.0,45.0,0.25]]"),
-        Some(vec![[460.0, 45.0, 0.25]])
-    );
-}
-
-const GEM_DATA_JSON: &str = r#"{"mohs":[7.5,8.0],"toughness":["good","very_poor"],"cleavage":"Imperfect basal","source":"My notes"}"#;
-
-/// T-C1: the library row's gem data text reaches the snapshot, and a row without it writes none.
-#[test]
-fn a_rows_gem_data_travels_in_the_snapshot() {
-    let row = LibraryMaterial {
-        gem_data_json: Some(GEM_DATA_JSON),
-        ..plain("Gemmy")
-    };
-    let table = row.snapshot().gem_data.expect("gem data in the snapshot");
-    assert_eq!(table.mohs_range(), Some((7.5, 8.0)));
-    assert_eq!(table.toughness_ranks(), Some((3, 0)));
-    assert_eq!(table.cleavage.as_deref(), Some("Imperfect basal"));
-    assert_eq!(table.source.as_deref(), Some("My notes"));
-    assert_eq!(table.fracture, None);
-    assert_eq!(plain("Bare").snapshot().gem_data, None);
-}
-
-/// Text that is not a gem-data table, and a table with no value, are "not recorded".
-#[test]
-fn unusable_stored_gem_data_reads_as_not_recorded() {
-    for text in ["", "not json", "[1, 2]", "{}", r#"{"mohs":"hard"}"#] {
-        let row = LibraryMaterial {
-            gem_data_json: Some(text),
-            ..plain("Gemmy")
-        };
-        assert_eq!(row.gem_data(), None, "{text:?}");
-        assert_eq!(row.snapshot().gem_data, None, "{text:?}");
-    }
-}
-
-/// The text the editor writes reads back unchanged, and an emptied table writes `NULL`.
-#[test]
-fn gem_data_text_round_trips_and_an_empty_table_is_not_written() {
-    let table = LibraryMaterial::decode_gem_data(GEM_DATA_JSON).expect("table");
-    let text = LibraryMaterial::encode_gem_data(&table).expect("text");
-    assert_eq!(LibraryMaterial::decode_gem_data(&text), Some(table));
-    assert_eq!(
-        LibraryMaterial::encode_gem_data(&CustomGemDataTable::default()),
-        None
-    );
-}
-
-/// The toughness ranks of the file map onto the Material Reference's scale, one for one.
-#[test]
-fn toughness_ranks_map_onto_the_gem_data_scale() {
-    for rank in 0..=5_u8 {
-        let toughness = LibraryMaterial::toughness_from_rank(rank).expect("on the scale");
-        assert_eq!(toughness.rank(), rank);
-    }
-    assert_eq!(LibraryMaterial::toughness_from_rank(6), None);
-}
+mod file_agreement;
+mod per_ray;
+mod physics_columns;

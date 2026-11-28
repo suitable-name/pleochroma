@@ -115,7 +115,7 @@ cert_dir = "C:/certs/studio"
 fn a_single_address_from_0_11_1_loads_as_a_one_element_list() {
     let file: SettingsFile = toml::from_str(FILE_FROM_0_11_1).expect("parse");
     let remote = file.settings.remote.as_ref().expect("remote parsed");
-    assert!(remote.addresses.is_empty());
+    assert_eq!(remote.addresses, [] as [String; 0]);
     assert_eq!(remote.enroll_port, 0);
     assert!(
         !remote.fixed_name,
@@ -137,7 +137,10 @@ fn a_single_address_from_0_11_1_loads_as_a_one_element_list() {
 /// An endpoint with nothing saved has no address, and blank list entries are skipped.
 #[test]
 fn the_address_list_skips_blanks_and_prefers_the_saved_list() {
-    assert!(RemoteEndpoint::default().endpoint_addresses().is_empty());
+    assert_eq!(
+        RemoteEndpoint::default().endpoint_addresses(),
+        [] as [String; 0]
+    );
     let endpoint = RemoteEndpoint {
         connection: WorkerSettings {
             address: "old:7878".to_string(),

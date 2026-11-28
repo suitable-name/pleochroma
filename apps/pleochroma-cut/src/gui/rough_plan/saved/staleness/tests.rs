@@ -264,7 +264,7 @@ fn add(library: &Mutex<Database>, title: &str, measured: Option<SolidExtents>) -
         )
         .expect("entry saved");
     if let Some(found) = measured {
-        db.save_solid_extents(id, Some(found), SolidExtentsSource::DesignFile, 1)
+        db.save_solid_extents_and_hull(id, Some(found), SolidExtentsSource::DesignFile, None, 1)
             .expect("extents saved");
     }
     id

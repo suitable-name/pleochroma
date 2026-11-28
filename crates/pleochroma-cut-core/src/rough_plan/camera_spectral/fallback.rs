@@ -37,7 +37,7 @@ const BRADFORD: Mat3 = [
     [0.0389, -0.0685, 1.0296],
 ];
 /// Linear sRGB to XYZ (D65).
-const SRGB_TO_XYZ: Mat3 = [
+pub(super) const SRGB_TO_XYZ: Mat3 = [
     [0.412_456_4, 0.357_576_1, 0.180_437_5],
     [0.212_672_9, 0.715_152_2, 0.072_175_0],
     [0.019_333_9, 0.119_192_0, 0.950_304_1],
@@ -163,9 +163,11 @@ impl CameraResponse {
 
     /// Tier 3 for non-RAW sources: linear sRGB to XYZ (D65, [`MatrixXyzWhite::Native`]).
     ///
-    /// # Errors
-    /// Never in practice (the sRGB matrix is regular); the `Result` keeps the signature uniform.
-    pub fn from_srgb() -> Result<Self, SpectralError> {
+    /// # Panics
+    /// Never: the sRGB matrix is a constant and regular (a test builds the response).
+    #[must_use]
+    pub fn from_srgb() -> Self {
         Self::from_camera_to_xyz(SRGB_TO_XYZ, MatrixXyzWhite::Native)
+            .expect("the sRGB matrix is regular and finite")
     }
 }

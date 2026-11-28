@@ -26,8 +26,8 @@ const VIEWING_TARGETS: &[&str] = &[
     "snap_pill",
     "slice_pill",
     "crystal_axis_toggle",
-    "live_render_tab",
-    "lighting_combo",
+    "design_tab",
+    "tiers_tab",
     "stone_tab",
     "pattern_add_button",
     "lighting_tab",
@@ -95,15 +95,17 @@ fn sources(folder: &str, extension: &str) -> Vec<String> {
 /// Whether some component compares the open step's highlight target with `target`.
 fn is_drawn(target: &str, slint: &[String]) -> bool {
     let check = format!("highlight_target == \"{target}\"");
-    // The Edit toolbar's overlay toggles share one component: each is outlined through its entry
-    // in `ShowState.targets` (`highlight_target == ShowState.targets[kind]`).
+    // The Show menu's toggles share one component: each is outlined through its entry in
+    // `ShowState.targets` (`show_menu.slint`), which the toolbar compares with the open step
+    // (`highlight_target == ShowState.targets[kind]`).
     let listed = format!("\"{target}\"");
-    slint.iter().any(|source| {
-        source.contains(&check)
-            || (source.contains("highlight_target == ShowState.targets[")
-                && source.contains("property <[string]> targets:")
-                && source.contains(&listed))
-    })
+    let in_list = slint
+        .iter()
+        .any(|source| source.contains("property <[string]> targets:") && source.contains(&listed));
+    let compared = slint
+        .iter()
+        .any(|source| source.contains("highlight_target == ShowState.targets["));
+    slint.iter().any(|source| source.contains(&check)) || (in_list && compared)
 }
 
 /// The constant that `name` is the value of: the event names are `lower_snake_case`, the

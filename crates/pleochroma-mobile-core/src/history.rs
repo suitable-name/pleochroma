@@ -11,6 +11,7 @@ use crate::{app_state::AppState, design_state::DirtyScope};
 /// replayed before it stay applied.
 pub fn jump_to(state: &mut AppState, position: usize) -> Result<bool, String> {
     let before = state.session.current_generation();
+    let held = crate::deep_solve::hold_result(state);
     let (outcome, map) = state.session.jump_to_mapped(position);
     let change = match &outcome {
         Ok(value) => value.change,
@@ -33,7 +34,18 @@ pub fn jump_to(state: &mut AppState, position: usize) -> Result<bool, String> {
         state
             .solve
             .note_edit(before, state.session.current_generation(), DirtyScope::All);
+        // A jump over finish-only steps moved no mast: a solve that was current before it
+        // stays current (a failed replay is stale, and so is a jump with a geometry step).
+        if outcome.as_ref().is_ok_and(|value| value.finish_only) {
+            state
+                .solve
+                .rebase_after_finish_edit(before, state.session.current_generation());
+        }
         state.operations.invalidate();
+        // A geometry-only Deep Solve result survives the same finish-only jump.
+        if outcome.as_ref().is_ok_and(|value| value.finish_only) {
+            crate::deep_solve::keep_current(state, held.as_ref());
+        }
     } else if recipes {
         state.operations.invalidate();
     }

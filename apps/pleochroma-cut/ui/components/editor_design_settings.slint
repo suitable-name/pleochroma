@@ -9,7 +9,7 @@ import { RiFieldModel } from "../models/ri_field.slint";
 import { ParametersModel } from "../models/parameters.slint";
 import { MaterialChip, PreviewBadge } from "material_chip.slint";
 // The material is shown here as a read-only chip (`MaterialChip`, with the amber "Previewing"
-// badge while a preview is on); the Stone tab of the Parameters dock edits it.
+// badge while a preview is on); the Stone tab of the Design panel edits it.
 import { ViewportModel } from "../models/viewport.slint";
 import { GuideLockTip } from "guide_lock.slint";
 import { HelpButton } from "help_button.slint";
@@ -234,7 +234,7 @@ component PrintedChip inherits HorizontalLayout {
     }
 }
 
-// The Edit sub-tab's design settings. The panel itself is one line: the design's gear, symmetry,
+// The Tiers tab's design settings. The panel itself is one line: the design's gear, symmetry,
 // reference angle and material, and an "Edit..." button that opens the Design sheet (a popup with
 // the gear, symmetry, material, title, header, footnote and printed proportions). The sheet has no
 // Apply buttons (Fable E1/E2):

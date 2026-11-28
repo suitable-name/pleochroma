@@ -66,7 +66,7 @@ pub(in crate::bridge::render_thread) struct FrameInputs {
     /// The snapshot of [`RenderContext::tray_reflection`], still subject to the lighting
     /// declining it.
     pub(in crate::bridge::render_thread) tray_reflection: f32,
-    /// The snapshot of [`RenderContext::effective_stone_pose`]: the identity on the Edit tab.
+    /// The snapshot of [`RenderContext::effective_stone_pose`].
     pub(in crate::bridge::render_thread) stone_pose: StonePose,
     /// See [`RenderContext::pose_drag_held`].
     pub(in crate::bridge::render_thread) pose_drag_held: bool,
@@ -180,7 +180,7 @@ pub(in crate::bridge::render_thread) fn snapshot_frame_inputs(
         light_yaw: ctx.light_yaw,
         light_pitch: ctx.light_pitch,
         material_name: ctx.material_name.clone(),
-        // The override with the Live Render toolbar's view-only colour applied (a plain
+        // The override with the picture toolbar's view-only colour applied (a plain
         // clone while none is in force) -- see `RenderContext::tinted_material_override`.
         material_override: ctx.tinted_material_override(),
         material_unresolved: ctx.material_unresolved.clone().or_else(|| {

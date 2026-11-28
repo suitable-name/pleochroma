@@ -8,7 +8,8 @@
 //! The comparison is the CIEDE2000 between the held-out view's mean colour and the prediction's
 //! mean colour over the same pixels, both read as linear sRGB relative to white (a transmittance
 //! colour). The held-out view's gain is not known, so it is estimated from that view alone in
-//! closed form (`sum s^2 p o / sum s^2 p^2`, bounded to `e^-1 .. e`); the table also carries the
+//! closed form (`sum s^2 p o / sum s^2 p^2`, its logarithm bounded to three sigma of the gain
+//! prior and at most to `e^-1 .. e`); the table also carries the
 //! value with the gain of the full fit. Exposure differences between views are a nuisance, so
 //! the first number is the honest colour error and the second shows how much the gain absorbed.
 //!
@@ -20,14 +21,14 @@
 //! channel; the fit scores the pixel-weighted mean. Zoning is suggested when the score exceeds
 //! [`SUGGEST_MORAN`] and the whitened residual is not noise-sized (rms above [`SUGGEST_RMS`]).
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{
-    FitConfig, FitError,
+    FitConfig, FitError, GAIN_FIXED_SIGMA,
     lm::{LmSettings, run_lm},
     models::{FitModel, PriorContext, SmoothBasisModel},
     output::{LovoEntry, LovoReport, ResidualMap},
-    par::{inner_threads, par_map},
+    par::{collect_ok, inner_threads, par_map},
     problem::{GAIN_LOG_LIMIT, Problem, rgb_delta_e},
 };
 
@@ -41,9 +42,9 @@ pub(super) const fn whitened_f32(u: [f64; 3]) -> [f32; 3] {
 }
 
 /// Moran's I above which the residual counts as structured.
-pub const SUGGEST_MORAN: f64 = 0.25;
+pub(super) const SUGGEST_MORAN: f64 = 0.25;
 /// The whitened rms above which a structured residual is worth a question to the user.
-pub const SUGGEST_RMS: f64 = 1.3;
+pub(super) const SUGGEST_RMS: f64 = 1.3;
 
 /// Leave-one-view-out cross-validation of the model at `x` (`[params, log-gains]`) with the
 /// L1 weights `l1` of the final fit. `None` when fewer than two views have usable pixels.
@@ -65,6 +66,15 @@ pub(super) fn lovo(
     }
     let settings = LmSettings::new(config.lovo_iterations, config.rel_cost_tol)
         .with_inner_threads(inner_threads(config.threads, slots.len()));
+    // The fit holds a view's log-gain to its prior; the held-out view's is bounded by three
+    // sigma of the same prior (the deviation and the common mode), so that a prediction that is
+    // uniformly too dark is not explained away by a free gain.
+    let common_sigma = if config.fix_common_gain {
+        GAIN_FIXED_SIGMA
+    } else {
+        config.gain_mean_sigma
+    };
+    let gain_limit = (3.0 * config.gain_sigma.hypot(common_sigma)).min(GAIN_LOG_LIMIT);
     let work = |i: usize| -> Result<LovoEntry, FitError> {
         let slot = slots[i];
         let copy = model.duplicate();
@@ -79,7 +89,7 @@ pub(super) fn lovo(
         let outcome = run_lm(problem, &*copy, x, &active, &ctx, &settings, cancel)?;
         let stats = problem.view_stats(&*copy, &outcome.x[..np], slot)?;
         let own_gain = if stats.s_pp > 0.0 {
-            (stats.s_po / stats.s_pp).clamp((-GAIN_LOG_LIMIT).exp(), GAIN_LOG_LIMIT.exp())
+            (stats.s_po / stats.s_pp).clamp((-gain_limit).exp(), gain_limit.exp())
         } else {
             1.0
         };
@@ -93,15 +103,7 @@ pub(super) fn lovo(
             gain: own_gain,
         })
     };
-    let results = par_map(slots.len(), config.threads, cancel, &work);
-    let mut entries = Vec::with_capacity(slots.len());
-    for result in results {
-        match result {
-            None => return Err(FitError::Cancelled),
-            Some(Err(e)) => return Err(e),
-            Some(Ok(entry)) => entries.push(entry),
-        }
-    }
+    let entries = collect_ok(par_map(slots.len(), config.threads, cancel, &work))?;
     let mut sorted: Vec<f64> = entries.iter().map(|e| e.delta_e).collect();
     sorted.sort_by(f64::total_cmp);
     let mid = sorted.len() / 2;
@@ -172,35 +174,51 @@ pub(super) struct Structure {
 }
 
 /// Scores the structure of the residual at `x`.
+///
+/// # Errors
+///
+/// [`FitError::Cancelled`] when `cancel` is raised before the pass starts (the pass itself is one
+/// serial sweep and is not interrupted), and the forward evaluator's errors.
 pub(super) fn structure(
     problem: &Problem<'_>,
     model: &dyn FitModel,
     x: &[f64],
+    cancel: &AtomicBool,
 ) -> Result<Structure, FitError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(FitError::Cancelled);
+    }
     let maps = problem.residual_maps(model, x)?;
-    Ok(score_maps(maps))
+    Ok(score_maps(maps, problem))
 }
 
-/// The scores of residual maps.
-fn score_maps(mut maps: Vec<ResidualMap>) -> Structure {
-    let (mut score_sum, mut square_sum, mut weight) = (0.0, 0.0, 0.0);
-    for map in &mut maps {
+/// The scores of residual maps. A channel that has no weight in a pixel (`inv_sigma` 0) is not
+/// part of the residual: it enters neither the root mean square nor Moran's I of its channel.
+fn score_maps(mut maps: Vec<ResidualMap>, problem: &Problem<'_>) -> Structure {
+    let (mut score_sum, mut square_sum, mut weight, mut residuals) = (0.0, 0.0, 0.0, 0.0);
+    for (map, view) in maps.iter_mut().zip(&problem.views) {
         let count = map.valid.iter().filter(|v| **v).count();
         let mut worst = f64::NEG_INFINITY;
+        let (mut squares, mut used) = (0.0_f64, 0_usize);
         for c in 0..3 {
             let channel: Vec<f64> = map.whitened.iter().map(|u| f64::from(u[c])).collect();
-            worst = worst.max(moran_i(&channel, &map.valid, map.width, map.height));
+            let channel_valid: Vec<bool> = map
+                .valid
+                .iter()
+                .zip(&view.inv_sigma)
+                .map(|(ok, s)| *ok && s[c] != 0.0)
+                .collect();
+            worst = worst.max(moran_i(&channel, &channel_valid, map.width, map.height));
+            for (u, ok) in channel.iter().zip(&channel_valid) {
+                if *ok {
+                    squares += u * u;
+                    used += 1;
+                }
+            }
         }
         map.moran = if worst.is_finite() { worst } else { 0.0 };
-        let squares: f64 = map
-            .whitened
-            .iter()
-            .zip(&map.valid)
-            .filter(|(_, ok)| **ok)
-            .map(|(u, _)| u.iter().map(|v| f64::from(*v) * f64::from(*v)).sum::<f64>())
-            .sum();
-        map.rms = if count > 0 {
-            (squares / (3 * count) as f64).sqrt()
+        map.rms = if used > 0 {
+            (squares / used as f64).sqrt()
         } else {
             0.0
         };
@@ -208,10 +226,11 @@ fn score_maps(mut maps: Vec<ResidualMap>) -> Structure {
             score_sum += count as f64 * map.moran;
             square_sum += squares;
             weight += count as f64;
+            residuals += used as f64;
         }
     }
     let (score, rms) = if weight > 0.0 {
-        (score_sum / weight, (square_sum / (3.0 * weight)).sqrt())
+        (score_sum / weight, (square_sum / residuals).sqrt())
     } else {
         (0.0, 0.0)
     };
@@ -309,7 +328,7 @@ pub fn objective_at(
             rms: 0.0,
         });
     }
-    let scored = score_maps(maps);
+    let scored = score_maps(maps, &problem);
     // The priors at the truth: those of the least-squares projection onto the basis.
     let basis_model = SmoothBasisModel::new(records.n_zones);
     let (theta, projection_max_error) = SmoothBasisModel::project(records.n_zones, alpha);
@@ -320,7 +339,7 @@ pub fn objective_at(
         pin_common_gain: false,
         model_priors: true,
     };
-    let terms = problem.prior_terms_at(&basis_model, &theta, log_gains, &ctx);
+    let terms = problem.prior_terms_at(&basis_model, &theta, log_gains, &ctx)?;
     let prior_cost = terms.total();
     Ok(ObjectiveAt {
         chi2,

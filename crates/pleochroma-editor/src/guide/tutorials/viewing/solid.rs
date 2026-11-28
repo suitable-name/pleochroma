@@ -45,10 +45,9 @@ fn solid_picking() -> Guide {
     .step(
         GuideStep::new(
             "The Solid view",
-            "The Edit tab shows your design as a flat-shaded stone you can point at.",
+            "The Solid view shows your design as a flat-shaded stone you can point at.",
         )
         .actions([
-            "Click the Edit tab above the picture, if it is not open.",
             "Choose Solid, Path-Traced, Ray-Traced or Diagram. Solid can stay selected together with either tracer.",
             "In every 3D view, drag to turn the stone and scroll to zoom.",
         ])
@@ -153,7 +152,6 @@ fn drag_handles() -> Guide {
             "Three handles grow out of the selected tier's facet, so start by selecting one.",
         )
         .actions([
-            "Click the Edit tab above the picture, if it is not open.",
             "Click a facet of the ring around the table (Crown Main).",
         ])
         .check("Three handles appear on the facet: A (a cyan circle), D (a blue square) and I (an amber diamond).")
@@ -221,7 +219,7 @@ fn drag_handles() -> Guide {
     .step(
         GuideStep::new(
             "Switch snapping off",
-            "By default an angle snaps to 0.1 degrees and a depth to 0.01. Snap turns that off.",
+            "By default an angle snaps to 0.1 degrees and a depth to 0.01. Snap turns that off, and a free angle still holds to 0.01 degrees.",
         )
         .actions([
             "Click Snap in the toolbar above the picture. In a narrow view it is in the Show menu under the view pills: click Show, then Snap.",
@@ -272,7 +270,7 @@ fn slice() -> Guide {
             "Slice starts a new tier by drawing on the stone instead of typing an angle and an index.",
         )
         .actions([
-            "Click the Edit tab above the picture, then Solid, if they are not already chosen.",
+            "Make sure the Solid layer is on in the mode segment above the picture (Solid, or Solid together with a tracer).",
             "Click Slice in the toolbar above the picture (or press S with the stone in focus). In a narrow view it is in the Show menu under the view pills: click Show, then Slice.",
         ])
         .check("Slice is lit and the line under the toolbar says what to do.")
@@ -388,10 +386,7 @@ fn diagram() -> Guide {
             "Switch to the Diagram",
             "The Diagram draws your design the way a faceting reference diagram does.",
         )
-        .actions([
-            "Click the Edit tab above the picture, if it is not open.",
-            "Click Diagram above the stone.",
-        ])
+        .actions(["Click Diagram above the stone."])
         .check("Three flat panels appear: Crown, Pavilion and Profile.")
         .why("The Diagram does not turn with the camera, and it always shows the finished design: switching to it puts the Cut slider back to Finished.")
         .goal(Goal::ViewMode(3), "The Diagram view")
@@ -480,7 +475,7 @@ fn cut_slider() -> Guide {
             "The Cut slider shows the stone as it looks after each tier of the cutting steps.",
         )
         .actions([
-            "Click the Edit tab above the picture, then Solid, Path-Traced or Ray-Traced. Solid can be combined with either tracer.",
+            "Turn the Solid layer on in the mode segment above the picture: Solid alone, or Solid together with a tracer. A tracer alone hides the slider.",
             "The slider is at the left end of the toolbar, with a label beside it that reads Finished.",
         ])
         .why("It appears as soon as the design has a tier. The Diagram does not show it, because the Diagram always draws the finished design.")
@@ -530,7 +525,7 @@ fn cut_slider() -> Guide {
         )
         .actions([
             "While it is short of Finished the drag handles are hidden.",
-            "Live Render follows the cut, with a small amber badge and a Show Finished button.",
+            "A traced picture follows the cut, with a small amber badge and a Show Finished button.",
             "Exports, the tilt video and the tilt curves always use the finished stone.",
         ])
         .why("Every control is unlocked again."),

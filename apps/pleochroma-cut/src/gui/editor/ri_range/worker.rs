@@ -8,7 +8,7 @@
 //! The cache is keyed by `planes_hash` and `THRESHOLD_VERSION` (`pleochroma_editor::ri_range::
 //! cache_key`) and by the design's own index, because the range is judged against the design at
 //! that index. A design that is a library entry also has its range stored (`put_ri_range`), for
-//! "Your designs that work here".
+//! "Designs that work here".
 //!
 //! # State
 //!
@@ -306,6 +306,7 @@ fn persist(db: &Mutex<Database>, entry_id: i64, planes_hash: u64, range: &RiRang
         threshold_version: i64::from(range.threshold_version),
         n_low: range.n_low,
         n_high: range.n_high,
+        n0_e4: Some(ri_range::n0_key(range.n0)),
     };
     let db = db.lock().unwrap_or_else(PoisonError::into_inner);
     if let Err(error) = db.put_ri_range(&stored) {
@@ -386,11 +387,42 @@ mod tests {
     #[test]
     fn the_snapshot_carries_the_index_and_the_library_row() {
         let design = brilliant();
-        let solved = design.clone().solve().expect("every tier is pinned");
+        let solved = design.solve().expect("every tier is pinned");
         let snapshot = snapshot_of(&design, Some(&solved), 1.768, Some(7)).expect("a snapshot");
         assert_eq!(snapshot.entry_id, Some(7));
         assert!((snapshot.n0 - 1.768).abs() < f64::EPSILON);
         assert_eq!(snapshot.solved.len(), solved.len());
+    }
+
+    /// The editor stores the index its range was traced at, the way the batch does, so the batch
+    /// skips a design only while its material gives the same index.
+    #[test]
+    fn the_stored_row_carries_the_index_the_range_was_traced_at() {
+        let db = Mutex::new(Database::new(Some(":memory:")).expect("in-memory database opens"));
+        let entry_id = db
+            .lock()
+            .expect("the database lock is never poisoned in a test")
+            .save_diagram_entry(
+                &pleochroma_vault::model::entry::FacetingDiagramEntry {
+                    title: "Stored".to_string(),
+                    url: "local://stored.asc".to_string(),
+                    design_id: String::new(),
+                },
+                "local-import",
+            )
+            .expect("the entry saves");
+        let mut range = range_low(1.6);
+        Arc::make_mut(&mut range).n0 = 1.768;
+        persist(&db, entry_id, 99, &range);
+        let stored = db
+            .lock()
+            .expect("the database lock is never poisoned in a test")
+            .ri_range(entry_id)
+            .expect("the lookup runs")
+            .expect("a row was stored");
+        assert_eq!(stored.planes_hash, 99);
+        assert_eq!(stored.n0_e4, Some(ri_range::n0_key(1.768)));
+        assert_eq!(stored.n0_e4, Some(17_680));
     }
 
     #[test]

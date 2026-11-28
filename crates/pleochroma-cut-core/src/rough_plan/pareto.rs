@@ -47,13 +47,25 @@ use std::cmp::Ordering;
 
 use super::{piece::Norm, types::CandidateDesign};
 
+/// Whether the ratios [`Norm::plain`] forms from `design` are finite and positive: `l = L / W`,
+/// `h = H / W` and `f = V / W^3`. A width so small that its cube underflows, or an extent so
+/// large that a ratio overflows, fails here although all four measured fields are finite.
+fn ratios_usable(design: &CandidateDesign) -> bool {
+    let norm = Norm::plain(design);
+    [norm.l, norm.h, norm.f]
+        .iter()
+        .all(|v| v.is_finite() && *v > 0.0)
+}
+
 /// Normalises a candidate list: drops invalid ones, orders the rest and removes duplicates.
 ///
-/// Invalid candidates (any non-finite or non-positive field) are dropped, a
+/// Invalid candidates (any non-finite or non-positive field, or a ratio `L / W`, `H / W` or
+/// `V / W^3` that is not finite and positive) are dropped, a
 /// reversed width/length pair is swapped, the list is sorted by `entry_id` (then by the
-/// measured fields, so equal ids still order deterministically) and one of any
-/// run of candidates with the same `entry_id` and the same shape is kept (all four
-/// measured fields equal once width/length are ordered).
+/// measured fields and the orientation rule, so equal ids still order deterministically
+/// whatever the input order) and one of any run of candidates with the same `entry_id`, the
+/// same shape and the same rule is kept (all four measured fields equal once width/length are
+/// ordered).
 ///
 /// Two candidates that share an `entry_id` but differ in shape both stay: the
 /// caller owns the ids, and the planner cannot tell which measurement is right.
@@ -77,6 +89,7 @@ pub fn sanitize(designs: &[CandidateDesign]) -> Vec<CandidateDesign> {
                 ..*d
             }
         })
+        .filter(ratios_usable)
         .collect();
     out.sort_by(|a, b| {
         a.entry_id
@@ -85,9 +98,23 @@ pub fn sanitize(designs: &[CandidateDesign]) -> Vec<CandidateDesign> {
             .then(a.length.total_cmp(&b.length))
             .then(a.height.total_cmp(&b.height))
             .then(a.volume.total_cmp(&b.volume))
+            .then_with(|| rule_order(a, b))
     });
     out.dedup();
     out
+}
+
+/// A total order on the orientation rules of two candidates with the same id and shape: no rule
+/// first, equal rules equal, and two different rules by their debug text (which prints every
+/// number exactly, so two different rules never compare equal).
+fn rule_order(a: &CandidateDesign, b: &CandidateDesign) -> Ordering {
+    match (&a.orientation, &b.orientation) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Less,
+        (Some(_), None) => Ordering::Greater,
+        (Some(x), Some(y)) if x == y => Ordering::Equal,
+        (Some(x), Some(y)) => format!("{x:?}").cmp(&format!("{y:?}")),
+    }
 }
 
 /// Whether the design `(ne, id_e)` dominates `(nd, id_d)`.

@@ -37,7 +37,8 @@ fn the_round_brilliant_is_a_one_page_pdf_with_its_title_and_sections() {
     assert!(!contains(&pdf, b"/FontFile"), "no embedded font");
     assert!(!contains(&pdf, b"continued"), "no continuation page");
 
-    let layout = SheetLayout::build(&design, &solved, &[], &details);
+    let layout = SheetLayout::build(&design, &solved, &[], &details)
+        .expect("the solve has one entry per tier");
     let views = render_vector_cut_views(&design, &solved, VECTOR_VIEW_WIDTH, VECTOR_VIEW_HEIGHT)
         .expect("the stone closes");
     assert_eq!(sheet_pages(&layout, &views).len(), 1);
@@ -79,7 +80,8 @@ fn a_long_sheet_runs_onto_further_pages() {
     let solved = design.solve().expect("every tier is pinned");
     let views = render_vector_cut_views(&design, &solved, VECTOR_VIEW_WIDTH, VECTOR_VIEW_HEIGHT)
         .expect("the stone closes");
-    let mut layout = SheetLayout::build(&design, &solved, &[], &SheetDetails::default());
+    let mut layout = SheetLayout::build(&design, &solved, &[], &SheetDetails::default())
+        .expect("the solve has one entry per tier");
     // Sixty comment lines push the sections down past the first page.
     layout.details.comments = (0..60).map(|i| format!("Comment line {i}.")).collect();
     let pages = sheet_pages(&layout, &views);

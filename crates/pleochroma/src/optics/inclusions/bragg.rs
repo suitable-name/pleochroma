@@ -30,10 +30,9 @@
 //! wavelength**, so all eight channels of a hero comb share one path. The domain map is in
 //! [`super::domains`], the estimator in `raytracer::scattering::delta_tracking`.
 //!
-//! A zoned host does not show the structure: the tracer takes its zoned branch (the families
-//! only, `scattering::oriented_zoned`) before the structure branch, on the CPU and in WGSL
-//! alike (`08b_extend_scatter.wgsl`), so a structure on a zoned stone is carried but never
-//! scatters.
+//! A zoned host shows the structure too: the tracer composes the structure's delta tracking with
+//! the zoned optical depth (`scattering::oriented_zoned::maybe_scatter_oriented_zoned_bragg`),
+//! on the CPU and in WGSL alike (`08b_extend_scatter.wgsl`).
 //!
 //! The domain sizes and the mosaic spread have no published values: they are appearance
 //! parameters.
@@ -102,7 +101,7 @@ pub fn bragg_wavelength_nm(lambda_b0_nm: f32, cos_theta: f32) -> f32 {
 /// A Gaussian of standard deviation `purity * lambda_b` around `lambda_b`, plus the second order
 /// (`SECOND_ORDER_STRENGTH` times a Gaussian around `lambda_b / 2`) while that stays at or above
 /// [`MIN_SECOND_ORDER_NM`]. The orders are far apart, so the value never exceeds
-/// `1 + SECOND_ORDER_STRENGTH`.
+/// `1 + SECOND_ORDER_STRENGTH`; [`profile_bound`] is the tight bound.
 #[must_use]
 #[expect(
     clippy::suboptimal_flops,
@@ -124,6 +123,60 @@ pub fn spectral_profile(lambda_nm: f32, lambda_b_nm: f32, purity: f32) -> f32 {
     value
 }
 
+/// The tight upper bound of [`spectral_profile`] over every wavelength and first-order peak, for
+/// relative bandwidth `purity`; `second_order` says whether the second order can occur.
+///
+/// From `lambda >= 0.75 c` the second-order Gaussian is at least `0.5 / purity` standard
+/// deviations out, so the profile is at most `1 + s exp(-0.125 / purity^2)`; below `0.75 c` the
+/// first-order one is more than `0.25 / purity` out, so it is at most
+/// `s + exp(-0.03125 / purity^2)`. The bound is the larger of the two (`s` is `SECOND_ORDER_STRENGTH`), at most `1 + s`, and `1`
+/// without the second order. A `purity` that is not finite and positive gives `1 + s`.
+#[must_use]
+pub fn profile_bound(purity: f32, second_order: bool) -> f32 {
+    if !second_order {
+        return 1.0;
+    }
+    let loose = 1.0 + SECOND_ORDER_STRENGTH;
+    if !(purity.is_finite() && purity > 0.0) {
+        return loose;
+    }
+    let inv = 1.0 / (purity * purity);
+    let above = SECOND_ORDER_STRENGTH.mul_add((-0.125 * inv).exp(), 1.0);
+    let below = (-0.03125 * inv).exp() + SECOND_ORDER_STRENGTH;
+    above.max(below).min(loose)
+}
+
+/// [`spectral_profile`] at eight wavelengths, up to the few ULP of [`crate::simd::exp_f32x8`].
+///
+/// The arithmetic before each exponential is that of [`spectral_profile`]; the first order takes
+/// one vector exponential and the second order another, only when it counts. A
+/// `lambda_b_nm` of zero or less gives eight zeros.
+#[must_use]
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "the pre-exponential arithmetic is the WGSL twin's, operation for operation"
+)]
+pub fn spectral_profile_x8(lambdas: &[f32; 8], lambda_b_nm: f32, purity: f32) -> [f32; 8] {
+    if lambda_b_nm <= 0.0 {
+        return [0.0; 8];
+    }
+    let exponents = |center: f32| -> [f32; 8] {
+        std::array::from_fn(|k| {
+            let d = (lambdas[k] - center) / (purity * center);
+            -0.5 * d * d
+        })
+    };
+    let mut value = crate::simd::exp_f32x8(exponents(lambda_b_nm));
+    let half = 0.5 * lambda_b_nm;
+    if half >= MIN_SECOND_ORDER_NM {
+        let second = crate::simd::exp_f32x8(exponents(half));
+        for (v, s) in value.iter_mut().zip(second) {
+            *v += SECOND_ORDER_STRENGTH * s;
+        }
+    }
+    value
+}
+
 /// The reflected direction: `w` mirrored in the lattice normal `g` perturbed by the mosaic
 /// spread `mosaic` (the GGX width of the perturbed normal), from two uniform randoms.
 ///
@@ -134,8 +187,15 @@ pub fn bragg_reflect(w: Vec3, g: Vec3, mosaic: f32, u1: f32, u2: f32) -> Vec3 {
 }
 
 /// The domain structure of a stone, in the stone frame.
+///
+/// A structure read through serde passes the same limits [`BraggStructure::new`] applies: a value
+/// outside them is an error, never clamped.
 #[derive(Debug, Clone, Copy, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(try_from = "BraggStructureRaw")
+)]
 pub struct BraggStructure {
     /// The play-of-color seed of the design: the same seed gives the same domain map.
     pub seed: u32,
@@ -165,14 +225,69 @@ pub struct BraggStructure {
     /// wire message is read, so every stored or sent structure is unposed and reads back as the
     /// identity. Skipping it (rather than writing it only when posed) keeps the field count fixed,
     /// which postcard's positional encoding needs.
-    #[cfg_attr(feature = "serde", serde(skip, default = "unposed_lattice"))]
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub lattice_from_world: Mat3,
 }
 
-/// The lattice map of a stone as designed.
+/// The stored fields of a [`BraggStructure`], in the same order, before the limits are checked.
 #[cfg(feature = "serde")]
-const fn unposed_lattice() -> Mat3 {
-    Mat3::IDENTITY
+#[derive(serde::Deserialize)]
+struct BraggStructureRaw {
+    seed: u32,
+    cell_size: f32,
+    lambda_low_nm: f32,
+    lambda_high_nm: f32,
+    purity: f32,
+    coverage: f32,
+    peak_reflectance: f32,
+    mosaic: f32,
+    normal: Vec3,
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<BraggStructureRaw> for BraggStructure {
+    type Error = &'static str;
+
+    fn try_from(raw: BraggStructureRaw) -> Result<Self, Self::Error> {
+        // `contains` is false for NaN, so a non-finite value fails every range below.
+        if !(0.01..=5.0).contains(&raw.cell_size) {
+            return Err("Bragg structure: cell_size outside 0.01..=5");
+        }
+        if !(350.0..=900.0).contains(&raw.lambda_low_nm)
+            || !(350.0..=900.0).contains(&raw.lambda_high_nm)
+            || raw.lambda_low_nm > raw.lambda_high_nm
+        {
+            return Err("Bragg structure: wavelength range outside 350..=900 nm or reversed");
+        }
+        if !(0.01..=0.3).contains(&raw.purity) {
+            return Err("Bragg structure: purity outside 0.01..=0.3");
+        }
+        if !(0.0..=1.0).contains(&raw.coverage) {
+            return Err("Bragg structure: coverage outside 0..=1");
+        }
+        if !(0.01..=0.95).contains(&raw.peak_reflectance) {
+            return Err("Bragg structure: peak_reflectance outside 0.01..=0.95");
+        }
+        if !(0.0..=0.5).contains(&raw.mosaic) {
+            return Err("Bragg structure: mosaic outside 0..=0.5");
+        }
+        let normal_length_squared = raw.normal.length_squared();
+        if !(normal_length_squared == 0.0 || (normal_length_squared - 1.0).abs() < 1e-3) {
+            return Err("Bragg structure: normal is neither zero nor a unit vector");
+        }
+        Ok(Self {
+            seed: raw.seed,
+            cell_size: raw.cell_size,
+            lambda_low_nm: raw.lambda_low_nm,
+            lambda_high_nm: raw.lambda_high_nm,
+            purity: raw.purity,
+            coverage: raw.coverage,
+            peak_reflectance: raw.peak_reflectance,
+            mosaic: raw.mosaic,
+            normal: raw.normal,
+            lattice_from_world: Mat3::IDENTITY,
+        })
+    }
 }
 
 impl BraggStructure {
@@ -263,27 +378,57 @@ impl BraggStructure {
     }
 
     /// A true upper bound of [`Self::sigma`] over every domain, direction and wavelength, per
-    /// model unit: the delta-tracking majorant. It includes the second order only when a domain
-    /// can reach it (`lambda_high >= 2 * MIN_SECOND_ORDER_NM`).
+    /// model unit: the delta-tracking majorant, `kappa` times [`profile_bound`]. It includes the
+    /// second order only when a domain can reach it (`lambda_high >= 2 * MIN_SECOND_ORDER_NM`);
+    /// without it the value is `kappa` itself.
+    ///
+    /// The eight-wide exponential of [`spectral_profile_x8`] may exceed the bound by a few ULP;
+    /// the tracker clamps the acceptance probability and the null weight, so that excess cannot
+    /// leave `[0, 1]`.
     #[must_use]
     pub fn majorant(&self) -> f32 {
-        let second = if self.lambda_high_nm >= 2.0 * MIN_SECOND_ORDER_NM {
-            SECOND_ORDER_STRENGTH
-        } else {
-            0.0
-        };
-        self.kappa() * (1.0 + second)
+        let second = self.lambda_high_nm >= 2.0 * MIN_SECOND_ORDER_NM;
+        self.kappa() * profile_bound(self.purity, second)
     }
 
     /// The reflection coefficient of `domain` for a ray at cosine `cos_theta` to its normal, at
     /// `lambda_nm`, per model unit.
     #[must_use]
     pub fn sigma(&self, domain: &super::domains::Domain, cos_theta: f32, lambda_nm: f32) -> f32 {
+        self.sigma_with_kappa(self.kappa(), domain, cos_theta, lambda_nm)
+    }
+
+    /// [`Self::sigma`] for a `kappa` the caller computed once with [`Self::kappa`].
+    #[must_use]
+    pub fn sigma_with_kappa(
+        &self,
+        kappa: f32,
+        domain: &super::domains::Domain,
+        cos_theta: f32,
+        lambda_nm: f32,
+    ) -> f32 {
         if !domain.active {
             return 0.0;
         }
         let lambda_b = bragg_wavelength_nm(domain.lambda_b0_nm, cos_theta);
-        self.kappa() * spectral_profile(lambda_nm, lambda_b, self.purity)
+        kappa * spectral_profile(lambda_nm, lambda_b, self.purity)
+    }
+
+    /// [`Self::sigma_with_kappa`] at eight wavelengths: zeros for an inactive domain, else
+    /// `kappa` times [`spectral_profile_x8`] at the domain's Bragg wavelength for `cos_theta`.
+    #[must_use]
+    pub fn sigma_x8_with_kappa(
+        &self,
+        kappa: f32,
+        domain: &super::domains::Domain,
+        cos_theta: f32,
+        lambdas: &[f32; 8],
+    ) -> [f32; 8] {
+        if !domain.active {
+            return [0.0; 8];
+        }
+        let lambda_b = bragg_wavelength_nm(domain.lambda_b0_nm, cos_theta);
+        spectral_profile_x8(lambdas, lambda_b, self.purity).map(|profile| kappa * profile)
     }
 }
 

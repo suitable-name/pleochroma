@@ -12,7 +12,8 @@
 //! ```
 //!
 //! That is 20 B/pixel, about 41 MB per pass at 1920x1080. `PassBudget` is private to the app
-//! crate, so this bench repeats the pattern on same-typed buffers. The radiance accumulate
+//! crate, so this bench is a REPLICA of the pattern on same-typed buffers, not the app's code:
+//! a change to `commit` is not seen here until this copy is changed too. The radiance accumulate
 //! (12 B/pixel read, 12 B/pixel read-modify-write) is timed as the yardstick for the copy,
 //! since both run once per committed pass.
 //!

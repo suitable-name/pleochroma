@@ -1,30 +1,9 @@
 //! `Edit::ReplaceSchedule`: swapping the whole tier list in one step, its exact undo and
 //! redo, and what it refuses.
 
-use super::fixtures::{fresh_design, tier};
-use crate::{
-    design::{ConcaveTier, ConcaveTool, Design, ToolMotion},
-    edit::{Edit, EditError, History, ScheduleState},
-};
+use super::fixtures::{groove, three_tier_design, tier};
+use crate::edit::{Edit, EditError, EditRefusal, History, ScheduleState};
 use pleochroma::geometry::meet_solver::MeetConstraint;
-
-/// Three tiers, P1 (-41), P2 (-35) and C1 (30), with ids 0, 1 and 2, a note on P2 and a
-/// cheater offset on C1.
-fn three_tier_design() -> Design {
-    let mut design = fresh_design();
-    for (name, angle) in [("P1", -41.0), ("P2", -35.0), ("C1", 30.0)] {
-        design.tiers.push(tier(
-            name,
-            angle,
-            MeetConstraint::ScaleReference(0.5),
-            &[0.0, 24.0],
-        ));
-    }
-    design.ensure_tier_ids();
-    design.tier_notes.insert(1, "check the meet".to_owned());
-    design.cheater_offsets_deg.insert(2, 1.5);
-    design
-}
 
 #[test]
 fn replacing_the_schedule_then_undo_and_redo_is_exact() {
@@ -227,10 +206,7 @@ fn ids_that_do_not_fit_the_tiers_are_refused_and_nothing_changes() {
     stray_note.tier_notes.insert(7, "nobody".to_owned());
     assert_eq!(
         design.apply_edit(Edit::ReplaceSchedule(Box::new(stray_note))),
-        Err(EditError {
-            index: 7,
-            tier_count: 3
-        })
+        Err(EditError::at(7, 3).because(EditRefusal::InconsistentSchedule))
     );
 
     let mut stray_target = ScheduleState::of(&design);
@@ -246,15 +222,16 @@ fn ids_that_do_not_fit_the_tiers_are_refused_and_nothing_changes() {
     assert_eq!(design, before);
 }
 
+/// A relation driven by a tier the state does not hold is refused; one that merely reads a
+/// removed tier is a state a design can hold (`RemoveTier` leaves it), so it applies.
 #[test]
-fn a_relation_that_reads_a_missing_tier_is_refused() {
+fn a_relation_needs_its_driven_tier_but_may_read_a_removed_one() {
     let mut design = three_tier_design();
     let before = design.clone();
     let relation = design.parse_relation("P1 - 6").expect("the relation reads");
     let mut state = ScheduleState::of(&design);
-    // P1 is removed but P2 still follows it.
-    let driven = state.tier_ids[1];
-    state.tier_relations.insert(driven, relation);
+    let driven = state.tier_ids[0];
+    state.tier_relations.insert(driven, relation.clone());
     state.tiers.remove(0);
     state.tier_ids.remove(0);
     state.tier_notes.clear();
@@ -262,8 +239,42 @@ fn a_relation_that_reads_a_missing_tier_is_refused() {
     assert!(
         design
             .apply_edit(Edit::ReplaceSchedule(Box::new(state)))
-            .is_err()
+            .is_err(),
+        "the driven tier is gone"
     );
+    assert_eq!(design, before);
+
+    let mut state = ScheduleState::of(&design);
+    let driven = state.tier_ids[1];
+    state.tier_relations.insert(driven, relation);
+    state.tiers.remove(0);
+    state.tier_ids.remove(0);
+    state.tier_notes.clear();
+    state.cheater_offsets_deg.clear();
+    design
+        .apply_edit(Edit::ReplaceSchedule(Box::new(state)))
+        .expect("P2 may still read the removed P1");
+}
+
+/// A design that holds a relation reading a removed tier can have a replacement undone: the
+/// state the undo restores is accepted although it has the dangling read.
+#[test]
+fn undoing_a_replacement_over_a_dangling_relation_applies() {
+    let mut design = three_tier_design();
+    let relation = design.parse_relation("P1 - 6").expect("the relation reads");
+    let driven = design.tier_ids[2];
+    design.tier_relations.insert(driven, relation);
+    design
+        .apply_edit(Edit::RemoveTier { index: 0 })
+        .expect("the tier goes");
+    let before = design.clone();
+    let mut state = ScheduleState::of(&design);
+    state.tier_relations.clear();
+    let mut history = History::new();
+    history
+        .apply(&mut design, Edit::ReplaceSchedule(Box::new(state)))
+        .expect("the state applies");
+    assert!(history.undo(&mut design).unwrap());
     assert_eq!(design, before);
 }
 
@@ -273,18 +284,7 @@ fn a_tier_named_like_a_concave_tier_is_refused() {
     design
         .apply_edit(Edit::AddConcaveTier {
             index: 0,
-            tier: ConcaveTier {
-                name: "Groove".to_owned(),
-                angle_deg: -40.0,
-                indices: vec![0.0, 24.0],
-                instructions: String::new(),
-                tool: ConcaveTool::Cylinder,
-                tool_azimuth_deg: 0.0,
-                displacement: [0.0, 0.0, 0.1],
-                diameter_ratio: 0.5,
-                tool_angle_deg: None,
-                motion: ToolMotion::Reciprocating,
-            },
+            tier: groove(&[0.0, 24.0]),
         })
         .unwrap();
     let before = design.clone();
@@ -292,10 +292,37 @@ fn a_tier_named_like_a_concave_tier_is_refused() {
     state.tiers[1].name = "Groove".to_owned();
     assert_eq!(
         design.apply_edit(Edit::ReplaceSchedule(Box::new(state))),
-        Err(EditError {
-            index: 1,
-            tier_count: 3
+        Err(EditError::at(1, 3).because(EditRefusal::NameClash))
+    );
+    assert_eq!(design, before);
+}
+
+/// Ids share one counter with the concave tiers: a state whose tier holds an id at or above its
+/// own counter would have that id handed out again by the next `AddTier`, and one a concave tier
+/// holds would name two tiers.
+#[test]
+fn an_id_the_counter_would_hand_out_again_or_a_concave_tier_holds_is_refused() {
+    let mut design = three_tier_design();
+    design
+        .apply_edit(Edit::AddConcaveTier {
+            index: 0,
+            tier: groove(&[0.0, 24.0]),
         })
+        .unwrap();
+    let before = design.clone();
+
+    let mut at_the_counter = ScheduleState::of(&design);
+    at_the_counter.tier_ids[0] = crate::design::TierId(at_the_counter.next_tier_id);
+    assert_eq!(
+        design.apply_edit(Edit::ReplaceSchedule(Box::new(at_the_counter))),
+        Err(EditError::at(3, 3).because(EditRefusal::InconsistentSchedule))
+    );
+
+    let mut concave_id = ScheduleState::of(&design);
+    concave_id.tier_ids[0] = design.concave_tier_ids[0];
+    assert_eq!(
+        design.apply_edit(Edit::ReplaceSchedule(Box::new(concave_id))),
+        Err(EditError::at(3, 3).because(EditRefusal::InconsistentSchedule))
     );
     assert_eq!(design, before);
 }

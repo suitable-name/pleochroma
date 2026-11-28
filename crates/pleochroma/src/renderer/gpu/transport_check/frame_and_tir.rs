@@ -320,13 +320,30 @@ pub struct TirPhaseDeltaCase {
 }
 
 const TIR_PHASE_DELTA_ULP_BUDGET: u32 = 32;
-/// Absolute floor of the phase-delta check.
+/// Absolute floor of the phase-delta check away from the critical angle: only values far below
+/// real TIR retardation (0.1 to 3 rad) are exempt.
+const TIR_PHASE_DELTA_ABS_FLOOR: f32 = 1e-5;
+
+/// Absolute floor of the phase-delta check at the critical angle.
 ///
-/// At the critical angle, `tir_phase_delta`'s `sqrt(max(n1k^2 sin_i^2 - 1, 0))` term has an
-/// infinite slope. A sub-ULP difference in the shared input can therefore give `delta = 0` on
-/// one side and about 4e-4 rad on the other. That is negligible next to real TIR retardation
-/// (0.1 to 3 rad), and 2e-3 covers it.
-const TIR_PHASE_DELTA_ABS_FLOOR: f32 = 2e-3;
+/// There `tir_phase_delta`'s `sqrt(max(n1k^2 sin_i^2 - 1, 0))` term has an infinite slope. A
+/// sub-ULP difference in the shared input can therefore give `delta = 0` on one side and about
+/// 4e-4 rad on the other. That is negligible next to real TIR retardation, and 2e-3 covers it.
+const TIR_PHASE_DELTA_CRITICAL_ABS_FLOOR: f32 = 2e-3;
+
+/// Width of the critical-angle zone in `n1k^2 sin_i^2 - 1`, inside which
+/// [`TIR_PHASE_DELTA_CRITICAL_ABS_FLOOR`] applies.
+const TIR_PHASE_DELTA_CRITICAL_ZONE: f32 = 1e-4;
+
+/// The absolute floor a case is compared under.
+fn tir_phase_delta_floor(case: &TirPhaseDeltaCase) -> f32 {
+    let radicand = (case.n1k * case.n1k * case.sin_i).mul_add(case.sin_i, -1.0);
+    if radicand.abs() < TIR_PHASE_DELTA_CRITICAL_ZONE {
+        TIR_PHASE_DELTA_CRITICAL_ABS_FLOOR
+    } else {
+        TIR_PHASE_DELTA_ABS_FLOOR
+    }
+}
 
 fn build_tir_phase_delta_cases() -> Vec<TirPhaseDeltaCase> {
     let mut cases = Vec::new();
@@ -418,7 +435,13 @@ pub fn run_tir_phase_delta(
         TIR_PHASE_DELTA_ABS_FLOOR,
     );
     for (idx, case) in cases.iter().enumerate() {
-        acc.record(case, "delta", cpu_tir_phase_delta(case), gpu_out[idx]);
+        acc.record_with_floor(
+            case,
+            "delta",
+            cpu_tir_phase_delta(case),
+            gpu_out[idx],
+            tir_phase_delta_floor(case),
+        );
     }
     acc.finish()
 }

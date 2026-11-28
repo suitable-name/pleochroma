@@ -1,13 +1,13 @@
 //! Films only real controls and pointer inputs; never injects tutorial completion events.
-use super::pure_tables::output_path;
+use super::{pure_tables::output_path, viewport_overlays};
 use crate::{
     debug_log::{debug_check, debug_check_with},
     director::Film,
     pacing,
     support::app::pump,
-    targets::{self, Query, Spot},
+    targets::{self, Spot},
 };
-use pleochroma_cut::{ExportModel, OpticalModel};
+use pleochroma_cut::{ExportModel, OpticalModel, SolidPreviewModel};
 use slint::ComponentHandle;
 use std::time::Duration;
 
@@ -142,6 +142,7 @@ const OPTICAL_BUTTON: &str = "Optical Diagnostics";
 fn optical_button_report(film: &Film<'_>) -> String {
     let view = film.view();
     let viewport = film.ui.global::<pleochroma_cut::ViewportModel>();
+    let view_mode = film.ui.global::<SolidPreviewModel>().get_view_mode();
     let row = view
         .root
         .query_descendants()
@@ -174,8 +175,7 @@ fn optical_button_report(film: &Film<'_>) -> String {
         )
     });
     format!(
-        "control {OPTICAL_BUTTON:?} is not visible: live_view_mode={} (the button exists only in 1, Path-Traced), previewing={}, window={:.0} x {:.0}, toolbar actions row={row_bounds:?}, elements labelled Optical*={labelled:?}",
-        viewport.get_live_view_mode(),
+        "control {OPTICAL_BUTTON:?} is not visible: view_mode={view_mode} (the button exists only in 1, Path-Traced, and 2, Solid + Path), previewing={}, window={:.0} x {:.0}, toolbar actions row={row_bounds:?}, elements labelled Optical*={labelled:?}",
         viewport.get_previewing(),
         view.size.0,
         view.size.1
@@ -233,15 +233,17 @@ fn wait_new_layer(film: &Film<'_>, before: &slint::Image) -> Result<(), String> 
     }
 }
 
-/// Finds deterministic points on the displayed map, beyond the diagnostics panel and toolbar.
+/// Finds deterministic points on the displayed map, in any area of the stone's picture that
+/// nothing lies over (the diagnostics panel, the toolbar rows, the figures card, the chips and the
+/// rest), nearest the middle first.
 fn optical_hover_points(film: &Film<'_>) -> Result<Vec<(f32, f32)>, String> {
     let view = film.view();
     let viewport = view
         .root
         .query_descendants()
-        .match_inherits("GemViewportView")
+        .match_inherits("SolidViewportView")
         .find_first()
-        .ok_or("Live viewport is missing for optical hover readback")?;
+        .ok_or("the viewport is missing for optical hover readback")?;
     let viewport = Spot::of(&viewport);
     let aspect = film.ui.global::<OpticalModel>().get_aspect();
     if !aspect.is_finite() || aspect <= 0.0 {
@@ -251,79 +253,37 @@ fn optical_hover_points(film: &Film<'_>) -> Result<Vec<(f32, f32)>, String> {
     let image_h = image_w / aspect;
     let image_x = viewport.x + (viewport.w - image_w) / 2.0;
     let image_y = viewport.y + (viewport.h - image_h) / 2.0;
-    let optical_panels = view
+    if view
         .root
         .query_descendants()
         .match_inherits("OpticalPanel")
-        .find_all();
-    if optical_panels.is_empty() {
+        .find_first()
+        .is_none()
+    {
         return Err("Optical Diagnostics panel is open in the model but not visible".into());
     }
-    // The panel sits at the right of the viewport; a panel on the left half would bound the
-    // other side.
-    let image_center = image_x + image_w / 2.0;
-    let mut panel_right = image_x;
-    let mut panel_left = image_x + image_w;
-    for panel in optical_panels.iter().map(Spot::of) {
-        if panel.center().0 < image_center {
-            panel_right = panel_right.max(panel.x + panel.w + 8.0);
-        } else {
-            panel_left = panel_left.min(panel.x);
-        }
-    }
-    let mut overlays: Vec<_> = optical_panels.iter().map(Spot::of).collect();
-    let guides: Vec<_> = view
-        .root
-        .query_descendants()
-        .match_inherits("GuidePanel")
-        .find_all()
-        .iter()
-        .map(Spot::of)
-        .collect();
-    overlays.extend(guides);
-    // The figures card, the status pill and the problem banner also sit over the picture.
-    for name in [
-        "LiveFigures",
-        "StatusPill",
-        "ProblemBanner",
-        "GesturesButton",
-    ] {
-        overlays.extend(
-            view.root
-                .query_descendants()
-                .match_inherits(name)
-                .find_all()
-                .iter()
-                .map(Spot::of),
-        );
-    }
-    let toolbar_actions: Vec<_> = view
-        .root
-        .query_descendants()
-        .match_inherits("GemViewportToolbarActions")
-        .find_all()
-        .iter()
-        .map(Spot::of)
-        .collect();
-    overlays.extend(toolbar_actions.iter().cloned());
-    let toolbar = targets::run(&view, &Query::Id("GemViewportView::toolbar"))
-        .ok_or("Live viewport toolbar bounds are missing")?;
-    let toolbar_bottom = toolbar_actions
-        .iter()
-        .map(|spot| spot.y + spot.h)
-        .chain(std::iter::once(toolbar.y + toolbar.h))
-        .fold(image_y, f32::max);
-    overlays.push(toolbar);
-    let left = image_w.mul_add(0.30, image_x).max(panel_right);
-    let right = (image_x + image_w).min(panel_left) - 8.0;
-    let top = image_h.mul_add(0.20, image_y).max(toolbar_bottom + 8.0);
-    let bottom = image_h.mul_add(0.76, image_y);
-    if right <= left || bottom <= top {
-        return Err("Optical image has no visible center/right area clear of its overlays".into());
-    }
+    // Everything over the picture: the diagnostics panel, the figures card, the chips, the
+    // banners, the toolbar controls, the hint bar, the Cut To strip and the guide panel.
+    let mut overlays = viewport_overlays::overlay_spots(&view, &viewport);
+    // The toolbar rows, down to the lower edge of the controls in them (never the toolbar
+    // element itself, which spans the whole viewport).
+    let toolbar_bottom = viewport_overlays::toolbar_bottom(&view, &viewport)
+        .ok_or("the viewport toolbar has no control in its top rows")?;
+    overlays.push(Spot {
+        x: viewport.x,
+        y: viewport.y,
+        w: viewport.w,
+        h: toolbar_bottom + 8.0 - viewport.y,
+        handle: None,
+    });
+    // A grid over the displayed map, kept to the part of it that lies inside the viewport.
+    let left = image_x.max(viewport.x);
+    let right = (image_x + image_w).min(viewport.x + viewport.w);
+    let top = image_y.max(viewport.y);
+    let bottom = (image_y + image_h).min(viewport.y + viewport.h);
     let mut points = Vec::new();
-    for y_fraction in [0.20_f32, 0.40, 0.60, 0.80] {
-        for x_fraction in [0.12_f32, 0.38, 0.64, 0.88] {
+    for y_fraction in [0.10_f32, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90] {
+        for x_fraction in [0.10_f32, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90] {
             let point = (
                 (right - left).mul_add(x_fraction, left),
                 (bottom - top).mul_add(y_fraction, top),
@@ -338,6 +298,20 @@ fn optical_hover_points(film: &Film<'_>) -> Result<Vec<(f32, f32)>, String> {
             }
         }
     }
+    if points.is_empty() {
+        return Err(format!(
+            "Optical image has no area clear of its {} overlays (map {image_w:.0} x {image_h:.0} at ({image_x:.0}, {image_y:.0}), toolbar rows end at y {toolbar_bottom:.0})",
+            overlays.len()
+        ));
+    }
+    // Nearest the middle of the map first: the stone stands there, so the first points are the
+    // likeliest to give a centre-ray hit.
+    let middle = (f32::midpoint(left, right), f32::midpoint(top, bottom));
+    points.sort_by(|a, b| {
+        let from_middle = |p: &(f32, f32)| (p.0 - middle.0).hypot(p.1 - middle.1);
+        from_middle(a).total_cmp(&from_middle(b))
+    });
+    points.truncate(24);
     Ok(points)
 }
 
@@ -389,26 +363,14 @@ fn read_optical_hover(film: &mut Film<'_>) -> Result<(), String> {
 pub(super) fn drive(film: &mut Film<'_>, step: usize) -> Result<(), String> {
     match step {
         0 => {
-            film.film_command("view.live_render")?;
-            let path_traced = targets::role_label(
-                &film.view(),
-                "Path-Traced",
-                uiprobe::AccessibleRole::RadioButton,
-                Some("GemViewportView"),
-            )
-            .ok_or("Live Render Path-Traced mode pill is missing")?;
-            film.click_and_invoke(&path_traced)?;
-            if film
-                .ui
-                .global::<pleochroma_cut::ViewportModel>()
-                .get_live_view_mode()
-                != 1
-            {
+            // The picture's Path-Traced pill; the diagnostics need the traced picture alone, so
+            // a combined view is left for it.
+            film.ensure_design_place()?;
+            film.film_view_mode(1)?;
+            let mode = film.ui.global::<SolidPreviewModel>().get_view_mode();
+            if mode != 1 {
                 return Err(format!(
-                    "Path-Traced mode pill did not select mode 1; actual mode={}",
-                    film.ui
-                        .global::<pleochroma_cut::ViewportModel>()
-                        .get_live_view_mode()
+                    "Path-Traced mode pill did not select mode 1; actual mode={mode}"
                 ));
             }
             film.rec
@@ -458,9 +420,9 @@ pub(super) fn drive(film: &mut Film<'_>, step: usize) -> Result<(), String> {
                 .view()
                 .root
                 .query_descendants()
-                .match_inherits("GemViewportView")
+                .match_inherits("SolidViewportView")
                 .find_first()
-                .ok_or("Live viewport is missing")?;
+                .ok_or("the viewport is missing")?;
             let spot = targets::Spot::of(&element);
             let start = (spot.w.mul_add(0.55, spot.x), spot.h.mul_add(0.48, spot.y));
             film.gesture(start, (start.0 + 50.0, start.1 + 15.0), None, false, false)?;

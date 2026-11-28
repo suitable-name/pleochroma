@@ -40,7 +40,7 @@ pub struct ProjectionGateDiagnostics {
 /// Short diagnostic text without authored surface-name lists or complete designs.
 pub(crate) fn diagnostic_reason(error: &PreservationViolation) -> String {
     let text = match error {
-        PreservationViolation::AtSurfaces { detail, .. } => detail.clone(),
+        PreservationViolation::AtSurfaces { inner, .. } => inner.to_string(),
         _ => error.to_string(),
     };
     text.split_once(" Affected surfaces:")
@@ -238,7 +238,7 @@ mod tests {
         use pleochroma_cut_core::meet_preservation::PreservationViolation;
         let mut counts = ClassifiedCounts::default();
         let annotated = PreservationViolation::AtSurfaces {
-            detail: "Original junction #3 would separate.".into(),
+            inner: Box::new(PreservationViolation::DetachedJunction(2)),
             surfaces: vec!["authored name deliberately omitted from sample".into()],
         };
         counts.gate(super::GatePhase::LineTrial, 2.5, Some(&annotated));

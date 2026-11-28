@@ -53,6 +53,7 @@ pub fn clear(ui: &AppWindow) {
     model.set_can_apply(false);
     if !model.get_running() {
         model.set_status(SharedString::new());
+        model.set_look_note(SharedString::new());
         model.set_result_rows(ModelRc::new(VecModel::default()));
         model.set_change_rows(ModelRc::new(VecModel::default()));
     }

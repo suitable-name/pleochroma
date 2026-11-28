@@ -18,7 +18,10 @@
 //!
 //! Setting the field is an edit that moves no geometry: a solve or an Optimize result that was
 //! current stays current (`EditorState::keep_results_current`), and no re-solve runs
-//! (`resolve_after_edit` treats it like a design-details edit). The preview line under the row
+//! (`resolve_after_edit` treats it like a design-details edit). The last-solved cache and the
+//! planes' owner are re-stamped to the new generation (`view::keep_solve_after_range_apply`), so a
+//! finish-only edit that follows (a haze change) still finds the solve one generation behind and
+//! keeps it. The preview line under the row
 //! shows what the sheet's "RI range" row will print.
 //!
 //! [`setup`] registers every `RiFieldModel` callback. The sheet asks Rust to write the stored
@@ -29,7 +32,11 @@
 use super::{export_wait, latest, when_ready};
 use crate::{
     EditorModel, MainWindow, RiFieldModel, UndoRedoLabels,
-    gui::editor::state::{EditorState, coalesce_timestamp},
+    bridge::render_thread::RenderContext,
+    gui::editor::{
+        state::{EditorState, coalesce_timestamp},
+        view::keep_solve_after_range_apply,
+    },
 };
 use pleochroma_cut_core::{Edit, native::RiRangeChoice};
 use pleochroma_editor::{
@@ -40,6 +47,7 @@ use slint::{ComponentHandle as _, SharedString};
 use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
+    sync::{Arc, Mutex},
 };
 
 /// `RiFieldModel.source_index` for Off.
@@ -361,7 +369,12 @@ fn refresh_when_traced(ui: &MainWindow) {
 }
 
 /// Answers a pick of segment `index`.
-fn on_source_chosen(ui: &MainWindow, state: &Rc<RefCell<EditorState>>, index: i32) {
+fn on_source_chosen(
+    ui: &MainWindow,
+    state: &Rc<RefCell<EditorState>>,
+    render_ctx: &Arc<Mutex<RenderContext>>,
+    index: i32,
+) {
     let Ok(mut st) = state.try_borrow_mut() else {
         return;
     };
@@ -382,6 +395,8 @@ fn on_source_chosen(ui: &MainWindow, state: &Rc<RefCell<EditorState>>, index: i3
             model.set_error(SharedString::new());
             model.set_source_index(index);
             if apply_choice(&mut st, choice) {
+                // A solved design stays solved: the range moves no geometry.
+                keep_solve_after_range_apply(ui, render_ctx, &st);
                 push_history_state(ui, &st);
             }
             push(ui, &st, false);
@@ -396,7 +411,11 @@ fn on_source_chosen(ui: &MainWindow, state: &Rc<RefCell<EditorState>>, index: i3
 }
 
 /// Answers an edit of one of the two typed boxes.
-fn on_typed_edited(ui: &MainWindow, state: &Rc<RefCell<EditorState>>) {
+fn on_typed_edited(
+    ui: &MainWindow,
+    state: &Rc<RefCell<EditorState>>,
+    render_ctx: &Arc<Mutex<RenderContext>>,
+) {
     let model = ui.global::<RiFieldModel>();
     if model.get_source_index() != SOURCE_TYPED {
         return;
@@ -409,6 +428,7 @@ fn on_typed_edited(ui: &MainWindow, state: &Rc<RefCell<EditorState>>) {
         Ok(choice) => {
             model.set_error(SharedString::new());
             if apply_typed_choice(&mut st, choice) {
+                keep_solve_after_range_apply(ui, render_ctx, &st);
                 push_history_state(ui, &st);
             }
             push(ui, &st, false);
@@ -421,21 +441,27 @@ fn on_typed_edited(ui: &MainWindow, state: &Rc<RefCell<EditorState>>) {
 ///
 /// Called once from the editor's own set-up, which owns the state. The contract's common
 /// `setup(ui, db, render_ctx, settings_store)` form cannot reach it.
-pub(in crate::gui::editor) fn setup(ui: &MainWindow, state: &Rc<RefCell<EditorState>>) {
+pub(in crate::gui::editor) fn setup(
+    ui: &MainWindow,
+    state: &Rc<RefCell<EditorState>>,
+    render_ctx: &Arc<Mutex<RenderContext>>,
+) {
     STATE.with(|slot| *slot.borrow_mut() = Rc::downgrade(state));
     let model = ui.global::<RiFieldModel>();
 
-    let (ui_weak, state_chosen) = (ui.as_weak(), Rc::clone(state));
+    let (ui_weak, state_chosen, ctx_chosen) =
+        (ui.as_weak(), Rc::clone(state), Arc::clone(render_ctx));
     model.on_source_chosen(move |index| {
         if let Some(ui) = ui_weak.upgrade() {
-            on_source_chosen(&ui, &state_chosen, index);
+            on_source_chosen(&ui, &state_chosen, &ctx_chosen, index);
         }
     });
 
-    let (ui_weak, state_typed) = (ui.as_weak(), Rc::clone(state));
+    let (ui_weak, state_typed, ctx_typed) =
+        (ui.as_weak(), Rc::clone(state), Arc::clone(render_ctx));
     model.on_typed_edited(move || {
         if let Some(ui) = ui_weak.upgrade() {
-            on_typed_edited(&ui, &state_typed);
+            on_typed_edited(&ui, &state_typed, &ctx_typed);
         }
     });
 

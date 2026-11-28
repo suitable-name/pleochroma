@@ -221,7 +221,7 @@ fn apply_shape_gear_options(ui: &MainWindow, shapes: &[String], gears: &[String]
 /// A catalogue range bound (stored as `f64`) as the `f32` a Slint slider property takes.
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "Slint slider properties are f32; catalogue bounds are small values in the normal float range"
+    reason = "Slint slider properties are f32; catalog bounds are small values in the normal float range"
 )]
 const fn to_f32(value: f64) -> f32 {
     value as f32

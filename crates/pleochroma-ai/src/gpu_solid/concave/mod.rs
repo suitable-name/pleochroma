@@ -30,8 +30,10 @@ use std::collections::BTreeSet;
 use glam::{DVec3, Vec3};
 
 use super::{cuda::Runtime, normalize::dedup_planes};
-use pleochroma::geometry::stone_metrics::{SolidMesh, SolidStatus, TOOL_SEGMENTS, mesh_volume};
-use pleochroma::geometry::tool::ToolPrimitive;
+use pleochroma::geometry::{
+    stone_metrics::{SolidMesh, SolidStatus, TOOL_SEGMENTS, mesh_volume},
+    tool::ToolPrimitive,
+};
 
 mod tessellation;
 
@@ -236,22 +238,70 @@ fn visible_interval(p: DVec3, q: DVec3, planes: &[Plane]) -> (f64, f64) {
     (t0, t1)
 }
 
+/// Who owns a polygon lying in a plane of the tool it is split against.
+#[derive(Debug, Clone, Copy)]
+enum Tie {
+    /// A facet of the stone: against a tool plane of the same orientation the tool lies
+    /// behind the facet, inside the stone, and the polygon is the opening of its pocket
+    /// (removed); against the opposite orientation the tool lies in front of the stone
+    /// and touches it only (kept).
+    Facet,
+    /// A face of another tool: against a plane of the opposite orientation the two
+    /// tools touch face to face and the polygon is interior to their union (removed);
+    /// against the same orientation both faces bound the union and the tool with the
+    /// lower index keeps its face (`keep_same`).
+    Tool { keep_same: bool },
+}
+
+/// The polygon's outward normal, the distance within which it counts as lying in a
+/// plane, and the [`Tie`] rule.
+#[derive(Debug, Clone, Copy)]
+struct Coplanar {
+    normal: DVec3,
+    tol: f64,
+    tie: Tie,
+}
+
+impl Coplanar {
+    /// `Some(outside)` when every vertex lies within `tol` of the plane `n . x = m`:
+    /// whether the polygon then counts as outside that tool plane. `None` otherwise.
+    fn outside(&self, v: &[DVec3], n: DVec3, m: f64) -> Option<bool> {
+        if !v.iter().all(|&p| (n.dot(p) - m).abs() <= self.tol) {
+            return None;
+        }
+        let same = n.dot(self.normal) > 0.0;
+        Some(match self.tie {
+            Tie::Facet => !same,
+            Tie::Tool { keep_same } => same && keep_same,
+        })
+    }
+}
+
 /// The convex pieces of `poly` outside the convex polytope: `poly n h1 n .. n
 /// h(k-1) n !hk` for `k = 1..m`, disjoint, their union `poly \ T~`.
 ///
 /// A polygon wholly outside one plane is returned as is (this is also what
-/// keeps an untouched ring's exact vertices).
-fn split_outside(poly: Poly, tool: &Polytope) -> Vec<Poly> {
-    if tool
-        .planes
-        .iter()
-        .any(|&(n, m)| poly.v.iter().all(|&p| n.dot(p) - m > 0.0))
-    {
-        return vec![poly];
+/// keeps an untouched ring's exact vertices). A polygon lying in a plane is
+/// classified by `coplanar` instead of by the sign of rounding noise.
+fn split_outside(poly: Poly, tool: &Polytope, coplanar: Coplanar) -> Vec<Poly> {
+    for &(n, m) in &tool.planes {
+        let apart = coplanar
+            .outside(&poly.v, n, m)
+            .unwrap_or_else(|| poly.v.iter().all(|&p| n.dot(p) - m > 0.0));
+        if apart {
+            return vec![poly];
+        }
     }
     let mut out = Vec::new();
     let mut rem = poly;
     for (k, &(n, m)) in tool.planes.iter().enumerate() {
+        if let Some(outside) = coplanar.outside(&rem.v, n, m) {
+            if outside {
+                out.push(rem);
+                return out;
+            }
+            continue;
+        }
         let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
         for &p in &rem.v {
             let d = n.dot(p) - m;
@@ -335,8 +385,19 @@ pub(super) fn build(
     mesh: &SolidMesh,
     runtime: &Runtime,
 ) -> Result<SolidStatus, String> {
-    let polytopes: Vec<Option<Polytope>> =
-        tools.iter().map(|t| polytope(t, TOOL_SEGMENTS)).collect();
+    // An exact repeat of an earlier tool adds no volume and would put every face of
+    // the pair on the other's planes; the first one stands.
+    let polytopes: Vec<Option<Polytope>> = tools
+        .iter()
+        .enumerate()
+        .map(|(k, t)| {
+            if tools[..k].contains(t) {
+                None
+            } else {
+                polytope(t, TOOL_SEGMENTS)
+            }
+        })
+        .collect();
 
     let (mut lo, mut hi) = (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY));
     for &p in &mesh.positions {
@@ -355,8 +416,10 @@ pub(super) fn build(
     };
 
     let mut out = CarvedMesh::default();
-    flat_facets(mesh, &polytopes, &finalise, &mut out);
-    tool_surfaces(planes, tools, &polytopes, runtime, &finalise, &mut out)?;
+    flat_facets(mesh, &polytopes, grid, &finalise, &mut out);
+    tool_surfaces(
+        planes, tools, &polytopes, runtime, grid, &finalise, &mut out,
+    )?;
     out.mesh.piece_normals = Some(out.piece_normals);
     out.mesh.edge_visible = Some(out.edge_visible);
     let out = out.mesh;
@@ -380,6 +443,7 @@ pub(super) fn build(
 fn flat_facets(
     mesh: &SolidMesh,
     polytopes: &[Option<Polytope>],
+    grid: f64,
     finalise: &impl Fn(Poly) -> Option<Poly>,
     out: &mut CarvedMesh,
 ) {
@@ -397,9 +461,14 @@ fn flat_facets(
             if (normal.dot(pt.centre) - offset).abs() > pt.radius {
                 continue;
             }
+            let coplanar = Coplanar {
+                normal,
+                tol: grid,
+                tie: Tie::Facet,
+            };
             pieces = pieces
                 .into_iter()
-                .flat_map(|p| split_outside(p, pt))
+                .flat_map(|p| split_outside(p, pt, coplanar))
                 .collect();
         }
         if pieces.len() == 1 && !pieces[0].touched {
@@ -423,6 +492,7 @@ fn tool_surfaces(
     tools: &[ToolPrimitive],
     polytopes: &[Option<Polytope>],
     runtime: &Runtime,
+    grid: f64,
     finalise: &impl Fn(Poly) -> Option<Poly>,
     out: &mut CarvedMesh,
 ) -> Result<(), String> {
@@ -438,6 +508,15 @@ fn tool_surfaces(
         }
         let facet = planes.len() + k;
         for face in faces(pt, runtime)? {
+            // A face lying in a plane of the stone is not a surface of the carved stone:
+            // the tool's cap there is the opening of a pocket, or the tool only touches.
+            if p_planes
+                .iter()
+                .any(|&(n, m)| face.v.iter().all(|&p| (n.dot(p) - m).abs() <= grid))
+            {
+                continue;
+            }
+            let face_normal = face.vector_area().normalize_or_zero();
             // Clip to P, then keep what lies outside every other tool.
             let mut inside_p = Some(face);
             for &(n, m) in &p_planes {
@@ -453,9 +532,14 @@ fn tool_surfaces(
                 if j == k || (other.centre - pt.centre).length() > other.radius + pt.radius {
                     continue;
                 }
+                let coplanar = Coplanar {
+                    normal: face_normal,
+                    tol: grid,
+                    tie: Tie::Tool { keep_same: k < j },
+                };
                 pieces = pieces
                     .into_iter()
-                    .flat_map(|p| split_outside(p, other))
+                    .flat_map(|p| split_outside(p, other, coplanar))
                     .collect();
             }
             for p in pieces.into_iter().filter_map(finalise) {

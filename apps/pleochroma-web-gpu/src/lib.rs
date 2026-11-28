@@ -88,7 +88,6 @@ mod entry {
         TimedOut,
     }
 
-    #[expect(clippy::future_not_send, reason = "wasm is single-threaded")]
     async fn timeout_race<F: std::future::Future>(
         future: F,
         timeout_ms: f64,

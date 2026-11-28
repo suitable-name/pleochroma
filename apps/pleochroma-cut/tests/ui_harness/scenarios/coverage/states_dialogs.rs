@@ -119,7 +119,7 @@ const DENY_SWEEP_RUN: &[DenyRule] = &[deny(
 // Material editor
 // ---------------------------------------------------------------------------------------------
 
-/// Opens the Gem Material Editor over the Edit view.
+/// Opens the Gem Material Editor over the Design place.
 pub(super) fn material_open(a: &HarnessApp) {
     edit_tab(a);
     a.ui()
@@ -228,7 +228,9 @@ fn physics_recipe(a: &HarnessApp) {
         recipe.resolved_bands = ResolvedBands::from_tensor(&tensor);
     }
     recipe.data_version = catalogue.data_version.saturating_sub(1);
-    let json = ColorMode::physics(recipe, [0.0; 3]).to_json();
+    let json = ColorMode::physics(recipe, [0.0; 3])
+        .try_to_json()
+        .unwrap_or_default();
     // Trigonal, uniaxial negative: a ruby-like corundum.
     saved_material(a, "Harness Aged Recipe", 3, 2, -0.008, 0.0, &json);
     material_open(a);
@@ -248,6 +250,15 @@ fn physics_recipe(a: &HarnessApp) {
         );
     }
     let _ = wait_until(Duration::from_secs(10), || !model.get_solving());
+    // 1b. Growth chemistry on with a fixed Fermi level, so the Growth Chemistry controls (the
+    // choices, the Fermi level slider, the chart and the crystal check) exist for the click pass.
+    // Done before the edits below: the Undo and Redo presses must stay the last two.
+    model.invoke_growth_chemistry_toggled(true);
+    let _ = wait_until(Duration::from_secs(10), || {
+        model.get_growth_on() && !model.get_solving()
+    });
+    model.invoke_fermi_mode_chosen(true);
+    pump(250);
     // 2. Iron and titanium make a corundum offer its treatments.
     for id in ["Fe", "Ti"] {
         let option = model
@@ -527,6 +538,10 @@ fn empty_with_recent_file(a: &HarnessApp) {
         ui.set_recent_native_files(strings(&[wanted.as_str()]));
     }
     editor.set_has_design(false);
+    // The start cards show only while the picture's owner is the placeholder
+    // (`EditorViewportOverlay`: `has_design` false and `view_owner` 0); the saved design left
+    // the editor as the owner.
+    ui.global::<ViewportModel>().set_view_owner(0);
     pump(300);
 }
 

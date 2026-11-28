@@ -177,8 +177,7 @@ fn clear_trace_cache(host: &Rc<Host>) {
 
 fn stored_rigs() -> Vec<pleochroma_cut_core::rough_plan::locate::RigProfile> {
     SettingsPersister::installed_for_this_thread()
-        .map(|persister| persister.snapshot().rig_profiles)
-        .unwrap_or_default()
+        .map_or_default(|persister| persister.snapshot().rig_profiles)
 }
 
 // --- Wiring ----------------------------------------------------------------------------------
@@ -536,9 +535,7 @@ fn clear_view_files(host: &Rc<Host>, view: i32) {
 }
 
 fn use_locate_photos(host: &Rc<Host>) {
-    let photos = (host.link.alignment)()
-        .map(|a| a.photos)
-        .unwrap_or_default();
+    let photos = (host.link.alignment)().map_or_default(|a| a.photos);
     if photos.iter().all(Option::is_none) {
         set_error(host, "The locate window has no photos loaded.");
         return;
@@ -730,7 +727,8 @@ fn apply_calibration(host: &Rc<Host>) {
             );
             return;
         };
-        work::build_calibration(&state.camera, &state.backlight, white)
+        let raw_colour = state.raw_camera_colour();
+        work::build_calibration(&state.camera, &state.backlight, white, raw_colour.as_ref())
     };
     match result {
         Ok(calibration) => {
@@ -1205,11 +1203,20 @@ fn suggest_zones(host: &Rc<Host>) {
             return;
         }
     };
+    // Suggestions come from what a fit leaves unexplained, never from the photos alone: the
+    // stone's own faces would be read as zones (`fitwork::suggest`).
     let fit = host.state.borrow().fit.as_ref().map(|f| f.fit.clone());
+    let Some(fit) = fit else {
+        set_status(
+            host,
+            "Run Start Fit first: suggestions come from what a fit leaves unexplained.",
+        );
+        return;
+    };
     spawn_job(
         host,
         "Looking for color boundaries...",
-        move |_, _| fitwork::suggest(&setup, fit.as_ref()),
+        move |_, _| fitwork::suggest(&setup, &fit),
         |host, result| {
             match result {
                 Ok(list) if list.is_empty() => {
@@ -1358,19 +1365,32 @@ fn refine(host: &Rc<Host>) {
         |host, result| {
             match result {
                 Ok(refined) => {
+                    let mut text = format!(
+                        "Geometry refined in {} round(s): misfit {:.0} to {:.0}. Run the fit again.",
+                        refined.iterations, refined.chi2_before, refined.chi2_after
+                    );
+                    if !refined.detached_zones.is_empty() {
+                        use std::fmt::Write as _;
+
+                        let numbers: Vec<String> = refined
+                            .detached_zones
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect();
+                        // Writing to a `String` cannot fail.
+                        let _ = write!(
+                            text,
+                            " Zone {} no longer meets the stone's surface: it has moved off the stone or swallows it. Move it back or undo the refinement.",
+                            numbers.join(", ")
+                        );
+                    }
                     {
                         let mut state = host.state.borrow_mut();
                         state.geometry = Some(refined.zoned);
                         state.forget_overlay();
                         state.forget_fit();
                     }
-                    set_status(
-                        host,
-                        &format!(
-                            "Geometry refined in {} round(s): misfit {:.0} to {:.0}. Run the fit again.",
-                            refined.iterations, refined.chi2_before, refined.chi2_after
-                        ),
-                    );
+                    set_status(host, &text);
                 }
                 Err(message) => set_error(host, &message),
             }

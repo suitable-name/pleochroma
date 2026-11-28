@@ -575,7 +575,7 @@ fn refresh(window: &AppWindow, backend: &ActiveBackend) {
     state.set_log_folder(data.join("logs").display().to_string().into());
 
     state.set_accept_any_cert(s.accept_any_client_cert);
-    let shown = |port: Option<u16>| port.map(|p| ToString::to_string(&p)).unwrap_or_default();
+    let shown = |port: Option<u16>| port.map_or_default(|p| ToString::to_string(&p));
     state.set_override_viewer(shown(s.viewer_port).into());
     state.set_override_viewer_enroll(shown(s.viewer_enroll_port).into());
     state.set_override_worker(shown(s.worker_port).into());
@@ -684,8 +684,7 @@ fn start_network_check(window: &AppWindow, backend: &ActiveBackend) {
 
     let ports = settings::current()
         .effective_ports()
-        .map(|p| p.all().to_vec())
-        .unwrap_or_default();
+        .map_or_default(|p| p.all().to_vec());
     let weak = window.as_weak();
     let spawned = std::thread::Builder::new()
         .name("settings-network-check".to_owned())
@@ -851,10 +850,10 @@ mod tests {
         let text = describe_network(FirewallState::Blocked, NetworkProfile::Public, &warnings);
         assert_eq!(text.profile_level, 1);
         assert_eq!(text.firewall_level, 1);
-        assert!(!text.advice.is_empty());
+        assert_ne!(text.advice, "");
         let fine = describe_network(FirewallState::Open, NetworkProfile::Private, &[]);
         assert_eq!((fine.profile_level, fine.firewall_level), (0, 0));
-        assert!(fine.advice.is_empty());
+        assert_eq!(fine.advice, "");
     }
 
     #[test]

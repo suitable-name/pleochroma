@@ -29,7 +29,7 @@ export component TiltBatchDialog inherits Rectangle {
     in property <int> remote_in_flight: BatchModel.tilt_remote_in_flight;
     in property <bool> done: BatchModel.tilt_done;
     in property <string> summary: BatchModel.tilt_summary;
-    // The Edit tab's single-design sweep (see `BatchModel.tilt_single`): one bar that
+    // The open design's single-design sweep (see `BatchModel.tilt_single`): one bar that
     // follows the sweep's own raytrace steps instead of a completed-designs count.
     in property <bool> single: BatchModel.tilt_single;
     in property <bool> offer_regenerate: BatchModel.tilt_offer_regenerate;
@@ -196,7 +196,7 @@ export component TiltBatchDialog inherits Rectangle {
                                     wrap: word-wrap;
                                 }
                                 Text {
-                                    text: "This is much slower than generating previews -- roughly 1.4 seconds per design on one CPU core, more over the whole catalogue -- but a configured remote worker is used automatically when available. It renders in the background, but the live 3D tracer pauses for the duration -- the viewport says so while it runs, and cancel at any time without losing what's already been computed.";
+                                    text: "This is much slower than generating previews -- roughly 1.4 seconds per design on one CPU core, more over the whole catalog -- but a configured remote worker is used automatically when available. It renders in the background, but the live 3D tracer pauses for the duration -- the viewport says so while it runs, and cancel at any time without losing what's already been computed.";
                                     font-size: 11px;
                                     color: Theme.text-muted;
                                     wrap: word-wrap;

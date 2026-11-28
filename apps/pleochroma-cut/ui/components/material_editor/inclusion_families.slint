@@ -46,7 +46,7 @@ export global InclusionFamiliesModel {
 
 // The Inclusion Families section of the Gem Material Editor: up to four families of silk, growth
 // tubes or plates, each with a kind, a direction, a density, a color and a cone. They render in
-// the Live Render when a design turns Inclusions on for this material.
+// the traced views when a design turns Inclusions on for this material.
 export component MaterialInclusionFamilies inherits VerticalLayout {
     // The dialog's optical character combo: 0 = Isotropic, 1/2 = Uniaxial, 3/4 = Biaxial.
     in property <int> character_idx: 0;
@@ -194,10 +194,10 @@ export component MaterialInclusionFamilies inherits VerticalLayout {
 
                 FormRow {
                     label: "Color";
-                    tooltip: "The color of the scattered light. Fine silk looks bluish; coarse silk looks grey.";
+                    tooltip: "The color of the scattered light. Fine silk looks bluish; coarse silk looks gray.";
                     label_width: 70px;
                     ComboBox {
-                        model: ["Grey", "Slightly Blue", "Blue", "Strong Blue"];
+                        model: ["Gray", "Slightly Blue", "Blue", "Strong Blue"];
                         current-index: row.color;
                         accessible-label: "Inclusion Family Color";
                         selected(value) => { InclusionFamiliesModel.edit_family(i, 2, self.current-index); }

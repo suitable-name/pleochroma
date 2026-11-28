@@ -7,6 +7,7 @@ use std::fmt;
 /// Every variant except [`Self::EmptyInput`] carries the byte offset where the
 /// framing broke, so a failing file can be inspected at the exact spot.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum GemParseError {
     /// The input was empty.
     EmptyInput,
@@ -25,9 +26,17 @@ pub enum GemParseError {
         /// The value found.
         found: i32,
     },
-    /// A facet's plane vector was not finite, or was the zero vector.
+    /// A facet's plane vector was not finite, or its length lay outside
+    /// `1e-6..=1e6` (the zero vector included). The length is the reciprocal of the
+    /// facet's distance from the centre, so a vector outside the range has no sane
+    /// mast.
     InvalidPlane {
         /// Byte offset of the facet record.
+        offset: usize,
+    },
+    /// A vertex coordinate was not finite, or its magnitude exceeded 1e12.
+    InvalidVertex {
+        /// Byte offset of the vertex flag.
         offset: usize,
     },
     /// The trailer's mirror flag was neither `0` nor `1`.
@@ -72,7 +81,11 @@ impl fmt::Display for GemParseError {
             ),
             Self::InvalidPlane { offset } => write!(
                 f,
-                "byte {offset}: facet plane vector is not finite or is the zero vector"
+                "byte {offset}: facet plane vector is not finite or its length is outside 1e-6 to 1e6"
+            ),
+            Self::InvalidVertex { offset } => write!(
+                f,
+                "byte {offset}: vertex coordinate is not finite or exceeds 1e12 in magnitude"
             ),
             Self::BadMirrorFlag { offset, found } => {
                 write!(f, "byte {offset}: mirror flag {found}, expected 0 or 1")

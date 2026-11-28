@@ -311,6 +311,11 @@ fn fill_holes(
         if perimeter > limit {
             return None;
         }
+        // A three-sided hole with no area has nothing to fill it with that is not a triangle
+        // without area, whose plane is undefined: the mesh stays open.
+        if ring.len() == 3 && area_vector(&points).length() <= MIN_AREA_FRACTION * scale * scale {
+            return None;
+        }
         let (plo, phi) = bounds_of(points.iter().copied());
         widest = widest.max((phi - plo).length());
     }
@@ -336,13 +341,13 @@ fn fill_holes(
 /// positions), wound as the polygon is; `None` when it is not flat, not simple, or not
 /// triangulated completely, so the caller fans it instead.
 fn flat_fill(ring: &[u32], points: &[DVec3], scale: f64) -> Option<Vec<[u32; 3]>> {
-    if let [a, b, c] = *ring {
-        return Some(vec![[a, b, c]]);
-    }
     let normal = area_vector(points);
     let length = normal.length();
     if length <= MIN_AREA_FRACTION * scale * scale {
         return None;
+    }
+    if let [a, b, c] = *ring {
+        return Some(vec![[a, b, c]]);
     }
     let normal = normal / length;
     let centroid = points.iter().copied().sum::<DVec3>() / points.len() as f64;

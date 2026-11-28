@@ -21,9 +21,7 @@
 use super::{NetError, PayloadEncoding, codec};
 use crate::{
     framing::{self, FramingError, MAX_FRAME_LEN},
-    radiance::{
-        self, BYTES_PER_PIXEL, EncodedPayload, PayloadDecoder, PayloadEncoder, RadianceError,
-    },
+    radiance::{self, EncodedPayload, PayloadDecoder, PayloadEncoder, RadianceError},
 };
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
@@ -56,7 +54,7 @@ pub struct ContributionHeader {
 
 impl ContributionHeader {
     /// Builds a header for an already-encoded payload (see
-    /// [`PayloadEncoder::encode`]), the same pattern as `FrameHeader::for_encoded`.
+    /// [`PayloadEncoder::encode`]), the same pattern as `FrameHeader::for_encoded_sized`.
     #[must_use]
     #[expect(
         clippy::cast_possible_truncation,
@@ -116,7 +114,15 @@ impl std::fmt::Display for ContributionError {
     }
 }
 
-impl std::error::Error for ContributionError {}
+impl std::error::Error for ContributionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Radiance(e) => Some(e),
+            Self::Framing(e) => Some(e),
+            Self::TooLarge { .. } | Self::Mismatch(_) => None,
+        }
+    }
+}
 
 /// What the receiver expects a `CONTRIBUTION` to carry, from its own `FinalImageRequest`.
 #[derive(Debug, Clone, Copy)]
@@ -202,10 +208,11 @@ pub fn write_contribution_message_with_link<W: std::io::Write>(
 ///
 /// Order (matches [`ContributionError`]'s own doc comments): the size bound is checked
 /// first ([`ContributionError::TooLarge`], stream not in sync if it fails); then the
-/// frame is read via [`framing::read_frame_bounded`] with `header.payload_len` as the
-/// cap (the frame is consumed from here on, whatever happens next); then the header is
-/// checked against `expect` ([`ContributionError::Mismatch`]); then the frame is
-/// decoded with `decoder` ([`ContributionError::Radiance`]).
+/// header is checked against `expect` ([`ContributionError::Mismatch`]); on a mismatch the
+/// frame is skipped with [`framing::skip_frame_bounded`] (streamed to a sink, never
+/// buffered) so the stream stays in sync; otherwise the frame is read via
+/// [`framing::read_frame_bounded`] with `header.payload_len` as the cap, and decoded with
+/// `decoder` ([`ContributionError::Radiance`]).
 ///
 /// # Errors
 ///
@@ -216,18 +223,17 @@ pub fn read_contribution_payload<R: std::io::Read>(
     expect: ExpectedContribution,
     decoder: &mut PayloadDecoder,
 ) -> Result<Vec<Vec3>, ContributionError> {
-    let expected_raw = u64::from(header.width) * u64::from(header.height) * BYTES_PER_PIXEL as u64;
-    if u64::from(header.payload_len) > u64::from(header.raw_len)
-        || u64::from(header.raw_len) != expected_raw
-        || u64::from(header.raw_len) > u64::from(MAX_FRAME_LEN)
+    // `checked_frame_len` is `None` for a product that overflows or exceeds `MAX_FRAME_LEN`.
+    let expected_raw = radiance::checked_frame_len(header.width, header.height);
+    if header.payload_len > header.raw_len
+        || usize::try_from(header.raw_len).ok() != expected_raw
+        || header.raw_len > MAX_FRAME_LEN
     {
         return Err(ContributionError::TooLarge {
             payload_len: header.payload_len,
             raw_len: header.raw_len,
         });
     }
-    let bytes =
-        framing::read_frame_bounded(r, header.payload_len).map_err(ContributionError::Framing)?;
 
     if header.request_id != expect.request_id
         || header.first_sample != expect.first_sample
@@ -235,6 +241,9 @@ pub fn read_contribution_payload<R: std::io::Read>(
         || header.width != expect.width
         || header.height != expect.height
     {
+        // The header is refused before the frame is read: the frame is streamed to a sink,
+        // never buffered. `payload_len <= raw_len <= MAX_FRAME_LEN` was checked above.
+        framing::skip_frame_bounded(r, header.payload_len).map_err(ContributionError::Framing)?;
         return Err(ContributionError::Mismatch(format!(
             "expected request {} [{}, +{}) {}x{}, got request {} [{}, +{}) {}x{}",
             expect.request_id,
@@ -250,6 +259,8 @@ pub fn read_contribution_payload<R: std::io::Read>(
         )));
     }
 
+    let bytes =
+        framing::read_frame_bounded(r, header.payload_len).map_err(ContributionError::Framing)?;
     decoder
         .decode_to_vec(
             header.encoding,
@@ -263,8 +274,9 @@ pub fn read_contribution_payload<R: std::io::Read>(
 
 /// Consumes an unwanted `CONTRIBUTION`'s payload frame, keeping the stream in sync.
 ///
-/// Bounded by `min(payload_len, MAX_FRAME_LEN)` without trusting `raw_len`. Mirrors
-/// `apps/pleochroma-worker`'s `assets::discard_asset`.
+/// Bounded by `min(payload_len, MAX_FRAME_LEN)` without trusting `raw_len`. The frame is
+/// streamed to a sink with [`framing::skip_frame_bounded`], the same way the asset
+/// discard does it, so nothing is buffered.
 ///
 /// # Errors
 ///
@@ -274,7 +286,7 @@ pub fn discard_contribution_payload<R: std::io::Read>(
     header: &ContributionHeader,
 ) -> Result<(), NetError> {
     let max = header.payload_len.min(MAX_FRAME_LEN);
-    framing::read_frame_bounded(r, max)?;
+    framing::skip_frame_bounded(r, max)?;
     Ok(())
 }
 
@@ -382,6 +394,86 @@ mod tests {
         assert_eq!(
             usize::try_from(cursor.position()).expect("a test buffer is tiny"),
             cursor.get_ref().len()
+        );
+    }
+
+    /// `2^31 * 2^31 * 12` wraps to 0 in 64 bits; the header must be refused, not accepted
+    /// as an empty picture and not panic.
+    #[test]
+    fn dimensions_whose_product_wraps_are_refused() {
+        let header = ContributionHeader {
+            request_id: 1,
+            first_sample: 0,
+            samples: 1,
+            width: 1 << 31,
+            height: 1 << 31,
+            encoding: PayloadEncoding::Raw,
+            payload_len: 0,
+            raw_len: 0,
+        };
+        let mut decoder = PayloadDecoder::new();
+        let err = read_contribution_payload(
+            &mut std::io::Cursor::new(Vec::new()),
+            &header,
+            expect_for(&header),
+            &mut decoder,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContributionError::TooLarge { .. }), "{err:?}");
+    }
+
+    /// A mismatched header's frame is streamed past, not buffered, and the stream stays in
+    /// sync: the next message reads cleanly.
+    #[test]
+    fn a_mismatched_header_skips_its_frame_without_buffering() {
+        let header = ContributionHeader {
+            request_id: 1,
+            first_sample: 0,
+            samples: 1,
+            width: 1024,
+            height: 1024,
+            encoding: PayloadEncoding::Raw,
+            payload_len: 12 * 1024 * 1024,
+            raw_len: 12 * 1024 * 1024,
+        };
+        let mut wire = Vec::new();
+        framing::write_frame(&mut wire, &vec![0u8; 12 * 1024 * 1024]).unwrap();
+        codec::write_message(&mut wire, &ClientMessage::Ping { nonce: 7 }).unwrap();
+        let mut wrong = expect_for(&header);
+        wrong.request_id = 2;
+
+        let mut cursor = std::io::Cursor::new(wire);
+        let mut decoder = PayloadDecoder::new();
+        let err = read_contribution_payload(&mut cursor, &header, wrong, &mut decoder).unwrap_err();
+        assert!(matches!(err, ContributionError::Mismatch(_)), "{err:?}");
+        let next: ClientMessage = codec::read_message(&mut cursor).unwrap();
+        assert_eq!(next, ClientMessage::Ping { nonce: 7 });
+    }
+
+    #[test]
+    fn discard_of_a_truncated_large_frame_reports_it_instead_of_buffering() {
+        let header = ContributionHeader {
+            request_id: 1,
+            first_sample: 0,
+            samples: 1,
+            width: 1,
+            height: 1,
+            encoding: PayloadEncoding::Raw,
+            payload_len: 12,
+            raw_len: 12,
+        };
+        // A prefix that declares 8 MiB, over the header's own payload_len bound.
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&(8u32 * 1024 * 1024).to_le_bytes());
+        wire.extend_from_slice(&[0u8; 16]);
+        let err =
+            discard_contribution_payload(&mut std::io::Cursor::new(wire), &header).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                NetError::Framing(FramingError::FrameTooLarge { max: 12, .. })
+            ),
+            "{err:?}"
         );
     }
 

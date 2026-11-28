@@ -481,7 +481,7 @@ pub fn setup_tilt_batch_callbacks(
             if let Some(ui) = ui_weak_scan.upgrade() {
                 crate::gui::show_toast(
                     &ui,
-                    "Scanning the catalogue for missing tilt curves...",
+                    "Scanning the catalog for missing tilt curves...",
                     "info",
                 );
                 spawn_missing_tilt_curve_scan(ui.as_weak(), Arc::clone(&db_scan), |ui, ids| {

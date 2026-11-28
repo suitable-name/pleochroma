@@ -45,7 +45,7 @@ The built-in materials for this chapter are:
 |---|---|---|
 | **Precious Opal (White)** | Isotropic, index 1.45 | A milky, translucent cream-white body, with the play-of-color of its patches. |
 | **Precious Opal (Black)** | Isotropic, index 1.45 | A dark neutral body, which makes the colors stand out as on a black opal. |
-| **Labradorite** | Biaxial (+), indices about 1.559, 1.5625 and 1.567 | A translucent olive-grey body and the schiller, fixed in the crystal. Its lamellae lie parallel to the table until you turn the Crystal Axis, as a labradorite is cut to flash face-up. |
+| **Labradorite** | Biaxial (+), indices about 1.559, 1.5625 and 1.567 | A translucent olive-gray body and the schiller, fixed in the crystal. Its lamellae lie parallel to the table until you turn the Crystal Axis, as a labradorite is cut to flash face-up. |
 | **Moonstone** | Biaxial (−), indices about 1.518, 1.523 and 1.526 | Adularescence from the Inclusions group. |
 
 The older **Opal** is unchanged: a plain colorless body opal with no play-of-color. Choose it when you want the plain stone.
@@ -58,7 +58,7 @@ For a material that has a structure, the Stone tab shows a **Play-of-Color** gro
 
 - **Pattern**: how big the patches are. **Pinfire** is many tiny points of color, **Harlequin** medium patches, **Broad Flash** a few large flashes. An opal starts as Harlequin, a labradorite as Broad Flash.
 - **Set Patch Size** and **Size**: set the width of one patch yourself (in model units, where the stone is about 1 across) instead of the pattern's own.
-- **Color Range, Low End** and **High End**: the shortest and the longest wavelength the patches reflect when seen straight on, in nanometres. Around 450 is blue, 550 green, 650 red. An opal starts at 440 to 680, a labradorite at 400 to 560. Most patches take a color near the middle of the range and few one near its ends, so the range of a labradorite centres on blue (about 480) with some green, as real labradorites flash most often. The low end is never above the high end.
+- **Color Range, Low End** and **High End**: the shortest and the longest wavelength the patches reflect when seen straight on, in nanometers. Around 450 is blue, 550 green, 650 red. An opal starts at 440 to 680, a labradorite at 400 to 560. Most patches take a color near the middle of the range and few one near its ends, so the range of a labradorite centers on blue (about 480) with some green, as real labradorites flash most often. The low end is never above the high end.
 - **Purity**: how pure each flash is. A small number is the purer, narrower color; a large one a broad, washed color. The slider runs from 0.01 to 0.3.
 - **Coverage**: the share of the stone that flashes, from 0 to 100 percent. An opal starts at 80 percent, a labradorite at 90.
 - **Reseed**: draws a new arrangement of the patches with the same settings. The **Seed** number beside it is saved with the design, so a design always shows the same patches. One step you can undo.
@@ -77,7 +77,7 @@ In the Material Editor (Chapter 29) the **Play-of-Color** section lets a custom 
 
 - **Imitates**: **Opal** (the lattice patches point every way) or **Labradorite** (one direction fixed in the crystal, following the Crystal Axis).
 - **Pattern**, **Custom Size** and **Size**.
-- **Shortest Color** and **Longest Color**, in nanometres. The longest must not be shorter than the shortest.
+- **Shortest Color** and **Longest Color**, in nanometers. The longest must not be shorter than the shortest.
 - **Purity** and **Coverage**, in percent.
 - **Reseed** and **Reset To Defaults**, which loads the usual values of the kind the material imitates.
 

@@ -9,43 +9,50 @@
 //! ([`ColourCase::NarrowLineBicolour`]) are `#[ignore]`d; run them on request with
 //! `scripts/run_tests_on_request.sh`. The generator and prior checks run by default.
 //!
-//! The face-up criterion is `max(figure, 1.25 x verified metamer spread x sqrt(max(delta chi2,
-//! 1)))`, with `delta chi2 = chi2(truth) - chi2(fit)`. One backlight and a three-channel camera
-//! determine the 14-band spectrum only up to the camera's metamers, so a correct fit beats the
-//! truth's data term by about the effective parameter count `k`. The truth then sits outside the
-//! 1 sigma spread (the set `delta chi2 <= 1`) along most directions when `k` is large. The
-//! figure (1.5 / 3.0) is the floor of that limit and is counted and printed for every run. Three
+//! The face-up criterion is `max(figure, min(1.25 x verified metamer spread x sqrt(max(delta chi2,
+//! 1)), 3 x figure))`, with `delta chi2 = chi2(truth) - chi2(fit)`. One backlight and a
+//! three-channel camera determine the 14-band spectrum only up to the camera's metamers, so a
+//! correct fit beats the truth's data term by about the effective parameter count `k`. The truth
+//! then sits outside the 1 sigma spread (the set `delta chi2 <= 1`) along most directions when
+//! `k` is large. The figure (1.5 / 3.0) is the floor of that limit and is counted and printed for
+//! every run; the allowance for the metamers is capped at three times the figure, so a fit that
+//! states a large spread cannot excuse any error. Three
 //! health assertions (the noise floor at the truth; the fit not worse than the truth beyond
 //! `max(k + 3 sqrt(2 k), 2 k, 10)`, three standard deviations of a `chi2_k`; the fit not better
 //! than the truth beyond that plus the tier's systematic allowance) catch a generator or tracer
 //! mismatch, an optimiser failure or a prior bias. The module notes of `solve/models.rs` give the
 //! measurements behind this.
 
-use std::{fmt::Write as _, sync::atomic::AtomicBool};
+use std::sync::atomic::AtomicBool;
 
-use pleochroma::optics::absorption::BODY_COLOR_BASIS_NM;
 use pleochroma_cut_core::rough_plan::colour_fit::{
-    forward::{ForwardRecords, SpectralModel},
+    forward::ForwardRecords,
     solve::{
-        ColourFit, FIT_BASIS_NM, FitConfig, ModelKind, ObjectiveAt, ObservedView, SmoothBasisModel,
-        fit_records, objective_at,
+        ColourFit, FIT_BASIS_NM, FitConfig, ObjectiveAt, ObservedView, fit_records,
+        fit_records_without_spread, objective_at,
     },
 };
 
 use crate::synth::{
     ColourCase, FaceUpError, Light, MAIN_TRACER_DEPTH, MainView, NoiseSpec, RoughKind, Setup,
-    SetupSpec, Spectrum, Tier, face_up_errors, illuminant_label, jpeg_round_trip, photos_forward,
-    photos_jpeg, projection_errors, projection_max_alpha_error, quick_fit_config, render_main,
-    truth_log_gains,
+    SetupSpec, Spectrum, Tier, face_up_errors, illuminant_label, photos_forward, projection_errors,
+    quick_fit_config, render_main, truth_log_gains,
 };
+#[cfg(feature = "photo-decode")]
+use crate::synth::{jpeg_round_trip, photos_jpeg};
 
-/// The limit for photos from the independent main tracer: the RAW-tier criterion, applied to a
-/// cross-tracer scene. The photos are noise-matched to the RAW tier (the camera, the light
-/// spectrum and the wavelength grid are shared, and 1024 rays per working pixel give the RAW
-/// sensor's noise), so the transport code is the only difference from a RAW photo.
+/// The limit for photos from the independent main tracer: the figure of the JPEG tier.
+///
+/// The photos are noise-matched to the RAW tier (the camera, the light spectrum and the
+/// wavelength grid are shared, and 1024 rays per working pixel give the RAW sensor's noise), so
+/// the transport code is the only difference from a RAW photo. That difference is a systematic
+/// error beyond the noise, as the compression is for a JPEG photo: in the bicolour case the fit
+/// beats the truth's data term by 83 chi2 with 14.7 effective parameters, and one prediction
+/// lies at dE 4.91. So this tier is judged by the figure of the tier that carries a systematic
+/// error (owner, 2026-11-23). Four of its five cases pass with the RAW figure as well.
 ///
 /// The main-tracer runs also get [`MAIN_TRACER_SYSTEMATIC`] in the chi-square budget.
-const MAIN_TRACER_LIMIT: f64 = Tier::Raw.face_up_limit();
+const MAIN_TRACER_LIMIT: f64 = Tier::Jpeg.face_up_limit();
 
 /// The slack, in CIEDE2000, that the narrow-line case gets over the projection of its truth onto
 /// the fit basis: the RAW face-up limit. See
@@ -57,6 +64,18 @@ const NARROW_LINE_SLACK: f64 = Tier::Raw.face_up_limit();
 /// least 0.8 of the farthest feasible point of the data-only `delta chi2 <= 1` set towards the
 /// truth; the face-up limit allows for the rest (1 / 0.8).
 const SPREAD_COMPLETENESS: f64 = 1.25;
+
+/// The most the metamer allowance may add to the figure: the face-up limit is never above this
+/// multiple of the figure, whatever spread the fit reports.
+///
+/// The value comes from a run of all 45 fits (360 predictions) with a cap of 2: 352 predictions
+/// lay within twice their figure. Six predictions of the synthetic RAW and JPEG photos lay at
+/// 2.03 to 2.81 times it, all under illuminant A and five of them at 12 mm, in fits whose health
+/// checks pass and that beat the truth's data term by less than their effective parameter
+/// count: the metamer limit of one backlight. Three leaves those a margin of 6 % and still
+/// fails a fit that is off by more. Two more predictions beyond twice the RAW figure belonged to
+/// the bicolour photos of the main tracer; that tier has its own limit, [`MAIN_TRACER_LIMIT`].
+const METAMER_CAP_FACTOR: f64 = 3.0;
 
 /// The relative systematic difference allowed between the main tracer and the forward model: a
 /// mean relative radiance difference of 1 %.
@@ -154,82 +173,6 @@ impl NoiseSummary {
     }
 }
 
-/// The prior term that charges the truth most against the fit, as `(name, fit, truth)`: the
-/// largest `truth - fit`, the term that drives the fit away from the truth.
-fn prior_term_charging_the_truth(
-    fit: &[(String, f64)],
-    truth: &[(String, f64)],
-) -> (String, f64, f64) {
-    let mut best = (String::from("none"), 0.0, 0.0);
-    let mut best_gap = f64::NEG_INFINITY;
-    for (name, fit_value) in fit {
-        let truth_value = truth
-            .iter()
-            .find(|(n, _)| n == name)
-            .map_or(0.0, |(_, v)| *v);
-        let gap = truth_value - fit_value;
-        if gap > best_gap {
-            best_gap = gap;
-            best = (name.clone(), *fit_value, truth_value);
-        }
-    }
-    best
-}
-
-/// `name fit/truth` pairs on one line.
-fn paired_terms_line(fit: &[(String, f64)], truth: &[(String, f64)]) -> String {
-    fit.iter()
-        .map(|(name, fit_value)| {
-            let truth_value = truth
-                .iter()
-                .find(|(n, _)| n == name)
-                .map_or(f64::NAN, |(_, v)| *v);
-            format!("{name} {fit_value:.1}/{truth_value:.1}")
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// `name value` pairs on one line.
-fn terms_line(terms: &[(String, f64)]) -> String {
-    terms
-        .iter()
-        .map(|(name, value)| format!("{name} {value:.1}"))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// How many predictions have the truth inside their verified metamer spread, out of how many
-/// The CIEDE2000 from the fit's colour to the truth's, against `metamer_spread`.
-fn truth_inside_spread(fit: &ColourFit, setup: &Setup) -> (usize, usize) {
-    let (mut inside, mut total) = (0, 0);
-    for e in face_up_errors(fit, &setup.truth) {
-        if let Some(p) = fit.prediction(e.zone, e.size_mm, e.illuminant) {
-            total += 1;
-            if e.delta_e <= p.metamer_spread {
-                inside += 1;
-            }
-        }
-    }
-    (inside, total)
-}
-
-/// How many predictions have the truth within the scaled metamer limit
-/// ([`Judgement::metamer_limit`] of their verified spread), out of how many: the same count as
-/// [`truth_inside_spread`] with the spread stretched to the chi-square level the truth sits at.
-fn truth_inside_scaled_spread(fit: &ColourFit, setup: &Setup, j: &Judgement) -> (usize, usize) {
-    let (mut inside, mut total) = (0, 0);
-    for e in face_up_errors(fit, &setup.truth) {
-        if let Some(p) = fit.prediction(e.zone, e.size_mm, e.illuminant) {
-            total += 1;
-            if e.delta_e <= j.metamer_limit(p.metamer_spread) {
-                inside += 1;
-            }
-        }
-    }
-    (inside, total)
-}
-
 /// The figures every criterion of a run is judged with.
 struct Judgement {
     /// Effective parameters of the chosen fit.
@@ -296,256 +239,6 @@ impl Judgement {
     }
 }
 
-/// What a fit that is worse than the truth by more than the threshold means: the optimiser lost a
-/// lower total objective, or a prior charges the truth more than the fit.
-fn not_at_optimum_verdict(run: &Run) -> String {
-    let chosen = run.fit.chosen_fit();
-    let truth = &run.at_truth;
-    if truth.total < chosen.cost {
-        format!(
-            "the fit is not at the truth optimum, and the TOTAL objective is lower at the truth ({:.1}) than at the fit ({:.1}): OPTIMISER FAILURE",
-            truth.total, chosen.cost
-        )
-    } else {
-        let (name, at_fit, at_truth) =
-            prior_term_charging_the_truth(&chosen.prior_terms, &truth.prior_terms);
-        format!(
-            "the fit is not at the truth optimum, but its total objective ({:.1}) is not above the truth's ({:.1}): PRIOR BIAS, the {name} prior charges the truth most ({at_truth:.1} at the truth against {at_fit:.1} at the fit)",
-            chosen.cost, truth.total
-        )
-    }
-}
-
-/// A report of the fit next to the truth: per zone the face-up Lab (truth, fitted, the fit's own
-/// CIEDE2000 posterior radius and its metamer spread, whether the truth lies inside the spread,
-/// the projection of the truth onto the fit basis), the absorption at the basis centres, the gains
-/// and chi-square, and the chi-square, the prior cost per term and Moran's I at the truth.
-///
-/// It is part of every failure message, so a failed run explains itself:
-///
-/// * `chi2 at truth` about the number of residuals: the photos and the records agree. If the fit
-///   is clearly above it, the optimiser or a degeneracy (gain against absorption) lost the truth.
-/// * `chi2 at truth` far above the number of residuals: the truth itself does not fit, a
-///   generator or tracer mismatch.
-/// * an error well inside `radius` is a data limit (identifiability), one far outside it is a bias
-///   (prior, model or a bug); an error inside the `metamer spread` is a metamer limit of the
-///   camera data and not a defect of the fit; an error at or below the `projection` figure is a
-///   limit of the model class (the fit basis cannot represent the truth any better). The `limit`
-///   of each prediction is its metamer spread scaled to the chi-square level the truth sits at
-///   ([`Judgement::metamer_limit`]); an error inside it is what the data's own confidence region
-///   allows.
-/// * the prior cost per term at the fit and at the truth (`name fit/truth`): the truth's cost
-///   should be a few units per zone; a term that charges the truth far more than the fit is the
-///   prior bias.
-fn report(run: &Run, setup: &Setup, j: &Judgement) -> String {
-    let fit = &run.fit;
-    let mut out = String::new();
-    let chosen = fit.chosen_fit();
-    let _ = writeln!(
-        out,
-        "model {:?}, chi2 {:.1} over {} residuals (chi2/dof {:.3}, {:.1} effective parameters), iterations {} (converged {}), roughness {:?}, Moran {:.3}, residual rms {:.3}",
-        chosen.kind,
-        chosen.chi2,
-        chosen.n_data,
-        chosen.chi2 / (chosen.n_data as f64 - chosen.effective_params).max(1.0),
-        chosen.effective_params,
-        chosen.iterations,
-        chosen.converged,
-        fit.roughness.as_ref().map(|r| r.roughness),
-        fit.structured_score,
-        fit.residual_rms
-    );
-    let truth = &run.at_truth;
-    let per_fit = chosen.chi2 / chosen.n_data.max(1) as f64;
-    let _ = writeln!(
-        out,
-        "chi2 at truth {:.1} over {} residuals (chi2/n {:.3}), Moran at truth {:.3}, rms at truth {:.3}; at the fit chi2/n {:.3}, Moran {:.3}",
-        truth.chi2,
-        truth.n_data,
-        j.per_truth,
-        truth.moran,
-        truth.rms,
-        per_fit,
-        fit.structured_score
-    );
-    let _ = writeln!(
-        out,
-        "Birge ratio R {:.3} (the stone region: robust chi2 / (n - effective parameters); above {} the covariance and radii are inflated by it); {}",
-        chosen.birge_ratio,
-        pleochroma_cut_core::rough_plan::colour_fit::solve::BIRGE_THRESHOLD,
-        run.noise.line()
-    );
-    // The TOTAL objective (data plus priors) at the fit and at the truth.
-    let _ = writeln!(
-        out,
-        "objective at the fit {:.1} = data {:.1} + priors {:.1} [{}]",
-        chosen.cost,
-        chosen.data_cost,
-        chosen.cost - chosen.data_cost,
-        terms_line(&chosen.prior_terms)
-    );
-    let _ = writeln!(
-        out,
-        "objective at the truth {:.1} = data {:.1} + priors {:.1} [{}] (priors of the truth projected onto the {} fit bands, largest alpha difference {:.4}/mm)",
-        truth.total,
-        truth.data_cost,
-        truth.prior_cost,
-        terms_line(&truth.prior_terms),
-        FIT_BASIS_NM.len(),
-        truth.projection_max_error
-    );
-    let _ = writeln!(
-        out,
-        "prior cost per term, fit/truth: {} (the truth's smoothness and magnitude terms are expected at a few units per zone)",
-        paired_terms_line(&chosen.prior_terms, &truth.prior_terms)
-    );
-    // The classification uses the chi2 difference, not the two chi2/n against 1.
-    let _ = writeln!(
-        out,
-        "delta chi2 = truth - fit = {:.1} over {:.0} residuals (positive: the fit beats the truth) against the threshold max(k + 3 sqrt(2 k), 2 k, 10) for k = {:.1} effective parameters = {:.1}; chi2/n at truth {:.3} against {:.3}",
-        j.truth_excess, j.n, j.k, j.threshold, j.per_truth, j.floor
-    );
-    let (inside, total) = truth_inside_spread(fit, setup);
-    let projection = projection_errors(&setup.truth);
-    let worst_projection = projection.iter().map(|e| e.delta_e).fold(0.0, f64::max);
-    let _ = writeln!(
-        out,
-        "truth within the verified 1 sigma metamer spread for {inside} of {total} predictions; projection of the truth onto the {} fit bands: worst dE2000 {worst_projection:.2}",
-        FIT_BASIS_NM.len()
-    );
-    let verdict = if -j.truth_excess > j.threshold {
-        not_at_optimum_verdict(run)
-    } else if j.per_truth > j.floor {
-        "the fit is as good as the truth, but both are above the noise floor: the photos and the records disagree (generator, tracer or noise-model mismatch)".to_owned()
-    } else {
-        // The spread is the 1 sigma set, `delta chi2 <= 1`. A correct fit beats the truth's data
-        // term by about its effective parameter count, so the truth sits at `delta chi2 ~ chi2_k`
-        // from the fit and lies outside that set along most directions when `k` is large. The
-        // scaled spread is the set at the truth's level.
-        let (inside_scaled, _) = truth_inside_scaled_spread(fit, setup, j);
-        format!(
-            "identifiability: fit and truth are both at the noise floor and the fit beats the truth by {:.1} chi2 against the {:.1} parameters' expectation: a metamer limit of the camera data (the truth sits at delta chi2 about k from a correct fit, so it lies outside the 1 sigma spread along most directions when k is large; it is within the 1 sigma spread for {inside} of {total} predictions and within {SPREAD_COMPLETENESS} x spread x sqrt(delta chi2) for {inside_scaled} of {total})",
-            j.truth_excess, j.k
-        )
-    };
-    let _ = writeln!(out, "diagnosis: {verdict}");
-    let gains: Vec<String> = chosen
-        .view_ids
-        .iter()
-        .zip(&chosen.log_gains)
-        .map(|(v, g)| format!("view {v}: {:.4}", g.exp()))
-        .collect();
-    let truth_gains: Vec<String> = run
-        .truth_gains
-        .iter()
-        .map(|g| format!("{:.4}", g.exp()))
-        .collect();
-    let _ = writeln!(
-        out,
-        "gains {} (truth [{}])",
-        gains.join(", "),
-        truth_gains.join(", ")
-    );
-    let fitted = fit.zone_absorptions();
-    let smooth_model = SmoothBasisModel::new(setup.truth.zone_count());
-    let mut projection_iter = projection.iter();
-    for zone in 0..setup.truth.zone_count() {
-        let _ = writeln!(
-            out,
-            "zone {zone}: (truth projected onto the fit basis: largest alpha difference {:.4}/mm)",
-            projection_max_alpha_error(&setup.truth, zone)
-        );
-        for size_mm in crate::synth::SIZES_MM {
-            for illuminant in crate::synth::illuminants() {
-                let truth_lab = setup.truth.face_up_lab(zone, size_mm, illuminant);
-                let projected = projection_iter.next().map_or(f64::NAN, |e| e.delta_e);
-                if let Some(p) = fit.prediction(zone, size_mm, illuminant) {
-                    let error = pleochroma::color::body_color::delta_e_2000(truth_lab, p.lab);
-                    let _ = writeln!(
-                        out,
-                        "  {size_mm} mm {}: truth Lab [{:.1} {:.1} {:.1}] fitted [{:.1} {:.1} {:.1}] dE2000 {:.2} (posterior radius {:.2}, verified metamer spread {:.2}, unverified {:.2}, truth {} the 1 sigma spread; projection dE2000 {:.2}, limit {:.2})",
-                        illuminant_label(illuminant),
-                        truth_lab[0],
-                        truth_lab[1],
-                        truth_lab[2],
-                        p.lab[0],
-                        p.lab[1],
-                        p.lab[2],
-                        error,
-                        p.delta_e_radius,
-                        p.metamer_spread,
-                        p.metamer_spread_unverified,
-                        if error <= p.metamer_spread {
-                            "within"
-                        } else {
-                            "OUTSIDE"
-                        },
-                        projected,
-                        j.metamer_limit(p.metamer_spread)
-                    );
-                }
-            }
-        }
-        // The fit is evaluated on the 14 fit centres; the 7-band export (what the GPU renderer
-        // sees) is printed separately, so a refit misfit is visible.
-        let truth_fit_alpha: Vec<String> = FIT_BASIS_NM
-            .iter()
-            .map(|&(c, _)| format!("{:.4}", setup.truth.alpha(zone, f64::from(c))))
-            .collect();
-        let fit_alpha: Vec<String> = FIT_BASIS_NM
-            .iter()
-            .map(|&(c, _)| {
-                if chosen.kind == ModelKind::SmoothBasis {
-                    format!(
-                        "{:.4}",
-                        smooth_model.alpha(zone, f64::from(c), &chosen.params)
-                    )
-                } else {
-                    "n/a".to_owned()
-                }
-            })
-            .collect();
-        let fit_centres: Vec<String> = FIT_BASIS_NM
-            .iter()
-            .map(|&(c, _)| format!("{c:.0}"))
-            .collect();
-        let _ = writeln!(
-            out,
-            "  alpha/mm at the fit centres {} nm: truth [{}] fit [{}]",
-            fit_centres.join(" "),
-            truth_fit_alpha.join(" "),
-            fit_alpha.join(" ")
-        );
-        let truth_alpha: Vec<String> = BODY_COLOR_BASIS_NM
-            .iter()
-            .map(|&(c, _)| format!("{:.4}", setup.truth.alpha(zone, f64::from(c))))
-            .collect();
-        let fitted_alpha: Vec<String> = BODY_COLOR_BASIS_NM
-            .iter()
-            .map(|&(c, _)| {
-                format!(
-                    "{:.4}",
-                    fitted
-                        .get(zone)
-                        .map_or(f64::NAN, |z| z.alpha(f64::from(c), None))
-                )
-            })
-            .collect();
-        let centres: Vec<String> = BODY_COLOR_BASIS_NM
-            .iter()
-            .map(|&(c, _)| format!("{c:.0}"))
-            .collect();
-        let _ = writeln!(
-            out,
-            "  alpha/mm of the 7-band export at {} nm: truth [{}] export [{}]",
-            centres.join(" "),
-            truth_alpha.join(" "),
-            fitted_alpha.join(" ")
-        );
-    }
-    out
-}
-
 /// How the face-up limit of a check is formed.
 #[derive(Clone, Copy)]
 enum Limit<'a> {
@@ -596,7 +289,8 @@ fn health_misses(run: &Run, j: &Judgement) -> Vec<String> {
 
 /// The face-up misses of a run, with how many predictions meet the figure on its own (`met`)
 /// out of how many there are (`total`). The limit of a prediction is the larger of that figure
-/// (`limit`) and its metamer allowance ([`Judgement::metamer_limit`]).
+/// (`limit`) and its metamer allowance ([`Judgement::metamer_limit`]), which is capped at
+/// [`METAMER_CAP_FACTOR`] times the figure.
 fn colour_misses(
     run: &Run,
     setup: &Setup,
@@ -613,14 +307,20 @@ fn colour_misses(
         let spread = fit
             .prediction(e.zone, e.size_mm, e.illuminant)
             .map_or(f64::NAN, |p| p.metamer_spread);
-        let face_up_limit = base.max(j.metamer_limit(spread));
+        // The metamer allowance is capped; a spread that is not a number allows nothing.
+        let allowance = if spread.is_finite() {
+            j.metamer_limit(spread).min(METAMER_CAP_FACTOR * base)
+        } else {
+            0.0
+        };
+        let face_up_limit = base.max(allowance);
         total += 1;
         if e.delta_e <= base {
             met += 1;
         }
         if e.delta_e > face_up_limit {
             misses.push(format!(
-                "zone {} at {} mm under {}: face-up dE2000 {:.3} exceeds {face_up_limit:.3} = max(plan {base:.2}, {SPREAD_COMPLETENESS} x spread {spread:.2} x sqrt(delta chi2 {:.1})), truth {} the 1 sigma spread",
+                "zone {} at {} mm under {}: face-up dE2000 {:.3} exceeds {face_up_limit:.3} = max(figure {base:.2}, min({SPREAD_COMPLETENESS} x spread {spread:.2} x sqrt(delta chi2 {:.1}), {METAMER_CAP_FACTOR} x figure)), truth {} the 1 sigma spread",
                 e.zone,
                 e.size_mm,
                 illuminant_label(e.illuminant),
@@ -670,7 +370,7 @@ fn check(
     }
     let (truth_excess, k, absorbed_pct) = (j.truth_excess, j.k, 100.0 * j.absorbed);
     eprintln!(
-        "{label}: plan section 10.1 figure met for {met} of {total} predictions (the metamer allowance covers the rest); fit beats the truth by {truth_excess:.1} chi2 with {k:.1} effective parameters, absorbed systematic {absorbed_pct:.2} %"
+        "{label}: the figure met for {met} of {total} predictions (the capped metamer allowance covers the rest); fit beats the truth by {truth_excess:.1} chi2 with {k:.1} effective parameters, absorbed systematic {absorbed_pct:.2} %"
     );
     assert!(
         misses.is_empty(),
@@ -765,7 +465,10 @@ fn recover(
     );
     let photos = match tier {
         Tier::Raw => photos_forward(&records, &setup.truth, &NoiseSpec::RAW, 11),
+        #[cfg(feature = "photo-decode")]
         Tier::Jpeg => photos_jpeg(&records, &setup.truth, &NoiseSpec::RAW, 11, 90),
+        #[cfg(not(feature = "photo-decode"))]
+        Tier::Jpeg => panic!("{label}: the JPEG tier needs the `photo-decode` feature"),
     };
     let run = fit_photos(
         &setup,
@@ -861,208 +564,8 @@ pub fn run_main_tracer_recovery(colour: ColourCase) -> ColourFit {
     run.fit
 }
 
-// ---------------------------------------------------------------------------------------------
-// The generator's own checks
-// ---------------------------------------------------------------------------------------------
+mod report;
+mod tests_generator;
+mod tests_matrix;
 
-/// The JPEG generator must hand back a flat field within the 8-bit quantisation (one
-/// and a half codes, propagated through the sRGB curve), or the common gain of the JPEG tier is a
-/// generator defect and not a property of the photometry.
-#[test]
-fn a_flat_field_survives_the_jpeg_round_trip_within_quantisation() {
-    let (w, h) = (16, 16);
-    for level in [0.05_f32, 0.2, 0.35, 0.5, 0.7] {
-        let back = jpeg_round_trip(w, h, &vec![[level; 3]; w * h], 90);
-        let encoded = pleochroma_cut_core::rough_plan::photometry::linear_to_srgb(level);
-        let tolerance = 2.4 * (1.5 / 255.0) / (f64::from(encoded) + 0.055);
-        let worst = back
-            .pixels
-            .iter()
-            .flat_map(|p| p.iter())
-            .map(|v| (f64::from(*v) - f64::from(level)).abs() / f64::from(level))
-            .fold(0.0_f64, f64::max);
-        assert!(
-            worst <= tolerance,
-            "flat {level}: worst relative error {worst:.4} exceeds {tolerance:.4}"
-        );
-    }
-}
-
-/// The truths of the matrix are physical: a perfect fit of the model class stays well
-/// inside the criterion. A case whose projection onto the fit basis is already near the limit
-/// would test the model class and not the solver, so the generator is checked here, once, and the
-/// figures are printed.
-#[test]
-fn the_physical_truths_are_representable_on_the_fit_basis() {
-    for case in ColourCase::ALL {
-        let truth = crate::synth::Truth::new(case, 0.3);
-        let errors = projection_errors(&truth);
-        let worst = errors.iter().map(|e| e.delta_e).fold(0.0, f64::max);
-        eprintln!(
-            "{}: projection dE2000 onto the {} fit bands, worst {worst:.3}",
-            case.label(),
-            FIT_BASIS_NM.len()
-        );
-        assert!(
-            worst <= 0.5 * Tier::Raw.face_up_limit(),
-            "{}: the truth projects onto the fit basis with dE2000 {worst:.3}, more than half the RAW criterion: the case tests the model class, not the solver",
-            case.label()
-        );
-    }
-}
-
-/// The priors cost the matrix truths almost nothing: the smoothness and magnitude priors at the
-/// least-squares projection of each truth, summed over the zones, stay within twice the band
-/// count per zone. The unit test `the_priors_cost_the_validation_truths_almost_nothing` covers
-/// the narrow pair.
-#[test]
-fn the_priors_cost_the_matrix_truths_almost_nothing() {
-    for case in ColourCase::ALL
-        .into_iter()
-        .chain([ColourCase::NarrowLineBicolour])
-    {
-        let setup = Setup::new(&SetupSpec {
-            rough: RoughKind::Cube,
-            colour: case,
-            grid_px: Tier::Raw.grid_px(),
-            samples: 64,
-            ..SetupSpec::default()
-        });
-        let records = setup.trace();
-        let photos = photos_forward(&records, &setup.truth, &NoiseSpec::RAW, 11);
-        let config = FitConfig {
-            mc_variance_scale: 0.0,
-            ..quick_fit_config(2)
-        };
-        let at_truth = objective_at(
-            &records,
-            &photos,
-            &config,
-            &|zone, lambda| setup.truth.alpha(zone, lambda),
-            &truth_log_gains(records.views.len()),
-        )
-        .unwrap_or_else(|e| panic!("{}: the objective at the truth failed: {e}", case.label()));
-        let bound = 2.0 * (FIT_BASIS_NM.len() * setup.truth.zone_count()) as f64;
-        eprintln!(
-            "{}: prior cost at the truth {:.2} (bound {bound}) [{}]",
-            case.label(),
-            at_truth.prior_cost,
-            terms_line(&at_truth.prior_terms)
-        );
-        assert!(
-            at_truth.prior_cost <= bound,
-            "{}: the priors charge the truth {:.2}, more than twice the band count per zone ({bound}): [{}]",
-            case.label(),
-            at_truth.prior_cost,
-            terms_line(&at_truth.prior_terms)
-        );
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-// The representative case (runs by default)
-// ---------------------------------------------------------------------------------------------
-
-#[test]
-#[ignore = "over 60 s in the workspace run (2026-11-08); run on request: scripts/run_tests_on_request.sh"]
-fn a_saturated_cube_recovers_its_face_up_colour_in_the_raw_tier() {
-    let fit = run_recovery(RoughKind::Cube, ColourCase::UniformSaturated, Tier::Raw);
-    assert_eq!(fit.n_zones, 1);
-}
-
-/// The model-class case: the bicolour with 700 cm^-1 lines (wavelength sigma 9 to 12 nm). A
-/// non-negative sum of 25 nm Gaussians cannot follow such narrow lines, so the projection of the
-/// truth onto the fit basis alone costs several CIEDE2000. The criterion for each prediction is
-/// therefore its projection error plus the RAW limit, not the RAW limit itself: the fit may not
-/// be worse than the best the model class can do by more than that. Physical spectra keep the
-/// plain RAW criterion. The test prints the projection error of every prediction.
-#[test]
-#[ignore = "over 60 s in the workspace run (2026-11-08); run on request: scripts/run_tests_on_request.sh"]
-fn narrow_line_bicolour_is_judged_against_its_projection() {
-    let fit = recover(
-        RoughKind::Cube,
-        ColourCase::NarrowLineBicolour,
-        Tier::Raw,
-        true,
-    );
-    assert_eq!(fit.n_zones, 2);
-}
-
-// ---------------------------------------------------------------------------------------------
-// The full matrix
-// ---------------------------------------------------------------------------------------------
-
-macro_rules! matrix {
-    ($tier:ident: $($name:ident => ($rough:ident, $colour:ident)),+ $(,)?) => {
-        $(
-            #[test]
-            #[ignore = "over 60 s in the workspace run (2026-11-08); run on request: scripts/run_tests_on_request.sh"]
-            fn $name() {
-                run_recovery(RoughKind::$rough, ColourCase::$colour, Tier::$tier);
-            }
-        )+
-    };
-}
-
-matrix!(Raw:
-    raw_cube_pale => (Cube, UniformPale),
-    raw_cube_saturated => (Cube, UniformSaturated),
-    raw_cube_bicolour => (Cube, Bicolour),
-    raw_cube_watermelon => (Cube, WatermelonPrism),
-    raw_cube_sector => (Cube, Sector),
-    raw_irregular_pale => (Irregular, UniformPale),
-    raw_irregular_saturated => (Irregular, UniformSaturated),
-    raw_irregular_bicolour => (Irregular, Bicolour),
-    raw_irregular_watermelon => (Irregular, WatermelonPrism),
-    raw_irregular_sector => (Irregular, Sector),
-    raw_frosted_pale => (Frosted, UniformPale),
-    raw_frosted_saturated => (Frosted, UniformSaturated),
-    raw_frosted_bicolour => (Frosted, Bicolour),
-    raw_frosted_watermelon => (Frosted, WatermelonPrism),
-    raw_frosted_sector => (Frosted, Sector),
-    raw_windows_pale => (PolishedWindows, UniformPale),
-    raw_windows_saturated => (PolishedWindows, UniformSaturated),
-    raw_windows_bicolour => (PolishedWindows, Bicolour),
-    raw_windows_watermelon => (PolishedWindows, WatermelonPrism),
-    raw_windows_sector => (PolishedWindows, Sector),
-    raw_holder_pale => (WithHolder, UniformPale),
-    raw_holder_saturated => (WithHolder, UniformSaturated),
-    raw_holder_bicolour => (WithHolder, Bicolour),
-    raw_holder_watermelon => (WithHolder, WatermelonPrism),
-    raw_holder_sector => (WithHolder, Sector),
-    raw_immersion_pale => (Immersion, UniformPale),
-    raw_immersion_saturated => (Immersion, UniformSaturated),
-    raw_immersion_bicolour => (Immersion, Bicolour),
-    raw_immersion_watermelon => (Immersion, WatermelonPrism),
-    raw_immersion_sector => (Immersion, Sector),
-);
-
-matrix!(Jpeg:
-    jpeg_cube_pale => (Cube, UniformPale),
-    jpeg_cube_saturated => (Cube, UniformSaturated),
-    jpeg_cube_bicolour => (Cube, Bicolour),
-    jpeg_cube_watermelon => (Cube, WatermelonPrism),
-    jpeg_cube_sector => (Cube, Sector),
-    jpeg_windows_bicolour => (PolishedWindows, Bicolour),
-    jpeg_immersion_bicolour => (Immersion, Bicolour),
-);
-
-macro_rules! main_tracer {
-    ($($name:ident => $colour:ident),+ $(,)?) => {
-        $(
-            #[test]
-            #[ignore = "over 60 s in the workspace run (2026-11-08); run on request: scripts/run_tests_on_request.sh"]
-            fn $name() {
-                run_main_tracer_recovery(ColourCase::$colour);
-            }
-        )+
-    };
-}
-
-main_tracer!(
-    main_tracer_photos_pale => UniformPale,
-    main_tracer_photos_saturated => UniformSaturated,
-    main_tracer_photos_bicolour => Bicolour,
-    main_tracer_photos_watermelon => WatermelonPrism,
-    main_tracer_photos_sector => Sector,
-);
+use report::{not_at_optimum_verdict, report, terms_line};

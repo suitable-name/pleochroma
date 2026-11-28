@@ -26,7 +26,8 @@ use pleochroma_net::{
     messages::{
         BatchRenderRequest, BeamTileRequest, ClientMessage, ErrorMsg, FinalImageRequest,
         JobRequest, LivePassRequest, NetError, PayloadEncoding, RenderRequest, RequestIntent,
-        StreamEvent, TiltCurvesRequest, TransferMode, adaptive::PeerLink, error_codes,
+        RiRangeRequest, StreamEvent, TiltCurvesRequest, TransferMode, adaptive::PeerLink,
+        error_codes,
     },
 };
 use std::{
@@ -166,7 +167,9 @@ fn render_start(next: &NextRequest, ctx: &RequestContext<'_>) -> Option<ActiveRe
                 served: lane,
             }
         }
-        NextRequest::Job(_) => return None,
+        // `RiRange` is not a picture: a design's RI range is traced and answered at once, and
+        // the status list (`RenderKind`) has no entry for it.
+        NextRequest::Job(_) | NextRequest::RiRange(_) => return None,
     };
     if !facts.served {
         return None;
@@ -345,6 +348,13 @@ pub fn serve_requests<S: Read + Write + TimeoutRead + TimeoutWrite>(
             // The peer closing the connection is the normal end of this loop.
             return Ok(());
         };
+        // Only a connection that has made a request answered with `StreamEvent`s may be sent
+        // `CAPABILITY_CHANGED`; a library session or a one-shot request reads a single reply.
+        if next.is_answered_with_events()
+            && let Some(watch) = watch.as_mut()
+        {
+            watch.start_listening();
+        }
         // A coordinator re-attaches the zones the viewer sent ahead of a picture request: its
         // own lane traces the scene as held, and its joined workers get them again
         // ahead of every chunk (`coordinator::lanes::chunk`).
@@ -367,87 +377,108 @@ pub fn serve_requests<S: Read + Write + TimeoutRead + TimeoutWrite>(
         // goes with this iteration, however it ends (done, cancelled, the viewer left, a failure).
         let _render_guard = render_start(&next, ctx).map(renders::begin);
 
-        pending_request = match (next, ctx.session) {
-            (NextRequest::Render(request), Some(session)) => {
-                coordinator::serve_render(stream, request, session, hdr_pin.held.clone())?
-            }
-            (NextRequest::Render(request), None) if ctx.own_lane => {
-                serve_one_render(stream, request, ctx)?
-            }
-            (NextRequest::Render(request), None) => {
-                refuse_without_own_lane(stream, request.request_id)?;
-                None
-            }
-            (NextRequest::FinalImage(request), Some(session)) => {
-                coordinator::serve_final_image(stream, &request, session, hdr_pin.held.clone())?
-            }
-            (NextRequest::FinalImage(request), None) => {
-                refuse_unsupported(
-                    stream,
-                    &format!("FinalImageRequest (request_id={})", request.request_id),
-                    request.request_id,
-                )?;
-                None
-            }
-            (NextRequest::TiltCurves(tilt_request), Some(session)) => {
-                coordinator::serve_tilt(stream, &tilt_request, session)?;
-                None
-            }
-            // A single request/response call (its own validation, catch_unwind, reply
-            // envelope) -- unlike the validate-then-stream dance of a render.
-            (NextRequest::TiltCurves(tilt_request), None) => {
-                crate::serve::tilt::handle_tilt_curves_request(stream, &tilt_request)?;
-                None
-            }
-            // A batch of finished pictures, served on the own lane (a coordinator without one
-            // refuses it, and the viewer falls back to single requests). It keeps serving
-            // later batches that arrive while it runs, so it returns only once none is
-            // unfinished.
-            (NextRequest::Batch(batch_request), _) => {
-                batch::serve_batches(stream, batch_request, ctx)?;
-                None
-            }
-            // One chunk of an adaptive pass ([`serve_live_pass_request`]). Without the
-            // `adaptive-sampling` feature every one is refused and the connection keeps serving.
-            (NextRequest::LivePass(request), _) => {
-                #[cfg(feature = "adaptive-sampling")]
-                {
-                    serve_live_pass_request(stream, *request, ctx)?;
-                }
-                #[cfg(not(feature = "adaptive-sampling"))]
-                {
-                    refuse_live_pass_unbuilt(stream, request.request_id)?;
-                }
-                None
-            }
-            // Whole beam tiles ([`serve_beam_tile_request`]). Without the `beam` feature every
-            // one is refused and the connection keeps serving.
-            (NextRequest::BeamTiles(request), _) => {
-                #[cfg(feature = "beam")]
-                {
-                    serve_beam_tile_request(stream, *request, ctx)?;
-                }
-                #[cfg(not(feature = "beam"))]
-                {
-                    refuse_beam_tiles_unbuilt(stream, request.request_id)?;
-                }
-                None
-            }
-            // A durable job request, answered at once (the render itself runs on the job
-            // executor, never on this connection). Its owner is the viewer identity.
-            (NextRequest::Job(job_request), session) => {
-                crate::jobs::serve_job(
-                    stream,
-                    *job_request,
-                    ctx.jobs.map(|jobs| &**jobs),
-                    session.map(|session| &*session.viewer),
-                )?;
-                None
-            }
-        };
+        pending_request = serve_next(stream, next, ctx, &hdr_pin)?;
         // The request is served, so its HDR map is unpinned.
         drop(hdr_pin);
     }
+}
+
+/// Serves one request of the loop in [`serve_requests`] and returns the render request the
+/// stream pulled off the wire ahead of its turn, if any.
+fn serve_next<S: Read + Write + TimeoutRead + TimeoutWrite>(
+    stream: &mut S,
+    next: NextRequest,
+    ctx: &RequestContext<'_>,
+    hdr_pin: &HdrPin,
+) -> Result<Option<RenderRequest>, NetError> {
+    Ok(match (next, ctx.session) {
+        (NextRequest::Render(request), Some(session)) => {
+            coordinator::serve_render(stream, request, session, hdr_pin.held.clone())?
+        }
+        (NextRequest::Render(request), None) if ctx.own_lane => {
+            serve_one_render(stream, request, ctx)?
+        }
+        (NextRequest::Render(request), None) => {
+            refuse_without_own_lane(stream, request.request_id)?;
+            None
+        }
+        (NextRequest::FinalImage(request), Some(session)) => {
+            coordinator::serve_final_image(stream, &request, session, hdr_pin.held.clone())?
+        }
+        (NextRequest::FinalImage(request), None) => {
+            refuse_unsupported(
+                stream,
+                &format!("FinalImageRequest (request_id={})", request.request_id),
+                request.request_id,
+            )?;
+            None
+        }
+        (NextRequest::TiltCurves(tilt_request), Some(session)) => {
+            coordinator::serve_tilt(stream, &tilt_request, session)?;
+            None
+        }
+        // A single request/response call (its own validation, catch_unwind, reply
+        // envelope) -- unlike the validate-then-stream dance of a render.
+        (NextRequest::TiltCurves(tilt_request), None) => {
+            crate::serve::tilt::handle_tilt_curves_request(stream, &tilt_request)?;
+            None
+        }
+        // One design's RI range: the same single request/response shape as tilt curves, on
+        // the own lane or (a coordinator without one) a joined worker.
+        (NextRequest::RiRange(ri_request), Some(session)) => {
+            coordinator::serve_ri_range(stream, &ri_request, session)?;
+            None
+        }
+        (NextRequest::RiRange(ri_request), None) => {
+            crate::serve::handle_ri_range_request(stream, &ri_request)?;
+            None
+        }
+        // A batch of finished pictures, served on the own lane (a coordinator without one
+        // refuses it, and the viewer falls back to single requests). It keeps serving
+        // later batches that arrive while it runs, so it returns only once none is
+        // unfinished.
+        (NextRequest::Batch(batch_request), _) => {
+            batch::serve_batches(stream, batch_request, ctx)?;
+            None
+        }
+        // One chunk of an adaptive pass ([`serve_live_pass_request`]). Without the
+        // `adaptive-sampling` feature every one is refused and the connection keeps serving.
+        (NextRequest::LivePass(request), _) => {
+            #[cfg(feature = "adaptive-sampling")]
+            {
+                serve_live_pass_request(stream, *request, ctx)?;
+            }
+            #[cfg(not(feature = "adaptive-sampling"))]
+            {
+                refuse_live_pass_unbuilt(stream, request.request_id)?;
+            }
+            None
+        }
+        // Whole beam tiles ([`serve_beam_tile_request`]). Without the `beam` feature every
+        // one is refused and the connection keeps serving.
+        (NextRequest::BeamTiles(request), _) => {
+            #[cfg(feature = "beam")]
+            {
+                serve_beam_tile_request(stream, *request, ctx)?;
+            }
+            #[cfg(not(feature = "beam"))]
+            {
+                refuse_beam_tiles_unbuilt(stream, request.request_id)?;
+            }
+            None
+        }
+        // A durable job request, answered at once (the render itself runs on the job
+        // executor, never on this connection). Its owner is the viewer identity.
+        (NextRequest::Job(job_request), session) => {
+            crate::jobs::serve_job(
+                stream,
+                *job_request,
+                ctx.jobs.map(|jobs| &**jobs),
+                session.map(|session| &*session.viewer),
+            )?;
+            None
+        }
+    })
 }
 
 /// Installs the zones the viewer sent ahead of `next` on its scene, on a coordinator
@@ -470,7 +501,10 @@ fn attach_zoning_on_coordinator<S: Write>(
         NextRequest::LivePass(r) => (r.request_id, &mut r.scene),
         // The same for beam tiles.
         NextRequest::BeamTiles(r) => (r.request_id, &mut r.scene),
-        NextRequest::TiltCurves(_) | NextRequest::Batch(_) | NextRequest::Job(_) => {
+        NextRequest::TiltCurves(_)
+        | NextRequest::RiRange(_)
+        | NextRequest::Batch(_)
+        | NextRequest::Job(_) => {
             return Ok(true);
         }
     };
@@ -669,6 +703,7 @@ fn prepare_hdr<S: Read + Write + TimeoutRead + TimeoutWrite>(
         // A live pass is studio-lit: one naming an HDR map is refused by its own validation.
         NextRequest::Batch(_)
         | NextRequest::TiltCurves(_)
+        | NextRequest::RiRange(_)
         | NextRequest::Job(_)
         | NextRequest::LivePass(_)
         | NextRequest::BeamTiles(_) => {
@@ -750,11 +785,28 @@ pub fn write_pong<S: Write>(stream: &mut S, nonce: u64) -> Result<(), NetError> 
 enum NextRequest {
     Render(RenderRequest),
     TiltCurves(TiltCurvesRequest),
+    RiRange(RiRangeRequest),
     FinalImage(FinalImageRequest),
     Batch(BatchRenderRequest),
     Job(Box<JobRequest>),
     LivePass(Box<LivePassRequest>),
     BeamTiles(Box<BeamTileRequest>),
+}
+
+impl NextRequest {
+    /// Whether the reply is a run of `StreamEvent`s (a render stream, a final image, a batch,
+    /// a live pass, beam tiles), as opposed to one response message (tilt curves, an RI range,
+    /// a job).
+    const fn is_answered_with_events(&self) -> bool {
+        match self {
+            Self::Render(_)
+            | Self::FinalImage(_)
+            | Self::Batch(_)
+            | Self::LivePass(_)
+            | Self::BeamTiles(_) => true,
+            Self::TiltCurves(_) | Self::RiRange(_) | Self::Job(_) => false,
+        }
+    }
 }
 
 /// Reads the next message off `stream`: blocking, or -- on a coordinator viewer
@@ -808,6 +860,7 @@ fn read_next_message<S: Read + Write + TimeoutRead>(
             ClientMessage::TiltCurvesRequest(r) => {
                 return Ok(Some(NextRequest::TiltCurves(*r)));
             }
+            ClientMessage::RiRangeRequest(r) => return Ok(Some(NextRequest::RiRange(*r))),
             ClientMessage::FinalImageRequest(r) => {
                 return Ok(Some(NextRequest::FinalImage(*r)));
             }

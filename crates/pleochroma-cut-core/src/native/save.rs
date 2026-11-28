@@ -4,7 +4,6 @@
 //! The design file itself is built by [`super::design_to_string`]. The parent module describes
 //! when the original `.asc` text is kept.
 
-use super::convert::SaveExtras;
 use crate::design::{Design, DesignSolveError};
 use pleochroma::{
     geometry::meet_solver::{MeetConstraint, SolveStrategy, SolvedTier},
@@ -19,6 +18,7 @@ use std::fmt;
 /// comment: that case falls through to a draft ([`CatalogueAsc::draft_reason`])
 /// instead of an error.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum SaveError {
     /// The `.asc` text could not be written: a header, footnote, or notes
     /// string would not survive a `.asc` write/re-parse round trip unchanged (a
@@ -155,18 +155,15 @@ pub fn catalogue_asc(
     original_asc_text: Option<&str>,
     placeholder_note: Option<&str>,
 ) -> Result<CatalogueAsc, SaveError> {
-    catalogue_asc_extended(
-        design,
-        original_asc_text,
-        placeholder_note,
-        &SaveExtras::default(),
-    )
+    catalogue_asc_extended(design, original_asc_text, placeholder_note, &[])
 }
 
-/// Like [`catalogue_asc`], but also takes [`SaveExtras`].
+/// Like [`catalogue_asc`], but also takes the caller's custom materials.
 ///
-/// Only `extras.custom_catalogue` matters here: it is consulted for the written `I` line.
-/// With `SaveExtras::default()` the output equals [`catalogue_asc`]'s built-ins-only output.
+/// `custom_catalogue` is the caller's resolved custom materials, for example the editor's
+/// catalogue. They are consulted via [`Design::effective_refractive_index_with`] for the written
+/// `I` line when `design.material.name` names a custom entry. An empty slice uses the built-in
+/// materials only, and the output then equals [`catalogue_asc`]'s.
 ///
 /// # Errors
 ///
@@ -175,18 +172,18 @@ pub fn catalogue_asc_extended(
     design: &Design,
     original_asc_text: Option<&str>,
     placeholder_note: Option<&str>,
-    extras: &SaveExtras<'_>,
+    custom_catalogue: &[GemMaterial],
 ) -> Result<CatalogueAsc, SaveError> {
     if design.tiers.is_empty() {
         return draft_asc(
-            &draft_asc_schedule_for_no_tiers(design, extras.custom_catalogue),
+            &draft_asc_schedule_for_no_tiers(design, custom_catalogue),
             DraftReason::NoTiers,
         );
     }
 
     match design.solve() {
         Ok(solved) if is_too_many_planes(design, &solved) => draft_asc(
-            &draft_asc_schedule(design, original_asc_text, extras.custom_catalogue),
+            &draft_asc_schedule(design, original_asc_text, custom_catalogue),
             DraftReason::TooManyPlanes,
         ),
         Ok(solved) => catalogue_asc_extended_from_solved(
@@ -194,10 +191,10 @@ pub fn catalogue_asc_extended(
             &solved,
             original_asc_text,
             placeholder_note,
-            extras,
+            custom_catalogue,
         ),
         Err(missing_anchor) => draft_asc(
-            &draft_asc_schedule(design, original_asc_text, extras.custom_catalogue),
+            &draft_asc_schedule(design, original_asc_text, custom_catalogue),
             DraftReason::Unsolved(missing_anchor),
         ),
     }
@@ -225,12 +222,12 @@ pub fn catalogue_asc_extended_from_solved(
     solved: &[SolvedTier],
     original_asc_text: Option<&str>,
     placeholder_note: Option<&str>,
-    extras: &SaveExtras<'_>,
+    custom_catalogue: &[GemMaterial],
 ) -> Result<CatalogueAsc, SaveError> {
     // Only this file-writing path folds an authored cheater offset into the exported indices.
     // The plain `_with` variant used for rendering and measurement does not.
     let mut current_schedule =
-        design.to_asc_schedule_from_solved_with_cheater_offsets(solved, extras.custom_catalogue);
+        design.to_asc_schedule_from_solved_with_cheater_offsets(solved, custom_catalogue);
     // `.asc` cannot hold a concave tier: it is carried as two footnotes per tier
     // (and, losslessly, in the design file) instead.
     design.append_concave_footnotes(&mut current_schedule);
@@ -305,7 +302,10 @@ fn schedules_equal_ignoring_refractive_index(
 /// even to software that does not know the design file's `draft` flag.
 fn draft_asc(draft_schedule: &AscSchedule, reason: DraftReason) -> Result<CatalogueAsc, SaveError> {
     let mut schedule = draft_schedule.clone();
-    pleochroma_formats::asc::mark_reconstructed(&mut schedule, &reason.to_string());
+    // The reason can quote a tier name, and a name read from a file may hold a line break, which
+    // a header line cannot.
+    let note = reason.to_string().replace(['\r', '\n'], " ");
+    pleochroma_formats::asc::mark_reconstructed(&mut schedule, &note);
     let asc_text =
         pleochroma_formats::asc::to_asc_string(&schedule).map_err(SaveError::AscWrite)?;
     Ok(CatalogueAsc {

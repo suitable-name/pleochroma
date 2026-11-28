@@ -9,7 +9,9 @@ use crate::gui::optics::crystal_optics::{
 use pleochroma::optics::{dispersion::DispersionModel, materials::GemMaterial};
 use pleochroma_cut_core::{
     Design, FreshDesignSpec, MaterialSelection, PreformSpec,
-    native::{dispersion_model_dto, dispersion_model_to_json, gem_material_from_custom_snapshot},
+    native::{
+        dispersion_model_dto, dispersion_model_to_json, try_gem_material_from_custom_snapshot,
+    },
 };
 use pleochroma_vault::db::sqlite::Database;
 use std::sync::{Arc, Mutex};
@@ -90,7 +92,9 @@ fn the_design_snapshot_carries_the_rows_dispersion_model() {
     assert_eq!(snapshot.mean_ri as f32, model.n_d());
     assert!((snapshot.dispersion_delta as f32 - model.delta_f_c()).abs() < 1e-6);
     assert_eq!(
-        gem_material_from_custom_snapshot(NAME, &snapshot).dispersion,
+        try_gem_material_from_custom_snapshot(NAME, &snapshot)
+            .expect("a usable snapshot")
+            .dispersion,
         model
     );
 }
@@ -101,7 +105,8 @@ fn a_plain_row_leaves_the_snapshot_without_a_model() {
     let db = db_with(None);
     let snapshot = custom_material_snapshot_for_save(&design(), &db).expect("snapshot");
     assert_eq!(snapshot.dispersion_model, None);
-    let rebuilt = gem_material_from_custom_snapshot(NAME, &snapshot);
+    let rebuilt =
+        try_gem_material_from_custom_snapshot(NAME, &snapshot).expect("a usable snapshot");
     let expected = GemMaterial::new_custom(NAME, 1.62, 0.02, 0.0, [0.0; 3]);
     assert_eq!(rebuilt.dispersion, expected.dispersion);
 }

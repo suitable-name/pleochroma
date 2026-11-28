@@ -71,6 +71,17 @@ fn lookup_falls_back_to_a_built_in_when_no_custom_material_matches() {
     assert!(lookup.lookup("Not A Real Material").is_none());
 }
 
+/// A name that merely contains a built-in's name is not that built-in: the material, the
+/// specific gravity and the refractive index all answer "unknown" for it.
+#[test]
+fn lookup_matches_a_name_exactly_and_never_by_substring() {
+    let custom_list: [GemMaterial; 0] = [];
+    let lookup = EditorMaterialLookup::new(&custom_list);
+    assert!(lookup.lookup("Sapphire Glass").is_none());
+    assert!(lookup.lookup("sapphire").is_some());
+    assert_eq!(lookup.specific_gravity("Sapphire Glass"), None);
+}
+
 /// A library row records a refractive index and no species, so these values must name their
 /// stones. They are the most common species in the library, so a regression would mis-render
 /// most of it.
@@ -353,7 +364,7 @@ fn every_catalogue_entry_resolves_to_a_gem_material_of_its_own_name_and_ri() {
     let catalogue = pleochroma_cut_core::MaterialCatalogue::build(&custom_list);
     assert!(
         catalogue.len() > 30,
-        "premise: the catalogue must cover every built-in, not just thirteen \
+        "premise: the catalog must cover every built-in, not just thirteen \
          common ones -- {} entries found",
         catalogue.len()
     );
@@ -373,13 +384,13 @@ fn every_catalogue_entry_resolves_to_a_gem_material_of_its_own_name_and_ri() {
         let resolved = resolved_gem_material(&selection, &lookup);
         assert_eq!(
             resolved.name, entry.name,
-            "catalogue entry {:?} resolved to the wrong material",
+            "catalog entry {:?} resolved to the wrong material",
             entry.name
         );
         let resolved_ri = f64::from(resolved.dispersion.evaluate(589.3));
         assert!(
             (resolved_ri - entry.ri_d).abs() < 1e-6,
-            "{}: catalogue said RI {}, resolved material's own dispersion says {}",
+            "{}: catalog said RI {}, resolved material's own dispersion says {}",
             entry.name,
             entry.ri_d,
             resolved_ri

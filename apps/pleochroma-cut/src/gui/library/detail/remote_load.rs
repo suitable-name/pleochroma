@@ -2,22 +2,23 @@
 //! worker's library.
 
 use super::{
+    local_load::shows_solid_layer,
     planes::{
         ConcaveRow, DesignFileMaterial, PreparedRemoteGeometry, ReconstructedPlanesInput, WireRow,
-        apply_reconstructed_planes, prepare_remote_geometry,
+        apply_reconstructed_planes, picture_asked_for, prepare_remote_geometry,
     },
     shared::{
         catalogue_material_guess, format_optional_proportion, sides_from_rows, standard_codes,
     },
 };
 use crate::{
-    AngleItem, DiagramDetailData, FileItem, LibraryModel, MainWindow, TiltModel, ViewportModel,
+    AngleItem, DiagramDetailData, FileItem, LibraryModel, MainWindow, SolidPreviewModel, TiltModel,
     bridge::{
         library::source::{self as library_source, LibrarySource},
         render_thread::RenderContext,
     },
     gui::{
-        render::camera_lighting::resubmit_live_solid,
+        render::camera_lighting::resubmit_at_current_pose,
         solid_preview::preview_state::SolidPreviewState,
     },
     settings::WorkerSettings,
@@ -56,6 +57,8 @@ pub(super) fn load_diagram_detail_remote(
     source: Arc<Mutex<LibrarySource>>,
     seq: u64,
 ) {
+    // This load's planes are wanted, whatever the cutter turned down before it.
+    picture_asked_for();
     let render_ctx = render_ctx.clone();
     let preview_state = Arc::clone(preview_state);
     let request_source = LibrarySource::Remote(worker.clone());
@@ -297,14 +300,20 @@ fn apply_design_record_to_ui(
 
     // Redraws the solid, as the local selection callback does
     // (`gui::library::diagram_list::setup_diagram_selection_and_export_callbacks`). Here the
-    // planes arrive asynchronously, so this is where the redraw must happen. It runs only on
-    // the Live Render tab in Solid mode, so the previous design's raster is not left up.
-    if ui.get_render_view_tab() == 0 && ui.global::<ViewportModel>().get_live_view_mode() == 0 {
+    // planes arrive asynchronously, so this is where the redraw must happen. It runs whenever
+    // the view mode shows the solid layer, so the previous design's raster is not left up.
+    if shows_solid_layer(ui.global::<SolidPreviewModel>().get_view_mode()) {
         let ctx = render_ctx
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        resubmit_live_solid(ui, &ctx, preview_state);
+        resubmit_at_current_pose(ui, &ctx, preview_state);
     }
+    // The selection of a remote row lands with its reply, so its open for editing is scheduled
+    // here, as the local rows' is by the selection handler.
+    crate::gui::library::diagram_list::schedule_open_for_editing(
+        ui,
+        i32::try_from(record.entry_id).unwrap_or(i32::MAX),
+    );
 }
 
 #[cfg(test)]

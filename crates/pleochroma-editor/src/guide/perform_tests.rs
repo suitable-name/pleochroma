@@ -21,9 +21,7 @@ use super::{
     resolve_tier,
     solving_events::{SNAPSHOT_TAKEN, SOLVE_REQUESTED},
     start, static_guides, tier_position,
-    viewing_events::{
-        HELP_OPENED, LIVE_RENDER_OPENED, SHORTCUTS_OPENED, SLICE_STARTED, SNAP_TOGGLED,
-    },
+    viewing_events::{HELP_OPENED, SHORTCUTS_OPENED, SLICE_STARTED, SNAP_TOGGLED},
 };
 use crate::{
     EditorSession,
@@ -328,7 +326,6 @@ impl Sim {
 fn event_of(id: &str) -> Option<&'static str> {
     match id {
         "solve.snapshot" => Some(SNAPSHOT_TAKEN),
-        "view.live_render" => Some(LIVE_RENDER_OPENED),
         "view.snap" => Some(SNAP_TOGGLED),
         "view.slice" => Some(SLICE_STARTED),
         "help.shortcuts" => Some(SHORTCUTS_OPENED),

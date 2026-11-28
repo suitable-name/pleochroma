@@ -3,7 +3,7 @@
 
 use super::types::{ExportFormat, LIGHTING_NAMES, MaterialArg, Mode, PRESET_NAMES};
 use pleochroma::optics::LightingPreset;
-use pleochroma_cut_core::ObjectivePreset;
+use pleochroma_cut_core::{ObjectivePreset, ShareView};
 use pleochroma_editor::{optimize_view::MAX_CANDIDATES, retarget::CrownShift};
 use pleochroma_formats::native::design::DESIGN_EXTENSION;
 use std::path::PathBuf;
@@ -208,6 +208,77 @@ pub(super) fn parse_preset(name: &str) -> Result<ObjectivePreset, String> {
                 names.join(", ")
             )
         })
+}
+
+/// `--identify-ppm`: the radius at which the census identifies meets, in millionths of the
+/// stone, 10 to 5000.
+pub(super) fn parse_identify_ppm(value: f64) -> Result<f64, String> {
+    if (10.0..=5000.0).contains(&value) {
+        Ok(value)
+    } else {
+        Err(format!(
+            "--identify-ppm needs a number between 10 and 5000, got {value}"
+        ))
+    }
+}
+
+/// `--shift-part`: the part of the whole change of the critical angle the census moves the
+/// pavilion by, in place of the part the Shift's rule gives: more than 0 and at most 1.
+///
+/// 1 is the whole change (every pavilion facet keeps its margin exactly). 0 is refused: it
+/// changes no angle, which leaves nothing to measure.
+pub(super) fn parse_shift_part(value: f64) -> Result<f64, String> {
+    if value > 0.0 && value <= 1.0 {
+        Ok(value)
+    } else {
+        Err(format!(
+            "--shift-part needs a number more than 0 and at most 1, got {value}"
+        ))
+    }
+}
+
+/// `--share-tolerance`: how much of itself a facet's share may change, above 0 and at most 1.
+pub(super) fn parse_share_tolerance(value: f64) -> Result<f64, String> {
+    if value > 0.0 && value <= 1.0 {
+        Ok(value)
+    } else {
+        Err(format!(
+            "--share-tolerance needs a number above 0 and at most 1, got {value}"
+        ))
+    }
+}
+
+/// `--share-floor`: the absolute allowance on a share as a fraction of its zone, 0 to 0.1.
+pub(super) fn parse_share_floor(value: f64) -> Result<f64, String> {
+    if (0.0..=0.1).contains(&value) {
+        Ok(value)
+    } else {
+        Err(format!(
+            "--share-floor needs a number from 0 to 0.1, got {value}"
+        ))
+    }
+}
+
+/// `--row-share`: the part of the budget the row search may spend, 0 to 0.5.
+pub(super) fn parse_row_share(value: f64) -> Result<f64, String> {
+    if (0.0..=0.5).contains(&value) {
+        Ok(value)
+    } else {
+        Err(format!(
+            "--row-share needs a number from 0 to 0.5, got {value}"
+        ))
+    }
+}
+
+/// The view a `--share-view` word names: `top` or `true`.
+pub(super) fn parse_share_view(name: &str) -> Result<ShareView, String> {
+    match name.to_ascii_lowercase().as_str() {
+        "top" => Ok(ShareView::TopView),
+        "true" => Ok(ShareView::TrueArea),
+        _ => Err(format!(
+            "unknown share view {name:?} (expected one of: top, true)"
+        )),
+    }
 }
 
 /// The materials a `--targets` list names: built-in names (`cz` is Cubic Zirconia, `-` and

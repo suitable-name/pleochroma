@@ -120,8 +120,7 @@ pub(super) fn push_row(ui: &MainWindow, row: Option<&CustomMaterialRow>, selecte
         GemMaterial::all_materials()
             .iter()
             .find(|m| m.name.eq_ignore_ascii_case(selected_name))
-            .map(built_in_axis_text)
-            .unwrap_or_default()
+            .map_or_default(built_in_axis_text)
     };
     model.set_built_in_text(text.into());
 }

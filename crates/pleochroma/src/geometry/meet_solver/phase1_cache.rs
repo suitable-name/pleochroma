@@ -43,7 +43,7 @@
 // stored, and a survivor only needs re-checking against what's new
 // ([`revalidate`]), not the whole arrangement.
 
-use super::{BLANK_HALF_EXTENT, EPS_FEAS, MIN_TRIPLE_DET};
+use super::{BLANK_HALF_EXTENT, EPS_FEAS, MIN_TRIPLE_DET, SolveControl, SolveError};
 use glam::DVec3;
 
 /// One real plane with its canonical `(tier, instance)` identity, used only
@@ -108,7 +108,18 @@ impl Phase1Cache {
     /// new triples (those with at least one plane from `owner`), and merges
     /// the result into `candidates` at its canonical position -- equivalent
     /// to a full re-enumeration, minus the work already-settled tiers did.
-    pub(super) fn add_tier(&mut self, owner: usize, normals_j: &[DVec3], mast: f64) {
+    ///
+    /// `control` is polled once per new plane in each of the three triple categories (the
+    /// longest unit between polls is one `O(P^2)` scan). On a cancel this returns
+    /// [`SolveError::Cancelled`] and leaves the cache half-updated, so the caller must
+    /// drop it.
+    pub(super) fn add_tier(
+        &mut self,
+        owner: usize,
+        normals_j: &[DVec3],
+        mast: f64,
+        control: &SolveControl<'_>,
+    ) -> Result<(), SolveError> {
         let new_planes: Vec<PlaneRec> = normals_j
             .iter()
             .enumerate()
@@ -136,6 +147,9 @@ impl Phase1Cache {
         let k = new_planes.len();
 
         for ja in 0..k {
+            if control.is_cancelled() {
+                return Err(SolveError::Cancelled);
+            }
             for jb in (ja + 1)..k {
                 for jc in (jb + 1)..k {
                     push_triple(
@@ -151,6 +165,9 @@ impl Phase1Cache {
             }
         }
         for ja in 0..k {
+            if control.is_cancelled() {
+                return Err(SolveError::Cancelled);
+            }
             for jb in (ja + 1)..k {
                 for o in &self.real_planes {
                     push_triple(
@@ -167,6 +184,9 @@ impl Phase1Cache {
         }
         let old_len = self.real_planes.len();
         for new_plane in &new_planes {
+            if control.is_cancelled() {
+                return Err(SolveError::Cancelled);
+            }
             for ia in 0..old_len {
                 for ib in (ia + 1)..old_len {
                     push_triple(
@@ -188,6 +208,7 @@ impl Phase1Cache {
         new_candidates.sort_by_key(|cc| cc.key);
         self.candidates = merge_sorted(std::mem::take(&mut self.candidates), new_candidates);
         self.real_planes.extend(new_planes);
+        Ok(())
     }
 }
 
@@ -342,13 +363,14 @@ fn merge_sorted(a: Vec<CachedCandidate>, b: Vec<CachedCandidate>) -> Vec<CachedC
 mod tests {
     use super::{CachedCandidate, Phase1Cache};
     use crate::geometry::meet_solver::{
-        MeetConstraint, MeetTierInput,
+        MeetConstraint, MeetTierInput, SolveControl, SolveError,
         candidates::{
             CandidateVertex, SolvePlane, blank_planes, enumerate_candidate_vertices_cancellable,
         },
         tier_instance_normals,
     };
     use glam::DVec3;
+    use std::cell::Cell;
 
     /// One synthetic tier: `count` facets spaced 12 index teeth apart on a
     /// 96-tooth wheel, starting at `first_index` (no indices for `count == 0`).
@@ -437,7 +459,14 @@ mod tests {
             let mut cache = Phase1Cache::new();
             let mut settled = vec![false; tiers.len()];
             for (step, &tier_index) in order.iter().enumerate() {
-                cache.add_tier(tier_index, &normals[tier_index], masts[tier_index]);
+                cache
+                    .add_tier(
+                        tier_index,
+                        &normals[tier_index],
+                        masts[tier_index],
+                        &SolveControl::default(),
+                    )
+                    .expect("a default control never cancels");
                 settled[tier_index] = true;
                 let fresh = fresh_enumeration(&normals, &masts, &settled);
                 assert_same(step, &cache.candidates, &fresh);
@@ -447,5 +476,35 @@ mod tests {
                 "the closed synthetic stone must have feasible vertices"
             );
         }
+    }
+
+    /// A control built with `with_stop` is polled by `add_tier` and by the full
+    /// enumeration, not only a cancel flag.
+    #[test]
+    fn a_stop_predicate_cancels_add_tier_and_the_enumeration() {
+        let schedule = synthetic_schedule();
+        let tiers: Vec<MeetTierInput> = schedule.iter().map(|(t, _)| t.clone()).collect();
+        let masts: Vec<f64> = schedule.iter().map(|&(_, m)| m).collect();
+        let normals = tier_instance_normals(96, &tiers);
+        let polls = Cell::new(0usize);
+        let stop = || {
+            polls.set(polls.get() + 1);
+            true
+        };
+        let control = SolveControl::with_stop(&stop);
+
+        let mut cache = Phase1Cache::new();
+        let added = cache.add_tier(0, &normals[0], masts[0], &control);
+        assert_eq!(added, Err(SolveError::Cancelled));
+        assert!(polls.get() >= 1);
+
+        let mut planes = blank_planes();
+        let first_real = planes.len();
+        for (owner, (ns, &m)) in normals.iter().zip(&masts).enumerate() {
+            planes.extend(ns.iter().map(|&n| SolvePlane { n, m, owner }));
+        }
+        assert!(
+            enumerate_candidate_vertices_cancellable(&planes, first_real, Some(&control)).is_none()
+        );
     }
 }

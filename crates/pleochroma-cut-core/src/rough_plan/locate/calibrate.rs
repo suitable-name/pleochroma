@@ -35,19 +35,24 @@
 //! it contains the pose errors, the focal lengths, the glass index and the refraction model all
 //! at once.
 
-use std::{collections::BTreeSet, fmt};
+use std::fmt;
 
 use glam::{DQuat, DVec2, DVec3};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    rig::{Projection, RigError, RigProfile, Rigid, ViewPose},
+    rig::{Projection, RigError, RigProfile, ViewPose},
     shapes::box_mesh,
-    solve::levenberg_marquardt,
-    trace::{Scene, trace_pixel},
-    triangulate::Line,
+    solve::{LmStop, levenberg_marquardt},
 };
 use crate::rough_plan::shape::{MeshError, RoughMesh};
+
+mod diagonal;
+
+pub(super) use diagonal::check_diagonal;
+#[cfg(test)]
+pub(super) use diagonal::seen_through;
+pub use diagonal::{DiagonalCheck, EdgeDeviation};
 
 /// Parameters per view: position (3), rotation vector (3), relative focal change (1).
 const PER_VIEW: usize = 7;
@@ -245,6 +250,11 @@ pub struct CalibrationOptions {
     /// confounded: the fitted scale is only as good as this prior and the position prior. Set it
     /// small when the lens's focal length is known.
     pub focal_sigma: f64,
+    /// How well the orientations of the profile are known, in radians (default 0.1). A weak
+    /// prior: it settles the rotation of a view whose lines do not fix it (a view needs three
+    /// matched lines that are not parallel to do that) and is negligible against a view that is
+    /// well observed.
+    pub rotation_sigma_rad: f64,
     /// A line farther than this from every candidate edge is rejected, in pixels (default 80).
     pub gate_px: f64,
     /// How often the line-to-edge matching is redone with the improved poses (default 3).
@@ -262,6 +272,7 @@ impl Default for CalibrationOptions {
             edge_sigma_px: 0.5,
             position_sigma_mm: 0.5,
             focal_sigma: 0.1,
+            rotation_sigma_rad: 0.1,
             gate_px: 80.0,
             rounds: 3,
             max_iterations: 50,
@@ -269,6 +280,27 @@ impl Default for CalibrationOptions {
         }
     }
 }
+
+impl CalibrationOptions {
+    /// Checks that every sigma and gate is finite and positive (they are divided by).
+    fn check(&self) -> Result<(), CalibrationError> {
+        let positive = |value: f64| value.is_finite() && value > 0.0;
+        if positive(self.edge_sigma_px)
+            && positive(self.position_sigma_mm)
+            && positive(self.focal_sigma)
+            && positive(self.rotation_sigma_rad)
+            && positive(self.gate_px)
+            && positive(self.mark_gate_px)
+        {
+            Ok(())
+        } else {
+            Err(CalibrationError::BadOptions)
+        }
+    }
+}
+
+/// The fewest matched edge lines with which a view's orientation is determined by its own lines.
+const MIN_LINES_PER_VIEW: usize = 3;
 
 /// What the calibration measured; it is stored with the rig profile.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -298,11 +330,14 @@ pub struct CalibrationResult {
 
 /// Why a calibration could not be run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CalibrationError {
     /// The rig profile is unusable.
     Rig(RigError),
     /// The cube's size or index is not usable.
     BadCube,
+    /// A sigma or gate of the options is not finite and positive.
+    BadOptions,
     /// An observation names a view the rig lacks.
     NoSuchView(usize),
     /// No edge line could be matched to a cube edge.
@@ -318,6 +353,10 @@ impl fmt::Display for CalibrationError {
         match *self {
             Self::Rig(error) => write!(f, "{error}"),
             Self::BadCube => write!(f, "the cube's edge, tolerance or glass index is not usable"),
+            Self::BadOptions => write!(
+                f,
+                "a sigma or gate of the calibration options is not a positive number"
+            ),
             Self::NoSuchView(view) => write!(f, "view {} does not exist", view + 1),
             Self::NoObservations => write!(f, "no edge line could be matched to a cube edge"),
             Self::Mesh(error) => write!(f, "{error}"),
@@ -330,35 +369,6 @@ impl fmt::Display for CalibrationError {
 }
 
 impl std::error::Error for CalibrationError {}
-
-/// The deviation of one triangulated diagonal edge from the true one.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct EdgeDeviation {
-    /// Which diagonal edge (0 to 3).
-    pub edge: u8,
-    /// How many views saw it through the glass.
-    pub views: usize,
-    /// How many rays were used.
-    pub rays: usize,
-    /// The distance of each true end from the triangulated line, in mm.
-    pub end_deviation_mm: [f64; 2],
-    /// The distance of the triangulated line's points nearest the true ends from the true
-    /// diagonal plane, in mm.
-    pub end_plane_mm: [f64; 2],
-}
-
-/// The result of pass 2.
-#[derive(Debug, Clone, PartialEq)]
-pub struct DiagonalCheck {
-    /// The edges that were triangulated.
-    pub edges: Vec<EdgeDeviation>,
-    /// The RMS of all the end deviations, in mm.
-    pub deviation_rms_mm: f64,
-    /// The RMS of all the distances from the true plane, in mm.
-    pub plane_rms_mm: f64,
-    /// Why some edges were left out.
-    pub skipped: Vec<String>,
-}
 
 /// The outcome of a calibration.
 #[derive(Debug, Clone, PartialEq)]
@@ -505,6 +515,11 @@ fn pass1_residuals(params: &[f64], ctx: &FitContext<'_>) -> Vec<f64> {
                 .map(|shift| shift / ctx.options.position_sigma_mm),
         );
         out.push(block[6] / ctx.options.focal_sigma);
+        out.extend(
+            block[3..6]
+                .iter()
+                .map(|turn| turn / ctx.options.rotation_sigma_rad),
+        );
     }
     out.push(params[scale_index] * ctx.cube.edge_mm / ctx.cube.tolerance_mm.max(1e-3));
     out
@@ -551,9 +566,10 @@ fn associate_all(
 ///
 /// # Errors
 ///
-/// [`CalibrationError`] for an unusable rig or cube, an observation of a view the rig lacks, or
-/// when no line could be matched to an edge.
-pub fn calibrate_edges(
+/// [`CalibrationError`] for an unusable rig, cube or options (a sigma that is zero or not a
+/// number is divided by), an observation of a view the rig lacks, or when no line could be
+/// matched to an edge.
+fn calibrate_edges(
     rig: &RigProfile,
     cube: &CubeSpec,
     observations: &[ViewObservations],
@@ -561,6 +577,7 @@ pub fn calibrate_edges(
 ) -> Result<Calibrated, CalibrationError> {
     rig.validate().map_err(CalibrationError::Rig)?;
     cube.check()?;
+    options.check()?;
     let view_count = rig.views.len();
     let mut lines: Vec<Vec<EdgeLine>> = vec![Vec::new(); view_count];
     let mut marks: Vec<Option<[f64; 2]>> = vec![None; view_count];
@@ -579,10 +596,12 @@ pub fn calibrate_edges(
         .map(|index| step_of(index, scale_index))
         .collect();
     let (mut iterations, mut fit_cost) = (0, 0.0);
+    // The matching of the last round is the one the final parameters were fitted to.
+    let mut fitted: Option<(Matching, usize, LmStop)> = None;
     for _ in 0..options.rounds.max(1) {
         let poses = poses_of(&rig.views, &params);
         let edge_mm = cube.edge_mm * (1.0 + params[scale_index]);
-        let (matches, _) = associate_all(&poses, edge_mm, &lines, options.gate_px);
+        let (matches, rejected) = associate_all(&poses, edge_mm, &lines, options.gate_px);
         if matches.iter().all(Vec::is_empty) {
             return Err(CalibrationError::NoObservations);
         }
@@ -598,24 +617,38 @@ pub fn calibrate_edges(
         params = fit.params;
         iterations += fit.iterations;
         fit_cost = fit.cost;
+        fitted = Some((matches, rejected, fit.stop));
     }
+    let Some((matches, rejected, stop)) = fitted else {
+        return Err(CalibrationError::NoObservations);
+    };
     let state = Pass1State {
         rig,
         cube,
         options,
-        lines: &lines,
         marks: &marks,
+        matches,
+        rejected,
+        stop,
     };
     Ok(finish_pass1(&state, &params, iterations, fit_cost))
 }
+
+/// The matched lines of every view: the index of the matched model edge with the line.
+type Matching = Vec<Vec<(usize, EdgeLine)>>;
 
 /// The inputs of one pass-1 calibration, for building its outcome.
 struct Pass1State<'a> {
     rig: &'a RigProfile,
     cube: &'a CubeSpec,
     options: &'a CalibrationOptions,
-    lines: &'a [Vec<EdgeLine>],
     marks: &'a [Option<[f64; 2]>],
+    /// The matched lines the final parameters were fitted to, per view.
+    matches: Matching,
+    /// How many lines the last matching left out.
+    rejected: usize,
+    /// Why the last round of the fit stopped.
+    stop: LmStop,
 }
 
 /// Builds the pass-1 outcome from the fitted parameters.
@@ -629,16 +662,33 @@ fn finish_pass1(
     let scale_index = rig.views.len() * PER_VIEW;
     let poses = poses_of(&rig.views, params);
     let fitted_edge_mm = cube.edge_mm * (1.0 + params[scale_index]);
-    let (matches, rejected) = associate_all(&poses, fitted_edge_mm, state.lines, options.gate_px);
+    let (matches, rejected) = (&state.matches, state.rejected);
     let mut warnings = Vec::new();
     if rejected > 0 {
         warnings.push(format!(
             "{rejected} edge line(s) were too far from every cube edge and were left out"
         ));
     }
+    if matches!(state.stop, LmStop::IterationCap | LmStop::NonFinite) {
+        warnings.push(
+            "the fit of the edge lines did not settle (it reached its iteration limit or its \
+             cost was not a number): check the lines and the starting poses"
+                .to_owned(),
+        );
+    }
+    for (index, own) in matches.iter().enumerate() {
+        if own.len() < MIN_LINES_PER_VIEW {
+            warnings.push(format!(
+                "view {} has {} matched edge line(s), fewer than {MIN_LINES_PER_VIEW}: its \
+                 orientation is not fixed by its own lines",
+                index + 1,
+                own.len()
+            ));
+        }
+    }
     let mut view_rms_px = Vec::with_capacity(poses.len());
     let (mut sum_sq, mut count) = (0.0, 0_usize);
-    for (pose, own) in poses.iter().zip(&matches) {
+    for (pose, own) in poses.iter().zip(matches) {
         let mut values = Vec::new();
         append_edge_residuals(pose, fitted_edge_mm, own, 1.0, &mut values);
         let squares: f64 = values.iter().map(|v| v * v).sum();
@@ -692,167 +742,6 @@ fn finish_pass1(
     }
 }
 
-/// Whether `point` (mesh frame) is seen through the glass from `view`: the straight line of
-/// sight to it meets the surface before the point does.
-pub(super) fn seen_through(scene: &Scene<'_>, view: usize, point: DVec3) -> bool {
-    let Some(pose) = scene.rig.views.get(view) else {
-        return false;
-    };
-    let Some(pixel) = pose.project(scene.alignment.to_rig(point)) else {
-        return false;
-    };
-    let Some((origin, dir)) = scene.camera_ray(view, pixel) else {
-        return false;
-    };
-    let along = (point - origin).dot(dir);
-    let slack = 1e-6 * scene.mesh_scale();
-    scene
-        .mesh
-        .first_hit(origin, dir, 0.0)
-        .is_some_and(|hit| hit.t < along - slack)
-}
-
-/// The signed gap between a ray and the line through `point` along `along`.
-fn line_gap(ray: &Line, point: DVec3, along: DVec3) -> f64 {
-    let cross = ray.dir.cross(along);
-    let length = cross.length();
-    let rel = ray.origin - point;
-    if length < 1e-9 {
-        (rel - along * rel.dot(along)).length()
-    } else {
-        rel.dot(cross) / length
-    }
-}
-
-/// How far the line fit starts from the nominal edge, in mm.
-///
-/// The two ends move in opposite directions, so the start is off in position and direction.
-/// The result shows what the rays say, not where the fit began.
-const START_OFFSET_MM: DVec3 = DVec3::new(0.6, -0.5, 0.4);
-
-/// Fits the line that every ray meets as closely as possible.
-///
-/// It starts from the nominal ends `start_a` and `start_b`, moved by +/- [`START_OFFSET_MM`].
-/// Returns two points of the fitted line.
-fn fit_line(rays: &[Line], start_a: DVec3, start_b: DVec3) -> (DVec3, DVec3) {
-    let (start_a, start_b) = (start_a + START_OFFSET_MM, start_b - START_OFFSET_MM);
-    let begin = [
-        start_a.x, start_a.y, start_a.z, start_b.x, start_b.y, start_b.z,
-    ];
-    let fit = levenberg_marquardt(&begin, &[1e-4; 6], 80, &|p| {
-        let first = DVec3::new(p[0], p[1], p[2]);
-        let second = DVec3::new(p[3], p[4], p[5]);
-        let along = (second - first).normalize_or_zero();
-        rays.iter().map(|ray| line_gap(ray, first, along)).collect()
-    });
-    (
-        DVec3::new(fit.params[0], fit.params[1], fit.params[2]),
-        DVec3::new(fit.params[3], fit.params[4], fit.params[5]),
-    )
-}
-
-/// The rays of the clicks along diagonal edge `edge`, from every view that sees its midpoint
-/// `middle` through the glass, and the views that contributed. Views that do not go in `skipped`.
-fn gather_edge_rays(
-    scene: &Scene<'_>,
-    lines: &[DiagonalLine],
-    edge: u8,
-    middle: DVec3,
-    skipped: &mut Vec<String>,
-) -> (Vec<Line>, BTreeSet<usize>) {
-    let mut rays = Vec::new();
-    let mut views = BTreeSet::new();
-    for item in lines.iter().filter(|item| item.edge == edge) {
-        if !seen_through(scene, item.view, middle) {
-            skipped.push(format!(
-                "diagonal edge {} in view {} is not seen through the glass",
-                edge + 1,
-                item.view + 1
-            ));
-            continue;
-        }
-        let before = rays.len();
-        rays.extend(item.pixels.iter().filter_map(|&pixel| {
-            let path = trace_pixel(scene, item.view, DVec2::from_array(pixel), 0).ok()?;
-            let leg = path.legs.first().copied()?;
-            Some(Line {
-                origin: leg.from,
-                dir: leg.dir(),
-            })
-        }));
-        if rays.len() > before {
-            views.insert(item.view);
-        }
-    }
-    (rays, views)
-}
-
-/// Pass 2: triangulates the edges of the coated diagonal through the glass with the refractive
-/// solver and compares them with the true edges and plane.
-///
-/// `rig` is the refined rig of pass 1 and `edge_mm` the fitted edge. An edge is triangulated
-/// from the clicks of the views that see it through the glass (the straight line of sight to its
-/// middle meets a face first) and needs at least two such views.
-///
-/// # Errors
-///
-/// [`CalibrationError`] for an unusable rig or cube, or when no diagonal edge was seen through
-/// the glass by two views.
-pub fn check_diagonal(
-    rig: &RigProfile,
-    cube: &CubeSpec,
-    edge_mm: f64,
-    lines: &[DiagonalLine],
-) -> Result<DiagonalCheck, CalibrationError> {
-    rig.validate().map_err(CalibrationError::Rig)?;
-    cube.check()?;
-    let mesh = CubeSpec::mesh(edge_mm).map_err(CalibrationError::Mesh)?;
-    let mut glass = rig.clone();
-    glass.stone_n = cube.n_d;
-    let scene = Scene::new(&mesh, &glass, Rigid::IDENTITY);
-    let corners = cube.diagonal_corners(edge_mm);
-    let (plane_point, plane_normal) = (corners[0], cube.diagonal_normal());
-    let mut edges = Vec::new();
-    let mut skipped = Vec::new();
-    for edge in 0..4_u8 {
-        let (end_a, end_b) = (
-            corners[usize::from(edge)],
-            corners[(usize::from(edge) + 1) % 4],
-        );
-        let middle = end_a.midpoint(end_b);
-        let (rays, views) = gather_edge_rays(&scene, lines, edge, middle, &mut skipped);
-        if views.len() < 2 || rays.len() < 4 {
-            skipped.push(format!(
-                "diagonal edge {} has fewer than two views through the glass",
-                edge + 1
-            ));
-            continue;
-        }
-        let (fit_a, fit_b) = fit_line(&rays, end_a, end_b);
-        let along = (fit_b - fit_a).normalize_or_zero();
-        let foot = |truth: DVec3| fit_a + along * (truth - fit_a).dot(along);
-        let ends = [end_a, end_b].map(foot);
-        edges.push(EdgeDeviation {
-            edge,
-            views: views.len(),
-            rays: rays.len(),
-            end_deviation_mm: [(ends[0] - end_a).length(), (ends[1] - end_b).length()],
-            end_plane_mm: ends.map(|end| plane_normal.dot(end - plane_point).abs()),
-        });
-    }
-    if edges.is_empty() {
-        return Err(CalibrationError::NoDiagonalEdges);
-    }
-    let rms =
-        |values: Vec<f64>| (values.iter().map(|v| v * v).sum::<f64>() / values.len() as f64).sqrt();
-    Ok(DiagonalCheck {
-        deviation_rms_mm: rms(edges.iter().flat_map(|e| e.end_deviation_mm).collect()),
-        plane_rms_mm: rms(edges.iter().flat_map(|e| e.end_plane_mm).collect()),
-        edges,
-        skipped,
-    })
-}
-
 /// The whole calibration: pass 1 on the outer edges, then pass 2 on the coated diagonal.
 ///
 /// Pass 2 runs when `diagonal` has clicks; its accuracy is stored in the returned rig's
@@ -860,7 +749,9 @@ pub fn check_diagonal(
 ///
 /// # Errors
 ///
-/// As [`calibrate_edges`] and [`check_diagonal`].
+/// [`CalibrationError`] for an unusable rig, cube or options, an observation of a view the rig
+/// lacks, or when no line could be matched to an edge in pass 1; a pass 2 that finds no diagonal
+/// edge seen by two views leaves the finished pass 1 and adds a warning.
 pub fn calibrate_rig(
     rig: &RigProfile,
     cube: &CubeSpec,
@@ -870,11 +761,21 @@ pub fn calibrate_rig(
 ) -> Result<Calibrated, CalibrationError> {
     let mut done = calibrate_edges(rig, cube, observations, options)?;
     if !diagonal.is_empty() {
-        let check = check_diagonal(&done.rig, cube, done.result.fitted_edge_mm, diagonal)?;
-        done.result.diagonal_rms_mm = Some(check.deviation_rms_mm);
-        done.result.diagonal_plane_rms_mm = Some(check.plane_rms_mm);
-        done.rig.calibration = Some(done.result.clone());
-        done.diagonal = Some(check);
+        match check_diagonal(&done.rig, cube, done.result.fitted_edge_mm, diagonal) {
+            Ok(check) => {
+                done.result.diagonal_rms_mm = Some(check.deviation_rms_mm);
+                done.result.diagonal_plane_rms_mm = Some(check.plane_rms_mm);
+                done.rig.calibration = Some(done.result.clone());
+                done.diagonal = Some(check);
+            }
+            // The finished pass 1 stays; the user is told that pass 2 had nothing to measure.
+            Err(CalibrationError::NoDiagonalEdges) => done.warnings.push(
+                "no edge of the coated diagonal is seen through the glass by two views: the rig's \
+                 accuracy was not measured"
+                    .to_owned(),
+            ),
+            Err(error) => return Err(error),
+        }
     }
     Ok(done)
 }

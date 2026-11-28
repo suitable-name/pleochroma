@@ -106,8 +106,8 @@ impl ChromophoreCatalogue {
                 continue;
             }
             if chromo.kind == "ivct_pair" {
-                for p in &chromo.partners {
-                    ids.insert(species_element(p).to_string());
+                for el in chromo.pair_elements() {
+                    ids.insert(el.to_string());
                 }
                 if let Some(comp) = &chromo.compensator {
                     ids.insert(comp.element.clone());
@@ -121,7 +121,26 @@ impl ChromophoreCatalogue {
                 ids.insert(el.clone());
             }
         }
+        // Every element of the Fermi model is selectable, the colorless co-dopants included.
+        if let Some(fermi) = &host.fermi {
+            ids.extend(fermi.elements.iter().map(|e| e.element.clone()));
+        }
         ids.into_iter().collect()
+    }
+
+    /// The selectable elements a recipe without growth chemistry can color with: on a host with
+    /// a Fermi model, the Fermi-only elements (those the fixed `valence_split` does not list and
+    /// that compensate no pair) are left out, since the fixed split keeps them near their
+    /// undoped state. Other hosts: [`Self::selectable_elements`].
+    #[must_use]
+    pub fn fixed_split_elements(&self, host_id: &str) -> Vec<String> {
+        let Some(host) = self.host(host_id) else {
+            return Vec::new();
+        };
+        self.selectable_elements(host_id)
+            .into_iter()
+            .filter(|id| host.colors_without_growth_chemistry(id))
+            .collect()
     }
 
     /// Treatments of `host_id` whose required elements are all in `present`.
@@ -336,9 +355,28 @@ pub struct HostData {
     /// Chromophore definitions for this host.
     #[serde(default, rename = "chromophore", skip_serializing_if = "Vec::is_empty")]
     pub chromophores: Vec<ChromophoreData>,
+    /// The Fermi-level charge-state model ([`super::fermi`]), for hosts that have one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fermi: Option<super::fermi::FermiData>,
 }
 
 impl HostData {
+    /// Whether `id` belongs to the recipes without growth chemistry: always on a host without a
+    /// Fermi model; otherwise when it is not in the Fermi model, the fixed `valence_split` lists
+    /// it, or it compensates a pair.
+    #[must_use]
+    pub fn colors_without_growth_chemistry(&self, id: &str) -> bool {
+        let Some(fermi) = &self.fermi else {
+            return true;
+        };
+        fermi.element(id).is_none()
+            || self.valence_split.contains_key(id)
+            || self
+                .chromophores
+                .iter()
+                .any(|c| c.compensator.as_ref().is_some_and(|k| k.element == id))
+    }
+
     /// Calculates the number density of absorbing sites in cm^-3 for one concentration unit.
     ///
     /// Returns 0.0 for an unknown unit (the validator rejects those at load time) and 1.0 for the
@@ -428,6 +466,21 @@ impl HostData {
         present: &dyn Fn(&str) -> bool,
     ) -> BTreeMap<String, BTreeMap<String, f64>> {
         let mut split = self.valence_split.clone();
+        // A host with a Fermi model splits the elements its `valence_split` leaves out at the
+        // undoped reference Fermi level and the melt temperature, so a species-bound chromophore
+        // of such an element does not see the whole amount.
+        if let Some(fermi) = &self.fermi {
+            let kt = super::fermi::K_B_EV * fermi.melt_temperature_k;
+            for e in &fermi.elements {
+                if !split.contains_key(&e.element) {
+                    let shares = super::fermi::shares_at(e, fermi.reference_ef_ev, kt);
+                    split.insert(
+                        e.element.clone(),
+                        e.species.iter().cloned().zip(shares).collect(),
+                    );
+                }
+            }
+        }
         for treatment in &self.treatments {
             if !treatments.iter().any(|t| t == &treatment.id) {
                 continue;
@@ -507,6 +560,13 @@ impl HostData {
             if let Some(m) = c.conc_max {
                 best = best.max(m * self.n_site_for_unit(&c.conc_unit) / n_in);
             }
+        }
+        // An element no chromophore bounds (a co-dopant such as Si, or one whose colored species
+        // is empty under `split`) takes the Fermi model's limit.
+        if best <= 0.0
+            && let Some(e) = self.fermi.as_ref().and_then(|f| f.element(id))
+        {
+            best = e.max_ppma * 1e-6 * self.total_atom_density_cm3 / n_in;
         }
         let site_bound = self.cation_site_density_cm3 / n_in;
         if best > 0.0 {
@@ -673,6 +733,21 @@ impl HostData {
             ));
         }
 
+        let host_numbers = [
+            ("density_g_cm3", self.density_g_cm3),
+            ("formula_weight_g_mol", self.formula_weight_g_mol),
+            ("sites_per_fu", self.sites_per_fu),
+            ("cation_site_density_cm3", self.cation_site_density_cm3),
+            ("total_atom_density_cm3", self.total_atom_density_cm3),
+        ];
+        for (name, value) in host_numbers {
+            if !value.is_finite() || value <= 0.0 {
+                return Err(format!(
+                    "Host {host_id}: {name} must be finite and positive, got {value}"
+                ));
+            }
+        }
+
         let mut chromo_ids = BTreeSet::new();
         for chromo in &self.chromophores {
             if !chromo_ids.insert(chromo.id.clone()) {
@@ -750,7 +825,79 @@ impl HostData {
         }
         self.chromophores = chromophores;
 
-        self.validate_treatments()
+        self.validate_labels()?;
+        self.validate_treatments()?;
+        self.validate_fermi()
+    }
+
+    /// The Fermi block is consistent and names only species the chromophores can read.
+    fn validate_fermi(&self) -> Result<(), String> {
+        let Some(fermi) = &self.fermi else {
+            return Ok(());
+        };
+        fermi.validate(&self.id)?;
+        for e in &fermi.elements {
+            if self.element_unit(&e.element).is_none() {
+                return Err(format!(
+                    "{}/fermi/{}: the element needs an input unit (element_units)",
+                    self.id, e.element
+                ));
+            }
+            if let Some(split) = self.valence_split.get(&e.element)
+                && let Some(missing) = split.keys().find(|s| !e.species.contains(s))
+            {
+                return Err(format!(
+                    "{}/fermi/{}: valence split species {missing:?} is not a Fermi species",
+                    self.id, e.element
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Valence and partner labels name species of the host's split, and treatment ids are unique.
+    ///
+    /// A label is checked where its element has a split in the host (an unsplit element gives
+    /// every species the whole amount) and only for chromophores that are not created by a
+    /// treatment or an `intensity` centre, which never read the split.
+    fn validate_labels(&self) -> Result<(), String> {
+        let host_id = &self.id;
+        let mut treatment_ids = BTreeSet::new();
+        for t in &self.treatments {
+            if !treatment_ids.insert(t.id.as_str()) {
+                return Err(format!("Duplicate treatment id {} in host {host_id}", t.id));
+            }
+        }
+        let in_split = |element: &str, species: &str| {
+            self.valence_split
+                .get(element)
+                .is_none_or(|m| m.contains_key(species))
+        };
+        for c in &self.chromophores {
+            if c.conc_unit == "intensity" || self.is_treatment_created(&c.id) {
+                continue;
+            }
+            let labels = c
+                .partners
+                .iter()
+                .map(|p| (species_element(p), p.as_str()))
+                .chain(
+                    c.valence
+                        .as_deref()
+                        .zip(c.elements.first())
+                        .filter(|_| c.elements.len() == 1)
+                        .map(|(v, el)| (el.as_str(), v)),
+                );
+            for (element, species) in labels {
+                if !in_split(element, species) {
+                    return Err(format!(
+                        "{host_id}/{}: label {species:?} is not a species of the {element} valence split",
+                        c.id
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Treatments reference real chromophores and carry complete effects.
@@ -758,6 +905,29 @@ impl HostData {
         let host_id = &self.id;
         for t in &self.treatments {
             for eff in &t.effects {
+                // `fraction` and `max_intensity` are shares, `factor` a non-negative multiplier;
+                // a NaN would pass `clamp` unchanged.
+                let numbers = [
+                    ("fraction", eff.fraction, 1.0),
+                    ("max_intensity", eff.max_intensity, 1.0),
+                    ("factor", eff.factor, f64::MAX),
+                ];
+                for (name, value, upper) in numbers {
+                    if let Some(v) = value
+                        && !(0.0..=upper).contains(&v)
+                    {
+                        return Err(format!(
+                            "Host {host_id}: treatment {} has {name} {v}, outside its finite range from 0",
+                            t.id
+                        ));
+                    }
+                }
+                if eff.bands_nm.iter().any(|b| !b.is_finite()) {
+                    return Err(format!(
+                        "Host {host_id}: treatment {} has a non-finite band centre",
+                        t.id
+                    ));
+                }
                 let known_chromo = |id: &Option<String>| {
                     id.as_ref()
                         .is_some_and(|id| self.chromophores.iter().any(|c| &c.id == id))
@@ -834,6 +1004,10 @@ pub struct TreatmentData {
     /// List of effects produced by this treatment.
     #[serde(default, rename = "effect")]
     pub effects: Vec<TreatmentEffectData>,
+    /// Conditions the treatment sets in the Fermi model (a recipe with growth chemistry uses
+    /// these instead of `effects`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fermi: Option<super::fermi::TreatmentFermi>,
 }
 
 /// A specific effect produced by a treatment.
@@ -938,8 +1112,10 @@ pub struct ChromophoreData {
     pub end_member: Option<String>,
     /// Pairing law for IVCT pairs, selectable per pair in the data: `"clustered_min"` (alias
     /// `"clustered"`): `c_pair = min(c_A, c_B)`, linear in the scarcer partner; `"product"`
-    /// (alias `"random"`): `c_pair = pair_z * c_A * c_B * 1e-6` in `ppm_site`. With a
-    /// `compensator` the compensated partner enters as `max(0, partner - compensator)`.
+    /// (alias `"random"`): `c_pair = pair_z * c_A * c_B * 1e-6` in `ppm_site`;
+    /// `"linear_first_partner"`: `c_pair = c_A`, linear in the first partner, the second being a
+    /// constituent of the host formula that is always present (it is not an input of the recipe).
+    /// With a `compensator` the compensated partner enters as `max(0, partner - compensator)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pairing: Option<String>,
     /// Confidence of pairing law.
@@ -985,7 +1161,27 @@ fn default_confidence() -> String {
     "secondary".to_string()
 }
 
+/// Pairing law of an `ivct_pair` that counts the first partner only (the second is a constituent
+/// of the host formula).
+pub(super) const PAIRING_LINEAR_FIRST_PARTNER: &str = "linear_first_partner";
+
 impl ChromophoreData {
+    /// The elements an `ivct_pair` needs in a recipe: both partners' elements, or the first
+    /// partner's alone under the `"linear_first_partner"` law.
+    #[must_use]
+    pub fn pair_elements(&self) -> Vec<&str> {
+        let take = if self.pairing.as_deref() == Some(PAIRING_LINEAR_FIRST_PARTNER) {
+            1
+        } else {
+            self.partners.len()
+        };
+        self.partners
+            .iter()
+            .take(take)
+            .map(|p| species_element(p))
+            .collect()
+    }
+
     /// Bands the forward model may use: not suspect, with centre, width and peak coefficient.
     pub fn usable_bands(&self) -> impl Iterator<Item = &BandData> {
         let hidden = self.suspect.is_some();
@@ -1030,7 +1226,7 @@ impl ChromophoreData {
                     return Err(format!("{hid}/{cid}: ivct_pair needs exactly two partners"));
                 }
                 match self.pairing.as_deref() {
-                    Some("clustered" | "clustered_min") => {}
+                    Some("clustered" | "clustered_min" | PAIRING_LINEAR_FIRST_PARTNER) => {}
                     Some("random" | "product") => {
                         if !self.pair_z.is_some_and(|z| z.is_finite() && z > 0.0) {
                             return Err(format!(
@@ -1208,9 +1404,9 @@ impl BandData {
             ));
         }
         for (k, w) in &self.pol {
-            if !allowed_pol.contains(&k.as_str()) || !w.is_finite() || *w < 0.0 {
+            if !allowed_pol.contains(&k.as_str()) || !(0.0..=1.0).contains(w) {
                 return Err(format!(
-                    "Band pol key {k:?}={w} in {hid}/{cid} invalid for the {} host",
+                    "Band pol key {k:?}={w} in {hid}/{cid} invalid for the {} host (weights lie in 0 to 1)",
                     host.optical
                 ));
             }
@@ -1603,6 +1799,46 @@ total_atom_density_cm3 = 5.0e22
         }
     }
 
+    /// The five host numbers and the treatment numbers are checked at load, so a bad file is an
+    /// error and never a panic in `clamp` at resolve time.
+    #[test]
+    fn host_numbers_and_treatment_numbers_are_validated() {
+        for bad in [
+            "cation_site_density_cm3 = -1.0e22",
+            "density_g_cm3 = 0.0",
+            "formula_weight_g_mol = nan",
+            "sites_per_fu = inf",
+            "total_atom_density_cm3 = -5.0",
+        ] {
+            let key = bad.split(' ').next().expect("key");
+            let src: String = HOST
+                .lines()
+                .map(|line| if line.starts_with(key) { bad } else { line })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(ChromophoreCatalogue::from_toml(&src).is_err(), "{bad}");
+        }
+        let with_treatment = |effect: &str| {
+            format!(
+                "{HOST}\n[[host.chromophore]]\nid = \"c\"\nkind = \"ion\"\nelements = [\"Cr\"]\nconc_unit = \"ppm_site\"\n\
+                 [[host.chromophore.band]]\ncentre_nm = 500.0\nfwhm_cm1 = 100.0\npeak_coeff = 1.0\npol = {{ o = 1.0, e = 1.0 }}\n\
+                 [[host.treatment]]\nid = \"t\"\nname = \"T\"\nconditions = \"x\"\n\
+                 [[host.treatment.effect]]\ntype = \"remove_centre\"\ncentre_id = \"c\"\n{effect}\n"
+            )
+        };
+        assert!(ChromophoreCatalogue::from_toml(&with_treatment("factor = 0.5")).is_ok());
+        for bad in [
+            "factor = nan",
+            "factor = -0.5",
+            "factor = 1.0\nbands_nm = [nan]",
+        ] {
+            assert!(
+                ChromophoreCatalogue::from_toml(&with_treatment(bad)).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
     #[test]
     fn epsilon_ranges_follow_the_spec() {
         let check = |class: &str, eps: f64| {
@@ -1664,7 +1900,7 @@ total_atom_density_cm3 = 5.0e22
             vec![
                 "corundum/[h•–Fe3+] @450 nm",
                 "corundum/[h•–Fe3+] [10x too strong in Report]",
-                "cubic_zirconia/Cu, V, Ti, Mn, Ni dopants (commercial, unverified) [no band data: commercial dopants, unverified (Report p.12)]",
+                "cubic_zirconia/Cu, V, Ti dopants (commercial, unverified) [no band data: commercial dopants, unverified (Report p.12)]",
                 "diamond/GR1 (neutral vacancy V0) @700 nm",
                 "diamond/GR1 (neutral vacancy V0) [sigma vs alpha inconsistent by 10x]",
                 "garnet_pyralspite/Fe2+-Fe3+ IVCT [IVCT 20-30x below its own epsilon (plan 2.4)]",
@@ -1687,14 +1923,8 @@ total_atom_density_cm3 = 5.0e22
             cat.selectable_elements("chrysoberyl"),
             vec!["Cr", "Fe", "V"]
         );
-        assert!(
-            cat.selectable_elements("diamond")
-                .contains(&"N".to_string())
-        );
-        assert!(
-            cat.selectable_elements("quartz")
-                .contains(&"Al".to_string())
-        );
+        assert!(cat.selectable_elements("diamond").iter().any(|i| i == "N"));
+        assert!(cat.selectable_elements("quartz").iter().any(|i| i == "Al"));
         assert_eq!(
             cat.selectable_elements("nonexistent").len(),
             0,
@@ -1725,6 +1955,128 @@ total_atom_density_cm3 = 5.0e22
             Some("wt_pct_oxide:Cr2O3")
         );
         assert_eq!(cor.element_unit("Fe").as_deref(), Some("ppm_site"));
+    }
+
+    /// Variety and trade names that a host lists next to its built-in materials: custom materials
+    /// of these names find their host, though no built-in material carries the name.
+    const MATERIAL_ALIASES: [&str; 33] = [
+        "Chiastolite",
+        "Viridine",
+        "Heliodor",
+        "Goshenite",
+        "Red Beryl",
+        "Maxixe",
+        "Chrysoberyl",
+        "Andradite Garnet",
+        "Demantoid Garnet",
+        "Topazolite",
+        "Grossular Garnet",
+        "Tsavorite",
+        "Hessonite",
+        "Rhodolite Garnet",
+        "Malaya Garnet",
+        "Smoky Quartz",
+        "Prasiolite",
+        "Rose Quartz",
+        "Titanite",
+        "Sphene",
+        "Imperial Topaz",
+        "Pink Topaz",
+        "Blue Topaz",
+        "Brown Topaz",
+        "Rubellite",
+        "Indicolite",
+        "Verdelite",
+        "Paraiba Tourmaline",
+        "Chrome Tourmaline",
+        "Schorl",
+        "Dravite",
+        "Nano Gem",
+        "Glass-Ceramic",
+    ];
+
+    /// Every name in a host's `materials` is a built-in material or on the alias list, and the
+    /// list holds no built-in and no name that no host uses.
+    #[test]
+    fn host_material_names_are_built_ins_or_listed_aliases() {
+        let built_in: Vec<String> = crate::optics::materials::GemMaterial::built_in()
+            .iter()
+            .map(|m| m.name.to_ascii_lowercase())
+            .collect();
+        let is_built_in = |name: &str| built_in.contains(&name.to_ascii_lowercase());
+        let hosts = &ChromophoreCatalogue::global().hosts;
+        for host in hosts {
+            for name in &host.materials {
+                assert!(
+                    is_built_in(name) || MATERIAL_ALIASES.contains(&name.as_str()),
+                    "{}: {name:?} is neither a built-in material nor a listed alias",
+                    host.id
+                );
+            }
+        }
+        for alias in MATERIAL_ALIASES {
+            assert!(!is_built_in(alias), "{alias:?} is a built-in material");
+            assert!(
+                hosts.iter().any(|h| h.materials.iter().any(|m| m == alias)),
+                "{alias:?} is in no host list"
+            );
+        }
+    }
+
+    /// A valence or partner label must be a species of the split of its element (an unsplit
+    /// element accepts any label), treatment ids are unique and a polarization weight is at
+    /// most 1.
+    #[test]
+    fn labels_treatment_ids_and_weights_are_validated() {
+        const SPLIT: &str = "valence_split = { Fe = { \"Fe2+\" = 0.5, \"Fe3+\" = 0.5 } }\n";
+        const BAND: &str = "[[host.chromophore.band]]\ncentre_nm = 500.0\nfwhm_cm1 = 100.0\npeak_coeff = 1.0\npol = { o = 1.0, e = 1.0 }\n";
+        let ion = |valence: &str| {
+            format!(
+                "{HOST}{SPLIT}[[host.chromophore]]\nid = \"c\"\nkind = \"ion\"\nelements = [\"Fe\"]\nconc_unit = \"ppm_site\"\nvalence = \"{valence}\"\n{BAND}"
+            )
+        };
+        assert!(ChromophoreCatalogue::from_toml(&ion("Fe3+")).is_ok());
+        let err =
+            ChromophoreCatalogue::from_toml(&ion("Fe4+")).expect_err("a label not in the split");
+        assert!(err.contains("Fe4+"), "{err}");
+
+        let pair = |partners: &str| {
+            format!(
+                "{HOST}{SPLIT}[[host.chromophore]]\nid = \"p\"\nkind = \"ivct_pair\"\nelements = [\"Fe\", \"Ti\"]\nconc_unit = \"ppm_site\"\npartners = {partners}\npairing = \"clustered_min\"\n{BAND}"
+            )
+        };
+        // Ti has no split in the host, so its label is free; Fe's must be a key.
+        assert!(ChromophoreCatalogue::from_toml(&pair("[\"Fe2+\", \"Ti4+\"]")).is_ok());
+        assert!(ChromophoreCatalogue::from_toml(&pair("[\"Fe5+\", \"Ti4+\"]")).is_err());
+
+        let with_treatments = |count: usize| {
+            let mut src = ion("Fe3+");
+            for _ in 0..count {
+                src.push_str(
+                    "[[host.treatment]]\nid = \"t\"\nname = \"T\"\nconditions = \"x\"\n[[host.treatment.effect]]\ntype = \"remove_centre\"\ncentre_id = \"c\"\nfactor = 0.5\n",
+                );
+            }
+            src
+        };
+        assert!(ChromophoreCatalogue::from_toml(&with_treatments(1)).is_ok());
+        let err = ChromophoreCatalogue::from_toml(&with_treatments(2))
+            .expect_err("duplicate treatment id");
+        assert!(err.contains("Duplicate treatment id"), "{err}");
+
+        let weight = |e: &str| {
+            format!(
+                "{HOST}[[host.chromophore]]\nid = \"c\"\nkind = \"ion\"\nelements = [\"Cr\"]\nconc_unit = \"ppm_site\"\n[[host.chromophore.band]]\ncentre_nm = 500.0\nfwhm_cm1 = 100.0\npeak_coeff = 1.0\npol = {{ o = 1.0, e = {e} }}\n"
+            )
+        };
+        assert!(ChromophoreCatalogue::from_toml(&weight("1.0")).is_ok());
+        assert!(ChromophoreCatalogue::from_toml(&weight("1.5")).is_err());
+
+        // The shipped data meets all three rules.
+        for host in &ChromophoreCatalogue::global().hosts {
+            for band in host.chromophores.iter().flat_map(|c| &c.bands) {
+                assert!(band.pol.values().all(|w| (0.0..=1.0).contains(w)));
+            }
+        }
     }
 
     #[test]

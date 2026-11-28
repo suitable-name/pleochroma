@@ -14,12 +14,11 @@ categories = ["parser-implementations", "encoding"]
 publish = { workspace = true }
 
 [dependencies]
-# `native.rs`'s on-disk encoding: `serde` for the schema types, `toml` for the text
-# format itself, `sha2` for the paired-`.asc` fingerprint. See `native/mod.rs`'s own
-# module doc comment for why TOML (not `serde_json`) and SHA-256 (not a cheaper
-# non-cryptographic hash) are the right choices. `asc`, `gcs`, and `gem` (this
-# crate's other format modules) still have none of these -- see this file's own
-# crate doc comment on why each format module only pulls in what it needs.
+# The native `.psdd` design file's on-disk encoding (`src/native/`): `serde` for the schema
+# types, `toml` for the text format itself, `sha2` for the SHA-256 of each attachment. See
+# `native/mod.rs`'s own module doc comment for why TOML (not `serde_json`) and SHA-256 (not
+# a cheaper non-cryptographic hash) are the right choices. `asc`, `gcs`, and `gem` (this
+# crate's other format modules) use none of these.
 serde = { workspace = true }
 sha2 = { workspace = true }
 toml = { workspace = true }

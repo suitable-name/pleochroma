@@ -1,7 +1,7 @@
 //! The two side tests of the beam geometry (beam guide §13.2).
 //!
 //! Geometry uses [`side`]: points `On` a plane count as inside, so both pieces of a split share
-//! the cut's vertices bit for bit. Pixel cells use [`cell_side`] and [`cell_contains`], which
+//! the cut's vertices bit for bit. Pixel cells use [`cell_side`] and `cell_contains`, which
 //! follow the half-open rule. The two conventions stay in separate functions so that neither is
 //! used for the other.
 
@@ -47,7 +47,7 @@ pub fn side(n: DVec3, m: f64, p: DVec3, eps: f64) -> Side {
 ///
 /// `Inside` is below the edge by at least `eps`, `On` is within `eps`, `Outside` is above.
 /// For the half-open cell `[lo, hi)` the right or bottom edge `hi` is an upper edge: `On` there
-/// counts as outside the cell (matching the jitter range `[-0.5, 0.5)`). Use [`cell_contains`] for
+/// counts as outside the cell (matching the jitter range `[-0.5, 0.5)`). Use `cell_contains` for
 /// the whole cell test.
 #[must_use]
 pub fn cell_side(coord: f64, edge: f64, eps: f64) -> Side {
@@ -58,6 +58,7 @@ pub fn cell_side(coord: f64, edge: f64, eps: f64) -> Side {
 ///
 /// A coordinate `On` the lower edge `lo` is in the cell, a coordinate `On` the upper edge `hi` is
 /// not, so a point on a boundary shared by two cells belongs to exactly one of them.
+#[cfg(any(test, beam_tests))]
 #[must_use]
 pub fn cell_contains(coord: f64, lo: f64, hi: f64, eps: f64) -> bool {
     coord - lo > -eps && cell_side(coord, hi, eps) == Side::Inside

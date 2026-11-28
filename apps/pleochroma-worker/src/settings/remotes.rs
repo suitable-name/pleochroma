@@ -170,7 +170,7 @@ fn lock() -> std::sync::MutexGuard<'static, ()> {
 /// Every saved coordinator, in the order they were added; empty before the settings load.
 #[must_use]
 pub fn list() -> Vec<RemoteEntry> {
-    base_dir().map(|dir| list_in(&dir)).unwrap_or_default()
+    base_dir().map_or_default(|dir| list_in(&dir))
 }
 
 /// Redeems a monitor or administrator pairing link and saves the coordinator.
@@ -570,7 +570,7 @@ mod tests {
     #[test]
     fn remotes_toml_round_trips() {
         let base = temp_base("roundtrip");
-        assert!(list_in(&base).is_empty());
+        assert_eq!(list_in(&base), [] as [RemoteEntry; 0]);
         let entries = vec![
             entry("garage-server", AccessRole::Admin),
             RemoteEntry {
@@ -603,7 +603,7 @@ mod tests {
         assert_eq!(listed[0].role, AccessRole::Monitor);
 
         std::fs::write(base.join(REMOTES_FILE), "this is [not toml").unwrap();
-        assert!(list_in(&base).is_empty());
+        assert_eq!(list_in(&base), [] as [RemoteEntry; 0]);
         assert!(base.join(format!("{REMOTES_FILE}.broken")).exists());
         std::fs::remove_dir_all(&base).ok();
     }
@@ -715,7 +715,7 @@ mod tests {
         assert!(!update_in(&base, &RemoteId("nobody".to_owned()), |_| {}));
 
         remove_in(&base, &id);
-        assert!(list_in(&base).is_empty());
+        assert_eq!(list_in(&base), [] as [RemoteEntry; 0]);
         assert!(!dir.exists());
         remove_in(&base, &RemoteId("../pki".to_owned()));
         assert!(base.join("pki").exists(), "an unsafe id deletes nothing");
@@ -731,7 +731,7 @@ mod tests {
             err.starts_with("This code is for a phone or viewer"),
             "{err}"
         );
-        assert!(list_in(&base).is_empty());
+        assert_eq!(list_in(&base), [] as [RemoteEntry; 0]);
         assert!(!cert_dir_in(&base, &RemoteId("garage".to_owned())).exists());
         assert!(!base.join(REMOTES_DIR).join(".staging-garage").exists());
         std::fs::remove_dir_all(&base).ok();

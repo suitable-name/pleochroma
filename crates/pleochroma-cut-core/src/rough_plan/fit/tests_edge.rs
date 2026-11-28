@@ -209,8 +209,7 @@ fn degenerate_designs_get_no_fit_and_no_panic() {
             run_fit(&region, single, &settings, 3).is_empty(),
             "degenerate design {id} was fitted"
         );
-        let scores =
-            screen_designs(&region, single, &settings, &mut |_| true).expect("screening completes");
+        let scores = screen_designs(&region, single, &mut |_| true).expect("screening completes");
         assert_eq!(scores.len(), 1);
         assert_eq!(scores[0].0, id);
         assert_eq!(

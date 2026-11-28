@@ -363,7 +363,7 @@ mod tests {
         assert_eq!(listed[0].rate_mps, Some(4.5));
 
         drop(guard);
-        assert!(mine("t-life").is_empty());
+        assert_eq!(mine("t-life"), [] as [ActiveRender; 0]);
     }
 
     #[test]
@@ -397,7 +397,7 @@ mod tests {
         let names: Vec<String> = mine("t-order").into_iter().map(|r| r.device).collect();
         assert_eq!(names, ["t-order-c", "t-order-a"]);
         drop((first, third));
-        assert!(mine("t-order").is_empty());
+        assert_eq!(mine("t-order"), [] as [ActiveRender; 0]);
     }
 
     #[test]
@@ -434,7 +434,7 @@ mod tests {
         for worker in workers {
             worker.join().unwrap();
         }
-        assert!(mine("t-conc").is_empty());
+        assert_eq!(mine("t-conc"), [] as [ActiveRender; 0]);
     }
 
     #[test]
@@ -445,7 +445,7 @@ mod tests {
             panic!("the request failed");
         });
         assert!(result.is_err());
-        assert!(mine("t-panic").is_empty());
+        assert_eq!(mine("t-panic"), [] as [ActiveRender; 0]);
         // The registry still works after the unwind.
         let again = begin(start("t-panic"));
         assert_eq!(mine("t-panic").len(), 1);
@@ -456,7 +456,7 @@ mod tests {
     fn a_guard_may_be_dropped_on_another_thread() {
         let guard = begin(start("t-move"));
         std::thread::spawn(move || drop(guard)).join().unwrap();
-        assert!(mine("t-move").is_empty());
+        assert_eq!(mine("t-move"), [] as [ActiveRender; 0]);
     }
 
     #[test]
@@ -567,7 +567,7 @@ mod tests {
         ];
         mark_device_activity(&mut devices, &renders);
         assert_eq!(devices[0].activity, "Rendering");
-        assert!(devices[1].activity.is_empty());
+        assert_eq!(devices[1].activity, "");
 
         // A job's own activity text is kept.
         let mut busy = vec![DeviceStatus::new("Phone 1", phone, PeerRole::Viewer)];

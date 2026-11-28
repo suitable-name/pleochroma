@@ -134,7 +134,6 @@ fn no_kernel_binds_anything_for_the_tools() {
 
     for kernel in [
         EwKernel::Extend,
-        EwKernel::Scatter,
         EwKernel::ScatterOriented,
         EwKernel::NeeHg,
         EwKernel::Surface,
@@ -150,7 +149,8 @@ fn no_kernel_binds_anything_for_the_tools() {
 
 /// In every generated event-wavefront unit the plane count comes from `scene_plane_count()`:
 /// the one `arrayLength(&planes)` left (outside comments) is the definition itself, which
-/// subtracts the tool records. A second use would count the records as planes.
+/// subtracts the tool records, bounded by the total (`total - min(CT_RECORD_VECS * num_tools,
+/// total)`) so a wrong tool count cannot wrap. A second use would count the records as planes.
 #[test]
 fn every_event_kernel_counts_planes_through_scene_plane_count() {
     for kernel in EwKernel::ALL {
@@ -166,7 +166,7 @@ fn every_event_kernel_counts_planes_through_scene_plane_count() {
             "{kernel:?}: only scene_plane_count() may take the length of the planes binding"
         );
         assert!(
-            code.contains("arrayLength(&planes) - CT_RECORD_VECS * params.num_tools"),
+            code.contains("total - min(CT_RECORD_VECS * params.num_tools, total)"),
             "{kernel:?}: scene_plane_count() must leave the tool records out"
         );
     }

@@ -125,6 +125,19 @@ fn equal_halves_have_no_error() {
 }
 
 #[test]
+fn a_non_finite_sample_reports_the_same_error_in_either_half() {
+    // The bad sample has an odd index (it is in both `total` and `half_b`) or an even one (in
+    // `total` alone); the pixel reports the same error either way.
+    let odd =
+        pixel_error(Vec3::splat(f32::NAN), Vec3::splat(f32::NAN), 8, 4, 1.0).expect("both halves");
+    let even =
+        pixel_error(Vec3::splat(f32::NAN), Vec3::splat(2.0), 8, 4, 1.0).expect("both halves");
+    assert_eq!(odd.0.to_bits(), even.0.to_bits());
+    assert_eq!(odd.1.to_bits(), even.1.to_bits());
+    assert!(odd.0.abs() < f32::EPSILON);
+}
+
+#[test]
 fn a_pixel_with_an_empty_half_has_no_error_value() {
     assert!(pixel_error(Vec3::ONE, Vec3::ZERO, 1, 0, 1.0).is_none());
     assert!(pixel_error(Vec3::ONE, Vec3::ONE, 1, 1, 1.0).is_none());

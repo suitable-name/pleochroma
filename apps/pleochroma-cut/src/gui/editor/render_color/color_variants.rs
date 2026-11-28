@@ -83,7 +83,7 @@ fn face_up_lab(
 /// A stone width as the `f32` the face-up path functions take.
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "a stone width in millimetres is a small value; f32 is the precision the render uses"
+    reason = "a stone width in millimeters is a small value; f32 is the precision the render uses"
 )]
 const fn width_f32(stone_width_mm: f64) -> f32 {
     stone_width_mm as f32
@@ -355,8 +355,7 @@ pub(super) fn setup(
             .map(|row| lch_color::color_family(*row))
             .collect();
         let taken = design_snapshot(&state_name, &ctx_name)
-            .map(|(_, host, _)| taken_labels(&host.name))
-            .unwrap_or_default();
+            .map_or_default(|(_, host, _)| taken_labels(&host.name));
         SharedString::from(suggested_label(&families, &taken))
     });
 

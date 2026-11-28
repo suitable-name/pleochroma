@@ -45,12 +45,19 @@ const HG_PHASE_ULP_BUDGET: u32 = 64;
 /// must not hide behind this headroom.
 const HG_PHASE_NEAR_DEGENERATE_ULP_BUDGET: u32 = 16384;
 
-/// Absolute floor for the phase comparison.
+/// Absolute floor for the phase comparison outside the near-degenerate corner.
+///
+/// The isotropic phase is about 0.08 and the smallest value of the bank is of order 1e-4, so the
+/// floor only exempts values far below anything the bank produces: a wrong constant of a
+/// relative size above the ULP budget fails at every `g`.
+const HG_PHASE_ABS_FLOOR: f32 = 1e-6;
+
+/// Absolute floor for the phase comparison in the near-degenerate corner.
 ///
 /// Near `cos_theta -> 1, g -> 1` the phase spikes as the denominator approaches its clamp, and
 /// the spike value is numerically sensitive; the floor keeps that regime from dominating the ULP
-/// budget. Both accumulators share it because it concerns the compared value, not the budget.
-const HG_PHASE_ABS_FLOOR: f32 = 1e-3;
+/// budget.
+const HG_PHASE_NEAR_DEGENERATE_ABS_FLOOR: f32 = 1e-3;
 
 /// True when `g` and `cos_theta` are both at least 0.9 in absolute value.
 ///
@@ -194,7 +201,7 @@ pub fn run_hg_phase(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<Hg
     let mut near_degenerate = UlpAccumulator::new(
         "henyey_greenstein_phase (near g,cos_theta -> +-1)",
         HG_PHASE_NEAR_DEGENERATE_ULP_BUDGET,
-        HG_PHASE_ABS_FLOOR,
+        HG_PHASE_NEAR_DEGENERATE_ABS_FLOOR,
     );
     for (idx, case) in cases.iter().enumerate() {
         let acc = if is_hg_phase_near_degenerate(case) {

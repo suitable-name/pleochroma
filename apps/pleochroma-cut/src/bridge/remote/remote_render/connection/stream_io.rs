@@ -5,10 +5,10 @@
 use super::super::types::{RemoteStream, RemoteUpdate, StreamEventFrame};
 use pleochroma_net::{
     client::ApplyOutcome,
-    framing::{self, LEN_PREFIX_BYTES, MAX_CONTROL_FRAME_LEN, MAX_FRAME_LEN},
+    framing::{self, MAX_CONTROL_FRAME_LEN, MAX_FRAME_LEN},
     messages::{ErrorMsg, NetError, StreamEvent, error_codes},
 };
-use std::io::Read;
+use std::{cell::RefCell, io::Read};
 
 /// Translates one applied [`StreamEvent`]/[`ApplyOutcome`] pair into the
 /// [`RemoteUpdate`] the GUI actually consumes -- shared by `super::one_shot::run`'s
@@ -115,40 +115,46 @@ fn try_read_one_frame(
     stream: &mut RemoteStream,
     poll_timeout: std::time::Duration,
 ) -> Result<Option<Vec<u8>>, NetError> {
-    stream
-        .sock
-        .set_read_timeout(Some(poll_timeout))
-        .map_err(|e| NetError::Framing(framing::FramingError::Io(e)))?;
+    // Once a byte has arrived, `poll_stream_frame` commits to reading the rest under a
+    // bounded timeout, not `None`: a stall there is a protocol error, not "nothing new yet".
+    poll_stream_frame(
+        stream,
+        MAX_CONTROL_FRAME_LEN,
+        poll_timeout,
+        super::FRAME_REMAINDER_TIMEOUT,
+        |stream, timeout| stream.sock.set_read_timeout(timeout),
+    )
+    .map_err(NetError::Framing)
+}
 
-    let mut len_bytes = [0u8; LEN_PREFIX_BYTES];
-    let n = match stream.read(&mut len_bytes) {
-        Ok(0) => {
-            return Err(NetError::Framing(framing::FramingError::Io(
-                std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "worker closed the connection",
-                ),
-            )));
-        }
-        Ok(n) => n,
-        Err(e)
-            if e.kind() == std::io::ErrorKind::WouldBlock
-                || e.kind() == std::io::ErrorKind::TimedOut =>
-        {
-            return Ok(None);
-        }
-        Err(e) => return Err(NetError::Framing(framing::FramingError::Io(e))),
-    };
+/// [`framing::poll_frame`] on a stream whose read timeout is set through the stream itself:
+/// `set_timeout` receives the stream and the timeout to arm. `framing::poll_frame` takes the
+/// reader and the timeout setter as two separate borrows, so both go through one
+/// [`RefCell`]; they are never active at the same time.
+///
+/// # Errors
+///
+/// As [`framing::poll_frame`].
+pub fn poll_stream_frame<S: Read>(
+    stream: &mut S,
+    max: u32,
+    poll: std::time::Duration,
+    rest: std::time::Duration,
+    mut set_timeout: impl FnMut(&mut S, Option<std::time::Duration>) -> std::io::Result<()>,
+) -> Result<Option<Vec<u8>>, framing::FramingError> {
+    /// The reader half of the shared stream.
+    struct SharedReader<'a, 'b, S>(&'a RefCell<&'b mut S>);
 
-    // At least one byte has arrived -- commit to reading the rest under a bounded
-    // timeout, not `None`: a stall here is a protocol error, not "nothing new yet".
-    stream
-        .sock
-        .set_read_timeout(Some(super::FRAME_REMAINDER_TIMEOUT))
-        .map_err(|e| NetError::Framing(framing::FramingError::Io(e)))?;
-    let payload = framing::read_frame_continuing(stream, &len_bytes[..n], MAX_CONTROL_FRAME_LEN)
-        .map_err(NetError::Framing)?;
-    Ok(Some(payload))
+    impl<S: Read> Read for SharedReader<'_, '_, S> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            (**self.0.borrow_mut()).read(buf)
+        }
+    }
+
+    let shared = RefCell::new(stream);
+    framing::poll_frame(&mut SharedReader(&shared), max, poll, rest, |timeout| {
+        set_timeout(&mut **shared.borrow_mut(), timeout)
+    })
 }
 
 /// The timeout-tolerant equivalent of [`pleochroma_net::messages::read_stream_event`]:

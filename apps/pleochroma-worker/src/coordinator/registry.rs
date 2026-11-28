@@ -116,6 +116,9 @@ pub struct WorkerInfo {
     /// The payload encoding negotiated for this connection: the worker encodes its
     /// `FRAME`s with it (each header still names its own encoding).
     pub payload_encoding: PayloadEncoding,
+    /// Whether the worker runs the same version from another source tree
+    /// ([`pleochroma_net::handshake::source_hashes_differ`] of the two `HELLO`s).
+    pub source_differs: bool,
 }
 
 /// A capacity snapshot over every registered connection (idle, busy or being pinged).

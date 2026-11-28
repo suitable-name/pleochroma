@@ -302,7 +302,7 @@ pub(super) fn draw_dot(
 ) {
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "a dot centre is a pixel coordinate near the image, far inside i32 (the cast saturates)"
+        reason = "a dot center is a pixel coordinate near the image, far inside i32 (the cast saturates)"
     )]
     let (cx, cy) = (centre.0.round() as i32, centre.1.round() as i32);
     for dy in -radius..=radius {

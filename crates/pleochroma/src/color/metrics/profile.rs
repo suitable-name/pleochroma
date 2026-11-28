@@ -185,6 +185,17 @@ fn sample_elevation_sweep<const N: usize>(
     Some((brilliance_curve, extinction_curve, windowing_curve))
 }
 
+/// Whether the profile functions measure `geom`.
+///
+/// `false` for an empty plane set, whose
+/// curves (the tuple-returning profile functions) are the neutral placeholders, a constant
+/// 85 / 5 / 5, not measurements. A filter over those curves must skip such a stone;
+/// [`AxisProfile`](super::AxisProfile) carries the same fact as its `measured` field.
+#[must_use]
+pub const fn profile_is_measured(geom: StoneGeometry<'_>) -> bool {
+    !geom.planes.is_empty()
+}
+
 /// Pitch (camera-elevation) values `0..=89` degrees, ascending -- the per-half grid
 /// [`evaluate_full_axis_profile_at_azimuth`] sweeps at each of the two azimuths it
 /// combines. Excludes `90.0`: pitch `90` (table-up/face-up, the shared point -- see that
@@ -223,8 +234,12 @@ const fn build_tilt_angles_deg() -> [f32; 181] {
 /// doc comment for the full geometry and the pose-to-index formula.
 ///
 /// The shared centre is table-up, not edge-on: edge-on is approached from two distinct
-/// azimuths, so a curve merged there would be discontinuous. Table-up is the one pose that
-/// is azimuth-independent (see the next function's doc), which is what makes sharing it correct.
+/// azimuths, so a curve merged there would be discontinuous. Table-up is the one pose whose
+/// camera position does not depend on the azimuth (see the next function's doc), which makes
+/// sharing it between the two halves of one axis correct. The camera frame still turns with
+/// the yaw there, so the grid of one axis is turned by that axis's azimuth: the shared pole
+/// value of axes 0 and 90 degrees is sampled with one set of grid points, that of axes 45
+/// and 135 degrees with another, and `curve[90]` differs between axes by grid quantisation.
 ///
 /// # Why 1° and not coarser (measured)
 ///
@@ -278,11 +293,12 @@ pub const TILT_ANGLES_DEG: [f32; 181] = build_tilt_angles_deg();
 /// `Camera::new` computes `origin = (d*cos(pitch)*sin(yaw), d*sin(pitch),
 /// d*cos(pitch)*cos(yaw))`. At `pitch == 0°` (edge-on), `origin` depends on `yaw` -- the
 /// two azimuths put the camera in different places. At `pitch == 90°` (table-up),
-/// `origin ≈ (0, d, 0)` for every yaw -- one single pose, and `Camera::new`'s
-/// `world_up` fallback switches exactly at this pole too, keeping `right`/`up` from
-/// spinning with `yaw` there. Table-up is therefore the one pose in this sweep that is
-/// actually azimuth-independent, which is what makes evaluating it once and sharing it
-/// between both halves correct rather than merely convenient (see [`TILT_ANGLES_DEG`]).
+/// `origin ≈ (0, d, 0)` for every yaw -- one single camera position. Exactly at the pole
+/// `Camera::new` takes `right` along the yaw circle's tangent, so `right`/`up` turn with
+/// `yaw` there. Table-up is therefore the one pose in this sweep whose camera position is
+/// azimuth-independent, and the grid and the aperture bundle are symmetric under 180
+/// degrees, which is what makes evaluating it once and sharing it between the two halves of
+/// one axis correct rather than merely convenient (see [`TILT_ANGLES_DEG`]).
 ///
 /// Net cost: `90 + 1 + 90 = 181` raytrace evaluations per axis (the shared table-up
 /// point is evaluated once, not twice).
@@ -374,6 +390,7 @@ pub fn evaluate_full_axis_profile_at_azimuth_finished_threaded(
         &[positive_azimuth_deg],
         max_threads,
     )
+    .axes
     .try_into()
     // An ungated sweep returns one curve set per azimuth; the all-placeholder set keeps
     // this total without a panic path.
@@ -466,7 +483,7 @@ pub fn evaluate_full_axis_profile_at_azimuth_stepped_finished_threaded(
     max_threads: Option<usize>,
     step: &mut dyn FnMut() -> bool,
 ) -> Option<([f32; 181], [f32; 181], [f32; 181])> {
-    let axes = sweep_axes_gated(
+    let sweep = sweep_axes_gated(
         stone,
         material,
         environment,
@@ -474,7 +491,7 @@ pub fn evaluate_full_axis_profile_at_azimuth_stepped_finished_threaded(
         max_threads,
         &mut |_axis| step(),
     )?;
-    let [curves]: [AxisCurves; 1] = axes.try_into().ok()?;
+    let [curves]: [AxisCurves; 1] = sweep.axes.try_into().ok()?;
     Some(curves.into())
 }
 

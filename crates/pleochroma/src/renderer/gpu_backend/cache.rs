@@ -359,7 +359,9 @@ impl<'f, 's, 'a> GpuPathCache<'f, 's, 'a> {
     /// Prepares slab `index` for a pass over `live`: its tiles, their offsets, and the live pixels
     /// of the slab split into those phase B shades and those the path tracer keeps.
     ///
-    /// `None` past the last tile.
+    /// `None` past the last tile ([`Self::slab`] is `None` there too), and when a tile of the slab
+    /// is missing or a tile offset does not fit 32 bits: a caller that found the slab in the plan
+    /// treats that `None` as a failure.
     #[must_use]
     pub fn prepare_slab(&self, index: usize, live: &LiveTiles) -> Option<HostSlab<'f>> {
         let span = self.slab(index)?;
@@ -428,10 +430,15 @@ impl<'f, 's, 'a> GpuPathCache<'f, 's, 'a> {
     /// the slabs before them. The workers stop when `body` returns.
     ///
     /// With every tile up to `last_tile` already planned (every pass after the first), no thread
-    /// starts.
-    pub fn with_prefetch<R>(&self, last_tile: u32, body: impl FnOnce() -> R) -> R {
+    /// starts. Once `cancel` is set, the workers start no further tile and none starts at all.
+    pub fn with_prefetch<R>(
+        &self,
+        last_tile: u32,
+        cancel: &AtomicBool,
+        body: impl FnOnce() -> R,
+    ) -> R {
         let first = self.lock_plan().planned_tiles;
-        if first > last_tile {
+        if first > last_tile || cancel.load(Ordering::Relaxed) {
             return body();
         }
         let workers = std::thread::available_parallelism()
@@ -444,7 +451,7 @@ impl<'f, 's, 'a> GpuPathCache<'f, 's, 'a> {
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 scope.spawn(|| {
-                    while !stop.load(Ordering::Relaxed) {
+                    while !stop.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
                         let tile = next.fetch_add(1, Ordering::Relaxed);
                         if tile > last_tile {
                             break;
@@ -467,7 +474,9 @@ impl<'f, 's, 'a> GpuPathCache<'f, 's, 'a> {
     /// `fired` holds `[virtual pixel, absolute sample index, position index, tuple index]`
     /// entries as the kernel appended them, in GPU arrival order. They are sorted first, so the
     /// result does not depend on that order. Returns `(virtual pixel, sample index, XYZ)` in
-    /// sorted order, computed on all available threads.
+    /// sorted order, computed on all available threads. An entry whose virtual pixel is not a
+    /// pixel of `slab` is a corrupt record and is dropped: the result holds only entries a caller
+    /// may index `slab.pixels` with.
     #[must_use]
     pub fn complete_residuals(
         &self,
@@ -485,24 +494,22 @@ impl<'f, 's, 'a> GpuPathCache<'f, 's, 'a> {
             .map_or(1, std::num::NonZero::get)
             .min(fired.len());
         let per_thread = fired.len().div_ceil(threads);
-        let one = |entry: &[u32; 4]| -> (usize, u32, Vec3) {
+        let one = |entry: &[u32; 4]| -> Option<(usize, u32, Vec3)> {
             let virtual_pixel = entry[0] as usize;
-            let Some(&pixel) = slab.pixels.get(virtual_pixel) else {
-                return (virtual_pixel, entry[1], Vec3::ZERO);
-            };
+            let pixel = *slab.pixels.get(virtual_pixel)?;
             let rot = pixel_rotations(pixel);
             let value = frame.complete_residual(
                 (pixel % width, pixel / width),
                 (entry[1], entry[2] as usize),
                 &rot,
             );
-            (virtual_pixel, entry[1], value)
+            Some((virtual_pixel, entry[1], value))
         };
         let mut results = Vec::with_capacity(fired.len());
         std::thread::scope(|scope| {
             let handles: Vec<_> = fired
                 .chunks(per_thread)
-                .map(|part| scope.spawn(move || part.iter().map(one).collect::<Vec<_>>()))
+                .map(|part| scope.spawn(move || part.iter().filter_map(one).collect::<Vec<_>>()))
                 .collect();
             for handle in handles {
                 match handle.join() {

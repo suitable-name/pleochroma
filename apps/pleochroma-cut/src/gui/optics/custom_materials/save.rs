@@ -146,12 +146,21 @@ pub(super) struct CustomMaterialForm {
 fn stored_physics(db: &Arc<Mutex<Database>>, name: &str) -> ResolvedPhysics {
     db.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get_custom_materials()
-        .unwrap_or_default()
-        .iter()
-        .find(|r| r.name.eq_ignore_ascii_case(name))
-        .map(ResolvedPhysics::from_row)
-        .unwrap_or_default()
+        .get_custom_material(name)
+        .ok()
+        .flatten()
+        .as_ref()
+        .map_or_default(ResolvedPhysics::from_row)
+}
+
+/// The gem data JSON the stored material `name` holds, `None` when it has none or is not stored.
+fn stored_gem_data_json(db: &Arc<Mutex<Database>>, name: &str) -> Option<String> {
+    db.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_custom_material(name)
+        .ok()
+        .flatten()
+        .and_then(|r| r.gem_data_json)
 }
 
 /// The render context's trace selection before an explicit apply overwrote it: the material
@@ -216,10 +225,9 @@ fn resolve_absorption_rgb(db: &Arc<Mutex<Database>>, name: &str, color_idx: i32)
         // back to Clear.
         db.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_custom_materials()
-            .unwrap_or_default()
-            .into_iter()
-            .find(|r| r.name.eq_ignore_ascii_case(name))
+            .get_custom_material(name)
+            .ok()
+            .flatten()
             .map_or([0.0f32, 0.0, 0.0], |r| r.absorption_rgb)
     } else {
         absorption_rgb_for_color_index(color_idx)
@@ -305,13 +313,14 @@ pub(super) fn apply_custom_material_save(
     // A payload the swatch row left alone is stored exactly as it came: re-serialising it could
     // change the last digit of an amount, and saving without a change must not rewrite the
     // material (the physics editor may be hidden, so nobody asked for a change).
-    let color_json = mode.as_ref().map(|m| {
-        if parsed.as_ref() == Some(m) {
-            input_json.to_string()
-        } else {
-            m.to_json()
-        }
-    });
+    let color_json =
+        match mode.as_ref() {
+            None => None,
+            Some(m) if parsed.as_ref() == Some(m) => Some(input_json.to_string()),
+            Some(m) => Some(m.try_to_json().ok_or_else(|| {
+                "The color recipe holds a number that cannot be stored.".to_string()
+            })?),
+        };
     let color_recipe_opt = color_json.as_deref();
     let is_physics = mode.as_ref().is_some_and(ColorMode::is_physics);
     // The glow of the recipe (empty for fantasy or a recipe without emitters), resolved from the
@@ -383,7 +392,19 @@ pub(super) fn apply_custom_material_save(
         .map(|p| (p.per_axis_text(), p.families_text(), p.structure_text()));
     // The entered gem data, checked before anything is written: a Mohs figure off the scale or a
     // care note over its limit refuses the whole save.
-    let gem_data_text = gem_data.as_ref().map(GemDataForm::to_json).transpose()?;
+    let gem_data_text = gem_data
+        .as_ref()
+        .map(|form| {
+            // A name with no stored table of its own takes the unread keys of the material the
+            // dialog was filled from (a save under a new name); an empty dialog has no origin.
+            let stored = stored_gem_data_json(db, &trimmed).or_else(|| {
+                (!form.origin.is_empty())
+                    .then(|| stored_gem_data_json(db, &form.origin))
+                    .flatten()
+            });
+            form.to_json(stored.as_deref())
+        })
+        .transpose()?;
     let save_result = save_gem_material_fields(
         &db.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
         &new_mat,
@@ -595,20 +616,13 @@ pub(super) fn apply_custom_material_delete(
     let delete_result = db
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .delete_custom_material(name);
+        .delete_custom_material_with_zoning(name);
     if let Err(e) = delete_result {
         return Err(format!("Could not delete '{name}': {e}"));
     }
-    // The material's zones go with it (a later material of the same name must not
-    // inherit them). A failure here leaves a stale row that the startup prune removes.
+    // The material's zones went with it, in the same transaction (a later material of the same
+    // name must not inherit them).
     {
-        let removed = crate::gui::rough_colour::store::delete_material_zoning(
-            &db.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
-            name,
-        );
-        if let Err(e) = removed {
-            tracing::warn!("Rough colour: the zones of '{name}' were not removed: {e:#}");
-        }
         // Its color pattern (and zones) go with it, for the same reason.
         let pattern_removed = crate::gui::color_pattern::remove_pattern(
             &db.lock().unwrap_or_else(std::sync::PoisonError::into_inner),

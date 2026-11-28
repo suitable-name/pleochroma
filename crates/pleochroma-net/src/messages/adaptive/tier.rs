@@ -1,7 +1,7 @@
 //! The bandwidth tier ladder, the 50% rule that maps an estimate onto it, and the
 //! hysteresis that keeps a link hovering at a boundary from flipping the tier every frame.
 
-use super::bandwidth::{BandwidthConfig, BandwidthEstimator};
+use super::bandwidth::BandwidthEstimator;
 use std::time::Duration;
 
 pub use crate::messages::encoding_matrix::TIERS_MBPS;
@@ -169,15 +169,6 @@ pub struct LinkAdapter {
 }
 
 impl LinkAdapter {
-    /// An adapter with the given smoothing and hysteresis.
-    #[must_use]
-    pub fn new(config: BandwidthConfig, hysteresis: f64) -> Self {
-        Self {
-            estimator: BandwidthEstimator::new(config),
-            selector: TierSelector::new(hysteresis),
-        }
-    }
-
     /// Feeds one measured blocking write (bytes written, how long it took) and returns the
     /// tier to use for the next frame. See [`BandwidthEstimator::record`].
     pub fn observe(&mut self, bytes: usize, elapsed: Duration) -> BandwidthTier {

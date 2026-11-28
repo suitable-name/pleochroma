@@ -4,16 +4,13 @@
 //! masts, because most catalogued designs have no `.asc` file and so no recorded masts.
 
 use pleochroma::geometry::{
-    meet_solver::{
-        MeetConstraint, apply_ratio_anchors, meet_tier_inputs_from_asc, solve_meet_points,
-        solve_meet_points_verified,
-    },
+    meet_solver::{MeetConstraint, apply_ratio_anchors, meet_tier_inputs_from_asc},
     stone_metrics::ExternalProportions,
 };
 use pleochroma_formats::asc;
 
 use crate::{
-    scoring::{classify_named_resolution, score_solved_tiers},
+    scoring::{classify_named_resolution, score_solved_tiers, solve_plain, solve_verified},
     types::{AscRow, ConstraintKind, DesignResult},
 };
 
@@ -31,7 +28,7 @@ pub fn solve_one_ratio_anchored(row: &AscRow) -> DesignResult {
     solve_one_ratio_anchored_impl(row, false)
 }
 
-/// Report D: [`solve_one_ratio_anchored`] solved via [`solve_meet_points_verified`].
+/// Report D: [`solve_one_ratio_anchored`] solved via `solve_meet_points_verified`.
 ///
 /// The ratio-derived crown and pavilion anchors are *adjustable*, so the search calibrates them
 /// against the printed figures, and the printed proportions are the repair targets. Anchoring and
@@ -112,7 +109,7 @@ fn solve_one_ratio_anchored_impl(row: &AscRow, verified: bool) -> DesignResult {
 
     let named_resolution = classify_named_resolution(&tiers, &original_named_names);
 
-    let solved = if verified {
+    let (solved, facts) = if verified {
         let targets = ExternalProportions {
             vol_w3: row.volume,
             lw: row.lw_ratio,
@@ -129,20 +126,20 @@ fn solve_one_ratio_anchored_impl(row: &AscRow, verified: bool) -> DesignResult {
                 ratio_anchored[i] && blocks[i] != pleochroma::geometry::meet_solver::Block::Girdle
             })
             .collect();
-        let (solved, report) =
-            solve_meet_points_verified(schedule.gear_teeth_abs(), &tiers, &targets, &adjustable);
+        let (solved, facts, report) =
+            solve_verified(schedule.gear_teeth_abs(), &tiers, &targets, &adjustable);
         out.verify = Some(report);
-        solved
+        (solved, facts)
     } else {
-        solve_meet_points(schedule.gear_teeth_abs(), &tiers)
+        solve_plain(schedule.gear_teeth_abs(), &tiers)
     };
-    if solved.len() != schedule.tiers.len() {
-        return out;
-    }
+    // The solver returns one entry per tier, in input order.
+    debug_assert_eq!(solved.len(), schedule.tiers.len());
+    debug_assert_eq!(facts.len(), solved.len());
 
     score_solved_tiers(
         &schedule,
-        &solved,
+        (solved.as_slice(), facts.as_slice()),
         &original_kinds,
         &named_resolution,
         |i| {

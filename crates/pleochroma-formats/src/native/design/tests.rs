@@ -1,7 +1,7 @@
 use super::*;
 use crate::native::{
     ConcaveTierTable, MaterialTable, MeetPickFacetTable, NativeMeetConstraint, NativePreformShape,
-    PreformTable, TierTable,
+    NativeTierTarget, PreformTable, TierTable,
 };
 use std::path::Path;
 
@@ -120,21 +120,32 @@ fn unknown_keys_survive_at_every_level() {
     assert_eq!(to_string(&parsed).expect("serializes"), text);
 }
 
+/// The text of a document the writer refuses, as the reader would meet it.
+fn raw_text(file: &DesignFile) -> String {
+    toml::to_string_pretty(file).expect("raw serialization")
+}
+
 #[test]
 fn a_tier_without_geometry_or_with_a_repeated_id_is_refused() {
     let mut file = sample();
     file.tiers[0].indices = None;
-    let text = to_string(&file).expect("serializes");
     assert!(matches!(
-        parse(&text),
+        to_string(&file),
+        Err(DesignFileError::TierMissingGeometry { index: 0 })
+    ));
+    assert!(matches!(
+        parse(&raw_text(&file)),
         Err(DesignFileError::TierMissingGeometry { index: 0 })
     ));
 
     let mut file = sample();
     file.tiers[1].tier_id = Some(0);
-    let text = to_string(&file).expect("serializes");
     assert!(matches!(
-        parse(&text),
+        to_string(&file),
+        Err(DesignFileError::DuplicateTierId(0))
+    ));
+    assert!(matches!(
+        parse(&raw_text(&file)),
         Err(DesignFileError::DuplicateTierId(0))
     ));
 }
@@ -143,14 +154,166 @@ fn a_tier_without_geometry_or_with_a_repeated_id_is_refused() {
 fn an_absurd_gear_is_refused() {
     let mut file = sample();
     file.schedule.gear_teeth = 100_000;
-    let text = to_string(&file).expect("serializes");
     assert!(matches!(
-        parse(&text),
+        to_string(&file),
         Err(DesignFileError::InvalidField {
             field: "schedule.gear_teeth",
             ..
         })
     ));
+    assert!(matches!(
+        parse(&raw_text(&file)),
+        Err(DesignFileError::InvalidField {
+            field: "schedule.gear_teeth",
+            ..
+        })
+    ));
+}
+
+/// The field the writer and the reader both name for `file`, or `None` when either accepts.
+fn refused_field(file: &DesignFile) -> Option<&'static str> {
+    let written = match to_string(file) {
+        Err(DesignFileError::InvalidField { field, .. }) => Some(field),
+        _ => None,
+    };
+    let read = match parse(&raw_text(file)) {
+        Err(DesignFileError::InvalidField { field, .. }) => Some(field),
+        _ => None,
+    };
+    assert_eq!(written, read, "the writer and the reader disagree");
+    written
+}
+
+#[test]
+fn numbers_that_are_not_finite_or_out_of_range_are_refused_by_writer_and_reader() {
+    type Mutation = fn(&mut DesignFile);
+    let cases: &[(&str, Mutation)] = &[
+        ("schedule.refractive_index", |f| {
+            f.schedule.refractive_index = f64::NAN;
+        }),
+        ("schedule.refractive_index", |f| {
+            f.schedule.refractive_index = 1.0;
+        }),
+        ("schedule.refractive_index", |f| {
+            f.schedule.refractive_index = f64::INFINITY;
+        }),
+        ("schedule.gear_reference_angle", |f| {
+            f.schedule.gear_reference_angle = f64::INFINITY;
+        }),
+        ("schedule.symmetry_order", |f| f.schedule.symmetry_order = 0),
+        ("schedule.symmetry_order", |f| {
+            f.schedule.symmetry_order = 721;
+        }),
+        ("schedule.symmetry_order", |f| {
+            f.schedule.symmetry_order = 4_000_000_000;
+        }),
+        ("girdle_diameter_mm", |f| {
+            f.girdle_diameter_mm = Some(f64::NAN);
+        }),
+        ("preform.depth", |f| f.preform.depth = f64::NAN),
+        ("preform.half_width", |f| {
+            f.preform.half_width = f64::INFINITY;
+        }),
+        ("preform.y_offset", |f| f.preform.y_offset = f64::NAN),
+        ("tiers.angle_deg", |f| {
+            f.tiers[1].angle_deg = Some(f64::NAN);
+        }),
+        ("tiers.indices", |f| {
+            f.tiers[0].indices = Some(vec![0.0, f64::INFINITY]);
+        }),
+        ("tiers.detached", |f| f.tiers[0].detached = vec![f64::NAN]),
+        ("tiers.frosted_facets", |f| {
+            f.tiers[0].frosted_facets = vec![f64::NAN];
+        }),
+        ("tiers.cheater_offset_deg", |f| {
+            f.tiers[0].cheater_offset_deg = Some(f64::INFINITY);
+        }),
+        ("tiers.constraint", |f| {
+            f.tiers[0].constraint = NativeMeetConstraint::ScaleReference { mast: f64::NAN };
+        }),
+        ("tiers.target", |f| {
+            f.tiers[0].target = Some(NativeTierTarget::DepthMm { mm: f64::INFINITY });
+        }),
+        ("preform.shape", |f| {
+            f.preform.shape = NativePreformShape::Cylinder { sides: 100_000 };
+        }),
+        ("preform.shape", |f| {
+            f.preform.shape = NativePreformShape::Planes {
+                planes: vec![[1.0, 0.0, 0.0, f64::NAN]],
+                source: String::new(),
+            };
+            f.version = f.needed_version();
+        }),
+    ];
+    for (index, (field, damage)) in cases.iter().enumerate() {
+        let mut file = sample();
+        damage(&mut file);
+        assert_eq!(refused_field(&file), Some(*field), "case {index}");
+    }
+    // The values at the edge of the ranges are fine.
+    let mut file = sample();
+    file.schedule.symmetry_order = 720;
+    file.schedule.refractive_index = 1.000_001;
+    file.preform.shape = NativePreformShape::Cylinder { sides: 720 };
+    assert_eq!(refused_field(&file), None);
+    let text = to_string(&file).expect("serializes");
+    assert_eq!(parse(&text).expect("parses own output"), file);
+}
+
+#[test]
+fn a_non_finite_concave_number_is_refused() {
+    let mut tier = concave_tier("P8");
+    tier.tool_azimuth_deg = f64::NAN;
+    let file = sample().with_concave_tiers(vec![tier]);
+    assert_eq!(refused_field(&file), Some("concave_tiers.tool_azimuth_deg"));
+}
+
+#[test]
+fn the_writer_refuses_a_version_below_what_the_content_needs() {
+    // A meet pick added after construction: the version stayed 1, and an older build would
+    // open the file and show a different stone.
+    let mut file = sample();
+    file.tiers[1] = file.tiers[1].clone().with_meet_pick(vec![
+        MeetPickFacetTable { tier: 0, at: 0.0 },
+        MeetPickFacetTable { tier: 0, at: 24.0 },
+        MeetPickFacetTable { tier: 1, at: 12.0 },
+    ]);
+    assert_eq!(file.version, DESIGN_VERSION);
+    assert!(matches!(
+        to_string(&file),
+        Err(DesignFileError::InvalidField {
+            field: "version",
+            ..
+        })
+    ));
+    file.version = file.needed_version();
+    assert!(to_string(&file).is_ok());
+
+    // A version no reader of this build accepts.
+    file.version = DESIGN_VERSION_MEET_PICKS + 1;
+    assert!(matches!(
+        to_string(&file),
+        Err(DesignFileError::InvalidField {
+            field: "version",
+            ..
+        })
+    ));
+    // A version above what the content needs is allowed, as a reader accepts it.
+    let mut high = sample();
+    high.version = DESIGN_VERSION_MEET_PICKS;
+    let text = to_string(&high).expect("serializes");
+    assert_eq!(
+        parse(&text).expect("parses").version,
+        DESIGN_VERSION_MEET_PICKS
+    );
+}
+
+#[test]
+fn a_cylinder_preform_round_trips_with_its_side_count() {
+    let mut file = sample();
+    file.preform.shape = NativePreformShape::Cylinder { sides: 96 };
+    let text = to_string(&file).expect("serializes");
+    assert_eq!(parse(&text).expect("parses own output"), file);
 }
 
 #[test]
@@ -253,27 +416,55 @@ fn design_file_with_concave_tiers_serialises_as_version_2_and_round_trips() {
     let file = sample().with_concave_tiers(vec![concave_tier("P8"), concave_tier("C9")]);
     let text = to_string(&file).expect("serializes");
     assert!(text.starts_with("format = \"pleochroma-design\"\nversion = 2\n"));
-    assert!(text.contains("concave_frame = \"v0\""));
+    assert!(text.contains("concave_frame = \"v1\""));
     let parsed = parse(&text).expect("parses own output");
     assert_eq!(parsed, file);
     assert_eq!(parsed.version, DESIGN_VERSION_CONCAVE);
+    assert_eq!(parsed.concave_frame, CONCAVE_FRAME_V1);
+    assert_eq!(to_string(&parsed).expect("serializes"), text);
+}
+
+#[test]
+fn a_v0_frame_is_read_and_written_back_as_v0() {
+    let file = sample().with_concave_tiers_in(CONCAVE_FRAME_V0, vec![concave_tier("P8")]);
+    assert_eq!(file.concave_frame, CONCAVE_FRAME_V0);
+    let text = to_string(&file).expect("serializes");
+    assert!(text.contains("concave_frame = \"v0\""));
+    let parsed = parse(&text).expect("a v0 file is read");
+    assert_eq!(parsed, file);
     assert_eq!(parsed.concave_frame, CONCAVE_FRAME_V0);
     assert_eq!(to_string(&parsed).expect("serializes"), text);
+    assert_eq!(
+        sample()
+            .with_concave_tiers_in(CONCAVE_FRAME_V1, vec![concave_tier("P8")])
+            .concave_frame,
+        CONCAVE_FRAME_V1
+    );
+    let planar = file.with_concave_tiers_in(CONCAVE_FRAME_V0, Vec::new());
+    assert_eq!(planar.concave_frame, "");
 }
 
 #[test]
 fn design_file_with_unknown_concave_frame_is_refused() {
     let file = sample().with_concave_tiers(vec![concave_tier("P8")]);
     let text = to_string(&file).expect("serializes");
-    let other = text.replacen("concave_frame = \"v0\"", "concave_frame = \"v9\"", 1);
+    let other = text.replacen("concave_frame = \"v1\"", "concave_frame = \"v9\"", 1);
     assert!(matches!(
         parse(&other),
         Err(DesignFileError::UnsupportedConcaveFrame { frame }) if frame == "v9"
     ));
-    let missing = text.replacen("concave_frame = \"v0\"\n", "", 1);
+    let missing = text.replacen("concave_frame = \"v1\"\n", "", 1);
     assert!(matches!(
         parse(&missing),
         Err(DesignFileError::UnsupportedConcaveFrame { frame }) if frame.is_empty()
+    ));
+    let refused = parse(&other).expect_err("v9 is refused").to_string();
+    assert!(refused.contains("'v0'") && refused.contains("'v1'"));
+    let mut bad = sample().with_concave_tiers(vec![concave_tier("P8")]);
+    bad.concave_frame = "v2".to_string();
+    assert!(matches!(
+        to_string(&bad),
+        Err(DesignFileError::UnsupportedConcaveFrame { .. })
     ));
 }
 
@@ -314,7 +505,7 @@ fn relations_and_concave_tiers_share_version_3() {
     assert_eq!(file.version, DESIGN_VERSION_RELATIONS);
     let text = to_string(&file).expect("serializes");
     assert!(text.starts_with("format = \"pleochroma-design\"\nversion = 3\n"));
-    assert!(text.contains("concave_frame = \"v0\""));
+    assert!(text.contains("concave_frame = \"v1\""));
     assert_eq!(parse(&text).expect("parses own output"), file);
 
     // Dropping the concave tiers keeps the relations' version; dropping the relations
@@ -417,7 +608,7 @@ fn a_meet_pick_makes_the_file_version_5_and_round_trips() {
     assert_eq!(text.matches("[[tiers.meet_pick]]").count(), 3, "{text}");
     let parsed = parse(&text).expect("parses own output");
     assert_eq!(parsed, file);
-    assert!(parsed.tiers[0].meet_pick.is_empty());
+    assert_eq!(parsed.tiers[0].meet_pick, [] as [MeetPickFacetTable; 0]);
     assert_eq!(parsed.tiers[1].meet_pick.len(), 3);
     assert_eq!(to_string(&parsed).expect("serializes"), text);
 }
@@ -491,9 +682,12 @@ fn concave_tier_without_a_tool_code_is_refused_not_defaulted() {
     let mut tier = concave_tier("P8");
     tier.tool = String::new();
     let file = sample().with_concave_tiers(vec![tier]);
-    let text = to_string(&file).expect("serializes");
     assert!(matches!(
-        parse(&text),
+        to_string(&file),
+        Err(DesignFileError::ConcaveTierMissingGeometry { index: 0 })
+    ));
+    assert!(matches!(
+        parse(&raw_text(&file)),
         Err(DesignFileError::ConcaveTierMissingGeometry { index: 0 })
     ));
 }

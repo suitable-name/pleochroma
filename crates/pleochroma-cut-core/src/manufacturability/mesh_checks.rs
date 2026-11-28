@@ -1,31 +1,22 @@
 //! [`check_manufacturability`], the orchestrator, plus checks 1 and 2 (the
 //! two that need a real solved mesh): [`check_vanishing_facets`] and
 //! [`check_undersized_facets`], and the plane-boundary/area machinery they
-//! share. See the parent module's doc comment for why these run off an
-//! already-solved design rather than forcing a second solve.
+//! share. Check 6 (the concave tools) is in [`super::concave_checks`]. See the parent
+//! module's doc comment for why these run off an already-solved design rather than forcing
+//! a second solve.
 
 use super::{
-    tool_cull::{Bound, Plane, boxes_separated, needed_planes, outside_stone},
+    concave_checks::{FlatStone, check_concave_tools, check_concave_tools_with_flat},
     warning::ManufacturabilityWarning,
 };
 use crate::design::Design;
 use glam::DVec3;
 use pleochroma::geometry::{
+    cuts::normals_coincide,
     meet_solver::{SolveStrategy, SolvedTier},
-    stone_metrics::{
-        SolidMesh, SolidMetrics, SolidStatus, TOOL_SEGMENTS, ToolBounds, build_solid_mesh,
-        build_solid_mesh_geom, measure_solid, measure_solid_with_vertices, mesh_volume,
-        tessellate_tool, tool_bounds,
-    },
-    tool::ToolPrimitive,
+    stone_metrics::{SolidMesh, SolidMetrics, SolidStatus},
 };
-use std::{
-    collections::BTreeMap,
-    sync::{Mutex, PoisonError},
-};
-
-#[cfg(test)]
-mod reference_tests;
+use std::collections::BTreeMap;
 
 /// Default minimum facet area for [`check_undersized_facets`].
 ///
@@ -37,9 +28,15 @@ mod reference_tests;
 /// **A reasoned default, not a corpus-measured one**: `1e-4` is `(1%)^2`, i.e. it
 /// flags a facet whose *linear* extent is below roughly 1% of the stone's own
 /// width -- smaller than that and a standard faceting lap has no real margin to
-/// polish the facet flat without rounding its edges into its neighbors. Exposed
-/// as a parameter so a caller who disagrees can override it.
+/// polish the facet flat without rounding its edges into its neighbors. A facet that is
+/// long but narrow is judged by its width as well: see [`check_undersized_facets`].
+/// Exposed as a parameter so a caller who disagrees can override it.
 pub const DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2: f64 = 1e-4;
+
+/// A facet narrower than this multiple of the minimum linear size (the square root of the
+/// area threshold) is undersized however long it is. Half: a facet half as wide as the
+/// smallest acceptable square cannot be polished flat either.
+const NARROW_FACET_WIDTH_FACTOR: f64 = 0.5;
 
 /// Runs every check over `design`'s current authored state. The concave-tool check
 /// ([`check_concave_tools`]) runs only when the design has concave tiers.
@@ -67,18 +64,30 @@ pub fn check_manufacturability(
     min_facet_area_fraction_of_w2: f64,
 ) -> Vec<ManufacturabilityWarning> {
     let planes = design.planes_from_solved(solved);
-    let mesh = match build_solid_mesh(&planes) {
-        SolidStatus::Closed(mesh) => Some(mesh),
-        _ => None,
+    // One arrangement walk gives the mesh, the metrics and the vertices: the flat checks read
+    // the first two, and the concave check the flat stone as it is.
+    let flat = FlatStone::of(&planes);
+    let mut warnings = {
+        let mesh = match &flat.status {
+            SolidStatus::Closed(mesh) => Some(mesh),
+            _ => None,
+        };
+        let metrics = mesh.and_then(|_| flat.measured.as_ref().map(|(metrics, _)| metrics));
+        check_manufacturability_flat_with_geometry(
+            design,
+            solved,
+            mesh,
+            metrics,
+            min_facet_area_fraction_of_w2,
+        )
     };
-    let metrics = mesh.as_ref().and_then(|_| measure_solid(&planes));
-    check_manufacturability_with_geometry(
+    warnings.extend(check_concave_tools_with_flat(
         design,
         solved,
-        mesh.as_ref(),
-        metrics.as_ref(),
         min_facet_area_fraction_of_w2,
-    )
+        Some(flat),
+    ));
+    warnings
 }
 
 /// [`check_manufacturability`] for a caller that already built the geometry of `solved`.
@@ -88,13 +97,48 @@ pub fn check_manufacturability(
 /// read when `mesh` is `Some`).
 ///
 /// Lets a caller that already holds both, such as the optimiser, skip rebuilding them.
-/// The warnings are the same as [`check_manufacturability`]'s.
+/// The warnings are the same as [`check_manufacturability`]'s. A caller that does not read the
+/// concave-tool warnings uses [`check_manufacturability_flat_with_geometry`], which leaves the
+/// costliest check out.
 ///
 /// # Panics
 ///
 /// Same alignment contract as [`check_manufacturability`].
 #[must_use]
 pub fn check_manufacturability_with_geometry(
+    design: &Design,
+    solved: &[SolvedTier],
+    mesh: Option<&SolidMesh>,
+    metrics: Option<&SolidMetrics>,
+    min_facet_area_fraction_of_w2: f64,
+) -> Vec<ManufacturabilityWarning> {
+    let mut warnings = check_manufacturability_flat_with_geometry(
+        design,
+        solved,
+        mesh,
+        metrics,
+        min_facet_area_fraction_of_w2,
+    );
+    warnings.extend(check_concave_tools(
+        design,
+        solved,
+        min_facet_area_fraction_of_w2,
+    ));
+    warnings
+}
+
+/// [`check_manufacturability_with_geometry`] without the concave-tool check: checks 1 to 5
+/// only, in the same order and with the same warnings.
+///
+/// Check 6 builds many plane-arrangement meshes and fills a small shared cache, which a caller
+/// that never reads its warnings (the optimizer judges candidates by the flat checks) should
+/// not pay for per candidate.
+///
+/// # Panics
+///
+/// Same alignment contract as [`check_manufacturability`].
+#[must_use]
+pub fn check_manufacturability_flat_with_geometry(
     design: &Design,
     solved: &[SolvedTier],
     mesh: Option<&SolidMesh>,
@@ -114,6 +158,7 @@ pub fn check_manufacturability_with_geometry(
 
         warnings.extend(check_vanishing_facets(
             design,
+            solved,
             preform_len,
             &boundaries,
             &ring_by_index,
@@ -132,12 +177,6 @@ pub fn check_manufacturability_with_geometry(
         }
     }
 
-    warnings.extend(check_concave_tools(
-        design,
-        solved,
-        min_facet_area_fraction_of_w2,
-    ));
-
     warnings
 }
 
@@ -153,7 +192,7 @@ pub fn check_manufacturability_with_geometry(
 /// `indices.len().max(1)` planes. Dedup only drops an element based on earlier ones, so one
 /// pass over the schedule gives every prefix count
 /// ([`StandardGemCuts::asc_tier_plane_boundaries`], which shares the dedup rule). The pass
-/// uses reference angle `0.0`.
+/// uses the schedule's own gear reference angle, as the production plane builder does.
 ///
 /// `pub`, not re-exported crate-wide, since this `mesh_checks` module is itself private:
 /// [`crate::design::Design::tier_for_plane_index`] reaches it through the `pub(crate)`
@@ -161,7 +200,38 @@ pub fn check_manufacturability_with_geometry(
 ///
 /// [`StandardGemCuts::asc_tier_plane_boundaries`]: pleochroma::geometry::cuts::StandardGemCuts::asc_tier_plane_boundaries
 pub fn facet_plane_boundaries(schedule: &pleochroma_formats::asc::AscSchedule) -> Vec<usize> {
-    pleochroma::geometry::cuts::StandardGemCuts::asc_tier_plane_boundaries(schedule, 0.0)
+    pleochroma::geometry::cuts::StandardGemCuts::asc_tier_plane_boundaries(
+        schedule,
+        schedule.gear_reference_angle,
+    )
+}
+
+/// How close two plane offsets must be, as a fraction of the largest offset, for the mesh
+/// builder to take planes with the same normal as one face (its own `EPS_FACE`).
+const COINCIDENT_OFFSET_FRACTION: f64 = 2e-5;
+
+/// Whether plane `index` of `planes` lies on the same face as a plane that owns a ring of the
+/// mesh (`ring_by_index`).
+///
+/// The mesh builder keeps one of two planes with the same normal and offset and files the face
+/// under that plane's index, so the other has no ring although its facet is on the surface.
+/// The rule is the builder's: normals that coincide and offsets within its face tolerance.
+fn shares_a_ring_with_a_coincident_plane(
+    planes: &[(DVec3, f64)],
+    index: usize,
+    ring_by_index: &BTreeMap<usize, &Vec<DVec3>>,
+) -> bool {
+    let Some(&(normal, offset)) = planes.get(index) else {
+        return false;
+    };
+    let tolerance =
+        COINCIDENT_OFFSET_FRACTION * planes.iter().map(|p| p.1.abs()).fold(0.0, f64::max);
+    planes.iter().enumerate().any(|(other, &(n, m))| {
+        other != index
+            && ring_by_index.contains_key(&other)
+            && normals_coincide(normal, n)
+            && (offset - m).abs() <= tolerance
+    })
 }
 
 /// Check 1: a facet plane this tier describes never reaches the solid's surface --
@@ -171,7 +241,13 @@ pub fn facet_plane_boundaries(schedule: &pleochroma_formats::asc::AscSchedule) -
 /// tier's own slice of [`Design::planes`]'s combined list; `ring_by_index` (keyed
 /// by that same combined-list index) is present for exactly the planes
 /// `SolidMesh::rings` kept -- so a plane index in a tier's range absent from
-/// `ring_by_index` is exactly a vanished facet.
+/// `ring_by_index` is a vanished facet, unless another plane on the same face owns the
+/// ring (a facet that coincides with a face of the rough, or with another facet, is on the
+/// surface; the mesh files its ring under the other plane's index).
+///
+/// A plane that does not reach the surface may have been cut away by a later tier, lies
+/// outside the rough, or had its material removed by an earlier tier: the check does not
+/// tell these apart.
 ///
 /// A tier whose own facet-plane count falls short of its authored
 /// `indices.len().max(1)` had one of its planes deduplicated against an earlier
@@ -181,17 +257,29 @@ pub fn facet_plane_boundaries(schedule: &pleochroma_formats::asc::AscSchedule) -
 /// the exact index value is not necessarily reliable in that rare case.
 fn check_vanishing_facets(
     design: &Design,
+    solved: &[SolvedTier],
     preform_len: usize,
     boundaries: &[usize],
     ring_by_index: &BTreeMap<usize, &Vec<glam::DVec3>>,
 ) -> Vec<ManufacturabilityWarning> {
     let mut warnings = Vec::new();
+    // The combined plane list is only needed to look for a coincident plane, so it is built
+    // when a plane without a ring first turns up.
+    let planes = std::cell::OnceCell::new();
+    let reaches_surface = |index: usize| {
+        ring_by_index.contains_key(&index)
+            || shares_a_ring_with_a_coincident_plane(
+                planes.get_or_init(|| design.planes_from_solved(solved)),
+                index,
+                ring_by_index,
+            )
+    };
     let mut prev = 0usize;
     for (tier_index, tier) in design.tiers.iter().enumerate() {
         let end = boundaries[tier_index];
         let total = end - prev;
         let vanished = (preform_len + prev..preform_len + end)
-            .filter(|i| !ring_by_index.contains_key(i))
+            .filter(|&i| !reaches_surface(i))
             .count();
         if vanished > 0 {
             warnings.push(ManufacturabilityWarning::VanishingFacet {
@@ -207,8 +295,13 @@ fn check_vanishing_facets(
     warnings
 }
 
-/// Check 2: a facet survives but its polygon area is below `threshold` --
-/// see the module docs and [`DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2`].
+/// Check 2: a facet survives but is too small -- its polygon area is below `threshold`, or
+/// it is narrower than [`NARROW_FACET_WIDTH_FACTOR`] times the linear size `threshold`
+/// stands for. See the module docs and [`DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2`].
+///
+/// A long, thin facet can have an area above the threshold and still be too narrow to polish,
+/// so the smaller of its area and the square of twice its narrowest width is what is compared
+/// and reported.
 ///
 /// `width_axis` is passed straight through onto every
 /// [`ManufacturabilityWarning::UndersizedFacet`] this raises, unused for the
@@ -225,18 +318,25 @@ fn check_undersized_facets(
 ) -> Vec<ManufacturabilityWarning> {
     let mut warnings = Vec::new();
     let mut prev = 0usize;
+    let narrowest_allowed = NARROW_FACET_WIDTH_FACTOR * threshold.sqrt();
     for (tier_index, tier) in design.tiers.iter().enumerate() {
         let end = boundaries[tier_index];
         for plane_index in preform_len + prev..preform_len + end {
             if let Some(ring) = ring_by_index.get(&plane_index) {
-                let area = polygon_area(ring);
-                if area < threshold {
+                let width = narrowest_width(ring);
+                let size = if width < narrowest_allowed {
+                    // The area of a square as wide as the facet, in the units of the area.
+                    polygon_area(ring).min((width / NARROW_FACET_WIDTH_FACTOR).powi(2))
+                } else {
+                    polygon_area(ring)
+                };
+                if size < threshold {
                     warnings.push(ManufacturabilityWarning::UndersizedFacet {
                         tier_index,
                         tier_id: design.tier_id_at_or_synthetic(tier_index),
                         tier_name: tier.name.clone(),
                         facet_plane_index: plane_index,
-                        area,
+                        area: size,
                         threshold,
                         width_axis,
                     });
@@ -244,474 +344,6 @@ fn check_undersized_facets(
             }
         }
         prev = end;
-    }
-    warnings
-}
-
-/// A tool or overlap that removes less than this fraction of the stone's volume
-/// removes nothing a cutter could see: it is a graze, not a cut.
-const REMOVED_VOLUME_FRACTION: f64 = 1e-9;
-
-/// Two facet normals at least this far apart (cosine at most `-0.9`, about 154
-/// degrees) face opposite ways for the break-through test.
-const OPPOSITE_FACET_COS: f64 = -0.9;
-
-/// A reciprocating tool's break-through test ignores facets whose normal is
-/// within 60 degrees of its axis (cosine above `0.5`): those are the ends of its
-/// stroke, which leaves the stone there by design.
-const STROKE_END_FACET_COS: f64 = 0.5;
-
-/// Polygon sides for the overlap test's tool tessellation. Coarse on purpose: the test
-/// runs for every nearby pair of tools. A ball always uses its 320-face icosphere, whatever
-/// this says, and the bounding-box test keeps its pairs cheap.
-const OVERLAP_SEGMENTS: usize = 8;
-
-/// A tool that touches the stone's surface with less than this fraction of the stone's
-/// width squared, in total facet area, is treated as not reaching it: such a patch is
-/// rounding, not a cut. Far below the sliver threshold, so a real nick still counts.
-const CONTACT_AREA_FRACTION: f64 = 1e-9;
-
-/// Geometric slack, relative to `1 + width`, for "strictly inside" and "on the
-/// plane" tests of a vertex.
-const VERTEX_EPS: f64 = 1e-9;
-
-/// Total polygon area of each facet of `mesh`, keyed by facet id. A concave mesh
-/// may carry several rings for one facet, which add.
-fn facet_areas(mesh: &SolidMesh) -> BTreeMap<usize, f64> {
-    let mut areas = BTreeMap::new();
-    for (id, ring) in &mesh.rings {
-        *areas.entry(*id).or_insert(0.0) += polygon_area(ring);
-    }
-    areas
-}
-
-/// Unit axis of `tool` as an `f64` vector.
-fn tool_axis_f64(tool: &ToolPrimitive) -> DVec3 {
-    DVec3::new(
-        f64::from(tool.axis[0]),
-        f64::from(tool.axis[1]),
-        f64::from(tool.axis[2]),
-    )
-}
-
-/// The lowest-numbered touching facet that has a touching facet facing the
-/// opposite way, or `None`. `stroke_axis` is the tool axis for a reciprocating
-/// tool, whose stroke-end facets are skipped ([`STROKE_END_FACET_COS`]).
-fn broken_through_facet(
-    planes: &[(DVec3, f64)],
-    touched: &[usize],
-    stroke_axis: Option<DVec3>,
-) -> Option<usize> {
-    let normal = |i: usize| planes[i].0.normalize_or_zero();
-    let radial = |n: DVec3| stroke_axis.is_none_or(|axis| n.dot(axis).abs() < STROKE_END_FACET_COS);
-    for (position, &a) in touched.iter().enumerate() {
-        let na = normal(a);
-        if !radial(na) {
-            continue;
-        }
-        for &b in &touched[position + 1..] {
-            let nb = normal(b);
-            if radial(nb) && na.dot(nb) <= OPPOSITE_FACET_COS {
-                return Some(a);
-            }
-        }
-    }
-    None
-}
-
-/// Check 6 (concave designs only): the concave-tool warnings of an already-solved design.
-///
-/// Empty for a design without concave tiers, and also when the tiers cannot be
-/// resolved (an invalid tier is reported by validation, not here), so planar
-/// manufacturability output never changes. See [`concave_tool_warnings`] for the warnings.
-#[must_use]
-pub fn check_concave_tools(
-    design: &Design,
-    solved: &[SolvedTier],
-    min_facet_area_fraction_of_w2: f64,
-) -> Vec<ManufacturabilityWarning> {
-    if design.concave_tiers.is_empty() {
-        return Vec::new();
-    }
-    let Ok((planes, tools, placements)) = design.geometry_from_solved(solved) else {
-        return Vec::new();
-    };
-    let preform_len = design.preform.planes().len();
-    // The warnings cost many mesh builds, and the tier table asks on every refresh, so an
-    // unchanged stone is answered from a small shared cache. The key holds every input the
-    // warnings read, and a hit compares all of them, not just the hash.
-    let key = ConcaveWarningsKey::new(
-        &planes,
-        preform_len,
-        &tools,
-        &placements,
-        min_facet_area_fraction_of_w2,
-    );
-    let hit = cached_concave_warnings(
-        &CONCAVE_WARNINGS_CACHE
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner),
-        &key,
-    );
-    if let Some(hit) = hit {
-        return hit;
-    }
-    // Computed outside the lock: two threads asking for the same new stone may both
-    // compute it, which only costs time -- the answer depends on the inputs alone.
-    let warnings = concave_tool_warnings(
-        &planes,
-        preform_len,
-        &tools,
-        &placements,
-        min_facet_area_fraction_of_w2,
-    );
-    remember_concave_warnings(key, &warnings);
-    warnings
-}
-
-/// Stores `warnings` under `key` in [`CONCAVE_WARNINGS_CACHE`], dropping the oldest entry
-/// when it is full.
-fn remember_concave_warnings(key: ConcaveWarningsKey, warnings: &[ManufacturabilityWarning]) {
-    let mut cache = CONCAVE_WARNINGS_CACHE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    if cached_concave_warnings(&cache, &key).is_some() {
-        return;
-    }
-    if cache.len() >= CONCAVE_WARNINGS_CACHE_LEN {
-        cache.remove(0);
-    }
-    cache.push((key, warnings.to_vec()));
-}
-
-/// The warnings remembered for exactly `key`, if any. Two stones whose hashes collide have
-/// different inputs, so they do not answer each other.
-fn cached_concave_warnings(
-    cache: &[(ConcaveWarningsKey, Vec<ManufacturabilityWarning>)],
-    key: &ConcaveWarningsKey,
-) -> Option<Vec<ManufacturabilityWarning>> {
-    cache
-        .iter()
-        .find(|(cached, _)| cached == key)
-        .map(|(_, warnings)| warnings.clone())
-}
-
-/// How many stones' concave warnings [`check_concave_tools`] remembers (the design being
-/// edited plus a few it was just switched from).
-const CONCAVE_WARNINGS_CACHE_LEN: usize = 4;
-
-/// Oldest first; see [`check_concave_tools`].
-static CONCAVE_WARNINGS_CACHE: Mutex<Vec<(ConcaveWarningsKey, Vec<ManufacturabilityWarning>)>> =
-    Mutex::new(Vec::new());
-
-/// Everything [`concave_tool_warnings`] reads, as exact bits, plus a 64-bit hash of them.
-///
-/// The hash is the quick test; equality compares every input, so a hash collision cannot
-/// hand one stone another's warnings. `DefaultHasher::new()` uses fixed keys, so equal
-/// inputs always hash equally.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ConcaveWarningsKey {
-    hash: u64,
-    inputs: Vec<u64>,
-}
-
-impl ConcaveWarningsKey {
-    fn new(
-        planes: &[(DVec3, f64)],
-        preform_len: usize,
-        tools: &[ToolPrimitive],
-        placements: &[(usize, usize)],
-        min_facet_area_fraction_of_w2: f64,
-    ) -> Self {
-        let mut inputs = Vec::with_capacity(4 * planes.len() + 18 * tools.len() + 8);
-        // The counts come first, so inputs of different shapes cannot run into each other.
-        inputs.extend([planes.len() as u64, preform_len as u64, tools.len() as u64]);
-        for (normal, offset) in planes {
-            inputs.extend([normal.x, normal.y, normal.z, *offset].map(f64::to_bits));
-        }
-        for tool in tools {
-            inputs.extend([u64::from(tool.kind), u64::from(tool.sweep_kind)]);
-            inputs.extend(
-                tool.origin
-                    .iter()
-                    .chain(&tool.axis)
-                    .chain(&tool.profile)
-                    .chain(&tool.sweep_dir)
-                    .map(|value| u64::from(value.to_bits())),
-            );
-        }
-        inputs.push(placements.len() as u64);
-        for &(tier, placement) in placements {
-            inputs.extend([tier as u64, placement as u64]);
-        }
-        inputs.push(min_facet_area_fraction_of_w2.to_bits());
-        Self::from_inputs(inputs)
-    }
-
-    /// The key of `inputs`, hashed.
-    fn from_inputs(inputs: Vec<u64>) -> Self {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        inputs.hash(&mut hasher);
-        Self {
-            hash: hasher.finish(),
-            inputs,
-        }
-    }
-}
-
-/// The concave-tool warnings for `tools` carved from the flat stone `planes`.
-///
-/// The order is fixed: per tool in primitive order (`ToolMissesStone`, or
-/// `ToolEnclosed`, or else `ToolBreaksThrough`, `ToolRemovesMeet` per vertex,
-/// `ToolRemovesHullVertex`), then every `ToolsOverlap` pair, then every `ConcaveSliver`
-/// by facet id.
-///
-/// - **Misses**: the tool's convex polytope clipped to the stone has (almost) no
-///   volume. A missing tool is reported alone, the other per-tool checks being
-///   moot.
-/// - **Enclosed**: the tool removes volume but touches no flat facet, so it is an
-///   internal void the cutter cannot reach. Reported alone, like a miss.
-/// - **Breaks through**: the removed region touches two flat facets facing
-///   opposite ways. A reciprocating tool's stroke-end facets are ignored.
-/// - **Removes a meet**: the tool strictly contains a vertex where at least three
-///   schedule facets (not the preform's walls, `preform_len` planes first) meet.
-/// - **Removes a hull vertex**: the tool strictly contains a vertex that is
-///   extreme in x, y or z, so the stone shrinks.
-/// - **Overlap**: two tools remove common volume (a bounding-box test first).
-/// - **Sliver**: a facet at least the minimum area on the flat stone is left
-///   below it, but not gone, by the tools (`min_facet_area_fraction_of_w2` times
-///   the flat width squared, like check 2).
-///
-/// `placements[k]` is the `(tier, placement)` of `tools[k]`.
-///
-/// # Cost
-///
-/// A plane-arrangement mesh is cubic in its plane count, so each mesh leaves out the planes
-/// that cannot change it ([`super::tool_cull`]). A tool wholly beyond a stone plane, or a
-/// pair of tools with separated boxes, needs no mesh at all. None of this changes an answer.
-#[must_use]
-pub fn concave_tool_warnings(
-    planes: &[(DVec3, f64)],
-    preform_len: usize,
-    tools: &[ToolPrimitive],
-    placements: &[(usize, usize)],
-    min_facet_area_fraction_of_w2: f64,
-) -> Vec<ManufacturabilityWarning> {
-    let mut warnings = Vec::new();
-    let Some((metrics, vertices)) = measure_solid_with_vertices(planes) else {
-        return warnings;
-    };
-    if tools.is_empty() {
-        return warnings;
-    }
-    let area_threshold = min_facet_area_fraction_of_w2 * metrics.width_axis * metrics.width_axis;
-    let min_removed = REMOVED_VOLUME_FRACTION * metrics.volume;
-    let eps = VERTEX_EPS * (1.0 + metrics.width_axis);
-    let contact_floor = CONTACT_AREA_FRACTION * metrics.width_axis * metrics.width_axis;
-    let stone = Stone {
-        planes,
-        lo: vertices
-            .iter()
-            .fold(DVec3::splat(f64::INFINITY), |a, &v| a.min(v)),
-        hi: vertices
-            .iter()
-            .fold(DVec3::splat(f64::NEG_INFINITY), |a, &v| a.max(v)),
-        slack: eps,
-    };
-    let (lo, hi) = (stone.lo, stone.hi);
-
-    let polytopes: Vec<Vec<Plane>> = tools
-        .iter()
-        .map(|tool| tessellate_tool(tool, TOOL_SEGMENTS))
-        .collect();
-    for (k, polytope) in polytopes.iter().enumerate() {
-        let (tier, placement) = placements[k];
-        // An invalid tool has no polytope and no box; a tool wholly beyond a stone
-        // plane has no volume in the stone, so neither needs a mesh.
-        let removed = tool_bounds(&tools[k], TOOL_SEGMENTS)
-            .filter(|bounds| {
-                !polytope.is_empty() && !outside_stone(&Bound::Obb(bounds), planes, eps)
-            })
-            .and_then(|bounds| stone.clipped(&[(polytope.as_slice(), &bounds)]))
-            .filter(|(mesh, _)| mesh_volume(mesh) > min_removed);
-        let Some((removed, kept)) = removed else {
-            warnings.push(ManufacturabilityWarning::ToolMissesStone { tier, placement });
-            continue;
-        };
-
-        // `kept[id]` is the flat plane of mesh facet `id < kept.len()`; the rest are tool facets.
-        let areas = facet_areas(&removed);
-        if !areas
-            .iter()
-            .any(|(&id, &area)| id < kept.len() && area > contact_floor)
-        {
-            warnings.push(ManufacturabilityWarning::ToolEnclosed { tier, placement });
-            continue;
-        }
-        let touched: Vec<usize> = areas
-            .into_iter()
-            .filter(|&(id, area)| id < kept.len() && area >= area_threshold)
-            .map(|(id, _)| kept[id])
-            .collect();
-        let stroke_axis = (tools[k].sweep_kind != 0).then(|| tool_axis_f64(&tools[k]));
-        if let Some(facet) = broken_through_facet(planes, &touched, stroke_axis) {
-            warnings.push(ManufacturabilityWarning::ToolBreaksThrough {
-                tier,
-                placement,
-                facet,
-            });
-        }
-
-        let mut removes_hull_vertex = false;
-        for (vertex, &v) in vertices.iter().enumerate() {
-            if !polytope.iter().all(|&(n, m)| n.dot(v) - m < -eps) {
-                continue;
-            }
-            let meeting = planes[preform_len.min(planes.len())..]
-                .iter()
-                .filter(|&&(n, m)| (n.dot(v) - m).abs() <= eps)
-                .count();
-            if meeting >= 3 {
-                warnings.push(ManufacturabilityWarning::ToolRemovesMeet {
-                    tier,
-                    placement,
-                    vertex,
-                });
-            }
-            removes_hull_vertex |= (0..3)
-                .any(|axis| (v[axis] - lo[axis]).abs() <= eps || (v[axis] - hi[axis]).abs() <= eps);
-        }
-        if removes_hull_vertex {
-            warnings.push(ManufacturabilityWarning::ToolRemovesHullVertex { tier, placement });
-        }
-    }
-
-    warnings.extend(overlap_warnings(&stone, tools, min_removed));
-    warnings.extend(sliver_warnings(planes, tools, area_threshold));
-    warnings
-}
-
-/// The flat stone as the concave checks see it: its planes, the axis-aligned box around its
-/// vertices, and the slack the bounding tests allow for rounding.
-struct Stone<'a> {
-    planes: &'a [Plane],
-    lo: DVec3,
-    hi: DVec3,
-    slack: f64,
-}
-
-impl Stone<'_> {
-    /// The mesh of the stone cut down to where every one of `tools` is (each given as its
-    /// polytope's planes and the box around it), if that is a closed solid, and the position
-    /// in `self.planes` of each stone plane the mesh was built with: mesh facet `id` below
-    /// that list's length is the stone plane `kept[id]`, any later id is a tool facet.
-    ///
-    /// Leaves out the planes that cannot shape the result ([`needed_planes`]): a stone plane
-    /// some tool lies strictly inside, and a tool plane the stone's box, or another tool's
-    /// box, lies strictly inside.
-    fn clipped(&self, tools: &[(&[Plane], &ToolBounds)]) -> Option<(SolidMesh, Vec<usize>)> {
-        let boxes: Vec<Bound<'_>> = tools
-            .iter()
-            .map(|&(_, bounds)| Bound::Obb(bounds))
-            .collect();
-        let kept = needed_planes(self.planes, &boxes, self.slack);
-        let mut all: Vec<Plane> = kept.iter().map(|&index| self.planes[index]).collect();
-        let stone_box = Bound::Aabb {
-            lo: self.lo,
-            hi: self.hi,
-        };
-        for (position, &(polytope, _)) in tools.iter().enumerate() {
-            let mut others = vec![stone_box];
-            others.extend(
-                boxes
-                    .iter()
-                    .enumerate()
-                    .filter(|&(other, _)| other != position)
-                    .map(|(_, &bound)| bound),
-            );
-            all.extend(
-                needed_planes(polytope, &others, self.slack)
-                    .into_iter()
-                    .map(|index| polytope[index]),
-            );
-        }
-        match build_solid_mesh(&all) {
-            SolidStatus::Closed(mesh) => Some((mesh, kept)),
-            _ => None,
-        }
-    }
-}
-
-/// `ToolsOverlap` for every pair of tools that remove common volume from the stone.
-///
-/// The tools are the coarse ([`OVERLAP_SEGMENTS`]) polytopes. A pair whose boxes are
-/// separated, or a tool wholly outside the stone, cannot overlap inside it, so only nearby
-/// pairs pay for a mesh.
-fn overlap_warnings(
-    stone: &Stone<'_>,
-    tools: &[ToolPrimitive],
-    min_removed: f64,
-) -> Vec<ManufacturabilityWarning> {
-    let mut warnings = Vec::new();
-    let coarse: Vec<Option<(Vec<Plane>, ToolBounds)>> = tools
-        .iter()
-        .map(|tool| {
-            let bounds = tool_bounds(tool, OVERLAP_SEGMENTS)?;
-            let polytope = tessellate_tool(tool, OVERLAP_SEGMENTS);
-            (!polytope.is_empty()
-                && !outside_stone(&Bound::Obb(&bounds), stone.planes, stone.slack))
-            .then_some((polytope, bounds))
-        })
-        .collect();
-    for (a, first) in coarse.iter().enumerate() {
-        let Some((polytope_a, box_a)) = first else {
-            continue;
-        };
-        for (offset, second) in coarse[a + 1..].iter().enumerate() {
-            let Some((polytope_b, box_b)) = second else {
-                continue;
-            };
-            if boxes_separated(box_a, box_b, stone.slack) {
-                continue;
-            }
-            let overlap = stone
-                .clipped(&[
-                    (polytope_a.as_slice(), box_a),
-                    (polytope_b.as_slice(), box_b),
-                ])
-                .is_some_and(|(mesh, _)| mesh_volume(&mesh) > min_removed);
-            if overlap {
-                warnings.push(ManufacturabilityWarning::ToolsOverlap {
-                    a,
-                    b: a + 1 + offset,
-                });
-            }
-        }
-    }
-
-    warnings
-}
-
-/// `ConcaveSliver` for every facet the tools leave smaller than `area_threshold`.
-fn sliver_warnings(
-    planes: &[(DVec3, f64)],
-    tools: &[ToolPrimitive],
-    area_threshold: f64,
-) -> Vec<ManufacturabilityWarning> {
-    let mut warnings = Vec::new();
-    if let (SolidStatus::Closed(flat), SolidStatus::Closed(carved)) = (
-        build_solid_mesh(planes),
-        build_solid_mesh_geom(planes, tools),
-    ) {
-        let flat_areas = facet_areas(&flat);
-        for (id, area) in facet_areas(&carved) {
-            let was_big_enough =
-                id >= planes.len() || flat_areas.get(&id).is_some_and(|&a| a >= area_threshold);
-            if was_big_enough && area > 0.0 && area < area_threshold {
-                warnings.push(ManufacturabilityWarning::ConcaveSliver { facet: id });
-            }
-        }
     }
     warnings
 }
@@ -751,7 +383,7 @@ pub fn degenerate_suspects(solved: &[SolvedTier]) -> Vec<usize> {
 /// needs no assumption about which 2D plane the polygon lies in (`0.5 * |sum of
 /// (v_i - c) x (v_{i+1} - c)|`, exact for a planar, non-self-intersecting polygon
 /// regardless of its normal's orientation).
-fn polygon_area(ring: &[glam::DVec3]) -> f64 {
+pub fn polygon_area(ring: &[glam::DVec3]) -> f64 {
     if ring.len() < 3 {
         return 0.0;
     }
@@ -763,4 +395,84 @@ fn polygon_area(ring: &[glam::DVec3]) -> f64 {
         cross_sum += a.cross(b);
     }
     0.5 * cross_sum.length()
+}
+
+/// The narrowest width of a convex planar polygon given as an ordered ring: the least, over
+/// its edges, of how far its farthest vertex lies from that edge's line. `0.0` for fewer than
+/// three vertices; an edge of zero length is skipped.
+fn narrowest_width(ring: &[glam::DVec3]) -> f64 {
+    if ring.len() < 3 {
+        return 0.0;
+    }
+    (0..ring.len())
+        .filter_map(|i| {
+            let start = ring[i];
+            let edge = ring[(i + 1) % ring.len()] - start;
+            let length = edge.length();
+            (length > 0.0).then(|| {
+                ring.iter()
+                    .map(|&vertex| edge.cross(vertex - start).length() / length)
+                    .fold(0.0, f64::max)
+            })
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{design::ConstraintTier, preform::PreformSpec};
+    use pleochroma::geometry::meet_solver::MeetConstraint;
+
+    /// A rectangle `across` wide and `along` long, in the plane `y = 0`.
+    fn rectangle(across: f64, along: f64) -> Vec<DVec3> {
+        vec![
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(along, 0.0, 0.0),
+            DVec3::new(along, 0.0, across),
+            DVec3::new(0.0, 0.0, across),
+        ]
+    }
+
+    #[test]
+    fn the_narrowest_width_of_a_polygon_is_its_smallest_altitude_across_an_edge() {
+        let narrow = narrowest_width(&rectangle(0.003, 0.04));
+        assert!((narrow - 0.003).abs() < 1e-15, "{narrow}");
+        let triangle = [
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(2.0, 0.0, 0.0),
+            DVec3::new(0.0, 0.0, 1.0),
+        ];
+        // The shortest altitude is the one onto the hypotenuse, 2 / sqrt 5.
+        assert!((narrowest_width(&triangle) - 2.0 / 5.0_f64.sqrt()).abs() < 1e-12);
+        assert_eq!(narrowest_width(&triangle[..2]), 0.0);
+    }
+
+    /// A facet 0.3 % of the stone's width wide and 4 % long has an area of `1.2e-4` of the
+    /// width squared, above the default threshold, and is still too narrow to polish.
+    #[test]
+    fn a_long_thin_facet_is_undersized_though_its_area_clears_the_threshold() {
+        let mut design = Design::fresh(PreformSpec::block(1.0, 1.0, 2.0), 96, 4, 1.62);
+        design.tiers.push(ConstraintTier {
+            angle_deg: 0.0,
+            name: "T".to_string(),
+            indices: Vec::new(),
+            constraint: MeetConstraint::ScaleReference(0.3),
+            imported_meet: None,
+            original_notes: None,
+            detached: Vec::new(),
+        });
+        let width = 1.0;
+        let threshold = DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2 * width * width;
+        let judge = |ring: &Vec<DVec3>| {
+            let rings = BTreeMap::from([(0, ring)]);
+            check_undersized_facets(&design, 0, &[1], &rings, threshold, width)
+        };
+        let thin = rectangle(0.003 * width, 0.04 * width);
+        assert!(polygon_area(&thin) > threshold);
+        let flagged = judge(&thin);
+        assert_eq!(flagged.len(), 1, "{flagged:?}");
+        let square = rectangle(0.02 * width, 0.02 * width);
+        assert!(judge(&square).is_empty(), "a compact square is not flagged");
+    }
 }

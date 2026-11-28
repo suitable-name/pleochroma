@@ -32,7 +32,8 @@ pub fn check_schedule_precision(
         .map(|t| t.mast.abs())
         .fold(1.0, f64::max)
         * 32.0;
-    let preform = PreformSpec::block(extent, extent, extent);
+    // `block(half_width, length_over_width, depth)`: a cube of half-width `extent`.
+    let preform = PreformSpec::block(extent, 1.0, extent);
     let source = Design::from_asc_schedule(preform.clone(), original);
     let baseline = MeetPreservationBaseline::capture(&source)?;
     if baseline.has_live_preform() {
@@ -44,10 +45,12 @@ pub fn check_schedule_precision(
     candidate.tier_ids = source.tier_ids;
     // The reopened pinned instructions may have rounded indices/angles/depths. This is
     // a geometry diagnostic, so the strict editable-authoring check is inapplicable.
-    baseline.validate_geometry(
-        &candidate,
-        PreservationPolicy::RETARGET,
-        &pleochroma::geometry::meet_solver::SolveControl::default(),
-        false,
-    )
+    baseline
+        .validate_geometry(
+            &candidate,
+            PreservationPolicy::RETARGET,
+            &pleochroma::geometry::meet_solver::SolveControl::default(),
+            false,
+        )
+        .map_err(|error| baseline.annotate(error))
 }

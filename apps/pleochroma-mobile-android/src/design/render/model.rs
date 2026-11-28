@@ -27,7 +27,7 @@ thread_local! {
 }
 
 /// The engine the Render view draws with now.
-pub(super) fn current_engine(state: &AppState) -> Engine {
+pub(super) const fn current_engine(state: &AppState) -> Engine {
     if state.settings.render.engine_spec().is_ray() {
         Engine::RayTraced
     } else {
@@ -99,7 +99,7 @@ fn push_status(model: &RenderModel<'_>, state: &AppState, status: &RenderStatus)
         (status, compile_in_flight(engine))
     {
         // A compile cannot be stopped: it runs on while the render is paused.
-        title = "Paused".to_owned();
+        "Paused".clone_into(&mut title);
         detail = format!("Shaders still building · {done} of {total}");
         status_text = format!("Building shaders · {done} of {total} · {seconds} s");
     }

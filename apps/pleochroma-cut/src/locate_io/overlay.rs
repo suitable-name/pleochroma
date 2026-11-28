@@ -378,6 +378,7 @@ mod tests {
             used_views: 2,
             inside: InsideState::Inside,
             views: Vec::new(),
+            uncertainty_mm: 0.05,
         };
         let solution = Solution {
             found: Found::Point(located),

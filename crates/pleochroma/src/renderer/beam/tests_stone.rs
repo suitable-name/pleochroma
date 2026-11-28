@@ -222,7 +222,8 @@ fn every_brilliant_plane_maps_to_a_facet_and_aliases_start_at_the_lowest_index()
     let unmapped = (0..u32::try_from(planes.len()).expect("fits"))
         .filter(|&i| stone.facet_of_original(i).is_none())
         .count();
-    assert_eq!(mapped + unmapped, planes.len());
+    assert_eq!(unmapped, 0, "every brilliant plane is a facet or an alias");
+    assert_eq!(mapped, planes.len());
 }
 
 #[test]

@@ -8,10 +8,13 @@
 use crate::{
     cutting_sheet::format_index,
     design::{ConcaveTier, ConstraintTier, Design, DesignSolveError, SolveMismatch, TierRef},
-    manufacturability::ManufacturabilityWarning,
+    manufacturability::{ManufacturabilityWarning, facet_plane_boundaries},
 };
 use pleochroma::{
-    geometry::meet_solver::{MeetConstraint, SolvedTier},
+    geometry::{
+        cuts::StandardGemCuts,
+        meet_solver::{MeetConstraint, SolvedTier},
+    },
     optics::materials::GemMaterial,
 };
 use pleochroma_formats::asc::{AscLineEnding, AscSchedule, AscTier};
@@ -180,21 +183,23 @@ impl Design {
         })
     }
 
-    /// The schedule a file-writing path should write: [`Self::to_asc_schedule_from_solved`]
-    /// plus the concave tiers as footnotes (see [`Self::append_concave_footnotes`]).
+    /// The schedule a file-writing path should write:
+    /// [`Self::to_asc_schedule_from_solved_with_cheater_offsets`] (the cheater offsets baked
+    /// into the indices, as the design file's `.asc` export does) plus the concave tiers as
+    /// footnotes (see [`Self::append_concave_footnotes`]).
     ///
     /// A separate method, not a change to [`Self::to_asc_schedule_from_solved`],
     /// because that one also feeds [`Self::planes_from_solved`] (which re-imports its
-    /// own schedule) and the manufacturability prefix schedules; footnotes there
-    /// would only be noise. A design without concave tiers gets exactly the plain
-    /// schedule.
+    /// own schedule) and the manufacturability prefix schedules; footnotes and shifted
+    /// indices there would be wrong. A design without concave tiers and without cheater
+    /// offsets gets exactly the plain schedule.
     ///
     /// # Panics
     ///
     /// Same alignment contract as [`Self::to_asc_schedule_from_solved`].
     #[must_use]
     pub fn to_asc_schedule_for_export(&self, solved: &[SolvedTier]) -> AscSchedule {
-        let mut schedule = self.to_asc_schedule_from_solved(solved);
+        let mut schedule = self.to_asc_schedule_from_solved_with_cheater_offsets(solved, &[]);
         self.append_concave_footnotes(&mut schedule);
         schedule
     }
@@ -301,16 +306,42 @@ impl Design {
             return;
         }
         let gear_teeth = f64::from(self.meta.gear_teeth_abs());
-        for (index, tier) in schedule.tiers.iter_mut().enumerate() {
-            let Some(offset_deg) = self.cheater_offset_deg(index).filter(|&deg| deg != 0.0) else {
-                continue;
-            };
-            let shift = offset_deg / 360.0 * gear_teeth;
-            for idx in &mut tier.indices {
-                *idx = ((*idx + shift) * 1000.0).round() / 1000.0;
+        // The geometry drops a facet that repeats an earlier plane and rotates the plane that
+        // is kept once, by the offset of the tier that owns it. A facet that is an alias of
+        // another tier's plane is therefore exported with that tier's shift, so the file holds
+        // the facet the model has.
+        let provenance = StandardGemCuts::asc_plane_provenance(schedule);
+        let ends = facet_plane_boundaries(schedule);
+        let shift_of = |tier: usize, slot: usize| -> f64 {
+            let owner = provenance
+                .get(tier)
+                .and_then(|slots| slots.get(slot))
+                .map_or(tier, |&plane| ends.partition_point(|&end| end <= plane));
+            self.cheater_offset_deg(owner)
+                .map_or(0.0, |deg| deg / 360.0 * gear_teeth)
+        };
+        for (tier_index, tier) in schedule.tiers.iter_mut().enumerate() {
+            for (slot, idx) in tier.indices.iter_mut().enumerate() {
+                let shift = shift_of(tier_index, slot);
+                if shift == 0.0 {
+                    continue;
+                }
+                *idx = wrap_onto_wheel(*idx + shift, gear_teeth);
             }
         }
     }
+}
+
+/// `position` rounded to three decimals and brought onto the index wheel, `0 <= result < gear`
+/// (a position at or past the gear starts the wheel again). A gear of zero leaves the rounded
+/// position as it is.
+fn wrap_onto_wheel(position: f64, gear: f64) -> f64 {
+    let rounded = (position * 1000.0).round() / 1000.0;
+    if gear <= 0.0 {
+        return rounded;
+    }
+    let wrapped = rounded.rem_euclid(gear);
+    if wrapped >= gear { 0.0 } else { wrapped }
 }
 
 /// Builds one tier's `.asc` `G`-field text.
@@ -443,9 +474,16 @@ fn marked(line: &str) -> String {
 
 /// One generated footnote of a concave tier, made from `text`: a single line, ASCII for the
 /// degree sign (` deg`, as [`ConcaveTier::second_line_fields_ascii`] writes it) and ending in
-/// the marker. Every generated footnote goes through here, so the shape is defined once.
+/// the marker. Any other character that is not ASCII (a letter with an accent in a tier's name,
+/// say) is written as `?`. Every generated footnote goes through here, so the shape is defined
+/// once.
 fn generated_footnote(text: &str) -> String {
-    marked(&single_line(&text.replace('\u{b0}', " deg")))
+    let ascii: String = text
+        .replace('\u{b0}', " deg")
+        .chars()
+        .map(|c| if c.is_ascii() { c } else { '?' })
+        .collect();
+    marked(&single_line(&ascii))
 }
 
 /// The facet-line footnote [`Design::append_concave_footnotes`] writes for a concave tier, from

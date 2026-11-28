@@ -679,8 +679,7 @@ fn pattern_layers(ctx: &mut Ctx<'_>, window: &pleochroma_cut::ColorPatternWindow
             let shape = model
                 .get_shape_options()
                 .row_data(0)
-                .map(|shape| shape.to_string())
-                .unwrap_or_default();
+                .map_or_default(|shape| shape.to_string());
             if let Some(view) = ctx.secondary_view(SecondaryWindow::ColorPattern) {
                 // The Advanced shape row carries the same names as radio buttons, ahead of the
                 // menu in document order: take the menu entry, which is a button.

@@ -55,8 +55,7 @@ pub fn reserve_unique_file(
     };
     let extension = candidate
         .extension()
-        .map(|e| format!(".{}", e.to_string_lossy()))
-        .unwrap_or_default();
+        .map_or_default(|e| format!(".{}", e.to_string_lossy()));
     (2..=u32::MAX)
         .map(|n| candidate.with_file_name(format!("{stem} ({n}){extension}")))
         .find(|path| !is_taken(path, taken, exists))

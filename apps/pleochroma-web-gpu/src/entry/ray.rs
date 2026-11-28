@@ -295,5 +295,11 @@ pub(super) async fn trace_pass(state_rc: &Rc<RefCell<GpuWorkerState>>, pass: Pas
             });
             dropped(pass);
         }
+        Err(WhittedGpuError::NonFinite(reason)) => {
+            post(&FromWorker::Error {
+                message: format!("Ray-Traced GPU pass returned invalid values: {reason}"),
+            });
+            dropped(pass);
+        }
     }
 }

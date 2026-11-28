@@ -331,7 +331,7 @@ fn as_lit_is_bit_identical() {
     assert_eq!(rows.len(), PINS.len());
 
     if PINS.iter().all(|&pin| pin == 0) {
-        println!("PINS is still all zeros: copy the table above into PINS, then remove #[ignore].");
+        println!("PINS is still all zeros: copy the table above into PINS.");
         return;
     }
     for ((label, hash), &pin) in rows.iter().zip(&PINS) {

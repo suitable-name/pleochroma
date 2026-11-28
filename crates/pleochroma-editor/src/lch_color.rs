@@ -313,7 +313,7 @@ pub fn color_family(lch: [f64; 3]) -> &'static str {
         } else if lightness < 25.0 {
             "Black"
         } else {
-            "Grey"
+            "Gray"
         };
     }
     match hue.rem_euclid(360.0) {
@@ -343,7 +343,7 @@ fn seed_path(unit: AbsorptionUnit, stone_width_mm: f64, solver_path_mm: f64) -> 
 /// A stone width as the `f32` the face-up path takes.
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "a stone width in millimetres is a small value; f32 is the precision the render uses"
+    reason = "a stone width in millimeters is a small value; f32 is the precision the render uses"
 )]
 const fn to_f32_width(stone_width_mm: f64) -> f32 {
     stone_width_mm as f32
@@ -1135,7 +1135,7 @@ mod tests {
         assert_eq!(color_family([85.0, 60.0, 95.0]), "Yellow");
         assert_eq!(color_family([50.0, 60.0, 35.0]), "Red");
         assert_eq!(color_family([98.0, 2.0, 0.0]), "Colorless");
-        assert_eq!(color_family([50.0, 2.0, 0.0]), "Grey");
+        assert_eq!(color_family([50.0, 2.0, 0.0]), "Gray");
         assert_eq!(color_family([50.0, 30.0, 625.0]), "Blue", "the hue wraps");
     }
 

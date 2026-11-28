@@ -38,14 +38,14 @@ const PARTIAL_SUFFIX: &str = ".partial";
 /// tab's Tray Reflection slider has no starting value of its own: it starts Off.)
 pub const DEFAULT_VIDEO_TRAY_REFLECTION: f32 = 0.04;
 
-/// Which tray effects of the Live Render a tilt video draws: the "Stone Shadow" and "Tray
+/// Which tray effects of the live render a tilt video draws: the "Stone Shadow" and "Tray
 /// Reflection" switches of the Export Tilt Video section. Both off is the stone as designed on
 /// the lit tray, as every tilt video was drawn before the switches existed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TiltTrayEffects {
-    /// Draw the stone shadow (the Live Render's, which needs a studio light with a backdrop).
+    /// Draw the stone shadow (the live render's, which needs a studio light with a backdrop).
     pub stone_shadow: bool,
-    /// Draw the tray reflection (the Live Render's strength, or
+    /// Draw the tray reflection (the live render's strength, or
     /// [`DEFAULT_VIDEO_TRAY_REFLECTION`] when that is Off).
     pub tray_reflection: bool,
 }
@@ -55,7 +55,7 @@ pub struct TiltTrayEffects {
 ///
 /// An effect that is off is cleared. One that is on keeps the scene's own value; a Tray Reflection
 /// the scene has none of takes [`DEFAULT_VIDEO_TRAY_REFLECTION`], and the stone shadow is switched
-/// on whatever the Live Render held. Whether a lighting can show them at all (a studio light with
+/// on whatever the live render held. Whether a lighting can show them at all (a studio light with
 /// a backdrop) is the scene's own rule (`SceneSnapshot::stone_shadow_enabled`,
 /// `effective_tray_reflection`); the closed-stone flag is resolved again for the new values, as
 /// the saved lighting overlay does.
@@ -75,7 +75,7 @@ pub fn apply_tray_effects(scene: &mut SceneSnapshot, effects: TiltTrayEffects) {
 }
 
 /// The scene every frame of a tilt video starts from: `scene` without the stone pose. A tilt video
-/// shows the stone as designed, tipped about its own axes, so the Live Render pose is left out of
+/// shows the stone as designed, tipped about its own axes, so the Stone Pose is left out of
 /// every frame. The stone shadow and the tray reflection are whatever the request's scene holds:
 /// the video's "Stone Shadow" and "Tray Reflection" switches decided them when the request was
 /// built ([`apply_tray_effects`]), and a queued job froze them in its scene.
@@ -737,7 +737,7 @@ mod tests {
     use pleochroma::color::ColorSpace;
     use std::sync::Mutex;
 
-    /// A scene captured from a Live Render with the Stone Shadow, a Tray Reflection of `0.06` and a
+    /// A scene captured from the live render with the Stone Shadow, a Tray Reflection of `0.06` and a
     /// posed stone.
     fn effects_scene() -> SceneSnapshot {
         SceneSnapshot::capture(&Mutex::new(RenderContext {
@@ -753,7 +753,7 @@ mod tests {
         .expect("Diamond resolves")
     }
 
-    /// The frames of a tilt video start from the stone as designed: the Live Render pose of the
+    /// The frames of a tilt video start from the stone as designed: the Stone Pose of the
     /// captured scene is left out, whatever the tray effects are. The effects are the request
     /// scene's own, so the frame scene keeps what it holds.
     #[test]
@@ -773,8 +773,8 @@ mod tests {
     }
 
     /// The video's switches decide the effects: both off clears them (the video as it always was),
-    /// each switch keeps its own effect only, the shadow comes on whatever the Live Render held,
-    /// and a Tray Reflection that is Off in the Live Render takes the video's own 4 %.
+    /// each switch keeps its own effect only, the shadow comes on whatever the live render held,
+    /// and a Tray Reflection that is Off in the live render takes the video's own 4 %.
     #[test]
     fn the_videos_switches_decide_the_shadow_and_the_reflection() {
         let live = effects_scene();
@@ -807,10 +807,10 @@ mod tests {
         assert_eq!(
             mirror.tray_reflection.to_bits(),
             0.06f32.to_bits(),
-            "the Live Render's strength is kept"
+            "the live render's strength is kept"
         );
 
-        // A Live Render with both off: the switches turn them on, the reflection at 4 %.
+        // A live render with both off: the switches turn them on, the reflection at 4 %.
         let mut plain = SceneSnapshot::capture(&Mutex::new(RenderContext {
             stone_shadow: false,
             tray_reflection: 0.0,

@@ -94,8 +94,8 @@ impl StoneSummary {
     ///
     /// # Panics
     ///
-    /// Same alignment contract as [`Design::cutting_sheet`]: `solved` must have one entry per
-    /// tier `design` currently has, in the same order.
+    /// Same alignment contract as [`Design::try_cutting_sheet`], which reports it as an error:
+    /// `solved` must have one entry per tier `design` currently has, in the same order.
     #[must_use]
     pub fn build(
         design: &Design,

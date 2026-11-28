@@ -124,8 +124,11 @@
 //! [`SolveControl`]. The plain entry points pass a no-op control, which costs one
 //! `Option::is_some` check per cancel point and changes no output. Cancel points run from
 //! coarse to fine: once per constructive sweep and once per unsettled tier within it, once
-//! per refinement sweep, and twice inside the candidate enumeration (per outer and per
-//! middle plane). That last pair bounds the longest uninterrupted work to one `O(P)` loop.
+//! per new plane inside phase 1's incremental cache update, once per refinement sweep and
+//! once per tier within it, and twice inside the candidate enumeration (per outer and per
+//! middle plane). Every point polls both the cancel flag and the stop predicate
+//! ([`SolveControl::is_cancelled`]). The enumeration's pair bounds the longest uninterrupted
+//! work to one `O(P)` loop; the cache update's longest unit is one `O(P^2)` scan.
 //! A cancel on a 103-tier design is observed within 500 ms (see
 //! `pleochroma-cut-core`'s `design::tests::cancel_stops_a_large_real_solve_quickly`).
 //! The repair search's pipeline runs use the same control, so a cancel or progress report
@@ -160,11 +163,11 @@ pub use anchors::apply_ratio_anchors;
 pub use blocks::{Block, classify_blocks};
 pub use candidates::tier_instance_normals;
 pub use names::{MeetNameResolver, ResolvedNames, TokenResolution};
-pub use solve::{solve_meet_points, solve_meet_points_with};
+pub use solve::{solve_meet_points, solve_meet_points_with, solve_meet_points_with_facts};
 pub use validation::{build_reconstructed_schedule, vertex_meet_groups};
 pub use verify::{
     VERIFY_ACCEPT_TOL, VerifiedSolveReport, solve_meet_points_verified,
-    solve_meet_points_verified_with,
+    solve_meet_points_verified_with, solve_meet_points_verified_with_facts,
 };
 
 /// Half-extent of the bounding box standing in for the uncut rough stone. Real
@@ -198,7 +201,9 @@ pub(crate) const MIN_TRIPLE_DET: f64 = 1e-6;
 const MAX_PLANES: usize = 400;
 
 /// Maximum constructive sweeps (phase 1). Values snap onto exact vertex levels,
-/// so convergence, when it happens, is exact; the cap only guards against cycling.
+/// so convergence, when it happens, is exact; the cap guards against cycling. It also
+/// bounds the longest chain of tiers that each wait on a later-listed one that phase 1
+/// can follow: a tier still unsettled after the cap goes to the phase-2 estimate.
 const MAX_CONSTRUCTIVE_SWEEPS: usize = 64;
 
 /// Maximum nearest-level refinement sweeps (phase 3).
@@ -240,10 +245,13 @@ pub struct SolveProgress {
     /// The most sweeps `phase` can run (1 for [`SolvePhase::LeastSquares`],
     /// which has no sweep structure of its own).
     pub max_sweeps: u32,
-    /// Tiers processed so far within this sweep.
+    /// Tiers processed so far within this sweep. In [`SolvePhase::Constructive`] it is the
+    /// number of tiers settled so far, and the phase's last report can stay below
+    /// `blocks_total`. [`SolvePhase::LeastSquares`] reports `0` once. In
+    /// [`SolvePhase::Refine`] it is `0` at the start of a sweep and `blocks_total` at its
+    /// end.
     pub blocks_done: u32,
-    /// Total tiers in the design -- `blocks_done` reaches this at the end of
-    /// every completed sweep.
+    /// Total tiers in the design.
     pub blocks_total: u32,
 }
 
@@ -594,6 +602,41 @@ pub struct SolvedTier {
     /// and named references a constructive/refinement pass settled on. Meant
     /// to be shown verbatim as a per-tier-row tooltip (the detail behind
     /// `strategy`'s coarse category); it is prose for a human, not a stable
-    /// format -- never parse it back out, match on [`SolveStrategy`] instead.
+    /// format -- never parse it back out, match on [`SolveStrategy`] instead. The facts a
+    /// report needs as data come from [`solve_meet_points_with_facts`] and
+    /// [`solve_meet_points_verified_with_facts`] as [`SolvedTierFacts`].
     pub detail: String,
+}
+
+/// Why a tier whose `"Meet <names>"` references resolved nevertheless settled on the
+/// rank-1 prior in phase 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamedFallback {
+    /// A reference had not settled yet when the tier was released from waiting.
+    RefsNotSettled,
+    /// Every reference had settled, but no candidate level was incident to all of them.
+    NoIncidentLevel,
+}
+
+impl NamedFallback {
+    /// The text [`SolvedTier::detail`] gives for this cause.
+    pub(super) const fn describe(self) -> &'static str {
+        match self {
+            Self::RefsNotSettled => "refs not yet settled at release",
+            Self::NoIncidentLevel => "no feasible level incident to all settled refs",
+        }
+    }
+}
+
+/// How one tier's mast was reached, as data (the prose of [`SolvedTier::detail`] carries
+/// the same facts for a person). One entry per tier, in input order, next to the
+/// [`SolvedTier`]s of the same solve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SolvedTierFacts {
+    /// Phase 1 settled the tier on a level incident to every resolved named reference
+    /// (the named rule, not the rank-1 prior).
+    pub used_named: bool,
+    /// Why the tier fell back to the rank-1 prior in phase 1 although it had resolved
+    /// named references; `None` when it did not.
+    pub named_fallback: Option<NamedFallback>,
 }

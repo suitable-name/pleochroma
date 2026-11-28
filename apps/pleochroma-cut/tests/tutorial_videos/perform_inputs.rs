@@ -306,15 +306,12 @@ impl Film<'_> {
         self.rec.hold(WHEEL_ACROSS_HOLD)
     }
 
-    /// On a 1080 px window with DESIGN open the dock is taller than its viewport: the Inspector's
-    /// header peeks over the lower edge and its form lies below it, where nothing of it can be
-    /// seen or reached (the form's `ScrollView` is not on screen at all). A learner folds DESIGN
-    /// with one click on its header, which hands the room to the Inspector; so does the route.
-    /// Does nothing while the form is on screen or DESIGN is already folded.
-    pub(crate) fn fold_design_for_inspector(&mut self) -> Result<(), String> {
-        if self.ui.global::<EditorModel>().get_settings_collapsed() {
-            return Ok(());
-        }
+    /// Checks that the Inspector's form can be reached: an error when the Inspector's header
+    /// peeks over the lower edge of the side panel and its form lies below it, where nothing of
+    /// it can be seen or reached (the form's `ScrollView` is not on screen at all). The Design
+    /// section above it is a one-line bar that cannot fold, so no click makes room; the route
+    /// says so instead of working on a form nobody can see. Fine while the form is on screen.
+    pub(crate) fn require_inspector_form(&self) -> Result<(), String> {
         let view = self.view();
         let Some(inspector) = view
             .root
@@ -339,18 +336,17 @@ impl Film<'_> {
         if inspector.y + inspector.h <= dock.y + dock.h + 1.0 {
             return Ok(());
         }
-        let header =
-            targets::run_label(&view, "DESIGN").ok_or("the DESIGN section header is missing")?;
-        self.click_and_invoke(&header)?;
-        pump(120);
-        if !self.ui.global::<EditorModel>().get_settings_collapsed() {
-            return Err("a click on the DESIGN header did not fold the section".into());
-        }
-        self.hold(pacing::STAGE_HOLD)
+        // The Design section is a one-line bar: it has no header to click and cannot fold, so
+        // there is nothing a learner could do here either.
+        Err(format!(
+            "the Inspector's form is below the lower edge of the side panel (the Inspector ends at y {:.0}, the panel at y {:.0}) and the Design bar cannot be folded to make room",
+            inspector.y + inspector.h,
+            dock.y + dock.h
+        ))
     }
 
     pub(crate) fn scroll_inspector(&mut self, delta: f32) -> Result<(), String> {
-        self.fold_design_for_inspector()?;
+        self.require_inspector_form()?;
         let view = self.view();
         let inspector = view
             .root
@@ -439,7 +435,7 @@ impl Film<'_> {
         label: &str,
         role: uiprobe::AccessibleRole,
     ) -> Result<Option<Spot>, String> {
-        self.fold_design_for_inspector()?;
+        self.require_inspector_form()?;
         let Some(inspector) = self
             .view()
             .root

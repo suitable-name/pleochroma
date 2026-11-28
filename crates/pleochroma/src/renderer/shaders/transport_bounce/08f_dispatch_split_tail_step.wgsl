@@ -232,7 +232,7 @@ fn transport_bounce_step(
         lambdas, stokes, radiance, path_pdf, split_radiance, compat,
     );
     var h = bounce_hit_blank();
-    var rc: RayConstants;
+    var rc = RayConstants();
     rc.c_axis = c_axis;
     rc.birefringence_delta = birefringence_delta;
     rc.is_anisotropic = is_anisotropic;

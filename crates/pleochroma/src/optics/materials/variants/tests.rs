@@ -831,3 +831,107 @@ fn malformed_data_is_rejected_with_a_message() {
         .expect_err("a key in two files");
     assert!(error.starts_with("b.toml: sapphire.across"), "{error}");
 }
+
+/// A band centre lies in 250 to 1300 nm and its sigma is below the energy of its centre. A data
+/// entry may mark a band `stand_in` to be exempt; a user variant has no such mark.
+#[test]
+fn band_bounds_apply_to_new_data_and_user_variants() {
+    let entry = |row: &str| {
+        format!(
+            "data_version = 1\n[[variant]]\nmaterial = \"Sapphire\"\nkey = \"sapphire.bounds\"\n\
+             label = \"X\"\nunit = \"per_mm\"\nreference_path_mm = 7.0\nestimated = true\n\
+             sources = [\"s\"]\n[variant.absorption]\npleochroic = true\n\
+             o_ray = [{row}]\ne_ray = [{row}]\n"
+        )
+    };
+    let wavelength = |center: f32, width: f32| {
+        format!(
+            "{{ center_nm = {center:?}, width_nm = {width:?}, peak = 0.1, shape = \"wavelength\" }}"
+        )
+    };
+    let energy = |center: f32, width: f32, extra: &str| {
+        format!(
+            "{{ center_nm = {center:?}, width_nm = {width:?}, peak = 0.1, shape = \"energy\"{extra} }}"
+        )
+    };
+    assert!(data::parse(&entry(&wavelength(500.0, 30.0))).is_ok());
+    assert!(data::parse(&entry(&energy(500.0, 1500.0, ""))).is_ok());
+    // The centre range, at both ends.
+    for center in [249.0, 1301.0] {
+        let error = data::parse(&entry(&wavelength(center, 30.0))).expect_err("centre");
+        assert!(error.contains("centre"), "{error}");
+    }
+    assert!(data::parse(&entry(&wavelength(250.0, 30.0))).is_ok());
+    assert!(data::parse(&entry(&wavelength(1300.0, 30.0))).is_ok());
+    // The width: below the energy of the centre (20000 cm^-1 at 500 nm), or below the centre
+    // wavelength for a wavelength band.
+    let error = data::parse(&entry(&energy(500.0, 20_000.0, ""))).expect_err("width");
+    assert!(error.contains("wider"), "{error}");
+    assert!(data::parse(&entry(&energy(500.0, 19_000.0, ""))).is_ok());
+    assert!(data::parse(&entry(&wavelength(500.0, 500.0))).is_err());
+    // A stand-in band is exempt, the others of the entry are not.
+    assert!(data::parse(&entry(&energy(1500.0, 12_000.0, ", stand_in = true"))).is_ok());
+    assert!(data::parse(&entry(&energy(1500.0, 12_000.0, ", stand_in = false"))).is_err());
+
+    // A user variant is held to the same bounds.
+    let sapphire = built_in("Sapphire");
+    let user = |band: AbsorptionBand| {
+        variant_of(
+            &sapphire,
+            AbsorptionTensor::uniaxial(vec![band], vec![band]),
+        )
+        .validate_for(&sapphire)
+    };
+    assert_eq!(user(band(540.0, 45.0, 0.1)), Ok(()));
+    assert_eq!(
+        user(band(1500.0, 45.0, 0.1)),
+        Err(VariantProblem::CentreOutOfRange)
+    );
+    assert_eq!(
+        user(AbsorptionBand::energy(500.0, 50_000.0, 0.1)),
+        Err(VariantProblem::WidthTooLarge)
+    );
+}
+
+/// The entries stored once per host material (heliodor, red beryl and goshenite on three beryls,
+/// the five glass colors on two glasses) are copies of each other: bands, unit and reference
+/// width agree.
+#[test]
+fn entries_copied_across_materials_stay_equal() {
+    let groups: [(&[&str], &[&str]); 2] = [
+        (
+            &["Emerald", "Aquamarine", "Morganite"],
+            &["Heliodor", "Red Beryl", "Goshenite"],
+        ),
+        (
+            &["Glass (N-BK7)", "Glass (F2)"],
+            &["Cr Green", "Co Blue", "Mn Purple", "Se Ruby", "Se Pink"],
+        ),
+    ];
+    for (materials, labels) in groups {
+        for label in labels {
+            let copies: Vec<ColorVariant> = materials
+                .iter()
+                .map(|material| {
+                    built_in_variants(material)
+                        .into_iter()
+                        .find(|v| v.label == *label)
+                        .unwrap_or_else(|| panic!("{material} has no {label} entry"))
+                })
+                .collect();
+            for copy in &copies[1..] {
+                assert_eq!(
+                    copy.absorption, copies[0].absorption,
+                    "{label}: {} differs from {}",
+                    copy.key, copies[0].key
+                );
+                assert_eq!(copy.unit, copies[0].unit, "{label}: {}", copy.key);
+                assert!(
+                    copy.reference_path_mm.to_bits() == copies[0].reference_path_mm.to_bits(),
+                    "{label}: {}",
+                    copy.key
+                );
+            }
+        }
+    }
+}

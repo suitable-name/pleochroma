@@ -57,9 +57,10 @@ impl WhittedGpuBackend {
     pub const fn is_poisoned(&self) -> bool {
         false
     }
+    /// Always `true` ("not lost, nothing to recover"), like the native facade of a healthy backend.
     #[must_use]
     pub const fn try_recover(&self) -> bool {
-        false
+        true
     }
     pub const fn set_work_limits(&self, _limits: GpuWorkLimits) {}
     /// A build without GPU support prepares nothing.

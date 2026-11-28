@@ -495,6 +495,7 @@ pub fn own_lane(
             String::new()
         },
         address: None,
+        source_differs: false,
     };
     let own = OwnRenderStatus {
         enabled: info.render,
@@ -648,8 +649,7 @@ fn fill_render(
     let jobs = handle
         .job_admin
         .as_ref()
-        .map(super::jobs::JobAdmin::list_cached)
-        .unwrap_or_default();
+        .map_or_default(super::jobs::JobAdmin::list_cached);
     let names = handle.control.device_names();
     status.jobs = job_rows(&jobs, &names, THIS_COMPUTER);
     if let Some(admin) = &handle.job_admin {
@@ -694,8 +694,7 @@ fn fill_render(
     let workers = handle
         .registry
         .as_ref()
-        .map(|registry| registry.workers())
-        .unwrap_or_default();
+        .map_or_default(|registry| registry.workers());
     let mut computers = Vec::new();
     if info.render {
         computers.push(own_row);
@@ -704,8 +703,7 @@ fn fill_render(
     let joined = handle
         .registry
         .as_ref()
-        .map(|registry| registry.capacity())
-        .unwrap_or_default();
+        .map_or_default(|registry| registry.capacity());
     let own_pixels = if info.render {
         crate::validate::MAX_PIXELS
     } else {
@@ -795,8 +793,7 @@ pub fn group_render_computers(
                 name: worker_display_name(first),
                 fingerprint: connections
                     .first()
-                    .map(|c| fingerprint_to_hex(&c.fingerprint))
-                    .unwrap_or_default(),
+                    .map_or_default(|c| fingerprint_to_hex(&c.fingerprint)),
                 own_lane: false,
                 hardware,
                 hardware_name,
@@ -815,6 +812,7 @@ pub fn group_render_computers(
                     String::new()
                 },
                 address: first.peer.map(peer_text),
+                source_differs: group.iter().any(|(info, _)| info.source_differs),
             })
         })
         .collect()
@@ -869,7 +867,7 @@ mod tests {
 
     #[test]
     fn display_name_is_never_empty() {
-        assert!(!default_display_name().is_empty());
+        assert_ne!(default_display_name(), "");
     }
 
     #[test]
@@ -951,7 +949,7 @@ mod tests {
         assert!(rows[0].online);
         assert_eq!(rows[0].name, "guest");
         assert_eq!(rows[0].fingerprint_short, fingerprint_to_hex(&[9; 32])[..8]);
-        assert!(merge_devices(&[], &[], 10).is_empty());
+        assert_eq!(merge_devices(&[], &[], 10), [] as [DeviceStatus; 0]);
     }
 
     #[test]
@@ -971,7 +969,7 @@ mod tests {
         ];
         let owner = format!("certificate:{}", fingerprint_to_hex(&[2; 32]));
         mark_activity(&mut rows, Some((&owner, "Final render")));
-        assert!(rows[0].activity.is_empty());
+        assert_eq!(rows[0].activity, "");
         assert_eq!(rows[1].activity, "Rendering Final render");
         mark_activity(&mut rows, None);
         mark_activity(&mut rows, Some(("address:10.0.0.1", "x")));
@@ -986,7 +984,7 @@ mod tests {
 
         let normal = info_for(&["--ca", "ca.pem"]);
         assert!(!normal.trust_any_certificate);
-        assert!(warnings(&normal, Vec::new()).is_empty());
+        assert_eq!(warnings(&normal, Vec::new()), [] as [String; 0]);
 
         let plain = info_for(&["--insecure-no-tls"]);
         assert!(!plain.encrypted);
@@ -1049,7 +1047,7 @@ mod tests {
 
         let (without_card, _) = own_lane(&info, None, false, None);
         assert_eq!(without_card.hardware, RenderHardware::Cpu);
-        assert!(without_card.activity.is_empty());
+        assert_eq!(without_card.activity, "");
 
         info.compute_mode = ComputeMode::OnlyGpu;
         let (gpu_row, gpu_own) = own_lane(&info, Some("RTX"), false, None);
@@ -1094,7 +1092,7 @@ mod tests {
         assert_eq!(lan_strings(&mixed), vec!["192.168.178.20".to_owned()]);
         let only_virtual = [lan([172, 17, 0, 1], true)];
         assert_eq!(lan_strings(&only_virtual), vec!["172.17.0.1".to_owned()]);
-        assert!(lan_strings(&[]).is_empty());
+        assert_eq!(lan_strings(&[]), [] as [String; 0]);
     }
 
     #[test]
@@ -1184,8 +1182,11 @@ mod tests {
         assert!(status.library.is_none(), "no library file was found");
         assert!(!status.allow_pairing);
         assert!(!status.remote_admin_enabled);
-        assert!(status.devices.is_empty());
-        assert!(status.pending_tokens.is_empty());
+        assert_eq!(status.devices, [] as [DeviceStatus; 0]);
+        assert_eq!(
+            status.pending_tokens,
+            [] as [pleochroma_net::admin::status::PendingToken; 0]
+        );
         assert!(status.warnings.iter().any(|w| w == NO_ENCRYPTION_WARNING));
 
         assert!(handle.shutdown(Duration::from_secs(10)).is_clean());
@@ -1210,6 +1211,7 @@ mod tests {
                 peer: Some(peer.parse().unwrap()),
                 label: label.map(str::to_owned),
                 payload_encoding: PayloadEncoding::Raw,
+                source_differs: false,
             }
         }
 
@@ -1277,7 +1279,7 @@ mod tests {
                 anonymous.fingerprint.is_empty(),
                 "no live connection matched"
             );
-            assert!(anonymous.activity.is_empty());
+            assert_eq!(anonymous.activity, "");
         }
 
         #[test]
@@ -1352,7 +1354,10 @@ mod tests {
                 (worker(2, None, "10.0.0.2:2", cpu), true),
             ];
             assert_eq!(group_render_computers(&workers, &[], |_| None).len(), 2);
-            assert!(group_render_computers(&[], &[], |_| None).is_empty());
+            assert_eq!(
+                group_render_computers(&[], &[], |_| None),
+                [] as [RenderComputerStatus; 0]
+            );
         }
     }
 }

@@ -14,8 +14,9 @@ rather than typing a whole tier from scratch.
 
 Below the tier list, a resizable, collapsible inspector panel has four
 tabs: **Tiers** (its accessible name is Tier), **Preform**, **Optimize** and
-**History**. There is no Schedule tab any more: the cut order is on the Cutting
-Instructions page (Chapter 3). Clicking a tab pill also re-expands the panel if
+**History**. The cut order is on the Cutting
+Instructions page (Chapter 3). This inspector sits in the **Tiers** tab of the side
+panel, whose own tab is also called Tiers. Clicking a tab pill also re-expands the panel if
 it was collapsed. The tier list collapses the same way, through the arrow on its
 **TIERS** header; the inspector then takes all the space the list gave up. This
 chapter covers the Tier tab in full and the Preform tab's proportions/yield
@@ -393,7 +394,7 @@ override holds one.
   | Half-Width | 1 to 3 |
   | Length / Width | 1 to 2.5 |
   | Depth | 1 to 3.5 |
-  | Girdle Y-Offset (mm) | plus and minus half the Depth, in millimetres |
+  | Girdle Y-Offset (mm) | plus and minus half the Depth, in millimeters |
 
   The stone's girdle half-width is 1 in these units, so a rough is never
   narrower than 1. Block and Cylinder roughs use the same ranges, because both
@@ -401,7 +402,7 @@ override holds one.
   **Shift**) and take the same keys as the angle slider (see "The Angle Slider
   and the Typical Menu"). The Y-Offset slider works only once a **Girdle
   Diameter (mm)** is set in the Yield group, because its range is in
-  millimetres; until then it is dimmed and says so. A slider only fills its
+  millimeters; until then it is dimmed and says so. A slider only fills its
   field in and marks the tab "not applied yet" (the **Apply Preform** button is
   highlighted and shows an asterisk); nothing changes in the design until you
   click **Apply Preform**. A slider dims when its field holds text that is not a number.
@@ -566,7 +567,7 @@ Click anywhere in the tier list to give it keyboard focus, then:
 
 Up/Down/Home/End/Page Up/Page Down select immediately; there is no separate
 "keyboard cursor" that needs Enter to load the row. The window's other global
-shortcuts (Ctrl+Z/Y/S, Ctrl+F, Ctrl+1/2/3, F5, Escape — Appendix B) still
+shortcuts (Ctrl+Z/Y/S, Ctrl+F, Ctrl+E, Ctrl+1/2/3, F5, Escape — Appendix B) still
 work while the tier list has keyboard focus.
 
 The whole list is **one Tab stop**, so a long list does not put a Tab stop on
@@ -621,7 +622,7 @@ design stale; click Solve afterwards to see whether it still closes.
 The **Undo** and **Redo** buttons step backward and forward through your
 edit history (adding, saving, removing, detaching, reordering, and
 per-facet editing of tiers; applying a preform; adopting a meet; a
-Retarget; applying an Optimize result). They are greyed out when there is
+Retarget; applying an Optimize result). They are grayed out when there is
 nothing to undo or redo in that direction, and their hover text (and the
 Edit menu) says exactly what they will do — "Undo: Set P1 angle to
 41.0 degrees," for instance — instead of a bare "Undo."
@@ -678,14 +679,14 @@ A tier can carry an authoring-level **target** instead of a raw scale
 value — three of the Meets combo's six choices:
 
 - **Cut to Depth (mm)** — the facet's own plane offset, stated directly in
-  millimetres rather than the model-unit scale value **Exact Scale Value**
+  millimeters rather than the model-unit scale value **Exact Scale Value**
   uses. Converts through the design's own mm-per-unit scale in one pass: the
   design is solved once with this tier bootstrapped at mast `0.0` to measure
-  its own width, the millimetre figure you typed is converted to a mast
+  its own width, the millimeter figure you typed is converted to a mast
   through that measurement, and that mast becomes the tier's real scale
   reference.
 - **Girdle Thickness (mm)** — searches (bisects) this tier's own mast until
-  the *whole design's* girdle is as thick as the millimetre figure you typed,
+  the *whole design's* girdle is as thick as the millimeter figure you typed,
   measured at the girdle line: the corners where girdle facets meet and the
   ends of level edges, the same figure the Preform tab's Girdle Thickness
   readout shows. On a girdle that is not level it is the thinnest point of
@@ -695,7 +696,7 @@ value — three of the Meets combo's six choices:
   have to author this on the actual girdle tier — it resolves the same way
   regardless of which tier carries it, though ordinarily you would put it
   there.- **Table Width (mm)** — searches (bisects) this tier's own mast until the
-  table facet's own measured width matches the millimetre figure you typed.
+  table facet's own measured width matches the millimeter figure you typed.
 
 All three need a **Girdle Diameter (mm)** set on the Preform tab's Yield
 group (Chapter 6) — that is the one figure the mm-per-unit conversion is
@@ -721,7 +722,7 @@ missing anchor does:
   one in Design settings."* Remedy: set **Girdle Diameter (mm)** on the
   Preform tab's Yield group, then Solve again.
 - **The bisection search could not bracket the target.** *"tier N's target
-  could not be bracketed — widen or remove it."* This means the millimetre
+  could not be bracketed — widen or remove it."* This means the millimeter
   figure you typed is outside what the design can physically produce (for
   example, a table width wider than the preform itself allows). Remedy:
   type a more plausible figure, or clear the target and author an ordinary
@@ -832,7 +833,7 @@ tier's current angle as a plain number.
 
 ### Numbers Elsewhere
 
-The same small calculations work in the other number fields of the Edit tab:
+The same small calculations work in the other number fields of the Tiers tab:
 the Exact Scale Value, the Cheater Offset, the Preform Half-Width, Length /
 Width, Depth and Y-offset, the Girdle Diameter and Specific Gravity Override
 of the Yield group, the gear reference angle and the Symmetry Order (which

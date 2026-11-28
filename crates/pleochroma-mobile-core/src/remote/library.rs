@@ -24,7 +24,7 @@
 
 use super::{
     CONNECTION_CANCELLED, DeadlineStream, connect, is_unreachable,
-    rendering::{RunError, client_error, net_error},
+    rendering::{RunError, client_error, net_error, refusal_message},
     saved_ca_tags,
 };
 use crate::{
@@ -284,7 +284,7 @@ fn search_via<T: LibraryTransport>(
     transport: &T,
     query: &LibraryQuery,
 ) -> Result<RemoteSearch, BrowseError<T::Error>> {
-    let gear = query.gear.map(|gear| gear.to_string()).unwrap_or_default();
+    let gear = query.gear.map_or_default(|gear| gear.to_string());
     let spec = SearchSpec {
         text: &query.text,
         shape: query.shape.as_deref().unwrap_or_default(),
@@ -342,8 +342,7 @@ fn card_of_summary(summary: &DesignSummary) -> RemoteCard {
         .designer_info
         .as_deref()
         .and_then(|line| line.split(';').next())
-        .map(str::trim)
-        .unwrap_or_default()
+        .map_or_default(str::trim)
         .to_owned();
     RemoteCard {
         card: LibraryCard {
@@ -445,7 +444,7 @@ fn exchange<S: Read + Write + AnswerDeadline>(
     let reply: LibraryResponse = messages::read_message_bounded(stream, MAX_LIBRARY_REPLY)
         .map_err(|error| ExchangeError::from(net_error(&error)))?;
     match reply {
-        LibraryResponse::Error(error) => Err(ExchangeError::Worker(error.message)),
+        LibraryResponse::Error(error) => Err(ExchangeError::Worker(refusal_message(&error))),
         other => Ok(other),
     }
 }

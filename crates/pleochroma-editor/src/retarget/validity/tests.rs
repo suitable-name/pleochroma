@@ -233,6 +233,7 @@ fn unmeasured_original() -> StoneAnalysis {
 #[test]
 fn the_headline_names_the_thinnest_point_only_when_it_differs_from_the_girdle_figure() {
     let valid = |figures: ValidityFigures| RetargetValidity {
+        look: None,
         status: ValidityStatus::Valid,
         reasons: Vec::new(),
         warnings: Vec::new(),
@@ -270,6 +271,7 @@ fn the_headline_names_the_thinnest_point_only_when_it_differs_from_the_girdle_fi
 #[test]
 fn the_headline_closes_with_the_depth_clause_only_when_both_depth_figures_are_known() {
     let valid = |figures: ValidityFigures| RetargetValidity {
+        look: None,
         status: ValidityStatus::Valid,
         reasons: Vec::new(),
         warnings: Vec::new(),
@@ -311,6 +313,7 @@ fn the_headline_closes_with_the_depth_clause_only_when_both_depth_figures_are_kn
 #[test]
 fn the_detail_lines_quote_the_crown_to_pavilion_ratio_before_the_warnings() {
     let verdict = |status: ValidityStatus, figures: ValidityFigures| RetargetValidity {
+        look: None,
         status,
         reasons: vec![InvalidReason::GirdleGone, InvalidReason::NotClosed],
         warnings: vec!["Careful.".to_string()],
@@ -325,7 +328,9 @@ fn the_detail_lines_quote_the_crown_to_pavilion_ratio_before_the_warnings() {
     let valid = verdict(ValidityStatus::Valid, with_ratio).detail_lines();
     assert_eq!(valid.last().map(String::as_str), Some("Careful."));
     assert!(
-        valid.contains(&"Crown-to-pavilion ratio 0.35 (was 0.36).".to_string()),
+        valid
+            .iter()
+            .any(|i: &String| i == "Crown-to-pavilion ratio 0.35 (was 0.36)."),
         "{valid:?}"
     );
     let ratio_at = valid
@@ -447,6 +452,7 @@ fn a_candidate_that_does_not_close_has_exactly_that_reason() {
 #[test]
 fn the_headline_quotes_the_figures_or_the_first_reason() {
     let valid = RetargetValidity {
+        look: None,
         status: ValidityStatus::Valid,
         reasons: Vec::new(),
         warnings: Vec::new(),
@@ -465,6 +471,7 @@ fn the_headline_quotes_the_figures_or_the_first_reason() {
     );
 
     let invalid = RetargetValidity {
+        look: None,
         status: ValidityStatus::Invalid,
         reasons: vec![
             InvalidReason::GirdleGone,
@@ -665,5 +672,34 @@ fn split_at_girdle_shifts_a_near_vertical_plane_by_its_tiers_side_not_its_lean()
         normal_y.mul_add(-expected_shift, moved).abs() < 1e-14,
         "{moved} vs {}",
         normal_y * expected_shift
+    );
+}
+#[test]
+fn a_verdict_reads_the_look_of_a_stone_that_may_be_applied_and_of_no_other() {
+    let design = brilliant();
+    let original = analyze(&design, true).expect("the brilliant solves and closes");
+    let same: Result<StoneAnalysis, InvalidReason> = Ok(original.clone());
+    let kept = RetargetValidity::judged(&original, &same, Vec::new(), RetargetStrategy::AnglesOnly);
+    assert_eq!(kept.keeps_look(), Some(true), "{:?}", kept.look);
+    assert!(
+        kept.warnings
+            .iter()
+            .all(|warning| !warning.contains("look changes")),
+        "{:?}",
+        kept.warnings
+    );
+    // A stone the gate refuses shows its reasons, not a look.
+    let refused = RetargetValidity::judged(
+        &original,
+        &same,
+        vec![InvalidReason::GirdleGone],
+        RetargetStrategy::AnglesOnly,
+    );
+    assert_eq!(refused.look, None);
+    assert_eq!(refused.keeps_look(), None);
+    // Neither does a verdict without a stone.
+    assert_eq!(
+        RetargetValidity::unchecked(&InvalidReason::GirdleGone).keeps_look(),
+        None
     );
 }

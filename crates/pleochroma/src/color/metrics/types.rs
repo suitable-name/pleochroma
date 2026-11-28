@@ -29,6 +29,16 @@ pub struct GemOpticalMetrics {
     /// `None` for the neutral "no geometry" placeholders and for results that did not trace
     /// the zones (the GPU optics reducer).
     pub aset: Option<AsetAreaShares>,
+    /// `true` when the figures come from a trace of the stone; `false` for the neutral "no
+    /// geometry" placeholders (an empty plane set), whose numbers are display defaults.
+    ///
+    /// A filter that tests a figure against a limit must skip a result with this `false`.
+    pub measured: bool,
+    /// `true` when `fire_index` and `scintillation_pct` were computed; `false` for the
+    /// placeholders and for the Fire-less passes, which carry the neutral values for those two
+    /// figures. `brilliance_pct`, `windowing_pct` and `extinction_pct` are measured whenever
+    /// `measured` is.
+    pub fire_and_scintillation_measured: bool,
 }
 
 /// 19 tilt ELEVATION sample points (camera pitch, not tilt-from-table-up) in exact 5°

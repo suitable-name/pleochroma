@@ -156,10 +156,10 @@ it ("Tilt views don't show the tray reflection."). Remote workers build the mirr
 
 `stone_pose` is `[tilt, turn, spin]` in degrees, default `[0.0, 0.0, 0.0]` (the stone as
 designed). The "STONE POSE" group in the Lighting & Environment tab, the Alt+drag and
-Ctrl+Shift+drag gestures in the Live Render view, **Face the Camera** and **Product Shot** set
-it; the Live Render view, exports and queued jobs draw the stone in it. Tilt is limited to
-`0.0..=180.0` on load, turn and spin are wrapped into `0.0..360.0`, and a component that is
-not a number loads `0.0`. The Edit tab, tilt views and tilt videos, the metrics and the
+Ctrl+Shift+drag gestures in the Design picture, **Face the Camera** and **Product Shot** set
+it; the Design picture, exports and queued jobs draw the stone in it. Tilt is
+limited to `0.0..=180.0` on load, turn and spin are wrapped into `0.0..360.0`, and a component
+that is not a number loads `0.0`. The Diagram, tilt views and tilt videos, the metrics and the
 catalogue previews always show the stone as designed. It persists globally, so the stone is
 posed again after a restart, and the Lighting tab's **Reset this tab** sets it back to
 `[0.0, 0.0, 0.0]`; **Reset Camera** leaves it. Remote workers draw the same pose
@@ -195,14 +195,14 @@ as written for rendering; only the highlighted pill snaps to the nearest rung.
 Render resolution is its own setting (`render_width`/`render_height`), not part
 of either control.
 
-### Parameters Dock, Output Defaults and the Stone Migration
+### Design Panel, Output Defaults and the Stone Migration
 
-Keys written by the Parameters dock (Stone / Lighting & Environment / Render & Output):
+Keys written by the Design panel (Tiers / Stone / Lighting & Environment / Render & Output). A file that still holds the retired keys `parameters_dock_open`, `parameters_dock_tab` and `live_view_mode` loads: unknown keys are ignored, so the panel starts expanded on Tiers.
 
 | Key | Values | Default |
 |---|---|---|
-| `parameters_dock_open` | `true` / `false` | `false` (a file without the key loads folded) |
-| `parameters_dock_tab` | `0` Stone, `1` Lighting & Environment, `2` Render & Output | `0` |
+| `design_panel_folded` | `true` / `false`: the panel folded to its rail | `false` (a file without the key loads expanded) |
+| `design_panel_tab` | `0` Tiers, `1` Stone, `2` Lighting & Environment, `3` Render & Output | `0` |
 | `migrated_stone_effects` | `true` / `false` | `false` for a file without the key, `true` on a brand-new install |
 | `[settings.update_check]` | `enabled` (`true` / `false`; absent = not asked yet), `last_check_unix` (seconds), `skipped_version` (`"0.7.3"`) | not asked, never checked, none skipped |
 | `[settings.output.still]` | `size_preset`, `custom_width`, `custom_height`, `sample_exponent`, `bounces`, `color_space_index`, `compute`, `transfer`, `adaptive_sampling`, `target_noise_index`, `path_cache`, `keep_path_cache`, `beam` (Beam Tracing (Faceted Stones)), `keep_beams` (Keep Beams for Re-Renders) | the still export's defaults (the boxes are `false`). Beam tracing is retired: every build reads and writes `beam` and `keep_beams` unchanged, but only a build with the `beam` feature shows or uses them. Adaptive sampling is an optional build feature (`adaptive-sampling`): every build reads and writes `adaptive_sampling` and `target_noise_index` unchanged, but only a build with the feature shows or uses them |
@@ -316,7 +316,6 @@ optional: a file without it loads the default shown.
 | `export_filename_template` | export filename template | `gem_export_{material}_{width}x{height}_{spp}spp_{timestamp}` |
 | `library_panel_collapsed` | `true` / `false`: the left library panel folded to a rail | `false` |
 | `solid_view_mode` | `0` Solid, `1` Path-Traced, `2` Solid + Path-Traced, `3` Diagram, `4` Ray-Traced, `5` Solid + Ray-Traced | `0` |
-| `live_view_mode` | `0` Solid, `1` Path-Traced: the Live Render tab's mode | `1` for a file without the key |
 | `editor_auto_solve_budget_ms` | milliseconds; a design whose last solve was quicker is re-solved automatically after an edit, `0` turns auto-solve off | `300` |
 | `editor_dock_width`, `editor_inspector_height` | Edit tab layout in logical pixels | `640.0`, `340.0` |
 | `editor_settings_collapsed`, `editor_inspector_collapsed`, `editor_tier_table_collapsed`, `editor_remap_collapsed` | `true` / `false`: which Edit tab sections are folded | `false` |
@@ -325,10 +324,9 @@ optional: a file without it loads the default shown.
 | `suppressed_confirmations` | keys of the confirmation prompts you ticked "Don't ask again" on | empty |
 | `render_body_color_override` | three absorption numbers (each limited to 0..=10) for the Stone tab's color of a view that does not show the open design; absent means "Material default" | absent |
 
-**View modes are saved but not restored.** `solid_view_mode` and `live_view_mode` are
-written whenever you change the mode, but startup does not apply them
-(`gui/startup_settings.rs`): the app always opens on the Live Render tab in Solid mode,
-and the Edit tab's Solid viewport starts in Solid as well.
+**The view mode is saved but not restored.** `solid_view_mode` is written whenever you change
+the mode, but startup does not apply it (`gui/startup_settings.rs`): the picture always starts
+in Solid mode.
 
 ### Remote Endpoint (`RemoteEndpoint`)
 
@@ -422,7 +420,7 @@ only `[settings.remote]`.
 
 ## Ray-Traced View
 
-Ray-Traced is an explicit view choice; startup still opens the Live Render tab in Solid. The existing `solid_view_mode` stores 0 Solid, 1 Path-Traced, 2 Solid + Path-Traced, 3 Diagram, 4 Ray-Traced or 5 Solid + Ray-Traced. `live_view_mode` stores 0 Solid, 1 Path-Traced or 2 Ray-Traced. Both saved mode values track the session but are deliberately not restored at startup.
+Ray-Traced is an explicit view choice; startup still opens the picture in Solid. The existing `solid_view_mode` stores 0 Solid, 1 Path-Traced, 2 Solid + Path-Traced, 3 Diagram, 4 Ray-Traced or 5 Solid + Ray-Traced. The saved mode value tracks the session but is deliberately not restored at startup.
 
 `[settings.ray_trace]` stores `live_taps = 8` (fixed anti-aliasing taps, snapped to 1, 4, 8 or 16) and `fire = true` (three dispersion chains). These controls appear under Ray-Traced View in Advanced Render & Output and reset with that tab. They do not change the Path-Traced sample target or denoise preference. Ray-Traced itself never denoises. Its banded spectral tint, approximate frost and omitted optical effects are described beside the controls.
 

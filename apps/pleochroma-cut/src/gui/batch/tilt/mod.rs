@@ -181,7 +181,7 @@ mod tests {
         );
     }
 
-    /// Runs the single-design entry point to completion, the call the Edit tab's
+    /// Runs the single-design entry point to completion, the call the editor's
     /// "Compute Tilt Curves" button makes off the UI thread (see
     /// `setup_batch_tilt_for_open_design_callback`). Asserts a real, non-degenerate curve
     /// set, not merely `Some` of a default result.

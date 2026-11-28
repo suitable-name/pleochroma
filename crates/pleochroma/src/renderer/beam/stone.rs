@@ -93,8 +93,9 @@ impl BeamStone {
     ///
     /// # Errors
     ///
-    /// [`BeamOff::DegenerateStone`] when `rings` is empty, a ring index is out of range, a ring
-    /// has fewer than three vertices after the clean-up, or an edge is not in exactly two rings.
+    /// [`BeamOff::DegenerateStone`] when `rings` is empty, a ring index is out of range, fewer
+    /// than four rings keep three vertices after the clean-up (a ring that collapses is dropped),
+    /// or an edge is not in exactly two rings.
     pub fn from_rings(
         planes: &[(DVec3, f64)],
         rings: &[(usize, Vec<DVec3>)],
@@ -109,12 +110,26 @@ impl BeamStone {
         }
         merge_near_duplicates(&vertices, &mut id_rings, NEAR_DUPLICATE_REL * radius);
         remove_flat_vertices(&vertices, &mut id_rings, COLLINEAR_REL * radius);
-        compact_ids(&mut vertices, &mut id_rings);
-        if id_rings.iter().any(|ring| ring.len() < 3) {
+        // A micro-facet whose ring collapsed to a point or a segment under the merge is dropped
+        // like a cut-away plane: its neighbours already share the merged vertex. Whether the rest
+        // still closes is decided by the adjacency below.
+        let mut plane_indices: Vec<usize> = rings.iter().map(|(index, _)| *index).collect();
+        let mut at = 0;
+        id_rings.retain(|ring| {
+            let keep = ring.len() >= 3;
+            if keep {
+                at += 1;
+            } else {
+                plane_indices.remove(at);
+            }
+            keep
+        });
+        if id_rings.len() < 4 {
             return Err(BeamOff::DegenerateStone);
         }
+        compact_ids(&mut vertices, &mut id_rings);
         let (edges, neighbours) = build_adjacency(&id_rings)?;
-        let (facet_planes, aliases, facet_of_original) = build_alias_map(planes, rings)?;
+        let (facet_planes, aliases, facet_of_original) = build_alias_map(planes, &plane_indices)?;
         let radius = vertices.iter().map(|v| v.length()).fold(0.0, f64::max);
         Ok(Self {
             vertices,
@@ -442,16 +457,14 @@ type AliasMap = (Vec<(DVec3, f64)>, Vec<Vec<u32>>, Vec<Option<u32>>);
 
 /// Maps every original facet index to the dense facet of its plane and picks each facet's plane.
 ///
-/// Each ring seeds its own original index; any other original plane that coincides with a ring's
-/// plane becomes an alias of the first such ring. A facet's plane is the plane of its lowest
-/// alias, so the choice is the same on every call.
-fn build_alias_map(
-    planes: &[(DVec3, f64)],
-    rings: &[(usize, Vec<DVec3>)],
-) -> Result<AliasMap, BeamOff> {
+/// `ring_planes` lists the plane index of each kept ring. Each ring seeds its own original index;
+/// any other original plane that coincides with a ring's plane becomes an alias of the first such
+/// ring. A facet's plane is the plane of its lowest alias, so the choice is the same on every call.
+fn build_alias_map(planes: &[(DVec3, f64)], ring_planes: &[usize]) -> Result<AliasMap, BeamOff> {
+    let rings = ring_planes;
     let mut aliases: Vec<Vec<u32>> = Vec::with_capacity(rings.len());
     let mut facet_of_original: Vec<Option<u32>> = vec![None; planes.len()];
-    for (facet, (index, _)) in rings.iter().enumerate() {
+    for (facet, index) in rings.iter().enumerate() {
         aliases.push(vec![checked_id(*index)?]);
         facet_of_original[*index] = Some(checked_id(facet)?);
     }
@@ -461,7 +474,7 @@ fn build_alias_map(
         }
         let owner = rings
             .iter()
-            .position(|(index, _)| same_plane(planes[*index], plane));
+            .position(|index| same_plane(planes[*index], plane));
         if let Some(facet) = owner {
             aliases[facet].push(checked_id(original)?);
             facet_of_original[original] = Some(checked_id(facet)?);

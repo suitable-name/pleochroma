@@ -66,6 +66,8 @@ fn record() -> FullDiagramRecord {
         shape_category: Some("5".to_string()),
         angle_settings: Vec::new(),
         frosting: Vec::new(),
+        hand_edits: pleochroma_vault::model::FieldSet::EMPTY,
+        file_fields: pleochroma_vault::model::FieldSet::EMPTY,
         attached_files: vec![
             AttachedFile {
                 name: "capps.asc".to_string(),
@@ -213,6 +215,49 @@ fn row_attachments_skip_design_files_keep_one_asc_and_add_the_diagram_image() {
         ]
     );
     assert_eq!(blobs[1].source_url, "https://example.org/capps.pdf");
+}
+
+/// Every name the row side produces passes the writer's rules: no colon, no trailing dot or
+/// space, no device name, no two names equal without regard to case.
+#[test]
+fn row_attachment_names_pass_the_design_file_write_rules() {
+    let file = |name: &str| AttachedFile {
+        name: name.to_owned(),
+        url: String::new(),
+        content: vec![1, 2, 3],
+    };
+    let files = [
+        file("a:b.pdf"),
+        file("notes. "),
+        file("NUL"),
+        file("con.txt"),
+        file("Report.pdf"),
+        file("report.PDF"),
+        file(".."),
+    ];
+    let blobs = row_attachments(&files, None);
+    let names: Vec<&str> = blobs.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "a_b.pdf",
+            "notes",
+            "_NUL",
+            "_con.txt",
+            "Report.pdf",
+            "attachment"
+        ]
+    );
+    let text = design_file_text(
+        &round_brilliant(),
+        None,
+        &DesignExtras {
+            attachments: &blobs,
+            ..DesignExtras::default()
+        },
+        false,
+    );
+    assert!(text.is_ok(), "{text:?}");
 }
 
 #[test]

@@ -7,9 +7,10 @@
 /// own `local` rows.
 pub const SOURCE_ID_PREFIX: &str = "remote-library:";
 
-/// The `source_id` for the remote identified by `remote_key`: [`SOURCE_ID_PREFIX`] plus the
-/// key. Cut keys a remote by its worker address; the phone keys it by the pairing's CA tag,
-/// because its saved addresses are rewritten when the computer is found again.
+/// The `source_id` for the remote identified by `remote_key`: [`SOURCE_ID_PREFIX`] plus the key.
+///
+/// Cut keys a remote by its worker address; the phone keys it by the pairing's CA tag, because
+/// its saved addresses are rewritten when the computer is found again.
 #[must_use]
 pub fn source_id(remote_key: &str) -> String {
     format!("{SOURCE_ID_PREFIX}{remote_key}")

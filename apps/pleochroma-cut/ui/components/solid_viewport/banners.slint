@@ -1,0 +1,40 @@
+import { ViewportModel } from "../../models/viewport.slint";
+import { RenderJobsModel } from "../../models/render_jobs.slint";
+import { EditProblemBanner, ProblemBannerState } from "problem_banner.slint";
+import { VanishNotice, VanishNoticeState } from "vanish_notice.slint";
+import { ProblemBanner, ProblemState } from "../gem_viewport/problem_banner.slint";
+import { JobViewBanner } from "../render_jobs/job_view_banner.slint";
+
+// The one banner slot under the design viewport's toolbar. The banners that show stand in a
+// column, top centre, in this order: the editor's problem with the solid, a problem with the
+// traced picture, the notice that the last edit cut facets away, the view of a render job. The
+// two banners about the editor's design (the first and the third) never show while the picture
+// is view-only.
+//
+// The host places it with explicit `x`, `y` and `width`, and `height: self.preferred-height`;
+// `room` is the height the column takes with the gap under it, 0 while no banner shows.
+export component DesignBanners inherits VerticalLayout {
+    // The most width a banner may take (the host's width less its margins).
+    in property <length> avail: 760px;
+    out property <length> room: self.preferred-height > 0px ? self.preferred-height + 8px : 0px;
+
+    spacing: 8px;
+    alignment: start;
+
+    if !ViewportModel.view_only && ProblemBannerState.shown: HorizontalLayout {
+        alignment: center;
+        EditProblemBanner { room: root.avail; }
+    }
+    if ProblemState.present: HorizontalLayout {
+        alignment: center;
+        ProblemBanner { avail: root.avail; }
+    }
+    if !ViewportModel.view_only && VanishNoticeState.shown: HorizontalLayout {
+        alignment: center;
+        VanishNotice { room: root.avail; }
+    }
+    if RenderJobsModel.job_view_id >= 0: HorizontalLayout {
+        alignment: center;
+        JobViewBanner { avail: root.avail; }
+    }
+}

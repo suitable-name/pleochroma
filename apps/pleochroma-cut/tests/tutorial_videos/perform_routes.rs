@@ -492,7 +492,7 @@ impl Film<'_> {
             let value_label = match kind {
                 1 => "Facet Names This Facet Meets",
                 2 => "Exact Scale Value",
-                3..=5 => "Value in Millimetres",
+                3..=5 => "Value in Millimeters",
                 _ => return Err(format!("unsupported Meets value kind {kind}")),
             };
             let spot = self
@@ -582,7 +582,6 @@ impl Film<'_> {
     }
 
     /// Films adding or editing a concave tier in `ConcaveFormTab`.
-    #[expect(clippy::too_many_lines, reason = "one filmed route step by step")]
     fn film_concave_tier(&mut self, edit: Option<&str>, tier: &ConcaveTier) -> Result<(), String> {
         let editor = self.ui.global::<EditorModel>();
         if editor.get_inspector_collapsed() {

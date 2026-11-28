@@ -182,8 +182,7 @@ pub fn apply_save(
         .design
         .concave_tiers
         .get(saved_index)
-        .map(|tier| tier.name.clone())
-        .unwrap_or_default();
+        .map_or_default(|tier| tier.name.clone());
     Ok(Saved {
         index: saved_index,
         added: index.is_none(),

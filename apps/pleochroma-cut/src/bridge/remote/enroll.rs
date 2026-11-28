@@ -111,6 +111,9 @@ pub fn claim_error_message(err: &ClaimError) -> String {
              of pleochroma-worker."
                 .to_string()
         }
+        // `ClaimError` can gain variants; a failure this build has no wording for still names
+        // its cause.
+        other => format!("The token could not be redeemed: {other}."),
     }
 }
 
@@ -292,7 +295,7 @@ mod tests {
     #[test]
     fn claim_error_message_for_a_bad_token_never_repeats_a_character_of_it() {
         let message = claim_error_message(&ClaimError::InvalidToken(
-            pleochroma_net::token::TokenError::InvalidCharacter('Q'),
+            pleochroma_net::token::TokenError::InvalidCharacter,
         ));
         assert!(!message.contains('Q'), "{message}");
         assert!(message.to_lowercase().contains("token"), "{message}");

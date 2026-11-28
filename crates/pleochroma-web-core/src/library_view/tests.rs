@@ -1,5 +1,5 @@
 use super::*;
-use crate::library_record::{ImportPlan, plan_import};
+use crate::library_record::{ImportPlan, LocalNames, plan_import};
 use pleochroma_cut_core::ConstraintTier;
 use pleochroma_vault::local::{ImportKind, import_bytes};
 
@@ -40,7 +40,14 @@ fn stored(
     )
     .unwrap_or_else(|failure| panic!("{failure}"));
     let now_ms = (id as f64).mul_add(10_000.0, 1_700_000_000_000.0);
-    let ImportPlan::Store(store) = plan_import(imported.parsed, None, None, now_ms, true) else {
+    let ImportPlan::Store(store) = plan_import(
+        imported.parsed,
+        None,
+        None,
+        &LocalNames::default(),
+        now_ms,
+        true,
+    ) else {
         panic!("a new import is stored");
     };
     let mut entry = store.entry;
@@ -187,6 +194,51 @@ fn the_sort_orders_follow_the_combo() {
     );
 }
 
+/// The in-memory title order is the SQL one: an accented Latin letter sorts as its base letter.
+#[test]
+fn the_title_order_ignores_the_accents_of_latin_letters() {
+    let mut entries = vec![
+        stored("a.asc", "Zircon", 1, "Round", 96).0,
+        stored("b.asc", "Emeraude", 2, "Round", 96).0,
+        stored("c.asc", "Emerald", 3, "Round", 96).0,
+        stored("d.asc", "Opal", 4, "Round", 96).0,
+    ];
+    entries[1].item.title = "\u{c9}meraude".to_owned();
+    let result = run_query(
+        &entries,
+        &LibraryQuery {
+            sort: LibrarySort::Title,
+            ..LibraryQuery::default()
+        },
+    );
+    assert_eq!(
+        titles(&entries, &result),
+        ["Emerald", "\u{c9}meraude", "Opal", "Zircon"]
+    );
+}
+
+/// Kept records answer every query as the entries themselves do.
+#[test]
+fn queries_on_kept_records_equal_queries_on_the_entries() {
+    let entries = library();
+    let records = search_records(&entries);
+    assert_eq!(records.len(), entries.len());
+    for query in [
+        LibraryQuery::default(),
+        LibraryQuery {
+            text: "oval".to_owned(),
+            ..LibraryQuery::default()
+        },
+        LibraryQuery {
+            show_ignored: true,
+            sort: LibrarySort::Title,
+            ..LibraryQuery::default()
+        },
+    ] {
+        assert_eq!(run_query_in(&records, &query), run_query(&entries, &query));
+    }
+}
+
 #[test]
 fn the_filter_options_are_distinct_and_sorted() {
     let mut entries = library();
@@ -256,6 +308,64 @@ fn editing_the_detail_changes_the_listing_and_keeps_the_id() {
     assert!(entry.item.ignored);
     assert_eq!(entry.item.id, 7);
     assert_eq!(entry.item.url, "local://round.asc");
+}
+
+/// What the owner changes in the pane is kept by a re-import; what the pane showed and was saved
+/// as it was is not (the number fields are shown rounded).
+#[test]
+fn an_edit_records_the_fields_it_changes_as_hand_edits() {
+    let (mut entry, _) = stored("round.asc", "Round Brilliant", 1, "Round", 96);
+    entry.detail.lw_ratio = Some("1.23456".to_owned());
+    entry.detail.volume = Some("0.70123".to_owned());
+    let mut fields = detail_fields(&entry);
+    fields.tags = "gift".to_owned();
+    apply_detail_edit(&mut entry, &fields).unwrap();
+    assert_eq!(
+        entry.hand_edits,
+        FieldSet::EMPTY,
+        "tags and marks are no fields"
+    );
+
+    fields.title = "Renamed".to_owned();
+    fields.shape = "Oval".to_owned();
+    fields.designer = "Capps".to_owned();
+    apply_detail_edit(&mut entry, &fields).unwrap();
+    for field in [
+        FieldSet::TITLE,
+        FieldSet::SHAPE,
+        FieldSet::DESIGNER,
+        FieldSet::DESIGNER_INFO,
+    ] {
+        assert!(entry.hand_edits.contains(field), "{field:?}");
+    }
+    for field in [
+        FieldSet::REFRACTIVE_INDEX,
+        FieldSet::LW_RATIO,
+        FieldSet::VOLUME,
+        FieldSet::SOURCE_CITATION,
+    ] {
+        assert!(!entry.hand_edits.contains(field), "{field:?}");
+    }
+
+    // A cleared field is an edit too, and a new one adds to the set.
+    fields.ri = "1.62".to_owned();
+    fields.designer = String::new();
+    apply_detail_edit(&mut entry, &fields).unwrap();
+    assert!(entry.hand_edits.contains(FieldSet::REFRACTIVE_INDEX));
+    assert!(
+        entry.hand_edits.contains(FieldSet::TITLE),
+        "earlier edits stay"
+    );
+}
+
+#[test]
+fn a_refused_edit_leaves_the_hand_edits_alone() {
+    let (mut entry, _) = stored("round.asc", "Round Brilliant", 1, "Round", 96);
+    let mut fields = detail_fields(&entry);
+    fields.title = "Renamed".to_owned();
+    fields.ri = "9".to_owned();
+    assert!(apply_detail_edit(&mut entry, &fields).is_err());
+    assert_eq!(entry.hand_edits, FieldSet::EMPTY);
 }
 
 #[test]
@@ -372,7 +482,14 @@ fn an_psdd_entry_exports_with_its_file_kept_and_its_edits_written() {
     )
     .unwrap_or_else(|failure| panic!("{failure}"));
     let meta_id = design_from_str(&first.text).unwrap().metadata.id;
-    let planned = plan_import(imported.parsed, Some(meta_id.as_str()), None, 5.0e12, true);
+    let planned = plan_import(
+        imported.parsed,
+        Some(meta_id.as_str()),
+        None,
+        &LocalNames::default(),
+        5.0e12,
+        true,
+    );
     let ImportPlan::Store(store) = planned else {
         panic!("a new import is stored");
     };
@@ -441,6 +558,22 @@ fn the_import_notice_counts_what_happened() {
             .summary()
             .contains("2 designs are too large to measure")
     );
+}
+
+#[test]
+fn the_import_notice_says_which_files_were_kept_under_a_numbered_name() {
+    let mut report = ImportReport {
+        added: 1,
+        ..ImportReport::default()
+    };
+    assert!(!report.summary().contains("numbered"));
+    report
+        .renamed
+        .push(("round.asc".to_owned(), "round (2).asc".to_owned()));
+    let text = report.summary();
+    assert!(text.contains("1 file kept under a numbered name"), "{text}");
+    assert!(text.contains("round.asc as round (2).asc"), "{text}");
+    assert_eq!(report.severity(), Severity::Success);
 }
 
 #[test]

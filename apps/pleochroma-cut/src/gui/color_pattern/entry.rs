@@ -40,8 +40,7 @@ fn selected_name(ui: &MainWindow) -> String {
     model
         .get_material_options()
         .row_data(index)
-        .map(|name| name.to_string())
-        .unwrap_or_default()
+        .map_or_default(|name| name.to_string())
 }
 
 /// The stone width setting, millimeters (the default width for `0`).
@@ -58,10 +57,9 @@ fn stone_width_mm(ui: &MainWindow) -> f64 {
 fn load_row(db: &Arc<Mutex<Database>>, name: &str) -> Option<CustomMaterialRow> {
     db.lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .get_custom_materials()
-        .unwrap_or_default()
-        .into_iter()
-        .find(|row| row.name.eq_ignore_ascii_case(name))
+        .get_custom_material(name)
+        .ok()
+        .flatten()
 }
 
 /// Whether the material can show two colors: some birefringence and a non-cubic crystal system.
@@ -134,6 +132,7 @@ fn opening_for(ui: &MainWindow, deps: &Deps, name: &str, adding: bool) -> Result
         material_name: row.name,
         stone_apply: None,
         targets_design: false,
+        shown_design: None,
         pattern,
         import_note,
         stone_width_mm: width,

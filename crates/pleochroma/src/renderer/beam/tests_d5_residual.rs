@@ -3,7 +3,7 @@
 //!
 //! The residual of a batch must equal the plain reference adaptive run when nothing is kept, and
 //! must add up with the beam part to the plain reference when the beams' kept index is used (a
-//! z-test on the frame total). It polls the cancel token and does not depend on the thread count.
+//! z-test on the totals of X, Y and Z over the stone pixels). It polls the cancel token and does not depend on the thread count.
 //! The thresholds and sample counts are named constants; the numbers a run produces are printed
 //! with `eprintln!` and never asserted.
 
@@ -23,7 +23,7 @@ use super::{
     leaf::node_count,
     primary::TileRect,
     residual::{KeptIndex, batch_kept_indices, pack_kept},
-    tests_support::{BeamRig, MAX_BOUNCES, glass},
+    tests_support::{BeamRig, MAX_BOUNCES, glass, stone_pixels},
     tile_residual::{ResidualScene, run_batch_residual, run_batch_residual_with},
 };
 use crate::{
@@ -67,10 +67,10 @@ const PLAIN_SPP: u32 = 128;
 /// The first absolute sample index of the plain stream (an independent stream from the residual).
 const PLAIN_FIRST_SAMPLE: u32 = 100_000;
 
-/// The largest |z| the frame total may show.
+/// The largest |z| the stone total may show.
 const Z_LIMIT: f64 = 5.0;
 
-/// The relative slack of the frame total for the beams' own checked tolerances (guide §12.3: about
+/// The relative slack of the stone total for the beams' own checked tolerances (guide §12.3: about
 /// 0.2 % of a branch in a boundary pixel, plus the spectral and weight tolerances).
 const RELATIVE_SLACK: f64 = 0.02;
 
@@ -92,10 +92,23 @@ const fn fixed_settings(min_spp: u32, max_spp: u32) -> AdaptiveSettings {
     }
 }
 
-/// Settings that let quiet tiles stop at the minimum.
-const fn converging_settings() -> AdaptiveSettings {
+/// The noise targets the subset test tries, from loose to strict, each about 1.41 times below the
+/// one before: the first target at which the tiles of the frame stop at different counts is the
+/// one the test uses.
+const TARGET_LADDER: [f32; 24] = [
+    64.0, 45.0, 32.0, 22.6, 16.0, 11.3, 8.0, 5.66, 4.0, 2.83, 2.0, 1.41, 1.0, 0.707, 0.5, 0.354,
+    0.25, 0.177, 0.125, 0.088, 0.0625, 0.044, 0.031, 0.022,
+];
+
+/// The noise target of the tests that do not choose one.
+const DEFAULT_TARGET: f32 = 0.5;
+
+/// Settings with the noise target `target_noise`: a tile whose noise is below it stops at the
+/// minimum, a noisier one runs on up to the cap. Whether any tile converges before the cap depends
+/// on the target.
+const fn converging_settings(target_noise: f32) -> AdaptiveSettings {
     AdaptiveSettings {
-        target_noise: 0.5,
+        target_noise,
         metric: NoiseMetric::AbsoluteDeltaE,
         min_spp: 512,
         max_spp: FIXED_SPP,
@@ -383,7 +396,8 @@ fn an_empty_kept_index_gives_the_plain_reference_adaptive_run() {
 #[test]
 #[ignore = "over 60 s in the workspace run (2026-11-08); run on request: scripts/run_beam_tests.sh step 03"]
 fn a_subset_batch_with_a_beam_offset_equals_the_restricted_reference_run() {
-    // Quiet tiles stop at the minimum, noisy ones run on: the decisions read the beam part.
+    // Quiet tiles stop at the minimum, noisy ones run on: the decisions read the beam part. The
+    // target is the first of the ladder at which the tiles stop at different counts.
     let rig = BeamRig::cube(glass());
     let frame = frame_scene(&rig);
     let prepared = PreparedMaterial::new(&rig.material);
@@ -391,27 +405,42 @@ fn a_subset_batch_with_a_beam_offset_equals_the_restricted_reference_run() {
     let fixture = Fixture::new(&image, &MIDDLE_TILES, false, true);
     let scene = residual_scene(&rig, &frame, &prepared, RESIDUAL_MIN_SPP);
     let cancel = AtomicBool::new(false);
-    let result = run_batch_residual(
-        &scene,
-        &fixture.batch(),
-        &fixture.offset,
-        &converging_settings(),
-        &cancel,
-    )
-    .expect("not cancelled");
+    let mut table: Vec<(f32, Vec<u32>)> = Vec::new();
+    let mut chosen = None;
+    for target in TARGET_LADDER {
+        let result = run_batch_residual(
+            &scene,
+            &fixture.batch(),
+            &fixture.offset,
+            &converging_settings(target),
+            &cancel,
+        )
+        .expect("not cancelled");
+        let mut spread: Vec<u32> = result.counts.clone();
+        spread.sort_unstable();
+        spread.dedup();
+        table.push((target, spread.clone()));
+        if spread.len() > 1 {
+            chosen = Some((target, spread, result));
+            break;
+        }
+    }
+    let Some((target, spread, result)) = chosen else {
+        panic!(
+            "no target of the ladder separates the tiles (target, distinct counts): {table:?}: \
+             the beam-offset decision is not exercised"
+        );
+    };
+    eprintln!("subset batch: target {target}, distinct sample counts {spread:?}");
     let expected = baseline(
         &rig,
         AdaptiveSettings {
             min_spp: RESIDUAL_MIN_SPP,
-            ..converging_settings()
+            ..converging_settings(target)
         },
         Some(MIDDLE_TILES.as_slice()),
         Some(image.xyz.as_slice()),
     );
-    let mut spread: Vec<u32> = result.counts.clone();
-    spread.sort_unstable();
-    spread.dedup();
-    eprintln!("subset batch: distinct sample counts {spread:?}");
     assert_eq!(result.sum.len(), fixture.offset.len());
     assert_eq!(
         vec_bits(&result.sum),
@@ -456,6 +485,51 @@ fn total_and_variance(offset: &[Vec3], result: &BatchResidual) -> (f64, f64) {
     (total, variance)
 }
 
+/// Per component X, Y and Z: the total of the beam part plus the residual mean over the pixels of
+/// `mask` (in batch order), and the variance estimate of its residual part.
+fn masked_totals(offset: &[Vec3], result: &BatchResidual, mask: &[bool]) -> [(f64, f64); 3] {
+    let mut totals = [(0.0_f64, 0.0_f64); 3];
+    for (index, beam) in offset.iter().enumerate() {
+        if !mask[index] {
+            continue;
+        }
+        let count = result.counts[index];
+        let odd = count / 2;
+        let even = count - odd;
+        let mean = result.sum[index] / count as f32;
+        let mean_a = (result.sum[index] - result.half_b[index]) / even as f32;
+        let mean_b = result.half_b[index] / odd as f32;
+        for (component, total) in totals.iter_mut().enumerate() {
+            total.0 += f64::from(beam[component]) + f64::from(mean[component]);
+            let half_gap = f64::from(mean_a[component] - mean_b[component]) / 2.0;
+            total.1 = half_gap.mul_add(half_gap, total.1);
+        }
+    }
+    totals
+}
+
+/// The stone mask of the frame (row-major) of `rig`.
+fn stone_mask(rig: &BeamRig) -> Vec<bool> {
+    let mut mask = vec![false; (FRAME * FRAME) as usize];
+    for (x, y) in stone_pixels(rig, FRAME) {
+        mask[(y * FRAME + x) as usize] = true;
+    }
+    mask
+}
+
+/// The mask of the pixels of `tiles` in batch order.
+fn gather_mask(mask: &[bool], tiles: &[TileRect]) -> Vec<bool> {
+    let mut out = Vec::new();
+    for tile in tiles {
+        for y in tile.y0..tile.y1 {
+            for x in tile.x0..tile.x1 {
+                out.push(mask[(y * FRAME + x) as usize]);
+            }
+        }
+    }
+    out
+}
+
 #[test]
 #[ignore = "over 60 s in the workspace run (2026-11-08); run on request: scripts/run_beam_tests.sh step 03"]
 fn the_residual_with_the_kept_index_plus_the_beams_matches_the_plain_reference() {
@@ -487,33 +561,52 @@ fn the_residual_with_the_kept_index_plus_the_beams_matches_the_plain_reference()
     let (residual_only, _) = total_and_variance(&nothing.offset, &without);
     let (with_residual, _) = total_and_variance(&[Vec3::ZERO; 1024], &with_kept);
 
-    // The plain reference stream: per sample the frame's Y.
-    let mut aggregate = vec![0.0_f64; PLAIN_SPP as usize];
+    // The plain reference streams over the stone pixels: per sample the stone's X, Y and Z. The
+    // background adds equal light to both sides, so it is left out of the totals.
+    let mask = stone_mask(&rig);
+    let mut aggregate: [Vec<f64>; 3] = std::array::from_fn(|_| vec![0.0_f64; PLAIN_SPP as usize]);
     for y in 0..FRAME {
         for x in 0..FRAME {
+            if !mask[(y * FRAME + x) as usize] {
+                continue;
+            }
             for i in 0..PLAIN_SPP {
                 let sample =
                     reference_sample(&rig, &frame, &prepared, (x, y), PLAIN_FIRST_SAMPLE + i);
                 if sample.is_finite() {
-                    aggregate[i as usize] += f64::from(sample.y);
+                    for (component, stream) in aggregate.iter_mut().enumerate() {
+                        stream[i as usize] += f64::from(sample[component]);
+                    }
                 }
             }
         }
     }
-    let (plain, plain_se) = mean_and_se(&aggregate);
-    let spread = residual_variance.sqrt().hypot(plain_se);
-    let difference = total - plain;
+    let stone = masked_totals(&kept.offset, &with_kept, &gather_mask(&mask, &kept.tiles));
+    for (component, name) in ["X", "Y", "Z"].into_iter().enumerate() {
+        let (plain, plain_se) = mean_and_se(&aggregate[component]);
+        let (total, variance) = stone[component];
+        let spread = variance.sqrt().hypot(plain_se);
+        let difference = total - plain;
+        assert!(
+            plain > 0.0,
+            "the plain reference {name} over the stone is empty"
+        );
+        eprintln!(
+            "cube glass: beams + residual {name} {total:.4}, plain reference {name} {plain:.4} +- \
+             {plain_se:.4}, residual spread {:.4}, difference {difference:+.4} ({:+.3} %)",
+            variance.sqrt(),
+            100.0 * difference / plain.max(1.0e-12)
+        );
+        assert!(
+            difference.abs() <= RELATIVE_SLACK.mul_add(plain.abs(), Z_LIMIT * spread),
+            "beams + residual {name} {total} against the plain reference {plain} (spread {spread})"
+        );
+    }
     eprintln!(
-        "cube glass: beams + residual Y {total:.4}, plain reference Y {plain:.4} +- {plain_se:.4}, \
-         residual spread {:.4}, difference {difference:+.4} ({:+.3} %), residual alone with kept \
-         {with_residual:.4}, without kept {residual_only:.4}, leaves {}",
+        "cube glass: frame beams + residual Y {total:.4}, residual spread {:.4}, residual alone \
+         with kept {with_residual:.4}, without kept {residual_only:.4}, leaves {}",
         residual_variance.sqrt(),
-        100.0 * difference / plain.max(1.0e-12),
         image.stats.leaves
-    );
-    assert!(
-        difference.abs() <= RELATIVE_SLACK.mul_add(plain.abs(), Z_LIMIT * spread),
-        "beams + residual {total} against the plain reference {plain} (spread {spread})"
     );
     assert!(
         with_residual < residual_only,
@@ -582,7 +675,7 @@ fn one_and_eight_threads_are_bit_identical() {
     let fixture = Fixture::new(&image, &MIDDLE_TILES, true, true);
     let scene = residual_scene(&rig, &frame, &prepared, RESIDUAL_MIN_SPP);
     let cancel = AtomicBool::new(false);
-    let settings = converging_settings();
+    let settings = converging_settings(DEFAULT_TARGET);
     let run = |threads: usize| {
         run_batch_residual_with(
             &scene,

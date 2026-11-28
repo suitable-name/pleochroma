@@ -54,14 +54,17 @@ fn run(session: &Weak<Session>, stop: &Stop) {
     let (flag, wake) = &**stop;
     let mut last: Option<(u64, u64)> = None;
     loop {
-        {
-            let stopped = flag.lock().unwrap_or_else(PoisonError::into_inner);
-            let (stopped, _) = wake
-                .wait_timeout_while(stopped, POLL, |stopped| !*stopped)
-                .unwrap_or_else(PoisonError::into_inner);
-            if *stopped {
-                return;
-            }
+        let (guard, _) = wake
+            .wait_timeout_while(
+                flag.lock().unwrap_or_else(PoisonError::into_inner),
+                POLL,
+                |stopped| !*stopped,
+            )
+            .unwrap_or_else(PoisonError::into_inner);
+        let stopped = *guard;
+        drop(guard);
+        if stopped {
+            return;
         }
         let Some(session) = session.upgrade() else {
             return;

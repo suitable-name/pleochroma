@@ -7,7 +7,7 @@ use std::fmt;
 pub enum SourceKind {
     /// A camera RAW or DNG file: black and white level applied, demosaiced, no tone curve.
     Raw,
-    /// A 16-bit PNG or TIFF.
+    /// A 16-bit PNG or TIFF, or a 32-bit float TIFF (linear light, no coding step).
     Tiff16,
     /// An 8-bit JPEG, PNG or TIFF.
     Rgb8,
@@ -29,6 +29,9 @@ pub struct CaptureMeta {
     pub camera_make: Option<String>,
     /// The camera model.
     pub camera_model: Option<String>,
+    /// The EXIF `Orientation` tag (1 to 8). The pixels are used in sensor orientation, which is
+    /// right for a fixed rig; a frame shot with the camera turned differs here.
+    pub orientation: Option<u16>,
 }
 
 /// One camera colour matrix from the file, tagged with the DNG/EXIF illuminant code it belongs
@@ -37,12 +40,10 @@ pub struct CaptureMeta {
 pub struct ColourMatrix {
     /// The illuminant code (the EXIF `LightSource` numbering).
     pub illuminant: u16,
-    /// The matrix, flat and row-major, as the file stores it. In `color_matrices` it is the DNG
-    /// `ColorMatrix`, which maps XYZ to camera RGB (three columns, one row per camera channel):
-    /// the direction is XYZ to camera, so a caller that needs camera to XYZ must invert it. In
-    /// `forward_matrices` it is the DNG `ForwardMatrix`, camera to XYZ (D50). The direction is
-    /// fixed by which list the entry sits in.
-    pub xyz_to_camera_or_forward: Vec<f32>,
+    /// The DNG `ColorMatrix`, flat and row-major as the file stores it. It maps XYZ to camera RGB
+    /// (three columns, one row per camera channel): a caller that needs camera to XYZ must
+    /// invert it.
+    pub xyz_to_camera: Vec<f32>,
 }
 
 /// What the camera says about its own colour, for the spectral calibration.
@@ -60,12 +61,9 @@ pub struct CameraColour {
     /// choice, so treat it as `MatrixXyzWhite::Native`.
     pub camera_to_xyz: [[f32; 4]; 3],
     /// The DNG `ColorMatrix` entries the file carries (direction XYZ to camera), ordered by
-    /// illuminant code.
+    /// illuminant code. The `ForwardMatrix` entries are not read: rawler 0.8 exposes them only
+    /// as raw tag values.
     pub color_matrices: Vec<ColourMatrix>,
-    /// The DNG `ForwardMatrix` entries the file carries, ordered by illuminant code. Empty
-    /// when the file has none; rawler 0.8 exposes them only as raw tag values, which this
-    /// version does not read.
-    pub forward_matrices: Vec<ColourMatrix>,
 }
 
 /// What went wrong in the photometry pipeline.
@@ -142,6 +140,15 @@ pub struct LinearImage {
     pub meta: CaptureMeta,
     /// The camera's own colour data (RAW only).
     pub colour: Option<CameraColour>,
+    /// True when two of the three colours of every pixel were interpolated from neighbouring
+    /// sensor sites (a demosaiced Bayer RAW): the noise of neighbouring pixels is then
+    /// correlated and averaging over an area does not reduce the variance as it does for
+    /// independent pixels.
+    pub demosaiced: bool,
+    /// True when the file carried an ICC profile that does not name itself sRGB (and is not a
+    /// linear 16-bit profile): the values are decoded with the sRGB curve nevertheless, so their
+    /// primaries or tone curve may be off.
+    pub non_srgb_profile: bool,
 }
 
 impl LinearImage {
@@ -157,7 +164,7 @@ impl LinearImage {
         pixels: Vec<[f32; 3]>,
         source: SourceKind,
     ) -> Result<Self, PhotometryError> {
-        if width == 0 || height == 0 || pixels.len() != width * height {
+        if width == 0 || height == 0 || width.checked_mul(height) != Some(pixels.len()) {
             return Err(PhotometryError::Invalid(format!(
                 "{} pixels for a {width}x{height} image",
                 pixels.len()
@@ -173,6 +180,8 @@ impl LinearImage {
             non_linear_source: source != SourceKind::Raw,
             meta: CaptureMeta::default(),
             colour: None,
+            demosaiced: false,
+            non_srgb_profile: false,
         })
     }
 
@@ -187,7 +196,10 @@ impl LinearImage {
         value: [f32; 3],
         source: SourceKind,
     ) -> Result<Self, PhotometryError> {
-        Self::from_pixels(width, height, vec![value; width * height], source)
+        let count = width.checked_mul(height).ok_or_else(|| {
+            PhotometryError::Invalid(format!("a {width}x{height} image is too large"))
+        })?;
+        Self::from_pixels(width, height, vec![value; count], source)
     }
 
     /// The index of pixel `(x, y)` in [`pixels`](Self::pixels).

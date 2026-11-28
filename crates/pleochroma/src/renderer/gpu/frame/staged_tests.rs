@@ -1,0 +1,236 @@
+//! Tests of the staged megakernel (`super`): the switch, the stage plan and the staged kernel
+//! against the megakernel.
+
+use glam::Vec3;
+
+use super::{
+    GpuStageParams, STAGE_NEVER_PARKS, STAGE_WORDS, stage_ends_requested, stage_ends_valid,
+    stage_plan,
+};
+use crate::{
+    geometry::cuts::StandardGemCuts,
+    optics::{
+        materials::GemMaterial,
+        raytracer::{Camera, LightingPreset},
+    },
+    renderer::gpu::{
+        frame::{GpuFrameScene, SortedSwitch, classify_material},
+        merge_tests::renderer_or_skip,
+    },
+};
+
+#[test]
+fn the_switch_reads_off_the_default_and_ascending_lists() {
+    assert_eq!(stage_ends_requested(None), vec![5, 12]);
+    assert_eq!(stage_ends_requested(Some("")), vec![5, 12]);
+    assert_eq!(stage_ends_requested(Some("0")), [] as [u32; 0]);
+    assert_eq!(stage_ends_requested(Some("1")), vec![5, 12]);
+    assert_eq!(stage_ends_requested(Some("8,16")), vec![8, 16]);
+    assert_eq!(stage_ends_requested(Some("5")), vec![5]);
+    assert_eq!(stage_ends_requested(Some(" 5, 12 ")), vec![5, 12]);
+    assert_eq!(stage_ends_requested(Some("2,3,4")), vec![2, 3, 4]);
+    assert_eq!(stage_ends_requested(Some("8,8")), [] as [u32; 0]);
+    assert_eq!(stage_ends_requested(Some("12,5")), [] as [u32; 0]);
+    assert_eq!(stage_ends_requested(Some("0,5")), [] as [u32; 0]);
+    assert_eq!(stage_ends_requested(Some("2,3,4,5")), [] as [u32; 0]);
+    assert_eq!(stage_ends_requested(Some("true")), [] as [u32; 0]);
+}
+
+#[test]
+fn only_short_positive_ascending_lists_are_valid() {
+    assert!(stage_ends_valid(&[]));
+    assert!(stage_ends_valid(&[8]));
+    assert!(stage_ends_valid(&[1, 2, 3]));
+    assert!(!stage_ends_valid(&[0]));
+    assert!(!stage_ends_valid(&[5, 3]));
+    assert!(!stage_ends_valid(&[5, 5]));
+    assert!(!stage_ends_valid(&[1, 2, 3, 4]));
+}
+
+#[test]
+fn a_plan_chains_the_regions_and_ends_with_a_stage_that_never_parks() {
+    let plan = stage_plan(&[8, 16], 32, 1000, usize::MAX).expect("two ends under the cap");
+    assert_eq!(plan.records, 750);
+    assert!(!plan.scaled);
+    let blank = GpuStageParams {
+        mode: 0,
+        first_bounce: 0,
+        end_bounce: 0,
+        in_base: 0,
+        in_counter: 0,
+        in_capacity: 0,
+        out_base: 0,
+        out_counter: 0,
+        out_capacity: 0,
+        pad: [0; 3],
+    };
+    let second_base = u32::try_from(500 * STAGE_WORDS).expect("fits");
+    assert_eq!(
+        plan.params,
+        vec![
+            GpuStageParams {
+                end_bounce: 8,
+                out_capacity: 500,
+                ..blank
+            },
+            GpuStageParams {
+                mode: 1,
+                first_bounce: 8,
+                end_bounce: 16,
+                in_capacity: 500,
+                out_base: second_base,
+                out_counter: 1,
+                out_capacity: 250,
+                ..blank
+            },
+            GpuStageParams {
+                mode: 1,
+                first_bounce: 16,
+                end_bounce: STAGE_NEVER_PARKS,
+                in_base: second_base,
+                in_counter: 1,
+                in_capacity: 250,
+                ..blank
+            },
+        ]
+    );
+}
+
+#[test]
+fn ends_at_or_over_the_cap_drop_out_and_small_budgets_scale_or_decline() {
+    assert!(stage_plan(&[8, 16], 8, 1000, usize::MAX).is_none());
+    assert!(stage_plan(&[], 32, 1000, usize::MAX).is_none());
+    assert!(stage_plan(&[8], 32, 0, usize::MAX).is_none());
+    assert!(stage_plan(&[8], 32, 1000, 0).is_none());
+    let one = stage_plan(&[8, 16], 12, 1000, usize::MAX).expect("the end 8 is under 12");
+    assert_eq!(one.params.len(), 2);
+    assert_eq!(one.records, 500);
+    // Small chunks keep a floor per region.
+    let small = stage_plan(&[8, 16], 32, 100, usize::MAX).expect("plan");
+    assert_eq!(small.records, 128);
+    // 750 wanted, 300 allowed: every region divided by 3.
+    let scaled = stage_plan(&[8, 16], 32, 1000, 300).expect("plan");
+    assert!(scaled.scaled);
+    assert_eq!(scaled.params[0].out_capacity, 166);
+    assert_eq!(scaled.params[1].out_capacity, 83);
+    assert_eq!(scaled.records, 249);
+    // A plan made for a budget fits it, also just under the scaling threshold.
+    for tuples in [900, 1000, 1001, 4000] {
+        let plan = stage_plan(&[8, 16], 32, tuples, 700).expect("plan");
+        assert!(plan.records <= 700, "{tuples}: {}", plan.records);
+    }
+    assert!(stage_plan(&[8, 16], 32, 1000, 1).is_none());
+}
+
+/// The staged kernel against the megakernel on one scene, every stage end set in turn.
+///
+/// Panics with the numbers. A staged run repeated must be bitwise equal (a ray resumed and
+/// a ray left in its thread run the same code on exactly stored state), and it must equal
+/// the megakernel up to compiler rounding between two kernels: at most one pixel in twenty
+/// beyond 1e-3 relative, totals within 1 %.
+fn staged_twin(material_name: &str, test_name: &str) {
+    let Some(mut renderer) = renderer_or_skip(test_name) else {
+        return;
+    };
+    // The staged kernel against the megakernel whatever `PLEOCHROMA_SORTED` says: the sorted
+    // wavefront would take every chunk ahead of both.
+    renderer.set_sorted(SortedSwitch::Off);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let (width, height, spp) = (32u32, 32u32, 3u32);
+    let num_pixels = (width * height) as usize;
+    let material = GemMaterial::by_name(material_name).expect("a built-in material");
+    let scene = GpuFrameScene {
+        camera: &camera,
+        width,
+        height,
+        planes: &planes,
+        facet_finishes: &[],
+        material: &material,
+        max_bounces: 12,
+        environment: LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
+    };
+    let class = classify_material(&material);
+    // A device that cannot run the staged kernel would compare the megakernel with itself:
+    // that is a skip, or a failure where the machine must have a capable GPU.
+    renderer.set_stage_ends(Some(vec![3]));
+    if !renderer.staged_class(class) {
+        assert!(
+            !crate::renderer::gpu::test_support::gpu_required(),
+            "{test_name}: PLEOCHROMA_REQUIRE_GPU=1 but this device cannot run the staged kernel"
+        );
+        println!("skipping {test_name}: this device cannot run the staged kernel");
+        return;
+    }
+    let mut render = |ends: Vec<u32>| {
+        renderer.set_stage_ends(Some(ends));
+        let mut accum = vec![Vec3::ZERO; num_pixels];
+        renderer
+            .accumulate_via_pipeline(&scene, class, 0, spp, &mut accum, None)
+            .expect("the scene is GPU-supported under the studio rig");
+        accum
+    };
+    let plain = render(Vec::new());
+    let plain_total: f32 = plain.iter().map(|p| p.y).sum();
+    assert!(
+        plain_total > 0.0,
+        "{material_name}: a black megakernel image"
+    );
+    // With [1, 2, 3] a ray is handed on three times, and a region that fills up leaves
+    // rays in their threads, so both ways to the end of a path are compared.
+    for ends in [vec![3], vec![2, 5], vec![1, 2, 3]] {
+        let staged = render(ends.clone());
+        let again = render(ends.clone());
+        let bitwise = staged
+            .iter()
+            .zip(&again)
+            .filter(|(a, b)| {
+                a.to_array()
+                    .iter()
+                    .zip(b.to_array().iter())
+                    .any(|(x, y)| x.to_bits() != y.to_bits())
+            })
+            .count();
+        assert_eq!(
+            bitwise, 0,
+            "{material_name}, ends {ends:?}: two staged runs differ in {bitwise} pixels"
+        );
+        let beyond = staged
+            .iter()
+            .zip(&plain)
+            .filter(|(a, b)| {
+                a.to_array()
+                    .iter()
+                    .zip(b.to_array().iter())
+                    .any(|(x, y)| (x - y).abs() > 1e-3f32.mul_add(x.abs().max(y.abs()), 1e-6))
+            })
+            .count();
+        let total: f32 = staged.iter().map(|p| p.y).sum();
+        assert!(
+            beyond * 20 <= num_pixels && (total - plain_total).abs() <= 0.01 * plain_total,
+            "{material_name}, ends {ends:?}: {beyond} of {num_pixels} pixels beyond rounding, \
+             totals {total} vs {plain_total}"
+        );
+    }
+    // Without the staged pipeline the comparisons above set the megakernel against itself.
+    assert!(
+        renderer.staged.pipelines.contains_key(&class),
+        "{material_name}: the staged kernel never ran"
+    );
+}
+
+#[test]
+fn the_staged_kernel_agrees_with_the_megakernel_on_a_uniaxial_stone() {
+    staged_twin(
+        "Zircon",
+        "the_staged_kernel_agrees_with_the_megakernel_on_a_uniaxial_stone",
+    );
+}
+
+#[test]
+fn the_staged_kernel_agrees_with_the_megakernel_on_an_isotropic_stone() {
+    staged_twin(
+        "Diamond",
+        "the_staged_kernel_agrees_with_the_megakernel_on_an_isotropic_stone",
+    );
+}

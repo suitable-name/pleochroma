@@ -1,7 +1,7 @@
 //! [`ScheduleState`] and [`Design::apply_replace_schedule`]: the apply/inverse half of
 //! [`Edit::ReplaceSchedule`], which swaps a design's whole flat tier list in one step.
 
-use super::edit_type::{Edit, EditError};
+use super::edit_type::{Edit, EditError, EditRefusal};
 use crate::design::{
     ConstraintTier, Design, ScheduleMeta, TierFrosting, TierId, TierMeetPick, TierRelation,
     TierSurface, TierTarget,
@@ -67,35 +67,42 @@ impl ScheduleState {
 }
 
 impl Design {
-    /// [`Edit::ReplaceSchedule`]'s own apply/inverse half, split out of
-    /// [`Self::apply_edit`] to keep that function short.
+    /// The checks of an [`Edit::ReplaceSchedule`] that a caller wrote: whether `state` can
+    /// become the design's schedule.
     ///
-    /// Everything is checked before anything is written, so a refused state leaves
-    /// `self` exactly as it was. The inverse is the same variant holding the state this
-    /// call replaced.
+    /// An inverse that restores the design's own earlier state skips this
+    /// ([`super::check::Mode::Restore`]): that state was held, whatever the rules say now.
     ///
     /// # Errors
     ///
     /// [`EditError`] when the state is not usable: a zero gear tooth count or symmetry
-    /// order (`index` 0, like [`Edit::SetSchedule`]); ids that do not match the tiers,
-    /// repeat, or are missing for a target, relation or relation reference; an annotation
+    /// order (`index` 0, like [`Edit::SetSchedule`]), or one above
+    /// `AscParseError::MAX_GEAR_TEETH`; ids that do not match the tiers,
+    /// repeat, or are missing for a target, a relation or another annotation; an annotation
     /// keyed past the last tier; or a tier that shares a name with a concave tier
     /// (`index` is that tier's position).
-    pub(super) fn apply_replace_schedule(
-        &mut self,
-        state: ScheduleState,
-    ) -> Result<Edit, EditError> {
+    pub(super) fn check_replacement(&self, state: &ScheduleState) -> Result<(), EditError> {
         let tier_count = self.tiers.len();
         let new_count = state.tiers.len();
-        let refuse = |index: usize| EditError { index, tier_count };
-        if state.meta.gear_teeth == 0 || state.meta.symmetry_order == 0 {
-            return Err(refuse(0));
-        }
+        let refuse = |index: usize| {
+            EditError::at(index, tier_count).because(EditRefusal::InconsistentSchedule)
+        };
+        Self::validate_schedule(state.meta.gear_teeth, state.meta.symmetry_order, tier_count)?;
         if state.tier_ids.len() != new_count {
             return Err(refuse(new_count));
         }
         let ids: BTreeSet<TierId> = state.tier_ids.iter().copied().collect();
         if ids.len() != new_count {
+            return Err(refuse(new_count));
+        }
+        // Ids share one counter with the concave tiers: an id at or above the state's counter
+        // would be handed out again by the next `AddTier`, and one a concave tier holds would
+        // name two tiers.
+        if state
+            .tier_ids
+            .iter()
+            .any(|id| id.0 >= state.next_tier_id || self.concave_tier_ids.contains(id))
+        {
             return Err(refuse(new_count));
         }
         if let Some(&key) = state
@@ -116,20 +123,31 @@ impl Design {
         {
             return Err(refuse(new_count));
         }
-        let relations_are_whole = state.tier_relations.iter().all(|(id, relation)| {
-            ids.contains(id) && relation.references().iter().all(|read| ids.contains(read))
-        });
-        if !relations_are_whole {
+        // A relation must be driven by a tier of the state. What it reads may be gone:
+        // `RemoveTier` leaves such relations on purpose, so a design can hold one.
+        if state
+            .tier_relations
+            .keys()
+            .any(|driven| !ids.contains(driven))
+        {
             return Err(refuse(new_count));
         }
-        if let Some(position) = state
+        state
             .tiers
             .iter()
             .position(|tier| self.flat_tier_clashes_with_concave(tier))
-        {
-            return Err(refuse(position));
-        }
-        // Healing the id list is a write, so it waits until nothing can be refused.
+            .map_or(Ok(()), |position| {
+                Err(EditError::at(position, tier_count).because(EditRefusal::NameClash))
+            })
+    }
+
+    /// [`Edit::ReplaceSchedule`]'s own apply/inverse half, split out of
+    /// [`Self::apply_edit`] to keep that function short. The state has passed
+    /// [`Self::check_replacement`], or is one the design held.
+    ///
+    /// The inverse is the same variant holding the state this call replaced.
+    pub(super) fn apply_replace_schedule(&mut self, state: ScheduleState) -> Edit {
+        // Healing the id list is a write, so it waits until the edit is checked.
         self.ensure_tier_ids();
         let previous = ScheduleState::of(self);
         self.meta = state.meta;
@@ -143,6 +161,6 @@ impl Design {
         self.tier_frosting = state.tier_frosting;
         self.tier_surfaces = state.tier_surfaces;
         self.tier_meet_picks = state.tier_meet_picks;
-        Ok(Edit::ReplaceSchedule(Box::new(previous)))
+        Edit::ReplaceSchedule(Box::new(previous))
     }
 }

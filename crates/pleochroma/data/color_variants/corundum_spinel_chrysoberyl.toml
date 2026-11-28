@@ -26,6 +26,7 @@ unit = "per_mm"
 reference_path_mm = 7.0
 estimated = false
 sources = [
+  "Measured Cr3+ cross sections of corundum at 100 ppma*cm.",
   "Dubinsky, Stone-Sundberg & Emmett 2020, G&G 56(1) 2-28, absorption cross-section supplement (data/reference_spectra/gia_dubinsky2020_corundum_six_chromophores_sigma_1nm.csv): Cr3+ cross sections, E perp c and E par c, summed at 100 ppma*cm",
   "GIA Appendix 2 calculated color of Cr3+ at 100 ppma*cm (target anchor)",
 ]
@@ -54,6 +55,7 @@ unit = "per_mm"
 reference_path_mm = 7.0
 estimated = false
 sources = [
+  "Measured h.-Fe3+ pair cross sections of corundum at 1.7 ppma*cm.",
   "Dubinsky, Stone-Sundberg & Emmett 2020, G&G 56(1) 2-28, absorption cross-section supplement (data/reference_spectra/gia_dubinsky2020_corundum_six_chromophores_sigma_1nm.csv): h.-Fe3+ pair cross sections at 1.7 ppma*cm",
   "GIA Appendix 2 calculated color of h.-Fe3+ at 1.7 ppma*cm (target anchor)",
 ]
@@ -80,7 +82,7 @@ estimated = true
 sources = [
   "Measured h.-Fe3+ pair cross sections at twice the Yellow variant's density; the density is chosen.",
   "Dubinsky, Stone-Sundberg & Emmett 2020, G&G 56(1) 2-28, absorption cross-section supplement (data/reference_spectra/gia_dubinsky2020_corundum_six_chromophores_sigma_1nm.csv): h.-Fe3+ pair cross sections at 3.4 ppma*cm (the Yellow variant's fit, every peak x 2)",
-  "Chosen for the yellow rim of a parti-color sapphire (2026-11-03): the Yellow variant over a thin rim read a faint cream, where dealer photos of parti sapphires show clear yellow and green zones",
+  "Chosen for the yellow rim of a parti-color sapphire: the Yellow variant over a thin rim read a faint cream, where dealer photos of parti sapphires show clear yellow and green zones",
 ]
 fit_record = "docs/color_variants/fit_records/corundum_spinel_chrysoberyl.md#sapphire-golden-yellow"
 
@@ -193,7 +195,7 @@ unit = "per_mm"
 reference_path_mm = 7.0
 estimated = true
 sources = [
-  "Measured Fe2+-Ti4+ pair cross sections at a chosen medium density (the Sapphire default until 2026-11-03); no published color target.",
+  "Measured Fe2+-Ti4+ pair cross sections at a chosen medium density; no published color target.",
   "Dubinsky, Stone-Sundberg & Emmett 2020, G&G 56(1) 2-28, absorption cross-section supplement (data/reference_spectra/gia_dubinsky2020_corundum_six_chromophores_sigma_1nm.csv): Fe2+-Ti4+ pair at 10 ppma*cm (0.8 of the Sapphire default density); the strength is chosen",
 ]
 fit_record = "docs/color_variants/fit_records/corundum_spinel_chrysoberyl.md#sapphire-medium-blue"
@@ -327,6 +329,7 @@ unit = "per_mm"
 reference_path_mm = 7.0
 estimated = false
 sources = [
+  "Measured Cr3+ cross sections of corundum at 300 ppma*cm.",
   "Dubinsky, Stone-Sundberg & Emmett 2020, G&G 56(1) 2-28, absorption cross-section supplement (data/reference_spectra/gia_dubinsky2020_corundum_six_chromophores_sigma_1nm.csv): Cr3+ at 300 ppma*cm",
   "GIA Appendix 2 Cr3+ colors at 200 and 375 ppma*cm bracket the target",
 ]
@@ -400,8 +403,8 @@ unit = "per_mm"
 reference_path_mm = 7.0
 estimated = true
 sources = [
-  "GIA Cr3+ cross sections at 1.25x the former Ruby default density (800 ppma*cm Cr); the pure-red look is estimated.",
-  "Dubinsky, Stone-Sundberg & Emmett 2020, G&G 56(1) 2-28, absorption cross-section supplement (data/reference_spectra/gia_dubinsky2020_corundum_six_chromophores_sigma_1nm.csv): Cr3+ at 1000 ppma*cm (Cr only, Fe-poor Mogok type); estimated deeper pure red, 1.25x the former Ruby default density (800 ppma*cm Cr; the default is Cr 400 + Fe3+ 1000 since 2026-11-03)",
+  "GIA Cr3+ cross sections at 1.25x a density of 800 ppma*cm Cr; the pure-red look is estimated.",
+  "Dubinsky, Stone-Sundberg & Emmett 2020, G&G 56(1) 2-28, absorption cross-section supplement (data/reference_spectra/gia_dubinsky2020_corundum_six_chromophores_sigma_1nm.csv): Cr3+ at 1000 ppma*cm (Cr only, Fe-poor Mogok type); estimated deeper pure red, 1.25x the density of 800 ppma*cm Cr",
 ]
 fit_record = "docs/color_variants/fit_records/corundum_spinel_chrysoberyl.md#ruby-pigeons-blood"
 
@@ -462,7 +465,7 @@ estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (GRR 3017).",
   "Caltech Mineral Spectroscopy Server, G. R. Rossman, CC BY-NC 4.0: GRR 3017 cobalt-blue spinel, Vietnam, one strength factor 0.31 (data/reference_spectra/variant_spinel_cobalt_blue_grr3017_1p435mm.csv)",
-  "GRR 2381 (variant_spinel_cobalt_blue_grr2381_0p849mm.csv) is a second cobalt-blue stone, not fitted",
+  "GRR 2381 (data/reference_spectra/variant_spinel_cobalt_blue_grr2381_0p849mm.csv) is a second cobalt-blue stone, not fitted",
 ]
 fit_record = "docs/color_variants/fit_records/corundum_spinel_chrysoberyl.md#spinel-cobalt-blue"
 
@@ -493,6 +496,7 @@ unit = "per_mm"
 reference_path_mm = 7.0
 estimated = false
 sources = [
+  "Measured spectrum of a pale lavender spinel.",
   "Caltech Mineral Spectroscopy Server, G. R. Rossman, CC BY-NC 4.0: JQ-7 pale lavender spinel (Fe2+ with minor Cr3+), one path factor of 1.0 cm over the measured 0.0711 cm (data/reference_spectra/variant_spinel_lavender_jq7_0p711mm.csv)",
   "Belley & Palke, G&G 57(3) 2021 (chemistry of grey-violet and purple spinels)",
 ]
@@ -556,10 +560,9 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a golden yellow; beta and gamma rays measured (GRR 171), alpha ray estimated.",
-  "Measured beta and gamma rays of one stone; the alpha ray is estimated",
   "Caltech Mineral Spectroscopy Server, G. R. Rossman, CC BY-NC 4.0: GRR 171 beta ray (E||a) (data/reference_spectra/variant_chrysoberyl_yellow_grr171_beta_1p193mm.csv)",
   "Caltech Mineral Spectroscopy Server, G. R. Rossman, CC BY-NC 4.0: GRR 171 gamma ray (E||b) (data/reference_spectra/variant_chrysoberyl_yellow_grr171_gamma_1p193mm.csv)",
-  "alpha ray (E||c) is estimated as the mean of beta and gamma (no alpha spectrum exists); one factor 0.7 for all three rays: the Chrysoberyl (Yellow) Material Default from 2026-10-27 to 2026-11-03",
+  "alpha ray (E||c) is estimated as the mean of beta and gamma (no alpha spectrum exists); one factor 0.7 for all three rays",
 ]
 fit_record = "docs/color_variants/fit_records/corundum_spinel_chrysoberyl.md#chrysoberyl-golden"
 
@@ -596,7 +599,6 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Beta and gamma rays measured (GRR 874) with Fe3+ from GRR 171; alpha ray and strengths estimated.",
-  "Measured beta and gamma rays of one stone; the alpha ray and the strengths are estimated",
   "Caltech Mineral Spectroscopy Server, G. R. Rossman, CC BY-NC 4.0: GRR 874 alexandrite beta ray (data/reference_spectra/caltech_chrysoberyl_grr874_beta_ch874a_0p717mm.csv)",
   "Caltech Mineral Spectroscopy Server, G. R. Rossman, CC BY-NC 4.0: GRR 874 alexandrite gamma ray (data/reference_spectra/variant_alexandrite_grr874_gamma_0p717mm.csv)",
   "Farrell & Newnham 1965, Am. Mineral. 50, 1972 (axes and the alpha-ray ratios, figure-read); GIA W2019 alexandrite origin table (Brazil: more Fe than Russia); Fe3+ from GRR 171; strengths Cr 0.15, Fe3+ 0.25 chosen",
@@ -639,7 +641,6 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Beta and gamma rays measured (GRR 874) with Fe3+ from GRR 171; alpha ray and strengths estimated.",
-  "Measured beta and gamma rays of one stone; the alpha ray and the strengths are estimated",
   "Caltech Mineral Spectroscopy Server, G. R. Rossman, CC BY-NC 4.0: GRR 874 alexandrite beta ray (data/reference_spectra/caltech_chrysoberyl_grr874_beta_ch874a_0p717mm.csv)",
   "Caltech Mineral Spectroscopy Server, G. R. Rossman, CC BY-NC 4.0: GRR 874 alexandrite gamma ray (data/reference_spectra/variant_alexandrite_grr874_gamma_0p717mm.csv)",
   "Farrell & Newnham 1965, Am. Mineral. 50, 1972 (axes and the alpha-ray ratios, figure-read); GIA W2019 alexandrite origin table (Sri Lanka: low Cr, high Fe); Fe3+ from GRR 171; strengths Cr 0.06, Fe3+ 0.35 chosen",

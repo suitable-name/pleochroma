@@ -54,6 +54,26 @@ pub fn fingerprint(state: &AppState) -> Result<InputFingerprint, String> {
     ]))
 }
 
+/// The completed Deep Solve result's token, taken before a finish-only edit.
+///
+/// Also taken before an undo, redo or History jump over finish-only steps, so
+/// [`keep_current`] can carry it over. `None` for no result, a running or stale one, and every other operation (Optimize and
+/// Retarget score optics, so a finish edit stales them).
+#[must_use]
+pub fn hold_result(state: &AppState) -> Option<OperationToken> {
+    state.operations.hold_geometry_result()
+}
+
+/// Re-stamps the held Deep Solve result to the design as it is now (new generation and
+/// fingerprint), so it stays current and can still be pinned. Returns whether it did.
+pub fn keep_current(state: &mut AppState, held: Option<&OperationToken>) -> bool {
+    let (Some(held), Ok(inputs)) = (held, fingerprint(state)) else {
+        return false;
+    };
+    let generation = state.session.current_generation();
+    state.operations.restamp(held, generation, inputs)
+}
+
 impl DeepSolveJob {
     /// Captures an immutable job from the current design and starts its operation.
     ///
@@ -73,6 +93,9 @@ impl DeepSolveJob {
         let token = state
             .operations
             .begin(state.session.current_generation(), inputs);
+        // The verified search reads geometry and the printed targets only, so a finish-only
+        // edit leaves its result valid (see `keep_current`).
+        state.operations.mark_geometry_only();
         Ok(Self {
             token,
             design: state.session.design.clone(),
@@ -109,8 +132,14 @@ impl DeepSolveJob {
         }
         let tiers = self
             .design
-            .resolved_meet_tier_inputs()
-            .map_err(|error| error.to_string())?;
+            .resolved_meet_tier_inputs_with(&control)
+            .map_err(|error| {
+                if stop() {
+                    "Deep Solve interrupted.".to_owned()
+                } else {
+                    error.to_string()
+                }
+            })?;
         if stop() {
             return Err("Deep Solve interrupted.".into());
         }
@@ -148,7 +177,8 @@ pub fn pin(
 ) -> Result<bool, String> {
     let inputs = fingerprint(state)?;
     let before = state.session.current_generation();
-    if !state.operations.can_apply(result.identity, before, inputs) {
+    let identity = state.operations.current_identity_of(result.identity);
+    if !state.operations.can_apply(identity, before, inputs) {
         return Err("Deep Solve is stale or interrupted. Run it again before pinning.".into());
     }
     if !result.report.accepted {
@@ -410,6 +440,95 @@ mod tests {
             pin(&mut state, &result, 0, Duration::ZERO),
             Err("This tier no longer exists.".to_owned())
         );
+    }
+
+    /// Whether `result` could be applied to the design as it is now.
+    fn applicable(state: &AppState, result: &DeepSolveResult) -> bool {
+        let identity = state.operations.current_identity_of(result.identity);
+        state.operations.can_apply(
+            identity,
+            state.session.current_generation(),
+            fingerprint(state).expect("encodes"),
+        )
+    }
+
+    /// A completed Deep Solve result (geometry-only) of the current design.
+    fn deep_result(state: &mut AppState) -> DeepSolveResult {
+        let result = completed(state, true);
+        state.operations.mark_geometry_only();
+        result
+    }
+
+    /// A haze edit through the finish-edit path, then the Android refresh after it.
+    fn haze_edit(state: &mut AppState, sigma: f64) {
+        use crate::design_state::apply_keeping_solve;
+        use pleochroma_cut_core::Edit;
+        let mut effects = state.session.design.render_effects;
+        effects.inclusion_sigma_s = sigma;
+        apply_keeping_solve(state, Edit::SetRenderEffects { effects }).expect("applies");
+        let generation = state.session.current_generation();
+        state.operations.invalidate_after_edit(generation);
+    }
+
+    #[test]
+    fn a_deep_solve_result_stays_current_after_a_haze_edit_and_can_still_pin() {
+        let mut state = state_with(Some(printed()));
+        let result = deep_result(&mut state);
+        let first = result.identity;
+        haze_edit(&mut state, 0.4);
+        assert!(applicable(&state, &result));
+        let now = state.operations.current_identity_of(first);
+        assert_eq!(now.generation, state.session.current_generation());
+        assert_ne!(now.inputs, first.inputs);
+        // The held identity is a stale copy but still names the run, so pin finds it
+        // (the empty result has no tier to pin: reached past the staleness check).
+        assert_eq!(
+            pin(&mut state, &result, 0, Duration::ZERO),
+            Err("This tier no longer exists.".to_owned())
+        );
+        // Undo and redo of the finish step keep it too.
+        assert!(crate::design_state::undo(&mut state).is_ok());
+        let generation = state.session.current_generation();
+        state.operations.invalidate_after_edit(generation);
+        assert!(applicable(&state, &result));
+        assert!(crate::design_state::redo(&mut state).is_ok());
+        let generation = state.session.current_generation();
+        state.operations.invalidate_after_edit(generation);
+        assert!(applicable(&state, &result));
+    }
+
+    #[test]
+    fn a_deep_solve_result_goes_stale_after_a_geometry_edit() {
+        let mut state = state_with(Some(printed()));
+        let result = deep_result(&mut state);
+        haze_edit(&mut state, 0.4);
+        let angle = state.session.design.tiers[0].angle_deg.abs() + 1.5;
+        let edited = crate::design_state::set_angle_value(&mut state, 0, angle, Duration::ZERO)
+            .expect("the angle edit applies");
+        assert!(edited.changed);
+        let generation = state.session.current_generation();
+        state.operations.invalidate_after_edit(generation);
+        assert!(!applicable(&state, &result));
+        assert!(pin(&mut state, &result, 0, Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn an_optimize_style_result_goes_stale_after_a_haze_edit() {
+        let mut state = state_with(Some(printed()));
+        // Not marked geometry-only: what Optimize and Retarget results are.
+        let result = completed(&mut state, true);
+        assert!(applicable(&state, &result));
+        haze_edit(&mut state, 0.4);
+        assert!(!applicable(&state, &result));
+    }
+
+    #[test]
+    fn a_running_deep_solve_is_not_carried_over_a_haze_edit() {
+        let mut state = adopted_state();
+        let job = DeepSolveJob::capture(&mut state).expect("available");
+        haze_edit(&mut state, 0.4);
+        assert!(job.token.is_cancelled());
+        assert_eq!(state.operations.phase(), Some(&OperationPhase::Stale));
     }
 
     #[test]

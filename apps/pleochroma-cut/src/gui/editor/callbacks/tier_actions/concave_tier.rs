@@ -128,8 +128,7 @@ pub(super) fn setup_concave_tier_callbacks(
             concave_at(&st, position)
                 .and_then(|index| st.design.concave_tiers.get(index))
                 .map(concave_tier_form_fields)
-                .map(data_from_fields)
-                .unwrap_or_default()
+                .map_or_default(data_from_fields)
         });
 
     let state_save = Rc::clone(state);
@@ -234,8 +233,7 @@ fn save_concave_tier(
                     .design
                     .concave_tiers
                     .last()
-                    .map(|tier| tier.name.clone())
-                    .unwrap_or_default();
+                    .map_or_default(|tier| tier.name.clone());
                 drop(st);
                 ui.global::<EditorModel>()
                     .set_selected_tier_index(i32::try_from(position).unwrap_or(-1));

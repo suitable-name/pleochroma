@@ -45,7 +45,7 @@ columns and a bar of buttons at the bottom. The header holds the design's name, 
 **Done** badge of a finished step, the help button and **Close**. Under it runs the
 **step strip**: the progress line ("4 of 12 steps done") and one named cell for each
 step (windowed to the steps around the current one when a design has more than 20),
-green when done, amber when changed since it was marked, grey when still to cut;
+green when done, amber when changed since it was marked, gray when still to cut;
 the current step is outlined in cyan, and each cell carries a color stripe for the
 stage it belongs to (pavilion, girdle or crown). Click a cell to jump to that step.
 A **Cut To** card and a **Next preview** show where the stone stands and what comes next.
@@ -69,7 +69,7 @@ On the left is the step itself:
   facets reach no corner of the stone cut so far reads only its depth, "Cut to depth
   2.81 mm.": cut it to the depth by measurement, as Chapter 11 explains under "Meet
   Points on the Sheet".
-- **Depth** appears when the step has a depth to cut to: the depth in millimetres and
+- **Depth** appears when the step has a depth to cut to: the depth in millimeters and
   the mast reading, or the mast reading alone when the design has no size yet.
 - **Cheater** shows the cheater offset in degrees, in amber so you do not miss it.
 - **Tool** appears for a concave tier (Chapter 16): the tool code, the azimuth, the

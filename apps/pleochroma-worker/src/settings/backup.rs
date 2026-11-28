@@ -11,8 +11,8 @@
 
 use super::{model::CoordinatorSettings, store};
 use aes_gcm::{
-    Aes256Gcm, KeyInit, Nonce,
-    aead::{Aead, Payload},
+    Aes256Gcm, KeyInit,
+    aead::{Aead, Nonce, Payload},
 };
 use argon2::{Algorithm, Argon2, Params, Version};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -458,9 +458,10 @@ fn seal(plain: &[u8], password: &str, kdf: Kdf) -> Result<Vec<u8>, String> {
     let key = derive_key(password, &salt, kdf)?;
     let cipher = Aes256Gcm::new_from_slice(&key[..])
         .map_err(|_| "Could not start the encryption.".to_owned())?;
+    let nonce: Nonce<Aes256Gcm> = nonce.into();
     let sealed = cipher
         .encrypt(
-            Nonce::from_slice(&nonce),
+            &nonce,
             Payload {
                 msg: plain,
                 aad: &out,
@@ -488,9 +489,11 @@ fn open(blob: &[u8], password: &str) -> Result<Vec<u8>, String> {
     let key = derive_key(password, salt, kdf)?;
     let cipher = Aes256Gcm::new_from_slice(&key[..])
         .map_err(|_| "Could not start the decryption.".to_owned())?;
+    let nonce: Nonce<Aes256Gcm> = Nonce::<Aes256Gcm>::try_from(nonce)
+        .map_err(|_| "This file is not a Pleochroma backup.".to_owned())?;
     cipher
         .decrypt(
-            Nonce::from_slice(nonce),
+            &nonce,
             Payload {
                 msg: &blob[HEADER_LEN..],
                 aad: &blob[..HEADER_LEN],

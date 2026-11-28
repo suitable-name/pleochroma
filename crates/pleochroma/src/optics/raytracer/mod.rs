@@ -38,6 +38,12 @@ pub(crate) const NUM_CHANNELS: usize = 8;
 /// app all seed their `max_bounces` from it.
 pub const DEFAULT_MAX_BOUNCES: u32 = 12;
 
+/// The most bounces the tracer runs for one path, whatever `max_bounces` a caller asks for.
+///
+/// The loss-free total internal reflection trains of a stone never end by roulette. Both the
+/// CPU bounce loop and the packed GPU parameters clamp to it.
+pub const MAX_TRACER_BOUNCES: u32 = 256;
+
 // Re-exports keep the `raytracer::X` paths stable. `pub(crate)` ones carry
 // `#[allow(unused_imports)]`: the path must resolve for consumers this build may not compile
 // (feature="gpu" harnesses, crates/pleochroma/tests/), though submodules never go through this hub.
@@ -93,7 +99,7 @@ pub use environment::{
     sample_studio_environment_with_rig_shadow_tray, sample_studio_environment_with_rig_spec_power,
     sample_studio_environment_with_rig_spec_power_tray, studio_spec_power, tray_radiance,
 };
-#[cfg(feature = "gpu")]
+#[cfg(all(feature = "gpu", any(test, feature = "gpu-self-test")))]
 pub(crate) use environment::{
     sun_nee_reference_factor, sun_nee_reference_pdf, sun_nee_reference_sample,
 };
@@ -130,8 +136,6 @@ pub(crate) use absorption::{channel_absorption_alphas_assigned, signed_frame_rot
 pub(crate) use absorption::channel_absorption_alphas;
 
 // refraction.rs
-#[cfg(feature = "gpu")]
-pub(crate) use refraction::per_channel_uniaxial_indices;
 #[allow(
     unused_imports,
     reason = "preserves the pre-split raytracer::X path for same-crate callers outside this \
@@ -142,7 +146,7 @@ pub(crate) use refraction::{
 };
 
 // scattering.rs
-#[cfg(any(test, feature = "gpu"))]
+#[cfg(any(test, feature = "gpu-self-test"))]
 #[allow(
     unused_imports,
     reason = "preserves the pre-split raytracer::henyey_greenstein_phase path; only named by \
@@ -160,8 +164,8 @@ pub(crate) use scattering::{
 };
 
 // Re-export of `scattering::balance_heuristic`, used by `renderer::gpu::transport_check`'s
-// Tier 2 harness (`nee.rs`), which needs `feature = "gpu"`.
-#[cfg(feature = "gpu")]
+// Tier 2 harness (`nee.rs`), which needs `feature = "gpu-self-test"` outside the unit tests.
+#[cfg(all(feature = "gpu", any(test, feature = "gpu-self-test")))]
 #[inline]
 #[must_use]
 pub(crate) fn balance_heuristic(pdf_a: f32, pdf_b: f32) -> f32 {

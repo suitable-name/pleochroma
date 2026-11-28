@@ -439,7 +439,7 @@ mod tests {
         assert_eq!(summary.stored, 2);
         assert_eq!(summary.retention_days, Some(7));
         assert_eq!(summary.max_jobs, 256);
-        assert!(!summary.folder.is_empty());
+        assert_ne!(summary.folder, "");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -486,7 +486,7 @@ mod tests {
         assert_eq!(admin.list().len(), 1);
 
         assert_eq!(admin.delete(&job.job_id).unwrap(), "Job 4");
-        assert!(admin.list().is_empty());
+        assert_eq!(admin.list(), [] as [(String, JobInfo); 0]);
         assert_eq!(admin.delete(&job.job_id).unwrap_err(), UNKNOWN_JOB);
         let leftovers = std::fs::read_dir(&dir)
             .unwrap()

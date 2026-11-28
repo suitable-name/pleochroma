@@ -27,9 +27,10 @@ use pleochroma::optics::{
 /// The longest preset name a scene may carry.
 pub const MAX_PRESET_NAME_LEN: usize = 64;
 
-/// The most facet words a scene may carry (a stone has far fewer planes; the worker also
-/// checks the count against the planes).
-pub const MAX_FACET_SURFACES: usize = 4096;
+/// The most facet words a scene may carry: one per plane at most, so the cap on planes
+/// ([`super::MAX_PLANES`]). [`SceneEffects::validate`] also checks the count against the
+/// scene's own planes.
+pub const MAX_FACET_SURFACES: usize = super::MAX_PLANES;
 
 /// The largest lap, mast distance or sweep radius a scene may name, in millimetres.
 pub const MAX_MACHINE_MM: f32 = 10_000.0;

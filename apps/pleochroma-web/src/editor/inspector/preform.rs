@@ -75,7 +75,7 @@ pub(super) fn push(pcx: &PushCtx<'_>) {
 /// anchor the scale.
 fn mm_per_unit(pcx: &PushCtx<'_>) -> Option<f64> {
     pcx.solved
-        .and_then(|solved| pcx.design.yield_report(solved).mm_per_unit)
+        .and_then(|solved| pcx.design.mm_per_unit_from_solved(solved))
 }
 
 /// Apply Preform: the shape and size, plus the Y-offset when it was typed. One undo step.
@@ -105,7 +105,7 @@ fn apply_preform(ctx: &Ctx) {
         let mm = app.current_solved().and_then(|solved| {
             app.design
                 .as_ref()
-                .and_then(|d| d.session.design.yield_report(solved).mm_per_unit)
+                .and_then(|d| d.session.design.mm_per_unit_from_solved(solved))
         });
         let Some(design_state) = app.design.as_mut() else {
             return;
@@ -154,7 +154,7 @@ fn y_offset_edit(
         return Err("Y-offset must be a finite number.".to_string());
     }
     let mm_per_unit = mm_per_unit.ok_or_else(|| {
-        "Set a girdle diameter and let the design solve before setting a Y-offset in millimetres."
+        "Set a girdle diameter and let the design solve before setting a Y-offset in millimeters."
             .to_string()
     })?;
     Ok(Some(Edit::SetPreformYOffset {

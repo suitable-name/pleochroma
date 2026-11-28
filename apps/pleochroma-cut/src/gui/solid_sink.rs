@@ -135,9 +135,8 @@ fn heal_missing_diagram(
     frame_has_diagram: bool,
     frame_closed: bool,
 ) {
-    let wants_diagram = ui.get_render_view_tab() != 0
-        && EditViewMode::from_raw(ui.global::<SolidPreviewModel>().get_view_mode())
-            == EditViewMode::Diagram;
+    let wants_diagram = EditViewMode::from_raw(ui.global::<SolidPreviewModel>().get_view_mode())
+        == EditViewMode::Diagram;
     if !wants_diagram || frame_has_diagram {
         DIAGRAM_HEALS.set(0);
         return;
@@ -305,6 +304,12 @@ fn sync_planes_and_check_trace_match(
 /// is `false`) only goes to the provisional tier's own session, which needs them for its
 /// outline and handles; nothing else may see them.
 /// Split out of [`SlintSolidSink::apply`] to keep it under the function-length lint.
+///
+/// The cache generation never moves backwards: a finish-only edit re-stamps the cache to the new
+/// generation (`refresh_editor_panel_finish_only`), so a late frame of the generation before it
+/// must not write its masts over the re-stamp ([`cache_accepts`]; the same rule as
+/// `finished_stone::remember_masts`). `apply` already drops a planned frame behind the watermark
+/// (`frame_is_superseded`); this guard keeps the write itself safe too.
 fn store_solved(
     committed: bool,
     generation: u64,
@@ -312,11 +317,24 @@ fn store_solved(
     last_solved: &SolidLastSolved,
 ) {
     if committed {
-        *last_solved
+        let mut guard = last_solved
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((generation, masts));
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache_accepts(guard.as_ref().map(|(stored, _)| *stored), generation) {
+            *guard = Some((generation, masts));
+        }
     } else {
         editor::note_provisional_frame_masts(masts);
+    }
+}
+
+/// Whether a frame of `generation` may overwrite a `solid_last_solved` cache stamped `stored`
+/// (`None` for an empty cache): any cache that is not newer. An equal generation is the same
+/// design's masts again, so it is replaced.
+const fn cache_accepts(stored: Option<u64>, generation: u64) -> bool {
+    match stored {
+        None => true,
+        Some(stored) => stored <= generation,
     }
 }
 

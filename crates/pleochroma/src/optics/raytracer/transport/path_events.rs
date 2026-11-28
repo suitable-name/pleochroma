@@ -56,6 +56,17 @@ pub struct PathEvents {
     pub signature: [u32; 2],
 }
 
+/// The branch-signature kind of a facet event. No variable holds it, so it is derived: a
+/// transmission toggled the inside flag, anything else is the merged reflect code. Shared by this
+/// recorder and the reference tracer's signature accumulator.
+pub(super) const fn event_kind(inside_before: bool, inside_after: bool) -> EventKind {
+    if inside_before == inside_after {
+        EventKind::Reflect
+    } else {
+        EventKind::Transmit
+    }
+}
+
 impl Default for PathEvents {
     fn default() -> Self {
         Self {
@@ -85,11 +96,7 @@ impl PathEvents {
         dir_after: Vec3,
         is_ext_after: bool,
     ) {
-        let kind = if inside_before == inside_after {
-            EventKind::Reflect
-        } else {
-            EventKind::Transmit
-        };
+        let kind = event_kind(inside_before, inside_after);
         let facet = u32::try_from(hit.facet_idx).unwrap_or(u32::MAX);
         self.signature = branch_step(self.signature, facet, kind, is_ext_after);
         if self.first_facet.is_none() {

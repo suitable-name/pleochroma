@@ -19,8 +19,8 @@ use pleochroma_cut_core::{
         hinge::{
             FacetSide, SolidFacets, TierHinge, solid_facets_in, tier_hinges_in, tier_plane_ranges,
         },
+        is_girdle_angle, is_horizontal_angle,
     },
-    optics_hints::is_horizontal_angle_deg,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -42,9 +42,6 @@ pub const KNIFE_EDGE_PERCENT: f64 = 1e-4;
 /// The headline names the thinnest point only when it differs from the girdle figure by more
 /// than this many percentage points: otherwise there is nothing new to say.
 const THINNEST_SHOWN_FROM: f64 = 0.05;
-
-/// Tiers this close to vertical are girdle facets (matches the solver's own rule).
-const GIRDLE_COS_EPS: f64 = 1e-6;
 
 /// The narrowest stone width a percentage is read against (the same floor `StoneProportions`
 /// uses).
@@ -126,8 +123,7 @@ impl StoneAnalysis {
     pub fn tools(&self) -> Vec<ToolPrimitive> {
         self.authored
             .as_ref()
-            .map(|design| design.tools_for_scoring(&self.planes))
-            .unwrap_or_default()
+            .map_or_default(|design| design.tools_for_scoring(&self.planes))
     }
 
     /// The finish of each of this stone's facets: `finishes[i]` is the finish of `planes[i]`,
@@ -139,13 +135,10 @@ impl StoneAnalysis {
     /// not a polished one.
     #[must_use]
     pub fn finishes(&self) -> Vec<FacetFinish> {
-        self.authored
-            .as_ref()
-            .map(|design| {
-                let gpu_planes = design_to_gpu_planes_from_solved(design, &self.solved);
-                design.facet_finishes_from_solved(&self.solved, &gpu_planes)
-            })
-            .unwrap_or_default()
+        self.authored.as_ref().map_or_default(|design| {
+            let gpu_planes = design_to_gpu_planes_from_solved(design, &self.solved);
+            design.facet_finishes_from_solved(&self.solved, &gpu_planes)
+        })
     }
 
     /// This stone with its girdle band thickened by `delta` (in the stone's own units): the
@@ -402,6 +395,10 @@ pub struct RetargetValidity {
     pub reasons: Vec<InvalidReason>,
     /// Things worth knowing that do not make the candidate invalid.
     pub warnings: Vec<String>,
+    /// How a valid candidate compares with the look of the design it started from
+    /// ([`super::look`]); `None` for a candidate that is not valid or has no measurable look.
+    /// A look that changed is also a sentence of [`Self::warnings`].
+    pub look: Option<pleochroma_cut_core::LookReport>,
     /// The figures behind the verdict line.
     pub figures: ValidityFigures,
     /// How the masts were chosen.
@@ -413,6 +410,15 @@ fn percent(value: Option<f64>, decimals: usize) -> String {
 }
 
 impl RetargetValidity {
+    /// Whether the candidate keeps the look of the design it started from: every facet row's
+    /// share of its zone and the order of the rows. `None` when the look was not measured.
+    #[must_use]
+    pub fn keeps_look(&self) -> Option<bool> {
+        self.look
+            .as_ref()
+            .map(pleochroma_cut_core::LookReport::shares_and_order_kept)
+    }
+
     /// A verdict for a design that could not be compared at all.
     #[must_use]
     pub fn unchecked(note: &InvalidReason) -> Self {
@@ -420,6 +426,7 @@ impl RetargetValidity {
             status: ValidityStatus::Unchecked,
             reasons: vec![note.clone()],
             warnings: Vec::new(),
+            look: None,
             figures: ValidityFigures::default(),
             strategy: RetargetStrategy::AnglesOnly,
         }
@@ -441,7 +448,16 @@ impl RetargetValidity {
         let table_now = now.and_then(|analysis| analysis.table_percent);
         let ratio_now = now.and_then(|analysis| analysis.crown_to_pavilion);
         let depth_now = now.and_then(|analysis| analysis.depth_percent);
-        let warnings = now.map_or_else(Vec::new, |analysis| warnings_for(original, analysis));
+        let mut warnings = now.map_or_else(Vec::new, |analysis| warnings_for(original, analysis));
+        // The look is read for a stone that may be applied; one the gate refuses has its
+        // reasons to show instead.
+        let look = now
+            .filter(|_| reasons.is_empty())
+            .and_then(|analysis| super::look::look_between(original, analysis));
+        warnings.extend(
+            look.as_ref()
+                .and_then(|report| super::look::look_warning_for(report, original)),
+        );
         Self {
             status: if reasons.is_empty() {
                 ValidityStatus::Valid
@@ -450,6 +466,7 @@ impl RetargetValidity {
             },
             reasons,
             warnings,
+            look,
             figures: ValidityFigures {
                 girdle_was: original.girdle_percent,
                 girdle_now,

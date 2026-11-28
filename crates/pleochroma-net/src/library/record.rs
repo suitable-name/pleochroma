@@ -73,6 +73,10 @@ pub struct AngleSettingWire {
     /// size and stroke), `None` for a flat tier. Wire counterpart of
     /// `pleochroma_vault::model::angle::AngleSetting::tool_line`.
     pub tool_line: Option<String>,
+    /// The concave tool's name for this tier (e.g. `"Ball 6mm"`), `None` for a flat tier.
+    /// Wire counterpart of `pleochroma_vault::model::angle::AngleSetting::tool`. Appended last
+    /// so every earlier field keeps its postcard position.
+    pub tool: Option<String>,
 }
 
 /// One attachment's METADATA -- never its content.
@@ -97,8 +101,9 @@ pub struct AttachedFileMeta {
 /// One design, in full -- entry + detail + angle settings + attachment METADATA (never
 /// content -- see [`super::LibraryRequest::FetchAttachment`]).
 ///
-/// Wire counterpart of `pleochroma_vault::model::entry::FullDiagramRecord`, minus
-/// attachment content, plus [`Self::version`].
+/// The wire form of `pleochroma_vault::model::entry::FullDiagramRecord`: the entry's and the
+/// detail's fields, the angle settings and the attachments' METADATA (never their content),
+/// plus [`Self::version`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesignRecord {
     /// Identifier of the library entry.
@@ -187,6 +192,15 @@ pub struct DesignRecord {
     /// empty for a design without frosting. Appended last so every earlier field keeps its
     /// postcard position.
     pub frosting: Vec<FrostedTierWire>,
+    /// How many of the design's tiers are concave (tool-cut); `0` for a planar design. Wire
+    /// counterpart of `pleochroma_vault::model::detail::FacetingDiagramDetail::concave_tiers`
+    /// (the same count [`DesignSummary::concave_tiers`] carries). Appended last so every earlier
+    /// field keeps its postcard position.
+    pub concave_tiers: u32,
+    /// How many concave placements the design has in total (a concave tier can be repeated
+    /// around the stone); `0` for a planar design. Wire counterpart of
+    /// `pleochroma_vault::model::detail::FacetingDiagramDetail::concave_facets`. Appended last.
+    pub concave_facets: u32,
 }
 
 /// How one tier of a library design is frosted -- wire counterpart of

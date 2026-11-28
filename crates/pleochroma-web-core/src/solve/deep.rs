@@ -215,7 +215,7 @@ pub fn run_deep_solve(
         Ok(baseline) => baseline,
         Err(error) => return failed_solve(&error),
     };
-    let tiers = match design.resolved_meet_tier_inputs() {
+    let tiers = match design.resolved_meet_tier_inputs_with(&control) {
         Ok(tiers) => tiers,
         Err(error) => return failed_solve(&DesignSolveError::from(error)),
     };

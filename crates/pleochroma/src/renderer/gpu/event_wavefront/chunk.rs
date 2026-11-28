@@ -6,7 +6,11 @@
 //! The scene buffers live in [`scene_buffers`], the per-kernel bind tables in [`bindings`].
 
 mod bindings;
+#[cfg(test)]
+mod census;
 mod scene_buffers;
+
+use std::mem::offset_of;
 
 use wgpu::BufferUsages;
 
@@ -29,7 +33,7 @@ use super::{
     accumulate::{MAX_WORKGROUPS_PER_DIMENSION, WORKGROUP_SIZE},
     clock::Instant,
     diagnostics::{SampleRange, validate_chunk_samples},
-    kernels::{EwKernel, needed_kernels_with_surface},
+    kernels::EwKernel,
     pipelines::EwPipelines,
     readback::map_read,
 };
@@ -44,13 +48,21 @@ fn count_u32(count: usize) -> u32 {
 /// bounds-checks any stray write). Sizing them per ray would add 128 B/ray for nothing.
 const DEBUG_BUFFER_FLOATS: usize = 8;
 
+/// The size of one indirect dispatch slot in bytes: three `u32` workgroup counts.
+const DISPATCH_ARGS_BYTES: wgpu::BufferAddress = 12;
+
 /// Chunk ray buffers, reused and grown across chunks.
 pub struct ChunkRayBuffers {
     pub ew_params: wgpu::Buffer,
+    /// The ray records of the chunk, followed by [`EwKernel::FLAG_RECORDS`] flag records (see
+    /// `dispatch_chunk_rounds`).
     pub ray_core: wgpu::Buffer,
     pub ray_chan: wgpu::Buffer,
     pub ray_hit: wgpu::Buffer,
     pub out_xyz: wgpu::Buffer,
+    /// One indirect dispatch slot per tag value: the workgroup counts a bounce round dispatches
+    /// each kernel with.
+    pub dispatch_args: wgpu::Buffer,
     pub out_radiance: wgpu::Buffer,
     pub out_lambdas: wgpu::Buffer,
     pub out_path_pdf: wgpu::Buffer,
@@ -73,11 +85,13 @@ struct RayStorage {
 fn alloc_ray_storage(device: &wgpu::Device, rays: usize, suffix: &str) -> RayStorage {
     let storage_rw = BufferUsages::STORAGE | BufferUsages::COPY_DST;
     RayStorage {
+        // The rays, then the flag records; the flags are copied out to the dispatch arguments (and
+        // the census reads the records back).
         ray_core: compute::zeroed_buffer::<EwRayCore>(
             device,
             &format!("ew ray core{suffix}"),
-            rays,
-            storage_rw,
+            rays + EwKernel::FLAG_RECORDS,
+            storage_rw | BufferUsages::COPY_SRC,
         ),
         ray_chan: compute::zeroed_buffer::<EwRayChan>(
             device,
@@ -140,6 +154,12 @@ impl ChunkRayBuffers {
             ray_chan: rays.ray_chan,
             ray_hit: rays.ray_hit,
             out_xyz: rays.out_xyz,
+            dispatch_args: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ew dispatch args"),
+                size: EwKernel::FLAG_RECORDS as wgpu::BufferAddress * DISPATCH_ARGS_BYTES,
+                usage: BufferUsages::INDIRECT | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
             out_radiance: compute::zeroed_buffer::<f32>(
                 device,
                 "ew out radiance",
@@ -219,12 +239,98 @@ fn dispatch_pass(
     pass.dispatch_workgroups(workgroups, 1, 1);
 }
 
+/// Records one compute pass dispatching `pipeline` with `bind_group` over the workgroup counts at
+/// `offset` in `args` (an indirect dispatch).
+fn dispatch_pass_indirect(
+    encoder: &mut wgpu::CommandEncoder,
+    label: &str,
+    (pipeline, bind_group): (&wgpu::ComputePipeline, &wgpu::BindGroup),
+    (args, offset): (&wgpu::Buffer, wgpu::BufferAddress),
+) {
+    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: Some(label),
+        timestamp_writes: None,
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, bind_group, &[]);
+    pass.dispatch_workgroups_indirect(args, offset);
+}
+
+/// The byte offset of the `ray_meta` of the flag record of `tag` in `ray_core`: the flag records
+/// follow the `total_rays` ray records, and the first word of `ray_meta` is the workgroup count.
+fn flag_offset(total_rays: usize, tag: u32) -> wgpu::BufferAddress {
+    let record = total_rays + usize::try_from(tag).expect("a tag fits usize");
+    (record * size_of::<EwRayCore>() + offset_of!(EwRayCore, ray_meta)) as wgpu::BufferAddress
+}
+
+/// Writes the flag records of a chunk of `total_rays` rays as a chunk starts: every kernel has no
+/// work (`ray_meta` is `(0, 1, 1, 0)`, the words of an indirect dispatch), until generation hands
+/// the rays on.
+fn write_flag_records(queue: &wgpu::Queue, chunk_buffers: &ChunkRayBuffers, total_rays: usize) {
+    let mut record = <EwRayCore as bytemuck::Zeroable>::zeroed();
+    record.ray_meta = [0, 1, 1, 0];
+    let records = [record; EwKernel::FLAG_RECORDS];
+    queue.write_buffer(
+        &chunk_buffers.ray_core,
+        (total_rays * size_of::<EwRayCore>()) as wgpu::BufferAddress,
+        bytemuck::cast_slice(&records),
+    );
+}
+
+/// Records the dispatch of `kernel` in a bounce round: the count its flag record holds goes to its
+/// dispatch slot, the flag is cleared so that it collects the rays handed to the kernel from now
+/// on, and the pass runs over that count (the ray workgroups, or none).
+///
+/// With `direct` set (an adapter without indirect dispatches) the pass runs over that many
+/// workgroups whatever the flag says.
+fn dispatch_round_kernel(
+    encoder: &mut wgpu::CommandEncoder,
+    chunk_buffers: &ChunkRayBuffers,
+    total_rays: usize,
+    kernel: EwKernel,
+    (pipeline, bind_group): (&wgpu::ComputePipeline, &wgpu::BindGroup),
+    direct: Option<u32>,
+) {
+    if let Some(workgroups) = direct {
+        dispatch_pass(
+            encoder,
+            kernel.entry_point(),
+            pipeline,
+            bind_group,
+            workgroups,
+        );
+        return;
+    }
+    let tag = kernel
+        .tag()
+        .expect("a bounce kernel takes the rays of a tag");
+    let flag = flag_offset(total_rays, tag);
+    let slot = wgpu::BufferAddress::from(tag) * DISPATCH_ARGS_BYTES;
+    encoder.copy_buffer_to_buffer(
+        &chunk_buffers.ray_core,
+        flag,
+        &chunk_buffers.dispatch_args,
+        slot,
+        DISPATCH_ARGS_BYTES,
+    );
+    encoder.clear_buffer(&chunk_buffers.ray_core, flag, Some(4));
+    dispatch_pass_indirect(
+        encoder,
+        kernel.entry_point(),
+        (pipeline, bind_group),
+        (&chunk_buffers.dispatch_args, slot),
+    );
+}
+
 /// Uploads one dispatch round's [`EwParams`] into the chunk's uniform.
 fn write_ew_params(queue: &wgpu::Queue, chunk_buffers: &ChunkRayBuffers, params: &EwParams) {
     queue.write_buffer(&chunk_buffers.ew_params, 0, bytemuck::bytes_of(params));
 }
 
 /// Executes one chunk dispatch and reads back the GPU-reduced per-pixel XYZ floats.
+///
+/// `kernels` is the scene's kernel list in dispatch order (`needed_kernels_with_surface`), which
+/// the caller computes once per call.
 #[cfg_attr(
     target_arch = "wasm32",
     expect(
@@ -239,11 +345,11 @@ fn write_ew_params(queue: &wgpu::Queue, chunk_buffers: &ChunkRayBuffers, params:
 pub(crate) async fn execute_chunk(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    pipelines: &mut EwPipelines,
+    (pipelines, binds): (&mut EwPipelines, &mut Option<ChunkBinds>),
     scene_buffers: &SceneBuffers,
     chunk_buffers: &ChunkRayBuffers,
     scene: &FrameScene<'_>,
-    (material_class, ground_arm): (u32, bool),
+    (material_class, kernels): (u32, &[EwKernel]),
     pixel_offset: usize,
     pixels_this_chunk: usize,
     spp: u32,
@@ -264,19 +370,18 @@ pub(crate) async fn execute_chunk(
         });
     }
 
-    // Compile every needed pipeline, then build one bind group per kernel. The kernel list is
-    // in dispatch order: generate, extend, [scatter, scatter_oriented, nee_hg], surface,
-    // [zoned_absorb], arms (the uniaxial entry's transmit half after its reflect half), split,
-    // tail, finalize.
-    let kernels = needed_kernels_with_surface(material_class, scene, ground_arm);
-    for &kernel in &kernels {
+    // Compile every needed pipeline, then take one bind group per kernel (kept while the buffers
+    // stay the same). The kernel list is in dispatch order: generate, extend, [scatter,
+    // scatter_oriented, nee_hg], surface, [zoned_absorb], arms (the uniaxial entry's transmit
+    // half after its reflect half), split, tail, finalize.
+    for &kernel in kernels {
         pipelines.ensure(device, kernel, material_class);
     }
-    let binds = build_binds(
+    let cached = ensure_binds(
+        binds,
         device,
         pipelines,
-        &kernels,
-        material_class,
+        (material_class, kernels),
         scene_buffers,
         chunk_buffers,
     );
@@ -293,7 +398,7 @@ pub(crate) async fn execute_chunk(
         material_class,
         params,
         total_rays,
-        binds: &binds,
+        binds: &cached.kernels,
         live_generate: None,
     });
     if let Some((_step, started)) = first_dispatch {
@@ -321,7 +426,7 @@ pub(crate) async fn execute_chunk(
     reduce_to_staging(
         device,
         queue,
-        pipelines,
+        (&*pipelines, &cached.reduce),
         chunk_buffers,
         pixels_this_chunk,
         spp,
@@ -350,11 +455,10 @@ fn first_step(kind: StepKind) -> StepGuard {
 /// Writes the tracer event of a session's first dispatch or first readback.
 fn note_first(kind: StepKind, started: Instant) {
     let ms = started.elapsed().as_millis();
-    match kind {
-        StepKind::FirstDispatch => {
-            tracing::info!(target: diag::TRACER_TARGET, ms, "first dispatch");
-        }
-        _ => tracing::info!(target: diag::TRACER_TARGET, ms, "first readback"),
+    if matches!(kind, StepKind::FirstDispatch) {
+        tracing::info!(target: diag::TRACER_TARGET, ms, "first dispatch");
+    } else {
+        tracing::info!(target: diag::TRACER_TARGET, ms, "first readback");
     }
 }
 
@@ -378,10 +482,10 @@ fn note_first(kind: StepKind, started: Instant) {
 pub(crate) fn dispatch_chunk_live(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    pipelines: &mut EwPipelines,
+    (pipelines, binds): (&mut EwPipelines, &mut Option<ChunkBinds>),
     (scene_buffers, chunk_buffers): (&SceneBuffers, &ChunkRayBuffers),
     scene: &FrameScene<'_>,
-    (material_class, ground_arm): (u32, bool),
+    (material_class, kernels): (u32, &[EwKernel]),
     params: &GpuTransportParams,
     total_rays: usize,
     live_generate: (&wgpu::ComputePipeline, &wgpu::BindGroup),
@@ -396,15 +500,14 @@ pub(crate) fn dispatch_chunk_live(
             actual: total_rays,
         });
     }
-    let kernels = needed_kernels_with_surface(material_class, scene, ground_arm);
-    for &kernel in &kernels {
+    for &kernel in kernels {
         pipelines.ensure(device, kernel, material_class);
     }
-    let binds = build_binds(
+    let cached = ensure_binds(
+        binds,
         device,
         pipelines,
-        &kernels,
-        material_class,
+        (material_class, kernels),
         scene_buffers,
         chunk_buffers,
     );
@@ -418,7 +521,7 @@ pub(crate) fn dispatch_chunk_live(
         material_class,
         params,
         total_rays,
-        binds: &binds,
+        binds: &cached.kernels,
         live_generate: Some(live_generate),
     });
     Ok(())
@@ -443,6 +546,14 @@ struct ChunkRoundContext<'a, 'scene> {
 
 /// Submits generate, each bounce round, and survivor finalization in that order.
 fn dispatch_chunk_rounds(context: &ChunkRoundContext<'_, '_>) {
+    // A recording census (test builds) runs the rounds itself, one kernel per submission.
+    #[cfg(test)]
+    {
+        if census::recording() {
+            census::dispatch_rounds(context);
+            return;
+        }
+    }
     let ChunkRoundContext {
         device,
         queue,
@@ -476,9 +587,11 @@ fn dispatch_chunk_rounds(context: &ChunkRoundContext<'_, '_>) {
         pad3: 0,
     };
 
-    // 2. Upload per-chunk transport params and dispatch ew_generate (bounce = 0).
+    // 2. Upload per-chunk transport params and the empty flag records, and dispatch ew_generate
+    // (bounce = 0), which hands every ray to the extend kernel.
     queue.write_buffer(&scene_buffers.params, 0, bytemuck::bytes_of(params));
     write_ew_params(queue, chunk_buffers, &ew_params(0, 0));
+    write_flag_records(queue, chunk_buffers, total_rays);
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("ew_generate encoder"),
     });
@@ -497,19 +610,23 @@ fn dispatch_chunk_rounds(context: &ChunkRoundContext<'_, '_>) {
     );
     queue.submit(Some(encoder.finish()));
 
-    // 3. Bounce loop: every kernel after Generate, in list order, once per round.
+    // 3. Bounce loop: every kernel after Generate, in list order, once per round, over the
+    // workgroups its flag record counts (none when no ray waits for it). An adapter without
+    // indirect dispatches runs every kernel over every ray slot.
+    let direct = (!pipelines.indirect_dispatch()).then_some(ray_workgroups);
     for bounce in 0..scene.max_bounces {
         write_ew_params(queue, chunk_buffers, &ew_params(bounce, 0));
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("ew bounce round encoder"),
         });
         for (kernel, bind_group) in binds.iter().skip(1) {
-            dispatch_pass(
+            dispatch_round_kernel(
                 &mut encoder,
-                kernel.entry_point(),
-                pipelines.get(*kernel, material_class),
-                bind_group,
-                ray_workgroups,
+                chunk_buffers,
+                total_rays,
+                *kernel,
+                (pipelines.get(*kernel, material_class), bind_group),
+                direct,
             );
         }
         queue.submit(Some(encoder.finish()));
@@ -534,7 +651,7 @@ fn dispatch_chunk_rounds(context: &ChunkRoundContext<'_, '_>) {
 fn reduce_to_staging(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    pipelines: &EwPipelines,
+    (pipelines, bg_reduce): (&EwPipelines, &wgpu::BindGroup),
     chunk_buffers: &ChunkRayBuffers,
     pixels_this_chunk: usize,
     spp: u32,
@@ -551,17 +668,6 @@ fn reduce_to_staging(
         }),
     );
 
-    let bg_reduce = compute::bind_buffers(
-        device,
-        "ew reduce bind group",
-        pipelines.reduce_pipeline(),
-        &[
-            (0, &chunk_buffers.reduce_params),
-            (1, &chunk_buffers.out_xyz),
-            (2, &chunk_buffers.pixel_output),
-        ],
-    );
-
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("ew reduce and copy encoder"),
     });
@@ -569,7 +675,7 @@ fn reduce_to_staging(
         &mut encoder,
         "ew reduce pass",
         pipelines.reduce_pipeline(),
-        &bg_reduce,
+        bg_reduce,
         reduce_workgroups,
     );
 
@@ -595,6 +701,114 @@ pub(super) const fn scene_binding_bytes(
         (packed_len * size_of::<crate::geometry::GpuFacetPlane>()) as wgpu::BufferAddress,
         (packed_len * size_of::<u32>()) as wgpu::BufferAddress,
     )
+}
+
+/// What a set of bind groups was built from; another key means they are built again.
+#[derive(PartialEq)]
+struct BindKey {
+    /// The material class the pipelines of the kernels were compiled for.
+    material_class: u32,
+    /// The kernel list, in dispatch order.
+    kernels: Vec<EwKernel>,
+    /// The entry count of the `planes` and `facet_finishes` bindings.
+    planes_len: usize,
+    /// Every buffer a kernel or the reduction binds, in a fixed order.
+    buffers: Vec<wgpu::Buffer>,
+}
+
+/// The bind groups of one kernel list and the reduction, kept across chunks and calls.
+pub(crate) struct ChunkBinds {
+    /// What the groups below were built from.
+    key: BindKey,
+    /// One bind group per kernel, in dispatch order.
+    kernels: Vec<(EwKernel, wgpu::BindGroup)>,
+    /// The bind group of the reduction.
+    reduce: wgpu::BindGroup,
+}
+
+/// The key of the bind groups of `kernels` over the given scene and chunk buffers.
+fn bind_key(
+    kernels: &[EwKernel],
+    material_class: u32,
+    scene: &SceneBuffers,
+    chunk: &ChunkRayBuffers,
+) -> BindKey {
+    let mut buffers = vec![
+        scene.camera.clone(),
+        scene.params.clone(),
+        scene.material.clone(),
+        scene.planes.clone(),
+        scene.facet_finishes.clone(),
+        scene.hdr_env.texels.clone(),
+        scene.hdr_env.dims.clone(),
+        scene.hdr_env.dist_func.clone(),
+        scene.hdr_env.dist_cdf.clone(),
+        scene.hdr_env.dist_dims.clone(),
+        chunk.ew_params.clone(),
+        chunk.ray_core.clone(),
+        chunk.ray_chan.clone(),
+        chunk.ray_hit.clone(),
+        chunk.out_xyz.clone(),
+        chunk.out_radiance.clone(),
+        chunk.out_lambdas.clone(),
+        chunk.out_path_pdf.clone(),
+        chunk.out_compat.clone(),
+        chunk.reduce_params.clone(),
+        chunk.pixel_output.clone(),
+    ];
+    buffers.extend(scene.optics_tables.buffer().cloned());
+    BindKey {
+        material_class,
+        kernels: kernels.to_vec(),
+        planes_len: scene.planes_len,
+        buffers,
+    }
+}
+
+/// The bind group of the reduction of `out_xyz` into `pixel_output`.
+fn bind_reduce(
+    device: &wgpu::Device,
+    pipelines: &EwPipelines,
+    chunk_buffers: &ChunkRayBuffers,
+) -> wgpu::BindGroup {
+    compute::bind_buffers(
+        device,
+        "ew reduce bind group",
+        pipelines.reduce_pipeline(),
+        &[
+            (0, &chunk_buffers.reduce_params),
+            (1, &chunk_buffers.out_xyz),
+            (2, &chunk_buffers.pixel_output),
+        ],
+    )
+}
+
+/// The cached bind groups of `kernels` and the reduction, built again when what they were built
+/// from changed. Every pipeline of `kernels` must exist (`EwPipelines::ensure`).
+fn ensure_binds<'c>(
+    cache: &'c mut Option<ChunkBinds>,
+    device: &wgpu::Device,
+    pipelines: &EwPipelines,
+    (material_class, kernels): (u32, &[EwKernel]),
+    scene_buffers: &SceneBuffers,
+    chunk_buffers: &ChunkRayBuffers,
+) -> &'c ChunkBinds {
+    let key = bind_key(kernels, material_class, scene_buffers, chunk_buffers);
+    if cache.as_ref().is_none_or(|cached| cached.key != key) {
+        *cache = Some(ChunkBinds {
+            kernels: build_binds(
+                device,
+                pipelines,
+                kernels,
+                material_class,
+                scene_buffers,
+                chunk_buffers,
+            ),
+            reduce: bind_reduce(device, pipelines, chunk_buffers),
+            key,
+        });
+    }
+    cache.as_ref().expect("the bind groups were just built")
 }
 
 /// One bind group per kernel of `kernels`, in the same order.

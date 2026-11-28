@@ -86,46 +86,6 @@ fn wt_sample_daylight_dome(
     return (above + ground) * (spec_power * exposure);
 }
 
-// ASET-style contrast view (model id 4): `optics::raytracer::environment::rig::aset_radiance`.
-// `spec_power` is the wavelength in nm here (the callers pass it for model 4), not an
-// illuminant power. Zones by `d.y` = sin(elevation): green 0-45, red 45-75, blue 75-90.
-const wt_ASET_RED_NM: f32 = 610.0;
-const wt_ASET_GREEN_NM: f32 = 540.0;
-const wt_ASET_BLUE_NM: f32 = 460.0;
-const wt_ASET_SIGMA_NM: f32 = 8.493218;
-const wt_ASET_RED_GAIN: f32 = 8.0;
-const wt_ASET_GREEN_GAIN: f32 = 5.0;
-const wt_ASET_BLUE_GAIN: f32 = 16.0;
-const wt_ASET_EDGE_45_LO: f32 = 0.6871068;
-const wt_ASET_EDGE_45_HI: f32 = 0.7271068;
-const wt_ASET_EDGE_75_LO: f32 = 0.9459258;
-const wt_ASET_EDGE_75_HI: f32 = 0.9859258;
-
-fn wt_aset_band(lambda_nm: f32, centre_nm: f32) -> f32 {
-    let z = (lambda_nm - centre_nm) / wt_ASET_SIGMA_NM;
-    return exp(-0.5 * z * z);
-}
-
-fn wt_aset_radiance(
-    d: vec3<f32>,
-    spec_power: f32,
-    exposure: f32,
-    key_dir: vec3<f32>,
-    observer: vec3<f32>,
-    shadow: vec2<f32>,
-) -> f32 {
-    let horizon = wt_horizon_blend(d);
-    let s45 = wt_smoothstep_f32(wt_ASET_EDGE_45_LO, wt_ASET_EDGE_45_HI, d.y);
-    let s75 = wt_smoothstep_f32(wt_ASET_EDGE_75_LO, wt_ASET_EDGE_75_HI, d.y);
-    let red = (s45 * (1.0 - s75)) * horizon;
-    let green = (1.0 - s45) * horizon;
-    let blue = s75 * horizon;
-    let r = (red * wt_aset_band(spec_power, wt_ASET_RED_NM)) * wt_ASET_RED_GAIN;
-    let g = (green * wt_aset_band(spec_power, wt_ASET_GREEN_NM)) * wt_ASET_GREEN_GAIN;
-    let b = (blue * wt_aset_band(spec_power, wt_ASET_BLUE_NM)) * wt_ASET_BLUE_GAIN;
-    return ((r + g) + b) * exposure;
-}
-
 // Daylight sky plus a physically bright direct sun (model id 5):
 // `optics::raytracer::environment::rig::daylight_sun_radiance`, see the derivation of the
 // disc constants above `wt_SUN_DISC_COS` there. The sky is `wt_sample_daylight_dome`'s, the sun a
@@ -133,8 +93,6 @@ fn wt_aset_radiance(
 // direction, not with the head shadow). The constants are the same literals as the Rust
 // ones: `wt_SUN_DISC_COS` is cos(0.27 deg) as an f32 (= 1 - 186 * 2^-24).
 const wt_SUN_DISC_COS: f32 = 0.9999889;
-const wt_SUN_ONE_MINUS_COS: f32 = 0.0000110864639;
-const wt_SUN_SOLID_ANGLE: f32 = 0.000069658306;
 const wt_SUN_RADIANCE: f32 = 40000.0;
 
 // `rig::sun_radiance_factor`.
@@ -174,21 +132,7 @@ fn wt_daylight_sun_radiance(
 
 const wt_RING_LIGHT_COUNT: u32 = 16u;
 
-fn wt_studio_rig_key_dir(light_yaw: f32, light_pitch: f32) -> vec3<f32> {
-    let cos_lp = cos(light_pitch);
-    let sin_lp = sin(light_pitch);
-    let cos_ly = cos(light_yaw);
-    let sin_ly = sin(light_yaw);
-    return normalize(vec3<f32>(cos_lp * sin_ly, sin_lp, cos_lp * cos_ly));
-}
-
-fn wt_studio_rig_fill_dir(light_yaw: f32, light_pitch: f32) -> vec3<f32> {
-    let fill_yaw = fma(wt_PI, 0.78, light_yaw);
-    let fill_pitch = clamp(light_pitch * 0.65, 0.15, 1.2);
-    return normalize(vec3<f32>(cos(fill_pitch) * sin(fill_yaw), sin(fill_pitch), cos(fill_pitch) * cos(fill_yaw)));
-}
-
-fn wt_studio_rig_ring_dir(i: u32, light_yaw: f32, sin_lp: f32) -> vec3<f32> {
+fn wt_studio_rig_ring_dir(i: u32) -> vec3<f32> {
     // CPU-prepared directions eliminate cross-device trig variation in the rig.
     return wt.ring_dirs[i].xyz;
 }
@@ -202,8 +146,6 @@ fn wt_sample_light_tent(
     exposure: f32,
     key_dir: vec3<f32>,
     fill_dir: vec3<f32>,
-    sin_lp: f32,
-    light_yaw: f32,
     observer: vec3<f32>,
     shadow: vec2<f32>,
     tent: vec4<f32>,
@@ -220,7 +162,7 @@ fn wt_sample_light_tent(
     }
     var card: f32 = 0.0;
     for (var slot: u32 = 4u; slot < wt_RING_LIGHT_COUNT; slot = slot + 4u) {
-        let card_dir = wt_studio_rig_ring_dir(slot, light_yaw, sin_lp);
+        let card_dir = wt_studio_rig_ring_dir(slot);
         card = max(card, wt_smoothstep_f32(wt_CARD_OUTER_COS, wt_CARD_INNER_COS, dot(d, card_dir)));
     }
     walls = walls * fma(card * tent.y, -0.9, 1.0);
@@ -243,8 +185,6 @@ fn wt_sample_studio_rig(
     exposure: f32,
     key_dir: vec3<f32>,
     fill_dir: vec3<f32>,
-    sin_lp: f32,
-    light_yaw: f32,
     tray: f32,
 ) -> f32 {
     let bg_val = max(fma(0.012, fma(d.y, 0.5, 0.5), 0.015), 0.005) * exposure;
@@ -263,7 +203,7 @@ fn wt_sample_studio_rig(
     }
 
     for (var i: u32 = 0u; i < wt_RING_LIGHT_COUNT; i = i + 1u) {
-        let ring_dir = wt_studio_rig_ring_dir(i, light_yaw, sin_lp);
+        let ring_dir = wt_studio_rig_ring_dir(i);
         let ring_dot = max(dot(d, ring_dir), 0.0);
         if (ring_dot > 0.96) {
             let spark = (ring_dot - 0.96) / 0.04;
@@ -290,35 +230,30 @@ fn wt_studio_dispatch(
     exposure: f32,
     key_dir: vec3<f32>,
     fill_dir: vec3<f32>,
-    sin_lp: f32,
-    light_yaw: f32,
     observer: vec3<f32>,
     shadow: vec2<f32>,
     tent: vec4<f32>,
     tent_flat: f32,
     tray: f32,
 ) -> f32 {
+    // Model 4 (ASET) never reaches this function in the Ray-Traced unit: its environment is the
+    // CPU-built 1024-row table (`wt.modes.y == 1`), which the CPU builds from the tray-aware
+    // lookup, so the tray needs no shader arithmetic here.
     switch (model) {
         case 1u: {
             return wt_sample_iso_hemisphere(d, spec_power, exposure, observer, shadow, tray);
         }
         case 2u: {
-            return wt_sample_light_tent(d, spec_power, spot_mult, exposure, key_dir, fill_dir, sin_lp, light_yaw, observer, shadow, tent, tent_flat, tray);
+            return wt_sample_light_tent(d, spec_power, spot_mult, exposure, key_dir, fill_dir, observer, shadow, tent, tent_flat, tray);
         }
         case 3u: {
             return wt_sample_daylight_dome(d, spec_power, exposure, key_dir, observer, shadow, tray);
-        }
-        case 4u: {
-            // ASET never reaches this arm in the Ray-Traced unit: its environment is the
-            // CPU-built 1024-row table (`wt.modes.y == 1`), which the CPU builds from the
-            // tray-aware lookup, so the tray needs no shader arithmetic here.
-            return wt_aset_radiance(d, spec_power, exposure, key_dir, observer, shadow);
         }
         case 5u: {
             return wt_daylight_sun_radiance(d, spec_power, exposure, key_dir, observer, shadow, tray);
         }
         default: {
-            return wt_sample_studio_rig(d, spec_power, spot_mult, exposure, key_dir, fill_dir, sin_lp, light_yaw, tray);
+            return wt_sample_studio_rig(d, spec_power, spot_mult, exposure, key_dir, fill_dir, tray);
         }
     }
 }

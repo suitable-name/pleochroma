@@ -81,7 +81,7 @@ pub(super) enum Poll {
     /// Still going.
     Running,
     /// Over, finished or stopped.
-    Finished(Scored),
+    Finished(Box<Scored>),
     /// The worker thread ended without a result (it panicked).
     Died,
 }
@@ -112,7 +112,7 @@ impl RunHandle {
         match (result, ended) {
             (Some(scored), _) => {
                 self.reap();
-                Poll::Finished(scored)
+                Poll::Finished(Box::new(scored))
             }
             (None, true) => {
                 self.reap();
@@ -233,13 +233,10 @@ fn score_one(
     match score_design(design, masts, scene, &options, cancel) {
         Ok(Some(mut metrics)) if tilt => {
             let profiles = masts.and_then(|masts| tilt_profiles(design, masts, scene, cancel));
-            match profiles {
-                Some(profiles) => {
-                    metrics.tilt = Some(average_axis_profiles(&profiles));
-                    (Part::Scored(Some(metrics)), Some(profiles))
-                }
-                None => (Part::Cancelled, None),
-            }
+            profiles.map_or((Part::Cancelled, None), |profiles| {
+                metrics.tilt = Some(average_axis_profiles(&profiles));
+                (Part::Scored(Some(metrics)), Some(profiles))
+            })
         }
         Ok(metrics) => (Part::Scored(metrics), None),
         Err(Cancelled) => (Part::Cancelled, None),

@@ -117,9 +117,9 @@ const CIE_1931_TABLE: [[f32; 3]; 81] = [
 
 /// Integral of the tabulated `y_bar` over 380-780 nm, as a left Riemann sum at the 5 nm step.
 ///
-/// Matches the `106.856` literal that the optics and shader integrators divide by, so an
-/// equal-energy white spectrum integrates to `Y = 1`. Computed as a `const` from
-/// [`CIE_1931_TABLE`] so it cannot drift from the table.
+/// The one normaliser the optics integrators divide by (the shaders carry its shortest
+/// round-trip decimal), so an equal-energy white spectrum integrates to `Y = 1`. Computed
+/// as a `const` from [`CIE_1931_TABLE`] so it cannot drift from the table.
 pub const CIE_1931_Y_INTEGRAL_5NM: f32 = {
     let mut sum = 0.0f32;
     let mut i = 0usize;
@@ -320,14 +320,14 @@ mod tests {
         assert_eq!(cie_1931_cmf(780.0), CIE_1931_TABLE[80]);
     }
 
-    /// [`CIE_1931_Y_INTEGRAL_5NM`] must agree with the `106.856` literal the optics and
-    /// shader integrators hard-code, or equal-energy white would not map to `Y = 1` there.
+    /// [`CIE_1931_Y_INTEGRAL_5NM`] is the one normaliser every integrator divides by, and
+    /// its shortest round-trip decimal is the literal the shaders carry.
     #[test]
-    fn y_integral_matches_every_other_callers_106_856_literal() {
-        assert!(
-            (CIE_1931_Y_INTEGRAL_5NM - 106.856).abs() < 0.01,
-            "CIE_1931_Y_INTEGRAL_5NM = {CIE_1931_Y_INTEGRAL_5NM}, expected ~106.856 to match \
-             every other caller's hard-coded normalization literal"
+    fn y_integral_is_the_table_sum_and_the_shader_literal() {
+        assert_eq!(
+            CIE_1931_Y_INTEGRAL_5NM.to_bits(),
+            106.855_47_f32.to_bits(),
+            "the shader literal is the shortest decimal that round-trips to the constant"
         );
     }
 

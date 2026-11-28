@@ -8,7 +8,8 @@
 // Case banks are checked against the CPU function each piece was translated from
 // (`optics::polarization::MuellerMatrix::*`, `optics::raytracer::{tir_phase_delta,
 // signed_frame_rotation_psi}`, `optics::dispersion::DispersionModel::evaluate`,
-// `optics::raytracer::spectral_absorption`, `optics::birefringence::pleochroic_channel_alpha`).
+// `optics::raytracer::spectral_absorption`,
+// `optics::raytracer::absorption::channel_absorption_alphas_assigned`).
 
 // ---------------------------------------------------------------------------------
 // MuellerMatrix::frame_rotation + StokesVector::apply_matrix

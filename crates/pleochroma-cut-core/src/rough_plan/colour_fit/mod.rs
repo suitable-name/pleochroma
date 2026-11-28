@@ -9,6 +9,10 @@
 pub mod forward;
 mod rig;
 pub mod solve;
+#[cfg(test)]
+pub(crate) mod test_rng;
+#[cfg(test)]
+pub(crate) mod test_timing;
 pub mod zones;
 
 pub use rig::ColourRig;

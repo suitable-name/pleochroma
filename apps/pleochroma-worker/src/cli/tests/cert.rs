@@ -199,7 +199,7 @@ fn parsed_token_args(extra: &[&str]) -> Result<CertIssueTokenArgs, String> {
 fn cert_issue_token_role_monitor_parses() {
     let args = parsed_token_args(&["--role", "monitor"]).unwrap();
     assert_eq!(args.role, PeerRole::Monitor);
-    assert!(args.addresses.is_empty());
+    assert_eq!(args.addresses, [] as [std::net::SocketAddrV4; 0]);
     assert!(!args.no_qr);
 }
 

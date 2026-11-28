@@ -1,24 +1,7 @@
 //! Tests of the concave-stone GPU self-tests; see the parent module.
 
 use super::*;
-use crate::renderer::gpu::merge_tests::renderer_or_skip;
-
-/// Environment variable that turns a missing adapter into a failure.
-const REQUIRE_GPU_ENV: &str = "PLEOCHROMA_REQUIRE_GPU";
-
-fn context_or_skip(test_name: &str) -> Option<GpuContext> {
-    match GpuContext::acquire() {
-        Ok(ctx) => Some(ctx),
-        Err(error) => {
-            assert!(
-                !std::env::var(REQUIRE_GPU_ENV).is_ok_and(|v| v == "1"),
-                "{test_name}: {REQUIRE_GPU_ENV}=1 but no usable GPU adapter: {error}"
-            );
-            println!("skipping {test_name}: no GPU adapter");
-            None
-        }
-    }
-}
+use crate::renderer::gpu::{merge_tests::renderer_or_skip, test_support::context_or_skip};
 
 #[test]
 fn scenarios_cover_every_kind_and_sweep() {

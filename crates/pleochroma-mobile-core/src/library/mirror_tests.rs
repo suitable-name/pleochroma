@@ -18,7 +18,6 @@ use super::{
     LibraryCard, LibraryQuery, MirrorCounts, MirrorHandle, MirrorProgress, SyncOutcome,
     mirror::settle,
     phone_mirror_options, progress_text,
-    store::numbered_name,
     tests::{Fixture, picked, template_files},
 };
 use crate::{
@@ -175,7 +174,7 @@ fn a_catalogue_design_is_synced_not_mine_and_a_computer_import_is_both() {
     let transport = computer(&[
         remote(
             1,
-            "Catalogue",
+            "Catalog",
             "https://example.test/catalogue",
             &native.display_name,
             &native.bytes,
@@ -194,7 +193,7 @@ fn a_catalogue_design_is_synced_not_mine_and_a_computer_import_is_both() {
         .save(None, "Mine.psdd", &native.bytes)
         .expect("saves a design of the phone's own");
 
-    let catalogue = card(&fx, "Catalogue");
+    let catalogue = card(&fx, "Catalog");
     assert!(catalogue.synced && !catalogue.mine, "{catalogue:?}");
     let imported = card(&fx, "Computer Import");
     assert!(imported.synced && imported.mine, "{imported:?}");
@@ -388,15 +387,15 @@ fn saving_over_a_synced_design_forks_a_copy() {
         ),
         remote(
             2,
-            "In Catalogue",
+            "In Catalog",
             "https://example.test/catalogue",
-            "catalogue.psdd",
+            "catalog.psdd",
             &native.bytes,
         ),
     ];
     assert_eq!(sync(&fx, &computer(&designs)).new_count, 2);
     let synced = card(&fx, "On Computer").id;
-    let catalogue = card(&fx, "In Catalogue").id;
+    let catalogue = card(&fx, "In Catalog").id;
 
     // Saving over a synced design makes a copy of the user's own and leaves the original.
     let fork = fx
@@ -417,7 +416,7 @@ fn saving_over_a_synced_design_forks_a_copy() {
     // A catalogue design forks too.
     let second = fx
         .h()
-        .save(Some(catalogue), "catalogue.psdd", &edited.bytes)
+        .save(Some(catalogue), "catalog.psdd", &edited.bytes)
         .expect("saves");
     assert_ne!(second, catalogue);
     assert_eq!(fx.h().load(catalogue).expect("loads").bytes, native.bytes);
@@ -460,7 +459,7 @@ fn importing_a_file_named_like_a_synced_design_forks_and_reimport_is_a_duplicate
         native.bytes,
         "the synced design is untouched"
     );
-    let free = numbered_name(&native.display_name, 2);
+    let free = pleochroma_vault::local::numbered_name(&native.display_name, 2);
     let forked = fx
         .h()
         .lock()
@@ -498,7 +497,7 @@ fn deleting_a_synced_design_keeps_it_deleted() {
         (0, 1),
         "{counts:?}"
     );
-    assert!(fx.all().is_empty());
+    assert_eq!(fx.all(), [] as [LibraryCard; 0]);
     assert!(
         moved.fetched_entry_ids.borrow().is_empty(),
         "a deleted design is not even fetched"
@@ -590,7 +589,7 @@ fn a_cancel_is_cancelled_and_a_failed_listing_names_its_reason() {
     );
     assert!(
         matches!(stopped_while_listing, SyncOutcome::Cancelled(_)),
-        "a stop while the catalogue is listed is a stop, not a failure"
+        "a stop while the catalog is listed is a stop, not a failure"
     );
 }
 
@@ -815,5 +814,5 @@ fn a_sync_that_cannot_start_writes_nothing() {
         matches!(&unenrolled, SyncOutcome::Failed(RemoteLibraryError::Refused(m)) if m == "Enroll this phone first."),
         "{unenrolled:?}"
     );
-    assert!(fx.all().is_empty());
+    assert_eq!(fx.all(), [] as [LibraryCard; 0]);
 }

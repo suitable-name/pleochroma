@@ -88,7 +88,7 @@ pub fn server_config_with_resolver(
 /// Builds this process's viewer [`Transport`] from `args`, per [`crate::serve::run`]'s doc comment.
 ///
 /// Tests only: the server itself needs the certificate too and calls [`build_transport_with_cert`].
-#[cfg(test)]
+#[cfg(all(test, feature = "worker"))]
 pub fn build_transport(args: &ServeArgs, bind_addr: SocketAddr) -> Result<Transport, String> {
     build_transport_with_cert(args, bind_addr).map(|(transport, _)| transport)
 }

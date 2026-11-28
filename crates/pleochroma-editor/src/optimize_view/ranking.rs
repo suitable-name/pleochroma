@@ -2,7 +2,7 @@
 //! a row of its own, the outcome a selected candidate stands for, and the sentence that
 //! sums a run up.
 
-use super::{cancelled_note, direction_of, polish_note};
+use super::{cancelled_note, direction_of, look_badge::LookBadge, polish_note};
 use pleochroma::color::metrics::FaceUpTone;
 use pleochroma_cut_core::{
     OptimizeCandidate, OptimizeOutcome, OptimizeResult, ToneGoal, optimize::display_score,
@@ -46,6 +46,9 @@ pub struct CandidateLine {
     pub tone_direction: i32,
     /// The swatch of the face-up colour, display sRGB; `None` without a tone.
     pub tone_srgb: Option<[u8; 3]>,
+    /// Whether the candidate keeps the design's look; `None` for the start row, for a
+    /// keep-look run (every candidate keeps it) and until [`super::attach_look_badges`] runs.
+    pub look: Option<LookBadge>,
 }
 
 /// The tone cell: `"L* 62.3"`, or `"-"` without a tone.
@@ -126,6 +129,7 @@ pub fn candidate_lines(result: &OptimizeResult) -> Vec<CandidateLine> {
             tone: tone_text(candidate.tone.as_ref()),
             tone_direction: tone_direction(candidate),
             tone_srgb: candidate.tone.map(|t| t.srgb),
+            look: None,
         })
         .collect()
 }
@@ -176,6 +180,13 @@ pub fn optimize_run_status(result: &OptimizeResult, elapsed_secs: Option<f32>) -
             "Nothing could be changed with these settings: no tier was free to move. Check \
              \"Only Selected Tiers\" and the angle ranges.{notes}"
         ),
+        None if result.keep_look => format!(
+            "No better design keeps this look in {} evaluation{}{}{time}. Turn off Keep the \
+             Design's Look to let Optimize reshape it. No meets were relaxed.{notes}",
+            outcome.evaluations,
+            if outcome.evaluations == 1 { "" } else { "s" },
+            starts_note(result, false)
+        ),
         None => format!(
             "No better arrangement found in {} evaluation{}{}{time}. The tiers it was allowed to \
              change produced no better feasible result within this budget, so nothing was changed. \
@@ -185,7 +196,7 @@ pub fn optimize_run_status(result: &OptimizeResult, elapsed_secs: Option<f32>) -
             starts_note(result, false)
         ),
         Some(best) => format!(
-            "Found {} candidate{} in {} evaluation{}{}{time}. The best changes {} tier{}.{notes}",
+            "Found {} candidate{} in {} evaluation{}{}{time}. The best changes {} tier{}{}.{notes}",
             result.candidates.len(),
             if result.candidates.len() == 1 {
                 ""
@@ -196,7 +207,12 @@ pub fn optimize_run_status(result: &OptimizeResult, elapsed_secs: Option<f32>) -
             if outcome.evaluations == 1 { "" } else { "s" },
             starts_note(result, true),
             best.changes.len(),
-            if best.changes.len() == 1 { "" } else { "s" }
+            if best.changes.len() == 1 { "" } else { "s" },
+            if result.keep_look {
+                " and keeps the design's look"
+            } else {
+                ""
+            }
         ),
     }
 }
@@ -222,7 +238,8 @@ fn starts_note(result: &OptimizeResult, with_origin: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pleochroma_cut_core::{AngleChange, ObjectiveComponents};
+    use crate::{EditorSession, optimize_view::look_badge::attach_look_badges};
+    use pleochroma_cut_core::{AngleChange, LookReport, ObjectiveComponents};
 
     fn components(windowing: f32, extinction: f32, brilliance: f32) -> ObjectiveComponents {
         ObjectiveComponents {
@@ -255,6 +272,7 @@ mod tests {
             score,
             yield_loss_pct,
             tone: None,
+            look: None,
         }
     }
 
@@ -315,6 +333,7 @@ mod tests {
             lighting: pleochroma_cut_core::CANONICAL_LIGHTING_PRESET,
             starts_run: 1,
             best_start: 0,
+            keep_look: false,
         }
     }
 
@@ -493,5 +512,71 @@ mod tests {
         let text = optimize_run_status(&result, None);
         assert!(text.contains("cancelled"), "{text}");
         assert!(text.contains("polish: +0.25 in 9 evaluations"), "{text}");
+    }
+
+    #[test]
+    fn a_keep_look_run_that_found_nothing_says_how_to_reshape() {
+        let mut result = sample_result();
+        result.keep_look = true;
+        result.candidates.clear();
+        result.outcome.changes.clear();
+        assert_eq!(
+            optimize_run_status(&result, Some(2.0)),
+            "No better design keeps this look in 42 evaluations, 2.0 s. Turn off Keep the \
+             Design's Look to let Optimize reshape it. No meets were relaxed."
+        );
+        result.outcome.evaluations = 0;
+        let text = optimize_run_status(&result, None);
+        assert!(
+            text.starts_with("Nothing could be changed with these settings"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_keep_look_run_that_found_candidates_says_the_look_is_kept() {
+        let mut result = sample_result();
+        result.keep_look = true;
+        assert_eq!(
+            optimize_run_status(&result, Some(12.34)),
+            "Found 2 candidates in 42 evaluations, 12.3 s. The best changes 2 tiers and keeps \
+             the design's look."
+        );
+    }
+
+    #[test]
+    fn the_candidate_rows_carry_no_badge_until_it_is_attached() {
+        assert!(
+            candidate_lines(&sample_result())
+                .iter()
+                .all(|line| line.look.is_none())
+        );
+    }
+
+    #[test]
+    fn attaching_badges_leaves_none_without_a_report() {
+        let result = sample_result();
+        let design = EditorSession::fresh().design;
+        let mut lines = candidate_lines(&result);
+        attach_look_badges(&mut lines, &result, &design);
+        assert!(lines.iter().all(|line| line.look.is_none()));
+    }
+
+    #[test]
+    fn attaching_badges_fills_the_rows_that_have_a_report() {
+        let mut result = sample_result();
+        result.candidates[1].look = Some(LookReport {
+            kept: true,
+            largest_share_change: None,
+            order_swaps: Vec::new(),
+            shape_limit: None,
+        });
+        let design = EditorSession::fresh().design;
+        let mut lines = candidate_lines(&result);
+        attach_look_badges(&mut lines, &result, &design);
+        assert_eq!(lines[0].look, None);
+        let badge = lines[1].look.as_ref().expect("the second row has a badge");
+        assert!(badge.kept);
+        assert_eq!(badge.label, "Look kept");
     }
 }

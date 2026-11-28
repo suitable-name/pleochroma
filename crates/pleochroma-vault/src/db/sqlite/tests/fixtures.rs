@@ -3,18 +3,63 @@
 //! and [`super::schema_migrations`]) build their "old shape" databases from.
 
 use super::super::{Connection, params};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::{
+    sync::{
+        Once,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Duration,
+};
+
+/// The start of the name of every database file [`temp_db_path`] hands out.
+const TEMP_FILE_PREFIX: &str = "pleochroma_vault_test_";
+
+/// How old a leftover test file must be before [`temp_db_path`] removes it: long enough that
+/// no other test run that is still going can lose a file it uses.
+const STALE_AFTER: Duration = Duration::from_hours(1);
+
+/// Removes the files (the database and its `-wal`/`-shm`/`-journal` siblings) that earlier test
+/// runs left in the temp folder, once per run.
+///
+/// A test removes its file only at its end, so an assertion that fails first leaves it behind,
+/// and a passing test that does not remove it leaves it too. Only files whose name starts with
+/// [`TEMP_FILE_PREFIX`] and that were last written more than [`STALE_AFTER`] ago are removed.
+fn remove_stale_temp_files() {
+    static SWEPT: Once = Once::new();
+    SWEPT.call_once(|| {
+        let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name.to_string_lossy().starts_with(TEMP_FILE_PREFIX) {
+                continue;
+            }
+            let stale = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|written| written.elapsed().ok())
+                .is_some_and(|age| age > STALE_AFTER);
+            if stale {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    });
+}
 
 /// Returns a fresh temp-database path. Tests need a real file (not `:memory:`) to reopen
 /// across two `Database::new` calls.
 ///
 /// The counter and process id keep names unique within a run. A file left by an earlier
-/// run can reuse a name, so any existing file is removed first.
-pub(super) fn temp_db_path(label: &str) -> std::path::PathBuf {
+/// run can reuse a name, so any existing file is removed first, and the files of runs that
+/// ended long ago are swept (see [`remove_stale_temp_files`]).
+pub(in crate::db::sqlite) fn temp_db_path(label: &str) -> std::path::PathBuf {
     static COUNTER: AtomicU32 = AtomicU32::new(0);
+    remove_stale_temp_files();
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
-        "pleochroma_vault_test_{label}_{n}_{}.sqlite",
+        "{TEMP_FILE_PREFIX}{label}_{n}_{}.sqlite",
         std::process::id()
     ));
     let _ = std::fs::remove_file(&path);

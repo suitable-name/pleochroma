@@ -131,18 +131,18 @@ fn search() -> Guide {
     .step(
         GuideStep::new(
             "Select a design",
-            "Selecting a design shows its details without changing the design in the editor.",
+            "Selecting a design shows its details and its stone in the picture.",
         )
         .actions(["Click a card in the Catalog list."])
         .check("The detail header shows the title, the designer and a row of chips for shape, gear, facets, proportions and refractive index.")
-        .why("Right-click a card for more: Generate Previews, Compute Tilt Curves, Ignore, Exclude from Planner and Build This Design.")
+        .why("Right-click a card for more: Generate Previews, Compute Tilt Curves, Ignore, Exclude from Planner and Build This Design. Outside a tutorial a click also opens the design in the editor when nothing would be lost; this step holds that back.")
         .goal(event(LIBRARY_DESIGN_SELECTED), "A design selected")
         .allow(VIEWPORT),
     )
     .step(
         GuideStep::new(
             "Done",
-            "To work on the selected design, load it into the editor: see the Load a design tutorial.",
+            "To work on the selected design, open it in the editor: see the Load a design tutorial.",
         )
         .why("Every control is unlocked again."),
     )
@@ -223,29 +223,28 @@ fn load_design() -> Guide {
     .starting(StartingState::CurrentDesign)
     .step(
         GuideStep::new(
-            "Select a design",
-            "Load Selected opens the design that is highlighted in the Catalog list.",
+            "Open a design",
+            "A click on a design in the Catalog list opens it in the editor when nothing would be lost.",
         )
         .actions([
             "Click a card in the Catalog list. If the list is empty, run the Import tutorial first.",
+            "If a line above the tier list says the design is shown view-only, the open design has unsaved changes: Edit This Design on that line opens the clicked design after asking what to do with them, and Back to <name> keeps your own design.",
         ])
-        .check("The detail header shows the design's title and chips.")
-        .goal(event(LIBRARY_DESIGN_SELECTED), "A design selected")
+        .check("The tiers of the design are in the tier list of the Tiers tab and its stone is in the picture.")
+        .why("A click also only shows the design while a Deep Solve, Optimize or Angle Sweep runs.")
+        .goal(event(DESIGN_REPLACED), "A design loaded")
         .allow(FILES),
     )
     .step(
         GuideStep::new(
-            "Load it",
-            "Loading replaces the design in the editor with the selected one.",
+            "Where the design comes from",
+            "The design is built from the entry's own file.",
         )
         .actions([
-            "Click the Edit tab above the picture.",
-            "Choose File > Load Selected in the command bar. If the design on screen has unsaved changes you are asked first.",
+            "The editor reads the entry's .asc file; without one its .gem, and without that its .gcs.",
+            "An entry with only an angle table is rebuilt from the table with placeholder depths, so solve it before you trust it.",
         ])
-        .check("The tiers of the design are in the tier table and its stone is in the Solid view.")
-        .why("The design is built from the entry's own file (its .asc, else its .gem, else its .gcs). An entry with only an angle table is rebuilt from the table with placeholder depths, so solve it before you trust it.")
-        .goal(event(DESIGN_REPLACED), "A design loaded")
-        .highlight("load_button")
+        .why("A design read from an .asc file has every tier pinned to the depth the file gives.")
         .allow(FILES),
     )
     .step(

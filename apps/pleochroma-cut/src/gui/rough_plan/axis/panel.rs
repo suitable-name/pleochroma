@@ -24,7 +24,7 @@ use crate::{
 };
 use pleochroma::optics::materials::{GemMaterial, OpticalCharacter};
 use pleochroma_cut_core::{
-    crystal_axis::{CrystalOrientation, orientation_sentence},
+    crystal_axis::{CrystalOrientation, orientation_sentence_for_character},
     rough_plan::{
         RoughModel,
         orientation::{
@@ -352,7 +352,15 @@ pub(super) fn push(host: &Rc<Host>) {
                 .map_or_else(String::new, number)
                 .into(),
         );
-        model.set_axis_sentence(orientation_sentence(&orientation).into());
+        // A biaxial stone's axis is named as the gamma direction, any other as the c axis.
+        let character = known
+            .as_ref()
+            .map_or(OpticalCharacter::UniaxialPositive, |material| {
+                material.optical_character
+            });
+        model.set_axis_sentence(
+            orientation_sentence_for_character(&orientation, None, character).into(),
+        );
     } else {
         model.set_axis_sentence("".into());
     }

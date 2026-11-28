@@ -1,19 +1,19 @@
 //! Parallel dispatch: runs a solving strategy across every design (split across
-//! `THREADS` scoped worker threads, results re-slotted by original row index) and
+//! `thread_count()` scoped worker threads, results re-slotted by original row index) and
 //! prints the aggregate report under a given header.
 
 use crate::{
     print_report::print_report,
-    types::{AscRow, DesignResult, THREADS, TierResult},
+    types::{AscRow, DesignResult, TierResult, thread_count},
 };
 
-/// Runs `solve_fn` across every design in `rows` on [`THREADS`] scoped worker threads and prints
-/// the aggregate report under the given header.
+/// Runs `solve_fn` across every design in `rows` on [`thread_count`] scoped worker threads and
+/// prints the aggregate report under the given header.
 ///
 /// Results are re-slotted by original row index, so the reported statistics never depend on thread
 /// scheduling.
 ///
-/// Workers take rows interleaved (worker `w` solves rows `w`, `w + THREADS`, ...) rather
+/// Workers take rows interleaved (worker `w` solves rows `w`, `w + threads`, ...) rather
 /// than in contiguous chunks. Per-design cost varies by orders of magnitude (the verified
 /// repair search runs up to ~120 pipeline runs), so a contiguous chunk of heavy designs
 /// would leave one thread busy while the others idle.
@@ -28,15 +28,16 @@ pub fn run_and_report(
     let total = rows.len();
     let mut slots: Vec<Option<DesignResult>> = Vec::with_capacity(total);
     slots.resize_with(total, || None);
+    let threads = thread_count();
     std::thread::scope(|s| {
-        let handles: Vec<_> = (0..THREADS)
+        let handles: Vec<_> = (0..threads)
             .map(|w| {
                 s.spawn(move || {
                     let mut mine: Vec<(usize, DesignResult)> = Vec::new();
                     let mut idx = w;
                     while idx < total {
                         mine.push((idx, solve_fn(&rows[idx])));
-                        idx += THREADS;
+                        idx += threads;
                     }
                     mine
                 })
@@ -53,7 +54,7 @@ pub fn run_and_report(
         .map(|slot| slot.expect("every design slot filled"))
         .collect();
     println!(
-        "Solved {} designs across {THREADS} threads in {:.2?}.",
+        "Solved {} designs across {threads} threads in {:.2?}.",
         design_results.len(),
         start.elapsed()
     );

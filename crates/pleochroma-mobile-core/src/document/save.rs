@@ -3,7 +3,7 @@
 //!
 //! | Action | Built with | File name |
 //! |---|---|---|
-//! | Save design | `design_to_file`, `native::design::to_string` | `<name>.psdd` |
+//! | Save design | `design_to_file`, `native::design_file_to_string` | `<name>.psdd` |
 //! | Export `.asc` | `try_to_asc_schedule_from_solved_with`, `to_asc_string` | the `.asc` name |
 //!
 //! The `.psdd` keeps the opened file's `[meta]` table (stamped) and its attachments. The
@@ -19,14 +19,14 @@ use std::{fmt, sync::atomic::AtomicBool};
 use pleochroma::geometry::meet_solver::SolvedTier;
 use pleochroma_cut_core::{
     Design,
-    native::{DesignExtras, design_to_file},
+    native::{DesignExtras, design_file_to_string, design_to_file},
 };
 use pleochroma_editor::{
     files::{converted_asc_file_name, degenerate_marker_header},
     solve_policy::solve_cancellably,
     view_model::solid_status::status_text_and_is_problem_from_solved,
 };
-use pleochroma_formats::{asc::to_asc_string, native::design as design_file};
+use pleochroma_formats::asc::to_asc_string;
 use pleochroma_web_core::open_route::design_file_name_for_asc;
 
 use super::{DocumentOrigin, stamp::stamped};
@@ -125,7 +125,7 @@ pub fn save_bytes(state: &mut AppState) -> Result<SavedFile, SaveError> {
         },
     )
     .with_draft(draft);
-    let text = design_file::to_string(&file)
+    let text = design_file_to_string(&file)
         .map_err(|error| SaveError::new(format!("Cannot save: {error}")))?;
     let name = design_file_name_for_asc(&state.document.save_asc_name(design));
     state.document.metadata = metadata;

@@ -8,21 +8,24 @@
 //! of that meet then silently drops out of the junction's support. Faces are
 //! re-derived from the junction list for the same reason.
 //!
-//! Two radii are in play. Meets are *identified* at `identify` (`5e-5` of the stone,
+//! Two radii are in play. Meets are *identified* at `identify` (`3e-4` of the stone,
 //! `network.rs`): plane-triple points within it are one junction, and a plane within it
 //! of the junction is in its support, with the largest such miss kept as the junction's
 //! `slack`. The *reproduction* bar stays the preservation tolerance (`2e-6` of the
-//! stone): a candidate must meet every original junction to the larger of the
-//! tolerance and that slack. There is no band of refused near-misses between the two:
+//! stone): a candidate must meet every original junction to that slack plus the
+//! tolerance. A junction's position is one point of its meet, so a junction with a slack
+//! of its own that is not found there is read a second time where its basis triple
+//! crosses, row by row against the original's rows (`checks.rs`, `correspond_with`).
+//! A junction's support is every plane within `identify` of its point, so the junction
+//! beside a flat corner can list that corner's planes and the corner is then dropped as
+//! covered (`drop_covered`), although it lies far outside the radius: a candidate's corner
+//! that an original junction needs is given back in a third reading (`restore_covered`).
+//! There is no band of refused near-misses between the two:
 //! a plane beyond `identify` is no member of the meet and is protected by its own
 //! junction, and the input's own quantisation (5-decimal `GemCad` 4.x masts) and the
 //! `f32` production planes are at most `2e-5` of the stone.
-#[cfg(test)]
-use super::vertices;
 use super::{Junction, Plane, PreservationViolation, polygon_area};
 use glam::DVec3;
-#[cfg(test)]
-use pleochroma::geometry::stone_metrics::SolidMesh;
 use pleochroma::geometry::{meet_solver::SolveControl, stone_metrics::feasible_plane_triples};
 
 /// Cancellation is polled once per this many arrangement triples.
@@ -302,139 +305,6 @@ pub(super) fn supports_face(junctions: &[Junction], cycle: &[usize], surface: us
     cycle
         .iter()
         .all(|&j| junctions[j].support.contains(&surface))
-}
-
-// ---------------------------------------------------------------------------
-// Mesh-sample reference implementation, test-only: production takes its junctions from
-// the arrangement (see the module docs). Its rules for repeated, infeasible and nearby
-// samples are pinned by `network_topology_tests.rs`.
-// ---------------------------------------------------------------------------
-
-#[cfg(test)]
-fn junctions(
-    mesh: &SolidMesh,
-    surfaces: &[Plane],
-    tolerance: f64,
-    control: &SolveControl<'_>,
-) -> Result<Vec<Junction>, PreservationViolation> {
-    let mut result: Vec<Junction> = Vec::new();
-    for point in vertices(mesh, 0.0) {
-        if control.is_cancelled() {
-            return Err(PreservationViolation::Cancelled);
-        }
-        // The measurement mesh permits a wider feasibility slack. A point
-        // demonstrably outside the actual stone is not a protected meet.
-        if !inside(point, surfaces, tolerance) {
-            continue;
-        }
-        let support: Vec<_> = surfaces
-            .iter()
-            .enumerate()
-            .filter(|(_, (n, d))| (n.dot(point) - d).abs() <= tolerance)
-            .map(|(i, _)| i)
-            .collect();
-        if support.len() < 3 {
-            return Err(invalid("unresolved boundary support"));
-        }
-        let nearby: Vec<_> = result
-            .iter()
-            .filter(|j| j.point.distance(point) <= tolerance)
-            .collect();
-        if !nearby.is_empty() {
-            if nearby.len() != 1 || nearby[0].support != support {
-                return Err(invalid("ambiguous nearby junctions"));
-            }
-            continue;
-        }
-        let basis =
-            best_basis(surfaces, &support).ok_or_else(|| invalid("rank-deficient junction"))?;
-        let slack = support
-            .iter()
-            .map(|&s| (surfaces[s].0.dot(point) - surfaces[s].1).abs())
-            .fold(0.0, f64::max);
-        result.push(Junction {
-            point,
-            support,
-            basis,
-            slack,
-        });
-    }
-    Ok(result)
-}
-
-/// Retain each actual face's oriented boundary from mesh rings at preservation
-/// accuracy. Resolve its owner from the production plane index, not a looser ring fit.
-#[cfg(test)]
-fn cycles(
-    mesh: &SolidMesh,
-    planes: &[Plane],
-    surfaces: &[Plane],
-    junctions: &[Junction],
-    scale: f64,
-    tolerance: f64,
-) -> Result<Vec<(usize, Vec<usize>)>, PreservationViolation> {
-    let mut result = Vec::new();
-    for (plane, ring) in &mesh.rings {
-        let owner = planes
-            .get(*plane)
-            .ok_or_else(|| invalid("unmapped boundary plane"))?;
-        let surface = surfaces
-            .iter()
-            .position(|p| p == owner)
-            .ok_or_else(|| invalid("unmapped boundary surface"))?;
-        let mut cycle = Vec::new();
-        let mut supported_samples = Vec::new();
-        for point in ring {
-            if !inside(*point, surfaces, tolerance) {
-                continue;
-            }
-            let index = junctions
-                .iter()
-                .position(|j| j.point.distance(*point) <= tolerance)
-                .ok_or_else(|| invalid("unmapped cycle vertex"))?;
-            // Samples merely near this face belong to other faces; their junctions
-            // remain protected in the global network.
-            if junctions[index].support.contains(&surface) {
-                if !supported_samples.contains(point) {
-                    supported_samples.push(*point);
-                }
-                if cycle.last() != Some(&index) {
-                    cycle.push(index);
-                }
-            }
-        }
-        // A ring on an inactive or tangent plane has no positive-area boundary at our
-        // accuracy; it was never a live facet. A formerly live candidate face is still
-        // caught by the live-face gate.
-        if supported_samples.len() < 3 {
-            continue;
-        }
-        if cycle.len() > 1 && cycle.first() == cycle.last() {
-            cycle.pop();
-        }
-        if cycle.len() < 3
-            || cycle
-                .iter()
-                .enumerate()
-                .any(|(i, j)| cycle[..i].contains(j))
-        {
-            return Err(invalid("degenerate or repeated boundary cycle"));
-        }
-        let points: Vec<DVec3> = cycle.iter().map(|&i| junctions[i].point).collect();
-        if polygon_area(&points) <= scale * scale * 1e-12 {
-            return Err(invalid("degenerate facet"));
-        }
-        result.push((surface, cycle));
-    }
-    if result.len() < 4 {
-        return Err(invalid("insufficient supported boundary faces"));
-    }
-    Ok(result)
-}
-
-#[cfg(test)]
-fn invalid(reason: &str) -> PreservationViolation {
-    PreservationViolation::InvalidBaseline(reason.into())
 }
 
 #[cfg(test)]

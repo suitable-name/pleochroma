@@ -51,11 +51,32 @@ fn unit_float(h: u32) -> f32 {
 
 /// A hash of the cell `cell`, the structure seed and a quantity `salt`.
 fn cell_hash(cell: [i32; 3], seed: u32, salt: u32) -> u32 {
-    let mut h = hash_u32(seed ^ salt);
+    cell_hash_from(hash_u32(seed ^ salt), cell)
+}
+
+/// [`cell_hash`] from the part that depends only on the seed and the salt, `hash_u32(seed ^
+/// salt)`, which a search over many cells computes once.
+fn cell_hash_from(seed_salt_hash: u32, cell: [i32; 3]) -> u32 {
+    let mut h = seed_salt_hash;
     for c in cell {
         h = hash_u32(h ^ c.cast_unsigned());
     }
     h
+}
+
+/// The seed-and-salt parts of the three jitter hashes of a structure.
+fn jitter_hashes(seed: u32) -> [u32; 3] {
+    [SALT_JITTER_X, SALT_JITTER_Y, SALT_JITTER_Z].map(|salt| hash_u32(seed ^ salt))
+}
+
+/// [`seed_point`] with the [`jitter_hashes`] of the structure's seed given.
+fn seed_point_with(jitter_hashes: &[u32; 3], cell_size: f32, cell: [i32; 3]) -> Vec3 {
+    let jitter = Vec3::new(
+        unit_float(cell_hash_from(jitter_hashes[0], cell)),
+        unit_float(cell_hash_from(jitter_hashes[1], cell)),
+        unit_float(cell_hash_from(jitter_hashes[2], cell)),
+    );
+    (Vec3::new(cell[0] as f32, cell[1] as f32, cell[2] as f32) + jitter) * cell_size
 }
 
 /// The cell containing `p` for cells of side `cell_size`.
@@ -73,12 +94,7 @@ pub fn cell_of(cell_size: f32, p: Vec3) -> [i32; 3] {
 /// coordinates the domain map is laid out in (see [`BraggStructure::lattice_from_world`]).
 #[must_use]
 pub fn seed_point(structure: &BraggStructure, cell: [i32; 3]) -> Vec3 {
-    let jitter = Vec3::new(
-        unit_float(cell_hash(cell, structure.seed, SALT_JITTER_X)),
-        unit_float(cell_hash(cell, structure.seed, SALT_JITTER_Y)),
-        unit_float(cell_hash(cell, structure.seed, SALT_JITTER_Z)),
-    );
-    (Vec3::new(cell[0] as f32, cell[1] as f32, cell[2] as f32) + jitter) * structure.cell_size
+    seed_point_with(&jitter_hashes(structure.seed), structure.cell_size, cell)
 }
 
 /// The domain with the nearest seed point to the world point `p`, searching the 27 cells around
@@ -89,15 +105,33 @@ pub fn seed_point(structure: &BraggStructure, cell: [i32; 3]) -> Vec3 {
 /// fixed `x, y, z` loop order; ties have measure zero.
 #[must_use]
 pub fn domain_at(structure: &BraggStructure, p: Vec3) -> Domain {
-    let p = structure.to_lattice(p);
-    let home = cell_of(structure.cell_size, p);
+    domain_of_cell(structure, nearest_cell(structure, structure.to_lattice(p)))
+}
+
+/// The domain of [`domain_at`] when it reflects; `None` for a clear gap, without computing its
+/// color and normal.
+#[must_use]
+pub fn active_domain_at(structure: &BraggStructure, p: Vec3) -> Option<Domain> {
+    let cell = nearest_cell(structure, structure.to_lattice(p));
+    cell_is_active(structure, cell).then(|| domain_of_cell(structure, cell))
+}
+
+/// The cell whose seed point is nearest to `p_lattice` (a point of the domain map's own
+/// coordinates), among the 27 cells around it.
+///
+/// Every cell is visited, in a fixed order and without a data-dependent skip: the compiler turns
+/// this loop into vector code, which is as fast as a search that leaves cells out.
+fn nearest_cell(structure: &BraggStructure, p_lattice: Vec3) -> [i32; 3] {
+    let home = cell_of(structure.cell_size, p_lattice);
+    let jitter_hashes = jitter_hashes(structure.seed);
     let mut best = home;
     let mut best_d2 = f32::INFINITY;
     for dx in -1..=1 {
         for dy in -1..=1 {
             for dz in -1..=1 {
                 let cell = [home[0] + dx, home[1] + dy, home[2] + dz];
-                let d2 = (seed_point(structure, cell) - p).length_squared();
+                let d2 = (seed_point_with(&jitter_hashes, structure.cell_size, cell) - p_lattice)
+                    .length_squared();
                 if d2 < best_d2 {
                     best_d2 = d2;
                     best = cell;
@@ -105,7 +139,12 @@ pub fn domain_at(structure: &BraggStructure, p: Vec3) -> Domain {
             }
         }
     }
-    domain_of_cell(structure, best)
+    best
+}
+
+/// Whether the domain of `cell` reflects at all.
+fn cell_is_active(structure: &BraggStructure, cell: [i32; 3]) -> bool {
+    unit_float(cell_hash(cell, structure.seed, SALT_ACTIVE)) < structure.coverage
 }
 
 /// Everything a domain owns, from its cell (a cell of the domain map's own coordinates). The
@@ -119,7 +158,7 @@ pub fn domain_at(structure: &BraggStructure, p: Vec3) -> Domain {
 pub fn domain_of_cell(structure: &BraggStructure, cell: [i32; 3]) -> Domain {
     let seed = structure.seed;
     let id = cell_hash(cell, seed, SALT_ID);
-    let active = unit_float(cell_hash(cell, seed, SALT_ACTIVE)) < structure.coverage;
+    let active = cell_is_active(structure, cell);
 
     // The normal-incidence Bragg wavelength: Gaussian about the middle of the color range with a
     // quarter of its width as the standard deviation (Box-Muller), clamped to the range.

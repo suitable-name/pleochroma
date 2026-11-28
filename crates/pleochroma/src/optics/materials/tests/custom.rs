@@ -3,8 +3,32 @@
 
 use crate::optics::{
     dispersion::DispersionModel,
-    materials::{CrystalSystem, GemMaterial, OpticalCharacter},
+    materials::{CrystalSystem, GemMaterial, MaterialProblem, OpticalCharacter},
 };
+
+/// `validate` accepts every built-in and refuses the scattering values the read-site clamps repair.
+#[test]
+fn validate_refuses_hostile_scattering_values() {
+    for material in GemMaterial::all_materials() {
+        assert_eq!(material.validate(), Ok(()), "{}", material.name);
+    }
+    let base = GemMaterial::sapphire().with_scattering(0.5, 0.4);
+    assert_eq!(base.validate(), Ok(()));
+    for g in [1.0, -1.0, 1.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(
+            base.clone().with_scattering(0.5, g).validate(),
+            Err(MaterialProblem::ScatteringAsymmetry),
+            "g = {g}"
+        );
+    }
+    for sigma_s in [-0.1, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(
+            base.clone().with_scattering(sigma_s, 0.4).validate(),
+            Err(MaterialProblem::ScatteringCoefficient),
+            "sigma_s = {sigma_s}"
+        );
+    }
+}
 
 /// Scattering divides by the path scale, so `with_absorption_path_scale` ignores a non-finite or
 /// non-positive value (the previous scale stays) and takes a positive one.

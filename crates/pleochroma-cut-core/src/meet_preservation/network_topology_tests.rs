@@ -2,125 +2,22 @@ use super::*;
 
 const TOLERANCE: f64 = 2e-6;
 
-fn cube(half_height: f64) -> (Vec<Plane>, SolidMesh) {
-    let planes = vec![
+fn cube(half_height: f64) -> Vec<Plane> {
+    vec![
         (DVec3::X, 1.0),
         (-DVec3::X, 1.0),
         (DVec3::Y, half_height),
         (-DVec3::Y, half_height),
         (DVec3::Z, 1.0),
         (-DVec3::Z, 1.0),
-    ];
-    let points = [
-        DVec3::new(1.0, half_height, 1.0),
-        DVec3::new(1.0, half_height, -1.0),
-        DVec3::new(1.0, -half_height, -1.0),
-        DVec3::new(1.0, -half_height, 1.0),
-        DVec3::new(-1.0, half_height, 1.0),
-        DVec3::new(-1.0, half_height, -1.0),
-        DVec3::new(-1.0, -half_height, -1.0),
-        DVec3::new(-1.0, -half_height, 1.0),
-    ];
-    let rings = [
-        [0, 1, 2, 3],
-        [4, 7, 6, 5],
-        [0, 4, 5, 1],
-        [3, 2, 6, 7],
-        [0, 3, 7, 4],
-        [1, 5, 6, 2],
-    ];
-    let mesh = SolidMesh {
-        rings: rings
-            .into_iter()
-            .enumerate()
-            .map(|(face, ring)| (face, ring.into_iter().map(|i| points[i]).collect()))
-            .collect(),
-        ..SolidMesh::default()
-    };
-    (planes, mesh)
+    ]
 }
 
-fn topology(mesh: &SolidMesh, planes: &[Plane]) -> (Vec<Junction>, Vec<(usize, Vec<usize>)>) {
-    let nodes = junctions(mesh, planes, TOLERANCE, &SolveControl::default()).unwrap();
-    let faces = cycles(mesh, planes, planes, &nodes, 2.0, TOLERANCE).unwrap();
-    (nodes, faces)
-}
+// --- junctions from the f64 arrangement ---
 
-#[test]
-fn repeated_samples_of_one_supported_junction_do_not_create_edges() {
-    let (planes, mesh) = cube(1.0);
-    let expected = topology(&mesh, &planes);
-    let mut repeated = mesh;
-    let corner = repeated.rings[0].1[0];
-    repeated.rings[0]
-        .1
-        .insert(1, corner - DVec3::Y * (TOLERANCE * 0.25));
-    repeated.rings[0].1.push(corner);
-    assert_eq!(topology(&repeated, &planes), expected);
-}
-
-#[test]
-fn distinct_short_edges_keep_their_endpoints() {
-    let (planes, mesh) = cube(8.0 * TOLERANCE);
-    let (nodes, faces) = topology(&mesh, &planes);
-    assert_eq!(nodes.len(), 8);
-    assert_eq!(faces.len(), 6);
-    assert!(faces.iter().all(|(_, cycle)| cycle.len() == 4));
-    assert!(faces.iter().any(|(_, cycle)| cycle.windows(2).any(|edge| {
-        let length = nodes[edge[0]].point.distance(nodes[edge[1]].point);
-        length > TOLERANCE && length < 20.0 * TOLERANCE
-    })));
-}
-
-#[test]
-fn nearby_different_support_sets_are_not_silently_merged() {
-    let (mut planes, mut mesh) = cube(1.0);
-    planes.push((DVec3::X, TOLERANCE.mul_add(0.9, 1.0)));
-    let corner = mesh.rings[0].1[0];
-    mesh.rings[0]
-        .1
-        .insert(1, corner - DVec3::X * (TOLERANCE * 0.2));
-    let error = junctions(&mesh, &planes, TOLERANCE, &SolveControl::default()).unwrap_err();
-    assert!(
-        matches!(error, PreservationViolation::InvalidBaseline(ref reason)
-        if reason == "ambiguous nearby junctions")
-    );
-}
-
-#[test]
-fn a_nonconsecutive_repeated_junction_is_not_a_face_boundary() {
-    let (planes, mut mesh) = cube(1.0);
-    let corner = mesh.rings[0].1[0];
-    mesh.rings[0].1.insert(2, corner);
-    let nodes = junctions(&mesh, &planes, TOLERANCE, &SolveControl::default()).unwrap();
-    assert!(cycles(&mesh, &planes, &planes, &nodes, 2.0, TOLERANCE).is_err());
-}
-
-#[test]
-fn infeasible_measurement_samples_are_filtered_in_both_nodes_and_rings() {
-    let (planes, mesh) = cube(1.0);
-    let expected = topology(&mesh, &planes);
-    let mut noisy = mesh;
-    let corner = noisy.rings[0].1[0];
-    noisy.rings[0]
-        .1
-        .insert(1, corner + DVec3::X * (TOLERANCE * 2.0));
-    assert_eq!(topology(&noisy, &planes), expected);
-}
-
-#[test]
-fn an_inactive_measurement_ring_is_not_captured_as_a_live_facet() {
-    let (mut planes, mut mesh) = cube(1.0);
-    let expected = topology(&mesh, &planes);
-    planes.push((DVec3::Y, TOLERANCE.mul_add(3.0, 1.0)));
-    mesh.rings.push((6, mesh.rings[2].1.clone()));
-    assert_eq!(topology(&mesh, &planes), expected);
-}
-
-// --- junctions from the f64 arrangement, not from mesh samples ---
-
-/// The identification radius relative to the reproduction bar, as in production
-/// (`5e-5` against `2e-6` of the stone).
+/// An identification radius well above the reproduction bar, as in production (which
+/// identifies at `3e-4` against a bar of `2e-6` of the stone). These tests hand the radius to
+/// the functions they test, so their own figure need not be the product's.
 const IDENTIFY_RADIUS: f64 = 25.0 * TOLERANCE;
 
 fn arrangement(planes: &[Plane], role: Role) -> Result<Vec<Junction>, PreservationViolation> {
@@ -131,7 +28,7 @@ fn arrangement(planes: &[Plane], role: Role) -> Result<Vec<Junction>, Preservati
 /// beyond the three neighbouring corners, so the neighbours survive and sit
 /// `clearance` inside the new, live face.
 fn chamfered(clearance: f64) -> Vec<Plane> {
-    let (mut planes, _) = cube(1.0);
+    let mut planes = cube(1.0);
     let normal = DVec3::new(1.0, 1.0, 1.0).normalize();
     planes.push((normal, normal.dot(DVec3::new(-1.0, 1.0, 1.0)) + clearance));
     planes
@@ -139,7 +36,7 @@ fn chamfered(clearance: f64) -> Vec<Plane> {
 
 #[test]
 fn the_arrangement_finds_every_corner_and_face_of_a_cube() {
-    let (planes, _) = cube(1.0);
+    let planes = cube(1.0);
     let nodes = arrangement(&planes, Role::Baseline).unwrap();
     assert_eq!(nodes.len(), 8);
     assert!(nodes.iter().all(|node| node.support.len() == 3));
@@ -155,7 +52,7 @@ fn the_arrangement_finds_every_corner_and_face_of_a_cube() {
 #[test]
 fn the_normalisation_extent_does_not_change_the_junctions() {
     // A rough much larger than the stone only widens the walk's feasibility slack.
-    let (planes, _) = cube(1.0);
+    let planes = cube(1.0);
     let small = arrangement_junctions(
         &planes,
         2.0,
@@ -183,7 +80,7 @@ fn the_normalisation_extent_does_not_change_the_junctions() {
 
 #[test]
 fn a_plane_through_a_corner_within_tolerance_joins_its_support() {
-    let (mut planes, _) = cube(1.0);
+    let mut planes = cube(1.0);
     let corner = DVec3::ONE;
     let normal = corner.normalize();
     // Tangent at the corner and half a tolerance outside it: a four-plane meet that
@@ -239,7 +136,7 @@ fn a_live_facet_clear_of_every_junction_is_captured() {
 fn the_triple_points_of_one_meet_ten_tolerances_apart_are_one_junction() {
     // A chamfer cutting the corner (1, 1, 1) so slightly that its three vertices are ten
     // tolerances apart: an imported meet opened up by quantisation, not a facet.
-    let (mut planes, _) = cube(1.0);
+    let mut planes = cube(1.0);
     let normal = DVec3::ONE.normalize();
     let cut = 10.0 * TOLERANCE / 6f64.sqrt();
     planes.push((normal, normal.dot(DVec3::ONE) - cut));
@@ -262,7 +159,7 @@ fn the_triple_points_of_one_meet_ten_tolerances_apart_are_one_junction() {
 
 #[test]
 fn an_inactive_plane_just_outside_a_face_is_not_a_near_miss() {
-    let (mut planes, _) = cube(1.0);
+    let mut planes = cube(1.0);
     planes.push((DVec3::Y, TOLERANCE.mul_add(1.5, 1.0)));
     assert_eq!(arrangement(&planes, Role::Baseline).unwrap().len(), 8);
 }
@@ -270,7 +167,7 @@ fn an_inactive_plane_just_outside_a_face_is_not_a_near_miss() {
 #[test]
 fn candidate_topology_failures_do_not_blame_the_baseline() {
     // Three planes of a cube leave the stone open: nothing encloses it.
-    let (planes, _) = cube(1.0);
+    let planes = cube(1.0);
     let error = arrangement(&planes[..3], Role::Candidate).unwrap_err();
     assert!(
         matches!(error, PreservationViolation::CandidateTopology(_)),
@@ -320,7 +217,7 @@ fn a_junction_whose_support_another_carries_in_full_is_dropped() {
 fn no_junction_of_an_arrangement_is_covered_by_another() {
     // Every arrangement that capture or validation resolves is a canonical set: an
     // original junction can then find exactly one candidate point carrying its support.
-    let (cube_planes, _) = cube(1.0);
+    let cube_planes = cube(1.0);
     let mut tangent = cube_planes.clone();
     let corner_normal = DVec3::ONE.normalize();
     tangent.push((
@@ -356,7 +253,7 @@ fn no_junction_of_an_arrangement_is_covered_by_another() {
 
 #[test]
 fn a_six_plane_meet_is_one_junction() {
-    let (mut planes, _) = cube(1.0);
+    let mut planes = cube(1.0);
     for normal in [
         DVec3::new(1.0, 1.0, 0.0),
         DVec3::new(0.0, 1.0, 1.0),
@@ -376,7 +273,7 @@ fn a_six_plane_meet_is_one_junction() {
 
 #[test]
 fn the_arrangement_honours_cancellation() {
-    let (planes, _) = cube(1.0);
+    let planes = cube(1.0);
     let stop = || true;
     let error = arrangement_junctions(
         &planes,

@@ -64,8 +64,8 @@ pub(super) enum SyncedDesign {
 /// `Err(())` on any fetch or save failure. The caller only counts it in [`MirrorCounts::failed`];
 /// the reason is not kept. The design is retried on the next sync.
 ///
-/// `is_new` also decides whether an updated design's cached previews, tilt curves and solid
-/// extents are dropped after the save, since they describe the old geometry.
+/// `is_new` also decides whether an updated design's cached previews, tilt curves, solid extents
+/// and solid hull are dropped after the save, since they describe the old geometry.
 pub(super) fn sync_one_design<T: LibraryTransport>(
     db: &Arc<Mutex<Database>>,
     transport: &T,
@@ -78,7 +78,9 @@ pub(super) fn sync_one_design<T: LibraryTransport>(
     let design = match transport.request(&LibraryRequest::FetchDesign {
         entry_id: summary.entry_id,
     }) {
-        Ok(LibraryResponse::Design(d)) => *d,
+        // The record of another design is the reply to another request: the session is out of
+        // step, and saving it would put that design's data under this one's row.
+        Ok(LibraryResponse::Design(d)) if d.entry_id == summary.entry_id => *d,
         _ => return Err(()),
     };
 
@@ -92,12 +94,7 @@ pub(super) fn sync_one_design<T: LibraryTransport>(
         url: design.url.clone(),
         design_id: design.design_id.clone().unwrap_or_default(),
     };
-    let detail = build_detail(
-        &design,
-        attached_files,
-        summary.concave_tiers,
-        options.content,
-    );
+    let detail = build_detail(&design, attached_files, options.content);
 
     let db = db.lock().unwrap_or_else(PoisonError::into_inner);
 
@@ -155,29 +152,13 @@ pub(super) fn sync_one_design<T: LibraryTransport>(
         );
     }
     // An updated design's detail row was just replaced, so the caches built from its old
-    // geometry are stale and are dropped.
-    if !is_new {
-        if let Err(e) = db.delete_preview_images(id) {
-            warn!(
-                "Mirror sync: failed to invalidate stale preview cache for entry #{id} \
-                 ({}): {e}",
-                design.url
-            );
-        }
-        if let Err(e) = db.delete_tilt_curves(id) {
-            warn!(
-                "Mirror sync: failed to invalidate stale tilt-curve cache for entry \
-                 #{id} ({}): {e}",
-                design.url
-            );
-        }
-        if let Err(e) = db.delete_solid_extents(id) {
-            warn!(
-                "Mirror sync: failed to invalidate stale solid-extents cache for entry \
-                 #{id} ({}): {e}",
-                design.url
-            );
-        }
+    // geometry (previews, tilt curves, solid extents and the solid hull) are stale and are
+    // dropped in one transaction.
+    if !is_new && let Err(e) = db.invalidate_design_caches(id) {
+        warn!(
+            "Mirror sync: failed to invalidate the stale caches of entry #{id} ({}): {e}",
+            design.url
+        );
     }
     // Recorded only after the local write succeeds, so a failed design is retried next sync.
     let _ = db.upsert_mirror_state(&MirrorState {
@@ -200,8 +181,7 @@ fn attached_surface_finish(detail: &FacetingDiagramDetail) -> StoredSurfaceFinis
         .attached_files
         .iter()
         .find(|file| is_native_design_name(&file.name))
-        .map(|file| surface_finish_of_bytes(&file.content))
-        .unwrap_or_default()
+        .map_or_default(|file| surface_finish_of_bytes(&file.content))
 }
 
 /// Whether `file_name` names a design file: a native `.psdd`, or a `.asc`, `.gem` or `.gcs`.
@@ -267,20 +247,10 @@ fn fetch_attachments<T: LibraryTransport>(
 fn build_detail(
     design: &DesignRecord,
     attached_files: Vec<AttachedFile>,
-    concave_tiers: u32,
     content: MirrorContent,
 ) -> FacetingDiagramDetail {
     let angle_settings_table: Vec<AngleSetting> =
         design.angle_settings.iter().map(to_angle_setting).collect();
-    // The wire carries no placement count; a concave row's index text lists them.
-    let concave_facets = angle_settings_table
-        .iter()
-        .filter(|a| a.tool.is_some())
-        .map(|a| {
-            let placements = a.index.split(',').filter(|i| !i.trim().is_empty()).count();
-            u32::try_from(placements).unwrap_or(u32::MAX)
-        })
-        .sum();
     let keep_image = content == MirrorContent::Everything;
     FacetingDiagramDetail {
         page_url: design.page_url.clone(),
@@ -311,8 +281,9 @@ fn build_detail(
         pdf_file: design.pdf_file.clone(),
         gem_file: design.gem_file.clone(),
         shape_category: design.shape_category.clone(),
-        concave_tiers,
-        concave_facets,
+        // The record states both counts, as the worker read them from the design.
+        concave_tiers: design.concave_tiers,
+        concave_facets: design.concave_facets,
     }
 }
 
@@ -338,12 +309,7 @@ fn to_angle_setting(a: &AngleSettingWire) -> AngleSetting {
         angle: a.angle.clone(),
         index: a.index.clone(),
         notes: a.notes.clone(),
-        // The wire keeps the formatted tool line only; its first column is the tool code.
-        tool: a
-            .tool_line
-            .as_deref()
-            .and_then(|line| line.split_whitespace().next())
-            .map(str::to_owned),
+        tool: a.tool.clone(),
         tool_line: a.tool_line.clone(),
     }
 }

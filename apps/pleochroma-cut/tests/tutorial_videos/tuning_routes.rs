@@ -24,7 +24,8 @@ const TRIALS_REVEAL_TRIES: usize = 12;
 /// The component of the Solid view's toolbar: its toggles, its Show menu button and that menu.
 const SOLID_TOOLBAR: &str = "SolidViewportToolbar";
 
-/// The component of the Edit viewport's figures card (Live Render has a card of the same kind).
+/// The component of the viewport's figures card against the Baseline (a library design shows the
+/// face-up figures card instead).
 const EDIT_FIGURES: &str = "EditFigures";
 
 /// The arrow keys that may move the selection off the design's own pair, in the order they are
@@ -83,7 +84,7 @@ impl Film<'_> {
     }
 
     /// Keep as Trial: the button the guide outlines (the figures card's, or the Trials view's).
-    /// A narrow Edit viewport folds the figures card to one line, which has no Keep as Trial:
+    /// A narrow viewport folds the figures card to one line, which has no Keep as Trial:
     /// the card is opened first and folded again afterwards.
     pub(super) fn film_keep_trial(&mut self) -> Result<(), String> {
         let found = |film: &Self| match targets::resolve(&film.view(), "keep_trial_button") {
@@ -104,7 +105,7 @@ impl Film<'_> {
         Ok(())
     }
 
-    /// The fold button of the Edit viewport's figures card, which reads `label` ("Show Figures"
+    /// The fold button of the viewport's figures card, which reads `label` ("Show Figures"
     /// on the folded card, "Fold Figures" on the open one).
     fn edit_figures_fold_button(&self, label: &str) -> Option<Spot> {
         targets::role_label(
@@ -121,7 +122,7 @@ impl Film<'_> {
     /// and the fold button sits at its right end. A click at a place looked up before the numbers
     /// arrived lands on the card itself, which copies the figures instead of opening the card
     /// (debug run of 2026-11-18, solving-trials step 1).
-    fn settled_fold_button(&mut self, label: &str) -> Option<Spot> {
+    fn settled_fold_button(&self, label: &str) -> Option<Spot> {
         let mut last = self.edit_figures_fold_button(label)?;
         for _ in 0..10 {
             pump(100);
@@ -137,7 +138,7 @@ impl Film<'_> {
         Some(last)
     }
 
-    /// Opens the folded figures card of the Edit viewport. Returns whether it was folded.
+    /// Opens the folded figures card of the viewport. Returns whether it was folded.
     ///
     /// Waits for the design's figures first, so the folded line has its final width, and tries
     /// the click again (at most three times) when it did not open the card.
@@ -164,10 +165,10 @@ impl Film<'_> {
         if self.edit_figures_fold_button("Fold Figures").is_some() {
             return Ok(true);
         }
-        Err("Show Figures did not open the Edit viewport's figures card".into())
+        Err("Show Figures did not open the viewport's figures card".into())
     }
 
-    /// Folds the open figures card of the Edit viewport again.
+    /// Folds the open figures card of the viewport again.
     fn fold_edit_figures(&mut self) -> Result<(), String> {
         if let Some(button) = self.settled_fold_button("Fold Figures") {
             self.click_and_invoke(&button)?;
@@ -428,7 +429,7 @@ impl Film<'_> {
     /// picked tier's nudges, Pair With and Accept are the last rows). Returns whether `target` is
     /// one this can reveal, so the caller asks for it again.
     ///
-    /// It also opens what a narrow Edit viewport folds away: the Show menu for Snap, Slice and
+    /// It also opens what a narrow viewport folds away: the Show menu for Snap, Slice and
     /// Crystal Axis, and the figures card for Keep as Trial. [`Self::film_conceal_target`] puts
     /// those back.
     pub(crate) fn film_reveal_target(&mut self, target: &str) -> Result<bool, String> {

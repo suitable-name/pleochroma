@@ -2,8 +2,8 @@
 //! and the estimator + selector pairing. No clock is read anywhere.
 
 use super::{
-    BandwidthConfig, BandwidthTier, DEFAULT_HYSTERESIS, DEFAULT_TIER_INDEX, LinkAdapter,
-    TIER_COUNT, TIERS_MBPS, TierSelector,
+    BandwidthTier, DEFAULT_HYSTERESIS, DEFAULT_TIER_INDEX, LinkAdapter, TIER_COUNT, TIERS_MBPS,
+    TierSelector,
 };
 use std::time::Duration;
 
@@ -188,7 +188,9 @@ fn a_link_adapter_follows_a_slowdown_and_a_recovery() {
     let mut link = LinkAdapter::default();
     assert_eq!(link.estimate(), None);
     let (bytes, took) = write_at(1000.0);
-    assert_eq!(link.observe(bytes, took).mbps(), 1000.0);
+    // The first sample of a link counts for at most twice the default tier (600 Mbit/s):
+    // one write is not proof of a gigabit link.
+    assert_eq!(link.observe(bytes, took).mbps(), 300.0);
     let (bytes, took) = write_at(100.0);
     let mut tier = link.tier();
     for _ in 0..4 {
@@ -205,7 +207,7 @@ fn a_link_adapter_follows_a_slowdown_and_a_recovery() {
 
 #[test]
 fn small_writes_leave_the_adapter_where_it_is() {
-    let mut link = LinkAdapter::new(BandwidthConfig::DEFAULT, DEFAULT_HYSTERESIS);
+    let mut link = LinkAdapter::default();
     let before = link.tier();
     assert_eq!(link.observe(1000, Duration::from_secs(5)), before);
     assert_eq!(link.estimate(), None);

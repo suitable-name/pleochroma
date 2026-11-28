@@ -817,12 +817,16 @@ fn a_variant_whose_relations_cannot_hold_is_refused_and_changes_nothing() {
     variant.tier_relations.insert(id, relation);
     variant.tiers[3].angle_deg = 41.0;
 
-    let edit = replacement_edit(&open, &variant)
-        .expect("the edit itself is fine")
-        .expect("the designs differ");
+    // The variant's relation gives an angle no facet has, so the file writer refuses the variant
+    // while the edit is being made; a variant that gets past that is refused when it is applied.
     let mut session = session_of(open.clone());
-    let error = session.try_apply(edit).unwrap_err();
-    let text = refusal_text(&error);
+    let text = match replacement_edit(&open, &variant) {
+        Err(text) => text,
+        Ok(edit) => {
+            let edit = edit.expect("the designs differ");
+            refusal_text(&session.try_apply(edit).unwrap_err())
+        }
+    };
     assert!(
         text.starts_with("The design cannot take this variant. "),
         "{text}"
@@ -1009,8 +1013,7 @@ fn a_new_variant_remembers_the_one_it_was_made_from() {
         built
             .iter()
             .find(|row| row.id == id)
-            .map(|row| row.parent.clone())
-            .unwrap_or_default()
+            .map_or_default(|row| row.parent.clone())
     };
     assert_eq!(line(second), "from: First");
     assert_eq!(line(third), "from: First");

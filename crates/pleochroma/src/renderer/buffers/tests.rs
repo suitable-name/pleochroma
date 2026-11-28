@@ -217,6 +217,26 @@ fn encode_facet_finishes_defaults_to_polished() {
     );
 }
 
+/// The packed scattering coefficients are the clamped values the CPU reads, so every GPU engine
+/// sees what the CPU tracer uses.
+#[test]
+fn scattering_coefficients_pack_as_the_cpu_clamps_them() {
+    use crate::optics::materials::GemMaterial;
+    let packed = |sigma_s: f32, g: f32| {
+        let mut material = GemMaterial::diamond();
+        material.scattering_sigma_s = sigma_s;
+        material.scattering_g = g;
+        let gpu = GpuGemMaterial::encode(&material);
+        (gpu.scattering_sigma_s, gpu.scattering_g)
+    };
+    assert_eq!(packed(0.5, 1.0), (0.5, 0.999));
+    assert_eq!(packed(0.5, -1.0), (0.5, -0.999));
+    assert_eq!(packed(0.5, f32::NAN), (0.5, 0.0));
+    assert_eq!(packed(-1.0, 0.3), (0.0, 0.3));
+    assert_eq!(packed(f32::NAN, 0.3), (0.0, 0.3));
+    assert_eq!(packed(f32::INFINITY, 0.3), (1.0e6, 0.3));
+}
+
 /// Exit collection is honoured only where the kernels and the CPU tracer run it, and its bit is
 /// independent of the debug-write bit.
 #[test]

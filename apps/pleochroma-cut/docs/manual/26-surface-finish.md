@@ -18,7 +18,7 @@ Chapter 4 describes the tier form, Chapter 17 the Preferences dialog, Chapter 2 
 
 ### Polish Quality
 
-A polished facet has tiny scratches and unevenness. The size of the unevenness is its **RMS roughness**, written **Rq** and measured in nanometres (a nanometre is a millionth of a millimetre). A mirror polish has an Rq near 1 nm, a rough pre-polish tens of nanometres. Light has a wavelength of 380 to 780 nm, so even a rough polish is smooth compared with light, and the sharp reflection of the facet stays sharp. Only a small share of the light is sent into a halo around it. That share is the **Total Integrated Scatter (TIS)**: the fraction of the light a surface scatters instead of reflecting or refracting it cleanly.
+A polished facet has tiny scratches and unevenness. The size of the unevenness is its **RMS roughness**, written **Rq** and measured in nanometers (a nanometer is a millionth of a millimeter). A mirror polish has an Rq near 1 nm, a rough pre-polish tens of nanometers. Light has a wavelength of 380 to 780 nm, so even a rough polish is smooth compared with light, and the sharp reflection of the facet stays sharp. Only a small share of the light is sent into a halo around it. That share is the **Total Integrated Scatter (TIS)**: the fraction of the light a surface scatters instead of reflecting or refracting it cleanly.
 
 Two things about the halo are worth knowing:
 
@@ -46,7 +46,7 @@ The percentages are for light arriving straight on, at a wavelength of 550 nm, f
 
 ### Frosting Is Ground
 
-The **Frosted** tick box of the Tier tab (Chapter 4, "Frosting a Tier") and the snowflake button of a facet chip make a **Ground** tier of roughness 0.45. That roughness is a glass-like rough surface, not a flat grey: a ground girdle shows the soft forward glow of the light that passes through it. **Ground (Fine)** and **Ground (Coarse)** are the same finish with a finer and a coarser grain. The program restores the energy a rough surface would otherwise lose, so a ground facet does not render darker than a polished one for that reason alone.
+The **Frosted** tick box of the Tier tab (Chapter 4, "Frosting a Tier") and the snowflake button of a facet chip make a **Ground** tier of roughness 0.45. That roughness is a glass-like rough surface, not a flat gray: a ground girdle shows the soft forward glow of the light that passes through it. **Ground (Fine)** and **Ground (Coarse)** are the same finish with a finer and a coarser grain. The program restores the energy a rough surface would otherwise lose, so a ground facet does not render darker than a polished one for that reason alone.
 
 A frosted tier is drawn with the ground finish described here, not with the matte, flat Lambertian look of plain frosting.
 
@@ -91,13 +91,13 @@ Two things change that tangent from machine to machine:
 - how the arm that carries the stone is lined up with the lap;
 - where on the lap the stone touches, because the tangent turns as the contact point moves in and out.
 
-### A Machine With a Centred Arm
+### A Machine With a Centered Arm
 
-Picture the lap seen from above, a circle with the stone's dop arm lying along a radius, pointing at the lap centre. At the contact point the lap moves at right angles to that radius, which is at right angles to the arm. Whatever radius the stone is at, the angle between the arm and the tangent stays the same. The scratches run parallel to the girdle of the facet, at every radius. The fan of directions has no width. This is the plain machine, and it is the default (**Arm Points at the Lap Center**, offset 0 degrees).
+Picture the lap seen from above, a circle with the stone's dop arm lying along a radius, pointing at the lap center. At the contact point the lap moves at right angles to that radius, which is at right angles to the arm. Whatever radius the stone is at, the angle between the arm and the tangent stays the same. The scratches run parallel to the girdle of the facet, at every radius. The fan of directions has no width. This is the plain machine, and it is the default (**Arm Points at the Lap Center**, offset 0 degrees).
 
 ### A Mast Machine
 
-Picture the same lap with the mast standing to one side, as on a mast machine on a side slide with a quadrant and an index gear. The dop arm still reaches out over the lap, but the line of the arm no longer passes through the lap centre. It runs at some distance from the centre, the **Mast Position**. As the stone moves in and out along that line, the radial line through the contact point turns relative to the arm, and with it the tangent, so the scratches fan out. At the radius `r` the scratches are turned from the girdle-parallel direction by
+Picture the same lap with the mast standing to one side, as on a mast machine on a side slide with a quadrant and an index gear. The dop arm still reaches out over the lap, but the line of the arm no longer passes through the lap center. It runs at some distance from the center, the **Mast Position**. As the stone moves in and out along that line, the radial line through the contact point turns relative to the arm, and with it the tangent, so the scratches fan out. At the radius `r` the scratches are turned from the girdle-parallel direction by
 
 > Arm Offset + arcsin(Mast Position / r)
 
@@ -105,17 +105,17 @@ degrees. An example: with the mast 30 mm to the side and a stroke between 40 and
 
 ### The Settings
 
-- **Arm Points at the Lap Center** and **Mast to the Side** choose between the two machines above. **Mast to the Side** shows the **Mast Position** slider (from minus 150 to plus 150 mm; a negative value puts the mast on the other side of the centre).
+- **Arm Points at the Lap Center** and **Mast to the Side** choose between the two machines above. **Mast to the Side** shows the **Mast Position** slider (from minus 150 to plus 150 mm; a negative value puts the mast on the other side of the center).
 - **Arm Offset** (minus 45 to plus 45 degrees) is the angle between the dop arm and the radial line through the contact point, added to everything else. 0 gives scratches parallel to the girdle.
 - **Lap Radius** (50 to 200 mm).
-- **Sweep Range**: **Narrow** (55 to 65 percent of the lap radius), **Typical** (40 to 80 percent), **Wide** (20 to 95 percent) or **Custom**, which shows the **Inner Radius** and **Outer Radius** sliders in millimetres.
-- **Reset to the Plain Machine** puts the arm back at the lap centre with no offset, a 100 mm lap and the Typical sweep.
+- **Sweep Range**: **Narrow** (55 to 65 percent of the lap radius), **Typical** (40 to 80 percent), **Wide** (20 to 95 percent) or **Custom**, which shows the **Inner Radius** and **Outer Radius** sliders in millimeters.
+- **Reset to the Plain Machine** puts the arm back at the lap center with no offset, a 100 mm lap and the Typical sweep.
 
 A small figure shows the lap from above: the gray circle is the lap, the blue band is where the stone travels, the amber line is the dop arm and the white ticks are the scratches at three radii. A sentence under it states the range of scratch angles of your settings, for example "The scratches fan out from 22 to 49 degrees from the line parallel to the girdle." (A plain machine reads "The scratches run 0 degrees from the line parallel to the girdle.")
 
 ### How to Measure Your Machine
 
-Put a straightedge along the dop arm and look down on the lap. The **Arm Offset** is the angle between the arm and the line from the lap centre to the spot where the stone touches the lap. For a plain machine the two lines coincide and the offset is 0. For a mast machine measure the **Mast Position** as the shortest distance from the lap centre to the line along the arm, and the **Lap Radius** from the centre to the rim.
+Put a straightedge along the dop arm and look down on the lap. The **Arm Offset** is the angle between the arm and the line from the lap center to the spot where the stone touches the lap. For a plain machine the two lines coincide and the offset is 0. For a mast machine measure the **Mast Position** as the shortest distance from the lap center to the line along the arm, and the **Lap Radius** from the center to the rim.
 
 ### The Sweep Is the Last Pass
 
@@ -127,7 +127,7 @@ The renderer does not take one angle. For every light path it draws a contact ra
 
 ## Show Surface Finish
 
-**Show Surface Finish** is a view aid for the Solid viewport (not in the Diagram view or while a cut is only partly shown). It tints every facet by its grade and draws short ticks along the direction of its scratches where the polish is directional. Switch it on from the **Surface Finish** pill in the viewport's toolbar, the tier menu or the inspector tick box. It is for you only: it is not saved and does not change a render.
+**Show Surface Finish** is a view aid for the picture (not in the Diagram view or while a cut is only partly shown). It tints every facet by its grade and draws short ticks along the direction of its scratches where the polish is directional. Switch it on from the **Surface Finish** toggle in the picture's **Show** group, the tier menu or the inspector tick box. It is for you only: it is not saved and does not change a render.
 
 ## Abraded Edges
 
@@ -142,7 +142,7 @@ The band is a ground finish along every edge, found in the same way as **Edge Ro
 
 - **Path-Traced, Solid + Path-Traced, exports, render jobs, remote workers, the web viewer and the command-line tool** draw the finish. A scene with a finish goes to the graphics card when there is one, as any other scene does.
 - **Ray-Traced** ignores Surface Finish and Abraded Edges, because that view has no scatter model. The Stone tab says so next to the group.
-- **The figures ignore it.** The Checks numbers, the Verdict, Compare, Optimize, the sweeps, Tune and the tilt curves still treat every facet as perfectly polished. When a finish is on, the Checks tooltip, the Verdict and the Compare header add the line "Figures ignore Surface Finish" (or "Inclusions", "Play-of-Color" and so on, naming only what is on).- The catalogue thumbnails and the tilt-curve staleness check include the finish, so changing it redraws the thumbnail of the design.
+- **The figures ignore it.** The Checks numbers, the Verdict, Compare, Optimize, the sweeps, Tune and the tilt curves still treat every facet as perfectly polished. When a finish is on, the Checks tooltip, the Verdict and the Compare header add the line "Figures ignore Surface Finish" (or "Inclusions", "Play-of-Color" and so on, naming only what is on).- The catalog thumbnails and the tilt-curve staleness check include the finish, so changing it redraws the thumbnail of the design.
 
 ## Files
 

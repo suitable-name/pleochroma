@@ -14,10 +14,7 @@
 //! ids only (§13.3), and the projection of every stone vertex from the apex is computed from the
 //! same inputs wherever it is needed, so neighbouring facets agree bit for bit.
 
-use std::{
-    collections::{BTreeSet, VecDeque},
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::{cell::Cell, collections::VecDeque};
 
 use glam::{DMat3, DVec2, DVec3, Vec3};
 
@@ -28,7 +25,8 @@ use super::{
         homography::{PlaneBasis, apply, central_projection, compose, inverse},
         polygon::ConvexPolygon,
     },
-    interact::{InteractKit, hero_node},
+    interact::{InteractKit, hero_node, to_f32},
+    leaf::sample_points,
     retrace::{PrefixRay, camera_direction, exact_ray},
     snap::exit_facet,
     stats::BeamStats,
@@ -58,36 +56,30 @@ pub const VERTEX_SNAP_REL: f64 = 1e-6;
 /// boundary is within `chord_px` of the true boundary, twice that is allowed.
 const HIT_SLACK_CHORDS: f64 = 2.0;
 
-/// The largest model-vs-exact hit distance seen by [`project_to`], as `f64` bits (positive floats
-/// order like their bits).
-static MAX_HIT_DISTANCE_BITS: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    /// The largest model-vs-exact hit distance seen by [`project_to`] on this thread. The render
+    /// threads write their own cell, so renders and tests running side by side never mix.
+    static MAX_HIT_DISTANCE: Cell<f64> = const { Cell::new(0.0) };
+}
 
 /// The largest distance between an exact hit and the apex-model hit that [`project_to`] has seen
-/// since the last reset, in model units (the model's distortion statistic, §7.3).
+/// on the calling thread since the last reset, in model units (the model's distortion statistic,
+/// §7.3).
 #[must_use]
 pub fn max_model_distortion() -> f64 {
-    f64::from_bits(MAX_HIT_DISTANCE_BITS.load(Ordering::Relaxed))
+    MAX_HIT_DISTANCE.with(Cell::get)
 }
 
-/// Resets [`max_model_distortion`] to zero.
+/// Resets [`max_model_distortion`] of the calling thread to zero.
 pub fn reset_model_distortion() {
-    MAX_HIT_DISTANCE_BITS.store(0, Ordering::Relaxed);
+    MAX_HIT_DISTANCE.with(|cell| cell.set(0.0));
 }
 
-/// Records one hit distance in the running maximum.
+/// Records one hit distance in the running maximum of the calling thread.
 fn record_distortion(distance: f64) {
     if distance.is_finite() && distance >= 0.0 {
-        MAX_HIT_DISTANCE_BITS.fetch_max(distance.to_bits(), Ordering::Relaxed);
+        MAX_HIT_DISTANCE.with(|cell| cell.set(cell.get().max(distance)));
     }
-}
-
-/// An `f64` as `f32`, the precision of the tracer's states.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the sample states are f32 by design"
-)]
-const fn to_f32(v: f64) -> f32 {
-    v as f32
 }
 
 // ---- The partition (§7.2) ----
@@ -123,11 +115,9 @@ fn projected_vertices(
     stone: &BeamStone,
     eps: f64,
 ) -> Vec<DVec3> {
-    let ids: BTreeSet<u32> = (0..u32::try_from(stone.facet_count()).unwrap_or(0))
-        .flat_map(|facet| stone.ring(facet).iter().copied())
-        .collect();
+    // The stone's vertex ids are the compact range `0..vertex_count()`, every one in some ring.
     let (n, m) = polygon.plane();
-    ids.into_iter()
+    (0..u32::try_from(stone.vertex_count()).unwrap_or(0))
         .filter_map(|id| {
             let d = stone.vertex(id) - apex;
             let denom = n.dot(d);
@@ -377,6 +367,8 @@ pub fn partition(beam: &Beam, stone: &BeamStone, tol: &Tolerances) -> Partition 
         polygon,
         stone,
         eps,
+        // The carrier-plane threshold: the tolerance's value read as an area relative to R², not
+        // as square pixels.
         sliver_area: tol.sliver_area_px2 * radius * radius,
     };
     let first = flood.finish(flood.flood());
@@ -610,15 +602,6 @@ fn pixel_scale(image_to_plane: DMat3, q: DVec2) -> Option<f64> {
         - apply(image_to_plane, q - DVec2::new(0.0, H))?;
     let scale = dx.length().max(dy.length()) / (2.0 * H);
     scale.is_finite().then_some(scale)
-}
-
-/// The image points of the sample states of `image`: vertices, centroid, edge midpoints.
-fn sample_points(image: &ConvexPolygon) -> (Vec<DVec2>, usize) {
-    let (v, n) = image.points_2d();
-    let mut points: Vec<DVec2> = v[..n].to_vec();
-    points.push(image.centroid().truncate());
-    points.extend((0..n).map(|i| (v[i] + v[(i + 1) % n]) * 0.5));
-    (points, n)
 }
 
 /// Moves a piece of `beam` onto the facet `piece.to` its rays reach (§7.3).

@@ -10,8 +10,9 @@ import { HelpTopics } from "../models/help.slint";
 import { HelpButton } from "help_button.slint";
 import { KitBadge, KitButton, KitIconButton, KitIcons, KitSegment, KitSegmentBar } from "kit/kit.slint";
 
-// One index as a small chip.
-component CtChip inherits Rectangle {
+// One index as a small chip. Also drawn by the Design place's read-only tier list
+// (`library_tiers_view.slint`).
+export component CtChip inherits Rectangle {
     in property <string> text;
     in property <length> font_size: 13px;
     height: self.font_size + 13px;
@@ -112,9 +113,9 @@ component CtDial inherits Rectangle {
 
 // The library's Cutting Instructions tab: the steps of the design, in cutting order, as cards.
 //
-// The rows are the open design as edited (`EditorModel.cutting_rows`) while the Edit tab holds a
+// The rows are the open design as edited (`EditorModel.cutting_rows`) while the editor holds a
 // solved design, else the selected library design's saved rows. Notes are read only here; a click
-// on one opens that tier in Edit. The three filter segments, Copy as Text, Print / PDF... and
+// on one opens that tier in the Design place. The three filter segments, Copy as Text, Print / PDF... and
 // Start Cut Mode sit above the list; the selected step is detailed in the panel beside it.
 //
 // Keyboard: Tab reaches the filter segments, the buttons and the "?" button, and then the list.
@@ -152,8 +153,8 @@ export component CuttingTableView inherits Rectangle {
     property <bool> can_print: EditorModel.enabled && EditorModel.has_design && GuideModel.allows_file_ops();
     property <string> cut_reason: CuttingModeModel.unavailable_reason();
     property <string> print_hint: root.can_print
-        ? "Write the standard one-page cutting sheet of the design open in Edit as a PDF, ready to print."
-        : "Open the design in Edit first.";
+        ? "Write the standard one-page cutting sheet of the open design as a PDF, ready to print."
+        : "Open a design in the Design view first.";
     property <bool> can_cut: root.cut_reason == "" && GuideModel.allows_advanced() && !CuttingModeModel.open;
     property <string> cut_hint: root.cut_reason != "" ? root.cut_reason : "Go through the steps one page at a time, with the stone and the index wheel.";
     // The step the cursor is on (the panel beside the list shows it); the rows are in order.
@@ -229,7 +230,7 @@ export component CuttingTableView inherits Rectangle {
                 if root.edited && root.width >= 1250px: VerticalLayout {
                     alignment: center;
                     KitBadge {
-                        text: "As edited in Edit" + (EditorModel.is_dirty ? ", not saved" : "");
+                        text: "As edited in Design" + (EditorModel.is_dirty ? ", not saved" : "");
                         fill: Theme.accent-cyan-surface;
                         ink: Theme.accent-cyan;
                     }
@@ -465,7 +466,7 @@ export component CuttingTableView inherits Rectangle {
                                                 }
                                             }
                                         }
-                                        // The note, read only; a click opens that tier in Edit.
+                                        // The note, read only; a click opens that tier in the Design place.
                                         Rectangle {
                                             horizontal-stretch: 2;
                                             min-width: 0px;
@@ -481,14 +482,14 @@ export component CuttingTableView inherits Rectangle {
                                             }
                                             if row.notes != "": Rectangle {
                                                 accessible-role: AccessibleRole.button;
-                                                accessible-label: "Open " + row.code + " in Edit";
+                                                accessible-label: "Open " + row.code + " in Design";
                                                 accessible-description: row.notes;
                                                 accessible-action-default => { CuttingTableModel.open_tier(row.code); }
                                                 TouchArea {
                                                     mouse-cursor: MouseCursor.pointer;
                                                     clicked => { CuttingTableModel.open_tier(row.code); }
                                                 }
-                                                Tooltip { text: @markdown("Open this tier in Edit."); }
+                                                Tooltip { text: @markdown("Open this tier in Design."); }
                                             }
                                         }
                                     }
@@ -587,8 +588,8 @@ export component CuttingTableView inherits Rectangle {
                 HorizontalLayout {
                     spacing: 8px;
                     KitButton {
-                        text: "Open in Edit";
-                        hint: "Select this tier in the Edit tab to change its angle, indices or note.";
+                        text: "Open in Design";
+                        hint: "Select this tier in the Tiers tab of the Design view to change its angle, indices or note.";
                         clicked => { CuttingTableModel.open_tier(root.sel.code); }
                     }
                     KitButton {

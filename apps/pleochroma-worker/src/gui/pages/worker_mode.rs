@@ -680,8 +680,7 @@ fn status_text(phase: JoinPhase, name: &str) -> String {
 fn status_right(status: &JoinStatus) -> String {
     status
         .joined_for
-        .map(|joined| format!("for {}", uptime_text(joined.as_secs())))
-        .unwrap_or_default()
+        .map_or_default(|joined| format!("for {}", uptime_text(joined.as_secs())))
 }
 
 /// One slot's chip: "slot 1: rendering".

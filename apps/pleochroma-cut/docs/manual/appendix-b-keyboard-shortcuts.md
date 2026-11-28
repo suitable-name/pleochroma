@@ -2,8 +2,8 @@
 
 A set of global shortcuts work anywhere in the window (unless a text field
 currently has focus and would otherwise consume the key, e.g. typing a
-digit into a search box). The editor (Edit tab) ships in every build; a few
-of these — Undo/Redo, F5 Solve — are no-ops without a design loaded.
+digit into a search box). The editor ships in every build; a few
+of these — Undo/Redo, F5 Solve — are no-ops without a design open in the editor.
 
 **Not every action has a key.** Press **Ctrl+K** (or Ctrl+Shift+P) to open the
 command palette, type a few letters of what you want, and press Enter: every
@@ -27,18 +27,19 @@ regenerated output back in.
 | Ctrl+O | Open... |
 | Ctrl+S | Save |
 | Ctrl+Shift+S | Save As... |
-| Ctrl+Z | Undo (Edit tab) |
-| Ctrl+Y (or Ctrl+Shift+Z) | Redo (Edit tab) |
+| Ctrl+Z | Undo (the design open in the editor) |
+| Ctrl+Y (or Ctrl+Shift+Z) | Redo (the design open in the editor) |
 | Ctrl+K / Ctrl+Shift+P | Open the command palette: type to search every action in the app, Enter runs the highlighted one. Works even while a text field has focus. |
 | Ctrl+Shift+K | Keep the design as it is now as a trial (History tab, Trials view), to compare or restore later. Works even while a text field has focus. |
-| Ctrl+E | Toggle the 3D Spectral Preview tab's Live Render / Edit pill; from the Cutting Instructions or Files & Downloads tab, go to the Edit view. **Not** Export -- "Export Edited .asc" has no keyboard shortcut of its own. |
-| Ctrl+F | Focus the catalogue search box, or, in the Edit view, the tier list's own filter box instead. The list that is searched is unfolded first. |
-| Ctrl+1 / Ctrl+2 / Ctrl+3 | Switch to the 3D Spectral Preview tab / Cutting Instructions tab / Files & Downloads tab. There is no Ctrl+4 -- the window only has these three top-level tabs. |
-| Ctrl+Alt+1 / Ctrl+Alt+2 / Ctrl+Alt+3 | Open the Parameters panel on its Stone / Lighting & Environment / Render & Output tab, in the Live Render view and in the Edit view. The View menu and the buttons beside the viewport open it too; Esc folds a floating panel away. |
-| 1 / 2 / 3 / 4 / 5 | Solid / Path-Traced / Solid + Path-Traced / Diagram / Ray-Traced view of the Edit tab's viewport. Only while the Edit view is on screen and no text field has focus; a short window that shows one pane at a time switches to the 3D view. |
+| Ctrl+E | Fold or unfold the side panel of the Design place; from Cutting Instructions or Files & Downloads, go to Design. **Not** Export -- "Export Edited .asc" has no keyboard shortcut of its own. |
+| Ctrl+F | Focus the library search box. The library is unfolded first. |
+| Ctrl+Shift+F | Focus the tier list's own filter box. The Tiers tab of the side panel is opened first. |
+| Ctrl+1 / Ctrl+2 / Ctrl+3 | Switch to Design, Cutting Instructions, or Files & Downloads. |
+| Ctrl+Alt+1 / Ctrl+Alt+2 / Ctrl+Alt+3 | Open the side panel of the Design place on its Stone / Lighting / Render tab. The View menu and the panel's own tab row open them too. |
+| 1 / 2 / 3 / 4 / 5 | Solid / Path-Traced / Solid + Path-Traced / Diagram / Ray-Traced view of the picture. Only while the Design place is on screen and no text field has focus; a short window that shows one pane at a time switches to the 3D view. The Diagram needs the design open in the editor. |
 | Ctrl+, (Ctrl+Comma) | Open Preferences -- the Simple/Advanced interface, UI scale, high contrast, larger handles and tutorials. Not while a text field has focus. |
-| F5 | Solve (Edit tab) -- disabled while a solve is already running, so F5 cannot start a second one on top of it |
-| F1 | Help for this screen -- opens the manual at the page for what is on screen (the open inspector tab in the Edit tab, Live Render, the Cutting Instructions tab). Works while a text field has focus. |
+| F5 | Solve (the design open in the editor) -- disabled while a solve is already running, so F5 cannot start a second one on top of it |
+| F1 | Help for this screen -- opens the manual at the page for what is on screen (the open tab of the side panel in the Design place, the Cutting Instructions tab). Works while a text field has focus. |
 | Esc | Clear the current tier selection and dismiss whatever toast is showing |
 | ? | Open this Keyboard Shortcuts overlay -- only while no text field has focus |
 <!-- SHORTCUTS_GLOBAL:END -->
@@ -46,26 +47,26 @@ regenerated output back in.
 **Tab switching needs Ctrl** (or Cmd on macOS) held down — a bare `1`, `2`,
 or `3` does nothing at the window level *except* the case described next.
 
-## Ctrl+Alt+1 / 2 / 3 — The Parameters Dock
+## Ctrl+Alt+1 / 2 / 3 — The Side Panel
 
-Ctrl+Alt+1, Ctrl+Alt+2 and Ctrl+Alt+3 open the Parameters dock on its **Stone**,
-**Lighting & Environment** and **Render & Output** tab (Chapter 2). They work in the
-Live Render view and in the Edit view; they bring the 3D Spectral Preview tab forward
-if another tab is showing. Pressing the shortcut of the tab that is already open leaves
-it open (use the panel's close button or the View menu's **Fold the Parameters Panel Away** to fold
-it). On a keyboard where AltGr+digit types the characters ¹ ² ³, those work as well.
-These are separate from Ctrl+1/2/3 above (the top-level tabs): the extra Alt picks the
-dock. When the panel floats over the picture (a narrow window), Esc folds it first.
+Ctrl+Alt+1, Ctrl+Alt+2 and Ctrl+Alt+3 open the side panel of the Design place on its
+**Stone**, **Lighting** and **Render** tab (Chapter 2). They bring the Design place
+forward if another place is showing. Pressing the shortcut of the tab that is already
+open leaves it open (use the fold button, **Ctrl+E** or the View menu's **Fold the Side
+Panel Away** to fold it to its rail). **Ctrl+E** folds and unfolds the panel; **Ctrl+Shift+F**
+opens the **Tiers** tab and puts the cursor in the tier list's filter box. On a keyboard
+where AltGr+digit types the characters ¹ ² ³, those work as well. These are separate
+from Ctrl+1/2/3 above (the places): the extra Alt picks the panel's tab.
 
-## Plain 1 / 2 / 3 / 4 / 5 — Solid/Diagram Viewport View Modes
+## Plain 1 / 2 / 3 / 4 / 5 — Picture View Modes
 
-While the Edit view is on screen (3D Spectral Preview
-tab, Edit sub-tab), the unmodified digit keys **1**, **2**, **3**, **4**, and **5** switch
-its Solid viewport's view mode — Solid, Path-Traced, Solid + Path-Traced, Diagram, and Ray-Traced
-respectively (Chapter 13). This is completely separate from Ctrl+1/2/3's
-top-level tab switching above: same digits, different modifier, different
-target, and only active while the Edit view is the one on
-screen. On a short, narrow window the Edit view shows one pane at a time
+While the Design place is on screen, the unmodified digit keys **1**, **2**, **3**,
+**4**, and **5** switch the picture's view — Solid, Path-Traced, Solid + Path-Traced,
+Diagram, and Ray-Traced respectively (Chapter 13). The Diagram needs the design open in
+the editor, so **4** does nothing while the picture shows a library design. This is
+completely separate from Ctrl+1/2/3's place switching above: same digits, different
+modifier, different target, and only active while the Design place is the one on
+screen. On a short, narrow window the Design place shows one pane at a time
 (**3D View** or **Tier Editor**); a digit pressed in the Tier Editor pane
 switches to the 3D View, so the mode it sets is seen. Like every other
 shortcut here, a focused text field swallows the plain digit for itself first.
@@ -83,13 +84,13 @@ their hover hints on the command bar) say what they will actually do, e.g.
 "Undo: Set P1 angle to -41.0 degrees," once there is something to undo or
 redo.
 
-The catalogue list itself is keyboard-navigable once it has focus: Up/Down
+The catalog list itself is keyboard-navigable once it has focus: Up/Down
 moves a highlight ring between cards, and Enter opens the highlighted
 design — a mouse click still works exactly as before and is not required.
 
 ## The tier list
 
-The Edit tab's tier list is keyboard-navigable once it has focus (click
+The Tiers tab's tier list is keyboard-navigable once it has focus (click
 into it first) — see Chapter 4, "Keyboard Navigation in the Tier List,"
 for the full walkthrough:
 
@@ -115,7 +116,7 @@ the angle cell (or press F2 on the selected row) to edit it in place.
 
 ## The Solid viewport
 
-The Edit tab's Solid viewport (Chapter 13) has its own keys, active once you
+The Design place's picture (Chapter 13) has its own keys, active once you
 have clicked into the viewport. The first five belong to the Slice and Pick
 Meet tools (Chapter 13); while pick mode is on, the arrow keys step from
 corner to corner and Enter chooses the lit one:
@@ -150,7 +151,7 @@ inspector's own Angle field has focus:
 <!-- SHORTCUTS_ANGLE_FIELD:END -->
 
 The tier-list shortcuts above act on the open design, so like Undo, Redo and F5
-they do nothing until a design is open in the Edit tab.
+they do nothing until a design is open in the editor.
 
 ## Cutting mode
 
@@ -181,14 +182,12 @@ gestures — left-drag to orbit, middle-drag or Ctrl+left-drag (Cmd on macOS) to
 stone within the picture, right-drag or Shift+left-drag to move the
 light (or to turn the HDR map, when one is loaded), Alt+left-drag or Ctrl+Shift+left-drag to
 turn the stone itself freely, the way the orbit turns it, scroll to zoom — not keyboard shortcuts.
-Reset Camera and the named views (Front, Top) centre the stone again; they keep its Stone Pose. The Edit tab's Solid
-viewport (Chapter 13) shares that same orbit/pan/zoom camera with the Live
-Render tab in its Solid/Path-Traced/Solid + Path-Traced/Ray-Traced modes; its Diagram mode instead
+Reset Camera and the named views (Front, Top) center the stone again; they keep its Stone Pose. The Design place's
+picture (Chapter 13) uses that one orbit/pan/zoom camera in its Solid/Path-Traced/Solid + Path-Traced/Ray-Traced modes, and shows and turns a posed stone in all of them; its Diagram mode instead
 drags to pan and scrolls to zoom its own image, with a Reset View button
 to snap both back.
 
-On a selected facet in the Solid viewport's Solid, Path-Traced, Solid + Path-Traced and Ray-Traced
-modes, the angle, depth and index handles are dragged with the left mouse
+On a selected facet in the picture's Solid view (alone or with a tracer), the angle, depth and index handles are dragged with the left mouse
 button (Chapter 13). While a handle is being dragged, **Shift** switches the
 angle and depth snapping to its fine step, and **Escape** cancels the drag
 and restores the design; with nothing being dragged, Escape clears the

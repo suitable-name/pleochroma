@@ -101,7 +101,7 @@ pub trait CoordinatorBackend: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{sync::Arc, time::SystemTime};
+    use std::sync::Arc;
 
     /// A backend that knows nothing; proves the trait is object safe and `Send + Sync`.
     struct Null;
@@ -121,7 +121,7 @@ mod tests {
                 id: TokenId(1),
                 token: "secret".to_string(),
                 link: "link".to_string(),
-                expires_at: SystemTime::UNIX_EPOCH,
+                expires_at: 0,
             })
         }
         fn cancel_token(&self, _id: TokenId) {}

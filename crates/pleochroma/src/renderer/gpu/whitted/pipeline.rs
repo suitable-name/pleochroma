@@ -17,6 +17,9 @@ pub struct WhittedGpuRenderer {
     /// The `upload_id` of the scene whose trace last completed (0 before the first one).
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) traced_upload: u64,
+    /// The browser's reusable dispatch and readback slot; `None` until the first chunk.
+    #[cfg(target_arch = "wasm32")]
+    pub(super) web_slot: Option<super::web_dispatch::WebSlot>,
     /// The device. Declared last on purpose: the pipeline and the buffers above drop first,
     /// so the context's last clone tears the device down inside its lifecycle turn.
     pub(super) ctx: GpuContext,
@@ -108,6 +111,8 @@ impl WhittedGpuRenderer {
             timing: super::native_dispatch::ChunkTiming::default(),
             #[cfg(not(target_arch = "wasm32"))]
             traced_upload: 0,
+            #[cfg(target_arch = "wasm32")]
+            web_slot: None,
         })
     }
 

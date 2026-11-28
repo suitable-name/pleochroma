@@ -57,11 +57,23 @@ pub(super) fn roles(frontier: &[(f32, f64)]) -> Vec<Option<CandidateRole>> {
     roles
 }
 
+/// The options a search offers, out of `candidates`.
+///
+/// Every candidate has to change something, to have a finite score and to keep the original
+/// meet network; a result of the search also has to beat `original_score` by
+/// [`IMPROVEMENT_FLOOR`]. What is left forms a frontier of score against shape distance
+/// ([`frontier_of`]), cut to `capacity` options.
+///
+/// With `prefer_look`, the options that keep the design's look
+/// (`RetargetValidity::keeps_look`) are a frontier of their own and come first; options that
+/// change it follow while there is room, best score first and without a role. When no
+/// candidate keeps the look, the options are the plain frontier.
 pub(super) fn select(
     candidates: Vec<SearchCandidate>,
     baseline: &MeetPreservationBaseline,
     original_score: f32,
     capacity: usize,
+    prefer_look: bool,
 ) -> Vec<SearchCandidate> {
     if !original_score.is_finite() {
         return Vec::new();
@@ -94,6 +106,33 @@ pub(super) fn select(
             .total_cmp(&b.0.numbers.score)
             .then_with(|| a.1.total_cmp(&b.1))
     });
+    let capacity = capacity.max(1);
+    if !prefer_look {
+        return frontier_of(measured, capacity);
+    }
+    let (kept, changed): (Vec<_>, Vec<_>) = measured
+        .into_iter()
+        .partition(|(candidate, _)| candidate.validity.keeps_look() == Some(true));
+    if kept.is_empty() {
+        return frontier_of(changed, capacity);
+    }
+    let mut offered = frontier_of(kept, capacity);
+    let room = capacity.saturating_sub(offered.len());
+    if room > 0 {
+        // The roles name what an option is best at among those that keep the look, so an
+        // option that changes it has none.
+        offered.extend(frontier_of(changed, room).into_iter().map(|mut candidate| {
+            candidate.role = None;
+            candidate
+        }));
+    }
+    offered
+}
+
+/// The frontier of `measured` (candidates with their shape distance, best score first): every
+/// candidate no other one beats on both numbers, each with its role ([`roles`]), cut to
+/// `capacity` by keeping the three named roles.
+fn frontier_of(measured: Vec<(SearchCandidate, f64)>, capacity: usize) -> Vec<SearchCandidate> {
     let mut frontier: Vec<(SearchCandidate, f64)> = Vec::new();
     for (candidate, distance) in measured {
         if frontier
@@ -117,7 +156,6 @@ pub(super) fn select(
     for ((candidate, _), role) in frontier.iter_mut().zip(&roles) {
         candidate.role = *role;
     }
-    let capacity = capacity.max(1);
     if frontier.len() <= capacity {
         return frontier.into_iter().map(|(c, _)| c).collect();
     }

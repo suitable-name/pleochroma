@@ -57,29 +57,55 @@ pub(super) struct PoseLimits<'a, 'g> {
 
 impl PoseLimits<'_, '_> {
     /// Whether a pose with caliper-frame `axes` stays inside the cone (always, without one).
+    ///
+    /// The pose is judged as it is: an exact fit has one pose and is delivered in it.
     pub(super) fn allows(&self, axes: &[[f64; 3]; 3]) -> bool {
         self.cone
-            .is_none_or(|rule| rule.factor_for_axes(axes) > 0.0)
+            .is_none_or(|rule| rule.factor_for_exact_axes(axes) > 0.0)
     }
 }
 
-/// Spins around a table normal the top-up of a rule with an azimuth target takes (2 degrees apart,
-/// so a tight azimuth tolerance still finds a spin inside it).
-const AZIMUTH_TOP_UP_SPINS: usize = 180;
+/// What a single-stone fit is given: the regions, the designs, the settings, the number of fits
+/// wanted and the rough's mesh.
+#[derive(Debug, Clone, Copy)]
+pub struct FitInput<'a> {
+    /// The rough's usable region for the exact stage, already inset by skin and allowance.
+    pub region: &'a [(DVec3, f64)],
+    /// The coarse region for screening.
+    pub coarse_region: &'a [(DVec3, f64)],
+    /// The designs.
+    pub hulls: &'a [DesignHull],
+    /// The planner's settings.
+    pub settings: &'a PlanSettings,
+    /// The number of fits the caller keeps at the end (the shortlist is sized from it).
+    pub keep: usize,
+    /// The rough's mesh, when it is not convex.
+    pub mesh: Option<FitMesh<'a>>,
+}
+
+/// Spins around a table normal the top-up of a rule with an azimuth target takes: about 1.4
+/// degrees apart, so a tight azimuth tolerance still finds a spin inside it. A power of two, as
+/// every spin count is (`unit_circle` builds the spins by halving angles).
+const AZIMUTH_TOP_UP_SPINS: usize = 256;
+const _: () = assert!(AZIMUTH_TOP_UP_SPINS.is_power_of_two() && AZIMUTH_TOP_UP_SPINS <= 1024);
+
+/// Fewer distinct table directions than this inside a cone count as "too few": the table is
+/// topped up with the rule's own table normals.
+const MIN_TABLE_DIRECTIONS: usize = 16;
 
 /// `orients` (a table of `spins` spins per table direction) without the orientations the rule's
 /// cone does not allow (order kept).
 ///
 /// A coarse table may have almost no direction inside a tight cone (a few degrees wide): when
-/// fewer than [`SCREEN_SPINS`] distinct table directions are left, the orientations of the rule's
+/// fewer than [`MIN_TABLE_DIRECTIONS`] distinct table directions are left, the orientations of the rule's
 /// own table normals (`ResolvedRule::table_directions`) that stay in the cone are appended, so the
 /// shortlist and the exact fit are never starved of a pose the rule allows.
-fn within_cone(
+pub(super) fn within_cone(
     mut orients: Vec<Orientation>,
     cone: &ResolvedRule,
     spins: usize,
 ) -> Vec<Orientation> {
-    orients.retain(|orient| cone.factor_for_axes(&orient.axes) > 0.0);
+    orients.retain(|orient| cone.factor_for_exact_axes(&orient.axes) > 0.0);
     let mut directions = 0;
     let mut previous: Option<[f64; 3]> = None;
     for orient in &orients {
@@ -88,14 +114,14 @@ fn within_cone(
             previous = Some(orient.axes[1]);
         }
     }
-    if directions < SCREEN_SPINS {
+    if directions < MIN_TABLE_DIRECTIONS {
         let top_up_spins = if cone.needs_azimuth() {
             spins.max(AZIMUTH_TOP_UP_SPINS)
         } else {
             spins
         };
         let mut extra = orientations_for(&cone.table_directions(), top_up_spins);
-        extra.retain(|orient| cone.factor_for_axes(&orient.axes) > 0.0);
+        extra.retain(|orient| cone.factor_for_exact_axes(&orient.axes) > 0.0);
         if !cone.needs_azimuth() {
             // Tilt rules ignore the spin: a normal the table already has adds nothing.
             let has = |orient: &Orientation, known: &[Orientation]| {
@@ -108,50 +134,72 @@ fn within_cone(
     orients
 }
 
-/// The best single-stone fit of every design of `hulls` whose pose stays in the cone of
-/// `cone` (a Required rule): [`fit_single_stones_with`](super::fit_single_stones_with) over
-/// the filtered orientation tables.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the stages of the fit take the region, the coarse region, the designs, the settings, the cap, the mesh, the rule and the progress callback"
-)]
-fn fit_in_cone(
-    region: &[(DVec3, f64)],
-    coarse_region: &[(DVec3, f64)],
-    hulls: &[DesignHull],
-    settings: &PlanSettings,
-    keep: usize,
-    mesh: Option<FitMesh<'_>>,
-    cone: &ResolvedRule,
+/// One fit pass: screening, shortlist and exact fit with polish of every design of
+/// `input.hulls`, inside the cone of `cone` (a Required rule) or unrestricted (`None`, the plain
+/// fit, bit for bit).
+///
+/// The fits are one per design that fits, not ranked and not cut to `input.keep`: the caller
+/// merges them ([`merge_fits`], or [`merge_fits_scored`] for a Preferred rule, which must see
+/// every fit of every pass before it cuts).
+pub(super) fn fit_pass(
+    input: &FitInput<'_>,
+    cone: Option<&ResolvedRule>,
     on_progress: &mut dyn FnMut(PlanProgress) -> bool,
 ) -> Option<Vec<SingleFit>> {
-    if hulls.is_empty() || keep == 0 {
+    if input.hulls.is_empty() || input.keep == 0 {
         return Some(Vec::new());
     }
-    let screening = within_cone(screening_orientations(), cone, SCREEN_SPINS);
-    let scores = screen_designs_over(coarse_region, hulls, mesh, &screening, on_progress)?;
-    let mut chosen = shortlist(&scores, keep);
+    let screening = cone.map_or_else(screening_orientations, |cone| {
+        within_cone(screening_orientations(), cone, SCREEN_SPINS)
+    });
+    let scores = screen_designs_over(
+        input.coarse_region,
+        input.hulls,
+        input.mesh,
+        &screening,
+        on_progress,
+    )?;
+    let mut chosen = shortlist(&scores, input.keep);
     chosen.sort_unstable();
-    let subset: Vec<DesignHull> = hulls
+    let subset: Vec<DesignHull> = input
+        .hulls
         .iter()
         .filter(|hull| chosen.binary_search(&hull.entry_id).is_ok())
         .cloned()
         .collect();
-    let exact = within_cone(
-        generate_orientations(super::EXACT_LEVEL, EXACT_SPINS),
-        cone,
-        EXACT_SPINS,
-    );
-    let fits = fit_shortlisted_over(
-        region,
+    let exact = generate_orientations(super::EXACT_LEVEL, EXACT_SPINS);
+    let exact = match cone {
+        Some(cone) => within_cone(exact, cone, EXACT_SPINS),
+        None => exact,
+    };
+    fit_shortlisted_over(
+        input.region,
         &subset,
-        settings,
-        mesh,
+        input.settings,
+        input.mesh,
         &exact,
-        Some(cone),
+        cone,
         on_progress,
-    )?;
-    Some(merge_fits(fits, keep))
+    )
+}
+
+/// The fits of a pass of a rule of `rule`, cut to `keep`, as a chunk of the parallel fit joins
+/// them (see [`merge_rule_passes`]).
+///
+/// A Preferred rule ranks by `volume * factor`, which no pass can know alone: a pass is kept
+/// whole (sorted by volume) so that [`merge_rule_passes`] cuts once, after scoring. Any other
+/// rule, or none, is [`merge_fits`].
+#[must_use]
+pub fn merge_pass_fits(
+    rule: Option<&ResolvedRule>,
+    fits: Vec<SingleFit>,
+    keep: usize,
+) -> Vec<SingleFit> {
+    if rule.is_some_and(ResolvedRule::is_preferred) {
+        merge_fits(fits, usize::MAX)
+    } else {
+        merge_fits(fits, keep)
+    }
 }
 
 /// The orientation passes a design under `rule` is fitted with.
@@ -172,7 +220,7 @@ pub fn rule_passes(rule: Option<&ResolvedRule>) -> Vec<Option<ResolvedRule>> {
     )
 }
 
-/// [`screen_designs_with`](super::screen_designs_with) restricted to the cone `cone`.
+/// [`screen_designs_in_mesh`](super::screen_designs_in_mesh) restricted to the cone `cone`.
 ///
 /// `None` is the plain screening. The scores of several chunks of designs can be concatenated.
 #[must_use]
@@ -212,9 +260,10 @@ pub fn fit_shortlisted_in_cone(
 
 /// Joins the fits of the passes of [`rule_passes`] into the result of the rule.
 ///
-/// `passes[i]` holds the merged fits of pass `i`, at most `keep` each. The one pass stands as it
-/// is, the two passes of a Preferred rule are joined by `volume * factor`, as
-/// [`fit_single_stones_ruled`] does.
+/// `passes[i]` holds the merged fits of pass `i`: at most `keep` each for a Required rule or no
+/// rule, every fit of the pass for a Preferred rule (use [`merge_pass_fits`] to merge the chunks
+/// of a pass). The one pass stands as it is, the two passes of a Preferred rule are joined by
+/// `volume * factor` and cut to `keep` once, as [`fit_single_stones_ruled`] does.
 #[must_use]
 pub fn merge_rule_passes(
     rule: Option<&ResolvedRule>,
@@ -232,9 +281,30 @@ pub fn merge_rule_passes(
     }
 }
 
-/// The value a fit counts for in the ranking: its volume times the rule's factor for its pose.
+/// The value a fit counts for in the ranking: its volume times the rule's factor for its pose
+/// (an exact fit is judged in the pose it is delivered in).
 fn scored_volume(fit: &SingleFit, rule: Option<&ResolvedRule>) -> f64 {
-    fit.volume_mm3 * rule.map_or(1.0, |rule| rule.factor_for_axes(&fit.pose.axes))
+    fit.volume_mm3 * rule.map_or(1.0, |rule| rule.factor_for_exact_axes(&fit.pose.axes))
+}
+
+/// Orders two poses by their numbers, the last key of a ranking so that equal values rank the
+/// same whatever order the fits arrive in.
+fn pose_order(a: &StonePose, b: &StonePose) -> std::cmp::Ordering {
+    let key = |pose: &StonePose| {
+        let mut out = [0.0; 13];
+        out[..3].copy_from_slice(&pose.center_mm);
+        for (slot, axis) in out[3..12].as_chunks_mut::<3>().0.iter_mut().zip(&pose.axes) {
+            slot.copy_from_slice(axis);
+        }
+        out[12] = pose.mm_per_unit;
+        out
+    };
+    key(a)
+        .iter()
+        .zip(key(b))
+        .map(|(x, y)| x.total_cmp(&y))
+        .find(|order| order.is_ne())
+        .unwrap_or(std::cmp::Ordering::Equal)
 }
 
 /// Keeps the best fit of every design and ranks the designs by it, best first.
@@ -259,6 +329,7 @@ pub fn merge_fits_scored(
             .cmp(&fit_b.entry_id)
             .then(b.total_cmp(a))
             .then(fit_b.volume_mm3.total_cmp(&fit_a.volume_mm3))
+            .then_with(|| pose_order(&fit_a.pose, &fit_b.pose))
     });
     scored.dedup_by(|later, earlier| later.1.entry_id == earlier.1.entry_id);
     scored
@@ -269,64 +340,33 @@ pub fn merge_fits_scored(
 
 /// [`fit_single_stones_with`](super::fit_single_stones_with) under one orientation `rule`.
 ///
-/// It gives the best single-stone fit of each design of `hulls`, best first, at most `keep`
-/// results. `None` when cancelled.
+/// It gives the best single-stone fit of each design of `input.hulls`, best first, at most
+/// `input.keep` results. `None` when cancelled.
 ///
 /// With `rule == None` this IS the plain fit. A Required rule fits inside its cone only; a
 /// Preferred one runs the plain fit and the cone fit and keeps, per design, the pose with the
 /// larger `volume * factor` (see the module documentation). The fits keep their true volume;
 /// the ranking uses the value with the factor.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the stages of the fit take the region, the coarse region, the designs, the settings, the cap, the mesh, the rule and the progress callback"
-)]
 pub fn fit_single_stones_ruled(
-    region: &[(DVec3, f64)],
-    coarse_region: &[(DVec3, f64)],
-    hulls: &[DesignHull],
-    settings: &PlanSettings,
-    keep: usize,
-    mesh: Option<FitMesh<'_>>,
+    input: &FitInput<'_>,
     rule: Option<&ResolvedRule>,
     on_progress: &mut dyn FnMut(PlanProgress) -> bool,
 ) -> Option<Vec<SingleFit>> {
     let Some(rule) = rule else {
-        return super::fit_single_stones_with(
-            region,
-            coarse_region,
-            hulls,
-            settings,
-            keep,
-            mesh,
-            on_progress,
-        );
+        let fits = fit_pass(input, None, on_progress)?;
+        return Some(merge_fits(fits, input.keep));
     };
     let cone = rule.as_required();
-    let restricted = fit_in_cone(
-        region,
-        coarse_region,
-        hulls,
-        settings,
-        keep,
-        mesh,
-        &cone,
-        on_progress,
-    )?;
+    let restricted = fit_pass(input, Some(&cone), on_progress)?;
     match rule.hold {
-        RuleHold::Required => Some(restricted),
+        RuleHold::Required => Some(merge_fits(restricted, input.keep)),
         RuleHold::Preferred { .. } => {
-            let mut all = super::fit_single_stones_with(
-                region,
-                coarse_region,
-                hulls,
-                settings,
-                keep,
-                mesh,
-                on_progress,
-            )?;
+            // Neither pass is cut before the scored merge: the cut by raw volume could drop a
+            // design that belongs in the top `keep` by `volume * factor`.
+            let mut all = fit_pass(input, None, on_progress)?;
             all.extend(restricted);
             let own = *rule;
-            Some(merge_fits_scored(all, keep, &move |_| Some(own)))
+            Some(merge_fits_scored(all, input.keep, &move |_| Some(own)))
         }
     }
 }
@@ -339,22 +379,13 @@ pub fn fit_single_stones_ruled(
 /// `volume * factor`.
 ///
 /// With one group, or with no rules at all, this is exactly [`fit_single_stones_ruled`].
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the stages of the fit take the region, the coarse region, the designs, the settings, the cap, the mesh, the rule and the progress callback"
-)]
 pub fn fit_single_stones_by_rule(
-    region: &[(DVec3, f64)],
-    coarse_region: &[(DVec3, f64)],
-    hulls: &[DesignHull],
-    settings: &PlanSettings,
-    keep: usize,
-    mesh: Option<FitMesh<'_>>,
+    input: &FitInput<'_>,
     rule_of: &dyn Fn(i64) -> Option<ResolvedRule>,
     on_progress: &mut dyn FnMut(PlanProgress) -> bool,
 ) -> Option<Vec<SingleFit>> {
     let mut groups: Vec<(Option<ResolvedRule>, Vec<DesignHull>)> = Vec::new();
-    for hull in hulls {
+    for hull in input.hulls {
         let rule = rule_of(hull.entry_id);
         match groups.iter_mut().find(|(known, _)| *known == rule) {
             Some((_, members)) => members.push(hull.clone()),
@@ -362,31 +393,32 @@ pub fn fit_single_stones_by_rule(
         }
     }
     if let [(rule, members)] = groups.as_slice() {
-        return fit_single_stones_ruled(
-            region,
-            coarse_region,
-            members,
-            settings,
-            keep,
-            mesh,
-            rule.as_ref(),
-            on_progress,
-        );
+        let own = FitInput {
+            hulls: members,
+            ..*input
+        };
+        return fit_single_stones_ruled(&own, rule.as_ref(), on_progress);
     }
     let mut all = Vec::new();
     for (rule, members) in &groups {
-        all.extend(fit_single_stones_ruled(
-            region,
-            coarse_region,
-            members,
-            settings,
-            keep,
-            mesh,
-            rule.as_ref(),
-            on_progress,
-        )?);
+        let own = FitInput {
+            hulls: members,
+            ..*input
+        };
+        all.extend(fit_single_stones_ruled(&own, rule.as_ref(), on_progress)?);
     }
-    Some(merge_fits_scored(all, keep, rule_of))
+    Some(merge_fits_scored(all, input.keep, rule_of))
+}
+
+/// Whether `axes` are three finite unit vectors at right angles (to `1e-6`).
+fn axes_are_orthonormal(axes: &[[f64; 3]; 3]) -> bool {
+    const TOLERANCE: f64 = 1e-6;
+    let dot = |a: &[f64; 3], b: &[f64; 3]| a[0].mul_add(b[0], a[1].mul_add(b[1], a[2] * b[2]));
+    axes.iter().flatten().all(|value| value.is_finite())
+        && (0..3).all(|i| {
+            (dot(&axes[i], &axes[i]) - 1.0).abs() <= TOLERANCE
+                && dot(&axes[i], &axes[(i + 1) % 3]).abs() <= TOLERANCE
+        })
 }
 
 /// The largest stone of `hull` that fits `region` in the orientation `axes`: one scaling LP.
@@ -398,8 +430,8 @@ pub fn fit_single_stones_by_rule(
 ///
 /// `region` is the rough's usable region, already inset by skin and allowance (as
 /// [`fit_single_stones`](super::fit_single_stones) takes it); with a `mesh` the stone is also
-/// kept in the material of the mesh. `None` when the hull or the axes are not usable, nothing
-/// fits, or the stone would be narrower than the minimum width.
+/// kept in the material of the mesh. `None` when the hull is not usable, the axes are not three
+/// orthonormal vectors, nothing fits, or the stone would be narrower than the minimum width.
 #[must_use]
 pub fn rescale_pose(
     region: &[(DVec3, f64)],
@@ -408,7 +440,7 @@ pub fn rescale_pose(
     settings: &PlanSettings,
     mesh: Option<FitMesh<'_>>,
 ) -> Option<SingleFit> {
-    if !usable_hull(hull) {
+    if !usable_hull(hull) || !axes_are_orthonormal(&axes) {
         return None;
     }
     let check = Check::of(mesh, hull);

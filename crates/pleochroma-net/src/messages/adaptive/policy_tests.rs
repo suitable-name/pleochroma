@@ -8,7 +8,7 @@ use super::{
     EncodingMatrix, PayloadRow, SIZE_CLASS_COUNT, SizeClass, TIER_COUNT,
 };
 use crate::{
-    display::decode_rgba8,
+    display::decode_rgba8_cow,
     messages::{
         DEFAULT_SERVER_PREFERENCE, DisplayEncoding, LOOPBACK_SERVER_PREFERENCE, PayloadEncoding,
         negotiate,
@@ -207,7 +207,10 @@ fn display_frames_fall_back_to_rgba8_when_png_does_not_help() {
         let (encoding, bytes) = encoder
             .encode_display(64, 48, &rgba, BandwidthTier::LOWEST)
             .unwrap();
-        assert_eq!(decode_rgba8(encoding, 64, 48, &bytes).unwrap(), rgba);
+        assert_eq!(
+            decode_rgba8_cow(encoding, 64, 48, &bytes).unwrap().as_ref(),
+            rgba.as_slice()
+        );
         if noise || !cfg!(feature = "compression") {
             assert_eq!(encoding, DisplayEncoding::Rgba8);
         } else {
@@ -280,6 +283,25 @@ fn releasing_the_buffers_keeps_the_encoding_and_the_output_identical() {
     encoder.release_buffers();
     let packet = encoder.encode(&raw, tier);
     assert_eq!((packet.encoding, packet.bytes.to_vec()), before);
+}
+
+/// Alternating two encodings reuses one encoder for each; none is rebuilt per frame.
+#[test]
+fn alternating_encodings_keep_one_encoder_each() {
+    let policy = AdaptiveEncoderPolicy::adaptive(&PayloadEncoding::default_accept_list(), false)
+        .with_matrix(TEST_MATRIX);
+    let mut encoder = AdaptiveEncoder::new(policy);
+    assert_eq!(encoder.encoder_count(), 0);
+    let small = smooth_payload(64 * 48);
+    let medium = smooth_payload(320 * 300);
+    for _ in 0..4 {
+        encoder.encode(&small, BandwidthTier::DEFAULT);
+        encoder.encode(&medium, BandwidthTier::DEFAULT);
+    }
+    let kinds = if cfg!(feature = "compression") { 2 } else { 1 };
+    assert_eq!(encoder.encoder_count(), kinds);
+    encoder.release_buffers();
+    assert_eq!(encoder.encoder_count(), 0);
 }
 
 #[test]

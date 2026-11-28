@@ -134,6 +134,8 @@ pub const fn link_error_words(error: PairingLinkError) -> &'static str {
         PairingLinkError::BadToken | PairingLinkError::BadEncoding => {
             "This pairing link is damaged. Show the code on the computer again."
         }
+        // The enum can gain variants; any other link problem reads as a damaged link.
+        _ => "This pairing link cannot be used. Show the code on the computer again.",
     }
 }
 
@@ -164,6 +166,8 @@ pub fn claim_error_words(error: &ClaimAnyError) -> String {
              coordinator."
             .to_owned(),
         ClaimAnyError::Failed(reason) => format!("Pairing failed: {reason}"),
+        // The enum can gain variants; its own text is a plain sentence without secrets.
+        other => format!("Pairing failed: {other}"),
     }
 }
 
@@ -291,7 +295,7 @@ mod tests {
             "pleochroma://pair?v=9&r=viewer&a=10.0.0.5:7878&e=7879&t=GW1-AbCdEf-0123456789",
         ] {
             let error = read_pairing_link(text).expect_err("not a usable link");
-            assert!(!error.is_empty());
+            assert_ne!(error, "");
             assert!(!error.contains("GW1-"), "{error}");
             assert!(!error.contains("pleochroma://"), "{error}");
         }
@@ -311,7 +315,7 @@ mod tests {
         ];
         let words: Vec<String> = errors.iter().map(claim_error_words).collect();
         for (i, a) in words.iter().enumerate() {
-            assert!(!a.is_empty());
+            assert_ne!(a, "");
             assert!(!a.contains("GW1-"), "{a}");
             for b in &words[i + 1..] {
                 assert_ne!(a, b);

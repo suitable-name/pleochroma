@@ -100,6 +100,35 @@ fn duplicate_planes_do_not_double_count() {
     assert!((m.volume - 4.8).abs() < 1e-9, "volume {}", m.volume);
 }
 
+/// Two parallel planes whose offsets differ by more than the plane dedup's `1e-9` and less
+/// than the face tolerance are one plane (the smaller offset): the face is counted once.
+#[test]
+fn parallel_planes_closer_than_the_face_tolerance_do_not_double_count() {
+    for outer in [1.000_000_005, 1.000_005, 1.000_015] {
+        for outer_first in [false, true] {
+            let mut x_planes = vec![(DVec3::X, 1.0), (DVec3::X, outer)];
+            if outer_first {
+                x_planes.reverse();
+            }
+            let mut planes = x_planes;
+            planes.extend([
+                (DVec3::NEG_X, 1.0),
+                (DVec3::Y, 0.6),
+                (DVec3::NEG_Y, 0.6),
+                (DVec3::Z, 1.0),
+                (DVec3::NEG_Z, 1.0),
+            ]);
+            let m = measure_solid(&planes).expect("box must measure");
+            assert!(
+                (m.volume - 4.8).abs() < 1e-9,
+                "outer {outer} first {outer_first}: volume {}",
+                m.volume
+            );
+            assert_eq!(m.vertex_count, 8, "outer {outer} first {outer_first}");
+        }
+    }
+}
+
 /// A 45-degree-rotated square girdle: axis extents see the diagonal
 /// (`2*sqrt(2)`), calipers must recover the true side length 2.
 #[test]

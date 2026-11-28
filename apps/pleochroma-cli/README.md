@@ -31,6 +31,7 @@ extension. Every command that takes a design takes several: see [Several designs
 | `render` | Renders a still picture from a render job file (`*.job.json`) made by the desktop app. See [Render jobs](#render-jobs). |
 | `tilt-video` | Renders a tilt performance video from a render job file, and resumes from the frames already written. |
 | `image-compare` | Compares two `PLRAW1` renders as a viewer sees them (CIEDE2000, glints, samples saved), for the render-acceleration benchmark. See `pleochroma-cli image-compare --help`. |
+| `sapphire` | The growth chemistry of a lab-grown sapphire: the Fermi level, the charge state of every dopant, the crystal check and the color. Takes dopants, not a design. See [Sapphire growth chemistry](#sapphire-growth-chemistry). |
 
 ### Examples
 
@@ -115,6 +116,40 @@ Material:  Topaz (n 1.6272)
 The manual's material tables come from this command, so they stay in step with the code: run
 `materials --markdown optics`, `materials --markdown gem-data`, `materials --markdown built-in`
 and `materials --markdown sources`, and paste the output.
+
+## Sapphire growth chemistry
+
+`pleochroma-cli sapphire` works out a lab-grown sapphire from what goes into the crystal. The
+charge state of every dopant follows from the Fermi level: the level the dopants, the native
+vacancies and the free carriers settle at in the growth atmosphere, at the temperature where
+the charge states freeze in. It takes no design file.
+
+```
+pleochroma-cli sapphire --dopant Ni=20 --dopant Cr=20 --atmosphere oxidizing
+pleochroma-cli sapphire --dopant Cr=40 --dopant Mg=5 --fermi 3.0 --json
+```
+
+Every amount is in ppma of all atoms, whatever unit the Material Editor keeps the element in.
+Ti, V, Cr, Mn, Fe, Co, Ni, Cu, Mo, Ru and Pd are dopants; Mg, Be, Si and Ge are co-dopants that
+move the Fermi level, and go through `--dopant` too. An element that is not offered is refused
+with the list.
+
+| Flag | Meaning |
+|---|---|
+| `--dopant ELEMENT=PPMA` | A dopant and its amount (for example `Cr=20`). Repeat it, each element once; at least one is needed. |
+| `--atmosphere NAME` | `reducing`, `neutral` (default), `oxidizing` or `strongly_oxidizing`. |
+| `--growth melt` or `flux` | The growth method; flux freezes the charge states in at a lower temperature. Default `melt`. |
+| `--fermi EV` | Fix the Fermi level, in eV above the valence band (0 to the band gap, 9.31). The report then names the co-dopant amount that brings the dopants' own level there. |
+| `--anneal NAME` | `reducing`, `oxidizing` or `beryllium`: an anneal after growth sets the atmosphere and temperature again. Repeat it, each once. |
+| `--path-mm MM` | The path through the stone for the color, in millimeters (default 5). |
+| `--json` | One JSON object with the same data. |
+
+The text report names the conditions (growth, atmosphere, freeze-in temperature in degrees
+Celsius, whether an anneal set them), the Fermi level used and the dopants' own, the charge
+states of each element with their shares above 0.5 % (and whether its levels are only
+estimates), the native vacancies in ppma, with `--fermi` the line "Mg 45.2 ppma brings the
+Fermi level to 3.30 eV", the crystal check (Passes, At Risk or Fails) with each reason and its
+rule, and the unpolarised color as CIE L\*a\*b\* under D65 and illuminant A with the sRGB hex.
 
 ## Several designs
 
@@ -328,14 +363,30 @@ not affiliated with or endorsed by GIA or the American Gem Society.
 
 ## Retarget
 
-`retarget` turns every facet about its girdle corners by the shift of the critical angle,
-exactly as the dialog does, and checks the result with the dialog's validity gate: a closed
-stone, a girdle that survives, a table that stays flat and facets that do not vanish.
+`retarget` adapts a design to another material exactly as the dialog does: every facet that
+moves turns about its girdle corners, and the result is checked with the dialog's validity
+gate: a closed stone, a girdle that survives, a table that stays flat and facets that do not
+vanish.
 
-- `--mode shift` (default) is the critical-angle shift only. `--mode optimize` runs a search
+- `--mode shift` (default) is the Shift only: the pavilion gets just steep enough to stay safe
+  in the material (every pavilion facet ends 2 degrees over the critical angle, or with the
+  margin it had if that was less), and the crown follows. A material with a higher index
+  needs no angle to move: the report lists no changed tier and the saved file differs in its
+  material only. `--mode optimize` runs a search
   around it (`--range`, `--budget`, `--seed`, `--preset`). Every option is refitted so the
-  table and culet keep their size, and by default scored with a penalty for drifting from
-  the design's table size and crown-to-pavilion ratio; `--no-keep-look` drops the penalty.
+  table and culet keep their size. By default the search keeps the design's look: it only
+  accepts stones in which every facet row keeps its share of the crown, pavilion or girdle
+  within a fifth and the rows keep their order of steepness, and it scores every option with
+  a penalty for drifting from the design's table size and crown-to-pavilion ratio. When the
+  Shift result itself changes the look and the search finds no stone that keeps it, the search
+  starts again from the largest part of the Shift change that keeps the look and lists the
+  Shift result after the options that keep the look. The note about that start also quotes
+  the first option's score next to the best score of a listed option that changes the look,
+  when that one is higher, so the cost of keeping the look is visible. When no valid option keeps the look even
+  then, it runs without the first limit and a note says so; `--no-keep-look` drops all of it.
+  A changed look is named in the verdict's details either way (`verdict.look` of the JSON
+  report is `kept` or `changed`, `search.look_start` tells whether the options come from the
+  second start and `search.look_fallback` whether the run without the limit was needed).
   `--range DEG` is how far either side of each angle the search may move (above 0 and at
   most 45, default 6), `--budget N` its evaluations (default 300) and `--preset NAME` what it
   favours (default `balanced`, the names are those of `optimize`).
@@ -427,16 +478,23 @@ pleochroma-cli census --templates --targets sapphire --modes optimize --budget 1
   never ends the run, and the exit code is 0 whenever the census ran.
 - The columns, in order: identity (`source`, `key`, `title`, counts of tiers, planes, pinned,
   meet-derived and named tiers, relations, targets, concave tiers and placements, `gear`,
-  `symmetry`, `ri_from`, `target`, `ri_to`, `mode`, `crown_mode`), the baseline (`capture`,
+  `symmetry`, `ri_from`, `target`, `ri_to`, `mode`, `crown_mode`, `shift_part`), the baseline (`capture`,
   `junctions`, `edges`, `live_facets`, `reach_fallbacks_upper_bound`), the verdict under the
   Retarget bounds (`status`, `strategy`, `girdle_step`, `reasons`, `preserved_meets`,
   `added_meets`, `max_residual_norm`), the raw deltas under a policy no stone reaches
   (`census_status`, `d_aspect`, `d_table_pts`, `d_crown`, `d_pavilion`, `d_girdle`,
   `junction_disp`, `travel_width`, `travel_scale`, `excess_depth`, `excess_girdle`,
-  `excess_junction`), the branch diagnosis (`branch`, `branch_tiers`, `ideal_spread`), four
-  concave columns that stay empty until the concave gate lands, and the brilliance percentage of
+  `excess_junction`), the branch diagnosis (`branch`, `branch_tiers`, `ideal_spread`), how far
+  a refused shift is from keeping the meets and what the gate objects to in it
+  (`probe_miss_ppm`, `probe_cut_ppm`, `probe_meets_missed`, `probe_min_edge_ppm`, `probe_gate`,
+  `probe_gate_excess_ppm`, `probe_gate_cut_ppm`, `probe_gate_slack_ppm`, `probe_gate_planes`,
+  `probe_gate_extra_planes`, `probe_gate_gap_ppm`, `probe_gate_row_ppm`,
+  `probe_facet_corners`), four concave columns that stay empty until the concave gate lands, the brilliance percentage of
   the three Retarget optics columns (`score_before`, `score_unchanged_in_target`,
-  `score_after`). `--timings` adds `t_capture_ms`, `t_projection_ms`, `t_solve_ms`,
+  `score_after`), the pavilion angle in the design, the plan and the result (`pavilion_deg`,
+  `pavilion_plan_deg`, `pavilion_after_deg`), and the look of a Valid row's result (`look_status`, `look_share_ratio`,
+  `look_share_change`, `look_share_tier`, `look_order_swaps`, `look_order_inversion_deg`,
+  `look_shape`, `look_shape_ratio`, `look_options`, `look_options_kept`, `look_fallback`, `look_start`). `--timings` adds `t_capture_ms`, `t_projection_ms`, `t_solve_ms`,
   `t_validate_ms`, `t_fast_ms`, `t_full_ms`, `iterations` and `rejected`; they are the only
   columns that differ from run to run.
 - `reach_fallbacks_upper_bound` counts every tier whose inward reach could not be read, turned
@@ -446,15 +504,77 @@ pleochroma-cli census --templates --targets sapphire --modes optimize --budget 1
 - `branch` is `none`, `infeasible`, `branch_mismatch` or `unresolved`. It is diagnosed for a
   refused shift by projecting the check's anchored seed and diagnosing the projection's last
   refused probe; a refit attempt the check may have preferred is not reproduced.
+- The `probe_*` columns say how far a refused shift is from keeping the design's meets. They
+  are read at the state that projection had reached when it stopped (the one with the smallest
+  residual, not the last step it tried), at the design's own meets. `probe_miss_ppm` is the
+  largest distance of a facet of a meet from that meet, in millionths of the stone,
+  `probe_cut_ppm` the deepest another facet cuts a meet away, and `probe_meets_missed` how many
+  of the `junctions` are open by more than in the design itself plus the tolerance, or cut
+  away. They are empty for a valid row and when the projection gave no state.
+- `probe_gate` is the first of the gate's topology checks that state fails, in the gate's own
+  order: `arrangement` (the stone's own junctions cannot be read), `facet_gone` (a facet has no
+  boundary; `probe_facet_corners` is how many junctions still lie on it), `junction_unmatched`,
+  `junction_several`, `junction_taken` (none, several, or an already taken one of the stone's
+  junctions carries every facet of an original junction within its bound), `edge`,
+  `facet_order`, or `passes` (the refusal is a bound or a rule outside the gate). For a junction
+  check, `probe_gate_excess_ppm` is how far the nearest junction of the stone is past the bound,
+  `probe_gate_cut_ppm` how far it lies outside another facet past the same bound, and
+  `probe_gate_slack_ppm` the original junction's own miss. `probe_gate_planes` is how many
+  facets that junction has (one of three facets has no row of its own, so only its position can
+  show it), `probe_gate_extra_planes` how many facets the stone's nearest junction carries that
+  the original does not (another facet came within the radius), `probe_gate_gap_ppm` how far
+  that junction lies from the point where the original's three best-conditioned facets cross in
+  the stone, and `probe_gate_row_ppm` the original junction's largest row there.
+  `probe_min_edge_ppm` is the shortest edge of the design's network in that state.
 - `gemcad_version` and `mast_decimals` describe the schedule (five decimals for GemCad 4.x,
   eight for GemCad 5; empty for a `.psdd` file). `faces`, `valence` (`2E/V`) and `split_ratio`
   (`V/(F-2)`: 1 when every junction is a four-facet meet, 2 when every meet is split into
   three-facet ones) describe the captured network, and `max_slack_ppm` is how far the design
-  misses its own meets, in millionths of the stone (at most 50, the identification radius).
-- The CSV starts with `# census_version = 2` and ends with the percentile tables as `#` comment
+  misses its own meets, in millionths of the stone (at most 300, the identification radius:
+  corners closer together than 0.003 mm on a 10 mm stone are one meet).
+  `min_edge_ppm` is the shortest edge of that network in the same unit: a short one is a
+  meet the design nearly has, two junctions the capture tells apart. `identify_ppm` is the
+  radius the capture identified meets at: 300, or what `--identify-ppm N` asked for. That flag
+  is an experiment of the shift mode (10 to 5000): it shows how the verdicts move when an edge
+  shorter than N millionths of the stone counts as a meet. It changes nothing in the product.
+- `shift_part` is the part of the whole change of the critical angle the row moved the
+  pavilion by: the part the Shift's own rule gives (0 when no angle has to move, 1 when a
+  pavilion facet has less than 2 degrees of margin and keeps exactly what it has), or what
+  `--shift-part F` asked for (more than 0, at most 1). That flag is an experiment: the pavilion
+  moves by the part F of the whole change instead (1 is the whole change, which keeps every
+  margin exactly), the crown follows by its rule for that part, and a search starts from that
+  stone. It shows how the verdicts and the brilliance move with the size of the Shift, and
+  changes nothing in the product. The three
+  `pavilion_*` columns follow the shallowest of the pavilion angles the Shift moves, as a
+  magnitude in degrees: `pavilion_deg` in the design, `pavilion_plan_deg` where the plan the row
+  ran puts it, and `pavilion_after_deg` in the result of a Valid row, which the gate or a search
+  may have turned further. An optimize row whose Shift moves no angle and whose search found
+  nothing better reads the design as it is in the target material (its `reasons` say
+  `search:nothing better than the design as it is`), so a search that keeps the design shows
+  as no change of brilliance, not as an empty row.
+- The `look_*` columns compare the result of a Valid row with the design it started from, by
+  the guard of the Optimize tab's **Keep the Design's Look**. `look_status` is `kept` when every
+  facet row's share of its zone (crown, pavilion or girdle) stayed within a fifth of itself and
+  no two rows changed their order of steepness, `changed` otherwise. `look_share_ratio` is the
+  largest share change over its allowance (above 1 is past it), `look_share_change` that share's
+  change as a fraction of itself, `look_share_tier` its row. `look_order_swaps` counts the pairs
+  out of order (at most eight), `look_order_inversion_deg` is the largest. `look_shape` names the
+  proportion furthest past Optimize's keep-look bounds (table, crown, pavilion, girdle, aspect),
+  which do not follow a turn, and `look_shape_ratio` is its change over its bound. An optimize
+  row also counts the options the search lists (`look_options`) and those of them whose shares
+  and order are kept (`look_options_kept`), and says whether no valid option kept the look, so
+  that the search ran again without the look gate (`look_fallback`, 1 or 0), and whether its
+  options come from a second start, the largest part of the Shift change that keeps the look,
+  because the stone it started from changes the look and it found none that keeps it
+  (`look_start`, 1 or 0). The search holds its results to the shares and the order; the Shift
+  result is only measured.
+- The CSV starts with `# census_version = 9` and ends with the percentile tables as `#` comment
   lines (nearest-rank 50th, 90th, 95th and 100th percentile of each excess over the rows whose
   `census_status` is `valid`, with the current constant and the number of rows it alone would
-  refuse), then the branch summary. With `--out FILE` the summary is also printed.
+  refuse), then the look table (for each mode: the Valid rows measured, how many keep shares and
+  order, how many have a share past its allowance or rows out of order, and the percentiles of
+  the largest share change), then the branch summary. With `--out FILE` the summary is also
+  printed.
 - `--json` prints one document (`census_version`, `columns`, `rows`, `summary`) instead.
 - `--out-dir DIR` (the folder must exist) writes the retargeted `.psdd` of every Valid row as
   `DIR/<key>__<target>__<mode>.psdd`, so a row can be opened in the editor and the Compare

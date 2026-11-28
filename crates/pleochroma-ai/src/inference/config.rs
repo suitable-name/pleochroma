@@ -3,8 +3,7 @@
 
 use crate::env::DEFAULT_LINE_SEARCH;
 use pleochroma::optics::raytracer::LightingPreset;
-use pleochroma_cut_core::ObjectiveFidelity;
-use pleochroma_cut_core::ShapeTarget;
+use pleochroma_cut_core::{ObjectiveFidelity, ShapeTarget};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Policy steps per inference run, matching the environments' default episode length.

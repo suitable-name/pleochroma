@@ -5,7 +5,7 @@ menu bar, keyboard shortcuts, dialog overlays). It owns only window-level
 state that has nowhere more specific to live:
 
 - the window title's design name (`loaded_design_name`);
-- the tab selection (`active_tab`/`render_view_tab` and their `*_changed` callbacks);
+- the tab selection (`active_tab` and its `*_changed` callback);
 - File > Open Recent (`recent_native_files`, `open_recent_native_file`);
 - the window-close unsaved-changes guard (`close_confirm_open`,
   `close_confirm_save`, `close_confirm_discard`);
@@ -30,9 +30,9 @@ window's own handle.
 | `CuttingModeModel` | `models/cutting_mode.slint` | Cutting mode, the full-window one-step-per-page cutting screen (Edit > Cutting Mode..., the Cut Mode button, the palette). Rust: `gui::editor::cutting_mode` |
 | `CuttingTableModel` | `models/cutting_table.slint` | One pure callback for the library cutting table's keyboard cursor (`step_row`): Slint has no loop to find the next row a Pavilion or Crown filter still shows. Rust: `gui::library::detail::row_cursor` |
 | `DesignSettingsModel` | `models/design_settings.slint` | One pure callback for the Design settings panel (`advanced_in_use`): whether a control the Simple interface hides holds a non-default value, which shows the "Some advanced settings are in use" line. Rust: `gui::editor::design_settings_model` |
-| `DesignLightingModel` | `models/design_lighting.slint` | The Parameters panel's "Lighting for this design" group: whether a design can remember its lighting in the library database and the two buttons for it. Rust: `gui::render::design_lighting` |
+| `DesignLightingModel` | `models/design_lighting.slint` | The Lighting tab's "Lighting for this design" group: whether a design can remember its lighting in the library database and the two buttons for it. Rust: `gui::render::design_lighting` |
 | `DispersionEditorModel` | `models/dispersion_editor.slint` | The material editor's Dispersion section: a custom material's index curve typed as Sellmeier or Cauchy coefficients. Rust: `gui::optics::dispersion_editor` |
-| `EditorModel` | `models/editor.slint` | The Edit tab: tiers, solve, optimize, deep solve, new-design/gear-remap dialogs |
+| `EditorModel` | `models/editor.slint` | The Design place's editor: tiers, solve, optimize, deep solve, new-design/gear-remap dialogs |
 | `ExportModel` | `models/export.slint` | The render-export dialog, including its "Transfer" choice |
 | `ExportRunModel` | `models/export_run.slint` | "Is an export running?" (the still export, the tilt video or a queue job; every Start control is disabled while it is true) and the text of the header's export indicator (`components/export_chip.slint`), which shows a dialog export that runs in the background and reopens its popup. Rust: `gui::export_run` |
 | `GuideModel` | `models/guide.slint` | The worked-example guide panel: steps, navigation, control locks |
@@ -43,7 +43,7 @@ window's own handle.
 | `ManipulateModel` | `models/manipulate.slint` | The Solid viewport's angle/depth/index drag handles, their hint line, the Snap pill and the Slice tool (mode, rubber-band line, provisional tier buttons) |
 | `OpticalModel` | `models/optical.slint` | The optical diagnostics overlay state (separate from the beauty accumulation): which maps are on, opacity, and the still and video options |
 | `OptimizeModel` | `models/optimize.slint` | The Inspector's Optimize tab: objective preset, what may change, angle ranges, run settings and the ranked candidates. Rust: `gui::editor::optimize_panel` |
-| `ParametersModel` | `models/parameters.slint` | The Parameters dock's own state: open or folded and the active tab (Stone, Lighting & Environment, Render & Output). Rust: `gui::parameters_dock` |
+| `ParametersModel` | `models/parameters.slint` | The Design panel's own state: open or folded to its rail, and the open tab (Tiers, Stone, Lighting, Render). Rust: `gui::parameters_dock` |
 | `PhysicscolorModel` | `models/physics_color.slint` | The material editor's physics color mode (UI shown only in builds with the `physical-color` feature). Rust: `gui::optics::physics_ui` |
 | `PreferencesModel` | `models/preferences.slint` | App-wide preferences: the Simple/Advanced switch (`simple_mode`, read by other components to hide advanced controls), UI scale, high contrast, larger handles, the welcome-tour flag and the Preferences dialog's open state |
 | `RawTextModel` | `models/raw_text.slint` | The Edit as Text dialog: the cutting instructions as `.asc` text, a live check, a summary of what applying would change, and a line comparison. Rust: `gui::editor::raw_text` |
@@ -52,11 +52,11 @@ window's own handle.
 | `RenderJobsModel` | `models/render_jobs.slint` | The render queue: the Jobs window (File > Render Jobs...), the header's Jobs chip and the Add to Queue buttons. Rust: `gui::render_jobs` |
 | `RetargetModel` | `models/retarget.slint` | The "Retarget for material" dialog |
 | `RoughPlanModel` | `models/rough_plan.slint` | The Rough Planner window (Library > Plan Rough...): inputs, results, saved plans |
-| `SettingsModel` | `models/settings.slint` | The render-quality settings: Live Compute, Local Compute, preview size and the other Render & Output controls the Parameters panel shows |
+| `SettingsModel` | `models/settings.slint` | The render-quality settings: Live Compute, Local Compute, preview size and the other controls of the Render tab |
 | `ShaderCacheModel` | `models/shader_cache.slint` | The startup build of the GPU shader cache: the card at the bottom right with a bar for Ray-Traced and Path-Traced, and its Hide. Rust: `bridge::shader_cache` |
 | `ShortcutsModel` | `models/shortcuts.slint` | The keyboard-shortcuts overlay |
 | `SliderModel` | `models/sliders.slint` | The sliders beside the Tier form's Angle field and the Preform tab's number fields; ranges, steps and presets come from Rust through pure callbacks |
-| `SolidPreviewModel` | `models/solid_preview.slint` | The Edit tab's solid-inspection viewport |
+| `SolidPreviewModel` | `models/solid_preview.slint` | The Design place's viewport (`SolidViewportView`): view mode, camera and overlays |
 | `SweepModel` | `models/sweep.slint` | The Angle Sweep dialog (Edit > Angle Sweep...): the form, the run's progress, and the table, chart and readout of the finished sweep; the dialog is `components/sweep_dialog.slint` |
 | `TemplateGalleryModel` | `models/templates.slint` | The New Design dialog's template gallery |
 | `Theme` | `theme.slint` (a re-export stub; the file is `crates/pleochroma-ui-kit/ui/theme.slint`) | The color palette and other design tokens. Read from `.slint`; exported to Rust only for its `high-contrast` flag, which every color token switches on (Rust sets it per window: `gui::preferences`). Use `Theme` tokens, never hex literals, so the high-contrast palette reaches new code (see "Colours and high contrast" below) |
@@ -94,7 +94,7 @@ Roles that already have a token, besides the general surface, border and text on
 | Tilt graph and its dialog | `surface-graph`, `surface-graph-popup`, `chart-bg`, `chart-border`, `chart-grid`, `chart-grid-mid`, `chart-guide`, `chart-crosshair`, `chart-extinction` |
 | Orange attention banner | `notice-surface`, `notice-accent`, `notice-accent-hover`, `notice-text` (ink on the accent: `text-on-accent`) |
 | Catalogue badges | `badge-amber-bg`, `badge-emerald-bg`, `badge-purple-bg`, `badge-orange-bg`, `badge-orange-text` |
-| Overlays on the Live Render picture | `viewport-bg`, `hud-surface`, `hint-surface`, `hint-text`, `scrim-light` |
+| Overlays on the Design picture | `viewport-bg`, `hud-surface`, `hint-surface`, `hint-text`, `scrim-light` |
 | Shadows | `modal-shadow`, `toast-shadow`, `shadow-heavy`, `shadow-medium` |
 | Switch knob | `toggle-knob` (black in high contrast, so it shows on the light off-track and on every accent track) |
 | Logo mark, Compare legend | `brand-mark-bg`, `compare-removed`, `compare-added` |
@@ -131,9 +131,9 @@ wiring is two matched halves:
   `SettingsPersister`.
 
 `SolidPreviewModel.view_mode_changed`, `EditorModel.auto_solve_budget_ms_changed`,
-and `LibraryModel.panel_collapsed_changed` all follow this shape. (The two view modes
-are saved this way but not restored: `gui::startup_settings` always starts the Solid
-viewport and the Live Render tab in Solid mode.) `ExportModel`'s
+and `LibraryModel.panel_collapsed_changed` all follow this shape. (The view mode
+is saved this way but not restored: `gui::startup_settings` always starts the
+viewport in Solid mode.) `ExportModel`'s
 `changed is_open` block is the one exception: it drives two of `ExportModel`'s
 own callbacks (`check_remote_availability`, `populate_fanout_presets`) entirely
 in `.slint`, with no Rust-side `_changed` handler needed.

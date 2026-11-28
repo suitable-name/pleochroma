@@ -2,7 +2,7 @@
 
 ## What You Will Do
 
-Collect still pictures and tilt videos as render jobs, then let the program render them one after another while you keep working, or overnight. You can pause, resume, restart, reorder and cancel jobs at any time, edit a waiting job, change its material or copy it to other materials, and load a job's view back into the Live Render. You can also export the jobs as a script and render them on another computer with the command-line tool.
+Collect still pictures and tilt videos as render jobs, then let the program render them one after another while you keep working, or overnight. You can pause, resume, restart, reorder and cancel jobs at any time, edit a waiting job, change its material or copy it to other materials, and load a job's view back onto the picture of the Design place. You can also export the jobs as a script and render them on another computer with the command-line tool.
 
 ## Adding a Job
 
@@ -18,7 +18,7 @@ You can add a job from two places:
 A job also freezes **Renderer**, and either the Path-Traced sample count or the
 Ray-Traced AA tap count and Fire option. Ray-Traced stills and tilt-video frames
 finish after their fixed taps and use no denoiser. Local, GPU and protocol-44
-remote routes honor the frozen engine. Later viewport or output-setting changes
+remote routes honor the frozen engine. Later view or output-setting changes
 do not replace it.
 
 With "Stone Shadow" off and "Tray Reflection" at 0, Path-Traced files use `format: 1` and
@@ -36,7 +36,7 @@ older version keeps its zones in the app; **Export Script...** adds them to the 
 The job supplies the same engine, shadow and reflection settings to a remote worker.
 A job of a stone moved within the picture (Chapter 2) uses `format: 7` whatever else it holds:
 it keeps the move as `camera_pan`, and an older reader refuses the job instead of drawing the
-stone in the middle. A job of a centred stone keeps its format.
+stone in the middle. A job of a centered stone keeps its format.
 A job of a stone in a Stone Pose (Chapter 2) uses `format: 8`, which wins over `format: 7` and
 every other format: it keeps the pose as `stone_pose`, `[tilt, turn, spin]` in degrees, and an
 older reader refuses the job instead of drawing the stone as designed. A job of an unposed
@@ -81,9 +81,10 @@ The file name is worked out when you add the job, from the folder and the name t
 
 ![The Render Jobs window with two queued pictures.](../../../../assets/render_jobs.png)
 
-Open it in one of two ways:
+Open it in one of three ways:
 
 - **File → Render Jobs...**;
+- **Render Jobs…** in the **Export** menu on the picture's toolbar;
 - the **Jobs** button at the top of the main window. It appears while a job is waiting or running, or while a started queue is running. It reads, for example, `Jobs: 3 waiting`, or `Rendering 2 of 5 · 42%` with a thin progress bar while a job renders. Click it to open the window.
 
 Each row shows the job's number, its name, what it renders, then its progress. A long name is cut short in the row; hover it to read the whole name. Two badges name the job's **compute** (**Local Only**, **Remote Only** or **Local + Remote**) and its state. The states are **Queued**, **Running**, **Paused**, **Done**, **Failed** and **Cancelled**; a job saved by a program version this one does not know shows **Unknown**. The kind line of a Ray-Traced job ends with "Ray-Traced". The list is kept in your library, so the jobs are still there the next time you start the program. The window has a round **?** button that opens this chapter, and **Close**. Closing the window does not stop a job that is rendering.
@@ -107,7 +108,7 @@ The **Compute** button at the top of the window opens a menu captioned "Compute 
 
 The queue never starts by itself, not even when the program starts. When the last waiting job is done, the queue stops and the program says so.
 
-Only one export runs at a time, whether it is a queue job or a still picture or a tilt video started from its own dialog. While a still picture or video from a dialog is rendering, **Start Queue** is greyed out; while a queue job renders, the Export button and **Start Video Export** are greyed out. Each says why in its hover note. A dialog export can be sent to the background (**Run in Background**) and shows as a chip in the header; click the chip to open its dialog again (Chapter 14). **Add to Queue** is always available.
+Only one export runs at a time, whether it is a queue job or a still picture or a tilt video started from its own dialog. While a still picture or video from a dialog is rendering, **Start Queue** is grayed out; while a queue job renders, the Export button and **Start Video Export** are grayed out. Each says why in its hover note. A dialog export can be sent to the background (**Run in Background**) and shows as a chip in the header; click the chip to open its dialog again (Chapter 14). **Add to Queue** is always available.
 
 A row shows at most three buttons and a **...** menu button, so it fits a small window. The buttons depend on the job's state:
 
@@ -127,7 +128,7 @@ The **...** menu opens below its button, or above it when there is no room, and 
 | Move Up / Move Down | Moves the job one place. |
 | Duplicate | Adds a copy of the job, right after it, with its own file name. |
 | Copy to Materials... | Copies the job to other materials (see below). |
-| Load Job View | Shows the job's view in the Live Render (see below). |
+| Load Job View | Shows the job's view on the picture of the Design place (see below). |
 | Restart | Renders the job again from the beginning. |
 | Cancel | Stops the job for good. Restart can still bring it back. |
 | Delete | Removes the job from the list. Files it already wrote stay on disk. |
@@ -251,7 +252,7 @@ A material you made yourself that no longer exists is refused with a sentence th
 
 ### Copy to Materials
 
-**Copy to Materials...** in the row menu makes new jobs of one picture in several materials. The dialog has a search field and a checklist of materials; the job's own material is greyed and marked "this job". A line says what a copy keeps and resets, and a list shows the new jobs with their file names. Tick the materials and press **Copy**.
+**Copy to Materials...** in the row menu makes new jobs of one picture in several materials. The dialog has a search field and a checklist of materials; the job's own material is grayed and marked "this job". A line says what a copy keeps and resets, and a list shows the new jobs with their file names. Tick the materials and press **Copy**.
 
 - Each ticked material becomes a new queued job, placed after the job you copied from. Its label is the source label plus " · Sapphire" (the material's name); when the label already ends in a material name, that name is replaced, not stacked.
 - Each copy's file name is worked out again from the name template with its own material, for example `rb57_sapphire_4k.png`, so it never ends in a number.
@@ -259,17 +260,17 @@ A material you made yourself that no longer exists is refused with a sentence th
 
 ## Load Job View
 
-**Load Job View** in the row menu, or **Load Job View...** in the command palette (Chapter 19), shows the job's own stone in the Live Render with everything the job holds: the stone with its tiers and frosting, the material, exposure, backdrop, lighting, HDR map, camera, Stone Pose, the renderer and the bounces. Use it to look at a job again, or to prepare a new version of it. From the palette, the Render Jobs window opens with the header "Choose a job to load its view"; click a job, or press **Cancel** or Esc to leave the choice.
+**Load Job View** in the row menu, or **Load Job View...** in the command palette (Chapter 19), shows the job's own stone on the picture of the Design place with everything the job holds: the stone with its tiers and frosting, the material, exposure, backdrop, lighting, HDR map, camera, Stone Pose, the renderer and the bounces. Use it to look at a job again, or to prepare a new version of it. From the palette, the Render Jobs window opens with the header "Choose a job to load its view"; click a job, or press **Cancel** or Esc to leave the choice.
 
-The window switches to the Live Render to show the job's view, from whichever page you started. A job that cannot be read says so and leaves you where you were. While a tutorial step keeps the view tabs locked, Load Job View is not available, in the row menu as in the palette, and says "Locked by the guide".
+The window switches to the Design place to show the job's view, from whichever page you started, and the picture shows a traced view. While the job's view shows, the picture is view-only (no facet picking, drag handles, Slice, Pick Meet, Cut To slider or Diagram), and the Tiers tab lists the job's stone read-only. A job that cannot be read says so and leaves you where you were. While a tutorial step keeps the places locked, Load Job View is not available, in the row menu as in the palette, and says "Locked by the guide".
 
 - Your design in the editor and the library selection are not touched, and no unsaved-changes question appears.
 - Your own settings and lighting are not changed either; the view is only shown. A job whose HDR map is missing shows the note "The HDR map of this job is missing". An exposure the slider cannot show is shown clamped, with a note.
 - A banner at the top of the picture says "Showing the view of job 3" with the design name and material. For a tilt video, it adds "tilt video, shown face up".
-- **Back to my view** (also **Back to My View** in the palette) returns to your own view and lighting. Run from the Cutting Instructions or Files & Downloads page, the palette command shows the Live Render first, so you see the view come back. The banner also ends by itself when you open a design, select a library row, edit the design, apply a saved lighting, or delete the job.
+- **Back to my view** (also **Back to My View** in the palette) returns to your own view and lighting. Run from the Cutting Instructions or Files & Downloads page, the palette command shows the Design place first, so you see the view come back. The banner also ends by itself when you open a design, select a library row, edit the design, apply a saved lighting, or delete the job.
 - Loading the view of a second job replaces the first.
 
-**Update Job from This View** (also in the palette; run from another page, it shows the Live Render first, so you see the view the job takes) stores the live view into the job: the job's own design and file settings stay, and the stone, camera, lighting, material and renderer become what you see now, at the job's size and bounce limit. It follows the Save rules above, because the picture changes. It is off while the job is rendering, with the reason "This job is rendering. Pause it first.", and it works only while the job's own view is the one on screen. If the job's HDR map is missing and the live view shows another one, the program asks first. For a tilt video it keeps the sweep, axes, frame rate and overlay, and measures the curves again when the overlay is on.
+**Update Job from This View** (also in the palette; run from another page, it shows the Design place first, so you see the view the job takes) stores the live view into the job: the job's own design and file settings stay, and the stone, camera, lighting, material and renderer become what you see now, at the job's size and bounce limit. It follows the Save rules above, because the picture changes. It is off while the job is rendering, with the reason "This job is rendering. Pause it first.", and it works only while the job's own view is the one on screen. If the job's HDR map is missing and the live view shows another one, the program asks first. For a tilt video it keeps the sweep, axes, frame rate and overlay, and measures the curves again when the overlay is on.
 
 This is also how to change a job's renderer: load its view, switch the renderer, then **Update Job from This View**.
 

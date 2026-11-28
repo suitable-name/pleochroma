@@ -141,7 +141,10 @@ fn the_native_file_round_trips_concave_tiers_and_their_cutting_sheet_text() {
 
     let sheet = |design: &Design| {
         let solved = design.solve().expect("the fixture solves");
-        design.cutting_sheet(&solved).to_text()
+        design
+            .try_cutting_sheet(&solved)
+            .expect("the solve has one entry per tier")
+            .to_text()
     };
     let sheet_text = sheet(&loaded);
     assert_eq!(

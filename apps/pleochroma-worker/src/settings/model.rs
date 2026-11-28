@@ -14,7 +14,10 @@ use crate::{
     pki,
 };
 use pleochroma_net::{
-    admin::status::{NetworkCompression, RenderMode, SettingsPatch},
+    admin::{
+        status::{NetworkCompression, RenderMode, SettingsPatch},
+        validate,
+    },
     messages::adaptive::PayloadChoice,
 };
 use serde::{Deserialize, Serialize};
@@ -38,12 +41,9 @@ const MAX_CERT_NAMES: usize = 16;
 /// The most addresses a saved worker connection may hold (a pairing link carries three).
 const MAX_WORKER_ADDRESSES: usize = 3;
 
-/// The longest display name or worker pin, in characters.
-pub const MAX_NAME_CHARS: usize = 64;
-
-/// The largest pixel-sample count a setting may hold (the settings file stores integers up to
-/// 63 bits).
-const MAX_WHOLE_IMAGE_PIXELS: u64 = 1 << 40;
+/// The longest display name or worker pin, in characters. One definition, shared with the
+/// check on a remote administrator's request.
+pub use pleochroma_net::admin::validate::MAX_NAME_CHARS;
 
 /// What this computer does: run a coordinator, manage other ones, or lend its render power.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -521,9 +521,9 @@ impl CoordinatorSettings {
     ///
     /// A message naming the setting and its allowed range.
     pub fn validate(&self) -> Result<(), String> {
-        check_text("The name", &self.name, true)?;
-        check_text("The pinned render computer", &self.pinned_worker, true)?;
-        range("The port", self.port, MIN_PORT, MAX_BASE_PORT)?;
+        validate::text("The name", &self.name, true)?;
+        validate::text("The pinned render computer", &self.pinned_worker, true)?;
+        range("The port", self.port, (MIN_PORT, MAX_BASE_PORT))?;
         for (what, port) in [
             ("The viewer port", self.viewer_port),
             ("The viewer enrollment port", self.viewer_enroll_port),
@@ -534,7 +534,7 @@ impl CoordinatorSettings {
             ),
         ] {
             if let Some(port) = port {
-                range(what, port, MIN_PORT, u16::MAX)?;
+                range(what, port, (MIN_PORT, u16::MAX))?;
             }
         }
         let ports = self.effective_ports()?.all();
@@ -546,8 +546,8 @@ impl CoordinatorSettings {
             }
         }
         self.bind_ip()?;
-        range("Connections", self.max_connections, 1, 100_000)?;
-        range("Connections per address", self.max_per_address, 1, 10_000)?;
+        range("Connections", self.max_connections, (1, 100_000))?;
+        range("Connections per address", self.max_per_address, (1, 10_000))?;
         if self.extra_cert_names.len() > MAX_CERT_NAMES {
             return Err(format!(
                 "A certificate can carry at most {MAX_CERT_NAMES} extra names."
@@ -556,27 +556,54 @@ impl CoordinatorSettings {
         for name in &self.extra_cert_names {
             check_cert_name(name)?;
         }
-        range("Job memory", self.max_job_memory_mib, 64, 1_048_576)?;
-        range("The whole-image time", self.whole_image_seconds, 1, 3600)?;
+        range(
+            "Job memory",
+            self.max_job_memory_mib,
+            validate::JOB_MEMORY_MIB,
+        )?;
+        range(
+            "The whole-image time",
+            self.whole_image_seconds,
+            validate::WHOLE_IMAGE_SECONDS,
+        )?;
         range(
             "The whole-image size",
             self.whole_image_pixels,
-            1,
-            MAX_WHOLE_IMAGE_PIXELS,
+            validate::WHOLE_IMAGE_PIXELS,
         )?;
-        range("Jobs per device", self.jobs_per_device, 1, 256)?;
-        range("CPU threads", self.cpu_threads, 0, 1024)?;
-        range("CPU threads of this computer", self.render_threads, 0, 1024)?;
-        range("Job retention (days)", self.job_retention_days, 1, 3650)?;
-        range("The cache size (MiB)", self.cache_size_mib, 64, 4_194_304)?;
+        range(
+            "Jobs per device",
+            self.jobs_per_device,
+            validate::JOBS_PER_DEVICE,
+        )?;
+        range("CPU threads", self.cpu_threads, validate::CPU_THREADS)?;
+        range(
+            "CPU threads of this computer",
+            self.render_threads,
+            validate::CPU_THREADS,
+        )?;
+        range(
+            "Job retention (days)",
+            self.job_retention_days,
+            validate::JOB_RETENTION_DAYS,
+        )?;
+        range(
+            "The cache size (MiB)",
+            self.cache_size_mib,
+            validate::CACHE_SIZE_MIB,
+        )?;
         self.validate_worker()
     }
 
     /// The worker-mode fields.
     fn validate_worker(&self) -> Result<(), String> {
-        range("Slots", self.worker_slots, 1, 64)?;
-        range("CPU threads while helping", self.worker_threads, 0, 1024)?;
-        check_text(
+        range("Slots", self.worker_slots, (1, 64))?;
+        range(
+            "CPU threads while helping",
+            self.worker_threads,
+            validate::CPU_THREADS,
+        )?;
+        validate::text(
             "The coordinator's name",
             &self.worker_coordinator_name,
             true,
@@ -959,33 +986,19 @@ fn to_usize(value: u32) -> usize {
 }
 
 /// `Ok` when `lo <= value <= hi`, otherwise a sentence naming `what` and the range.
+///
+/// The ranges of the settings an administrator can also change come from
+/// `pleochroma_net::admin::validate`, so this check and the one on a remote request agree.
 fn range<T: PartialOrd + Copy + std::fmt::Display>(
     what: &str,
     value: T,
-    lo: T,
-    hi: T,
+    (lo, hi): (T, T),
 ) -> Result<(), String> {
     if value < lo || value > hi {
         Err(format!("{what} must be between {lo} and {hi}."))
     } else {
         Ok(())
     }
-}
-
-/// A short single-line text: no control characters, at most [`MAX_NAME_CHARS`] characters.
-fn check_text(what: &str, text: &str, may_be_empty: bool) -> Result<(), String> {
-    if !may_be_empty && text.trim().is_empty() {
-        return Err(format!("{what} cannot be empty."));
-    }
-    if text.chars().count() > MAX_NAME_CHARS {
-        return Err(format!(
-            "{what} can have at most {MAX_NAME_CHARS} characters."
-        ));
-    }
-    if text.chars().any(char::is_control) {
-        return Err(format!("{what} cannot contain control characters."));
-    }
-    Ok(())
 }
 
 /// One extra certificate name: a DNS name or an IP address, letters, digits, `.`, `-` and `:`.
@@ -1488,7 +1501,7 @@ mod tests {
             vec!["studio.example.com".to_owned(), "10.0.0.5".to_owned()]
         );
         assert!(parse_cert_names("bad name!").is_err());
-        assert!(parse_cert_names("").expect("empty").is_empty());
+        assert_eq!(parse_cert_names("").expect("empty"), [] as [String; 0]);
     }
 
     #[test]

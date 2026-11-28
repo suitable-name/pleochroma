@@ -105,7 +105,7 @@ impl SettingsFile {
         Ok(())
     }
 
-    /// Flips a preset's `export_usable` flag -- the Parameters panel's checkbox next to
+    /// Flips a preset's `export_usable` flag -- the Lighting tab's checkbox next to
     /// each preset row. Unlike `rename_preset`/`delete_preset`, this is NOT refused
     /// for a built-in: its name/existence is protected, but whether it's useful
     /// enough for an export fan-out is purely a matter of taste.

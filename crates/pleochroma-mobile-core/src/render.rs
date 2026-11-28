@@ -485,15 +485,16 @@ impl RenderState {
     ///
     /// Each abandoned thread's compute permit is returned with `ComputePolicy::forget_one`.
     fn abandon_preparation(&mut self, engine: diag::Engine) -> bool {
-        let mut abandoned = false;
-        if self.shared.abandon_aux_prepare() {
+        let mut abandoned = if self.shared.abandon_aux_prepare() {
             let old = self.aux.replace(BackgroundQueue::new("render-aux"));
             self.shared.policy.forget_one();
             if let Some(old) = old {
                 release_without_waiting(old);
             }
-            abandoned = true;
-        }
+            true
+        } else {
+            false
+        };
         for index in self.shared.gpu_workers() {
             let generation = self.shared.supersede_worker(index);
             match self.spawn_worker(index) {
@@ -670,7 +671,7 @@ impl RenderState {
 }
 
 /// The engine an engine choice traces with, as the engine mark and "Use the CPU" name it.
-fn engine_of(spec: pleochroma::renderer::engine::EngineSpec) -> diag::Engine {
+const fn engine_of(spec: pleochroma::renderer::engine::EngineSpec) -> diag::Engine {
     if spec.is_ray() {
         diag::Engine::RayTraced
     } else {

@@ -48,6 +48,7 @@ use crate::{
     gui::{
         library::clipboard::copy_to_clipboard_with_toast,
         pickers::{PickerFilter, PickerKind, PickerRequest, pick},
+        render::render_hold::{self, HoldReason},
         show_toast,
         solid_preview::preview_state::{SolidLastSolved, SolidPreviewState},
     },
@@ -439,6 +440,8 @@ impl Controller {
             dialog.generation = generation;
             dialog.run = Some(handle);
         }
+        // The live render waits for the sweep; every way it ends lets go of it again.
+        render_hold::begin(ui, &self.render_ctx, HoldReason::AngleSweep);
         let model = ui.global::<SweepModel>();
         model.set_running(true);
         model.set_progress(0.0);
@@ -474,6 +477,7 @@ impl Controller {
             Some((Poll::Died, _)) => {
                 self.timer.stop();
                 self.dialog.borrow_mut().run = None;
+                render_hold::end(&ui, &self.render_ctx, HoldReason::AngleSweep);
                 model.set_running(false);
                 model.set_status_text("The sweep stopped unexpectedly.".into());
                 show_toast(&ui, "The sweep stopped unexpectedly.", "error");
@@ -492,6 +496,7 @@ impl Controller {
             // A sweep stopped before its first angle has no rows to show.
             dialog.outcome = (!outcome.rows.is_empty()).then_some(outcome);
         }
+        render_hold::end(ui, &self.render_ctx, HoldReason::AngleSweep);
         let model = ui.global::<SweepModel>();
         model.set_running(false);
         model.set_progress(1.0);
@@ -679,8 +684,7 @@ impl Controller {
             .borrow()
             .outcome
             .as_ref()
-            .map(|outcome| outcome.tier_name.clone())
-            .unwrap_or_default();
+            .map_or_default(|outcome| outcome.tier_name.clone());
         let design_title = self
             .editor
             .borrow()

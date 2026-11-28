@@ -30,11 +30,8 @@ use crate::{
         tool::{StoneGeometry, ToolPrimitive},
     },
     optics::{
-        fluorescence::Fluorescence,
-        materials::{CrystalSystem, GemMaterial},
-        polarization::StokesVector,
-        studio_rig::StudioRig,
-        tables::OpticsTableSet,
+        fluorescence::Fluorescence, materials::GemMaterial, polarization::StokesVector,
+        studio_rig::StudioRig, tables::OpticsTableSet,
     },
 };
 use glam::Vec3;
@@ -196,8 +193,7 @@ pub(super) fn build_ray_material_context(
 ) -> RayMaterialContext<'_> {
     // Per-material optical c-axis for anisotropic birefringence.
     let c_axis = material.c_axis;
-    let is_anisotropic = material.crystal_system != CrystalSystem::Cubic
-        && material.birefringence_delta.abs() > 1e-4;
+    let is_anisotropic = crate::renderer::buffers::is_anisotropic(material);
     RayMaterialContext {
         material,
         lambdas,
@@ -533,6 +529,70 @@ pub(in crate::optics::raytracer) fn trace_spectral_ray_inner_geom_events_surface
         hero_rand,
         switches,
         (primary_hit_out, termination_out, events),
+    )
+}
+
+/// The production prepared entry with the direction-match rule `direction_match`, for tests.
+///
+/// The scene and the switches are the production ones (internal mode coupling, exit splitting,
+/// next-event estimation where the environment supports it, the branching estimator), with no
+/// outputs. `ids` is `(rng_seed, hero_rand)` and `extras` holds the surface scene, the prepared
+/// material's zone kernels and the render's optics tables. For measurements of the
+/// direction-match bound only.
+#[cfg(test)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "see trace_spectral_ray_inner_geom_events_surface_prepared, plus the direction match"
+)]
+pub(in crate::optics::raytracer) fn trace_spectral_ray_inner_direction_match_prepared(
+    initial_ray: Ray,
+    geom: StoneGeometry<'_>,
+    plane_soa: &crate::simd::PlanesSoA32,
+    facet_finishes: &[FacetFinish],
+    material: &GemMaterial,
+    fluorescence: &Fluorescence,
+    max_bounces: u32,
+    environment: EnvironmentSource<'_>,
+    ids: (u32, f32),
+    extras: (
+        SurfaceScene<'_>,
+        Option<&Arc<PreparedZoneKernels>>,
+        Option<&Arc<OpticsTableSet>>,
+    ),
+    direction_match: DirectionMatch,
+) -> Vec3 {
+    let (rng_seed, hero_rand) = ids;
+    let (surface, zone_kernels, tables) = extras;
+    let merged_finishes = merged_facet_finishes(facet_finishes, surface.facet_surfaces);
+    let facet_finishes = &*merged_finishes;
+    let scene = TraceScene {
+        planes: geom.planes,
+        tools: geom.tools,
+        plane_soa,
+        facet_finishes,
+        material,
+        fluorescence,
+        max_bounces,
+        environment,
+        surface_glare: environment.surface_glare(),
+        surface,
+        zone_kernels,
+        tables,
+    };
+    let switches = TraceSwitches {
+        internal_mode_coupling: true,
+        exit_splitting: true,
+        nee: environment_supports_nee(environment),
+        direction_match,
+        estimator: Estimator::Branching,
+    };
+    trace_spectral_ray_core(
+        &scene,
+        initial_ray,
+        rng_seed,
+        hero_rand,
+        switches,
+        (None, None, None),
     )
 }
 

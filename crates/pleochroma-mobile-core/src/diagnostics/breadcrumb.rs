@@ -208,6 +208,7 @@ impl BreadcrumbSink for Breadcrumbs {
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         open.push(entry);
         self.rewrite(&open, true);
+        drop(open);
         StepId(id)
     }
 
@@ -233,6 +234,7 @@ pub fn parse(text: &str) -> Vec<Leftover> {
 
 /// Reads the steps an earlier process left in `path`, and removes their lines. Lines of this
 /// process (`own_pid`) stay: that step still runs after a relaunch.
+#[must_use]
 pub fn take_foreign(path: &Path, own_pid: u32) -> Vec<Leftover> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
@@ -365,7 +367,7 @@ mod tests {
     use super::*;
     use crate::platform_mock::unique_temp_dir;
 
-    fn step<'a>(kind: StepKind, engine: Option<Engine>, label: &'a str) -> Step<'a> {
+    fn step(kind: StepKind, engine: Option<Engine>, label: &str) -> Step<'_> {
         Step {
             kind,
             engine,
@@ -444,7 +446,7 @@ mod tests {
     fn lines_of_this_process_are_ignored_and_kept() {
         let (crumbs, dir) = crumbs("crumb-own", 99);
         let _id = crumbs.enter(&step(StepKind::Compile, Some(Engine::RayTraced), "x"));
-        assert!(take_foreign(&crumbs.path, 99).is_empty());
+        assert_eq!(take_foreign(&crumbs.path, 99), [] as [Leftover; 0]);
         assert!(crumbs.path.exists());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -504,6 +506,9 @@ mod tests {
 
     #[test]
     fn garbage_lines_are_skipped() {
-        assert!(parse("nonsense\n\npid=x\tstep=Compile\n").is_empty());
+        assert_eq!(
+            parse("nonsense\n\npid=x\tstep=Compile\n"),
+            [] as [Leftover; 0]
+        );
     }
 }

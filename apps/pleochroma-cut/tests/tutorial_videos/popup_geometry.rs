@@ -24,7 +24,7 @@ pub struct PopupGeometry {
 }
 
 /// Whether `window` has an open popup window (a menu, or the list of a combo).
-pub(crate) fn any_popup_open(window: &slint::Window) -> bool {
+pub fn any_popup_open(window: &slint::Window) -> bool {
     WindowInner::from_pub(window)
         .active_popups()
         .iter()
@@ -110,7 +110,7 @@ impl PopupGeometry {
 
     fn owns(&self, element: &ElementHandle, spot: &Spot) -> bool {
         let type_name = element.type_name().map(|name| name.to_string());
-        let id = element.id().map(|id| id.to_string()).unwrap_or_default();
+        let id = element.id().map_or_default(|id| id.to_string());
         let belongs = type_name.is_some_and(|name| self.types_and_ids.contains(&(name, id)));
         belongs
             && spot.x + spot.w / 2.0 >= self.local_x

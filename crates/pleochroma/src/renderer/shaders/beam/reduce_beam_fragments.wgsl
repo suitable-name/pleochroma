@@ -28,7 +28,7 @@ fn beam_reduce_main(
         return;
     }
     let first = beam_reduce_offsets[index];
-    let last = beam_reduce_offsets[index + 1u];
+    let last = min(beam_reduce_offsets[index + 1u], arrayLength(&beam_reduce_slot_ids));
     var sum = vec3<f32>(0.0, 0.0, 0.0);
     for (var k = first; k < last; k = k + 1u) {
         sum = sum + beam_reduce_slots[beam_reduce_slot_ids[k]].xyz;

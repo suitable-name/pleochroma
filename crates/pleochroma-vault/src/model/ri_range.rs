@@ -4,8 +4,9 @@ use serde::{Deserialize, Serialize};
 /// keeps it.
 ///
 /// A row is current while `threshold_version` matches the version of the thresholds the
-/// range was computed with. `planes_hash` fingerprints the design's facet planes when it was
-/// computed, so a later edit of the design is noticed by whoever loads the entry.
+/// range was computed with and `n0_e4` the design's own index. `planes_hash` fingerprints the
+/// design's facet planes when it was computed, so a later edit of the design is noticed by
+/// whoever loads the entry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredRiRange {
     /// The `diagram_entries.id` of the design.
@@ -19,4 +20,8 @@ pub struct StoredRiRange {
     /// The highest refractive index the design works at, or `None` when the upper end is not
     /// bounded (or not calibrated).
     pub n_high: Option<f64>,
+    /// The design's own refractive index the range was traced at, in ten-thousandths
+    /// (`pleochroma_editor::ri_range::n0_key`); `None` for a row stored before the column
+    /// existed, which matches no index.
+    pub n0_e4: Option<i64>,
 }

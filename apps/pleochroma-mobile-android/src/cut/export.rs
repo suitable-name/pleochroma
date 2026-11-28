@@ -85,11 +85,13 @@ pub(super) fn start(window: &AppWindow, state: &Shared, kind: Kind) {
 /// Makes the file or the print job (on the worker thread).
 fn build(job: &SheetJob, kind: Kind) -> Result<Ready, String> {
     match kind {
-        Kind::Sheet => Ok(Ready::Share(OutgoingFile {
-            suggested_name: cutting::file_name(job.title(), "_cutting_sheet.html"),
-            mime: mime::HTML.to_owned(),
-            bytes: job.html().into_bytes(),
-        })),
+        Kind::Sheet => job.html().map(|html| {
+            Ready::Share(OutgoingFile {
+                suggested_name: cutting::file_name(job.title(), "_cutting_sheet.html"),
+                mime: mime::HTML.to_owned(),
+                bytes: html.into_bytes(),
+            })
+        }),
         // A design that does not close to a solid has no drawings for the template: the
         // builder's reason is shown instead.
         Kind::SheetPdf => job.pdf().map(|pdf| {
@@ -99,9 +101,9 @@ fn build(job: &SheetJob, kind: Kind) -> Result<Ready, String> {
                 bytes: pdf,
             })
         }),
-        Kind::Print => Ok(Ready::Print {
+        Kind::Print => job.html().map(|html| Ready::Print {
             title: format!("{} Cutting Sheet", job.title()),
-            html: job.html(),
+            html,
         }),
         Kind::Diagram => job.diagram_png().map(|png| {
             Ready::Share(OutgoingFile {

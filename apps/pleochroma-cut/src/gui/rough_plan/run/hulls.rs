@@ -336,7 +336,10 @@ mod tests {
                 "axis {axis}: {} vs {want}",
                 hi[axis] - lo[axis]
             );
-            assert!((hi[axis] + lo[axis]).abs() < 1e-9, "axis {axis} is centred");
+            assert!(
+                (hi[axis] + lo[axis]).abs() < 1e-9,
+                "axis {axis} is centered"
+            );
         }
         assert!(
             hi[0] - lo[0] <= hi[2] - lo[2],

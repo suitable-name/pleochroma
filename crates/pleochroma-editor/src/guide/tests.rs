@@ -13,7 +13,8 @@ use crate::{
 use pleochroma::geometry::meet_solver::{Block, MeetConstraint, classify_blocks};
 use pleochroma_cut_core::{
     ConstraintTier, DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2, Design, Edit, ManufacturabilityWarning,
-    Risk, check_manufacturability, critical_angle_deg, exceeds_preform, windowing_risk,
+    Risk, check_manufacturability, critical_angle_deg, design::labelling::name_indicates_pavilion,
+    exceeds_preform, windowing_risk,
 };
 
 /// Every completion key a step may use: [`MANUAL`], [`NEW_DESIGN_CREATED`] (an
@@ -345,6 +346,12 @@ fn typed_tier(step: &Step) -> ConstraintTier {
         &indices.unwrap_or_else(|| panic!("step {:?} has no Indices line", step.title)),
     );
     typed.constraint = meets.unwrap_or_else(|| panic!("step {:?} has no Meets line", step.title));
+    // The tier form saves a new tier whose name says pavilion with a negative angle, whatever
+    // sign was typed (`preserve_saved_tier_side_and_detached` in the application's
+    // `tier_form.rs`, which asks `name_indicates_pavilion` the same way).
+    if name_indicates_pavilion(&typed.name) {
+        typed.angle_deg = -typed.angle_deg.abs();
+    }
     typed
 }
 

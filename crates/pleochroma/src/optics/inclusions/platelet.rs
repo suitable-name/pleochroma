@@ -13,9 +13,11 @@
 //! It integrates to one over the sphere by construction and is exactly what [`platelet_sample`]
 //! draws, so sampling and evaluation agree. The projected-area weighting of a full microflake
 //! model (which would favour flakes facing `w_i`) is approximated by the extinction's own
-//! `|w_i . m|` factor, which is exact as `alpha` goes to zero and a documented approximation
-//! for `alpha <= 0.3`; light that passes through a platelet is not an event, so the platelet's
-//! reflectance is folded into the family's `sigma`.
+//! `|w_i . m|` factor, which is exact as `alpha` goes to zero and an approximation that is
+//! best for `alpha <= 0.3`; a family may carry a width up to 0.6 (the Soft Adularescence sheen
+//! has 0.375), where the same formula is used and the weighting is cruder; light that passes
+//! through a platelet is not an event, so the platelet's reflectance is folded into the
+//! family's `sigma`.
 
 use super::perpendicular_basis;
 use glam::Vec3;
@@ -23,10 +25,16 @@ use std::f32::consts::PI;
 
 /// The GGX normal distribution `D` at flake-normal cosine `cos_m` (to the mean normal), with
 /// `integral D cos dh = 1` over the hemisphere.
+///
+/// A width of zero is the ideal mirror, a delta distribution: the density is `0.0` for every
+/// cosine, including `cos_m = 1` where the formula is `0 / 0`.
 #[must_use]
 pub fn ggx_d(cos_m: f32, alpha: f32) -> f32 {
     let a2 = alpha * alpha;
     let d = (cos_m * cos_m).mul_add(a2 - 1.0, 1.0);
+    if d <= 0.0 {
+        return 0.0;
+    }
     a2 / (PI * d * d)
 }
 

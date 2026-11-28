@@ -6,6 +6,7 @@ use super::{
     pareto::sanitize,
     piece::{Norm, best_pick, stone_value},
     refine::KinkFrame,
+    shape::mesh_fixture::box_hull,
     tests::{
         Lcg, assert_layout_geometry, box_design, cube, plan, random_designs, settings_with,
         shuffled,
@@ -572,17 +573,7 @@ fn a_thirty_millimetre_cube_with_the_widest_design_cap_is_sorted_capped_valid_an
 
 /// The eight corners of a unit cube centred on the origin, as a design hull.
 fn cube_hull(entry_id: i64) -> DesignHull {
-    DesignHull {
-        entry_id,
-        vertices: (0..8)
-            .map(|i| {
-                let sign = |bit: usize| if i & bit == 0 { -0.5 } else { 0.5 };
-                [sign(1), sign(2), sign(4)]
-            })
-            .collect(),
-        volume: 1.0,
-        width: 1.0,
-    }
+    box_hull(entry_id, 1.0, 1.0, 1.0)
 }
 
 #[test]

@@ -19,14 +19,14 @@ export component ResolutionPicker inherits HorizontalLayout {
     KitRowName {
         text: "Resolution";
         full: "Render Resolution";
-        hint: "Render Resolution: the size in pixels of the picture the Live Render view traces.\nBigger pictures are sharper and take proportionally longer to settle.";
+        hint: "Render Resolution: the size in pixels of the picture the Design view traces.\nBigger pictures are sharper and take proportionally longer to settle.";
     }
     VerticalLayout {
         horizontal-stretch: 1;
         alignment: center;
         KitCombo {
             label: "Render Resolution";
-            hint: "Render Resolution: the size in pixels of the picture the Live Render view traces.\nBigger pictures are sharper and take proportionally longer to settle.";
+            hint: "Render Resolution: the size in pixels of the picture the Design view traces.\nBigger pictures are sharper and take proportionally longer to settle.";
             model: ["640×480", "800×600", "1280×720", "1920×1080"];
             current_index <=> SettingsModel.resolution_index;
             selected(idx) => {

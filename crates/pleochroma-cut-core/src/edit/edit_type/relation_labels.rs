@@ -99,8 +99,8 @@ fn flattened<'a>(edits: &'a [Edit], into: &mut Vec<&'a Edit>) {
 /// or for the undo of one: the tier part followed by the relation part, "Rename P2 to P3 and
 /// set P3 = P1 - 2", "Modify tier P2 and set P2 = P1 - 2", "Add tier P5 and set P5 = P1 - 2".
 ///
-/// The batch (nested batches opened up) holds exactly one [`Edit::AddTier`] or
-/// [`Edit::ModifyTier`] and a [`Edit::SetTierRelation`] for that same tier, and nothing but the
+/// The batch (nested batches opened up) holds exactly one [`Edit::AddTier`] (or
+/// [`Edit::InsertTier`]) or [`Edit::ModifyTier`] and a [`Edit::SetTierRelation`] for that same tier, and nothing but the
 /// edits that ride along with a tier save: the meet-name rewrites a rename brings
 /// ([`Edit::SetConstraint`]), a depth target ([`Edit::SetTierTarget`]) and the angles that
 /// follow ([`Edit::RetargetAngles`]). A change of name reads as a rename, and the relation
@@ -119,7 +119,10 @@ fn describe_tier_save_with_relation(edits: &[Edit], design: &Design) -> Option<S
     let mut relations: Vec<(usize, Option<&TierRelation>)> = Vec::new();
     for edit in flat {
         match edit {
-            Edit::AddTier { .. } | Edit::ModifyTier { .. } | Edit::RemoveTier { .. } => {
+            Edit::AddTier { .. }
+            | Edit::InsertTier { .. }
+            | Edit::ModifyTier { .. }
+            | Edit::RemoveTier { .. } => {
                 if tier_part.replace(edit).is_some() {
                     return None;
                 }
@@ -138,7 +141,7 @@ fn describe_tier_save_with_relation(edits: &[Edit], design: &Design) -> Option<S
         remove @ Edit::RemoveTier { .. } => (!relations.is_empty()
             && relations.iter().all(|(_, relation)| relation.is_none()))
         .then(|| remove.describe(design)),
-        Edit::AddTier { index, tier } => {
+        Edit::AddTier { index, tier } | Edit::InsertTier { index, tier, .. } => {
             let (_, relation) = relations.iter().find(|(at, _)| at == index)?;
             let name = tier_display_name(&tier.name);
             Some(format!(

@@ -96,92 +96,68 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// Returns an error if any of the underlying per-attribute queries fail.
+    /// Returns an error if preparing or running the one scan of `diagram_details` fails.
+    /// A value that fails to decode as a number (a legacy TEXT entry in a numeric
+    /// column) is silently skipped.
     pub fn get_attribute_ranges(&self) -> Result<AttributeRanges> {
+        // One scan of the four columns; the sorting is done here, once per column.
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT refractive_index, lw_ratio, volume, facets FROM diagram_details",
+        )?;
+        let mut ri = Vec::new();
+        let mut lw_ratio = Vec::new();
+        let mut volume = Vec::new();
+        let mut facets = Vec::new();
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            ri.extend(row.get::<_, f64>(0).ok());
+            lw_ratio.extend(row.get::<_, f64>(1).ok());
+            volume.extend(row.get::<_, f64>(2).ok());
+            facets.extend(row.get::<_, i64>(3).ok());
+        }
         Ok(AttributeRanges {
-            ri: self.attribute_bounds_f64("refractive_index")?,
-            lw_ratio: self.attribute_bounds_f64("lw_ratio")?,
-            volume: self.attribute_bounds_f64("volume")?,
-            facets: self.attribute_bounds_i64("facets")?,
+            ri: attribute_bounds_f64("refractive_index", ri),
+            lw_ratio: attribute_bounds_f64("lw_ratio", lw_ratio),
+            volume: attribute_bounds_f64("volume", volume),
+            facets: attribute_bounds_i64("facets", facets),
         })
     }
+}
 
-    /// Every non-null value of `diagram_details.{column}`, sorted ascending. `column`
-    /// is always one of this module's own hardcoded field names (never user input), so
-    /// building the query via `format!` is safe here.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if preparing or running the underlying `SELECT` fails. A row
-    /// that fails to decode is silently skipped.
-    fn sorted_non_null_reals(&self, column: &str) -> Result<Vec<f64>> {
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT {column} FROM diagram_details WHERE {column} IS NOT NULL ORDER BY {column} ASC"
-        ))?;
-        let rows = stmt.query_map([], |r| r.get::<_, f64>(0))?;
-        Ok(rows.flatten().collect())
-    }
+/// `(min, usable_max)` for a `REAL` attribute column from its non-null `values`, in any
+/// order -- see [`Database::get_attribute_ranges`]'s doc comment for what "usable" means.
+/// Logs a warning (does not error, and touches no data) when the raw maximum sits far
+/// beyond the derived bound, since that gap is the signature of a data-entry error
+/// rather than a legitimately wide distribution.
+fn attribute_bounds_f64(column: &str, mut values: Vec<f64>) -> (f64, f64) {
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let (Some(&min), Some(&raw_max)) = (values.first(), values.last()) else {
+        return (0.0, 0.0);
+    };
+    let bound_max = percentile_of_sorted(&values, RANGE_BOUND_PERCENTILE).max(min);
 
-    /// Integer counterpart of [`Self::sorted_non_null_reals`] -- `facets` is stored as
-    /// `INTEGER`, and rusqlite's `f64` decoder doesn't auto-widen an `INTEGER` column,
-    /// so it needs its own query.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if preparing or running the underlying `SELECT` fails. A row
-    /// that fails to decode is silently skipped.
-    fn sorted_non_null_ints(&self, column: &str) -> Result<Vec<i64>> {
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT {column} FROM diagram_details WHERE {column} IS NOT NULL ORDER BY {column} ASC"
-        ))?;
-        let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
-        Ok(rows.flatten().collect())
-    }
+    warn_if_outlier(column, raw_max, bound_max);
+    (min, bound_max)
+}
 
-    /// `(min, usable_max)` for a `REAL` attribute column -- see
-    /// [`Self::get_attribute_ranges`]'s doc comment for what "usable" means. Logs a
-    /// warning (does not error, and touches no data) when the raw maximum sits far
-    /// beyond the derived bound, since that gap is the signature of a data-entry error
-    /// rather than a legitimately wide distribution.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if [`Self::sorted_non_null_reals`] fails.
-    fn attribute_bounds_f64(&self, column: &str) -> Result<(f64, f64)> {
-        let values = self.sorted_non_null_reals(column)?;
-        let (Some(&min), Some(&raw_max)) = (values.first(), values.last()) else {
-            return Ok((0.0, 0.0));
-        };
-        let bound_max = percentile_of_sorted(&values, RANGE_BOUND_PERCENTILE).max(min);
+/// Integer counterpart of [`attribute_bounds_f64`], for `facets` (`INTEGER`).
+/// The percentile is computed in `f64` (the same interpolated method as the REAL
+/// columns) and rounded up, so the bound never sits inside a facet count no design
+/// actually has.
+fn attribute_bounds_i64(column: &str, mut values: Vec<i64>) -> (i64, i64) {
+    values.sort_unstable();
+    let (Some(&min), Some(&raw_max)) = (values.first(), values.last()) else {
+        return (0, 0);
+    };
+    let floats: Vec<f64> = values.iter().map(|&v| v as f64).collect();
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a percentile of the stored i64 values lies between the smallest and the largest of them, so it fits i64"
+    )]
+    let bound_max = (percentile_of_sorted(&floats, RANGE_BOUND_PERCENTILE).ceil() as i64).max(min);
 
-        warn_if_outlier(column, raw_max, bound_max);
-        Ok((min, bound_max))
-    }
-
-    /// Integer counterpart of [`Self::attribute_bounds_f64`], for `facets` (`INTEGER`).
-    /// The percentile is computed in `f64` (the same interpolated method as the REAL
-    /// columns) and rounded up, so the bound never sits inside a facet count no design
-    /// actually has.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if [`Self::sorted_non_null_ints`] fails.
-    fn attribute_bounds_i64(&self, column: &str) -> Result<(i64, i64)> {
-        let values = self.sorted_non_null_ints(column)?;
-        let (Some(&min), Some(&raw_max)) = (values.first(), values.last()) else {
-            return Ok((0, 0));
-        };
-        let floats: Vec<f64> = values.iter().map(|&v| v as f64).collect();
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "a percentile of the stored i64 values lies between the smallest and the largest of them, so it fits i64"
-        )]
-        let bound_max =
-            (percentile_of_sorted(&floats, RANGE_BOUND_PERCENTILE).ceil() as i64).max(min);
-
-        warn_if_outlier(column, raw_max as f64, bound_max as f64);
-        Ok((min, bound_max))
-    }
+    warn_if_outlier(column, raw_max as f64, bound_max as f64);
+    (min, bound_max)
 }
 
 /// Linear-interpolation percentile (the same "linear" method `numpy.percentile`
@@ -212,7 +188,7 @@ fn warn_if_outlier(column: &str, raw_max: f64, bound: f64) {
     if bound > 0.0 && raw_max > bound * OUTLIER_WARNING_RATIO {
         warn!(
             "diagram_details.{column}: raw max {raw_max} is {:.0}x its p{RANGE_BOUND_PERCENTILE} \
-             range-filter bound of {bound} -- likely a data-entry error in the source catalogue, \
+             range-filter bound of {bound} -- likely a data-entry error in the source catalog, \
              not a real outlier. The row is left untouched and still matches searches while that \
              slider side is unfiltered; it just no longer sets the slider's scale.",
             raw_max / bound

@@ -442,6 +442,10 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::suboptimal_flops,
+        reason = "the depth and the sums are written as `a * b + c`, the expressions the CPU metrics evaluate"
+    )]
     fn reference(input: &ToneInput) -> ToneSpectrum {
         let sums = std::array::from_fn(|channel| {
             std::array::from_fn(|wave| {
@@ -452,8 +456,7 @@ mod tests {
                 input.paths.iter().fold(0.0, |sum, path| {
                     let depth = if input.principal {
                         input.scale
-                            * alpha[2]
-                                .mul_add(path[3], alpha[1].mul_add(path[2], alpha[0] * path[1]))
+                            * (alpha[2] * path[3] + (alpha[1] * path[2] + alpha[0] * path[1]))
                     } else {
                         let slot = if input.channels == 2 && channel == 1 {
                             2
@@ -462,7 +465,7 @@ mod tests {
                         };
                         alpha[slot] * path[1]
                     };
-                    path[0].mul_add((-depth).exp(), sum)
+                    sum + path[0] * (-depth).exp()
                 })
             })
         });
@@ -474,7 +477,7 @@ mod tests {
         for (candidate, (actual, input)) in gpu.iter().zip(inputs).enumerate() {
             let expected = reference(input);
             for (wave, (&actual, expected)) in actual.iter().zip(expected).enumerate() {
-                // Both paths preserve serial IEEE f64 FMA order. Libdevice exp and the
+                // Both paths preserve the serial plain-arithmetic f64 order. Libdevice exp and the
                 // platform exp may differ by a few ULP, amplified by up to 4096 sums;
                 // this continuous tolerance remains far below f32 tone/geometry precision.
                 let tolerance = 1e-12 + 1e-12 * expected.abs();

@@ -610,7 +610,7 @@ fn rbc_planes() -> Vec<(DVec3, f64)> {
 }
 
 /// The 103-tier "CrackOtto-Step" design (PC 05.115) from `pleochroma-cut-core`'s
-/// `optimize_cost_probe_crackotto_step.asc`, embedded via `include_str!` so the
+/// `tests/data/optimize_cost_probe_crackotto_step.asc`, embedded via `include_str!` so the
 /// workspace keeps one copy. Its tiers are meet-solved, so each block (crown,
 /// pavilion, girdle) without a `ScaleReference` gets one here, reimplemented
 /// over `pleochroma::geometry::meet_solver` so this test does not depend on
@@ -620,8 +620,9 @@ fn rbc_planes() -> Vec<(DVec3, f64)> {
 /// only caller (`timing_crackotto_step_103_tier_800x600`) is gated the same way.
 #[cfg(not(target_arch = "wasm32"))]
 fn crackotto_step_planes() -> Vec<(DVec3, f64)> {
-    const TEXT: &str =
-        include_str!("../../../pleochroma-cut-core/src/optimize_cost_probe_crackotto_step.asc");
+    const TEXT: &str = include_str!(
+        "../../../pleochroma-cut-core/tests/data/optimize_cost_probe_crackotto_step.asc"
+    );
     let schedule = pleochroma_formats::asc::parse_asc(TEXT).expect("fixture must parse");
     let mut inputs = meet_solver::meet_tier_inputs_from_asc(&schedule);
     let blocks = meet_solver::classify_blocks(&inputs);

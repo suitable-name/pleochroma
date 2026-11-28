@@ -8,13 +8,12 @@
 
 use super::{
     super::{
-        AngleChange, ObjectiveComponents, ObjectiveWeights, OptimizeCandidate, OptimizeConfig,
-        SearchHooks, apply_optimize_candidate, apply_optimize_outcome, apply_optimize_result,
-        candidate, free_tier_indices, free_tier_indices_with, optimize_design_with,
-        space::settle_relations,
+        AngleChange, ObjectiveComponents, OptimizeCandidate, OptimizeConfig, SearchHooks,
+        apply_optimize_candidate, apply_optimize_outcome, apply_optimize_result, candidate,
+        free_tier_indices, free_tier_indices_with, optimize_design_with, space::settle_relations,
     },
     anchored::{anchored_options, space_for},
-    fixtures::{imported_rbc, rbc_445},
+    fixtures::{imported_rbc, rbc_445, yield_only_weights},
 };
 use crate::{design::Design, edit::History};
 use pleochroma::{geometry::meet_solver::MeetConstraint, optics::materials::GemMaterial};
@@ -42,13 +41,7 @@ fn imported_with_follower() -> Design {
 
 fn yield_only() -> OptimizeConfig {
     OptimizeConfig {
-        weights: ObjectiveWeights {
-            windowing: 0.0,
-            extinction: 0.0,
-            tilt_brilliance: 0.0,
-            yield_weight: 1.0,
-            ..ObjectiveWeights::default()
-        },
+        weights: yield_only_weights(),
         seed: 7,
         max_evaluations: 24,
         polish_start_step_deg: None,
@@ -70,6 +63,7 @@ fn candidate_of(changes: Vec<AngleChange>) -> OptimizeCandidate {
         score: 0.0,
         yield_loss_pct: 0.0,
         tone: None,
+        look: None,
     }
 }
 

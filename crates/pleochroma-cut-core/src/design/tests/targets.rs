@@ -1,8 +1,9 @@
 //! Tests for [`crate::design::TierTarget`] resolution.
 //!
 //! `GirdleThicknessMm`, `TableWidthMm` and `DepthMm` each resolve to their requested
-//! figure on a real design. An incremental resolve re-derives a target exactly as a full
-//! solve does. The algorithm is described in `crate::design::targets`.
+//! figure on a real design, and several of them on one design hold together. An
+//! incremental resolve re-derives a target exactly as a full solve does. The algorithm is
+//! described in `crate::design::targets`.
 
 use crate::{
     design::{ConstraintTier, Design, ScheduleMeta, TierTarget},
@@ -44,7 +45,10 @@ fn girdle_mm(design: &Design) -> (Option<(f64, f64)>, f64) {
     )
     .expect("must have a real width_axis to scale from");
     let line = design.girdle_level(&solved).map(|level| {
-        let (thinnest, thickest) = level.thickness_range();
+        // The thinnest is the figure the target aims at; the upper bound of the line shows how
+        // unlevel it is.
+        let (thinnest, _) = level.thickness;
+        let (_, thickest) = level.thickness_range();
         (thinnest.max(0.0) * scale, thickest * scale)
     });
     let band = metrics
@@ -58,6 +62,7 @@ fn girdle_mm(design: &Design) -> (Option<(f64, f64)>, f64) {
 const TABLE: usize = 0;
 const GIRDLE: usize = 4;
 const PAVILION_MAIN: usize = 5;
+const LOWER_GIRDLE: usize = 6;
 
 /// [`ConstraintTier::standard_round_brilliant`] over a block preform, with a
 /// real 6.5 mm girdle diameter set -- the fixture every test below targets.
@@ -184,9 +189,10 @@ fn without_a_girdle_line_the_target_is_the_band() {
     );
 }
 
-/// `TableWidthMm` resolves to within 1% of the requested width.
+/// `TableWidthMm` resolves to within the search's own tolerance, `1e-4` of the girdle
+/// diameter (0.02 % of this table's width), of the requested width.
 #[test]
-fn table_width_mm_target_resolves_within_one_percent() {
+fn table_width_mm_target_resolves_within_the_search_tolerance() {
     let mut design = standard_round_brilliant_6_5mm_girdle();
     let id = design.tier_id_at(TABLE).expect("tier must exist");
     design
@@ -197,15 +203,17 @@ fn table_width_mm_target_resolves_within_one_percent() {
         p.table_percent.map(|pct| pct / 100.0 * width_axis)
     });
     assert!(
-        (measured - 3.5).abs() / 3.5 <= 0.01,
-        "measured table width {measured:.4} mm not within 1% of the 3.5 mm target"
+        (measured - 3.5).abs() <= target_tolerance_mm(&design),
+        "measured table width {measured:.5} mm is not within {:.5} mm of the 3.5 mm target",
+        target_tolerance_mm(&design)
     );
 }
 
 /// `DepthMm` is a fixed point: the target tier's resolved mast, converted back to mm
-/// with the same solid's own `width_axis`, reproduces the requested depth within 1%.
+/// with the same solid's own `width_axis`, reproduces the requested depth to a millionth of
+/// a millimeter, which a loop cut short could not.
 #[test]
-fn depth_mm_target_resolves_within_one_percent() {
+fn depth_mm_target_resolves_to_a_millionth_of_a_millimeter() {
     let mut design = standard_round_brilliant_6_5mm_girdle();
     let id = design.tier_id_at(PAVILION_MAIN).expect("tier must exist");
     design.tier_targets.insert(id, TierTarget::DepthMm(2.8));
@@ -224,17 +232,16 @@ fn depth_mm_target_resolves_within_one_percent() {
     .expect("must have a real width_axis to scale from");
     let measured = solved[PAVILION_MAIN].mast * scale;
     assert!(
-        (measured - 2.8).abs() / 2.8 <= 0.01,
-        "Pavilion Main's resolved mast measures {measured:.4} mm, not within 1% of the 2.8 mm \
-         depth target -- the fixed-point iteration must converge, not stop after one \
-         mast-0 bootstrap pass"
+        (measured - 2.8).abs() <= 1e-6,
+        "Pavilion Main's resolved mast measures {measured:.7} mm, not the 2.8 mm depth \
+         target -- the fixed-point iteration must converge, not stop after a pass or two"
     );
 }
 
 /// `resolve_dirty` re-derives a `TierTarget`'s mast when something its conversion depends
 /// on changes. Here that is the girdle's mast, which sets `width_axis` and so the
-/// depth-to-mast scale. A target tier looks like an ordinary `ScaleReference` anchor to
-/// `affected_tiers`, which would otherwise keep its pre-edit mast.
+/// depth-to-mast scale. The result is that of a full solve, not the pre-edit mast in
+/// `previous`.
 #[test]
 fn resolve_dirty_reresolves_a_depth_mm_target_when_the_girdle_changes() {
     let mut design = standard_round_brilliant_6_5mm_girdle();
@@ -261,4 +268,179 @@ fn resolve_dirty_reresolves_a_depth_mm_target_when_the_girdle_changes() {
         "an incremental resolve must re-derive the DepthMm target exactly like a full solve, \
          not keep serving the pre-edit mast"
     );
+}
+
+/// Authors `target` on tier `tier` the way the editor does (`parse_tier_form`, Meets kinds
+/// 3 to 5): the tier's own constraint becomes a `ScaleReference(0.0)` placeholder.
+fn author_target_as_the_editor_does(design: &mut Design, tier: usize, target: TierTarget) {
+    let id = design.tier_id_at(tier).expect("tier must exist");
+    design.tiers[tier].constraint = MeetConstraint::ScaleReference(0.0);
+    design.tier_targets.insert(id, target);
+}
+
+/// Tier `tier`'s solved mast in millimetres, through the solid's own `width_axis`: the
+/// figure a depth target states.
+fn depth_mm(design: &Design, tier: usize) -> f64 {
+    let solved = design
+        .solve()
+        .expect("design with resolved targets must solve");
+    let metrics =
+        measure_solid(&design.planes_from_solved(&solved)).expect("must measure as a solid");
+    let scale = crate::yield_metrics::mm_per_unit(
+        design
+            .girdle_diameter_mm
+            .expect("fixture sets a girdle diameter"),
+        metrics.width_axis,
+    )
+    .expect("must have a real width_axis to scale from");
+    solved[tier].mast * scale
+}
+
+/// The table's width on `design` as solved, in millimetres.
+fn table_width_mm(design: &Design) -> f64 {
+    measured_mm(design, |p, width_axis| {
+        p.table_percent.map(|pct| pct / 100.0 * width_axis)
+    })
+}
+
+/// The three targets of the millimetre-targets tutorial on one brilliant, authored as the
+/// editor authors them, all hold on the solved stone. Each moves the others: the girdle
+/// target moves the girdle tier, and with it the width every millimetre figure is
+/// converted through.
+#[test]
+fn three_targets_on_one_design_hold_together() {
+    let mut design = standard_round_brilliant_6_5mm_girdle();
+    author_target_as_the_editor_does(&mut design, PAVILION_MAIN, TierTarget::DepthMm(2.2));
+    author_target_as_the_editor_does(&mut design, TABLE, TierTarget::TableWidthMm(3.2));
+    author_target_as_the_editor_does(&mut design, GIRDLE, TierTarget::GirdleThicknessMm(0.3));
+
+    if let Err(error) = design.solve() {
+        panic!("three targets on one design must solve: {error}");
+    }
+    let tolerance = target_tolerance_mm(&design);
+    let depth = depth_mm(&design, PAVILION_MAIN);
+    assert!(
+        (depth - 2.2).abs() <= 1e-6,
+        "Pavilion Main sits at {depth:.7} mm, not the 2.2 mm target"
+    );
+    let table = table_width_mm(&design);
+    assert!(
+        (table - 3.2).abs() <= tolerance,
+        "the table is {table:.5} mm wide, not the 3.2 mm target"
+    );
+    let (line, _) = girdle_mm(&design);
+    let (thinnest, _) = line.expect("the brilliant has a girdle line");
+    assert!(
+        (thinnest - 0.3).abs() <= tolerance,
+        "the girdle line is {thinnest:.5} mm thick, not the 0.3 mm target"
+    );
+}
+
+/// A table-width and a girdle-thickness target hold together whichever of the two tiers is
+/// stored first: template order (table first) and cutting order (girdle first).
+#[test]
+fn table_and_girdle_targets_hold_in_either_tier_order() {
+    for cutting_order in [false, true] {
+        let mut tiers = ConstraintTier::standard_round_brilliant();
+        if cutting_order {
+            tiers.reverse();
+        }
+        let position = |name: &str| {
+            tiers
+                .iter()
+                .position(|tier| tier.name == name)
+                .expect("the brilliant has this tier")
+        };
+        let (table_tier, girdle_tier) = (position("Table"), position("Girdle"));
+        let mut design = Design::new(
+            PreformSpec::block(2.0, 1.0, 2.0),
+            ScheduleMeta::standard_round_brilliant(),
+            tiers,
+        );
+        design.girdle_diameter_mm = Some(6.5);
+        for (tier, target) in [
+            (table_tier, TierTarget::TableWidthMm(3.2)),
+            (girdle_tier, TierTarget::GirdleThicknessMm(0.3)),
+        ] {
+            let id = design.tier_id_at(tier).expect("tier must exist");
+            design.tier_targets.insert(id, target);
+        }
+
+        if let Err(error) = design.solve() {
+            panic!("cutting order {cutting_order}: both targets must solve: {error}");
+        }
+        let tolerance = target_tolerance_mm(&design);
+        let table = table_width_mm(&design);
+        assert!(
+            (table - 3.2).abs() <= tolerance,
+            "cutting order {cutting_order}: the table is {table:.5} mm wide, not 3.2 mm"
+        );
+        let (line, _) = girdle_mm(&design);
+        let (thinnest, _) = line.expect("the brilliant has a girdle line");
+        assert!(
+            (thinnest - 0.3).abs() <= tolerance,
+            "cutting order {cutting_order}: the girdle line is {thinnest:.5} mm, not 0.3 mm"
+        );
+    }
+}
+
+/// A depth target resolves on a design that has no girdle tier at all: the stone's width is
+/// then the preform's, and the fixed point still has to settle on the target.
+#[test]
+fn a_depth_target_on_a_design_without_a_girdle_resolves() {
+    const MAINS: [f64; 8] = [0.0, 12.0, 24.0, 36.0, 48.0, 60.0, 72.0, 84.0];
+    let pinned = |name: &str, angle_deg: f64, indices: &[f64], mast: f64| ConstraintTier {
+        angle_deg,
+        name: name.to_string(),
+        indices: indices.to_vec(),
+        constraint: MeetConstraint::ScaleReference(mast),
+        imported_meet: None,
+        original_notes: None,
+        detached: Vec::new(),
+    };
+    let mut design = Design::new(
+        PreformSpec::block(2.0, 1.0, 2.0),
+        ScheduleMeta {
+            gear_teeth: 96,
+            ..ScheduleMeta::default()
+        },
+        vec![
+            pinned("Table", 0.0, &[], 0.32),
+            pinned("Crown Main", 34.5, &MAINS, 0.59),
+            pinned("Pavilion Main", -41.0, &MAINS, 0.67),
+        ],
+    );
+    design.girdle_diameter_mm = Some(6.5);
+    author_target_as_the_editor_does(&mut design, 2, TierTarget::DepthMm(2.2));
+
+    if let Err(error) = design.solve() {
+        panic!("a depth target without a girdle must solve: {error}");
+    }
+    let measured = depth_mm(&design, 2);
+    assert!(
+        (measured - 2.2).abs() <= 1e-6,
+        "Pavilion Main sits at {measured:.7} mm, not the 2.2 mm target"
+    );
+}
+
+/// Two depth targets hold together. Authored as the editor authors them, both tiers start
+/// as planes through the stone's centre, and neither answer is right until the other is.
+#[test]
+fn two_depth_targets_hold_together() {
+    let targets = [(PAVILION_MAIN, 2.2), (LOWER_GIRDLE, 2.25)];
+    let mut design = standard_round_brilliant_6_5mm_girdle();
+    for (tier, depth) in targets {
+        author_target_as_the_editor_does(&mut design, tier, TierTarget::DepthMm(depth));
+    }
+
+    if let Err(error) = design.solve() {
+        panic!("two depth targets on one design must solve: {error}");
+    }
+    for (tier, depth) in targets {
+        let measured = depth_mm(&design, tier);
+        assert!(
+            (measured - depth).abs() <= 1e-6,
+            "tier {tier} sits at {measured:.7} mm, not the {depth} mm target"
+        );
+    }
 }

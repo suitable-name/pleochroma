@@ -1,10 +1,10 @@
 //! The census as text: the CSV or JSON body and the percentile summary.
 //!
-//! The CSV is one comment line (`# census_version = 2`), the header, the rows and, after them,
+//! The CSV is one comment line (`# census_version = 9`), the header, the rows and, after them,
 //! the summary as `#` comment lines, so a reader that skips `#` lines sees a plain table.
 
 use super::{
-    percentiles::{SPREAD_TOLERANCE, Summary, Table},
+    percentiles::{LookTable, SPREAD_TOLERANCE, Summary, Table},
     rows::{CENSUS_VERSION, COLUMNS, Row, TIMING_COLUMNS, csv_header},
 };
 use crate::format::{Align, fixed, fixed_or_na, json_optional, json_text, table};
@@ -81,6 +81,7 @@ pub(super) fn summary_text(summary: &Summary) -> String {
             &rows,
         ));
     }
+    look_text(summary, &mut text);
     let branch = &summary.branch;
     if branch.reaching > 0 {
         let counts: Vec<String> = branch
@@ -106,6 +107,95 @@ pub(super) fn summary_text(summary: &Summary) -> String {
         );
     }
     text
+}
+
+/// Adds the look tables of `summary` to `text`: one line for each mode, then the proportions
+/// past the keep-look bounds of Optimize.
+fn look_text(summary: &Summary, text: &mut String) {
+    if summary.look.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        text,
+        "\nLook of the result against the design it started from, by the guard of Optimize's \
+         Keep the Design's Look (each facet row's share of its zone within a fifth, rows in \
+         order of steepness; ratio = the largest share change over its allowance, 1 is the \
+         limit; nearest-rank percentiles of the rows whose status is valid):"
+    );
+    let rows: Vec<Vec<String>> = summary
+        .look
+        .iter()
+        .map(|t| {
+            vec![
+                t.mode.to_string(),
+                t.n.to_string(),
+                t.kept.to_string(),
+                t.share_over.to_string(),
+                t.order_swapped.to_string(),
+                fixed_or_na(t.p50, TABLE_DECIMALS),
+                fixed_or_na(t.p90, TABLE_DECIMALS),
+                fixed_or_na(t.p95, TABLE_DECIMALS),
+                fixed_or_na(t.p100, TABLE_DECIMALS),
+            ]
+        })
+        .collect();
+    text.push_str(&table(
+        &[
+            "mode",
+            "n",
+            "kept",
+            "share_over",
+            "order_swapped",
+            "ratio_p50",
+            "ratio_p90",
+            "ratio_p95",
+            "ratio_p100",
+        ],
+        &[
+            Align::Left,
+            Align::Right,
+            Align::Right,
+            Align::Right,
+            Align::Right,
+            Align::Right,
+            Align::Right,
+            Align::Right,
+            Align::Right,
+        ],
+        &rows,
+    ));
+    for t in &summary.look {
+        if t.shape_over.is_empty() {
+            continue;
+        }
+        let counts: Vec<String> = t
+            .shape_over
+            .iter()
+            .map(|(name, count)| format!("{name}={count}"))
+            .collect();
+        let _ = writeln!(
+            text,
+            "{} rows with a proportion past the keep-look bounds of Optimize, by the one \
+             furthest past: {}",
+            t.mode,
+            counts.join(" ")
+        );
+    }
+}
+
+fn look_json(t: &LookTable) -> Value {
+    json!({
+        "mode": t.mode,
+        "n": t.n,
+        "kept": t.kept,
+        "share_over": t.share_over,
+        "order_swapped": t.order_swapped,
+        "ratio_p50": json_optional(t.p50, 6),
+        "ratio_p90": json_optional(t.p90, 6),
+        "ratio_p95": json_optional(t.p95, 6),
+        "ratio_p100": json_optional(t.p100, 6),
+        "shape_over": t.shape_over,
+    })
 }
 
 /// The CSV: header comment, header, rows, summary comments.
@@ -153,6 +243,7 @@ pub(super) fn json(rows: &[Row], timings: bool, summary: &Summary) -> String {
             "designs": summary.designs,
             "statuses": summary.statuses,
             "tables": summary.tables.iter().map(table_json).collect::<Vec<_>>(),
+            "look": summary.look.iter().map(look_json).collect::<Vec<_>>(),
             "branch": {
                 "reaching": branch.reaching,
                 "counts": branch.counts,

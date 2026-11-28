@@ -3,7 +3,7 @@
 //!
 //! # Use
 //!
-//! ```ignore
+//! ```text
 //! let pool = WorkerPool::new()?;                  // N render Workers + 1 solve Worker
 //! pool.render().on_progress(|acc| { /* tonemap acc.sum() / acc.sample_count() */ });
 //! pool.render().on_error(|message| { /* status strip */ });

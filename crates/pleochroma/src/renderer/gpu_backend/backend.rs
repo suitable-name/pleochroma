@@ -4,8 +4,8 @@
 
 use std::{
     sync::{
-        Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        Mutex, MutexGuard, PoisonError, TryLockError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Instant,
 };
@@ -42,6 +42,31 @@ mod warmup;
 use batch_output::BatchOutput;
 pub use resident::GpuResidentRun;
 
+/// Decline reason: the picture has more concave tools than the GPU holds.
+const DECLINE_TOO_MANY_TOOLS: &str = "The stone has more concave tools than the GPU holds";
+/// Decline reason: the device was lost and has not been re-acquired.
+const DECLINE_DEVICE_LOST: &str = "The GPU device was lost";
+/// Decline reason: no adapter was acquired.
+const DECLINE_NO_ADAPTER: &str = "No GPU adapter is in use";
+/// Decline reason: the device rejected this request; the device stays in use.
+const DECLINE_REJECTED: &str = "The GPU rejected this request";
+/// Decline reason: a batch is not run on a backend with work limits.
+const DECLINE_BATCH_WITH_LIMITS: &str = "A batch is not run on a GPU backend with work limits";
+/// Decline reason: the request is malformed for the GPU (sizes, planes, samples).
+const DECLINE_INVALID: &str = "The request is not valid for the GPU";
+/// Decline reason: the scene is outside what the GPU kernels trace.
+const DECLINE_UNSUPPORTED: &str = "The scene is not supported by the GPU kernels";
+
+/// The fixed reason a `GpuFrameError` stands for.
+const fn error_reason(error: &GpuFrameError) -> &'static str {
+    match error {
+        GpuFrameError::DeviceLost(_) => DECLINE_DEVICE_LOST,
+        GpuFrameError::Declined(_) => DECLINE_REJECTED,
+        GpuFrameError::InvalidRequest(_) => DECLINE_INVALID,
+        _ => DECLINE_UNSUPPORTED,
+    }
+}
+
 /// The most scratch buffers [`GpuBackend`] keeps between requests. Each is as large as
 /// the biggest frame it served (12 bytes a pixel), so the pool is kept small; requests
 /// beyond it allocate their own and drop it afterwards.
@@ -72,11 +97,25 @@ pub struct GpuBackend {
     /// recovery. Read by [`Self::last_lost_reason`]. A `Mutex` because the payload is a
     /// `String`; it is only touched on the loss path.
     last_lost_reason: Mutex<Option<String>>,
+    /// Why the most recent request was declined, when the backend knows: set wherever it declines
+    /// with a fixed reason, cleared when a request is admitted or finishes. Read by
+    /// [`Self::last_decline_reason`]. With concurrent requests it is the last writer's.
+    last_decline: Mutex<Option<&'static str>>,
     /// The current renderer's adapter label, kept outside the `renderer` mutex so
     /// [`Self::adapter_label`] never waits for a render (a first-time shader compile holds that
     /// mutex for minutes, and status pages ask for the label every second). Set at acquisition
     /// and by [`Self::reacquire`].
     label: Mutex<Option<String>>,
+    /// Whether the current renderer can preserve the stone shadow and trace the tray reflection,
+    /// as last read from it. Kept outside the `renderer` mutex like `label`, so a capability
+    /// question never waits for a render and still has an answer while the device is lost.
+    tray_support: AtomicBool,
+    /// Whether the current renderer's device keeps compiled pipelines between runs, as last read
+    /// from it (see `tray_support`).
+    pipelines_persist: AtomicBool,
+    /// The largest slab, in bytes, the current renderer's device can bind, as last read from it
+    /// (see `tray_support`); `0` before any renderer was read.
+    slab_limit: AtomicU64,
     /// Cool-down and attempt budget for [`Self::try_recover`]; see [`RecoveryPolicy`].
     /// `pub(super)` so tests can age a loss without sleeping.
     pub(super) recovery: Mutex<RecoveryPolicy>,
@@ -94,17 +133,33 @@ pub struct GpuBackend {
     pub(super) fail_on_turn: std::sync::atomic::AtomicUsize,
 }
 
+/// The claim on a re-acquisition attempt ([`GpuBackend::try_recover`]); dropping it releases the
+/// claim.
+struct RecoveryClaim<'a>(&'a AtomicBool);
+
+impl Drop for RecoveryClaim<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 impl GpuBackend {
     /// Whether the current renderer can preserve the stone shadow on an ordinary production pass.
+    ///
+    /// Never waits for a render: while the renderer is busy, and while the device is lost, the
+    /// answer is the one last read from it. `false` without a renderer ([`Self::disabled`]).
     #[must_use]
     pub fn supports_tray_shadow(&self) -> bool {
-        if self.is_lost() {
+        let Some(mutex) = &self.renderer else {
             return false;
+        };
+        if !self.is_lost()
+            && let Some(renderer) = self.peek_renderer(mutex)
+        {
+            self.tray_support
+                .store(renderer.supports_tray_shadow(), Ordering::Relaxed);
         }
-        self.renderer
-            .as_ref()
-            .and_then(|renderer| renderer.lock().ok())
-            .is_some_and(|renderer| renderer.supports_tray_shadow())
+        self.tray_support.load(Ordering::Relaxed)
     }
 
     /// Whether the current renderer can trace the Tray Reflection on an ordinary production pass.
@@ -135,13 +190,28 @@ impl GpuBackend {
             turnstile: Turnstile::new(),
             lost: AtomicBool::new(false),
             last_lost_reason: Mutex::new(None),
+            last_decline: Mutex::new(None),
             label: Mutex::new(None),
+            tray_support: AtomicBool::new(false),
+            pipelines_persist: AtomicBool::new(false),
+            slab_limit: AtomicU64::new(0),
             recovery: Mutex::new(RecoveryPolicy::new()),
             recovering: AtomicBool::new(false),
             scratch_pool: Mutex::new(Vec::new()),
             #[cfg(test)]
             fail_on_turn: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// A backend over a freshly acquired `renderer`, its label and capabilities remembered.
+    pub(super) fn from_renderer(renderer: GpuFrameRenderer) -> Self {
+        let backend = Self::with_renderer(Some(Mutex::new(renderer)));
+        if let Some(mutex) = &backend.renderer
+            && let Ok(guard) = mutex.lock()
+        {
+            backend.remember_renderer(&guard);
+        }
+        backend
     }
 
     /// Whether the GPU device was lost and not yet recovered. Set by a
@@ -163,6 +233,41 @@ impl GpuBackend {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Why the most recent request was declined, for a caller that tells the user why the CPU
+    /// ran: a fixed text for a decline the backend knows the reason of (work limits, too many
+    /// tools, a lost or missing device, a request the device rejected). `None` after a request
+    /// was admitted or finished, and before any decline. With concurrent requests it is the
+    /// last writer's. Declines at other places set no reason.
+    #[must_use]
+    pub fn last_decline_reason(&self) -> Option<&'static str> {
+        *self
+            .last_decline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records `reason` as the latest decline reason.
+    pub(super) fn record_decline(&self, reason: &'static str) {
+        *self
+            .last_decline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(reason);
+    }
+
+    /// Forgets the latest decline reason: a request was admitted or finished.
+    pub(super) fn clear_decline(&self) {
+        *self
+            .last_decline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Records `reason` and logs nothing; the answer for a decline whose reason is known.
+    fn declined(&self, reason: &'static str) -> GpuAccumulate {
+        self.record_decline(reason);
+        GpuAccumulate::Declined
     }
 
     /// This backend's adapter label, if an adapter was acquired.
@@ -188,20 +293,36 @@ impl GpuBackend {
         label.clone()
     }
 
-    /// Remembers the current renderer's adapter label for [`Self::adapter_label`].
-    pub(super) fn remember_label(&self, label: String) {
-        *self.label.lock().unwrap_or_else(PoisonError::into_inner) = Some(label);
+    /// Remembers the current renderer's adapter label and capabilities for
+    /// [`Self::adapter_label`], [`Self::supports_tray_shadow`] and [`Self::persists_pipelines`].
+    pub(super) fn remember_renderer(&self, renderer: &GpuFrameRenderer) {
+        *self.label.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(renderer.adapter_label().to_owned());
+        self.tray_support
+            .store(renderer.supports_tray_shadow(), Ordering::Relaxed);
+        #[cfg(not(target_arch = "wasm32"))]
+        let persists = renderer.persists_pipelines();
+        // The browser keeps no pipelines between page loads.
+        #[cfg(target_arch = "wasm32")]
+        let persists = false;
+        self.pipelines_persist.store(persists, Ordering::Relaxed);
+        self.slab_limit
+            .store(renderer.storage_binding_limit(), Ordering::Relaxed);
     }
 
     /// Selects the kernel used for every later chunk; see [`GpuPipelineKind`]. A no-op
     /// without a renderer (see [`Self::disabled`]). The choice carries over to a renderer
     /// re-acquired after a device loss.
+    ///
+    /// Waits for a render in progress. A poisoned mutex is not an error here: only the kind is
+    /// set, and [`Self::reacquire`] reads it back from that renderer to give it to its
+    /// replacement.
     pub fn set_pipeline_kind(&self, kind: GpuPipelineKind) {
         if let Some(mutex) = &self.renderer {
-            mutex
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .set_pipeline_kind(kind);
+            let mut renderer = mutex.lock().unwrap_or_else(PoisonError::into_inner);
+            renderer.set_pipeline_kind(kind);
+            self.tray_support
+                .store(renderer.supports_tray_shadow(), Ordering::Relaxed);
         }
     }
 
@@ -328,18 +449,24 @@ impl GpuBackend {
         accum: &mut [Vec3],
         cancel: &AtomicBool,
     ) -> GpuAccumulate {
+        // Checked here, before any turn: a panic inside a turn would poison the shared renderer.
+        assert_eq!(
+            accum.len(),
+            scene.width as usize * scene.height as usize,
+            "accumulation buffer must have one entry per pixel"
+        );
         if tools.len() > GPU_MAX_TOOL_PRIMITIVES {
             tracing::debug!(tools = tools.len(), "GPU declined: too many concave tools");
-            return GpuAccumulate::Declined;
+            return self.declined(DECLINE_TOO_MANY_TOOLS);
         }
         if !self.work_admits(scene, spp) {
             return GpuAccumulate::Declined;
         }
         if self.lost.load(Ordering::Acquire) && !self.try_recover() {
-            return GpuAccumulate::Declined;
+            return self.declined(DECLINE_DEVICE_LOST);
         }
         let Some(mutex) = &self.renderer else {
-            return GpuAccumulate::Declined;
+            return self.declined(DECLINE_NO_ADAPTER);
         };
         let gpu_scene = crate::renderer::gpu::GpuFrameScene {
             camera: scene.camera,
@@ -415,22 +542,14 @@ impl GpuBackend {
             // `Err(DeviceLost)` arm below sets `self.lost`). Checked before `mutex.lock()`,
             // so this waiter declines instead of submitting into a lost renderer.
             if self.lost.load(Ordering::Acquire) {
-                return GpuAccumulate::Declined;
+                return self.declined(DECLINE_DEVICE_LOST);
             }
 
             // A poisoned mutex is never recovered with `PoisonError::into_inner`: the
             // renderer's state after a panic is unknown. It is treated as `DeviceLost`
             // instead: decline until `try_recover` replaces the renderer.
-            let mut renderer = match mutex.lock() {
-                Ok(guard) => guard,
-                Err(_poisoned) => {
-                    tracing::warn!(
-                        "GPU renderer mutex poisoned (a previous turn panicked), disabling the \
-                         GPU backend until a fresh device is acquired"
-                    );
-                    self.mark_lost("GPU renderer mutex poisoned (a previous turn panicked)".into());
-                    return GpuAccumulate::Declined;
-                }
+            let Some(mut renderer) = self.lock_renderer(mutex) else {
+                return self.declined(DECLINE_DEVICE_LOST);
             };
             wait_mark.lap_turn(TurnSlot::TurnstileWait);
             if let Some(limits) = self.configured_limits() {
@@ -447,8 +566,14 @@ impl GpuBackend {
             };
 
             match outcome {
-                Ok(ChunkTurnOutcome::Done) => return GpuAccumulate::Done,
-                Ok(ChunkTurnOutcome::Cancelled) => return GpuAccumulate::Cancelled,
+                Ok(ChunkTurnOutcome::Done) => {
+                    self.clear_decline();
+                    return GpuAccumulate::Done;
+                }
+                Ok(ChunkTurnOutcome::Cancelled) => {
+                    self.clear_decline();
+                    return GpuAccumulate::Cancelled;
+                }
                 // This turn's chunk budget is spent but pixels remain. `_turn` drops at the
                 // bottom of this loop body, so the next waiter in FIFO order (this request
                 // included, at the back) takes the next admission.
@@ -460,14 +585,23 @@ impl GpuBackend {
                          tracer"
                     );
                     self.mark_lost(why);
-                    return GpuAccumulate::Declined;
+                    return self.declined(DECLINE_DEVICE_LOST);
+                }
+                // A validation or out-of-memory error rejects this request only: the device
+                // and the renderer stay in use, so no loss is recorded.
+                Err(GpuFrameError::Declined(why)) => {
+                    tracing::warn!(
+                        "GPU rejected this request ({why}), using the CPU tracer for it; the \
+                         GPU stays in use"
+                    );
+                    return self.declined(DECLINE_REJECTED);
                 }
                 Err(e) => {
                     // Not worth `warn`: an unsupported material or environment is a
                     // documented limit of the megakernel, not a malfunction, and the CPU
                     // path produces the image either way.
                     tracing::debug!("GPU declined this dispatch, using CPU tracer: {e}");
-                    return GpuAccumulate::Declined;
+                    return self.declined(error_reason(&e));
                 }
             }
         }
@@ -590,19 +724,45 @@ impl GpuBackend {
         mutex: &'m Mutex<GpuFrameRenderer>,
     ) -> Option<MutexGuard<'m, GpuFrameRenderer>> {
         let Ok(guard) = mutex.lock() else {
-            tracing::warn!(
-                "GPU renderer mutex poisoned (a previous turn panicked), disabling the GPU \
-                 backend until a fresh device is acquired"
-            );
-            self.mark_lost("GPU renderer mutex poisoned (a previous turn panicked)".into());
+            self.mark_poisoned();
             return None;
         };
         Some(guard)
     }
 
+    /// Locks the renderer for a question that must not wait for a render (a first-time shader
+    /// compile holds the mutex for minutes): `None` while a render holds it. A poisoned mutex
+    /// marks the backend lost like [`Self::lock_renderer`] does, once.
+    fn peek_renderer<'m>(
+        &self,
+        mutex: &'m Mutex<GpuFrameRenderer>,
+    ) -> Option<MutexGuard<'m, GpuFrameRenderer>> {
+        match mutex.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(TryLockError::WouldBlock) => None,
+            Err(TryLockError::Poisoned(_)) => {
+                if !self.lost.load(Ordering::Acquire) {
+                    self.mark_poisoned();
+                }
+                None
+            }
+        }
+    }
+
+    /// Records that the renderer mutex was found poisoned: a turn panicked, so the renderer's
+    /// state is unknown and the backend is lost until [`Self::try_recover`] replaces it.
+    fn mark_poisoned(&self) {
+        tracing::warn!(
+            "GPU renderer mutex poisoned (a previous turn panicked), disabling the GPU backend \
+             until a fresh device is acquired"
+        );
+        self.mark_lost("GPU renderer mutex poisoned (a previous turn panicked)".into());
+    }
+
     /// Logs a batch step's failure like `run_turns` does: a lost device marks the backend
     /// lost, anything else is an ordinary decline.
     fn note_error(&self, error: GpuFrameError) {
+        self.record_decline(error_reason(&error));
         match error {
             GpuFrameError::DeviceLost(why) => {
                 tracing::warn!(
@@ -611,6 +771,12 @@ impl GpuBackend {
                      tracer"
                 );
                 self.mark_lost(why);
+            }
+            GpuFrameError::Declined(why) => {
+                tracing::warn!(
+                    "GPU rejected this batch ({why}), using the CPU tracer for it; the GPU \
+                     stays in use"
+                );
             }
             other => {
                 tracing::debug!("GPU declined this batch, using CPU tracer: {other}");
@@ -658,9 +824,17 @@ impl GpuBackend {
         if self.recovering.swap(true, Ordering::AcqRel) {
             return false;
         }
-        let recovered = self.reacquire(slot);
-        self.recovering.store(false, Ordering::Release);
-        recovered
+        // Clears the claim however `reacquire` ends, a panic of a shader back end included.
+        let _claim = RecoveryClaim(&self.recovering);
+        // The first check and the claim are two steps: another thread may have recovered or
+        // started an attempt in between, which restarts the cool-down.
+        if !self.lost.load(Ordering::Acquire) {
+            return true;
+        }
+        if !self.policy().may_attempt(Instant::now()) {
+            return false;
+        }
+        self.reacquire(slot)
     }
 
     /// Acquires a fresh renderer and swaps it into `slot`. The slow part (adapter,
@@ -689,7 +863,7 @@ impl GpuBackend {
         let _turn = self.turnstile.wait_for_turn(ticket);
         let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
         fresh.set_pipeline_kind(guard.pipeline_kind());
-        self.remember_label(fresh.adapter_label().to_owned());
+        self.remember_renderer(&fresh);
         *guard = fresh;
         drop(guard);
         slot.clear_poison();

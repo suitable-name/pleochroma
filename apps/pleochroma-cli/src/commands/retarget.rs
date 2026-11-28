@@ -1,8 +1,9 @@
 //! `retarget`: new facet angles for a different material, with the editor's engine and gate.
 //!
 //! This is the Retarget dialog without the window. `--mode shift` (the default) moves the
-//! crown and pavilion angles by the critical-angle shift (`build_plan`), re-anchors every
-//! pinned facet about its girdle corners and refits the table and culet heights
+//! pavilion only as far as safety asks and the crown with it (`build_shift_plan`: a part of the
+//! change of the critical angle, none of it when the critical angle gets smaller), re-anchors
+//! every pinned facet about its girdle corners and refits the table and culet heights
 //! (`check_retarget`), and judges the result with the validity gate. `--mode optimize` starts
 //! from that result and searches every crown and pavilion angle inside `--range` degrees
 //! (`run_search`), each result going through the same gate. The angles, the re-anchored masts
@@ -40,7 +41,7 @@ use pleochroma_cut_core::{Design, Edit, History, MaterialSelection, ObjectivePre
 use pleochroma_editor::{
     EditorSession,
     retarget::{
-        RetargetPlan, apply_with_anchors, build_plan,
+        RetargetPlan, apply_with_anchors, build_shift_plan,
         check::{CheckInputs, GirdleAllowance, check_retarget},
         metrics::RetargetMetrics,
         search::{SearchInputs, SearchSettings, run_search},
@@ -57,6 +58,12 @@ struct SearchFacts {
     budget: usize,
     seed: u64,
     keep_look: bool,
+    /// No valid option kept the look, so the search ran again without the look gate.
+    look_fallback: bool,
+    /// The options come from a second start, the largest part of the Shift change that keeps
+    /// the look: the stone the search started from changes it and no stone that keeps it was
+    /// found from there.
+    look_start: bool,
     evaluations: usize,
     free_tiers: usize,
     options: usize,
@@ -154,6 +161,8 @@ fn search_decision(
         budget: settings.evaluations,
         seed: settings.seed,
         keep_look: settings.keep_look,
+        look_fallback: report.look_fallback,
+        look_start: report.look_start,
         evaluations: report.evaluations,
         free_tiers: report.free_tiers,
         options: report.candidates.len(),
@@ -173,6 +182,13 @@ fn search_decision(
                 notes,
             }
         }
+        // The Shift changes no angle and the search found nothing better: the design keeps its
+        // angles and takes the new material, as the Shift alone has it.
+        None if report.shift_changes_nothing() => Decision {
+            search: Some(facts),
+            notes,
+            ..shift_decision(design, plan, current, args)
+        },
         None => Decision {
             change: Err(gate(&report.shift_validity)
                 .err()
@@ -226,7 +242,7 @@ fn execute(loaded: &Loaded, catalogue: &Catalogue, args: &RetargetArgs) -> Comma
     let design = &loaded.design;
     let target = resolve_scoring(design, catalogue, Some(&args.target))?;
     analyze(design).require_stone(design)?;
-    let plan = build_plan(design, &target.resolved, args.crown, catalogue.custom());
+    let plan = build_shift_plan(design, &target.resolved, args.crown, catalogue.custom());
     if plan.is_empty() {
         return Err(CliError::design(
             "none of the facet angles can move: every crown and pavilion tier is flat or follows \
@@ -336,10 +352,19 @@ mod tests {
         Loaded::in_memory(testing::brilliant_at_172(), "brilliant.psdd")
     }
 
+    /// The quartz case, where the Shift moves the 1.72 brilliant: the critical angle rises by
+    /// 4.8 degrees and the pavilion main (40.75 degrees, 5.2 over its own critical angle) has to
+    /// steepen by 1.6 to stay 2 degrees over the new one. The census of 2026-11-26 has this
+    /// stone valid at a quarter and at half of the whole change, on either side of that.
+    fn quartz() -> MaterialArg {
+        MaterialArg::Named("Quartz".to_string())
+    }
+
     fn validity(status: ValidityStatus, reasons: Vec<InvalidReason>) -> RetargetValidity {
         RetargetValidity {
             status,
             reasons,
+            look: None,
             warnings: vec!["a warning".to_string()],
             figures: ValidityFigures::default(),
             strategy: pleochroma_editor::retarget::validity::RetargetStrategy::AnglesOnly,
@@ -369,15 +394,12 @@ mod tests {
         );
     }
 
+    /// A smaller critical angle asks nothing of the pavilion: the Shift changes the material and
+    /// no angle, and says so.
     #[test]
-    fn a_sapphire_retarget_is_valid_and_applied() {
-        let source = loaded();
-        let baseline = pleochroma_cut_core::meet_preservation::MeetPreservationBaseline::capture(
-            &source.design,
-        )
-        .expect("the original meets are trustworthy");
+    fn a_retarget_to_a_higher_index_changes_the_material_and_no_angle() {
         let outcome = execute(
-            &source,
+            &loaded(),
             &Catalogue::default(),
             &args(
                 MaterialArg::Ri(1.7681),
@@ -393,22 +415,61 @@ mod tests {
             outcome.stdout
         );
         assert!(
-            outcome.stdout.contains("Changed tiers ("),
+            outcome.stdout.contains("Changed tiers (0)"),
+            "{}",
+            outcome.stdout
+        );
+        assert!(
+            outcome.stdout.contains("No angle has to move"),
             "{}",
             outcome.stdout
         );
         let saved = testing::file_text(&outcome, "sapphire.psdd").expect("saved");
         let again = from_bytes("sapphire.psdd", saved.as_bytes()).expect("opens");
+        assert_eq!(
+            again.design.material.refractive_index_override,
+            Some(1.7681)
+        );
+        assert_eq!(
+            testing::shape(&again.design),
+            testing::shape(&testing::brilliant_at_172()),
+            "no angle moved"
+        );
+    }
+
+    #[test]
+    fn a_quartz_retarget_is_valid_and_applied() {
+        let source = loaded();
+        let baseline = pleochroma_cut_core::meet_preservation::MeetPreservationBaseline::capture(
+            &source.design,
+        )
+        .expect("the original meets are trustworthy");
+        let outcome = execute(
+            &source,
+            &Catalogue::default(),
+            &args(quartz(), CrownShift::default(), Some("quartz.psdd")),
+        )
+        .expect("retargets");
+        assert_eq!(outcome.exit, EXIT_OK, "{}", outcome.stdout);
+        assert!(
+            outcome.stdout.contains("Verdict:   Valid"),
+            "{}",
+            outcome.stdout
+        );
+        assert!(
+            outcome.stdout.contains("Changed tiers ("),
+            "{}",
+            outcome.stdout
+        );
+        let saved = testing::file_text(&outcome, "quartz.psdd").expect("saved");
+        let again = from_bytes("quartz.psdd", saved.as_bytes()).expect("opens");
         baseline
             .validate(
                 &again.design,
                 pleochroma_cut_core::meet_preservation::PreservationPolicy::RETARGET,
             )
             .expect("saved retarget preserves every original meet and facet");
-        assert_eq!(
-            again.design.material.refractive_index_override,
-            Some(1.7681)
-        );
+        assert_eq!(again.design.material.name.as_deref(), Some("Quartz"));
         assert_ne!(
             testing::shape(&again.design),
             testing::shape(&testing::brilliant_at_172()),
@@ -496,10 +557,11 @@ mod tests {
         // The default crown policy follows the pavilion's stretch; a valid result quotes the
         // stone's depth in the verdict line. A refusal is tolerated exactly as in the test
         // above: the gate and the exit code must agree.
+        // Quartz, where the Shift moves the pavilion: a stretch of 1 would say nothing.
         let outcome = execute(
             &loaded(),
             &Catalogue::default(),
-            &args(MaterialArg::Ri(1.7681), CrownShift::default(), None),
+            &args(quartz(), CrownShift::default(), None),
         )
         .expect("an outcome, not an error");
         let refused = outcome.exit == EXIT_DESIGN;
@@ -527,7 +589,7 @@ mod tests {
 
     #[test]
     fn the_json_report_carries_the_verdict_and_the_changes() {
-        let mut wanted = args(MaterialArg::Ri(1.7681), SAPPHIRE_CROWN, None);
+        let mut wanted = args(quartz(), CrownShift::default(), None);
         wanted.json = true;
         let outcome = execute(&loaded(), &Catalogue::default(), &wanted).expect("retargets");
         let value: Value = serde_json::from_str(&outcome.stdout).expect("valid JSON");

@@ -1,5 +1,5 @@
-//! Temporary runner that replays `meet_solver` unit-test scenarios as PASS/FAIL checks,
-//! without the test harness.
+//! Runner that replays `meet_solver` unit-test scenarios as PASS/FAIL checks, without the test
+//! harness.
 //!
 //! Run: `cargo run --profile probe -p pleochroma --example meet_selftest`
 
@@ -178,7 +178,9 @@ fn main() {
         // Solved tiers B and C land near the design's true masts. The 20 % bound is a
         // smoke check, not a corpus gate.
         let errs: Vec<f64> = (3..5)
-            .map(|i| (a[i].mast - schedule.tiers[i].mast.abs()).abs() / schedule.tiers[i].mast)
+            .map(|i| {
+                (a[i].mast - schedule.tiers[i].mast.abs()).abs() / schedule.tiers[i].mast.abs()
+            })
             .collect();
         all_ok &= check(
             "Trichecker meet-derived tiers plausible (<20%)",

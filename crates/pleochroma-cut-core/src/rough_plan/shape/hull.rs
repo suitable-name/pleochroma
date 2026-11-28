@@ -13,16 +13,27 @@
 //! A base is a plain number, so the registry cannot tell which ids are still held (an undo
 //! step, a saved plan or a job in flight may name one). It therefore never drops an id:
 //!
-//! - A hull registered by import or load (a root) stays, one per distinct file read.
+//! - A hull registered by import or load (a root) stays: one per distinct file read.
 //! - A scaled copy (for example each weight tried by Fit to weight) is stored as a recipe:
 //!   the root's id and the total factor. It is built again from the root when asked for and
 //!   no one holds a built one. Only the [`BUILT_SCALED_CAP`] most recently built copies are
 //!   kept, which bounds the memory of repeated fitting on a large scan while every id stays
 //!   valid. A cap on the shapes themselves would break an undo step that names an evicted id.
+//! - A mesh rough that an edit of its inclusions made (an add or a remove that leaves at
+//!   least one inclusion) is stored as a recipe too, because an undo step may still name the
+//!   one before it: the outline (a few planes and corners), the rough's own mesh without
+//!   inclusions, ONE copy shared by every edit of that rough (and by the import root when its
+//!   mesh has no inclusions), and the inclusion bodies as they are held. An edit therefore
+//!   costs its bodies and a recipe, and at most [`BUILT_EDITED_CAP`] built combined meshes are
+//!   alive at any time, whatever the number of edits. The combined mesh is built again from
+//!   the recipe when an evicted id is asked for. The cap is a list of its own, so the edits of
+//!   an editor and the weights of Fit to weight do not evict each other. A scaled copy of an
+//!   edited rough names the edited id as its root.
 //!
-//! The recipe fixes the copy exactly (the root scaled once by the total factor), so a rebuilt
-//! copy is bit-for-bit the copy it replaces, and a plan never depends on whether a copy was
-//! cached.
+//! Every recipe fixes its copy exactly: a scaled copy is the root scaled once by the total
+//! factor, and an edited mesh is `RoughMesh::with_inclusions(outer, bodies)`, the very
+//! function the edit itself registered the result of. So a rebuilt copy is bit-for-bit the
+//! copy it replaces, and a plan never depends on whether a copy was cached.
 //!
 //! # Smooth scans
 //!
@@ -39,34 +50,35 @@
 
 mod design_hull;
 mod exact;
+mod grow;
+mod import;
 mod inclusion;
 mod quick;
 mod simplify;
+mod types;
 
+pub use import::import_mesh;
 pub(in crate::rough_plan) use simplify::simplified_outer_planes;
+pub use types::{HullError, SourceFrame};
 
 pub use design_hull::{
     DesignOutline, OutlineExtents, convex_corners, design_outline, outline_extents,
 };
-pub(in crate::rough_plan) use inclusion::convex_outer_mesh;
 pub use inclusion::{
     InclusionInfo, MAX_INCLUSIONS, MeshParts, add_inclusion_mesh, add_inclusion_meshes,
     add_inclusion_points, import_mesh_with_inclusions, inclusion_list, remove_inclusion,
 };
+pub(in crate::rough_plan) use inclusion::{combine_inclusions, convex_outer_mesh};
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
-    fmt,
+    collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
 };
 
 use glam::DVec3;
 use pleochroma::geometry::stone_metrics::measure_solid_with_vertices;
 
-use super::{
-    RoughBase,
-    mesh::{MeshError, RoughMesh},
-};
+use super::{RoughBase, mesh::RoughMesh};
 
 /// The most distinct planes a hull may have.
 ///
@@ -89,133 +101,6 @@ pub const OUTLINE_PLANES: usize = 64;
 /// (see `quick`); below it the exact incremental hull is used.
 const QUICK_HULL_POINTS: usize = 4096;
 
-/// Why a point cloud is not a usable rough.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HullError {
-    /// Fewer than four points, or all of them on one plane.
-    Flat,
-    /// A coordinate is not finite.
-    NotFinite,
-    /// The hull has this many planes, more than [`MAX_HULL_PLANES`]. [`import_mesh`] reports
-    /// its triangle count here when the points have no faces to keep as a mesh.
-    TooComplex(usize),
-    /// The outline has more than [`MAX_HULL_PLANES`] planes (this many triangular faces) and
-    /// the faces cannot be used as a mesh, so a simplified outline would plan stones into
-    /// air. Repair or simplify the scan.
-    ScanUnusable {
-        /// Triangular faces of the points' convex hull.
-        faces: usize,
-        /// Why the mesh cannot be used.
-        reason: MeshError,
-    },
-    /// The mesh kept beside the hull could not be moved or scaled with it (it would
-    /// enclose no volume).
-    Mesh,
-    /// An inclusion can only be added to, or removed from, a rough imported from a mesh
-    /// file (a [`RoughBase::Hull`]), and this base is not one (or is not registered).
-    NotHull,
-    /// The inclusion cannot be used: it does not lie inside the material, reaches the
-    /// surface, crosses another inclusion, or is not a closed mesh.
-    Inclusion(MeshError),
-    /// The inclusion fits without its margin but not with it: it is closer to the surface (or
-    /// to another inclusion) than the margin.
-    InclusionTooClose,
-    /// The rough has no inclusion with this number.
-    NoInclusion,
-    /// A rough may have at most [`MAX_INCLUSIONS`](inclusion::MAX_INCLUSIONS) inclusions.
-    TooManyInclusions,
-    /// The rough's own mesh, read back with its inclusions, cannot be used.
-    OuterUnusable(MeshError),
-}
-
-impl fmt::Display for HullError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            Self::Flat => write!(f, "the mesh has no volume (its points lie on one plane)"),
-            Self::NotFinite => write!(f, "the mesh has a coordinate that is not a number"),
-            Self::TooComplex(n) => write!(
-                f,
-                "the mesh's convex outline has {n} faces; at most {MAX_HULL_PLANES} are \
-                 supported, so simplify the mesh first"
-            ),
-            Self::ScanUnusable { faces, reason } => write!(
-                f,
-                "the scan's convex outline has {faces} faces and the scan itself cannot be \
-                 used ({reason}), so it has no usable outline; repair or simplify the scan"
-            ),
-            Self::Mesh => write!(f, "the mesh could not be moved with its outline"),
-            Self::NotHull => write!(
-                f,
-                "inclusions can only be added to a rough imported from a mesh file"
-            ),
-            Self::Inclusion(reason) => write!(f, "{reason}"),
-            Self::InclusionTooClose => write!(
-                f,
-                "the inclusion is closer to the surface (or to another inclusion) than its \
-                 margin allows: lower the margin, or cut the inclusion away as a notch in the \
-                 rough's own mesh"
-            ),
-            Self::NoInclusion => write!(f, "the rough has no such inclusion"),
-            Self::TooManyInclusions => write!(
-                f,
-                "a rough may have at most {} inclusions",
-                inclusion::MAX_INCLUSIONS
-            ),
-            Self::OuterUnusable(reason) => {
-                write!(f, "the rough's own mesh cannot be used ({reason})")
-            }
-        }
-    }
-}
-
-impl std::error::Error for HullError {}
-
-/// How a point in the coordinates of the file a rough was imported from (in millimetres) maps
-/// into the rough's own frame (bounding box at the origin): `p * scale + offset`.
-///
-/// The import moves the rough so that its bounding box starts at the origin, and Fit to weight
-/// scales it; a second mesh from the same scene (an inclusion) is in the file's coordinates, so
-/// it needs the same move. The frame is part of a rough's registry id (see `shape_id`, and
-/// only when it is not the identity): two imports of one shape at different places in their
-/// files are two roughs, each keeping its own frame, whichever registered first.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SourceFrame {
-    /// The factor the rough was scaled by since the import (1 until Fit to weight).
-    pub scale: f64,
-    /// The translation after the scaling, in mm.
-    pub offset: DVec3,
-}
-
-impl SourceFrame {
-    /// The frame of a rough whose file coordinates are its own: nothing to move.
-    pub const IDENTITY: Self = Self {
-        scale: 1.0,
-        offset: DVec3::ZERO,
-    };
-
-    /// `point` of the file in the rough's frame.
-    #[must_use]
-    pub fn apply(&self, point: DVec3) -> DVec3 {
-        point * self.scale + self.offset
-    }
-
-    /// This frame followed by a scaling of the rough by `factor`.
-    fn scaled(self, factor: f64) -> Self {
-        Self {
-            scale: self.scale * factor,
-            offset: self.offset * factor,
-        }
-    }
-
-    /// This frame followed by a translation of the rough by `by`.
-    fn shifted(self, by: DVec3) -> Self {
-        Self {
-            scale: self.scale,
-            offset: self.offset + by,
-        }
-    }
-}
-
 /// The planes and corners of a registered hull, in the rough frame (bounding box at the
 /// origin), and the mesh inside it when the rough is not convex.
 #[derive(Debug)]
@@ -233,8 +118,75 @@ struct HullShape {
     source: SourceFrame,
 }
 
+/// The outline of a registered hull: everything of a [`HullShape`] but its mesh.
+#[derive(Clone)]
+struct Parts {
+    /// Outward halfspaces `n . p <= m`.
+    planes: Vec<(DVec3, f64)>,
+    /// The corners of the polytope.
+    vertices: Vec<DVec3>,
+    /// See [`HullShape::outline_faces`].
+    outline_faces: Option<usize>,
+    /// See [`HullShape::source`].
+    source: SourceFrame,
+}
+
+impl Parts {
+    /// The outline of `shape`.
+    fn of(shape: &HullShape) -> Self {
+        Self {
+            planes: shape.planes.clone(),
+            vertices: shape.vertices.clone(),
+            outline_faces: shape.outline_faces,
+            source: shape.source,
+        }
+    }
+
+    /// The shape of this outline with `mesh` beside it.
+    fn shape(&self, mesh: Option<Arc<RoughMesh>>) -> HullShape {
+        HullShape {
+            planes: self.planes.clone(),
+            vertices: self.vertices.clone(),
+            mesh,
+            outline_faces: self.outline_faces,
+            source: self.source,
+        }
+    }
+}
+
+/// The recipe of a mesh rough made by an edit of its inclusions: at least one inclusion.
+struct Recipe {
+    /// The outline, which the edit did not change.
+    parts: Parts,
+    /// The rough's own mesh without inclusions, shared by every edit of the rough.
+    outer: Arc<RoughMesh>,
+    /// The inclusions as they are held (already grown), in the order they were added.
+    bodies: Vec<Arc<RoughMesh>>,
+}
+
+impl Recipe {
+    /// The shape this recipe stands for.
+    ///
+    /// The combined mesh is made by [`RoughMesh::with_inclusions`], the one build function: an
+    /// edit registers the result of the same call on the same arguments, so this is
+    /// bit-for-bit the shape the edit registered. `None` when the build refuses, which it
+    /// does not for the arguments of a registered edit.
+    fn build(&self) -> Option<HullShape> {
+        let bodies: Vec<RoughMesh> = self.bodies.iter().map(|body| (**body).clone()).collect();
+        let mesh = RoughMesh::with_inclusions(&self.outer, &bodies).ok()?;
+        Some(self.parts.shape(Some(Arc::new(mesh))))
+    }
+}
+
 /// How many built scaled copies the registry keeps alive besides the ones in use.
 pub(super) const BUILT_SCALED_CAP: usize = 4;
+
+/// How many built edited meshes the registry keeps alive besides the ones in use.
+///
+/// An editor works on the newest edit and steps back through a few older ones; every older id
+/// is built again from its recipe when asked for. It is a list of its own so that Fit to
+/// weight, which builds a scaled copy per weight, cannot push the edited rough out.
+pub(super) const BUILT_EDITED_CAP: usize = 4;
 
 /// Marks the id of a scaled copy, so it cannot equal the content id of a registered hull.
 const SCALED_ID_TAG: u64 = 0x5ca1_ed5c_a1ed_5ca1;
@@ -253,6 +205,16 @@ enum Entry {
     Root(Arc<HullShape>),
     /// A root scaled once by a factor: a recipe, built again on demand.
     Scaled(Scaled),
+    /// A mesh rough made by an edit of its inclusions: a recipe, built again on demand.
+    Edited(Edited),
+}
+
+/// The recipe of an edited mesh rough and, while someone holds it, the built shape.
+struct Edited {
+    /// What the shape is built from.
+    recipe: Arc<Recipe>,
+    /// The built shape, while the registry's recent list or a caller holds it.
+    built: Weak<HullShape>,
 }
 
 /// The recipe of a scaled copy and, while someone holds it, the copy.
@@ -267,40 +229,67 @@ struct Scaled {
     built: Weak<HullShape>,
 }
 
-/// Every hull registered so far, by id, and the scaled copies built most recently.
+/// Every hull registered so far, by id, and the scaled and edited copies built most recently.
 struct Registry {
     entries: BTreeMap<u64, Entry>,
     /// The latest built scaled copies, oldest first, which keeps them alive.
     recent: VecDeque<(u64, Arc<HullShape>)>,
+    /// The latest built edited meshes, oldest first, which keeps them alive.
+    recent_edited: VecDeque<(u64, Arc<HullShape>)>,
 }
 
 impl Registry {
-    /// Keeps `shape`, the built copy of scaled hull `id`, among the most recent ones.
+    /// Keeps `shape`, the built copy of scaled or edited hull `id`, among the most recent ones
+    /// of its kind.
     fn keep(&mut self, id: u64, shape: &Arc<HullShape>) {
-        self.recent.retain(|(kept, _)| *kept != id);
-        self.recent.push_back((id, Arc::clone(shape)));
-        while self.recent.len() > BUILT_SCALED_CAP {
-            self.recent.pop_front();
+        let (list, cap) = if matches!(self.entries.get(&id), Some(Entry::Edited(_))) {
+            (&mut self.recent_edited, BUILT_EDITED_CAP)
+        } else {
+            (&mut self.recent, BUILT_SCALED_CAP)
+        };
+        list.retain(|(kept, _)| *kept != id);
+        list.push_back((id, Arc::clone(shape)));
+        while list.len() > cap {
+            list.pop_front();
         }
     }
 
-    /// The built copy of scaled hull `id` that someone already holds, or else `fresh`,
-    /// which becomes its built copy. Two threads that built it at once share one copy.
+    /// The built copy of scaled or edited hull `id` that someone already holds, or else
+    /// `fresh`, which becomes its built copy. Two threads that built it at once share one copy.
     fn adopt(&mut self, id: u64, fresh: Arc<HullShape>) -> Arc<HullShape> {
-        let Some(Entry::Scaled(copy)) = self.entries.get_mut(&id) else {
-            return fresh;
+        let built = match self.entries.get_mut(&id) {
+            Some(Entry::Scaled(copy)) => &mut copy.built,
+            Some(Entry::Edited(edit)) => &mut edit.built,
+            _ => return fresh,
         };
-        if let Some(live) = copy.built.upgrade() {
+        if let Some(live) = built.upgrade() {
             return live;
         }
-        copy.built = Arc::downgrade(&fresh);
+        *built = Arc::downgrade(&fresh);
         fresh
+    }
+
+    /// Registers `shape`, the built result of `recipe`, under its content id `id`, unless the
+    /// id is registered already (the same content has one id, whichever way it was made).
+    fn register_edited(&mut self, id: u64, recipe: Arc<Recipe>, shape: Arc<HullShape>) {
+        if self.entries.contains_key(&id) {
+            let shape = self.adopt(id, shape);
+            if matches!(self.entries.get(&id), Some(Entry::Edited(_))) {
+                self.keep(id, &shape);
+            }
+            return;
+        }
+        let built = Arc::downgrade(&shape);
+        self.entries
+            .insert(id, Entry::Edited(Edited { recipe, built }));
+        self.keep(id, &shape);
     }
 }
 
 static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
     entries: BTreeMap::new(),
     recent: VecDeque::new(),
+    recent_edited: VecDeque::new(),
 });
 
 /// The registry, whatever happened to a thread that held it before.
@@ -312,6 +301,73 @@ fn registry() -> MutexGuard<'static, Registry> {
 #[cfg(test)]
 pub(super) fn built_scaled_copies() -> usize {
     registry().recent.len()
+}
+
+/// How many built edited meshes the registry is holding (at most [`BUILT_EDITED_CAP`]).
+#[cfg(test)]
+pub(super) fn built_edited_copies() -> usize {
+    registry().recent_edited.len()
+}
+
+/// Whether the registry's recent list holds a built edited mesh of hull `id` right now.
+#[cfg(test)]
+pub(super) fn is_edited_built(id: u64) -> bool {
+    registry().recent_edited.iter().any(|(kept, _)| *kept == id)
+}
+
+/// The content id of the shape that `base` resolves to, computed again from that shape (an
+/// evicted one is built again first); `None` for a base that does not resolve.
+#[cfg(test)]
+pub(super) fn recomputed_id(base: &RoughBase) -> Option<u64> {
+    let RoughBase::Hull {
+        id,
+        x_mm,
+        y_mm,
+        z_mm,
+    } = *base
+    else {
+        return None;
+    };
+    let shape = lookup(id)?;
+    Some(shape_id(&shape, DVec3::new(x_mm, y_mm, z_mm)))
+}
+
+/// The rough's own mesh (without inclusions) that the recipe of edited hull `id` shares;
+/// `None` when `id` is not an edited hull.
+#[cfg(test)]
+pub(super) fn edited_outer(id: u64) -> Option<Arc<RoughMesh>> {
+    edited_recipe(id).map(|recipe| Arc::clone(&recipe.outer))
+}
+
+/// The bytes the registry holds in the arrays of meshes right now: every root's mesh, every
+/// edited rough's shared outer mesh and bodies, and every built copy alive in the recent
+/// lists, each mesh counted once however many entries share it. The outlines (a few
+/// kilobytes each) are not counted.
+#[cfg(test)]
+pub(super) fn held_bytes() -> usize {
+    let reg = registry();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut total = 0;
+    let mut count = |mesh: &Arc<RoughMesh>| {
+        if seen.insert(Arc::as_ptr(mesh).addr()) {
+            total += mesh.array_bytes();
+        }
+    };
+    for entry in reg.entries.values() {
+        match entry {
+            Entry::Root(shape) => shape.mesh.iter().for_each(&mut count),
+            Entry::Scaled(_) => {}
+            Entry::Edited(edit) => {
+                count(&edit.recipe.outer);
+                edit.recipe.bodies.iter().for_each(&mut count);
+            }
+        }
+    }
+    for (_, shape) in reg.recent.iter().chain(&reg.recent_edited) {
+        shape.mesh.iter().for_each(&mut count);
+    }
+    drop(reg);
+    total
 }
 
 /// One triangle of the hull under construction, wound counter-clockwise seen from outside.
@@ -362,6 +418,9 @@ fn argmax(pts: &[DVec3], score: impl Fn(DVec3) -> f64) -> usize {
 /// A tetrahedron of well-spread points of `pts`, as outward-wound faces with its point
 /// indices, or `None` when the points are flat to within `eps`.
 fn first_tetrahedron(pts: &[DVec3], eps: f64) -> Option<([usize; 4], Vec<Face>)> {
+    if pts.len() < 4 {
+        return None;
+    }
     let i0 = argmax(pts, |p| -p.x);
     let p0 = pts[i0];
     let i1 = argmax(pts, |p| p.distance_squared(p0));
@@ -400,8 +459,10 @@ fn first_tetrahedron(pts: &[DVec3], eps: f64) -> Option<([usize; 4], Vec<Face>)>
 /// On clusters of nearly coincident, nearly coplanar points the float visibility test can
 /// contradict itself and the face list starts doubling (see [`exact`]). A triangulated hull
 /// of `n` points has at most `2n - 4` faces, so a list longer than that is never a hull: the
-/// hull is then built again with exact visibility. Every input the float test handles keeps
-/// its faces bit for bit.
+/// hull is then built again with exact visibility. So it is when the finished list is not a
+/// closed surface that holds every point (see [`exact::float_hull_is_sound`]); a float
+/// visibility test that contradicted itself can leave such a list well under the limit. Every
+/// input the float test handles consistently keeps its faces bit for bit.
 fn hull_faces(pts: &[DVec3], eps: f64) -> Option<Vec<Face>> {
     let (seed, mut faces) = first_tetrahedron(pts, eps)?;
     let most_faces = 2 * pts.len();
@@ -416,27 +477,32 @@ fn hull_faces(pts: &[DVec3], eps: f64) -> Option<Vec<Face>> {
         if !visible.contains(&true) {
             continue;
         }
-        let (lit_faces, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut faces)
+        let (gone, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut faces)
             .into_iter()
             .zip(visible)
             .partition(|&(_, is_visible)| is_visible);
-        let lit: BTreeSet<(usize, usize)> = lit_faces.iter().flat_map(|(f, _)| f.edges()).collect();
+        let gone: Vec<Face> = gone.into_iter().map(|(f, _)| f).collect();
         faces = rest.into_iter().map(|(f, _)| f).collect();
-        faces.extend(
-            lit_faces
-                .iter()
-                .flat_map(|(f, _)| f.edges())
-                .filter(|&(a, b)| !lit.contains(&(b, a)))
-                .map(|(a, b)| Face::new(pts, a, b, index)),
-        );
+        faces.extend(grow::cone_over(pts, &gone, index));
     }
-    if faces.len() > most_faces {
+    if faces.len() > most_faces || !exact::float_hull_is_sound(pts, &faces, eps) {
         return exact::exact_hull_faces(pts, eps);
     }
     Some(faces)
 }
 
+/// How many hull tolerances (1e-6 of the points' size) the offsets of two triangles may differ
+/// by and still bound one plane.
+///
+/// The corners of a flat face of four or more vertices are not coplanar to better than the
+/// digits a mesh file stores (six decimals in OBJ text, float32 in STL and PLY), so a smaller
+/// tolerance would count one plane per triangle of such a face.
+const PLANE_MERGE_EPS: f64 = 1000.0;
+
 /// The distinct planes of `faces`: coplanar triangles collapse to one plane.
+///
+/// A merged plane takes the largest offset of its triangles, so the planes never cut into the
+/// hull that the triangles bound.
 fn distinct_planes(faces: &[Face], eps: f64) -> Vec<(DVec3, f64)> {
     distinct_planes_up_to(faces, eps, usize::MAX).unwrap_or_default()
 }
@@ -445,27 +511,53 @@ fn distinct_planes(faces: &[Face], eps: f64) -> Vec<(DVec3, f64)> {
 /// scan, whose count would otherwise cost a quadratic scan of every face).
 fn distinct_planes_up_to(faces: &[Face], eps: f64, cap: usize) -> Option<Vec<(DVec3, f64)>> {
     let mut planes: Vec<(DVec3, f64)> = Vec::new();
+    // The offset of the first triangle of each plane: a triangle joins a plane by it, so the
+    // offsets a plane has taken on cannot drift one tolerance at a time.
+    let mut first_offsets: Vec<f64> = Vec::new();
     for face in faces {
-        let known = planes
-            .iter()
-            .any(|&(n, d)| n.dot(face.n) > 1.0 - 1e-9 && (d - face.d).abs() <= 10.0 * eps);
-        if !known {
+        let known = planes.iter().zip(&first_offsets).position(|(&(n, _), &d)| {
+            n.dot(face.n) > 1.0 - 1e-9 && (d - face.d).abs() <= PLANE_MERGE_EPS * eps
+        });
+        if let Some(at) = known {
+            planes[at].1 = planes[at].1.max(face.d);
+        } else {
             if planes.len() >= cap {
                 return None;
             }
             planes.push((face.n, face.d));
+            first_offsets.push(face.d);
         }
     }
     Some(planes)
 }
 
-/// FNV-1a over the little-endian bytes of `words`.
-fn fnv(words: impl IntoIterator<Item = u64>) -> u64 {
-    words.into_iter().fold(0xcbf2_9ce4_8422_2325, |hash, word| {
+/// The start of an FNV-1a hash.
+pub(in crate::rough_plan) const FNV_START: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// FNV-1a over the little-endian bytes of `words`, folded into `hash`.
+pub(in crate::rough_plan) fn fnv_fold(hash: u64, words: impl IntoIterator<Item = u64>) -> u64 {
+    words.into_iter().fold(hash, |hash, word| {
         word.to_le_bytes().iter().fold(hash, |h, &byte| {
             (h ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
         })
     })
+}
+
+/// FNV-1a over the little-endian bytes of `words`.
+fn fnv(words: impl IntoIterator<Item = u64>) -> u64 {
+    fnv_fold(FNV_START, words)
+}
+
+/// The tolerance of the hull of `points`: `1e-9` of their largest extent, never below
+/// `1e-21`.
+fn tolerance_of(points: &[DVec3]) -> f64 {
+    let lo = points
+        .iter()
+        .fold(DVec3::splat(f64::INFINITY), |m, &p| m.min(p));
+    let hi = points
+        .iter()
+        .fold(DVec3::splat(f64::NEG_INFINITY), |m, &p| m.max(p));
+    1e-9 * (hi - lo).max_element().max(1e-12)
 }
 
 /// FNV-1a over the bits of `values`.
@@ -475,11 +567,13 @@ fn content_id(values: impl IntoIterator<Item = f64>) -> u64 {
 
 /// The shape of the polytope `planes` (any frame), translated so its bounding box starts at
 /// the origin, and the extents of that box. `mesh`, in the same frame as `planes`, is
-/// translated with it. `source` is the frame the planes' own frame is in, which the move
-/// is added to.
+/// translated with it, after it is scaled by `mesh_scale` when that is given (the scale and the
+/// move are one build of the mesh). `source` is the frame the planes' own frame is in, which
+/// the move is added to.
 fn build_shape(
     planes: &[(DVec3, f64)],
     mesh: Option<&RoughMesh>,
+    mesh_scale: Option<f64>,
     source: SourceFrame,
 ) -> Result<(HullShape, DVec3), HullError> {
     let (_, corners) = measure_solid_with_vertices(planes).ok_or(HullError::Flat)?;
@@ -491,9 +585,20 @@ fn build_shape(
         .fold(DVec3::splat(f64::NEG_INFINITY), |m, &v| m.max(v));
     let planes: Vec<(DVec3, f64)> = planes.iter().map(|&(n, d)| (n, d - n.dot(lo))).collect();
     let vertices: Vec<DVec3> = corners.iter().map(|&v| v - lo).collect();
-    let mesh = match mesh {
-        Some(m) => Some(Arc::new(m.translated(-lo).ok_or(HullError::Mesh)?)),
-        None => None,
+    let mesh = match (mesh, mesh_scale) {
+        (None, _) => None,
+        // A hull that already starts at the origin needs no move, and a move would build the
+        // mesh's planes and its tree again.
+        (Some(m), None) if lo == DVec3::ZERO => Some(Arc::new(m.clone())),
+        (Some(m), None) => Some(Arc::new(m.translated(-lo).ok_or(HullError::Mesh)?)),
+        (Some(m), Some(factor)) => {
+            let moved = if lo == DVec3::ZERO {
+                m.scaled(factor)
+            } else {
+                m.scaled_and_translated(factor, -lo)
+            };
+            Some(Arc::new(moved.ok_or(HullError::Mesh)?))
+        }
     };
     let shape = HullShape {
         planes,
@@ -574,7 +679,7 @@ fn register_planes_from(
     outline_faces: Option<usize>,
     source: SourceFrame,
 ) -> Result<RoughBase, HullError> {
-    let (mut shape, extents) = build_shape(planes, mesh, source)?;
+    let (mut shape, extents) = build_shape(planes, mesh, None, source)?;
     shape.outline_faces = outline_faces;
     let id = shape_id(&shape, extents);
     registry()
@@ -599,32 +704,30 @@ pub(crate) fn hull_triangles(points: &[DVec3]) -> Result<(Vec<Face>, f64), HullE
     if points.iter().any(|p| !p.is_finite()) {
         return Err(HullError::NotFinite);
     }
-    let lo = points
-        .iter()
-        .fold(DVec3::splat(f64::INFINITY), |m, &p| m.min(p));
-    let hi = points
-        .iter()
-        .fold(DVec3::splat(f64::NEG_INFINITY), |m, &p| m.max(p));
-    let eps = 1e-9 * (hi - lo).max_element().max(1e-12);
+    let eps = tolerance_of(points);
     let faces = hull_faces(points, eps).ok_or(HullError::Flat)?;
     Ok((faces, eps))
 }
 
 /// The distinct planes of the convex hull of `points`.
+///
+/// The hull is built the way an outline's is (see [`outline_of`]), so a large cloud on a curved
+/// surface is refused as soon as its quickhull has too many planes, without the quadratic
+/// exact hull and the merge of every face.
 fn hull_planes(points: &[DVec3]) -> Result<Vec<(DVec3, f64)>, HullError> {
-    let (faces, eps) = hull_triangles(points)?;
-    let planes = distinct_planes(&faces, eps);
-    if planes.len() > MAX_HULL_PLANES {
-        return Err(HullError::TooComplex(planes.len()));
+    let outline = outline_of(points, false)?;
+    match outline.simplified_from {
+        Some(faces) => Err(HullError::TooComplex(faces)),
+        None => Ok(outline.planes),
     }
-    Ok(planes)
 }
 
 /// The outline an imported mesh's points get.
 struct Outline {
     /// Outward halfspaces `n . p <= d`: the exact hull's when it has at most
     /// [`MAX_HULL_PLANES`], else a simplified outer outline of at most [`OUTLINE_PLANES`]
-    /// supporting planes.
+    /// supporting planes (empty when the outline was asked not to be built, see
+    /// [`outline_of`]).
     planes: Vec<(DVec3, f64)>,
     /// The triangular faces of the exact hull when `planes` is the simplified outline.
     simplified_from: Option<usize>,
@@ -632,20 +735,32 @@ struct Outline {
 
 /// The outline of `points`: [`hull_planes`] when the hull is simple enough (bit for bit the
 /// same planes), else the simplified outer outline.
+fn hull_outline(points: &[DVec3]) -> Result<Outline, HullError> {
+    outline_of(points, true)
+}
+
+/// The outline of `points`. When the hull has too many planes the outline is simplified only
+/// if `simplify` is set; otherwise `planes` is empty and `simplified_from` alone says that the
+/// hull is too complex, which is all a caller that refuses such a hull needs.
 ///
 /// Above [`QUICK_HULL_POINTS`] points the hull of a scan is first built by the fast
 /// quickhull; only when its planes are too many (so the outline is simplified anyway, and no
 /// bit of an exact outline depends on it) is that hull used. A hull with few planes is always
 /// rebuilt by the exact algorithm, so every exact outline comes from [`hull_triangles`].
-fn hull_outline(points: &[DVec3]) -> Result<Outline, HullError> {
+fn outline_of(points: &[DVec3], simplify: bool) -> Result<Outline, HullError> {
+    let too_complex = |faces: &[Face], eps: f64| Outline {
+        planes: if simplify {
+            simplified_outer_planes(points, faces, OUTLINE_PLANES, eps)
+        } else {
+            Vec::new()
+        },
+        simplified_from: Some(faces.len()),
+    };
     if points.len() > QUICK_HULL_POINTS {
         let eps = quick::tolerance(points)?;
         let fast = quick::quick_hull_faces(points, eps).ok_or(HullError::Flat)?;
         if distinct_planes_up_to(&fast, eps, MAX_HULL_PLANES).is_none() {
-            return Ok(Outline {
-                planes: simplified_outer_planes(points, &fast, OUTLINE_PLANES, eps),
-                simplified_from: Some(fast.len()),
-            });
+            return Ok(too_complex(&fast, eps));
         }
     }
     let (faces, eps) = hull_triangles(points)?;
@@ -655,10 +770,7 @@ fn hull_outline(points: &[DVec3]) -> Result<Outline, HullError> {
             simplified_from: None,
         });
     }
-    Ok(Outline {
-        planes: simplified_outer_planes(points, &faces, OUTLINE_PLANES, eps),
-        simplified_from: Some(faces.len()),
-    })
+    Ok(too_complex(&faces, eps))
 }
 
 /// The distinct outward planes `n . p <= d` of the convex hull of `points`; `None` when
@@ -668,113 +780,9 @@ pub(in crate::rough_plan) fn convex_planes(points: &[DVec3]) -> Option<Vec<(DVec
     if points.is_empty() || points.iter().any(|p| !p.is_finite()) {
         return None;
     }
-    let lo = points
-        .iter()
-        .fold(DVec3::splat(f64::INFINITY), |m, &p| m.min(p));
-    let hi = points
-        .iter()
-        .fold(DVec3::splat(f64::NEG_INFINITY), |m, &p| m.max(p));
-    let eps = 1e-9 * (hi - lo).max_element().max(1e-12);
+    let eps = tolerance_of(points);
     let faces = hull_faces(points, eps)?;
     Some(distinct_planes(&faces, eps))
-}
-
-/// The rough of a triangle mesh: `points` and triangles `tris` indexing them (mm).
-///
-/// A closed mesh that is genuinely smaller than its own convex hull (volume under `1 - 1e-6`
-/// of it) is KEPT beside that hull, so a notch or hollow is respected by the planner. The hull
-/// and the frame (bounding box, origin) are those of the mesh's own welded, referenced
-/// vertices, which is all a saved plan stores: a stray or unreferenced `v` line does not
-/// change the rough. A convex mesh is not kept and gives the base [`import_hull`] returns for
-/// ALL of `points` (same id), so convex roughs plan on the plain hull.
-///
-/// A mesh that cannot be used (open, inconsistently wound, too many triangles, ...) is not an
-/// error: the rough falls back to the hull and the second value is a note saying why, for the
-/// app to show. No faces at all is a plain point cloud and gives no note.
-///
-/// A convex outline with more than [`MAX_HULL_PLANES`] planes (a smooth scan) is replaced by a
-/// simplified outer outline of at most [`OUTLINE_PLANES`] planes, built from the mesh's own
-/// welded vertices, and the mesh is ALWAYS kept, even a convex one, because the outline holds
-/// air and only the mesh knows where the material is. No note is returned for that (a saved
-/// plan must reload without one): ask [`outline_note`] for the base.
-///
-/// # Errors
-///
-/// Returns [`HullError`] when [`import_hull`] does for `points` for any reason but the plane
-/// count, and [`HullError::TooComplex`] or [`HullError::ScanUnusable`] when the outline is too
-/// complex and no usable mesh stands in for it.
-pub fn import_mesh(
-    points: &[DVec3],
-    tris: &[[u32; 3]],
-) -> Result<(RoughBase, Option<String>), HullError> {
-    // The same validation the hull of `points` does first, so a bad point is reported before
-    // anything else, as `import_hull` does.
-    if points.iter().any(|p| !p.is_finite()) {
-        return Err(HullError::NotFinite);
-    }
-    // The mesh comes first: its own welded vertices are what a saved plan stores and what the
-    // outline is built from, so the hull is computed once and, for a smooth scan, never for
-    // the raw points.
-    let mesh = match RoughMesh::new(points, tris) {
-        Ok(mesh) => mesh,
-        Err(err) => return import_without_mesh(points, err),
-    };
-    let own = hull_outline(mesh.vertices())?;
-    if let Some(faces) = own.simplified_from {
-        // A simplified outline holds air, so the mesh stays even if it is convex.
-        let base = register_planes(&own.planes, Some(&mesh), Some(faces))?;
-        return Ok((base, None));
-    }
-    import_exact(points, &mesh, own).map(|base| (base, None))
-}
-
-/// The base of a usable mesh whose own vertices have an exact outline `own`: the mesh beside
-/// it when the mesh is genuinely smaller than that hull, else the plain hull (of ALL of
-/// `points`, stray vertices included, as [`import_hull`] gives).
-fn import_exact(points: &[DVec3], mesh: &RoughMesh, own: Outline) -> Result<RoughBase, HullError> {
-    if measure_solid_with_vertices(&own.planes)
-        .is_some_and(|(metrics, _)| mesh.volume() < metrics.volume * (1.0 - 1e-6))
-    {
-        return register_planes(&own.planes, Some(mesh), None);
-    }
-    // A convex mesh: the hull of all the points. When they are the mesh's own vertices that
-    // hull is `own`; else it is built again (a stray vertex may move it).
-    if mesh.vertices() == points {
-        return register_planes(&own.planes, None, None);
-    }
-    let all = hull_outline(points)?;
-    // Points whose hull is too complex cannot stand in for the mesh's exact one.
-    let planes = if all.simplified_from.is_none() {
-        all.planes
-    } else {
-        own.planes
-    };
-    register_planes(&planes, None, None)
-}
-
-/// The import of a rough whose mesh `err` cannot be used: the hull of all of `points`, with a
-/// note saying why, or none for a plain point cloud (no faces at all). A hull that is too
-/// complex for a plain outline is refused, since a simplified outline alone would plan stones
-/// into air.
-fn import_without_mesh(
-    points: &[DVec3],
-    err: MeshError,
-) -> Result<(RoughBase, Option<String>), HullError> {
-    let outline = hull_outline(points)?;
-    if let Some(faces) = outline.simplified_from {
-        return Err(match err {
-            MeshError::NoFaces => HullError::TooComplex(faces),
-            reason => HullError::ScanUnusable { faces, reason },
-        });
-    }
-    let base = register_planes(&outline.planes, None, None)?;
-    let note = match err {
-        MeshError::NoFaces => None,
-        err => Some(format!(
-            "The mesh could not be used as it is ({err}); its convex outline is used instead."
-        )),
-    };
-    Ok((base, note))
 }
 
 /// What to tell the user about hull `id` when its outline was simplified.
@@ -786,20 +794,42 @@ fn import_without_mesh(
 /// mesh and must come back without one.
 #[must_use]
 pub fn outline_note(id: u64) -> Option<String> {
-    let shape = root_shape(id)?;
-    let faces = shape.outline_faces?;
+    let (faces, planes) = {
+        let reg = registry();
+        match reg.entries.get(&id)? {
+            Entry::Root(shape) => (shape.outline_faces?, shape.planes.len()),
+            Entry::Edited(edit) => (
+                edit.recipe.parts.outline_faces?,
+                edit.recipe.parts.planes.len(),
+            ),
+            Entry::Scaled(_) => return None,
+        }
+    };
     Some(format!(
-        "The scan's outline had {faces} faces; a simplified outline of {} planes is used for \
-         the grid, and the scan itself decides where the material is.",
-        shape.planes.len()
+        "The scan's outline had {faces} faces; a simplified outline of {planes} planes is used \
+         for the grid, and the scan itself decides where the material is."
     ))
 }
 
-/// The shape of the root hull `id`; `None` for any other id.
+/// The shape of the root hull `id` (imported, loaded or edited, built again from its recipe
+/// when an edited one is not alive); `None` for any other id.
 fn root_shape(id: u64) -> Option<Arc<HullShape>> {
+    {
+        let reg = registry();
+        match reg.entries.get(&id)? {
+            Entry::Root(shape) => return Some(Arc::clone(shape)),
+            Entry::Scaled(_) => return None,
+            Entry::Edited(_) => {}
+        }
+    }
+    lookup(id)
+}
+
+/// The recipe of edited hull `id`; `None` for any other id. Nothing is built.
+fn edited_recipe(id: u64) -> Option<Arc<Recipe>> {
     let reg = registry();
-    if let Entry::Root(shape) = reg.entries.get(&id)? {
-        Some(Arc::clone(shape))
+    if let Entry::Edited(edit) = reg.entries.get(&id)? {
+        Some(Arc::clone(&edit.recipe))
     } else {
         None
     }
@@ -809,11 +839,12 @@ fn root_shape(id: u64) -> Option<Arc<HullShape>> {
 /// copy a [`Scaled`] recipe stands for.
 fn scaled_shape(root: &HullShape, factor: f64) -> Result<(HullShape, DVec3), HullError> {
     let planes: Vec<(DVec3, f64)> = root.planes.iter().map(|&(n, d)| (n, d * factor)).collect();
-    let mesh = match root.mesh.as_deref() {
-        Some(m) => Some(m.scaled(factor).ok_or(HullError::Mesh)?),
-        None => None,
-    };
-    let (mut shape, extents) = build_shape(&planes, mesh.as_ref(), root.source.scaled(factor))?;
+    let (mut shape, extents) = build_shape(
+        &planes,
+        root.mesh.as_deref(),
+        Some(factor),
+        root.source.scaled(factor),
+    )?;
     shape.outline_faces = root.outline_faces;
     Ok((shape, extents))
 }
@@ -824,17 +855,36 @@ fn scaled_shape(root: &HullShape, factor: f64) -> Result<(HullShape, DVec3), Hul
 /// plan stored, or the identity when it stored none.
 #[must_use]
 pub fn source_frame(id: u64) -> Option<SourceFrame> {
+    if let Some(recipe) = edited_recipe(id) {
+        return Some(recipe.parts.source);
+    }
     lookup(id).map(|shape| shape.source)
 }
 
-/// The shape of hull `id`, built again from its root when it is a scaled copy that no one
-/// holds. `None` when `id` is not registered (or its root cannot be scaled any more).
+/// What a copy that no one holds is built again from.
+enum Missing {
+    /// The root hull's id and the factor of a scaled copy.
+    Scaled(u64, f64),
+    /// The recipe of an edited mesh.
+    Edited(Arc<Recipe>),
+}
+
+/// The shape of hull `id`, built again from its recipe when it is a scaled copy or an edited
+/// mesh that no one holds. `None` when `id` is not registered (or its root cannot be scaled
+/// any more).
 fn lookup(id: u64) -> Option<Arc<HullShape>> {
-    let (root, factor) = {
+    let missing = {
         let mut reg = registry();
         let held = match reg.entries.get(&id)? {
             Entry::Root(shape) => return Some(Arc::clone(shape)),
-            Entry::Scaled(copy) => copy.built.upgrade().ok_or((copy.root, copy.factor)),
+            Entry::Scaled(copy) => copy
+                .built
+                .upgrade()
+                .ok_or(Missing::Scaled(copy.root, copy.factor)),
+            Entry::Edited(edit) => edit
+                .built
+                .upgrade()
+                .ok_or_else(|| Missing::Edited(Arc::clone(&edit.recipe))),
         };
         match held {
             Ok(shape) => {
@@ -842,12 +892,17 @@ fn lookup(id: u64) -> Option<Arc<HullShape>> {
                 drop(reg);
                 return Some(shape);
             }
-            Err(recipe) => recipe,
+            Err(missing) => missing,
         }
     };
     // The build takes a while for a big mesh: not under the lock.
-    let root = root_shape(root)?;
-    let (shape, _) = scaled_shape(&root, factor).ok()?;
+    let shape = match missing {
+        Missing::Scaled(root, factor) => {
+            let root = root_shape(root)?;
+            scaled_shape(&root, factor).ok()?.0
+        }
+        Missing::Edited(recipe) => recipe.build()?,
+    };
     let mut reg = registry();
     let shape = reg.adopt(id, Arc::new(shape));
     reg.keep(id, &shape);
@@ -862,11 +917,22 @@ pub fn mesh(id: u64) -> Option<Arc<RoughMesh>> {
     lookup(id).and_then(|shape| shape.mesh.clone())
 }
 
-/// Whether hull `id` is registered, as a root or as a scaled copy.
+/// The mesh of hull `id` when the hull's planes are a simplified outer outline of it (a smooth
+/// scan, see [`import_mesh`]). The corners of such an outline lie outside the rough, so only the
+/// mesh's own vertices say where its surface is. `None` for an exact outline, with or without a
+/// mesh, and for an id that is not registered.
+pub(super) fn scan_surface(id: u64) -> Option<Arc<RoughMesh>> {
+    lookup(id)
+        .filter(|shape| shape.outline_faces.is_some())
+        .and_then(|shape| shape.mesh.clone())
+}
+
+/// Whether hull `id` is registered, as a root, an edited mesh or a scaled copy.
 ///
-/// Only the registry's table is read: an evicted scaled copy is NOT built again and nothing
-/// is cloned, which is what a validity check wants. Every scaled copy names a root that is
-/// registered for good, so a registered id always resolves (see [`lookup`]).
+/// Only the registry's table is read: an evicted scaled copy or edited mesh is NOT built again
+/// and nothing is cloned, which is what a validity check wants. Every scaled copy names a root
+/// or an edited mesh that is registered for good, so a registered id always resolves (see
+/// [`lookup`]).
 pub(super) fn is_registered(id: u64) -> bool {
     registry().entries.contains_key(&id)
 }
@@ -879,11 +945,17 @@ pub(super) fn is_built(id: u64) -> bool {
 
 /// The halfspaces of hull `id`, `None` when it is not registered.
 pub(super) fn halfspaces(id: u64) -> Option<Vec<(DVec3, f64)>> {
+    if let Some(recipe) = edited_recipe(id) {
+        return Some(recipe.parts.planes.clone());
+    }
     lookup(id).map(|shape| shape.planes.clone())
 }
 
 /// The corners of hull `id`, `None` when it is not registered.
 pub(super) fn vertices(id: u64) -> Option<Vec<DVec3>> {
+    if let Some(recipe) = edited_recipe(id) {
+        return Some(recipe.parts.vertices.clone());
+    }
     lookup(id).map(|shape| shape.vertices.clone())
 }
 
@@ -892,7 +964,7 @@ pub(super) fn vertices(id: u64) -> Option<Vec<DVec3>> {
 fn lineage(id: u64, factor: f64) -> Option<(u64, f64)> {
     let reg = registry();
     match reg.entries.get(&id)? {
-        Entry::Root(_) => Some((id, factor)),
+        Entry::Root(_) | Entry::Edited(_) => Some((id, factor)),
         Entry::Scaled(copy) => Some((copy.root, copy.factor * factor)),
     }
 }
@@ -907,32 +979,27 @@ fn scaled_extents(id: u64) -> Option<DVec3> {
     }
 }
 
-/// Hull `id` with every length multiplied by `factor`; the base itself when `id` is not
-/// registered or `factor` is not a usable scale.
+/// Hull `id` with every length multiplied by `factor`; `None` when `id` is not registered,
+/// `factor` is not a usable scale, or the copy cannot be built (a mesh that would enclose no
+/// volume).
 ///
 /// The copy is registered as a recipe (the root and the total factor, see the module
 /// documentation), so repeated scalings of a large mesh do not keep a mesh each. Its id follows
 /// from the recipe alone: scaling by the same factor again names the same copy.
-pub(super) fn scaled(base: RoughBase, id: u64, factor: f64) -> RoughBase {
+pub(super) fn scaled(id: u64, factor: f64) -> Option<RoughBase> {
     if !(factor.is_finite() && factor > 0.0) {
-        return base;
+        return None;
     }
-    let Some((root, total)) = lineage(id, factor) else {
-        return base;
-    };
+    let (root, total) = lineage(id, factor)?;
     if !(total.is_finite() && total > 0.0) {
-        return base;
+        return None;
     }
     let copy_id = fnv([SCALED_ID_TAG, root, total.to_bits()]);
     if let Some(extents) = scaled_extents(copy_id) {
-        return hull_base(copy_id, extents);
+        return Some(hull_base(copy_id, extents));
     }
-    let Some(root_shape) = root_shape(root) else {
-        return base;
-    };
-    let Ok((shape, extents)) = scaled_shape(&root_shape, total) else {
-        return base;
-    };
+    let root_shape = root_shape(root)?;
+    let (shape, extents) = scaled_shape(&root_shape, total).ok()?;
     let shape = Arc::new(shape);
     let mut reg = registry();
     reg.entries.entry(copy_id).or_insert_with(|| {
@@ -945,5 +1012,5 @@ pub(super) fn scaled(base: RoughBase, id: u64, factor: f64) -> RoughBase {
     });
     reg.keep(copy_id, &shape);
     drop(reg);
-    hull_base(copy_id, extents)
+    Some(hull_base(copy_id, extents))
 }

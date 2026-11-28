@@ -8,14 +8,15 @@ use super::{brush, filters::load_filter_set};
 use glam::DVec2;
 use pleochroma::color::led::LedKind;
 use pleochroma_cut_core::rough_plan::{
-    camera_spectral::{BacklightSpectrum, CameraResponse, calibrate_from_filters},
+    camera_spectral::{BacklightSpectrum, CameraResponse, MatrixXyzWhite, calibrate_from_filters},
     colour_fit::forward::WhiteFrame,
     locate::{DEFAULT_MARGIN_MM, InclusionShell, RigProfile, Rigid, Scene},
     photometry::{
-        CalibrationFrames, ConsistencyOptions, ConsistencyReport, DEFAULT_WORKING_PX, HdrInput,
-        HdrOptions, InclusionMarker, LinearImage, MeshMaskOptions, NoiseOptions, PixelMask,
-        ResampleOptions, ResampledImage, TransmittanceOptions, ViewCalibration, WorkingGrid,
-        check_view, decode_file, flag, merge_hdr, mesh_masks, stone_region,
+        CalibrationFrames, CameraColour, ConsistencyOptions, ConsistencyReport, DEFAULT_WORKING_PX,
+        HdrInput, HdrOptions, InclusionMarker, LinearImage, MeshMaskOptions, NoiseOptions,
+        PixelMask, ResampleOptions, ResampledImage, TransmittanceOptions, ViewCalibration,
+        WorkingGrid, check_view, decode_file, flag, merge_hdr_to, mesh_masks_with_holder,
+        stone_region,
     },
     shape::RoughMesh,
 };
@@ -55,6 +56,10 @@ pub struct SceneData {
     pub shells: Vec<InclusionShell>,
     /// The same as spheres for the masks.
     pub markers: Vec<InclusionMarker>,
+    /// The holder (dop, mount) as a closed mesh in the rig frame; `None` when the stone stands
+    /// free. The masks flag the pixels it covers and the fit treats a ray that reaches it as
+    /// dark, so both read this one mesh.
+    pub holder: Option<Arc<RoughMesh>>,
 }
 
 impl SceneData {
@@ -80,6 +85,7 @@ impl SceneData {
             alignment,
             shells,
             markers,
+            holder: None,
         }
     }
 
@@ -117,6 +123,9 @@ pub struct PreparedView {
     /// The mean corrected white frame colour (white minus dark), for the backlight fit. `None`
     /// for a restored view.
     pub white_rgb: Option<[f64; 3]>,
+    /// The camera's own colour data of the stone photo (a RAW file only). `None` for a view
+    /// restored from the plan's cache and for every other source.
+    pub camera_colour: Option<CameraColour>,
 }
 
 impl PreparedView {
@@ -140,6 +149,7 @@ impl PreparedView {
             consistency: ConsistencyReport::default(),
             white_frame: None,
             white_rgb: None,
+            camera_colour: None,
         }
     }
 
@@ -174,7 +184,7 @@ impl PreparedView {
             mask.count(bits) as f64 * 100.0 / (mask.width() * mask.height()).max(1) as f64
         };
         format!(
-            "{}: {:.0} % usable; outside {:.0} %, edge band {:.0} %, saturated {:.0} %, below noise {:.0} %, inclusion {:.0} %, your brush {:.0} %",
+            "{}: {:.0} % usable; outside {:.0} %, edge band {:.0} %, saturated {:.0} %, below noise {:.0} %, inclusion {:.0} %, holder {:.0} %, your brush {:.0} %",
             self.name,
             self.usable_fraction() * 100.0,
             pct(flag::OUTSIDE_OUTLINE),
@@ -182,13 +192,14 @@ impl PreparedView {
             pct(flag::SATURATED),
             pct(flag::BELOW_NOISE),
             pct(flag::INCLUSION | flag::GHOST),
+            pct(flag::HOLDER),
             pct(flag::USER),
         )
     }
 
     /// Recomputes the mesh flags (a new edge band width).
     pub fn recompute_auto(&mut self, data: &SceneData, edge_band_px: usize) {
-        self.auto_mask = mesh_masks(
+        self.auto_mask = mesh_masks_with_holder(
             &data.scene(),
             self.view,
             &self.grid,
@@ -197,6 +208,7 @@ impl PreparedView {
                 edge_band_px,
                 ..MeshMaskOptions::default()
             },
+            data.holder.as_deref(),
         );
     }
 
@@ -272,19 +284,6 @@ fn read_all(paths: &[PathBuf]) -> Result<Vec<LinearImage>, String> {
         .collect()
 }
 
-fn mean_rgb(frames: &CalibrationFrames) -> Result<[f64; 3], String> {
-    let (white, _) = frames.mean_white().map_err(|e| e.to_string())?;
-    let (dark, _) = frames.mean_dark().map_err(|e| e.to_string())?;
-    let mut sum = [0.0_f64; 3];
-    for (w, d) in white.pixels.iter().zip(&dark.pixels) {
-        for c in 0..3 {
-            sum[c] += f64::from((w[c] - d[c]).max(0.0));
-        }
-    }
-    let n = white.pixels.len().max(1) as f64;
-    Ok([sum[0] / n, sum[1] / n, sum[2] / n])
-}
-
 /// Prepares one view: decodes the photos, calibrates, resamples to the working grid and
 /// computes the masks.
 ///
@@ -304,14 +303,15 @@ pub fn prepare_view(
         .as_ref()
         .ok_or_else(|| format!("{name}: no stone photo."))?;
     let stone = decode_file(stone_path).map_err(|e| fail(&e))?;
+    let camera_colour = stone.colour.clone();
     let frames = CalibrationFrames {
         white: read_all(&files.white).map_err(|e| fail(&e))?,
         dark: read_all(&files.dark).map_err(|e| fail(&e))?,
     };
     let calibration =
         ViewCalibration::new(frames, &NoiseOptions::default()).map_err(|e| fail(&e))?;
-    let consistency = check_view(&stone, &calibration.frames, &ConsistencyOptions::default());
-    let white_rgb = mean_rgb(&calibration.frames).map_err(|e| fail(&e))?;
+    let consistency = check_view(&stone, calibration.frames(), &ConsistencyOptions::default());
+    let white_rgb = calibration.mean_signal_rgb();
     // A black channel would make the flat field meaningless; refuse rather than substitute a
     // reference.
     if !white_rgb.iter().all(|v| *v > 0.0) {
@@ -320,11 +320,13 @@ pub fn prepare_view(
         ));
     }
     let white_frame =
-        WhiteFrame::from_calibration(&calibration.frames, white_rgb, 512).map_err(|e| fail(&e))?;
+        WhiteFrame::from_calibration(&calibration, white_rgb, 512).map_err(|e| fail(&e))?;
 
     let (stone, extra) = if let Some(second_path) = &files.second {
         let second = decode_file(second_path).map_err(|e| fail(&e))?;
-        let merged = merge_hdr(
+        // The merge is in the units of the stone photo (input 0), the exposure the white frames
+        // were shot at, so the transmittance divides like by like whichever photo is longer.
+        let merged = merge_hdr_to(
             &[
                 HdrInput {
                     image: &stone,
@@ -335,8 +337,9 @@ pub fn prepare_view(
                     exposure: None,
                 },
             ],
-            &calibration.noise,
+            calibration.noise(),
             &HdrOptions::default(),
+            0,
         )
         .map_err(|e| fail(&e))?;
         (merged.image, Some(merged.mask))
@@ -350,7 +353,7 @@ pub fn prepare_view(
     let region = stone_region(&scene, view, 0.05)
         .ok_or_else(|| fail(&"the stone is outside this camera's picture"))?;
     let grid = WorkingGrid::fit(region, DEFAULT_WORKING_PX).map_err(|e| fail(&e))?;
-    let auto_mask = mesh_masks(
+    let auto_mask = mesh_masks_with_holder(
         &scene,
         view,
         &grid,
@@ -359,6 +362,7 @@ pub fn prepare_view(
             edge_band_px,
             ..MeshMaskOptions::default()
         },
+        data.holder.as_deref(),
     );
     let exclusion = full_resolution_exclusion(&grid, &auto_mask, stone.width, stone.height);
     let mut transmittance = calibration
@@ -383,6 +387,7 @@ pub fn prepare_view(
         consistency,
         white_frame: Some(white_frame),
         white_rgb: Some(white_rgb),
+        camera_colour,
     })
 }
 
@@ -421,7 +426,28 @@ pub struct Calibration {
     pub notes: Vec<String>,
 }
 
+/// The camera response of the matrix a RAW file carries (camera-native pixels to XYZ), or `None`
+/// when the file has no usable matrix (no RAW source, or rawler knows no matrix for the camera and
+/// leaves it zero).
+fn raw_matrix_response(colour: Option<&CameraColour>) -> Option<Result<CameraResponse, String>> {
+    let colour = colour?;
+    let matrix: [[f64; 3]; 3] = std::array::from_fn(|row| {
+        std::array::from_fn(|column| f64::from(colour.camera_to_xyz[row][column]))
+    });
+    if matrix.iter().flatten().all(|value| *value == 0.0) {
+        return None;
+    }
+    Some(
+        CameraResponse::from_camera_to_xyz(matrix, MatrixXyzWhite::Native)
+            .map_err(|e| format!("Camera matrix of the RAW file: {e}")),
+    )
+}
+
 /// Builds the camera response and the backlight.
+///
+/// `raw_colour` is the camera's own colour data of a RAW stone photo: without measured curves
+/// or a filter set the response then comes from that matrix, because the pixels of a RAW photo
+/// are camera-native and the sRGB matrix does not describe them.
 ///
 /// # Errors
 ///
@@ -430,21 +456,28 @@ pub fn build_calibration(
     camera: &CameraChoice,
     light: &BacklightChoice,
     white_rgb: [f64; 3],
+    raw_colour: Option<&CameraColour>,
 ) -> Result<Calibration, String> {
     let mut notes = Vec::new();
     let read = |p: &PathBuf| {
         std::fs::read_to_string(p).map_err(|e| format!("Could not read {}: {e}", p.display()))
     };
+    let raw_response = match camera {
+        CameraChoice::Curves(_) => None,
+        _ => raw_matrix_response(raw_colour).transpose()?,
+    };
     let base = match camera {
         CameraChoice::Curves(path) => {
             CameraResponse::from_csv(&read(path)?).map_err(|e| format!("Camera curves: {e}"))?
         }
-        _ => CameraResponse::from_srgb().map_err(|e| format!("Camera fallback: {e}"))?,
+        _ => raw_response
+            .as_ref()
+            .map_or_else(CameraResponse::from_srgb, Clone::clone),
     };
     let backlight = match light {
         BacklightChoice::Led(kind) => {
             notes.push(format!("Backlight: {}.", kind.name()));
-            BacklightSpectrum::from_led(*kind).map_err(|e| format!("Backlight: {e}"))?
+            BacklightSpectrum::from_led(*kind)
         }
         BacklightChoice::Csv(path) => {
             notes.push(format!("Backlight: measured spectrum {}.", path.display()));
@@ -479,10 +512,12 @@ pub fn build_calibration(
             base
         }
         CameraChoice::Fallback => {
-            notes.push(
+            notes.push(if raw_response.is_some() {
+                "Camera: the color matrix stored in the RAW file. Colors are less certain; load curves or a filter set for better ones."
+            } else {
                 "Camera: sRGB matrix fallback. Colors are less certain; load curves or a filter set for better ones."
-                    .to_owned(),
-            );
+            }
+            .to_owned());
             base
         }
     };
@@ -619,19 +654,56 @@ mod tests {
             &CameraChoice::Fallback,
             &BacklightChoice::Led(LedKind::B3),
             [1.0, 1.0, 1.0],
+            None,
         )
         .unwrap();
         assert!(calibration.notes.iter().any(|n| n.contains("LED-B3")));
         assert!(calibration.notes.iter().any(|n| n.contains("fallback")));
     }
 
+    fn raw_colour(camera_to_xyz: [[f32; 4]; 3]) -> CameraColour {
+        CameraColour {
+            as_shot_wb: [0.0; 4],
+            xyz_to_cam: [[0.0; 3]; 4],
+            camera_to_xyz,
+            color_matrices: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_raw_photo_calibrates_from_its_own_matrix_and_a_zero_matrix_falls_back() {
+        let matrix = raw_colour([
+            [0.4124, 0.3576, 0.1805, 0.0],
+            [0.2126, 0.7152, 0.0722, 0.0],
+            [0.0193, 0.1192, 0.9505, 0.0],
+        ]);
+        let calibration = build_calibration(
+            &CameraChoice::Fallback,
+            &BacklightChoice::Led(LedKind::B3),
+            [1.0; 3],
+            Some(&matrix),
+        )
+        .unwrap();
+        assert!(calibration.notes.iter().any(|n| n.contains("RAW file")));
+        let unknown = raw_colour([[0.0; 4]; 3]);
+        let calibration = build_calibration(
+            &CameraChoice::Fallback,
+            &BacklightChoice::Led(LedKind::B3),
+            [1.0; 3],
+            Some(&unknown),
+        )
+        .unwrap();
+        assert!(calibration.notes.iter().any(|n| n.contains("sRGB matrix")));
+    }
+
     #[test]
     fn the_automatic_backlight_picks_an_led_from_a_white_frame() {
-        let camera = CameraResponse::from_srgb().unwrap();
-        let backlight = BacklightSpectrum::from_led(LedKind::B5).unwrap();
+        let camera = CameraResponse::from_srgb();
+        let backlight = BacklightSpectrum::from_led(LedKind::B5);
         let white = backlight.camera_rgb(&camera);
         let calibration =
-            build_calibration(&CameraChoice::Fallback, &BacklightChoice::Auto, white).unwrap();
+            build_calibration(&CameraChoice::Fallback, &BacklightChoice::Auto, white, None)
+                .unwrap();
         assert!(calibration.notes[0].starts_with("Backlight: closest CIE LED is"));
     }
 
@@ -642,6 +714,7 @@ mod tests {
             &CameraChoice::Curves(missing.clone()),
             &BacklightChoice::Led(LedKind::B3),
             [1.0; 3],
+            None,
         )
         .unwrap_err();
         assert!(e.starts_with("Could not read"));
@@ -649,11 +722,17 @@ mod tests {
             &CameraChoice::Fallback,
             &BacklightChoice::Csv(missing),
             [1.0; 3],
+            None,
         )
         .unwrap_err();
         assert!(e.starts_with("Could not read"));
-        let e = build_calibration(&CameraChoice::Fallback, &BacklightChoice::Auto, [0.0; 3])
-            .unwrap_err();
+        let e = build_calibration(
+            &CameraChoice::Fallback,
+            &BacklightChoice::Auto,
+            [0.0; 3],
+            None,
+        )
+        .unwrap_err();
         assert!(e.starts_with("Backlight from the white frame"));
     }
 }

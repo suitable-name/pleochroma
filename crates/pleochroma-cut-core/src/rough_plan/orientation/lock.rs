@@ -8,9 +8,13 @@
 //!   [`rough_with_locked_pieces`] turns a convex rough into one first, moved so its bounding box
 //!   starts at the origin as every imported rough is, which [`LockedRough::offset_mm`] reports);
 //! - keeps the locked piece out;
-//! - lists the locked stone first, outside the cut plan ([`LockedLayout`]): the guillotine cut
-//!   plan of the rest cannot in general be cut around a piece in the interior, so the results
-//!   say [`LOCKED_FIRST_NOTE`]. This limitation is stated in the manual too.
+//! - lists the locked stone first, outside the cut plan: the guillotine cut plan of the rest
+//!   cannot in general be cut around a piece in the interior, so the results say
+//!   [`LOCKED_FIRST_NOTE`]. This limitation is stated in the manual too.
+//!
+//! A rough that is a mesh (a scan, a notch) has air between its convex outline and its surface;
+//! a piece beside such air is clipped to the material before it becomes a shell (see
+//! [`locked_shell_around`]).
 //!
 //! The planner window keeps the locked stones and calls these functions; this module is the
 //! geometry and the data, with no window state.
@@ -22,7 +26,8 @@ use pleochroma::geometry::stone_metrics::measure_solid_with_vertices;
 
 use crate::rough_plan::{
     PlacedStone, RoughBase, RoughLayout, RoughModel,
-    shape::{InclusionFault, InclusionSet, RoughMesh, ShapeError, hull},
+    fit::DesignHull,
+    shape::{HullError, InclusionFault, InclusionSet, MeshError, RoughMesh, ShapeError, hull},
     stone_preform::piece_box_halfspaces,
 };
 
@@ -30,26 +35,100 @@ use crate::rough_plan::{
 /// micrometre: far below anything a saw cuts).
 const SHELL_INSET_MM: f64 = 1e-4;
 
+/// How far a corner of the locked stone may lie past a wall of the mesh before the wall counts
+/// as passing through the stone, in mm (a micrometre).
+const STONE_TOLERANCE_MM: f64 = 1e-3;
+
+/// Most rounds of cutting back a shell against a mesh; each round adds the walls it meets.
+const CLIP_ROUNDS: usize = 32;
+
 /// What the results say next to a plan that has locked stones.
 pub const LOCKED_FIRST_NOTE: &str =
     "The locked stone is cut first; the slabs below are for the remaining rough.";
 
 /// Why a piece could not be locked into the rough.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum LockError {
     /// The stone's piece box is not a usable solid.
     PieceUnusable,
+    /// The piece's solid is not a usable closed mesh.
+    PieceMesh(MeshError),
     /// The rough could not be measured or turned into a mesh rough.
-    Rough(String),
+    Rough(RoughFault),
     /// The piece does not lie in the rough's material (it reaches the surface, or crosses
     /// another locked piece).
-    Shell(String),
+    Shell(ShellFault),
+}
+
+/// Why the rough could not be measured or turned into a mesh rough.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RoughFault {
+    /// The rough's own shape is not valid.
+    Shape(ShapeError),
+    /// The rough's corners are not a usable hull.
+    Hull(HullError),
+    /// The rough has no volume.
+    NoVolume,
+}
+
+/// Why a piece does not lie in the rough's material.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ShellFault {
+    /// Locked stone `stone` (0-based, in the order given) fails the inclusion check: it reaches
+    /// the surface, lies outside the material, or crosses another locked piece or an inclusion.
+    Inclusion {
+        /// The locked stone, 0-based.
+        stone: usize,
+        /// What is wrong with its shell.
+        fault: InclusionFault,
+    },
+    /// The rough with its pieces is not valid for another reason.
+    Shape(ShapeError),
+    /// The pieces cannot be added to the rough's mesh.
+    Hull(HullError),
+    /// The clipped shell is not a usable closed mesh.
+    Mesh(MeshError),
+    /// A wall of the rough passes through the stone, so the piece cannot be cut back to the
+    /// material.
+    WallThroughStone,
+}
+
+impl fmt::Display for RoughFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Shape(error) => write!(f, "{error}"),
+            Self::Hull(error) => write!(f, "{error}"),
+            Self::NoVolume => f.write_str("the rough has no volume"),
+        }
+    }
+}
+
+impl fmt::Display for ShellFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Inclusion { stone, fault } => write!(
+                f,
+                "locked stone {}: {fault}. Move the stone or remove the lock.",
+                stone + 1
+            ),
+            Self::Shape(error) => write!(f, "{error}"),
+            Self::Hull(error) => write!(f, "{error}"),
+            Self::Mesh(error) => write!(f, "{error}"),
+            Self::WallThroughStone => f.write_str(
+                "a wall of the rough passes through the stone, so its piece cannot be cut \
+                 back to the material. Move the stone or remove the lock.",
+            ),
+        }
+    }
 }
 
 impl fmt::Display for LockError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::PieceUnusable => f.write_str("The locked stone's piece is not a usable solid."),
+            Self::PieceMesh(error) => {
+                write!(f, "The locked stone's piece is not a usable solid: {error}")
+            }
             Self::Rough(why) => write!(f, "The rough cannot take a locked piece: {why}"),
             Self::Shell(why) => write!(f, "The locked piece does not fit the rough: {why}"),
         }
@@ -70,12 +149,12 @@ fn shell_error(error: &ShapeError, own: usize) -> LockError {
                     InclusionFault::TooComplex | InclusionFault::Unusable
                 ) =>
         {
-            LockError::Shell(format!(
-                "locked stone {}: {reason}. Move the stone or remove the lock.",
-                index - own + 1
-            ))
+            LockError::Shell(ShellFault::Inclusion {
+                stone: index - own,
+                fault: reason,
+            })
         }
-        _ => LockError::Shell(error.to_string()),
+        _ => LockError::Shell(ShellFault::Shape(error.clone())),
     }
 }
 
@@ -90,43 +169,15 @@ pub struct LockedRough {
     pub offset_mm: [f64; 3],
 }
 
-/// A layout with its locked stones: the locked ones are cut first and are not part of the
-/// layout's cut plan, which is for the remaining rough.
-#[derive(Debug, Clone, PartialEq)]
-pub struct LockedLayout {
-    /// The locked stones, in the original frame, listed first.
-    pub locked: Vec<PlacedStone>,
-    /// The layout of the remaining rough (its stones and cut plan, original frame).
-    pub layout: RoughLayout,
-}
-
-impl LockedLayout {
-    /// Every stone, the locked ones first.
-    pub fn stones(&self) -> impl Iterator<Item = &PlacedStone> {
-        self.locked.iter().chain(&self.layout.stones)
-    }
-
-    /// The finished weight of all stones in carats.
-    #[must_use]
-    pub fn total_carat(&self) -> f64 {
-        self.locked.iter().map(|stone| stone.carat).sum::<f64>() + self.layout.total_carat
-    }
-
-    /// The finished volume of all stones in mm^3.
-    #[must_use]
-    pub fn total_volume_mm3(&self) -> f64 {
-        self.locked
-            .iter()
-            .map(|stone| stone.volume_mm3)
-            .sum::<f64>()
-            + self.layout.total_volume_mm3
-    }
-}
-
 /// The convex solid `n . p <= d` of `planes` as a closed mesh (vertices and fan-triangulated
-/// faces, wound outward), `None` when the planes bound no volume. Coincident planes count
-/// once; a plane that touches the solid in fewer than three corners is redundant and skipped.
-fn convex_mesh(planes: &[(DVec3, f64)], shift: DVec3) -> Option<RoughMesh> {
+/// faces, wound outward). Coincident planes count once; a plane that touches the solid in fewer
+/// than three corners is redundant and skipped.
+///
+/// # Errors
+///
+/// [`LockError::PieceUnusable`] when the planes bound no volume, [`LockError::PieceMesh`] when
+/// the solid is not a usable mesh.
+fn convex_mesh(planes: &[(DVec3, f64)], shift: DVec3) -> Result<RoughMesh, LockError> {
     let mut distinct: Vec<(DVec3, f64)> = Vec::with_capacity(planes.len());
     let scale = planes
         .iter()
@@ -140,10 +191,11 @@ fn convex_mesh(planes: &[(DVec3, f64)], shift: DVec3) -> Option<RoughMesh> {
             distinct.push((n, d));
         }
     }
-    let (_, corners) = measure_solid_with_vertices(&distinct)?;
+    let (_, corners) = measure_solid_with_vertices(&distinct).ok_or(LockError::PieceUnusable)?;
     if corners.len() < 4 {
-        return None;
+        return Err(LockError::PieceUnusable);
     }
+    let index = |i: usize| u32::try_from(i).map_err(|_| LockError::PieceUnusable);
     let eps = 1e-7 * scale;
     let mut tris: Vec<[u32; 3]> = Vec::new();
     for &(n, d) in &distinct {
@@ -164,15 +216,11 @@ fn convex_mesh(planes: &[(DVec3, f64)], shift: DVec3) -> Option<RoughMesh> {
             angle(a).total_cmp(&angle(b))
         });
         for k in 1..face.len() - 1 {
-            tris.push([
-                u32::try_from(face[0]).ok()?,
-                u32::try_from(face[k]).ok()?,
-                u32::try_from(face[k + 1]).ok()?,
-            ]);
+            tris.push([index(face[0])?, index(face[k])?, index(face[k + 1])?]);
         }
     }
     let moved: Vec<DVec3> = corners.iter().map(|&c| c - shift).collect();
-    RoughMesh::new(&moved, &tris).ok()
+    RoughMesh::new(&moved, &tris).map_err(LockError::PieceMesh)
 }
 
 /// The shell of `stone`'s piece: the sawn box clipped by `rough_halfspaces`.
@@ -188,16 +236,142 @@ pub fn locked_shell(
     rough_halfspaces: &[(DVec3, f64)],
     shift: [f64; 3],
 ) -> Result<RoughMesh, LockError> {
+    locked_shell_around(stone, rough_halfspaces, shift, None, &[])
+}
+
+/// [`locked_shell`] for a rough that is a mesh, for a stone that knows its own corners.
+///
+/// `mesh` is in the frame of `rough_halfspaces`; `stone_vertices` are the stone's corners in the
+/// frame of `rough_halfspaces` (the rough frame, mm, not moved by `shift`).
+///
+/// The sawn piece beside a notch or under a scan's surface holds air that the convex outline
+/// does not know of, and a shell that reaches the surface is refused. The shell is therefore
+/// cut back by the planes of the mesh's triangles that meet it, one wall at a time, each kept
+/// on the side of the stone's centre (the cutting-plane rule of the fit), until no triangle
+/// meets it. The result is a convex solid in the material that contains the stone's centre.
+/// With `None` and no corners it is [`locked_shell`].
+///
+/// A wall of the mesh that would cut the shell is added only when every corner of the stone lies
+/// on its material side (to within a micrometre); a wall that slices through the stone itself
+/// would leave a shell that does not hold it, so the lock is refused instead. A shell that is
+/// returned holds every corner of the stone.
+///
+/// # Errors
+///
+/// [`LockError::PieceUnusable`] when the piece is not a solid, [`LockError::Shell`] when a wall
+/// of the mesh passes through the stone.
+pub fn locked_shell_around(
+    stone: &PlacedStone,
+    rough_halfspaces: &[(DVec3, f64)],
+    shift: [f64; 3],
+    mesh: Option<&RoughMesh>,
+    stone_vertices: &[DVec3],
+) -> Result<RoughMesh, LockError> {
     let faces = piece_box_halfspaces(stone).ok_or(LockError::PieceUnusable)?;
     // Every plane moves in by a hair, so a piece that rests on the rough's surface (or on a
     // cut) does not share a face with it: the shell then lies strictly in the material, where
     // the mesh accepts an inclusion.
-    let planes: Vec<(DVec3, f64)> = faces
+    let mut planes: Vec<(DVec3, f64)> = faces
         .iter()
         .chain(rough_halfspaces)
         .map(|&(n, d)| (n, d - SHELL_INSET_MM))
         .collect();
-    convex_mesh(&planes, DVec3::from_array(shift)).ok_or(LockError::PieceUnusable)
+    if let Some(mesh) = mesh {
+        let centre = DVec3::from_array(stone.pose.center_mm);
+        clip_to_material(&mut planes, mesh, centre, stone_vertices)?;
+    }
+    convex_mesh(&planes, DVec3::from_array(shift))
+}
+
+/// The corners of `stone` in the rough frame, in mm, for the `stone_vertices` of
+/// [`locked_shell_around`] and the `corners` of [`rough_with_locked_pieces`].
+///
+/// With the stone's design outline `hull` these are its vertices under the stone's pose. A box
+/// stone (the planner's own form, which is its axis-aligned box) takes `None` and gives the eight
+/// corners of that box.
+#[must_use]
+pub fn stone_corners_mm(stone: &PlacedStone, hull: Option<&DesignHull>) -> Vec<DVec3> {
+    let centre = DVec3::from_array(stone.pose.center_mm);
+    if let Some(hull) = hull {
+        let [ax, ay, az] = stone.pose.axes.map(DVec3::from_array);
+        let scale = stone.pose.mm_per_unit;
+        return hull
+            .vertices
+            .iter()
+            .map(|&[x, y, z]| centre + scale * (x * ax + y * ay + z * az))
+            .collect();
+    }
+    let half = DVec3::from_array(stone.stone_size_mm) * 0.5;
+    let mut corners = Vec::with_capacity(8);
+    for sx in [-1.0, 1.0] {
+        for sy in [-1.0, 1.0] {
+            for sz in [-1.0, 1.0] {
+                corners.push(centre + half * DVec3::new(sx, sy, sz));
+            }
+        }
+    }
+    corners
+}
+
+/// Adds to `planes` the planes of the triangles of `mesh` that meet the solid they bound, each
+/// with the side that holds `centre`, until none does (at most [`CLIP_ROUNDS`] rounds).
+///
+/// # Errors
+///
+/// [`LockError::Shell`] when a plane to add has a corner of `stone_vertices` on its air side
+/// (more than [`STONE_TOLERANCE_MM`] past it): the wall passes through the stone.
+fn clip_to_material(
+    planes: &mut Vec<(DVec3, f64)>,
+    mesh: &RoughMesh,
+    centre: DVec3,
+    stone_vertices: &[DVec3],
+) -> Result<(), LockError> {
+    let mut blockers = Vec::new();
+    let mut known: Vec<(DVec3, f64)> = Vec::new();
+    let mut rows = Vec::new();
+    for _ in 0..CLIP_ROUNDS {
+        mesh.polytope_blockers(planes, 0.0, &mut blockers);
+        if blockers.is_empty() {
+            return Ok(());
+        }
+        let Some((_, corners)) = measure_solid_with_vertices(planes) else {
+            return Ok(());
+        };
+        let violation = |n: DVec3, d: f64| {
+            corners
+                .iter()
+                .map(|corner| n.dot(*corner) - d)
+                .fold(f64::NEG_INFINITY, f64::max)
+        };
+        let violations: Vec<f64> = blockers
+            .iter()
+            .map(|&t| {
+                let (n, d) = mesh.triangle_plane(t);
+                violation(n, d)
+            })
+            .collect();
+        mesh.blocker_rows_scored(
+            &blockers,
+            &violations,
+            &known,
+            |n, d| n.dot(centre) <= d,
+            &mut rows,
+        );
+        if rows.is_empty() {
+            return Ok(());
+        }
+        for &(n, d) in &rows {
+            if stone_vertices
+                .iter()
+                .any(|&vertex| n.dot(vertex) > d + STONE_TOLERANCE_MM)
+            {
+                return Err(LockError::Shell(ShellFault::WallThroughStone));
+            }
+            known.push((n, d));
+            planes.push((n, d - SHELL_INSET_MM));
+        }
+    }
+    Ok(())
 }
 
 /// `model` with the pieces of `locked` added as inclusions (margin 0), ready to plan on the
@@ -212,9 +386,16 @@ pub fn locked_shell(
 ///
 /// [`LockError`] when the rough cannot be measured, a piece is not a solid, or a piece does not
 /// lie in the rough's material.
+///
+/// `corners[i]` are the corners of `locked[i]` in the rough frame (see [`stone_corners_mm`]). On a
+/// rough that is a mesh, a piece is cut back to the material by the walls of the mesh; a wall that
+/// would cut through the stone itself refuses the lock ([`ShellFault::WallThroughStone`]). An
+/// empty entry, or a list that ends before `locked` does, leaves that stone unchecked: its shell
+/// is then the cut-back piece, which a wall through the stone leaves without part of the stone.
 pub fn rough_with_locked_pieces(
     model: &RoughModel,
     locked: &[PlacedStone],
+    corners: &[Vec<DVec3>],
 ) -> Result<LockedRough, LockError> {
     if locked.is_empty() {
         return Ok(LockedRough {
@@ -224,7 +405,7 @@ pub fn rough_with_locked_pieces(
     }
     let halfspaces = model
         .halfspaces()
-        .map_err(|error| LockError::Rough(error.to_string()))?;
+        .map_err(|error| LockError::Rough(RoughFault::Shape(error)))?;
     // A block, cylinder or pebble that has inclusions of its own keeps its base, its cuts and
     // its frame: the locked pieces join its inclusions. (Turned into a hull, a cut that slices
     // one of its inclusions would leave the shell through the hull's surface.)
@@ -236,7 +417,7 @@ pub fn rough_with_locked_pieces(
         let inclusions = model
             .inclusions
             .appended(shells)
-            .map_err(|error| LockError::Shell(error.to_string()))?;
+            .map_err(|error| LockError::Shell(ShellFault::Hull(error)))?;
         let with_pieces = model.clone().with_inclusion_set(inclusions);
         with_pieces
             .check_inclusions()
@@ -251,19 +432,30 @@ pub fn rough_with_locked_pieces(
     } else {
         let solid = model
             .solid()
-            .map_err(|error| LockError::Rough(error.to_string()))?;
-        let (_, corners) = measure_solid_with_vertices(&solid.planes)
-            .ok_or_else(|| LockError::Rough("the rough has no volume".to_string()))?;
-        let base =
-            hull::import_hull(&corners).map_err(|error| LockError::Rough(format!("{error:?}")))?;
+            .map_err(|error| LockError::Rough(RoughFault::Shape(error)))?;
+        let (_, rough_corners) = measure_solid_with_vertices(&solid.planes)
+            .ok_or(LockError::Rough(RoughFault::NoVolume))?;
+        let base = hull::import_hull(&rough_corners)
+            .map_err(|error| LockError::Rough(RoughFault::Hull(error)))?;
         (base, Vec::new(), solid.bbox_min)
+    };
+    // A hull imported from a mesh has air between its convex outline and its surface: the
+    // pieces are clipped to the material. A convex hull has no mesh.
+    let mesh = if matches!(model.base, RoughBase::Hull { .. }) {
+        model.mesh()
+    } else {
+        None
     };
     let shells = locked
         .iter()
-        .map(|stone| locked_shell(stone, &halfspaces, offset.to_array()))
+        .enumerate()
+        .map(|(i, stone)| {
+            let own = corners.get(i).map_or(&[][..], Vec::as_slice);
+            locked_shell_around(stone, &halfspaces, offset.to_array(), mesh.as_deref(), own)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let base = hull::add_inclusion_meshes(&base, &shells, 0.0)
-        .map_err(|error| LockError::Shell(format!("{error:?}")))?;
+        .map_err(|error| LockError::Shell(ShellFault::Hull(error)))?;
     Ok(LockedRough {
         model: RoughModel {
             base,

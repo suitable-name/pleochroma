@@ -7,7 +7,7 @@
 
 use crate::{
     BatchModel, EditorModel, GuideModel, LibraryModel, MainWindow, PreferencesModel,
-    RenderJobsModel, RiChartModel, SolidPreviewModel,
+    RenderJobsModel, RiChartModel, SolidPreviewModel, ViewportModel,
 };
 use slint::ComponentHandle;
 use std::collections::HashSet;
@@ -32,7 +32,7 @@ pub enum GuideGroup {
     PreformTab,
     /// Deep Solve, Optimize, Retarget, Snapshot, Compare, Tilt Curves and Preferences.
     Advanced,
-    /// Live Render, the Cutting Instructions tab and the Files tab.
+    /// The Design place's side panel tabs, the Cutting Instructions tab and the Files tab.
     ViewTabs,
     /// Load, Open, Save and every export.
     FileOps,
@@ -96,7 +96,7 @@ pub enum Fact {
     TiltBatchRunning,
     /// The render queue holds at least one job (`RenderJobsModel.has_jobs`).
     HasJobs,
-    /// The live view shows the view of a render job (`RenderJobsModel.job_view_id >= 0`).
+    /// The picture shows the view of a render job (`RenderJobsModel.job_view_id >= 0`).
     JobViewShown,
     /// The job view on screen can update its job (`RenderJobsModel.job_view_can_update`).
     JobViewCanUpdate,
@@ -104,15 +104,16 @@ pub enum Fact {
     CanQueueCheckSet,
     /// The Simple interface is on (otherwise Advanced).
     SimpleInterface,
-    /// The 3D tab is showing the Edit view.
+    /// The Design place is on screen.
     EditView,
-    /// The 3D tab is showing the Live Render.
-    LiveRenderView,
+    /// The picture shows the editor's design (`ViewportModel.view_owner == 1`), not a library
+    /// design or a render job's view.
+    EditorDesignShown,
     /// The Cutting Instructions tab is on screen.
     CuttingTablePage,
     /// The Files & Downloads tab is on screen.
     FilesPage,
-    /// The Edit view's viewport is in Diagram mode.
+    /// The picture is in Diagram mode.
     DiagramView,
     /// The guide leaves this group of controls usable (always true while it is closed).
     Allows(GuideGroup),
@@ -191,9 +192,12 @@ impl CommandState {
             Fact::SimpleInterface,
             ui.global::<PreferencesModel>().get_simple_mode(),
         );
-        let (tab, view) = (ui.get_active_tab(), ui.get_render_view_tab());
-        state.set(Fact::EditView, tab == 0 && view == 1);
-        state.set(Fact::LiveRenderView, tab == 0 && view == 0);
+        let tab = ui.get_active_tab();
+        state.set(Fact::EditView, tab == 0);
+        state.set(
+            Fact::EditorDesignShown,
+            ui.global::<ViewportModel>().get_view_owner() == 1,
+        );
         state.set(Fact::CuttingTablePage, tab == 1);
         state.set(Fact::FilesPage, tab == 2);
         state.set(
@@ -230,7 +234,8 @@ impl CommandState {
 #[cfg(test)]
 impl CommandState {
     /// A state in which every ordinary command is available: a design is open with a tier
-    /// selected, nothing is running, the guide is closed and the Edit view is showing.
+    /// selected, nothing is running, the guide is closed and the Design place is showing the
+    /// editor's design.
     /// "Running" facts are on so the cancel commands are available too.
     #[must_use]
     pub fn ready() -> Self {
@@ -254,6 +259,7 @@ impl CommandState {
             Fact::JobViewCanUpdate,
             Fact::CanQueueCheckSet,
             Fact::EditView,
+            Fact::EditorDesignShown,
         ] {
             state.set(fact, true);
         }

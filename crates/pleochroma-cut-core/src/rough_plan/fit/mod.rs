@@ -40,15 +40,14 @@
 //! starts in several different optima instead of polishing one of them three times.
 
 mod orient;
+mod polish;
 mod ruled;
 mod support;
 
-pub use orient::{
-    EXACT_LEVEL, EXACT_ORIENTATIONS, EXACT_SPINS, SCREEN_LEVEL, SCREEN_ORIENTATIONS, SCREEN_SPINS,
-};
 pub use ruled::{
-    fit_shortlisted_in_cone, fit_single_stones_by_rule, fit_single_stones_ruled, merge_fits_scored,
-    merge_rule_passes, rescale_pose, rule_passes, screen_designs_in_cone,
+    FitInput, fit_shortlisted_in_cone, fit_single_stones_by_rule, fit_single_stones_ruled,
+    merge_fits_scored, merge_pass_fits, merge_rule_passes, rescale_pose, rule_passes,
+    screen_designs_in_cone,
 };
 
 #[cfg(test)]
@@ -62,10 +61,13 @@ mod tests_search;
 
 use glam::DVec3;
 
-use orient::{
-    Quat, diagonal_perturbation, generate_orientations, perturbation, screening_orientations,
-};
-use ruled::{FitLimits, PoseLimits};
+use orient::{EXACT_LEVEL, EXACT_SPINS, Quat, generate_orientations, screening_orientations};
+#[cfg(test)]
+use orient::{EXACT_ORIENTATIONS, SCREEN_LEVEL, SCREEN_ORIENTATIONS, SCREEN_SPINS};
+use polish::polish_orientation;
+#[cfg(test)]
+use polish::{POLISH_DIAGONAL_BELOW, POLISH_MIN_STEP, POLISH_START_STEP, polish_moves};
+use ruled::{FitLimits, PoseLimits, fit_pass};
 use support::{StoneGuard, SupportWorkspace, compute_proxy_vertices, opposite_pairs};
 
 use crate::{
@@ -77,21 +79,6 @@ use crate::{
     yield_metrics::carat_weight,
 };
 
-/// Initial step size in radians for pattern search polishing (6 degrees = 0.105 rad).
-const POLISH_START_STEP: f64 = 0.105;
-/// Lower termination threshold for pattern search step size in radians (about 0.05 degrees).
-///
-/// The step is halved from [`POLISH_START_STEP`] until it falls below this, so the last step
-/// tried is `0.105 / 64 = 0.00164 rad` (0.094 degrees).
-const POLISH_MIN_STEP: f64 = 0.000_872_5;
-/// Steps below this also try moves about two axes at once. With the halving above these are
-/// the last two step sizes, `0.00328` and `0.00164 rad`, where a single-axis search stalls on
-/// the ridges of the scale function.
-const POLISH_DIAGONAL_BELOW: f64 = 4.0 * POLISH_MIN_STEP;
-/// Most evaluations one single-axis step size may spend.
-const POLISH_MAX_EVALS_PER_STEP: usize = 40;
-/// Most evaluations one step size with diagonal moves may spend (five passes of 18 moves).
-const POLISH_MAX_EVALS_DIAGONAL: usize = 90;
 /// Smallest number of designs that get an exact search.
 const SHORTLIST_MIN: usize = 48;
 /// Orientation basins kept per design by the exact stage.
@@ -262,20 +249,15 @@ pub fn fit_single_stones_with(
     mesh: Option<FitMesh<'_>>,
     on_progress: &mut dyn FnMut(PlanProgress) -> bool,
 ) -> Option<Vec<SingleFit>> {
-    if hulls.is_empty() || keep == 0 {
-        return Some(Vec::new());
-    }
-
-    let scores = screen_designs_with(coarse_region, hulls, settings, mesh, on_progress)?;
-    let mut chosen = shortlist(&scores, keep);
-    chosen.sort_unstable();
-    let subset: Vec<DesignHull> = hulls
-        .iter()
-        .filter(|hull| chosen.binary_search(&hull.entry_id).is_ok())
-        .cloned()
-        .collect();
-
-    let fits = fit_shortlisted_with(region, &subset, settings, mesh, on_progress)?;
+    let input = FitInput {
+        region,
+        coarse_region,
+        hulls,
+        settings,
+        keep,
+        mesh,
+    };
+    let fits = fit_pass(&input, None, on_progress)?;
     Some(merge_fits(fits, keep))
 }
 
@@ -299,10 +281,9 @@ pub fn fit_single_stones_with(
 pub fn screen_designs(
     coarse_region: &[(DVec3, f64)],
     hulls: &[DesignHull],
-    settings: &PlanSettings,
     on_progress: &mut dyn FnMut(PlanProgress) -> bool,
 ) -> Option<Vec<(i64, f64)>> {
-    screen_designs_with(coarse_region, hulls, settings, None, on_progress)
+    screen_designs_in_mesh(coarse_region, hulls, None, on_progress)
 }
 
 /// [`screen_designs`] for a rough that may have a non-convex `mesh`.
@@ -311,10 +292,9 @@ pub fn screen_designs(
 /// full-outline evaluation that decides the score is checked against the mesh, so the
 /// score is the volume of a stone that lies in the material. With `None` it is
 /// [`screen_designs`], bit for bit.
-pub fn screen_designs_with(
+pub fn screen_designs_in_mesh(
     coarse_region: &[(DVec3, f64)],
     hulls: &[DesignHull],
-    _settings: &PlanSettings,
     mesh: Option<FitMesh<'_>>,
     on_progress: &mut dyn FnMut(PlanProgress) -> bool,
 ) -> Option<Vec<(i64, f64)>> {
@@ -327,7 +307,7 @@ pub fn screen_designs_with(
     )
 }
 
-/// [`screen_designs_with`] over the orientation table `screen_orients` (the rule-restricted fit
+/// [`screen_designs_in_mesh`] over the orientation table `screen_orients` (the rule-restricted fit
 /// passes its own, see `ruled`).
 fn screen_designs_over(
     coarse_region: &[(DVec3, f64)],
@@ -750,132 +730,4 @@ fn insert_candidate(kept: &mut Vec<OrientCandidate>, candidate: OrientCandidate,
     }
     kept.push(candidate);
     kept.sort_by(|item_a, item_b| item_b.0.total_cmp(&item_a.0));
-}
-
-/// The scale, centre and orientation a polish is currently at.
-struct PolishPose {
-    k: f64,
-    center: [f64; 3],
-    quat: Quat,
-}
-
-/// The rotations one polish pass tries at `step`, in order: the six single-axis moves and,
-/// when `diagonal`, the twelve moves about two axes at once.
-fn polish_moves(step: f64, diagonal: bool) -> Vec<Quat> {
-    let mut moves = Vec::with_capacity(18);
-    for axis in 0..3 {
-        for sign in [1.0, -1.0] {
-            moves.push(perturbation(axis, sign, step));
-        }
-    }
-    if diagonal {
-        for (first, second) in [(0, 1), (0, 2), (1, 2)] {
-            for sign_first in [1.0, -1.0] {
-                for sign_second in [1.0, -1.0] {
-                    moves.push(diagonal_perturbation(
-                        first,
-                        second,
-                        sign_first,
-                        sign_second,
-                        step,
-                    ));
-                }
-            }
-        }
-    }
-    moves
-}
-
-/// Applies the best strictly improving move of `moves` again and again until none improves
-/// or `cap` evaluations are spent.
-///
-/// With a `guard` a move that improves on the best so far is verified against the mesh
-/// (and replaced by the verified pose) before it counts; one that does not improve is
-/// never verified.
-fn polish_step(
-    pose: &mut PolishPose,
-    moves: &[Quat],
-    cap: usize,
-    vertices: &[[f64; 3]],
-    region: &[(DVec3, f64)],
-    workspace: &mut SupportWorkspace,
-    limits: PoseLimits<'_, '_>,
-) {
-    let guard = limits.guard;
-    let mut evals = 0;
-    while evals < cap {
-        let mut best: Option<(f64, Quat, [f64; 3])> = None;
-        let mut best_k = pose.k;
-        for delta in moves {
-            if evals >= cap {
-                break;
-            }
-            evals += 1;
-
-            let cand_q = pose.quat.mul(*delta).normalize();
-            let cand_axes = cand_q.columns();
-            // A rule-restricted fit never leaves the rule's cone.
-            if !limits.allows(&cand_axes) {
-                continue;
-            }
-            let mut found = workspace.evaluate(&cand_axes, region, vertices);
-            if let (Some(guard), Some(first)) = (guard, found)
-                && first.0 > best_k
-            {
-                found = workspace.verify_in_mesh(&cand_axes, vertices, guard, first);
-            }
-            if let Some((cand_k, cand_t)) = found
-                && cand_k > best_k
-            {
-                best_k = cand_k;
-                best = Some((cand_k, cand_q, cand_t));
-            }
-        }
-
-        let Some((k, quat, center)) = best else {
-            break;
-        };
-        *pose = PolishPose { k, center, quat };
-    }
-}
-
-/// Refines an orientation using pattern search down to a step of about 0.09 degrees.
-///
-/// The step starts at [`POLISH_START_STEP`] and is halved while it is at least
-/// [`POLISH_MIN_STEP`]; the last two step sizes also try moves about two axes at once.
-/// A move is only accepted when it strictly increases the scale, so the returned scale is
-/// never below `init_k`. With a `guard` (see [`polish_step`]) `init_k` must already be a
-/// verified scale, and every pose reached is.
-fn polish_orientation(
-    init_quat: Quat,
-    init_k: f64,
-    init_t: [f64; 3],
-    vertices: &[[f64; 3]],
-    region: &[(DVec3, f64)],
-    workspace: &mut SupportWorkspace,
-    limits: PoseLimits<'_, '_>,
-) -> (f64, [f64; 3], Quat) {
-    let mut pose = PolishPose {
-        k: init_k,
-        center: init_t,
-        quat: init_quat,
-    };
-
-    let mut step = POLISH_START_STEP;
-    loop {
-        if step < POLISH_MIN_STEP {
-            break;
-        }
-        let diagonal = step < POLISH_DIAGONAL_BELOW;
-        let cap = if diagonal {
-            POLISH_MAX_EVALS_DIAGONAL
-        } else {
-            POLISH_MAX_EVALS_PER_STEP
-        };
-        let moves = polish_moves(step, diagonal);
-        polish_step(&mut pose, &moves, cap, vertices, region, workspace, limits);
-        step *= 0.5;
-    }
-
-    (pose.k, pose.center, pose.quat)
 }

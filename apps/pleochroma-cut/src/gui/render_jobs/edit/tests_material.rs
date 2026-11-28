@@ -235,9 +235,9 @@ fn a_zoned_material_moves_its_zones_to_the_job_and_back() {
     assert!(change.zoning.is_some());
     assert!(change.material.zoning.is_none(), "the scene holds none");
     assert_eq!(change.material.absorption_unit, AbsorptionUnit::PerMm);
-    let zones = change.zoning.clone();
+    let expected_zoning = change.zoning.clone();
     let zoned = applied(&job, change);
-    assert_eq!(zoned.zoning, zones);
+    assert_eq!(zoned.zoning, expected_zoning);
     assert_eq!(zoned.format, 5);
 
     let back = resolve_job_material(&RenderContext::default(), &zoned, "Quartz").expect("plain");

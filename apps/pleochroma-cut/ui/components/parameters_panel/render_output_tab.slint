@@ -13,7 +13,7 @@ import { SliderRow } from "parts.slint";
 import { KitCard, KitFillSegments, KitFoldCard, KitIcons, KitInlineSlider, KitSection, KitSwitchRow } from "../kit/kit.slint";
 import { KitQualityTile, KitRowName, KitSummaryRow } from "../kit/r2r.slint";
 
-// The Parameters dock's Render tab: the technical render options. One quality choice up top (the
+// The Design panel's Render tab: the technical render options. One quality choice up top (the
 // presets Draft, Balanced, High and Custom), the details folded under it, compute as status rows,
 // what the export dialogs start from and the library thumbnails. The pickers read and write
 // `SettingsModel`.
@@ -311,7 +311,7 @@ export component RenderOutputTab inherits VerticalLayout {
     if GuideModel.shows_advanced(): KitFoldCard {
         icon: KitIcons.library;
         label: "Library Thumbnails";
-        summary: (SettingsModel.thumbnail_renderer_index == 0 ? "Path-traced" : "Ray-traced") + " · " + (SettingsModel.thumbnail_backdrop_index == 2 ? "white" : (SettingsModel.thumbnail_backdrop_index == 3 ? "black" : "grey"));
+        summary: (SettingsModel.thumbnail_renderer_index == 0 ? "Path-traced" : "Ray-traced") + " · " + (SettingsModel.thumbnail_backdrop_index == 2 ? "white" : (SettingsModel.thumbnail_backdrop_index == 3 ? "black" : "gray"));
 
         HorizontalLayout {
             height: 32px;
@@ -340,7 +340,7 @@ export component RenderOutputTab inherits VerticalLayout {
             KitRowName {
                 text: "Backdrop";
                 full: "Thumbnail Backdrop";
-                hint: "The tray the catalogue pictures are drawn on. Grey\nsets colorless stones apart from their background;\nchanging it marks existing pictures outdated once.";
+                hint: "The tray the catalog pictures are drawn on. Gray\nsets colorless stones apart from their background;\nchanging it marks existing pictures outdated once.";
             }
             Rectangle {
                 horizontal-stretch: 1;
@@ -349,16 +349,16 @@ export component RenderOutputTab inherits VerticalLayout {
                 KitFillSegments {
                     width: 100%;
                     height: 100%;
-                    labels: ["White", "Grey", "Black"];
+                    labels: ["White", "Gray", "Black"];
                     picked: SettingsModel.thumbnail_backdrop_index == 2 ? 0 : (SettingsModel.thumbnail_backdrop_index == 1 ? 1 : 2);
                     selected(idx) => { SettingsModel.thumbnail_backdrop_selected([2, 1, 3][idx]); }
                 }
-                Tooltip { text: @markdown("The tray the catalogue pictures are drawn on. Grey\nsets colorless stones apart from their background;\nchanging it marks existing pictures outdated once."); }
+                Tooltip { text: @markdown("The tray the catalog pictures are drawn on. Gray\nsets colorless stones apart from their background;\nchanging it marks existing pictures outdated once."); }
             }
         }
         SliderRow {
             text: "Preview Image Size";
-            hint: "Preview Image Size: the width of the small pictures\nthe catalogue draws for each design, in pixels. Larger\npictures are sharper and take longer to draw.";
+            hint: "Preview Image Size: the width of the small pictures\nthe catalog draws for each design, in pixels. Larger\npictures are sharper and take longer to draw.";
             value_text: Math.round(SettingsModel.preview_size_val) + "px";
             minimum: SettingsModel.preview_size_min;
             maximum: SettingsModel.preview_size_max;
@@ -368,7 +368,7 @@ export component RenderOutputTab inherits VerticalLayout {
         }
         if SettingsModel.thumbnail_renderer_index == 0: SliderRow {
             text: "Preview Samples";
-            hint: "Preview Samples: how many light paths are traced for each pixel of a\ncatalogue picture. More samples mean less grain and a slower batch.";
+            hint: "Preview Samples: how many light paths are traced for each pixel of a\ncatalog picture. More samples mean less grain and a slower batch.";
             value_text: Math.round(SettingsModel.preview_spp_val) + "";
             minimum: SettingsModel.preview_samples_min;
             maximum: SettingsModel.preview_samples_max;

@@ -30,6 +30,9 @@ const SURFACE_ULP_BUDGET: u32 = 1024;
 /// The budget for the ground event: a micro-normal sample, a refraction and a table lookup chain.
 const GROUND_ULP_BUDGET: u32 = 2048;
 const SURFACE_ABS_FLOOR: f32 = 1e-5;
+/// The ground albedo lookup reads its table through `acos(cos_i)`, and the driver's `acos` is less
+/// exact than the CPU's; the worst measured difference is 9.0e-5 (at `cos_i = 0.15`).
+const ALBEDO_ABS_FLOOR: f32 = 2e-4;
 /// WGSL `sin`/`cos` are bounded only absolutely (2^-11), so a near-zero component of the scratch
 /// direction can differ by many ULP. 1e-4 is about 0.006 degrees of tilt.
 const DIRECTION_ABS_FLOOR: f32 = 1e-4;
@@ -232,7 +235,10 @@ fn tis_cases() -> Vec<SurfTisCase> {
     let mut cases = Vec::new();
     for &rq_nm in &[0.5f32, 2.0, 5.0, 20.0, 80.0, 300.0] {
         for &(n1, n2) in &[(1.0f32, 1.76f32), (1.76, 1.0), (1.54, 1.0), (1.0, 1.54)] {
-            for (k, &cos_i) in [0.2f32, 0.6, 0.95, 1.0].iter().enumerate() {
+            for (k, &cos_i) in [0.02f32, 0.05, 0.2, 0.4, 0.6, 0.8, 0.95, 0.99, 1.0]
+                .iter()
+                .enumerate()
+            {
                 cases.push(SurfTisCase {
                     rq_nm,
                     n1,
@@ -520,7 +526,7 @@ const _: () = assert!(size_of::<SurfAlbedoCase>() == 16);
 fn albedo_cases() -> Vec<SurfAlbedoCase> {
     let mut cases = Vec::new();
     for &alpha in &[0.03f32, 0.05, 0.12, 0.3, 0.45, 0.7, 1.0] {
-        for &cos_i in &[0.05f32, 0.3, 0.7, 1.0] {
+        for &cos_i in &[0.01f32, 0.05, 0.15, 0.3, 0.5, 0.7, 0.9, 0.99, 1.0] {
             for &eta_rel in &[0.57f32, 0.65, 1.0, 1.54, 1.76] {
                 cases.push(SurfAlbedoCase {
                     alpha,
@@ -552,7 +558,7 @@ pub fn run_surface_albedo(
     );
     for (idx, case) in cases.iter().enumerate() {
         let expected = compensation::ground_albedo(case.alpha, case.cos_i, case.eta_rel);
-        acc.record(case, "albedo", expected, gpu[idx]);
+        acc.record_with_floor(case, "albedo", expected, gpu[idx], ALBEDO_ABS_FLOOR);
     }
     acc.finish()
 }
@@ -601,8 +607,11 @@ fn ground_cases() -> Vec<SurfGroundCase> {
     ];
     // (n1, n2)
     let interfaces = [(1.0f32, 1.76f32), (1.76, 1.0), (1.54, 1.0)];
-    // The incident direction against the macro normal: steep and shallow.
-    let incidences = [0.9f32, 0.45];
+    // The incident direction against the macro normal: steep and shallow, near normal incidence
+    // and near grazing (a ground event on a steep facet). Exact normal incidence is not a case:
+    // there the local incident direction is `(noise, noise, 1)` and the sampler builds its basis
+    // from that noise, so the CPU and the GPU turn the sample by different azimuths.
+    let incidences = [0.9f32, 0.45, 0.999, 0.99, 0.2, 0.05];
     // (u1, u2, u_branch): a reflection draw and a transmission draw clear of every clamp.
     let draws = [
         (0.13f32, 0.37f32, 0.001f32),

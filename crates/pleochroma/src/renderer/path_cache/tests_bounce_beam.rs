@@ -227,15 +227,25 @@ fn an_entry_hit_has_no_segment_depths() {
     assert_eq!(input.state.stokes, state_of(ray, false).stokes);
 }
 
-/// Pin (guide section 10.1): the ordinary and extraordinary children of one internal reflection
-/// share the Poynting direction `s`.
+/// The ordinary and extraordinary children of one internal reflection share the wave normal `k`;
+/// the ordinary child's energy direction `s` is that wave normal, the extraordinary child's is the
+/// Poynting direction of its own mode, which differs from the ordinary one by the walk-off.
 #[test]
-fn the_o_and_e_children_of_one_internal_reflection_share_s() {
+fn the_o_and_e_children_of_one_internal_reflection_follow_their_own_mode() {
     let rig = Rig::cube_from_above(uniaxial_glass());
     let prepared = PreparedMaterial::new(&rig.material);
     let hero = hero_of(&prepared);
     let ray = inside_ray();
     let (hit, side) = hit_for(&rig, ray);
+    let (input, _) = prepare_bounce(
+        &hero,
+        &rig.planes,
+        state_of(ray, true),
+        ray,
+        &hit,
+        side,
+        None,
+    );
     let explicit = ExplicitHit {
         point: ray.origin + hit.t * ray.dir,
         facet: hit.facet_idx,
@@ -262,7 +272,25 @@ fn the_o_and_e_children_of_one_internal_reflection_share_s() {
     );
     assert!(!reflected[0].state.is_ext);
     assert!(reflected[1].state.is_ext);
-    assert_eq!(reflected[0].s, reflected[1].s);
     assert_eq!(reflected[0].state.k, reflected[1].state.k);
+    assert!(
+        (reflected[0].s - reflected[0].state.k).length() < 1.0e-5,
+        "the ordinary child's s is its wave normal"
+    );
+    let expected = crate::optics::raytracer::refraction::poynting_dir_for_mode(
+        &hero.ctx,
+        &input.geo,
+        reflected[1].state.k,
+        true,
+        true,
+    );
+    assert!(
+        (reflected[1].s - expected).length() < 1.0e-5,
+        "the extraordinary child's s is the Poynting direction of its own mode"
+    );
+    assert!(
+        (reflected[1].s - reflected[0].s).length() > 1.0e-5,
+        "the walk-off separates the two energy directions"
+    );
     assert_eq!(expansion.children.len(), 3, "plus the transmitted child");
 }

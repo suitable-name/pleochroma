@@ -14,7 +14,7 @@
 //! any number of lanes.
 
 use super::{
-    pool::CandidatePool,
+    pool::{CandidatePool, similar},
     search::{SearchStage, StartProgress, splitmix64_next},
 };
 use std::{
@@ -22,17 +22,12 @@ use std::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-/// The number of primes tabulated for the Halton bases; more free tiers than this fall
-/// back to plain splitmix64 uniforms (such designs never multistart, see the cost rule).
-const MAX_HALTON_DIMS: usize = 100;
+mod halton;
+pub(super) use halton::{halton_points, map_point};
 
 /// Every [`LOCAL_PERIOD`]-th screening draw is a local one (a box shrunk around the
 /// incumbent); the rest are global.
 const LOCAL_PERIOD: usize = 3;
-
-/// How much of the box a local draw spans, as a fraction of each side's reach from the
-/// incumbent.
-const LOCAL_FRACTION: f64 = 0.3;
 
 /// Screening draws per extra start.
 const DRAWS_PER_START: usize = 4;
@@ -40,11 +35,9 @@ const DRAWS_PER_START: usize = 4;
 /// The most screening draws a run makes.
 const MAX_DRAWS: usize = 64;
 
-/// Sweeps' worth of evaluations (per free tier) every start must be able to afford.
+/// Evaluations per free tier every start must be able to afford: eight, a little under four
+/// sweeps (a sweep costs `2 * free + 2` evaluations).
 const MIN_SWEEPS_PER_START: usize = 8;
-
-/// Tolerance so a gap of exactly the separation counts as distinct.
-const SEPARATION_TOLERANCE_DEG: f64 = 1e-9;
 
 /// How many starts a run really uses: `starts` capped so every start gets at least
 /// `8 * free_tier_count` evaluations of `budget`, and never below one (`0` and `1` both
@@ -74,107 +67,11 @@ pub(super) fn polished_starts(starts: usize, keep_candidates: usize) -> usize {
     starts.min(keep_candidates.max(1))
 }
 
-/// `index` read in `base` and mirrored about the radix point: the van der Corput term.
-fn radical_inverse(mut index: u64, base: u64) -> f64 {
-    let mut fraction = 1.0_f64;
-    let mut value = 0.0_f64;
-    let base_f = base as f64;
-    while index > 0 {
-        fraction /= base_f;
-        value = fraction.mul_add((index % base) as f64, value);
-        index /= base;
-    }
-    value
-}
-
-/// The first `count` primes.
-fn first_primes(count: usize) -> Vec<u64> {
-    let mut primes: Vec<u64> = Vec::with_capacity(count);
-    let mut candidate = 2_u64;
-    while primes.len() < count {
-        if primes.iter().all(|&p| !candidate.is_multiple_of(p)) {
-            primes.push(candidate);
-        }
-        candidate += 1;
-    }
-    primes
-}
-
-/// A uniform `[0, 1)` value from 64 random bits.
-fn unit_from_bits(bits: u64) -> f64 {
-    (bits >> 11) as f64 / (1_u64 << 53) as f64
-}
-
-/// `count` points of a scrambled Halton sequence in `dims` dimensions, every
-/// coordinate in `[0, 1)`: the first `dims` primes as bases, the points indexed from one,
-/// each dimension shifted modulo one by a constant drawn from `seed` (a Cranley-Patterson
-/// rotation). Deterministic for `(seed, dims, count)`; the first `n` points do not
-/// depend on `count`. More than 100 dimensions fall back to splitmix64 uniforms.
-pub(super) fn halton_points(seed: u64, dims: usize, count: usize) -> Vec<Vec<f64>> {
-    let mut state = seed ^ 0xA5A5_A5A5_A5A5_A5A5;
-    if dims > MAX_HALTON_DIMS {
-        return (0..count)
-            .map(|_| {
-                (0..dims)
-                    .map(|_| unit_from_bits(splitmix64_next(&mut state)))
-                    .collect()
-            })
-            .collect();
-    }
-    let shifts: Vec<f64> = (0..dims)
-        .map(|_| unit_from_bits(splitmix64_next(&mut state)))
-        .collect();
-    let bases = first_primes(dims);
-    (0..count)
-        .map(|point| {
-            bases
-                .iter()
-                .zip(&shifts)
-                .map(|(&base, &shift)| {
-                    let value = radical_inverse(point as u64 + 1, base) + shift;
-                    value - value.floor()
-                })
-                .collect()
-        })
-        .collect()
-}
-
-/// Maps a unit-cube `point` into the per-tier `boxes`. A `local` draw uses a box shrunk
-/// to 30 % of each side's reach from the incumbent's angle (still inside the original
-/// box); a global draw uses the whole box.
-pub(super) fn map_point(
-    point: &[f64],
-    incumbent: &[f64],
-    boxes: &[(f64, f64)],
-    local: bool,
-) -> Vec<f64> {
-    point
-        .iter()
-        .zip(incumbent)
-        .zip(boxes)
-        .map(|((&unit, &current), &(low, high))| {
-            let (lo, hi) = if local {
-                (
-                    LOCAL_FRACTION
-                        .mul_add(low - current, current)
-                        .clamp(low, high),
-                    LOCAL_FRACTION
-                        .mul_add(high - current, current)
-                        .clamp(low, high),
-                )
-            } else {
-                (low, high)
-            };
-            unit.mul_add(hi - lo, lo).clamp(low, high)
-        })
-        .collect()
-}
-
-/// Whether some angle of `a` and `b` differs by at least `separation_deg`.
+/// Whether some angle of `a` and `b` differs by at least `separation_deg`: the pool's rule
+/// ([`similar`]) read the other way round, so the driver and the pool agree on what a
+/// different start is.
 fn distinct(separation_deg: f64, a: &[f64], b: &[f64]) -> bool {
-    a.iter()
-        .zip(b)
-        .any(|(x, y)| (x - y).abs() >= separation_deg - SEPARATION_TOLERANCE_DEG)
+    !similar(separation_deg, a, b)
 }
 
 /// A free-angle vector with its `Fast` score.
@@ -218,6 +115,9 @@ pub(super) struct DescentRun<'a> {
     pub(super) max_evaluations: usize,
     /// The seed of this descent's sweep orders.
     pub(super) seed: u64,
+    /// The threads the descent's candidates may use at once: the machine's threads shared
+    /// between the lanes of its wave. The result must not depend on it.
+    pub(super) threads: usize,
 }
 
 /// What the driver needs from the problem it searches.
@@ -265,6 +165,8 @@ pub(super) struct DriverHooks<'a> {
 /// What a multi-start run found.
 pub(super) struct MultiOutcome {
     pub(super) best_design: Option<crate::design::Design>,
+    /// The best state's `Fast` score: the incumbent's own when no start ran.
+    pub(super) best_score: f32,
     /// The best state's free angles.
     #[cfg(test)]
     pub(super) best_angles: Vec<f64>,
@@ -299,6 +201,22 @@ fn lane_count(max_lanes: usize, tasks: usize) -> usize {
 /// The `wasm32` arm of [`lane_count`]: no threads, one lane.
 #[cfg(target_arch = "wasm32")]
 const fn lane_count(_max_lanes: usize, _tasks: usize) -> usize {
+    1
+}
+
+/// The threads one descent of a wave with `lanes` lanes may use.
+///
+/// The machine's threads shared between the lanes, never below two (the two directions of a
+/// tier decision, as before the lanes shared anything). Always one on `wasm32`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn descent_threads(lanes: usize) -> usize {
+    let machine = std::thread::available_parallelism().map_or(1, usize::from);
+    (machine / lanes.max(1)).max(2)
+}
+
+/// The `wasm32` arm of [`descent_threads`]: no threads.
+#[cfg(target_arch = "wasm32")]
+pub(super) const fn descent_threads(_lanes: usize) -> usize {
     1
 }
 
@@ -423,6 +341,14 @@ struct Screened {
     draw: usize,
 }
 
+/// What one screening draw came to: scored, rejected by the engine, or never started
+/// because the cancel flag was already set.
+enum Draw {
+    Scored(Screened),
+    Rejected,
+    Skipped,
+}
+
 /// The seed of start `index`'s sweeps: the run's own for the incumbent (so start 0
 /// sweeps exactly like the single-start search), a splitmix64 mix for the others.
 const fn start_seed(seed: u64, index: usize) -> u64 {
@@ -461,28 +387,52 @@ impl<E: StartEngine> Driver<'_, E> {
     /// from the box, each scored at `Fast` (one evaluation each, rejected ones too),
     /// ranked best first with ties by draw number. Also reports whether the cancel flag
     /// stopped the screening.
+    ///
+    /// The points are fixed by the draw index before any is scored and each score is a pure
+    /// function of its point, so the draws run as tasks over the lanes ([`run_tasks`]; one lane
+    /// on `wasm32`) and the ranking is the same for any lane count. The calling thread reports
+    /// the running total of finished draws after each draw it ran itself.
     fn screen(&self, evaluations: &mut usize) -> (Vec<Screened>, bool) {
         let draws = screening_draws(self.spec.starts);
         let unit = halton_points(self.spec.seed, self.boxes.len(), draws);
+        // Only `Sync` pieces of the driver go into the task: the hooks are not `Sync`.
+        let engine = self.engine;
+        let incumbent = &self.incumbent.angles;
+        let boxes = self.boxes;
+        let cancel = self.spec.cancel;
+        let outcomes: Vec<Draw> = run_tasks(
+            draws,
+            lane_count(self.spec.max_lanes, draws),
+            *evaluations,
+            self.hooks,
+            &|_task| {},
+            |draw, progress| {
+                if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    return Draw::Skipped;
+                }
+                let local = draw % LOCAL_PERIOD == 0;
+                let angles = map_point(&unit[draw], incumbent, boxes, local);
+                let outcome = engine.score(&angles).map_or(Draw::Rejected, |score| {
+                    Draw::Scored(Screened {
+                        angles,
+                        score,
+                        draw,
+                    })
+                });
+                progress(1, SearchStage::Screening);
+                outcome
+            },
+        );
         let mut screened: Vec<Screened> = Vec::new();
         let mut cancelled = false;
-        for (draw, point) in unit.iter().enumerate() {
-            if self.is_cancelled() {
-                cancelled = true;
-                break;
-            }
-            let local = draw % LOCAL_PERIOD == 0;
-            let angles = map_point(point, &self.incumbent.angles, self.boxes, local);
-            if let Some(score) = self.engine.score(&angles) {
-                screened.push(Screened {
-                    angles,
-                    score,
-                    draw,
-                });
-            }
-            *evaluations += 1;
-            if let Some(report) = self.hooks.report {
-                report(*evaluations, SearchStage::Screening);
+        for outcome in outcomes {
+            match outcome {
+                Draw::Skipped => cancelled = true,
+                Draw::Rejected => *evaluations += 1,
+                Draw::Scored(sample) => {
+                    *evaluations += 1;
+                    screened.push(sample);
+                }
             }
         }
         screened.sort_by(|a, b| a.score.total_cmp(&b.score).then(a.draw.cmp(&b.draw)));
@@ -550,9 +500,13 @@ impl<E: StartEngine> Driver<'_, E> {
             };
             let engine = self.engine;
             let seed = self.spec.seed;
+            let lanes = lane_count(self.spec.max_lanes, wave_tasks.len());
+            // A wave with fewer starts than the machine has lanes for leaves threads over: each
+            // descent may use its share for the decisions of a sweep.
+            let threads = descent_threads(lanes);
             let wave: Vec<StartState> = run_tasks(
                 wave_tasks.len(),
-                lane_count(self.spec.max_lanes, wave_tasks.len()),
+                lanes,
                 *evaluations,
                 self.hooks,
                 &announce,
@@ -564,6 +518,7 @@ impl<E: StartEngine> Driver<'_, E> {
                             score: point.score,
                             max_evaluations: wave_budget,
                             seed: start_seed(seed, first + task),
+                            threads,
                         },
                         progress,
                     )
@@ -686,6 +641,9 @@ impl<E: StartEngine> Driver<'_, E> {
             |state| state.angles.clone(),
         );
         let best_design = states.get(best_start).and_then(|s| s.design.clone());
+        let best_score = states
+            .get(best_start)
+            .map_or(self.incumbent.score, |state| state.score);
         let mut pool = self.engine.new_pool();
         for state in states {
             for entry in state.pool.into_entries() {
@@ -694,6 +652,7 @@ impl<E: StartEngine> Driver<'_, E> {
         }
         MultiOutcome {
             best_design,
+            best_score,
             #[cfg(test)]
             best_angles,
             pool,

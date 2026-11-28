@@ -24,7 +24,7 @@ use std::sync::atomic::AtomicBool;
 use super::{
     ForwardError,
     parallel::run_indexed,
-    records::{CHROMA_MAX_CODE, ForwardRecords, LENGTHS, ViewRecords, chroma_decode},
+    records::{CHROMA_MAX_CODE, ForwardRecords, ViewRecords, chroma_decode},
 };
 use crate::rough_plan::photometry::WorkingGrid;
 
@@ -56,26 +56,6 @@ pub struct ViewPrediction {
     pub rgb: Vec<[f32; 3]>,
     /// Whether the pixel has records (not masked, not dropped).
     pub valid: Vec<bool>,
-}
-
-/// The derivatives of one view's prediction.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ViewJacobian {
-    /// The rig view index.
-    pub view: usize,
-    /// Parameters per derivative row.
-    pub n_params: usize,
-    /// `data[(pixel * 3 + channel) * n_params + param]`; zero for invalid pixels.
-    pub data: Vec<f32>,
-}
-
-/// Prediction and derivatives for all views.
-#[derive(Debug, Clone, PartialEq)]
-pub struct JacobianEvaluation {
-    /// As [`evaluate`].
-    pub predictions: Vec<ViewPrediction>,
-    /// One per view, in the order of `predictions`.
-    pub jacobians: Vec<ViewJacobian>,
 }
 
 /// One pixel as seen by [`for_each_pixel_jacobian`].
@@ -152,8 +132,12 @@ fn eval_pixel(
         let grey = codes.is_empty();
         let mut sum = [0.0_f64; 3];
         for (i, record) in slice.raw().enumerate() {
-            // `nz` lengths and then the weight.
-            let (lengths, weight) = (&record[..nz], record[nz]);
+            // `nz` lengths and then the weight; a record of another stride (records built by
+            // hand) is skipped instead of being read at the wrong offsets.
+            let Some((&weight, lengths)) = record.split_last().filter(|(_, l)| l.len() == nz)
+            else {
+                continue;
+            };
             let mut tau = 0.0_f64;
             for (&a, &length) in alpha.iter().zip(lengths) {
                 tau = a.mul_add(f64::from(length), tau);
@@ -216,7 +200,7 @@ fn eval_pixel(
 }
 
 fn plain_tables(records: &ForwardRecords, alpha: &dyn Fn(usize, f64) -> f64) -> Tables {
-    let nz = records.n_zones.min(LENGTHS);
+    let nz = records.n_zones;
     let mut table = Vec::with_capacity(records.spectral.eval_points.len() * nz);
     for point in &records.spectral.eval_points {
         for z in 0..nz {
@@ -242,7 +226,7 @@ fn model_tables(
             "the parameter vector does not match the model",
         ));
     }
-    let nz = records.n_zones.min(LENGTHS);
+    let nz = records.n_zones;
     let points = &records.spectral.eval_points;
     let mut alpha = Vec::with_capacity(points.len() * nz);
     let mut dalpha = vec![0.0; points.len() * nz * np];
@@ -264,57 +248,41 @@ fn model_tables(
 /// Pixels per parallel task.
 const CHUNK: usize = 256;
 
-fn run_view(
-    records: &ForwardRecords,
-    slot: usize,
-    tables: &Tables,
-) -> (ViewPrediction, Option<ViewJacobian>) {
+fn run_view(records: &ForwardRecords, slot: usize, tables: &Tables) -> ViewPrediction {
     let view = &records.views[slot];
     let n = view.pixel_count();
-    let np = tables.n_params;
     let chunks = n.div_ceil(CHUNK);
     let cancel = AtomicBool::new(false);
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "f32 is the prediction and Jacobian storage precision; values are in the normal float range"
+        reason = "f32 is the prediction storage precision; values are in the normal float range"
     )]
     let work = |chunk: usize| {
         let (first, last) = (chunk * CHUNK, ((chunk + 1) * CHUNK).min(n));
         let mut scratch = Scratch::new(records, tables);
         let mut rgb = Vec::with_capacity(last - first);
-        let mut jac: Vec<f32> = Vec::with_capacity((last - first) * 3 * np);
         for p in first..last {
             if view.is_valid(p) {
                 let value = eval_pixel(records, view, p, tables, &mut scratch);
                 rgb.push([value[0] as f32, value[1] as f32, value[2] as f32]);
-                jac.extend(scratch.jac.iter().map(|&x| x as f32));
             } else {
                 rgb.push([0.0; 3]);
-                jac.extend(std::iter::repeat_n(0.0_f32, 3 * np));
             }
         }
-        (rgb, jac)
+        rgb
     };
     let parts = run_indexed(chunks, 0, &cancel, &work, &mut |_| {});
     let mut rgb = Vec::with_capacity(n);
-    let mut data: Vec<f32> = Vec::with_capacity(n * 3 * np);
     for part in parts.into_iter().flatten() {
-        rgb.extend(part.0);
-        data.extend(part.1);
+        rgb.extend(part);
     }
     let valid = (0..n).map(|p| view.is_valid(p)).collect();
-    let prediction = ViewPrediction {
+    ViewPrediction {
         view: view.view,
         grid: view.grid,
         rgb,
         valid,
-    };
-    let jacobian = (np > 0).then_some(ViewJacobian {
-        view: view.view,
-        n_params: np,
-        data,
-    });
-    (prediction, jacobian)
+    }
 }
 
 /// The camera RGB of every view for the absorption `alpha(zone, lambda_nm)` in 1/mm (zone 0 is
@@ -326,57 +294,36 @@ pub fn evaluate(
 ) -> Vec<ViewPrediction> {
     let tables = plain_tables(records, alpha);
     (0..records.views.len())
-        .map(|slot| run_view(records, slot, &tables).0)
+        .map(|slot| run_view(records, slot, &tables))
         .collect()
 }
 
-/// The prediction and its derivatives with respect to the parameters of `model`, for every view.
-///
-/// The Jacobian is materialised in `f32`: `pixels * 3 * n_params * 4` bytes per view. Use
-/// [`for_each_pixel_jacobian`] to accumulate normal equations without storing it.
-///
-/// # Errors
-///
-/// [`ForwardError::BadOptions`] when `params` does not have `model.n_params()` entries.
-pub fn evaluate_with_jacobian(
-    records: &ForwardRecords,
-    params: &[f64],
-    model: &dyn SpectralModel,
-) -> Result<JacobianEvaluation, ForwardError> {
-    let tables = model_tables(records, params, model)?;
-    let mut predictions = Vec::with_capacity(records.views.len());
-    let mut jacobians = Vec::with_capacity(records.views.len());
-    for slot in 0..records.views.len() {
-        let (prediction, jacobian) = run_view(records, slot, &tables);
-        predictions.push(prediction);
-        if let Some(jacobian) = jacobian {
-            jacobians.push(jacobian);
-        }
-    }
-    Ok(JacobianEvaluation {
-        predictions,
-        jacobians,
-    })
-}
-
-/// Folds every valid pixel into per-chunk partials on up to `threads` threads.
+/// Folds every valid pixel into per-chunk partials on `threads` threads (0 is all cores, as for
+/// [`ForwardOptions::threads`](super::ForwardOptions::threads); never more than there are
+/// chunks).
 ///
 /// Returns the partials in chunk order: view by view, `chunk_pixels` pixels per partial (the last
 /// of a view may be shorter). Each chunk is visited serially in pixel order from `new_partial()`,
 /// so the partials depend on `chunk_pixels` only, never on `threads`: a caller that combines them
 /// in order gets the same answer for any thread count. This is the parallel form of
 /// [`for_each_pixel_jacobian`] for the normal equations, which cost about a second serially at
-/// full size.
+/// full size. A raised `cancel` stops the fold between chunks.
 ///
 /// # Errors
 ///
-/// [`ForwardError::BadOptions`] when `params` does not have `model.n_params()` entries.
+/// [`ForwardError::BadOptions`] when `params` does not have `model.n_params()` entries;
+/// [`ForwardError::Cancelled`] when `cancel` was raised.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the fold takes the records, the point, the chunking, the cancel flag and both closures"
+)]
 pub fn fold_pixel_jacobian<P: Send>(
     records: &ForwardRecords,
     params: &[f64],
     model: &dyn SpectralModel,
     chunk_pixels: usize,
     threads: usize,
+    cancel: &AtomicBool,
     new_partial: &(dyn Fn() -> P + Sync),
     visit: &(dyn Fn(&mut P, PixelJacobian<'_>) + Sync),
 ) -> Result<Vec<P>, ForwardError> {
@@ -389,7 +336,6 @@ pub fn fold_pixel_jacobian<P: Send>(
             tasks.push((slot, first, (first + chunk_pixels).min(n)));
         }
     }
-    let cancel = AtomicBool::new(false);
     let work = |t: usize| {
         let (slot, first, last) = tasks[t];
         let view = &records.views[slot];
@@ -415,7 +361,11 @@ pub fn fold_pixel_jacobian<P: Send>(
         }
         partial
     };
-    let parts = run_indexed(tasks.len(), threads.max(1), &cancel, &work, &mut |_| {});
+    let parts = run_indexed(tasks.len(), threads, cancel, &work, &mut |_| {});
+    if parts.iter().any(Option::is_none) {
+        // `run_indexed` leaves a task `None` only when `cancel` was raised before it started.
+        return Err(ForwardError::Cancelled);
+    }
     Ok(parts.into_iter().flatten().collect())
 }
 
@@ -449,6 +399,45 @@ pub fn for_each_pixel_jacobian(
                 status: view.status[p],
             });
         }
+    }
+    Ok(())
+}
+
+/// [`for_each_pixel_jacobian`] for the pixels of the view in `slot` only, in pixel order.
+///
+/// The prediction of a pixel does not depend on the other views, so the visits are those of that
+/// view in a pass over all views.
+///
+/// # Errors
+///
+/// [`ForwardError::BadOptions`] when `params` does not have `model.n_params()` entries or `slot`
+/// is not a view of `records`.
+pub fn for_each_pixel_jacobian_in_view(
+    records: &ForwardRecords,
+    params: &[f64],
+    model: &dyn SpectralModel,
+    slot: usize,
+    visit: &mut dyn FnMut(PixelJacobian<'_>),
+) -> Result<(), ForwardError> {
+    let tables = model_tables(records, params, model)?;
+    let view = records.views.get(slot).ok_or(ForwardError::BadOptions(
+        "the view slot is not a view of the records",
+    ))?;
+    let mut scratch = Scratch::new(records, &tables);
+    for p in 0..view.pixel_count() {
+        if !view.is_valid(p) {
+            continue;
+        }
+        let rgb = eval_pixel(records, view, p, &tables, &mut scratch);
+        visit(PixelJacobian {
+            view_slot: slot,
+            view: view.view,
+            pixel: p,
+            rgb,
+            jacobian: &scratch.jac,
+            mc_variance: view.mc_variance[p],
+            status: view.status[p],
+        });
     }
     Ok(())
 }

@@ -5,17 +5,16 @@
 //!
 //! [`uniaxial_ray`] is the exact ray of a branch prefix through a uniaxial stone. Every step is
 //! solved the path tracer's way, in `f32` and with the tracer's own functions
-//! (`theta_c_for_bounce`, [`BirefringenceParams::effective_extraordinary_index`],
+//! (`theta_c_for_bounce`, [`BirefringenceParams::effective_extraordinary_index_sc`],
 //! [`BirefringenceParams::extraordinary_poynting_dir`]), so the retracer's `S` and `k` equal the
 //! tracer's bit for bit at the same incoming wave:
 //!
 //! - **entry**: the mode named by the step word's bit is refracted with `n_o` (the o-ray, Snell) or
 //!   with `n_e(θ)` at the wave normal's own angle (the e-ray, the `theta_c` fixed point), and the
 //!   e-ray's Poynting direction leaves the plane of incidence;
-//! - **internal reflection**: `k' = reflect(k)`; `S'` is `k'` unless the hero is past its critical
-//!   angle or `k` is parallel to the optic axis, where the tracer re-derives the walk-off of the
-//!   **pre-relabel** mode (`reflected(.., walk_off)` in `path_cache::bounce`); the step word's bit
-//!   is the mode after the relabel and does not change `S'`;
+//! - **internal reflection**: `k' = reflect(k)`; `S'` is derived from `k'` and the mode after the
+//!   relabel (`poynting_dir_for_mode`, as `path_cache::bounce::with_modes` does): the step word's
+//!   bit is that mode, so the o-ray keeps `S' = k'` and the e-ray walks off;
 //! - **exit**: Snell with the leaving mode's index, `S' = k'`.
 //!
 //! Geometry (intersections, partition, apex fits) follows `S`; angles, Fresnel and the Stokes frame
@@ -25,7 +24,7 @@ use glam::{DVec2, DVec3, Vec3};
 
 use super::{
     beam::{Beam, BeamMode, BranchPrefix, MAX_PREFIX, OPTIC_AXIS_GUARD_RAD, SpectralNode},
-    entry::fit_apex,
+    entry::{direction_error, fit_apex},
     retrace::{
         PrefixRay, RetraceError, RetraceKit, camera_direction, is_total_reflection, step_code,
         step_facet,
@@ -33,7 +32,7 @@ use super::{
 };
 use crate::optics::{
     birefringence::{BiaxialIndicatrix, BirefringenceParams},
-    materials::{CrystalSystem, GemMaterial},
+    materials::GemMaterial,
     raytracer::{
         NUM_CHANNELS,
         refraction::{RayMaterialContext, theta_c_for_bounce},
@@ -53,7 +52,7 @@ const AIR_INDEX: f32 = 1.0;
 /// `true` when the tracer treats `material` as anisotropic (`build_ray_material_context`'s rule).
 #[must_use]
 pub fn is_anisotropic(material: &GemMaterial) -> bool {
-    material.crystal_system != CrystalSystem::Cubic && material.birefringence_delta.abs() > 1e-4
+    crate::renderer::buffers::is_anisotropic(material)
 }
 
 /// `true` when the anisotropy is genuinely biaxial (three principal indices).
@@ -130,8 +129,11 @@ pub fn mode_index(material: &GemMaterial, lambda_nm: f32, k: Vec3, is_ext: bool)
     if !is_ext {
         return n_o;
     }
-    let theta = k.dot(material.c_axis).clamp(-1.0, 1.0).abs().acos();
-    BirefringenceParams::effective_extraordinary_index(n_o, n_e, theta)
+    // The tracer's own sine and cosine of the angle between `k` and the optic axis (inside the
+    // stone the facet normal and the incidence cosine are not read).
+    let ctx = direction_context(material, lambda_nm);
+    let (sin_t, cos_t) = theta_c_for_bounce(&ctx, Vec3::ZERO, k, 0.0, true, false, n_o);
+    BirefringenceParams::effective_extraordinary_index_sc(n_o, n_e, sin_t, cos_t)
 }
 
 /// Snell's law in `f32` exactly as `path_cache::bounce::refracted` has it.
@@ -183,8 +185,8 @@ pub fn entry_wave(
     let cos_i = incidence_cosine(k, normal);
     let n2 = if is_ext {
         let ctx = direction_context(material, lambda_nm);
-        let theta = theta_c_for_bounce(&ctx, normal, k, cos_i, false, false, n_o);
-        BirefringenceParams::effective_extraordinary_index(n_o, n_e, theta)
+        let (sin_t, cos_t) = theta_c_for_bounce(&ctx, normal, k, cos_i, false, false, n_o);
+        BirefringenceParams::effective_extraordinary_index_sc(n_o, n_e, sin_t, cos_t)
     } else {
         n_o
     };
@@ -221,10 +223,10 @@ pub fn exit_wave(material: &GemMaterial, lambda_nm: f32, wave: Wave, normal: Vec
 /// The reflection of `wave` at a facet, labelled `new_ext` afterwards (§10.1).
 ///
 /// `normal` faces the incoming ray and `inside` tells which side the wave is on. The wave normal is
-/// mirrored; the Poynting direction is the mirror image `k'` too, except inside the crystal when the
-/// hero is totally reflected or `k` is parallel to the axis: there the tracer re-derives the
-/// walk-off of the **pre-relabel** mode (`wave.is_ext`), so a relabelled pair of children shares one
-/// `S` (§10.1, the shared-`s` pin of §16.1).
+/// mirrored. Outside the crystal the Poynting direction is the mirror image `k'` too. Inside, every
+/// reflection derives it from `k'` and the mode the wave carries afterwards (`new_ext`, the mode
+/// after the tracer's mode coupling): the o-ray keeps `S' = k'`, the e-ray walks off, so two
+/// relabelled children of one reflection have their own `S'`.
 #[must_use]
 pub fn reflect_wave(
     material: &GemMaterial,
@@ -234,10 +236,7 @@ pub fn reflect_wave(
     (inside, new_ext): (bool, bool),
 ) -> Wave {
     let k = wave.k - 2.0 * wave.k.dot(normal) * normal;
-    let walk_off = inside
-        && (wave.k.cross(material.c_axis).length_squared() <= AXIS_PARALLEL_EPS
-            || is_total_reflection_mode(material, lambda_nm, (wave.k, wave.is_ext), normal));
-    let s = if walk_off && wave.is_ext {
+    let s = if inside && new_ext {
         let (n_o, n_e) = principal_indices(material, lambda_nm);
         BirefringenceParams::extraordinary_poynting_dir(k, material.c_axis, n_o, n_e)
     } else {
@@ -418,19 +417,6 @@ pub fn beam_near_optic_axis(beam: &Beam, material: &GemMaterial) -> bool {
             .any(|state| near_optic_axis(state.k, material.c_axis))
 }
 
-/// The largest angle between a ray and the line from `apex` to its hit; infinite when a hit sits on
-/// the apex.
-fn fit_error(hits: &[DVec3], dirs: &[DVec3], apex: DVec3) -> f64 {
-    hits.iter()
-        .zip(dirs)
-        .map(|(&p, &d)| {
-            (p - apex)
-                .try_normalize()
-                .map_or(f64::INFINITY, |v| d.cross(v).length().atan2(d.dot(v)))
-        })
-        .fold(0.0, f64::max)
-}
-
 /// The apex that the lines `hits[i] + t · dirs[i]` pass closest to (§8.3 procedure), or `None` when
 /// the fit fails or its direction error exceeds `tolerance_rad`: the caller subdivides.
 ///
@@ -439,7 +425,7 @@ fn fit_error(hits: &[DVec3], dirs: &[DVec3], apex: DVec3) -> f64 {
 #[must_use]
 pub fn refit_apex(hits: &[DVec3], dirs: &[DVec3], tolerance_rad: f64) -> Option<DVec3> {
     let apex = fit_apex(hits, dirs)?;
-    let error = fit_error(hits, dirs, apex);
+    let error = direction_error(hits, dirs, apex);
     (error.is_finite() && error <= tolerance_rad).then_some(apex)
 }
 
@@ -498,10 +484,10 @@ pub fn biaxial_entry_wave(
 
 /// The reflection of `wave` at a facet of a biaxial crystal, labelled `new_ext` afterwards (§10.3).
 ///
-/// The wave normal is mirrored. Inside the crystal the Poynting direction is re-derived for the
-/// **pre-relabel** mode `wave.is_ext` (both biaxial modes walk off, and the tracer's scalar bounce
-/// always re-derives it, `poynting_dir_for_mode`), so the relabelled pair of children shares one
-/// `S`; outside it is the mirror image `k'`.
+/// The wave normal is mirrored. Inside the crystal the Poynting direction is derived from `k'` and
+/// the mode the wave carries afterwards, `new_ext` (both biaxial modes walk off, and the tracer
+/// derives it after its mode coupling, `poynting_dir_for_mode`), so two relabelled children of one
+/// reflection have their own `S`; outside it is the mirror image `k'`.
 #[must_use]
 pub fn biaxial_reflect_wave(
     material: &GemMaterial,
@@ -512,7 +498,7 @@ pub fn biaxial_reflect_wave(
 ) -> Wave {
     let k = wave.k - 2.0 * wave.k.dot(normal) * normal;
     let s = match material.biaxial_indicatrix(lambda_nm) {
-        Some(indicatrix) if inside => indicatrix.mode_poynting_dir(k, wave.is_ext),
+        Some(indicatrix) if inside => indicatrix.mode_poynting_dir(k, new_ext),
         _ => k,
     };
     Wave {
@@ -545,23 +531,26 @@ pub fn biaxial_ray(
 ///
 /// They lie in the `alpha`-`gamma` plane at the direction cosines `a² = (b_α − b_β) / (b_α − b_γ)`
 /// (`b = 1/n²`): there both roots of Fresnel's equation coincide and conical refraction occurs.
-/// The opposite senses are the same lines.
+/// The opposite senses are the same lines. A reversed index order (`n_alpha > n_gamma`) swaps the
+/// roles of the two axes, so the smallest index always names the `alpha` direction.
 #[must_use]
 pub fn biaxial_optic_axes(indicatrix: &BiaxialIndicatrix) -> Option<[Vec3; 2]> {
     let b = |n: f32| 1.0 / f64::from(n).powi(2);
-    let (b_alpha, b_beta, b_gamma) = (
-        b(indicatrix.n_alpha),
-        b(indicatrix.n_beta),
-        b(indicatrix.n_gamma),
-    );
+    let (x_axis, z_axis) = (indicatrix.axes.x_axis, indicatrix.axes.z_axis);
+    let (n_alpha, n_gamma, alpha_axis, gamma_axis) = if indicatrix.n_alpha <= indicatrix.n_gamma {
+        (indicatrix.n_alpha, indicatrix.n_gamma, x_axis, z_axis)
+    } else {
+        (indicatrix.n_gamma, indicatrix.n_alpha, z_axis, x_axis)
+    };
+    let (b_alpha, b_beta, b_gamma) = (b(n_alpha), b(indicatrix.n_beta), b(n_gamma));
     let spread = b_alpha - b_gamma;
     if spread <= 0.0 || !spread.is_finite() {
         return None;
     }
     let along_alpha_sq = ((b_alpha - b_beta) / spread).clamp(0.0, 1.0);
     let (a, g) = (along_alpha_sq.sqrt(), (1.0 - along_alpha_sq).sqrt());
-    let alpha = indicatrix.axes.x_axis.as_dvec3();
-    let gamma = indicatrix.axes.z_axis.as_dvec3();
+    let alpha = alpha_axis.as_dvec3();
+    let gamma = gamma_axis.as_dvec3();
     Some([
         alpha.mul_add(DVec3::splat(a), gamma * g).as_vec3(),
         alpha.mul_add(DVec3::splat(a), gamma * -g).as_vec3(),
@@ -572,8 +561,12 @@ pub fn biaxial_optic_axes(indicatrix: &BiaxialIndicatrix) -> Option<[Vec3; 2]> {
 /// `indicatrix` (either sense): the conical-refraction neighbourhood of §10.3.
 #[must_use]
 pub fn near_biaxial_axis(k: Vec3, indicatrix: &BiaxialIndicatrix) -> bool {
-    biaxial_optic_axes(indicatrix)
-        .is_some_and(|axes| axes.iter().any(|&axis| near_optic_axis(k, axis)))
+    biaxial_optic_axes(indicatrix).is_some_and(|axes| near_axes(k, &axes))
+}
+
+/// `true` when `k` lies within the guard of either of the two `axes`.
+fn near_axes(k: Vec3, axes: &[Vec3; 2]) -> bool {
+    axes.iter().any(|&axis| near_optic_axis(k, axis))
 }
 
 /// `true` when a biaxial `beam` has a sample point whose wave normal is inside the guard of either
@@ -582,11 +575,12 @@ pub fn near_biaxial_axis(k: Vec3, indicatrix: &BiaxialIndicatrix) -> bool {
 pub fn beam_near_biaxial_axis(beam: &Beam, material: &GemMaterial, lambda_nm: f32) -> bool {
     material
         .biaxial_indicatrix(lambda_nm)
-        .is_some_and(|indicatrix| {
+        .and_then(|indicatrix| biaxial_optic_axes(&indicatrix))
+        .is_some_and(|axes| {
             beam.state
                 .points
                 .iter()
-                .any(|state| near_biaxial_axis(state.k, &indicatrix))
+                .any(|state| near_axes(state.k, &axes))
         })
 }
 

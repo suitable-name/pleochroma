@@ -18,7 +18,9 @@ use super::{
 };
 use crate::{
     gpu_geometry::{GeometryDiagnostics, GpuGeometry},
-    gpu_optics::{CudaOpticalScorer, OpticalDiagnostics, OpticalError, OpticalWork, ScoredOptics},
+    gpu_optics::{
+        CudaOpticalScorer, FanExtent, OpticalDiagnostics, OpticalError, OpticalWork, ScoredOptics,
+    },
     gpu_solid::{GpuSolid, SolidDiagnostics, SolidResult},
 };
 
@@ -158,15 +160,18 @@ impl EnvExecution {
                 )
             })
             .collect();
-        let half_width = self
+        let extent = self
             .solid
-            .measure_width(&fan_planes)
+            .measure_extent(&fan_planes)
             .map_err(|_| EvalFailure::NonFiniteScore)?
-            .filter(|width| width.is_finite() && *width > 0.0)
-            .map_or(1.0, |width| (width * 0.5) as f32);
+            .filter(|extent| extent.width.is_finite() && extent.width > 0.0)
+            .map_or(FanExtent::UNMEASURED, |extent| FanExtent {
+                half_width: (extent.width * 0.5) as f32,
+                bounding_radius: extent.radius as f32,
+            });
         match self
             .optics
-            .prepare_with_width(stone, material, fidelity, lighting, half_width)
+            .prepare_with_width(stone, material, fidelity, lighting, extent)
         {
             Ok(work) => {
                 let mut pending = PendingOptics {
@@ -311,7 +316,13 @@ impl PendingOptics {
                 self.execution
                     .optical_requests
                     .fetch_add(1, Ordering::Relaxed);
-                Ok(result)
+                // No evaluated pose means the figures are the "no geometry" placeholders; a
+                // score or a training sample never rests on them.
+                if result.poses == 0 {
+                    Err(EvalFailure::NonFiniteScore)
+                } else {
+                    Ok(result)
+                }
             }
             Err(error) => {
                 self.execution.optical_failure(&error);

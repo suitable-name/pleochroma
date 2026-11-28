@@ -343,6 +343,9 @@ impl GuideCatalog {
 /// one; [`web_text_problems`] checks it.
 pub const DESKTOP_ONLY_PHRASES: &[&str] = &[
     "Stone tab",
+    "side panel",
+    "Tiers tab",
+    "Design place",
     "Parameters dock",
     "Ctrl+Alt",
     "Live Render",

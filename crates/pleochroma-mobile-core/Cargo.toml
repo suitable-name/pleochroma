@@ -13,7 +13,7 @@ publish = { workspace = true }
 pleochroma-net = { workspace = true, features = ["render", "pairing"] }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
-zeroize = "1.9.1"
+zeroize = "1.9.2"
 # The CPU spectral tracer, materials, lighting presets and the `.hdr` decoder.
 # Zoning (the color-zoned built-ins such as Ametrine, and their CPU zone kernel) is always
 # on in `pleochroma` (owner decision M-D10).
@@ -57,6 +57,8 @@ device-gpu = ["pleochroma/gpu", "dep:pollster", "dep:wgpu"]
 [dev-dependencies]
 # The scripted library transport for the sync and browse tests.
 pleochroma-library-mirror = { workspace = true, features = ["test-support"] }
+# `Design::concave_fixture`, behind the `test-fixtures` feature.
+pleochroma-cut-core = { workspace = true, features = ["test-fixtures"] }
 
 [lints]
 workspace = true

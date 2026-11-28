@@ -1,0 +1,278 @@
+import { Theme } from "../theme.slint";
+import { EditorModel } from "../models/editor.slint";
+import { GuideModel } from "../models/guide.slint";
+import { HelpTopics } from "../models/help.slint";
+import { ParametersModel } from "../models/parameters.slint";
+import { ViewportModel } from "../models/viewport.slint";
+import { HelpButton } from "help_button.slint";
+import { IconButton } from "icon_button.slint";
+import { KitFillSegments } from "kit/kit.slint";
+import { EditorView } from "editor_view.slint";
+import { LibraryTiersView } from "library_tiers_view.slint";
+import { ParametersDockMetrics } from "parameters_panel/parameters_dock.slint";
+import { ParametersPanel } from "parameters_panel/parameters_panel.slint";
+import { TabHint, TabRing } from "parameters_panel/parts.slint";
+
+// The folded panel: a rail with one button per tab. A press shows that tab and unfolds the panel
+// (`ParametersModel.show_panel`); the open tab's button is lit. Same look as the library's
+// collapsed rail. In the narrow stack the rail lies on its side under the picture.
+component PanelRail inherits Rectangle {
+    in property <bool> horizontal: false;
+
+    background: Theme.bg-card;
+    border-radius: Theme.radius-md;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+
+    if !root.horizontal: VerticalLayout {
+        padding-top: 10px;
+        // `start`, not the default `stretch`: a stretch layout's maximum height is the sum of its
+        // children's, so these buttons would otherwise cap the whole row at their height
+        // -- see `app.slint`'s "Sizing notes".
+        alignment: start;
+        spacing: 6px;
+        HorizontalLayout {
+            alignment: center;
+            IconButton {
+                width: 28px;
+                height: 28px;
+                icon: @image-url("../icons/steps.svg");
+                glyph: 14px;
+                hint: "Show the tiers";
+                hover_fill: Theme.bg-elevated;
+                lit: ParametersModel.panel_tab == 0;
+                clicked => { ParametersModel.show_panel(0); }
+            }
+        }
+        HorizontalLayout {
+            alignment: center;
+            IconButton {
+                width: 28px;
+                height: 28px;
+                icon: @image-url("../icons/gem.svg");
+                glyph: 14px;
+                hint: "Show the stone properties";
+                hover_fill: Theme.bg-elevated;
+                lit: ParametersModel.panel_tab == 1;
+                clicked => { ParametersModel.show_panel(1); }
+            }
+        }
+        HorizontalLayout {
+            alignment: center;
+            IconButton {
+                width: 28px;
+                height: 28px;
+                icon: @image-url("../icons/lightbulb.svg");
+                glyph: 14px;
+                hint: "Show the lighting and environment";
+                hover_fill: Theme.bg-elevated;
+                lit: ParametersModel.panel_tab == 2;
+                clicked => { ParametersModel.show_panel(2); }
+            }
+        }
+        HorizontalLayout {
+            alignment: center;
+            IconButton {
+                width: 28px;
+                height: 28px;
+                icon: @image-url("../icons/gear.svg");
+                glyph: 14px;
+                hint: "Show the render and output settings";
+                hover_fill: Theme.bg-elevated;
+                lit: ParametersModel.panel_tab == 3;
+                clicked => { ParametersModel.show_panel(3); }
+            }
+        }
+    }
+    if root.horizontal: HorizontalLayout {
+        padding-left: 10px;
+        alignment: start;
+        spacing: 6px;
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                width: 28px;
+                height: 28px;
+                icon: @image-url("../icons/steps.svg");
+                glyph: 14px;
+                hint: "Show the tiers";
+                hover_fill: Theme.bg-elevated;
+                lit: ParametersModel.panel_tab == 0;
+                clicked => { ParametersModel.show_panel(0); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                width: 28px;
+                height: 28px;
+                icon: @image-url("../icons/gem.svg");
+                glyph: 14px;
+                hint: "Show the stone properties";
+                hover_fill: Theme.bg-elevated;
+                lit: ParametersModel.panel_tab == 1;
+                clicked => { ParametersModel.show_panel(1); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                width: 28px;
+                height: 28px;
+                icon: @image-url("../icons/lightbulb.svg");
+                glyph: 14px;
+                hint: "Show the lighting and environment";
+                hover_fill: Theme.bg-elevated;
+                lit: ParametersModel.panel_tab == 2;
+                clicked => { ParametersModel.show_panel(2); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                width: 28px;
+                height: 28px;
+                icon: @image-url("../icons/gear.svg");
+                glyph: 14px;
+                hint: "Show the render and output settings";
+                hover_fill: Theme.bg-elevated;
+                lit: ParametersModel.panel_tab == 3;
+                clicked => { ParametersModel.show_panel(3); }
+            }
+        }
+    }
+}
+
+// The Design place's one side panel: Tiers (the editor's dock), Stone, Lighting and Render (the
+// three look tabs). The open tab is `ParametersModel.panel_tab`.
+//
+// Width: the Tiers tab keeps the dock's own dragged width (`EditorModel.dock_width`, 600 to
+// 1000 px); the three look tabs take `ParametersDockMetrics.open_width`, so the picture stays large
+// while the stone is looked at; folded it is the 40 px rail. In the narrow stack (`stacked`) the
+// host (`Tab3dContent`) gives it the full width under the picture, and folded it is a 40 px strip.
+//
+// While the picture shows a library design or a render job's view, the Tiers tab is the read-only
+// `LibraryTiersView` instead of the editor.
+//
+// Every child is sized explicitly, so no layout constraint of the tabs reaches the row the panel
+// sits in -- see `app.slint`'s "Sizing notes".
+export component DesignPanel inherits Rectangle {
+    // The window's narrow stack: the panel lies under the picture at the full width.
+    in property <bool> stacked: false;
+    // Whether the panel may fold. False in the short one-pane layout, where the pane switch
+    // decides what shows.
+    in property <bool> foldable: true;
+    // "Back to <name>": hand the picture back to the editor's design (`MainWindow.edit_view_entered`).
+    callback back_to_design();
+
+    property <int> tab: ParametersModel.panel_tab;
+    property <bool> folded: !ParametersModel.open && root.foldable;
+    // The picture shows a library design or a render job's view. The placeholder (nothing open,
+    // nothing selected) keeps the editor, whose start screen is the way in.
+    property <bool> view_only: ViewportModel.view_owner == 2 || ViewportModel.view_owner == 3;
+    // The panel's header: the tab bar, the manual's "?" and the fold button.
+    property <length> header_bottom: 42px;
+
+    // The side-by-side width. In the narrow stack the host sets the size (width and height).
+    horizontal-stretch: 0;
+    width: root.folded
+        ? ParametersDockMetrics.rail_width
+        : (root.tab == 0 ? EditorModel.dock_width : ParametersDockMetrics.open_width);
+
+    if root.folded: PanelRail {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        horizontal: root.stacked;
+    }
+    if !root.folded: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        background: Theme.bg-card;
+        border-radius: Theme.radius-md;
+        border-width: 1px;
+        border-color: Theme.border-subtle;
+        clip: true;
+
+        HorizontalLayout {
+            x: 12px;
+            y: 10px;
+            width: parent.width - 24px;
+            height: 32px;
+            spacing: 8px;
+
+            // The four tabs as a segment bar. The tooltips lie under the bar and a tutorial step's
+            // outline over it, one cell per segment (the bar's segments share its width by the
+            // length of their names, the cells' stretch follows that).
+            Rectangle {
+                horizontal-stretch: 1;
+                height: 32px;
+                HorizontalLayout {
+                    padding: 2px;
+                    spacing: 2px;
+                    TabHint { horizontal-stretch: 11; hint: "Tiers: the tier list, the design settings and the inspector."; }
+                    TabHint { horizontal-stretch: 11; hint: "Stone: its material and color, its width and the material effects."; }
+                    TabHint { horizontal-stretch: 14; hint: "Lighting and environment: the light, the exposure,\nthe backdrop, the HDR map and the saved lightings."; }
+                    TabHint { horizontal-stretch: 12; hint: "Render and output: picture quality, resolution,\ncompute, ray bounces and thumbnails."; }
+                }
+                KitFillSegments {
+                    labels: ["Tiers", "Stone", "Lighting", "Render"];
+                    picked: root.tab;
+                    selected(i) => { ParametersModel.show_panel(i); }
+                }
+                HorizontalLayout {
+                    padding: 2px;
+                    spacing: 2px;
+                    TabRing { horizontal-stretch: 11; highlighted: GuideModel.highlight_target == "tiers_tab"; }
+                    TabRing { horizontal-stretch: 11; highlighted: GuideModel.highlight_target == "stone_tab" || GuideModel.highlight_target == "design_settings"; }
+                    TabRing { horizontal-stretch: 14; highlighted: GuideModel.highlight_target == "lighting_tab"; }
+                    TabRing { horizontal-stretch: 12; highlighted: GuideModel.highlight_target == "render_output_tab"; }
+                }
+            }
+            if root.tab > 0: VerticalLayout {
+                alignment: center;
+                HelpButton {
+                    topic: root.tab == 1 ? HelpTopics.stone-tab : (root.tab == 2 ? HelpTopics.lighting-tab : HelpTopics.render-output-tab);
+                    hint: "Open the manual page on this tab of the Design panel";
+                }
+            }
+            if root.foldable: VerticalLayout {
+                alignment: center;
+                IconButton {
+                    icon: @image-url("../icons/chevron-right.svg");
+                    glyph: 12px;
+                    hint: "Fold the panel away to its rail: the picture takes the room";
+                    clicked => { ParametersModel.collapse(); }
+                }
+            }
+        }
+
+        // The Tiers tab: the editor's dock, or the library design's read-only list.
+        if root.tab == 0 && !root.view_only: EditorView {
+            x: 0px;
+            y: root.header_bottom - 2px;
+            width: parent.width;
+            height: parent.height - self.y;
+            background: transparent;
+            border-width: 0px;
+        }
+        if root.tab == 0 && root.view_only: LibraryTiersView {
+            x: 0px;
+            y: root.header_bottom;
+            width: parent.width;
+            height: parent.height - self.y;
+            back_to_design => { root.back_to_design(); }
+        }
+        // The look tabs. Mounted on the Tiers tab too, where it draws nothing: leaving the Stone
+        // tab by any way then hands a typed width over (see `ParametersPanel`).
+        ParametersPanel {
+            x: 0px;
+            y: root.header_bottom;
+            width: parent.width;
+            height: parent.height - self.y;
+        }
+    }
+}

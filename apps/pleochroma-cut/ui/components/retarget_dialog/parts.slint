@@ -18,13 +18,13 @@ export component CandidateRow inherits Rectangle {
     border-color: root.ringed ? Theme.accent-cyan-hover : (root.selected ? Theme.accent-cyan : Theme.border-dialog);
 
     accessible-role: AccessibleRole.list-item;
-    accessible-label: "" + root.item.rank + ". " + root.item.label + ", score " + root.item.score + ", " + root.item.verdict;
+    accessible-label: "" + root.item.rank + ". " + root.item.label + ", score " + root.item.score + ", " + root.item.verdict + (root.item.look_changed ? ", look changed" : "");
     accessible-description: "Windowing " + root.item.windowing + ", brilliance " + root.item.brilliance + ", extinction " + root.item.extinction + ", yield loss " + root.item.yield_loss;
     accessible-item-selectable: true;
     accessible-item-selected: root.selected;
     accessible-action-default => { root.clicked(); }
 
-    Tooltip { text: @markdown("Windowing is light leaking straight out of the pavilion, brilliance is light returned to the eye as the stone is tilted, extinction is light trapped or lost, yield loss is the share of the rough the finished stone gives up. The score combines the first three under your objective, from 0 (worst) to 100 (best): higher is better."); }
+    Tooltip { text: @markdown("Windowing is light leaking straight out of the pavilion, brilliance is light returned to the eye as the stone is tilted, extinction is light trapped or lost, yield loss is the share of the rough the finished stone gives up. The score combines the first three under your objective, from 0 (worst) to 100 (best): higher is better. **Look changed** marks an option in which a facet row's share of the crown, pavilion or girdle moves by more than a fifth, or two rows swap their order of steepness; pick it to read the change in its details."); }
 
     cand_touch := TouchArea {
         enabled: root.active;
@@ -40,6 +40,7 @@ export component CandidateRow inherits Rectangle {
             spacing: 6px;
             Text { text: "" + root.item.rank + ". " + root.item.label; font-size: 11px; font-weight: 700; color: Theme.text-primary; horizontal-stretch: 1; min-width: 0px; vertical-alignment: center; overflow: elide; }
             Text { text: "Score " + root.item.score; font-size: 11px; color: Theme.text-secondary; vertical-alignment: center; }
+            if root.item.look_changed: Text { text: "Look changed"; font-size: 11px; font-weight: 700; color: Theme.accent-amber; vertical-alignment: center; }
             Text { text: root.item.verdict; font-size: 11px; font-weight: 700; color: Theme.success; vertical-alignment: center; }
         }
 

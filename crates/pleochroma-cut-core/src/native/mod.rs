@@ -32,13 +32,16 @@
 mod axis_curves;
 mod convert;
 mod design_file;
+mod design_load;
 mod dispersion_dto;
 mod effects_io;
 mod load;
 mod save;
+mod snapshot;
 #[cfg(test)]
 mod tests;
 mod unknown_keys;
+mod variant_io;
 
 pub use axis_curves::{axis_dispersion_dtos, with_snapshot_physics};
 pub use dispersion_dto::{
@@ -47,18 +50,24 @@ pub use dispersion_dto::{
 };
 pub use unknown_keys::UnknownFileKeys;
 
-pub use convert::{
-    SaveExtras, SnapshotColor, color_recipe_dto, gem_material_from_custom_snapshot,
-    gem_material_from_custom_snapshot_keeping_recipe, snapshot_color,
-};
 pub use design_file::{
-    DESIGN_HISTORY_LIMIT, DesignExtras, DesignLoadError, LoadedDesign, design_from_file,
-    design_from_str, design_to_file, design_to_string,
+    DESIGN_HISTORY_LIMIT, DesignExtras, design_file_to_string, design_to_file, design_to_string,
+    design_to_string_with_draft,
+};
+pub use design_load::{
+    ConcaveTierLoadError, DesignLoadError, LoadedDesign, design_from_file, design_from_str,
 };
 pub use load::MaterialResolution;
 pub use save::{
     CatalogueAsc, DraftReason, SaveError, catalogue_asc, catalogue_asc_extended,
     catalogue_asc_extended_from_solved,
+};
+#[cfg(test)]
+pub(crate) use snapshot::gem_material_from_custom_snapshot;
+pub use snapshot::{
+    SnapshotColor, check_custom_snapshot, custom_snapshot_notes, snapshot_color,
+    try_color_recipe_dto, try_gem_material_from_custom_snapshot,
+    try_gem_material_from_custom_snapshot_keeping_recipe,
 };
 
 pub use pleochroma_formats::native::{

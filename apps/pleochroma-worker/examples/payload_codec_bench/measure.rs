@@ -7,7 +7,7 @@
 //! sums a delta into the accumulator.
 
 use pleochroma_net::{
-    display::{decode_rgba8, encode_rgba8},
+    display::{decode_rgba8_cow, encode_rgba8},
     messages::{DisplayEncoding, PayloadEncoding},
     radiance::{PayloadDecoder, PayloadEncoder, as_bytes},
 };
@@ -267,7 +267,7 @@ fn measure_display(
         wire = encode_rgba8(enc, w, h, black_box(rgba)).map_err(|e| e.to_string())?;
         Ok(())
     })?;
-    let back = decode_rgba8(enc, w, h, &wire).map_err(|e| e.to_string())?;
+    let back = decode_rgba8_cow(enc, w, h, &wire).map_err(|e| e.to_string())?;
     if back != rgba {
         return Err(format!(
             "{enc:?} on {}x{} {}: display round trip is NOT bit-identical",
@@ -276,7 +276,7 @@ fn measure_display(
         .into());
     }
     let decompress_s = median_secs(reps, || {
-        black_box(decode_rgba8(enc, w, h, black_box(&wire)).map_err(|e| e.to_string())?);
+        black_box(decode_rgba8_cow(enc, w, h, black_box(&wire)).map_err(|e| e.to_string())?);
         Ok(())
     })?;
     Ok((wire.len(), format!("{enc:?}"), compress_s, decompress_s))

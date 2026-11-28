@@ -407,9 +407,8 @@ pub fn apply_with_anchors(
     .map(|(_, edit, _)| edit)
     .map_err(|error| match error {
         pleochroma_cut_core::optimize::MaterializeError::Preservation(reason) => reason,
-        pleochroma_cut_core::optimize::MaterializeError::Edit(_) => {
-            pleochroma_cut_core::meet_preservation::PreservationViolation::StaleCandidate
-        }
+        // A stale or invalid parameter (`MaterializeError::Edit`), and any refusal added later.
+        _ => pleochroma_cut_core::meet_preservation::PreservationViolation::StaleCandidate,
     })
 }
 

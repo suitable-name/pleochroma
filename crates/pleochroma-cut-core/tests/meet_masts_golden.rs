@@ -17,14 +17,21 @@
 //! cargo test -p pleochroma-cut-core --test meet_masts_golden -- --ignored write_meet_masts_golden
 //! ```
 //!
-//! The reader test skips with a message while the file does not exist.
+//! The reader test fails while the file is missing, unreadable or empty.
+//!
+//! What the file pins: the 98 template lines are the constructors' own numbers (every template
+//! is a `ScaleReference` design), the `pinned:` lines are `parse_asc` reading each fixture's
+//! masts, and only the `meet:` lines pass through the solver's search. The file is the code's
+//! own output at 0.11.0, with no independent source: it says "unchanged", not "right". Many
+//! `meet:` lines differ from the mast the fixture itself states (`rbc_445` tier 1, `iris` tier 1
+//! and `crackotto_step` tier 5, for example), so a solver fix that moves them toward the files
+//! needs the file recorded again.
+//!
+//! The record was made on Linux (x86-64), where every line must match bit for bit; on another
+//! platform a mast may differ in the last bits of the platform's `sin`, `cos` and `tan` and is
+//! compared to a relative `1e-9`.
 
-use pleochroma::geometry::meet_solver::{
-    Block, MeetConstraint, classify_blocks, meet_tier_inputs_from_asc,
-};
-use pleochroma_cut_core::{
-    ConstraintTier, Design, PreformSpec, ScheduleMeta, templates::TEMPLATES,
-};
+use pleochroma_cut_core::{Design, PreformSpec, templates::TEMPLATES};
 use std::{fmt::Write as _, fs, path::PathBuf};
 
 /// Pentalume, the published design.
@@ -37,7 +44,7 @@ const CAMS_PORTUGUESE: &str = include_str!("../src/design/girdle_level/cams_port
 const IRIS: &str = include_str!("../src/design/girdle_level/iris.asc");
 
 /// The 103-tier `CrackOtto` step cut.
-const CRACKOTTO_STEP: &str = include_str!("../src/optimize_cost_probe_crackotto_step.asc");
+const CRACKOTTO_STEP: &str = include_str!("data/optimize_cost_probe_crackotto_step.asc");
 
 /// "RBC-445", 12 tiers with named meet references.
 const RBC_445: &str = "GemCad 5.0\ng 96 0.0\ny 3 y\nI 1.54\n\
@@ -96,47 +103,7 @@ fn pinned_design(text: &str) -> Design {
 /// `ScaleReference` for each crown, pavilion and girdle block that the file does not anchor.
 fn meet_design(text: &str) -> Design {
     let schedule = pleochroma_formats::asc::parse_asc(text).expect("the fixture parses");
-    let mut inputs = meet_tier_inputs_from_asc(&schedule);
-    let blocks = classify_blocks(&inputs);
-    for block in [Block::Crown, Block::Pavilion, Block::Girdle] {
-        let anchored = inputs
-            .iter()
-            .zip(&blocks)
-            .any(|(t, &b)| b == block && matches!(t.constraint, MeetConstraint::ScaleReference(_)));
-        if anchored {
-            continue;
-        }
-        if let Some(i) = (0..inputs.len()).find(|&i| blocks[i] == block) {
-            inputs[i].constraint = MeetConstraint::ScaleReference(schedule.tiers[i].mast);
-        }
-    }
-    let tiers = inputs
-        .into_iter()
-        .zip(&schedule.tiers)
-        .map(|(input, original)| ConstraintTier {
-            angle_deg: input.angle_deg,
-            name: original.name.clone(),
-            indices: input.indices,
-            constraint: input.constraint,
-            imported_meet: None,
-            original_notes: None,
-            detached: Vec::new(),
-        })
-        .collect();
-    Design::new(
-        PreformSpec::block(2.0, 1.0, 2.0),
-        ScheduleMeta {
-            gemcad_version: schedule.gemcad_version.clone(),
-            gear_teeth: schedule.gear_teeth,
-            gear_reference_angle: schedule.gear_reference_angle,
-            symmetry_order: schedule.symmetry_order,
-            mirror: schedule.mirror,
-            refractive_index: schedule.refractive_index,
-            headers: schedule.headers.clone(),
-            footnotes: schedule.footnotes,
-        },
-        tiers,
-    )
+    Design::from_asc_schedule_with_meets(PreformSpec::block(2.0, 1.0, 2.0), &schedule)
 }
 
 /// Every design the golden covers, as `(name, design)` in a fixed order: the built-in templates
@@ -207,18 +174,58 @@ fn write_meet_masts_golden() {
     fs::write(&path, text).expect("the golden file can be written");
 }
 
-/// Every golden design solves to the recorded masts, bit for bit.
+/// The `f64` of a golden line's third column when it is a 16-digit hexadecimal bit pattern.
+fn mast_of(line: &str) -> Option<f64> {
+    let bits = line.split('\t').nth(2)?;
+    if bits.len() != 16 {
+        return None;
+    }
+    u64::from_str_radix(bits, 16).ok().map(f64::from_bits)
+}
+
+/// Whether the solved line `got` agrees with the recorded line `want`.
+///
+/// The record was made on Linux (x86-64). The template constructors and the solver call the
+/// platform's `sin`, `cos` and `tan`, so another platform can differ in the last bits: there the
+/// same line holds when both are masts within a relative `1e-9`, and every other column still
+/// has to be equal. On the recording platform the bits must be equal.
+fn line_matches(want: &str, got: &str) -> bool {
+    if want == got {
+        return true;
+    }
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return false;
+    }
+    let (Some(a), Some(b)) = (mast_of(want), mast_of(got)) else {
+        return false;
+    };
+    let name_and_tier = |line: &str| line.rsplit_once('\t').map(|(head, _)| head.to_owned());
+    name_and_tier(want) == name_and_tier(got)
+        && (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0)
+}
+
+/// Every golden design solves to the recorded masts, bit for bit on the platform that recorded
+/// them.
+///
+/// The file is a record of the solver's own output, not an independent source: it can say
+/// "unchanged", not "right". Where a fixture states its own mast (the `pinned:` lines show it), a
+/// `meet:` line can differ from it, because that line solves the file's meet references instead
+/// of reading its masts. A solver change that moves such a line toward the file's masts is a
+/// reason to record the file again, not a failure of the change.
 #[test]
 fn solved_masts_match_the_golden_bit_for_bit() {
-    let path = golden_path();
-    let Ok(recorded) = fs::read_to_string(&path) else {
-        eprintln!(
-            "skipped: {} does not exist yet; run the ignored test `write_meet_masts_golden` once \
-             on the unchanged solver to record it",
-            path.display()
-        );
-        return;
-    };
+    let recorded = fs::read_to_string(golden_path()).unwrap_or_else(|error| {
+        panic!(
+            "the golden file {} cannot be read ({error}); run the ignored test \
+             `write_meet_masts_golden` once on the unchanged solver to record it",
+            golden_path().display()
+        )
+    });
+    assert!(
+        !recorded.trim().is_empty(),
+        "the golden file {} is empty",
+        golden_path().display()
+    );
     let current = golden_text();
     let recorded_lines: Vec<&str> = recorded.lines().collect();
     let current_lines: Vec<&str> = current.lines().collect();
@@ -226,7 +233,7 @@ fn solved_masts_match_the_golden_bit_for_bit() {
     for line in 0..recorded_lines.len().max(current_lines.len()) {
         let want = recorded_lines.get(line).copied().unwrap_or("<missing>");
         let got = current_lines.get(line).copied().unwrap_or("<missing>");
-        if want != got {
+        if !line_matches(want, got) {
             differences.push(format!(
                 "line {}: recorded `{want}`, solved `{got}`",
                 line + 1

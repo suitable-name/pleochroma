@@ -94,14 +94,16 @@ pub struct CutSheetRow {
     /// Empty for an unnamed tier. A sheet shows it in front of the instruction text (see
     /// [`Self::descriptive_name`]), not in the label column.
     pub name: String,
-    /// Signed angle from the girdle plane, in degrees -- the same `GemCad`
-    /// convention [`crate::design::ConstraintTier::angle_deg`] documents.
+    /// The angle from the girdle plane, in degrees, unsigned: the magnitude of
+    /// [`crate::design::ConstraintTier::angle_deg`], for a cutter reading a machine's dial
+    /// (which has no notion of crown/pavilion sign, only "how far up from level").
     pub angle_deg: f64,
     /// Index-wheel positions this facet occurs at, verbatim from
-    /// [`crate::design::ConstraintTier::indices`]. Empty means a single facet at azimuth 0.
+    /// [`crate::design::ConstraintTier::indices`]. Empty means the tier lists no position; the
+    /// plane built for it points along +Z, at azimuth 90 degrees.
     pub indices: Vec<f64>,
-    /// The solved mast (cutting depth), in the design's mast units -- from
-    /// `SolvedTier::mast`.
+    /// The solved mast (cutting depth), in the design's mast units, unsigned: the magnitude of
+    /// `SolvedTier::mast`, as for [`Self::angle_deg`].
     pub mast: f64,
     /// What this facet's plane closes against, as printable prose. Prefers
     /// the tier's own recorded `.asc` notes while its constraint is still
@@ -144,12 +146,8 @@ pub struct CutSheetRow {
     /// this tier's facet plane(s) by this figure, so the printed sheet and the solid, facet map
     /// and tracer picture agree.
     pub cheater_offset_deg: Option<f64>,
-    /// This facet's angle of elevation from the girdle plane, unsigned -- the
-    /// magnitude of [`Self::angle_deg`], for a cutter reading a machine's dial
-    /// (which has no notion of crown/pavilion sign, only "how far up from
-    /// level").
-    pub angle_of_elevation_deg: f64,
-    /// This facet's cutting depth in real millimetres, via [`crate::yield_metrics::mm_per_unit`].
+    /// This facet's cutting depth in real millimetres (unsigned, like [`Self::mast`]), via
+    /// [`crate::yield_metrics::mm_per_unit`].
     /// `None` whenever [`crate::design::Design::girdle_diameter_mm`] is unset or the design does
     /// not currently measure as a closed solid (the same conditions under which
     /// [`crate::yield_metrics::YieldReport::mm_per_unit`] returns `None`). Printed beside the
@@ -209,6 +207,15 @@ impl CutSheetRow {
     /// tier's text is exactly what it was before frosting existed.
     #[must_use]
     pub fn instruction(&self) -> String {
+        self.instruction_on_gear(0)
+    }
+
+    /// [`Self::instruction`] with the frosted facets listed as the printed sheets write the
+    /// index list on a gear of `gear_teeth` teeth: index 0 is the tooth count
+    /// ([`format_sheet_index_on_gear`]), so the row and its frosted list agree
+    /// (`96-24-48-72` and `Frosted facets: 96`). A gear of zero teeth keeps `00`.
+    #[must_use]
+    pub fn instruction_on_gear(&self, gear_teeth: u32) -> String {
         let base = self.descriptive_name().map_or_else(
             || self.meet_instruction.clone(),
             |name| format!("{name}: {}", self.meet_instruction),
@@ -219,7 +226,7 @@ impl CutSheetRow {
             Some(TierFrosting::Facets(positions)) => {
                 let list: Vec<String> = positions
                     .iter()
-                    .map(|&position| format_sheet_index(position))
+                    .map(|&position| format_sheet_index_on_gear(position, gear_teeth))
                     .collect();
                 format!("{base} (Frosted facets: {})", list.join(", "))
             }
@@ -231,13 +238,13 @@ impl CutSheetRow {
 /// enough information to cut it.
 ///
 /// See [`super`]'s module docs for the problem this solves. Built once by
-/// [`crate::design::Design::cutting_sheet`] from an already-solved mast list.
+/// [`crate::design::Design::try_cutting_sheet`] from an already-solved mast list.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CuttingSheet {
     /// Schedule-wide context a cutter needs before the first tier: material,
     /// effective refractive index, index-gear tooth count and symmetry, and
     /// the real-world girdle diameter when one is set. One entry per printed
-    /// line, in this order -- see [`crate::design::Design::cutting_sheet`] for exactly what
+    /// line, in this order -- see [`crate::design::Design::try_cutting_sheet`] for exactly what
     /// populates it.
     pub header: Vec<String>,
     /// Every tier, in cutting order -- see [`CutSheetRow`].
@@ -283,7 +290,7 @@ impl CutSheetRow {
     /// its tool line, each ending in a line feed. [`CuttingSheet::to_text`] is these lines for
     /// every row in order.
     pub fn write_text(&self, out: &mut String) {
-        self.write_text_with_indices(out, &format_sheet_indices(&self.indices));
+        self.write_text_with_indices(out, &format_sheet_indices(&self.indices), 0);
     }
 
     /// [`Self::write_text`] with the index list written as the cutting-instructions template
@@ -294,18 +301,20 @@ impl CutSheetRow {
         self.write_text_with_indices(
             out,
             &format_sheet_indices_on_gear(&self.indices, gear_teeth),
+            gear_teeth,
         );
     }
 
-    /// The body of [`Self::write_text`] with the index list already formatted.
-    fn write_text_with_indices(&self, out: &mut String, indices: &str) {
+    /// The body of [`Self::write_text`] with the index list already formatted, on a gear of
+    /// `gear_teeth` teeth (0 when the gear is not known).
+    fn write_text_with_indices(&self, out: &mut String, indices: &str, gear_teeth: u32) {
         let label = self.label();
         // A concave tier has no mast; printing its placeholder `0.0` as `0.0000` would
         // read as "cut to depth zero". The column shows a dash, as the tier table does.
         let mast = if self.concave.is_some() {
             "-".to_string()
         } else {
-            format!("{:.4}", self.mast)
+            format!("{:.4}", self.mast.abs())
         };
         // `write!` into a `String` is infallible; nothing to propagate.
         let _ = write!(
@@ -316,9 +325,9 @@ impl CutSheetRow {
             self.angle_deg.abs(),
         );
         if let Some(depth_mm) = self.depth_mm {
-            let _ = write!(out, "  depth {depth_mm:>6.2} mm");
+            let _ = write!(out, "  depth {:>6.2} mm", depth_mm.abs());
         }
-        let _ = write!(out, "  meet: {}", self.instruction());
+        let _ = write!(out, "  meet: {}", self.instruction_on_gear(gear_teeth));
         if let Some(cheater) = self.cheater_offset_deg {
             let _ = write!(out, "  cheater: {cheater:+.2} deg");
         }

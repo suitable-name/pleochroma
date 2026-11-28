@@ -149,8 +149,8 @@ mod tests {
         );
         for preset in LightingPreset::ALL {
             assert_eq!(rig_group(preset) == 3, preset.is_uv_lamp());
-            assert!(!rig_short_name(preset).is_empty());
-            assert!(!rig_blurb(preset).is_empty());
+            assert_ne!(rig_short_name(preset), "");
+            assert_ne!(rig_blurb(preset), "");
         }
         let names: std::collections::HashSet<&str> = LightingPreset::ALL
             .iter()

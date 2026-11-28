@@ -7,7 +7,7 @@ use crate::{
 };
 use pleochroma::geometry::meet_solver::{MeetConstraint, SolvedTier};
 use pleochroma_cut_core::{
-    DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2, Edit, ManufacturabilityWarning, TierTarget,
+    DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2, Edit, EditRefusal, ManufacturabilityWarning, TierTarget,
     check_manufacturability, exceeds_preform,
 };
 
@@ -221,22 +221,46 @@ fn millimetre_targets_need_a_girdle_diameter() {
         design.tier_target(sim.row("Girdle")),
         Some(TierTarget::GirdleThicknessMm(0.3))
     );
+    // The three targets are settled together: the design solves, and every depth it found is a
+    // number, so the lesson does not leave a stone that cannot be cut.
+    let solved = design
+        .solve()
+        .unwrap_or_else(|error| panic!("the three targets do not solve: {error}"));
+    assert!(
+        solved.iter().all(|tier| tier.mast.is_finite()),
+        "a depth the solver found is not a number"
+    );
 }
 
 #[test]
 fn adopting_the_meets_an_imported_file_stated() {
-    walk(
+    let sim = walk(
         "tiers-adopt-imported-meets",
         vec![
             // Opening a .asc file: every tier is pinned, and the file's own meet is kept aside.
+            // The crown gets a third tier, so that it keeps a pinned depth (the Table) when the
+            // two with a meet are adopted.
             act(|sim| {
-                for name in ["Crown Main", "Pavilion Main"] {
+                let mut star = sim.session.design.tiers[sim.row("Crown Main")].clone();
+                star.name = "Star".to_owned();
+                star.angle_deg = 27.0;
+                let index = sim.session.design.tiers.len();
+                sim.apply(Edit::AddTier { index, tier: star });
+                for name in ["Crown Main", "Star", "Pavilion Main"] {
                     let row = sim.row(name);
                     sim.session.design.tiers[row].imported_meet =
                         Some(MeetConstraint::MeetNamed(vec!["Girdle".to_owned()]));
                 }
             }),
             act(|sim| {
+                // The pavilion has one tier: it is the pavilion's fixed depth, and its row
+                // offers no Adopt.
+                let pavilion = sim.row("Pavilion Main");
+                let refused = sim
+                    .session
+                    .adopt_imported_meet(pavilion)
+                    .expect_err("the pavilion's only depth stays pinned");
+                assert_eq!(refused.reason, EditRefusal::LastFixedDepth);
                 let row = sim.row("Crown Main");
                 let adopted = sim
                     .session
@@ -249,11 +273,30 @@ fn adopting_the_meets_an_imported_file_stated() {
                     .session
                     .adopt_all_imported_meets()
                     .expect("the meets adopt");
-                assert!(adopted >= 1, "something was left to adopt");
+                assert_eq!(adopted, 1, "the Star was left to adopt");
             }),
             read(),
         ],
     );
+    // Every block still has a tier pinned to a depth: the pavilion its only tier, the crown the
+    // Table, which had no meet to adopt.
+    let design = &sim.session.design;
+    for (name, stays_pinned) in [
+        ("Pavilion Main", true),
+        ("Table", true),
+        ("Girdle", true),
+        ("Crown Main", false),
+        ("Star", false),
+    ] {
+        assert_eq!(
+            matches!(
+                design.tiers[sim.row(name)].constraint,
+                MeetConstraint::ScaleReference(_)
+            ),
+            stays_pinned,
+            "{name}"
+        );
+    }
 }
 
 #[test]

@@ -14,7 +14,10 @@
 //! (`tests_d4_biaxial`, `tests_d4_uniaxial`). The thresholds and sample counts are named constants.
 //! Numbers that only a run can give are printed with `eprintln!` and not asserted.
 
-use std::sync::{Arc, atomic::AtomicBool};
+use std::{
+    cell::{Cell, RefCell},
+    sync::{Arc, atomic::AtomicBool},
+};
 
 use glam::{DVec2, Vec3};
 
@@ -39,7 +42,7 @@ use super::{
     stats::BeamStats,
     stone::BeamStone,
     subnodes::depth_len,
-    tests_support::{BeamRig, MAX_BOUNCES, diamond, glass},
+    tests_support::{BeamRig, MAX_BOUNCES, diamond, glass, staged_row_zs},
 };
 use crate::{
     geometry::tool::StoneGeometry,
@@ -59,7 +62,7 @@ use crate::{
     },
     renderer::{
         frame_scene::FrameScene,
-        test_stats::{assert_z_stats, compare_streams, draw},
+        test_stats::{assert_z_stats, draw},
     },
 };
 
@@ -128,7 +131,8 @@ const FULL: Case = Case {
 /// estimated spread and the aggregate bounds carry their own standard error, so every threshold
 /// holds unchanged at the smaller sample count; these rows only guard against gross breakage.
 /// The structural tests (node step, bit identity) run at this frame size too: they are exact at
-/// any size.
+/// any size. A row whose scores fail its rule at 256 samples draws 4 and then 16 times as many
+/// fresh samples before it asserts (`ROW_STAGE_FACTORS`).
 const SMALL: Case = Case {
     frame: 16,
     samples: 256,
@@ -138,7 +142,8 @@ const SMALL: Case = Case {
 
 /// The small rows of the brilliant: the 32 pixel frame (the faceted stone's kept regions cross so
 /// many pixels that a 16 pixel frame may not offer [`MIN_PIXELS`] interior ones), 256 samples, 8
-/// pixels and 16 nodes (two groups, still dispersive).
+/// pixels and 16 nodes (two groups, still dispersive). Its 256 samples are the first stage of the
+/// row; a narrow bright leaf they miss is drawn by the later, larger stages.
 const BRILLIANT_SMALL: Case = Case {
     frame: FRAME,
     samples: 256,
@@ -149,6 +154,9 @@ const BRILLIANT_SMALL: Case = Case {
 /// The fewest fully covered interior pixels a case must offer.
 const MIN_PIXELS: usize = 4;
 
+/// The fewest boundary pixels a boundary row must compare.
+const MIN_BOUNDARY_PIXELS: usize = 2;
+
 /// Samples per candidate pixel for the "every sample hits the stone" screen.
 const SCREEN_SAMPLES: u32 = 64;
 
@@ -156,6 +164,8 @@ const SCREEN_SAMPLES: u32 = 64;
 const Z_LIMIT: f64 = 5.0;
 
 /// The largest |z| allowed on boundary pixels (the `2 ε_chord` over-count is added to the noise).
+/// It is checked on the first stage of samples that holds it, or on the last stage
+/// (`ROW_STAGE_FACTORS`).
 const BOUNDARY_Z_LIMIT: f64 = 8.0;
 
 /// The number of standard errors the aggregated comparisons allow on top of their relative part.
@@ -185,7 +195,7 @@ const BAND_PEAK: f32 = 1.0;
 /// The node inside the band (its centre is 650.8 nm).
 const RED_NODE: usize = 32;
 
-/// A node far from the band (its centre is 431.3 nm).
+/// A node far from the band (its centre is 434.2 nm).
 const BLUE_NODE: usize = 6;
 
 /// The relative tolerance of the replayed depths against the propagated ones.
@@ -507,7 +517,7 @@ impl Row {
 /// Beams against the reference restricted to the kept branches, on the pixels of `kind`.
 ///
 /// `z_limit` bounds the per-pixel z statistics when given. An interior row must offer
-/// [`MIN_PIXELS`] pixels; a boundary row may find none (then every field is zero).
+/// [`MIN_PIXELS`] pixels and a boundary row [`MIN_BOUNDARY_PIXELS`].
 fn run_row(
     rig: &BeamRig,
     environment: EnvironmentSource<'_>,
@@ -538,33 +548,40 @@ fn run_row(
             pixels.len(),
             interior_report(rig, &image, case)
         );
-    } else if pixels.is_empty() {
-        eprintln!("{label}: no boundary pixel in the frame, nothing to compare");
-        return Row {
-            pixels: 0,
-            beam: 0.0,
-            clamped: 0.0,
-            negatives: 0,
-            mean: 0.0,
-            se: 0.0,
-        };
+    } else {
+        assert!(
+            pixels.len() >= MIN_BOUNDARY_PIXELS,
+            "{label}: only {} boundary pixels in the frame, the over-count bound is not evaluated",
+            pixels.len()
+        );
     }
     let beam_value = |pixel: (u32, u32)| image.xyz[(pixel.1 * case.frame + pixel.0) as usize];
-    let mut aggregate = vec![0.0_f64; case.samples as usize];
-    let zs = compare_streams(
+    // One sum per reference sample of the stage that counts, indexed from the stage's first sample.
+    let aggregate = RefCell::new(Vec::<f64>::new());
+    let stage_first = Cell::new(0_u32);
+    let zs = staged_row_zs(
         pixels.len(),
-        (case.samples, 2),
+        case.samples,
+        z_limit,
+        label,
         |k, i| {
             let value = reference.kept_branches(pixels[k], i, index_of(&image, pixels[k], case));
-            aggregate[i as usize] += weight(value);
+            let local = (i - stage_first.get()) as usize;
+            aggregate.borrow_mut()[local] += weight(value);
             value
         },
-        |k, _| beam_value(pixels[k]),
+        |k| beam_value(pixels[k]),
+        |first, count| {
+            stage_first.set(first);
+            let mut sums = aggregate.borrow_mut();
+            sums.clear();
+            sums.resize(count as usize, 0.0);
+        },
     );
     if let Some(limit) = z_limit {
         assert_z_stats(&zs, limit, label);
     }
-    let (mean, se) = mean_and_se(&aggregate);
+    let (mean, se) = mean_and_se(&aggregate.into_inner());
     Row {
         pixels: pixels.len(),
         beam: pixels.iter().map(|&p| weight(beam_value(p))).sum(),
@@ -613,9 +630,6 @@ fn check_boundary(rig: &BeamRig, preset: LightingPreset, label: &str, case: Case
         label,
         (Kind::Boundary, Some(BOUNDARY_Z_LIMIT), case),
     );
-    if row.pixels == 0 {
-        return;
-    }
     let bound = 2.0 * case.settings().chord_tolerance_px;
     eprintln!(
         "{label}: beam {:.6}, reference {:.6} +- {:.6}, relative {:+.5} \
@@ -853,9 +867,10 @@ fn the_ruby_like_band_in_a_dispersive_stone_matches_the_reference_within_one_per
 #[test]
 #[ignore = "over 60 s in the workspace run (2026-11-08); run on request: scripts/run_beam_tests.sh step 03"]
 fn diamond_under_the_warmest_planckian_preset_reports_the_end_clamp() {
-    // The clamp row asserts only finiteness and `clamped >= beam`, both exact at any size and for
-    // any stone with interior pixels. It runs on the diamond cube: the brilliant's kept regions
-    // cross every pixel of its 32 pixel frame, so it offers the row no interior pixel.
+    // The clamp row asserts finiteness and the exact relation of the clamped to the unclamped
+    // total, at any size and for any stone with interior pixels. It runs on the diamond cube: the
+    // brilliant's kept regions cross every pixel of its 32 pixel frame, so it offers the row no
+    // interior pixel.
     let label = "cube diamond illuminant A clamp";
     let row = run_row(
         &BeamRig::cube(diamond()),
@@ -876,10 +891,21 @@ fn diamond_under_the_warmest_planckian_preset_reports_the_end_clamp() {
         row.pixels
     );
     assert!(row.beam.is_finite() && row.clamped.is_finite());
-    assert!(
-        row.clamped >= row.beam - 1.0e-9,
-        "{label}: the end clamp can only add light"
-    );
+    // The weight is the sum of the components, so the clamp changes the total exactly when some
+    // pixel has a negative component, and then it adds light.
+    if row.negatives == 0 {
+        assert_eq!(
+            row.clamped.to_bits(),
+            row.beam.to_bits(),
+            "{label}: the clamp changed light with no negative component"
+        );
+    } else {
+        assert!(
+            row.clamped > row.beam,
+            "{label}: {} pixels had a negative component and the end clamp added no light",
+            row.negatives
+        );
+    }
 }
 
 // ---- the aliasing check ----

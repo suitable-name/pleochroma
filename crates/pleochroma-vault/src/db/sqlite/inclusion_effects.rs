@@ -9,14 +9,17 @@
 //! `updated_at`. A design without a row states neither choice, which is also what every design
 //! that predates the table reads as.
 
-use super::Database;
+use super::{
+    Database,
+    preview_axis::{DesignFileTables, tolerate_missing_table},
+};
 use anyhow::{Context, Result};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
 
 /// `diagram_inclusion_effects`' `CREATE TABLE IF NOT EXISTS` text. No BLOB column, so no
 /// `__reordered` variant.
-const DIAGRAM_INCLUSION_EFFECTS_TABLE_SQL: &str = "
+pub(super) const DIAGRAM_INCLUSION_EFFECTS_TABLE_SQL: &str = "
     CREATE TABLE IF NOT EXISTS diagram_inclusion_effects (
         entry_id INTEGER PRIMARY KEY,
         effects_text TEXT NOT NULL,
@@ -28,59 +31,22 @@ impl Database {
     /// Creates `diagram_inclusion_effects` for a database created before the choices were
     /// tracked. Adds nothing to any existing table; idempotent via `CREATE TABLE IF NOT EXISTS`.
     ///
-    /// Creating the table fills it once from the design files the library already stores
-    /// ([`Self::backfill_inclusion_effects`]), so a cached thumbnail is not kept rendered without
-    /// the choice its design file states.
+    /// Creating the table fills it once from the design files the library already stores, so a
+    /// cached thumbnail is not kept rendered without the choice its design file states.
+    /// Creating and filling are one transaction, in the pass that
+    /// `Self::migrate_preview_axis_table` documents (which has normally created and filled this
+    /// table already).
     ///
     /// # Errors
     ///
     /// Returns an error if creating the table fails. A design file that states no readable
     /// choice is skipped.
     pub(in crate::db::sqlite) fn migrate_inclusion_effects_table(&self) -> Result<()> {
-        let existed = self.inclusion_effects_table_exists()?;
-        self.conn
-            .execute_batch(DIAGRAM_INCLUSION_EFFECTS_TABLE_SQL)
-            .context("Failed to create diagram_inclusion_effects table")?;
-        if !existed {
-            self.backfill_inclusion_effects()?;
-        }
-        Ok(())
-    }
-
-    /// Records the choices of every entry whose stored design file (an attached `.psdd`;
-    /// the first one, in attachment order) states any.
-    fn backfill_inclusion_effects(&self) -> Result<()> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT dd.entry_id, af.name, af.content
-                 FROM attached_files af
-                 JOIN diagram_details dd ON dd.id = af.detail_id
-                 WHERE lower(af.name) LIKE '%.psdd'
-                 ORDER BY dd.entry_id, af.id",
-            )
-            .context("Failed to prepare the inclusion-effects backfill query")?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
-                ))
-            })
-            .context("Failed to run the inclusion-effects backfill query")?;
-        let mut done = std::collections::BTreeSet::new();
-        for row in rows {
-            let (entry_id, name, content) =
-                row.context("Failed to read a design file for the inclusion-effects backfill")?;
-            if !crate::local::is_native_design_name(&name) || !done.insert(entry_id) {
-                continue;
-            }
-            if let Some(text) = crate::local::inclusion_effects_of_bytes(&content) {
-                self.set_diagram_inclusion_effects(entry_id, Some(&text))?;
-            }
-        }
-        Ok(())
+        self.migrate_design_file_tables(DesignFileTables {
+            axes: false,
+            finish: false,
+            effects: true,
+        })
     }
 
     /// Records the inclusion and play-of-color choice design `entry_id`'s own file states;
@@ -91,31 +57,7 @@ impl Database {
     /// Returns an error if the write fails, including a `Some` for an `entry_id` that matches no
     /// `diagram_entries` row (the table's `FOREIGN KEY`).
     pub fn set_diagram_inclusion_effects(&self, entry_id: i64, text: Option<&str>) -> Result<()> {
-        match text {
-            None => {
-                self.conn
-                    .execute(
-                        "DELETE FROM diagram_inclusion_effects WHERE entry_id = ?1",
-                        params![entry_id],
-                    )
-                    .with_context(|| {
-                        format!("Failed to clear the inclusion effects of diagram entry {entry_id}")
-                    })?;
-            }
-            Some(text) => {
-                self.conn
-                    .execute(
-                        "INSERT INTO diagram_inclusion_effects (entry_id, effects_text)
-                         VALUES (?1, ?2)
-                         ON CONFLICT(entry_id) DO UPDATE SET effects_text = excluded.effects_text",
-                        params![entry_id, text],
-                    )
-                    .with_context(|| {
-                        format!("Failed to store the inclusion effects of diagram entry {entry_id}")
-                    })?;
-            }
-        }
-        Ok(())
+        write_inclusion_effects(&self.conn, entry_id, text)
     }
 
     /// The choice text design `entry_id`'s own file states; `None` for a design that states none
@@ -125,17 +67,18 @@ impl Database {
     ///
     /// Returns an error if the underlying query fails.
     pub fn diagram_inclusion_effects(&self, entry_id: i64) -> Result<Option<String>> {
-        if !self.inclusion_effects_table_exists()? {
-            return Ok(None);
-        }
-        self.conn
-            .query_row(
-                "SELECT effects_text FROM diagram_inclusion_effects WHERE entry_id = ?1",
-                params![entry_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .with_context(|| format!("Failed to read the inclusion effects of entry {entry_id}"))
+        tolerate_missing_table(
+            self.conn
+                .prepare_cached(
+                    "SELECT effects_text FROM diagram_inclusion_effects WHERE entry_id = ?1",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_row(params![entry_id], |row| row.get(0))
+                        .optional()
+                }),
+            None,
+        )
+        .with_context(|| format!("Failed to read the inclusion effects of entry {entry_id}"))
     }
 
     /// Every design's choice text, keyed by entry id: one query instead of one
@@ -146,38 +89,54 @@ impl Database {
     ///
     /// Returns an error if preparing or running the underlying query fails.
     pub fn all_diagram_inclusion_effects(&self) -> Result<BTreeMap<i64, String>> {
-        if !self.inclusion_effects_table_exists()? {
-            return Ok(BTreeMap::new());
-        }
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT entry_id, effects_text FROM diagram_inclusion_effects ORDER BY entry_id",
-            )
-            .context("Failed to prepare the all-inclusion-effects query")?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })
-            .context("Failed to run the all-inclusion-effects query")?
-            .collect::<rusqlite::Result<BTreeMap<_, _>>>()
-            .context("Failed to read the stored inclusion effects")?;
-        Ok(rows)
+        tolerate_missing_table(
+            self.conn
+                .prepare_cached(
+                    "SELECT entry_id, effects_text FROM diagram_inclusion_effects
+                     ORDER BY entry_id",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_map([], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<BTreeMap<_, _>>>()
+                }),
+            BTreeMap::new(),
+        )
+        .context("Failed to read the stored inclusion effects")
     }
+}
 
-    /// Whether `diagram_inclusion_effects` exists in this database.
-    fn inclusion_effects_table_exists(&self) -> Result<bool> {
-        let found: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'diagram_inclusion_effects'",
-                [],
-                |row| row.get(0),
+/// Replaces design `entry_id`'s stored inclusion and play-of-color choice on `conn` (a plain
+/// connection or an open transaction); `None` removes it.
+pub(super) fn write_inclusion_effects(
+    conn: &Connection,
+    entry_id: i64,
+    text: Option<&str>,
+) -> Result<()> {
+    match text {
+        None => {
+            conn.execute(
+                "DELETE FROM diagram_inclusion_effects WHERE entry_id = ?1",
+                params![entry_id],
             )
-            .optional()
-            .context("Failed to look for the diagram_inclusion_effects table")?;
-        Ok(found.is_some())
+            .with_context(|| {
+                format!("Failed to clear the inclusion effects of diagram entry {entry_id}")
+            })?;
+        }
+        Some(text) => {
+            conn.execute(
+                "INSERT INTO diagram_inclusion_effects (entry_id, effects_text)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(entry_id) DO UPDATE SET effects_text = excluded.effects_text",
+                params![entry_id, text],
+            )
+            .with_context(|| {
+                format!("Failed to store the inclusion effects of diagram entry {entry_id}")
+            })?;
+        }
     }
+    Ok(())
 }
 
 #[cfg(test)]

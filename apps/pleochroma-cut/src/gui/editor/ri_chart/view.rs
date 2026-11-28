@@ -245,12 +245,24 @@ fn lists_of(input: &Inputs<'_>, materials: &[BuiltIn], current: Option<&str>) ->
             current: current == Some(material.name.as_str()),
         })
         .collect();
-    let rest: Vec<String> = chips
+    // The design's own material beyond the cap takes the last shown place.
+    let beyond_cap = chips
         .iter()
         .skip(CHIP_CAP)
-        .map(|chip| chip.text.clone())
-        .collect();
-    let shown: Vec<Chip> = chips.into_iter().take(CHIP_CAP).collect();
+        .position(|chip| chip.current)
+        .map(|offset| offset + CHIP_CAP);
+    let mut shown: Vec<Chip> = Vec::new();
+    let mut rest: Vec<String> = Vec::new();
+    for (index, chip) in chips.into_iter().enumerate() {
+        if index < CHIP_CAP - 1
+            || beyond_cap == Some(index)
+            || (beyond_cap.is_none() && index < CHIP_CAP)
+        {
+            shown.push(chip);
+        } else {
+            rest.push(chip.text);
+        }
+    }
     let widths: Vec<f64> = shown.iter().map(|chip| chip_width_px(&chip.text)).collect();
     let mut chip_rows: Vec<Vec<Chip>> = Vec::new();
     for indices in wrap_rows(&widths, input.plot_px.0) {
@@ -345,10 +357,10 @@ mod tests {
                 let t = f32::from(step) * 0.05;
                 RiGridRow {
                     n,
-                    windowing_table_up: 40.0 - 30.0 * t,
-                    windowing_tilt: 60.0 - 45.0 * t,
-                    brilliance_tilt: 30.0 + 20.0 * t,
-                    extinction_tilt: 10.0 + 25.0 * t,
+                    windowing_table_up: 30.0_f32.mul_add(-t, 40.0),
+                    windowing_tilt: 45.0_f32.mul_add(-t, 60.0),
+                    brilliance_tilt: 20.0_f32.mul_add(t, 30.0),
+                    extinction_tilt: 25.0_f32.mul_add(t, 10.0),
                 }
             })
             .collect();
@@ -492,6 +504,40 @@ mod tests {
         assert!(view.more_text.starts_with("and "), "{}", view.more_text);
         assert!(view.more_hint.starts_with("Also works in: "));
         assert!(view.outside.contains("none of the built-in materials"));
+    }
+
+    #[test]
+    fn a_current_material_beyond_the_cap_takes_the_last_shown_place() {
+        let range = range(Some(1.40), None);
+        let materials = built_in_materials();
+        let last = materials.last().expect("a built-in material");
+        let displaced = &materials[CHIP_CAP - 1];
+        let view = build(&inputs(&range, &last.name, false)).expect("a view");
+        let shown: Vec<&Chip> = view.chip_rows.iter().flatten().collect();
+        assert_eq!(shown.len(), CHIP_CAP);
+        let marked: Vec<&&Chip> = shown.iter().filter(|chip| chip.current).collect();
+        assert_eq!(marked.len(), 1);
+        assert!(marked[0].text.starts_with(&format!("{} ", last.name)));
+        assert!(
+            shown
+                .last()
+                .is_some_and(|chip| chip.text.starts_with(&format!("{} ", last.name)))
+        );
+        assert!(
+            shown
+                .iter()
+                .all(|chip| !chip.text.starts_with(&format!("{} ", displaced.name)))
+        );
+        assert_eq!(
+            view.more_text,
+            format!("and {} more", materials.len() - CHIP_CAP)
+        );
+        assert!(
+            view.more_hint.contains(&displaced.name),
+            "{}",
+            view.more_hint
+        );
+        assert!(!view.more_hint.contains(&format!("{} ", last.name)));
     }
 
     #[test]

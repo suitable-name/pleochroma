@@ -18,7 +18,7 @@ pub(super) fn overlays() -> Vec<GuideOverlay> {
         drag_handles(),
         slice(),
         diagram(),
-        live_render(),
+        picture_and_lighting(),
         output_save(),
         output_open(),
         export_asc(),
@@ -65,7 +65,7 @@ fn custom_material() -> GuideOverlay {
                     "The custom material form sits in Design Settings, so this step carries everything you need.",
                 )
                 .line(
-                    "Open the Stone tab of the Parameters dock (View > Stone Properties, or Ctrl+Alt+1), open the Material Menu (the \u{2026} button on the material card) and click New/Edit Material... to open the Material Editor.",
+                    "Open the Stone tab of the side panel (View > Stone Properties, or Ctrl+Alt+1), open the Material Menu (the \u{2026} button on the material card) and click New/Edit Material... to open the Material Editor.",
                     "Open Design Settings, then click Custom material.",
                 )
                 .drop_line("Optionally pick a Load Preset Template, for example Quartz.")
@@ -127,7 +127,7 @@ fn stone_effects_first(overlay: GuideOverlay) -> GuideOverlay {
                     "Stone size sets how wide the stone is across the girdle in millimeters. A wider stone looks deeper in color.",
                 )
                 .line(
-                    "Open the Stone tab with the gem button above the picture (or Ctrl+Alt+1): the effects are under Material Effects, and Stone Width is under Size.",
+                    "Open the Stone tab in the tab row of the side panel (or press Ctrl+Alt+1): the effects are under Material Effects, and Stone Width is under Size.",
                     "Open the Render tab and click Settings: the effects are under MATERIAL, and Stone size sits right below them.",
                 )
                 .line(
@@ -217,7 +217,7 @@ fn stone_effects_rest(overlay: GuideOverlay) -> GuideOverlay {
                 .drop_line("Save the design: the effects and the width are in the file, and they come back when you open it.")
                 .drop_line("Reset This Tab at the foot of the Stone tab asks you to confirm, then puts every effect back to off as one step. It never changes the material or the shape.")
                 .line(
-                    "The same effects apply to the Render and to the exports of this design. A design from the library shows its effects for looking only: open it in the Edit tab to keep them.",
+                    "The same effects apply to the Render and to the exports of this design. A library design shown view-only shows its effects for looking only: open it for editing to keep them.",
                     "The same effects apply to the Render tab and to the PNG export while they are set.",
                 ),
         )
@@ -244,7 +244,7 @@ fn ametrine() -> GuideOverlay {
         .step(
             StepOverlay::of("Why the color controls are gray")
                 .line(
-                    "A design's Body Color in the Stone tab and the Live Render Color control are grayed out with a note. The refractive-index override still applies.",
+                    "A design's Body Color in the Stone tab and the Color control of the Render tab are grayed out with a note. The refractive-index override still applies.",
                     "A design's Body Color in Design Settings and in Render Settings does not apply to Ametrine, because its color is its two zones. The refractive-index override still applies.",
                 )
                 .drop_line("To change a zone, open New/Edit Material... in the Stone tab. The Color Pattern section shows both halves as swatches with the note Built-in pattern. Save the material under a new name to change it.")
@@ -261,16 +261,12 @@ fn solid_picking() -> GuideOverlay {
         .step(
             StepOverlay::of("The Solid view")
                 .line(
-                    "The Edit tab shows your design as a flat-shaded stone you can point at.",
+                    "The Solid view shows your design as a flat-shaded stone you can point at.",
                     "The Solid tab shows your design as a flat-shaded stone you can point at.",
                 )
                 .line(
-                    "Click the Edit tab above the picture, if it is not open.",
-                    "Click the Solid tab above the picture, if it is not open.",
-                )
-                .line(
                     "Choose Solid, Path-Traced, Ray-Traced or Diagram. Solid can stay selected together with either tracer.",
-                    "The Render, Solid and Diagram tabs switch the view; Render Settings chooses Path-Traced or Ray-Traced.",
+                    "Click the Solid tab above the picture, if it is not open. The Render, Solid and Diagram tabs switch the view; Render Settings chooses Path-Traced or Ray-Traced.",
                 ),
         )
         // The web has no Solid-with-tracer overlay (view mode 2), so this step picks in the
@@ -303,14 +299,14 @@ fn solid_picking() -> GuideOverlay {
 
 fn drag_handles() -> GuideOverlay {
     GuideOverlay::new("viewing-drag-handles").step(StepOverlay::of("Select a tier").line(
-        "Click the Edit tab above the picture, if it is not open.",
-        "Click the Solid tab above the picture, if it is not open.",
+        "Click a facet of the ring around the table (Crown Main).",
+        "Click the Solid tab above the picture, if it is not open, then click a facet of the ring around the table (Crown Main).",
     ))
 }
 
 fn slice() -> GuideOverlay {
     GuideOverlay::new("viewing-slice").step(StepOverlay::of("Switch Slice on").line(
-        "Click the Edit tab above the picture, then Solid, if they are not already chosen.",
+        "Make sure the Solid layer is on in the mode segment above the picture (Solid, or Solid together with a tracer).",
         "Click the Solid tab above the picture, if it is not already chosen.",
     ))
 }
@@ -322,7 +318,6 @@ fn diagram() -> GuideOverlay {
         )
         .step(
             StepOverlay::of("Switch to the Diagram")
-                .drop_line("Click the Edit tab above the picture, if it is not open.")
                 .line(
                     "Click Diagram above the stone.",
                     "Click the Diagram tab above the stone.",
@@ -341,7 +336,7 @@ fn diagram() -> GuideOverlay {
         )
 }
 
-fn live_render() -> GuideOverlay {
+fn picture_and_lighting() -> GuideOverlay {
     GuideOverlay::new("viewing-live-render")
         .title("Render and Lighting")
         .step(open_render_step())
@@ -349,47 +344,71 @@ fn live_render() -> GuideOverlay {
             StepOverlay::of("Turn the stone and move the light")
                 .drop_line("Click the mouse button at the bottom left to see all the gestures (Gestures); it opens by itself the first time and closes when you first drag in the view.")
                 .line(
-                    "Right-drag, or Shift and left-drag, moves the light; a middle-drag pans.",
+                    "In the traced views, right-drag, or Shift and left-drag, moves the light; a middle-drag pans.",
                     "Move the light with Light Azimuth and Light Elevation under Settings.",
                 )
                 .line(
-                    "Front, Top and Turn 90\u{b0} snap the camera to the standard poses; Reset Camera next to them puts the camera and the light back. Below about 1000 px these tools fold into a View menu.",
+                    "Front, Top and Turn 90\u{b0} snap the camera to the standard poses; Reset Camera next to them puts the camera and the light back. Below about 1040 px of picture width these tools fold into a View menu.",
                     "Front and Top snap the camera to the standard poses; the reset button next to them puts the camera and the light back.",
+                )
+                .line(
+                    "The picture answers to the mouse in every view mode.",
+                    "The picture answers to the mouse as the Solid tab does.",
+                )
+                .line(
+                    "Turning the stone turns it in every view mode, so Solid, Path-Traced and Ray-Traced always show the same pose.",
+                    "Turning the stone here turns it in the Solid tab too, so the two always show the same pose.",
                 ),
         )
-        .step(StepOverlay::of("Choose a lighting rig").line(
-            "Click the Lighting chip in the toolbar (a rig picture and the short rig name). The rig menu lists SAVED lightings, then LIT MODELS, STUDIO and ANALYSIS rigs.",
-            "Open the Lighting list at the top of the window.",
-        ))
         .step(
-            StepOverlay::of("The Parameters dock")
+            StepOverlay::of("Choose a lighting rig")
+                .highlight("lighting_combo")
+                .line(
+                    "The Lighting tab of the side panel changes the light the stone sits in.",
+                    "The Lighting list changes the light the stone sits in.",
+                )
+                .line(
+                    "Open the Lighting tab in the tab row of the side panel (or press Ctrl+Alt+2). The rig card at the top shows the rig the picture is lit by.",
+                    "Open the Lighting list at the top of the window.",
+                )
+                .line(
+                    "Click Change on the rig card and choose a different rig in the gallery, for example Gem Studio Ring Lights or Daylight sky + direct sun.",
+                    "Choose a different rig, for example Gem Studio Ring Lights or Daylight sky + direct sun.",
+                )
+                .sub("The gallery lists LIT MODELS, STUDIO and ANALYSIS rigs. ", ""),
+        )
+        .step(
+            StepOverlay::of("The Lighting tab")
                 .retitle("Render Settings")
+                .allow_remove(&[Group::Advanced])
                 .line(
                     "Everything else about the light is in the Lighting tab, beside the picture.",
                     "Everything else about the light is in Render Settings, opened by the Settings button.",
                 )
                 .line(
-                    "The bulb button in the toolbar (or Ctrl+Alt+2) opens the tab, and All Rigs and Settings... at the foot of the rig menu does too; the step has opened it for you.",
+                    "The Lighting button in the tab row of the side panel (or Ctrl+Alt+2) opens the tab; the step has opened it for you.",
                     "Click Settings above the picture to open the panel.",
                 )
                 .line(
-                    "From the top it holds the rig card (with Change, which opens the gallery of rigs), MAIN LIGHT (the dome, the azimuth and elevation fields, Exposure), SURROUNDINGS (the backdrop As Lit, Black, Grey, White, Stone Shadow, Tray Reflection and the HDR map), the Viewer card (Surface Glare and Head Shadow) and SAVED LIGHTINGS.",
+                    "From the top it holds the rig card (with Change, which opens the gallery of rigs), MAIN LIGHT (the dome, the azimuth and elevation fields, Exposure), SURROUNDINGS (the backdrop As Lit, Black, Gray, White, Stone Shadow, Tray Reflection, STONE POSE and the HDR map), the Viewer card (Surface Glare and Head Shadow) and SAVED LIGHTINGS.",
                     "It holds the lighting rig, the light direction, the exposure, the HDR map and backdrop, the surface glare and the head shadow, and the render quality.",
                 )
-                .drop_line("The gem button (Ctrl+Alt+1) opens the Stone tab, and the gear button (Ctrl+Alt+3) the Render tab. The same three buttons are in the Edit view.")
+                .drop_line("The Viewer card and the Tilt, Turn and Spin rows of STONE POSE are Advanced controls; the step shows them for you.")
+                .drop_line("The Stone button (Ctrl+Alt+1) opens the Stone tab, the Render button (Ctrl+Alt+3) the Render tab, and Tiers brings back the tier editor.")
                 .drop_line("A saved lighting stores the whole look at once: the rig, the main light direction, the exposure, the glare, the backdrop, Stone Shadow, the head shadow and the HDR map. The camera pose is stored only when you switch on Include the camera pose."),
         )
         .step(
             StepOverlay::of("The stone's material")
+                .allow_remove(&[Group::Advanced])
                 .line(
-                    "The viewport shows the material of the picture as a small chip. The material itself belongs to the design and is changed in the Stone tab.",
+                    "The material belongs to the design and is changed in the Stone tab of the side panel.",
                     "The material belongs to the design and is changed in Design Settings.",
                 )
                 .line(
-                    "Open the Stone tab (the gem button, or Ctrl+Alt+1). Its Material drop-down changes the design's own material, and you can undo it.",
+                    "Open the Stone tab (the Stone button of the tab row, or Ctrl+Alt+1). Its Material drop-down changes the design's own material, and you can undo it.",
                     "Open Design Settings. Its Material list changes the design's own material, and you can undo it.",
                 )
-                .drop_line("Preview As... shows the same stone in another material without changing the design. While it is on, an amber Previewing badge says so under the mode segment and in the export dialogs, and Back to Design ends it.")
+                .drop_line("Preview As... (an Advanced control; the step shows it for you) shows the same stone in another material without changing the design. While it is on, an amber Previewing badge says so under the mode segment and in the export dialogs, and Back to Design ends it.")
                 .line(
                     "The Material Menu (the \u{2026} button on the material card) holds RI Override and New/Edit Material..., which opens the Material Editor (see the custom materials tutorial).",
                     "Custom material, in the same panel, defines a material of your own (see the custom materials tutorial).",
@@ -397,38 +416,40 @@ fn live_render() -> GuideOverlay {
                 .drop_line("A preview never starts by itself, so the picture, an export and the tilt video always use the design's material unless you can see the Previewing badge."),
         )
         .step(
-            StepOverlay::of("Back to the Edit tab")
+            StepOverlay::of("Back to the Tiers tab")
                 .retitle("Back to the Solid tab")
+                .highlight("")
                 .line(
-                    "The Edit tab is where you change the design.",
+                    "The Tiers tab is where you change the design.",
                     "The Solid tab is where you change the design with the handles.",
                 )
                 .line(
-                    "Click the Edit tab in the design header.",
+                    "Click Tiers in the tab row of the side panel.",
                     "Click Solid, the tab next to Render.",
                 ),
         )
 }
 
-/// The "open the Render tab" step that Live Render and the lighting lesson share.
+/// The "open the Render tab" step of the traced-picture lesson.
 pub(super) fn open_render_step() -> StepOverlay {
-    StepOverlay::of("Open Live Render")
+    StepOverlay::of("Look at the traced picture")
         .retitle("Open the Render tab")
-        .line("The Live Render view", "The Render view")
+        .highlight("live_render_tab")
+        .line("The Path-Traced view", "The Render view")
         .line(
-            "Live Render is the physically based picture of the stone: the light, the material and the dispersion as they really behave.",
+            "The picture shows the physically based stone when you ask for a traced view: the light, the material and the dispersion as they really behave.",
             "The Render tab is the physically based picture of the stone: the light, the material and the dispersion as they really behave.",
         )
         .line(
-            "Click the Live Render tab in the design header (Live Render, Edit, Cutting Instructions, Files & Downloads).",
+            "Click Path-Traced in the mode segment at the top left of the picture (it reads Path in a narrow window).",
             "Click Render, the first tab above the picture (or press Alt+1).",
         )
         .line(
-            "The Live Render view opens with the mode segment (Solid, Path, Ray) at the top left, the Lighting chip and the view tools at the top right, the FACE-UP figures card on the left and the status pill at the bottom right. It starts on the flat Solid picture; click Path (Path-Traced) for the traced one.",
+            "The picture shows the stone lit with traced light and settles after a moment; the status pill at the bottom right shows the progress. The mode segment shows Path-Traced as chosen, with Solid chosen as well or on its own.",
             "The Render view opens and the stone is traced with light. The Settings button holds the lighting and quality controls.",
         )
         .line(
-            "The Edit tab's Solid view is quick and flat-shaded, and Live Render starts the same way. Path-Traced is slower and shows color play, so it settles after a moment.",
+            "The Solid view is quick and flat-shaded. Path-Traced is slower and shows color play, so it settles after a moment. From Solid, the click gives Solid combined with Path-Traced; click Solid to turn the flat layer off.",
             "The Solid tab is quick and flat-shaded. The Render tab is traced, which is slower and shows color play, so it settles after a moment.",
         )
 }
@@ -529,7 +550,7 @@ fn export_asc() -> GuideOverlay {
         .step(
             StepOverlay::of("The .asc file")
                 .line(
-                    "Export .asc in the command bar's File menu writes the design as you edited it in this tab, wherever you choose.",
+                    "Export .asc in the command bar's File menu writes the design as you edited it, wherever you choose.",
                     "Save .asc in the File menu writes the design as you edited it, as an .asc download.",
                 )
                 .line(
@@ -640,13 +661,14 @@ fn keyboard() -> GuideOverlay {
                     "File: Alt+N new, Ctrl+O open, Ctrl+S save the design, Ctrl+Shift+S save the .asc.",
                 )
                 .line(
-                    "Tabs: Ctrl+1, Ctrl+2 and Ctrl+3 switch the three top tabs, and Ctrl+E toggles Live Render and Edit.",
+                    "Places: Ctrl+1, Ctrl+2 and Ctrl+3 switch the three top tabs, and Ctrl+E folds and unfolds the side panel of the Design place.",
                     "Tabs: Alt+1, Alt+2 and Alt+3 switch to the Render, Solid and Diagram tabs.",
                 )
                 .line(
-                    "Solid viewport: 1, 2, 3, 4 and 5 switch the view mode, and S toggles Slice.",
+                    "Picture: 1, 2, 3, 4 and 5 switch the view mode, and S toggles Slice.",
                     "Solid tab: S toggles Slice, and Enter keeps and F flips a provisional slice.",
                 )
+                .drop_line("Search: Ctrl+F searches the library, and Ctrl+Shift+F filters the tier list.")
                 .line(
                     "Everywhere: Ctrl+K opens the palette, Ctrl+, Preferences, F1 help for the screen, Esc backs out, and ? shows every shortcut.",
                     "Everywhere: Esc backs out, and ? shows every shortcut.",
@@ -655,12 +677,8 @@ fn keyboard() -> GuideOverlay {
         .step(
             StepOverlay::of("Switch the view with a key")
                 .line(
-                    "The number keys choose the Solid viewport's view mode.",
+                    "The number keys choose the picture's view mode.",
                     "Alt and a number key choose the view tab.",
-                )
-                .line(
-                    "Click the Edit tab above the picture, then click an empty part of the window so that no text box has the keyboard.",
-                    "Click an empty part of the window so that no text box has the keyboard.",
                 )
                 .line("Press 4 for the Diagram view.", "Press Alt+3 for the Diagram view."),
         )
@@ -673,22 +691,24 @@ fn keyboard() -> GuideOverlay {
                 .line("Press 1 for the Solid view.", "Press Alt+2 for the Solid view."),
         )
         .step(
-            StepOverlay::of("Swap tabs")
+            StepOverlay::of("Fold the side panel")
                 .retitle("Open the Render tab")
-                .line("The Live Render view", "The Render view")
+                .highlight("live_render_tab")
+                .goal(Goal::ViewMode(1), "The Render view")
                 .line(
-                    "Ctrl+E flips between Live Render and Edit.",
+                    "Ctrl+E folds the side panel of the Design place away to its rail, so the picture takes the room, and unfolds it again.",
                     "Alt+1 opens the Render tab and Alt+2 returns to the Solid tab.",
                 )
                 .line("Press Ctrl+E.", "Press Alt+1.")
                 .line(
-                    "Press Ctrl+E again to come back to the Edit tab.",
+                    "Press Ctrl+E again to bring the panel back.",
                     "Press Alt+2 to come back to the Solid tab.",
                 )
                 .line(
-                    "The Live Render view opens, and the second press brings back the Edit tab.",
+                    "The panel folds to a narrow rail, and the second press shows it again.",
                     "The Render view opens, and the second press brings back the Solid tab.",
-                ),
+                )
+                .drop_line("From Cutting Instructions or Files & Downloads, Ctrl+E goes to the Design place first."),
         )
         .step(StepOverlay::of("Done").line(
             "The palette's rows show the key of each command, so it teaches you the shortcuts as you use it.",

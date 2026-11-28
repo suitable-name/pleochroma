@@ -3,9 +3,11 @@
 //! See the parent module's doc comment for the constraints-not-masts model they build against,
 //! and [`Design::from_asc_schedule`]'s doc comment for the "pin every tier" import policy.
 
-use super::{ConstraintTier, Design, ScheduleMeta};
+use super::{ConcaveFrame, ConstraintTier, Design, ScheduleMeta};
 use crate::{material::MaterialSelection, native::RiRangeChoice, preform::PreformSpec};
-use pleochroma::geometry::meet_solver::{MeetConstraint, meet_tier_inputs_from_asc};
+use pleochroma::geometry::meet_solver::{
+    Block, MeetConstraint, classify_blocks, meet_tier_inputs_from_asc,
+};
 use pleochroma_formats::asc::AscSchedule;
 use std::collections::BTreeMap;
 
@@ -27,6 +29,33 @@ pub struct FreshDesignSpec {
     /// Rough (preform) the design is cut from.
     pub preform: PreformSpec,
 }
+
+/// Why [`Design::try_fresh_from_spec`] or [`Design::try_fresh`] refused its arguments: the
+/// values `Edit::SetSchedule` and the design file reader refuse too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FreshDesignError {
+    /// The index gear has no teeth.
+    NoGearTeeth,
+    /// The symmetry order is zero.
+    NoSymmetryOrder,
+    /// The refractive index is not a number above zero.
+    BadRefractiveIndex,
+    /// A size of the rough is not a number above zero.
+    BadPreform,
+}
+
+impl std::fmt::Display for FreshDesignError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NoGearTeeth => "The index gear needs at least one tooth.",
+            Self::NoSymmetryOrder => "The symmetry order must be at least 1.",
+            Self::BadRefractiveIndex => "The refractive index must be a number above zero.",
+            Self::BadPreform => "Every size of the rough must be a number above zero.",
+        })
+    }
+}
+
+impl std::error::Error for FreshDesignError {}
 
 impl Design {
     /// The placeholder [`ScheduleMeta::refractive_index`] of a fresh design: `1.54`. Read by
@@ -58,6 +87,7 @@ impl Design {
             next_tier_id,
             tier_targets: BTreeMap::new(),
             concave_tiers: Vec::new(),
+            concave_frame: ConcaveFrame::V1,
             concave_tier_ids: Vec::new(),
             tier_relations: BTreeMap::new(),
             tier_frosting: BTreeMap::new(),
@@ -75,6 +105,10 @@ impl Design {
     /// [`ScheduleMeta::refractive_index`] starts at [`Self::LEGACY_DEFAULT_REFRACTIVE_INDEX`],
     /// which [`Design::effective_refractive_index`] reads only as a fallback, since a resolved
     /// material's `n_D` takes precedence.
+    ///
+    /// The values are taken as given. A gear of 0 teeth, a symmetry order of 0 or a size that
+    /// is not above zero builds a design that cannot be solved or saved;
+    /// [`Self::try_fresh_from_spec`] refuses them.
     #[must_use]
     pub fn fresh_from_spec(spec: FreshDesignSpec) -> Self {
         Self {
@@ -97,6 +131,7 @@ impl Design {
             next_tier_id: 0,
             tier_targets: BTreeMap::new(),
             concave_tiers: Vec::new(),
+            concave_frame: ConcaveFrame::V1,
             concave_tier_ids: Vec::new(),
             tier_relations: BTreeMap::new(),
             tier_frosting: BTreeMap::new(),
@@ -109,6 +144,54 @@ impl Design {
         }
     }
 
+    /// [`Self::fresh_from_spec`] after checking `spec` the way `Edit::SetSchedule` and the design
+    /// file reader check theirs.
+    ///
+    /// # Errors
+    ///
+    /// [`FreshDesignError::NoGearTeeth`] for a gear of 0 teeth,
+    /// [`FreshDesignError::NoSymmetryOrder`] for an order of 0 and
+    /// [`FreshDesignError::BadPreform`] for a rough with a size that is not a finite number
+    /// above zero.
+    pub fn try_fresh_from_spec(spec: FreshDesignSpec) -> Result<Self, FreshDesignError> {
+        if spec.gear_teeth == 0 {
+            return Err(FreshDesignError::NoGearTeeth);
+        }
+        if spec.symmetry_order == 0 {
+            return Err(FreshDesignError::NoSymmetryOrder);
+        }
+        if !spec.preform.sizes_usable() {
+            return Err(FreshDesignError::BadPreform);
+        }
+        Ok(Self::fresh_from_spec(spec))
+    }
+
+    /// [`Self::fresh`] after the checks of [`Self::try_fresh_from_spec`] and a check that
+    /// `refractive_index` is a finite number above zero.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::try_fresh_from_spec`], and [`FreshDesignError::BadRefractiveIndex`].
+    pub fn try_fresh(
+        preform: PreformSpec,
+        gear_teeth: i32,
+        symmetry_order: u32,
+        refractive_index: f64,
+    ) -> Result<Self, FreshDesignError> {
+        if !(refractive_index.is_finite() && refractive_index > 0.0) {
+            return Err(FreshDesignError::BadRefractiveIndex);
+        }
+        let mut design = Self::try_fresh_from_spec(FreshDesignSpec {
+            gear_teeth,
+            symmetry_order,
+            mirror: true,
+            material: MaterialSelection::none(),
+            preform,
+        })?;
+        design.meta.refractive_index = refractive_index;
+        Ok(design)
+    }
+
     /// A brand-new design: `preform`, and an empty schedule carrying only the
     /// index-gear/symmetry/refractive-index settings a real `.asc` file would open
     /// with. No tiers yet -- see [`Design::planes`] and `fresh_design_alone_is_closed`
@@ -116,7 +199,8 @@ impl Design {
     ///
     /// A thin wrapper over [`Design::fresh_from_spec`] (`mirror` always `true`, no
     /// material selection) kept for source compatibility; call
-    /// [`Design::fresh_from_spec`] directly to set either.
+    /// [`Design::fresh_from_spec`] directly to set either. The values are taken as given;
+    /// [`Self::try_fresh`] refuses the ones a design cannot be built on.
     #[must_use]
     pub fn fresh(
         preform: PreformSpec,
@@ -215,6 +299,7 @@ impl Design {
             next_tier_id,
             tier_targets: BTreeMap::new(),
             concave_tiers: Vec::new(),
+            concave_frame: ConcaveFrame::V1,
             concave_tier_ids: Vec::new(),
             tier_relations: BTreeMap::new(),
             // `.asc` has no notation for frosting: an imported schedule is all polished.
@@ -228,5 +313,61 @@ impl Design {
             ri_range_choice: RiRangeChoice::Off,
             file_extras: None,
         }
+    }
+
+    /// Builds a [`Design`] from a parsed `.asc` schedule with the schedule's own meet
+    /// classification ([`MeetConstraint::MeetNamed`], [`MeetConstraint::MeetExisting`] and
+    /// [`MeetConstraint::ScaleReference`], as `meet_tier_inputs_from_asc` reads them), not the
+    /// pinned import of [`Self::from_asc_schedule`].
+    ///
+    /// Each crown, pavilion and girdle block without a scale anchor gets one: a
+    /// [`MeetConstraint::ScaleReference`] at the recorded mast of the block's first tier. A tier
+    /// carries no [`ConstraintTier::imported_meet`], no [`ConstraintTier::original_notes`] and no
+    /// detached facets. The schedule metadata is copied.
+    ///
+    /// Nothing is solved here. A test or a probe that reads the structure of a real schedule
+    /// (the cut order, the meet names) uses it.
+    #[must_use]
+    pub fn from_asc_schedule_with_meets(preform: PreformSpec, schedule: &AscSchedule) -> Self {
+        let mut inputs = meet_tier_inputs_from_asc(schedule);
+        let blocks = classify_blocks(&inputs);
+        for block in [Block::Crown, Block::Pavilion, Block::Girdle] {
+            let anchored = inputs.iter().zip(&blocks).any(|(t, &b)| {
+                b == block && matches!(t.constraint, MeetConstraint::ScaleReference(_))
+            });
+            if anchored {
+                continue;
+            }
+            if let Some(i) = (0..inputs.len()).find(|&i| blocks[i] == block) {
+                inputs[i].constraint = MeetConstraint::ScaleReference(schedule.tiers[i].mast);
+            }
+        }
+        let tiers = inputs
+            .into_iter()
+            .zip(&schedule.tiers)
+            .map(|(input, original)| ConstraintTier {
+                angle_deg: input.angle_deg,
+                name: original.name.clone(),
+                indices: input.indices,
+                constraint: input.constraint,
+                imported_meet: None,
+                original_notes: None,
+                detached: Vec::new(),
+            })
+            .collect();
+        Self::new(
+            preform,
+            ScheduleMeta {
+                gemcad_version: schedule.gemcad_version.clone(),
+                gear_teeth: schedule.gear_teeth,
+                gear_reference_angle: schedule.gear_reference_angle,
+                symmetry_order: schedule.symmetry_order,
+                mirror: schedule.mirror,
+                refractive_index: schedule.refractive_index,
+                headers: schedule.headers.clone(),
+                footnotes: schedule.footnotes.clone(),
+            },
+            tiers,
+        )
     }
 }

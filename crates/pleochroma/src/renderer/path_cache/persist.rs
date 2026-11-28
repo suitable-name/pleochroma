@@ -208,6 +208,13 @@ pub const META_FILE_NAME: &str = "meta.json";
 /// The name of the tile subfolder in a key folder.
 pub const TILES_DIR_NAME: &str = "tiles";
 
+/// How long, in seconds, an unfinished folder counts as being written by another process: `open`
+/// leaves a folder younger than this alone instead of deleting it.
+pub const UNFINISHED_GRACE_SECS: u64 = 600;
+
+/// The most tiles a cache folder may claim; a frame of more tiles is not a path cache.
+pub const MAX_TILE_COUNT: u32 = 1 << 24;
+
 /// Seconds since the Unix epoch (0 when the clock is before it).
 #[must_use]
 pub fn unix_now() -> u64 {
@@ -353,6 +360,13 @@ impl CacheMeta {
     }
 }
 
+/// `true` when `meta.tile_count` is the tile count of the frame the metadata describes and is not
+/// absurd: the count sizes allocations and the read loop of [`KeyFolder::load_all`].
+const fn tile_count_is_consistent(meta: &CacheMeta) -> bool {
+    meta.tile_count <= MAX_TILE_COUNT
+        && meta.tile_count == tile_count(meta.width, meta.height, meta.tile)
+}
+
 /// Escapes a string for a JSON string literal.
 fn json_escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -413,9 +427,11 @@ pub fn read_meta(dir: &Path) -> Option<CacheMeta> {
 }
 
 /// Writes a file through a temporary sibling and a rename, so a crash never leaves half a file.
+///
+/// The temporary carries the process id, so two processes writing one key never share it.
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".tmp");
+    temporary.push(format!(".{}.tmp", std::process::id()));
     let temporary = PathBuf::from(temporary);
     fs::write(&temporary, bytes)?;
     fs::rename(&temporary, path)
@@ -561,8 +577,11 @@ impl KeyFolder {
 
     /// Opens a finished cache.
     ///
-    /// A folder whose metadata is unusable, was written by another format version or was never
-    /// finished is deleted (and logged), so the caller can simply build and write a new one.
+    /// A folder whose metadata is unusable (including a tile count that is not the frame's), was
+    /// written by another format version or was never finished is deleted (and logged), so the
+    /// caller can simply build and write a new one. An unfinished folder used less than
+    /// [`UNFINISHED_GRACE_SECS`] ago may be another process's work in progress: it is left alone
+    /// and reported as [`RebuildReason::Incomplete`].
     ///
     /// # Errors
     ///
@@ -583,7 +602,14 @@ impl KeyFolder {
             return Err(discard(&dir, RebuildReason::VersionChanged { found }));
         }
         if !meta.complete {
+            // A folder touched a moment ago may be one another process is writing right now.
+            if unix_now().saturating_sub(meta.last_used_unix) < UNFINISHED_GRACE_SECS {
+                return Err(RebuildReason::Incomplete);
+            }
             return Err(discard(&dir, RebuildReason::Incomplete));
+        }
+        if !tile_count_is_consistent(&meta) {
+            return Err(discard(&dir, RebuildReason::BadMeta));
         }
         Ok(Self { dir, meta })
     }
@@ -731,54 +757,93 @@ impl KeyFolder {
 
     /// Reads every tile in parallel, in tile order.
     ///
-    /// The first chunk that fails (lowest tile index) deletes the whole folder and returns
+    /// The reading stops at the first failure: a reader skips every tile above a tile that
+    /// failed, so the lowest failing tile is always read and is the one reported. A chunk that
+    /// is missing or fails verification deletes the whole folder; a file error of another kind
+    /// (a sharing violation, a handle limit) leaves the folder alone. Either returns
     /// [`RebuildReason::Corrupt`].
     ///
     /// # Errors
     ///
     /// Returns why the cache has to be rebuilt.
     pub fn load_all(&self) -> Result<Vec<TileCache>, RebuildReason> {
-        let count = self.meta.tile_count as usize;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        if !tile_count_is_consistent(&self.meta) {
+            return Err(discard(&self.dir, RebuildReason::BadMeta));
+        }
+        let count = self.meta.tile_count;
         let threads = std::thread::available_parallelism()
             .map_or(1, std::num::NonZero::get)
-            .min(count.max(1));
-        let per_thread = count.div_ceil(threads).max(1);
-        let mut results: Vec<Result<TileCache, PersistError>> = Vec::with_capacity(count);
+            .min((count as usize).max(1));
+        let per_thread = (count as usize).div_ceil(threads).max(1);
+        let span = u32::try_from(per_thread).unwrap_or(u32::MAX);
+        // The lowest tile index that failed so far.
+        let lowest_failure = AtomicU32::new(u32::MAX);
+        let lowest_failure = &lowest_failure;
+        let mut results: Vec<(u32, Result<TileCache, PersistError>)> = Vec::new();
         std::thread::scope(|scope| {
+            #[expect(
+                clippy::needless_collect,
+                reason = "every thread must be spawned before the first is joined"
+            )]
             let handles: Vec<_> = (0..count)
                 .step_by(per_thread)
                 .map(|start| {
-                    let end = (start + per_thread).min(count);
+                    let end = start.saturating_add(span).min(count);
                     scope.spawn(move || {
-                        (start..end)
-                            .map(|index| self.read_tile(u32::try_from(index).unwrap_or(u32::MAX)))
-                            .collect::<Vec<_>>()
+                        let mut part = Vec::new();
+                        for index in start..end {
+                            if index > lowest_failure.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let result = self.read_tile(index);
+                            if result.is_err() {
+                                lowest_failure.fetch_min(index, Ordering::Relaxed);
+                            }
+                            part.push((index, result));
+                        }
+                        part
                     })
                 })
                 .collect();
-            for handle in handles {
+            for (slot, handle) in handles.into_iter().enumerate() {
                 match handle.join() {
                     Ok(part) => results.extend(part),
-                    Err(_) => results.push(Err(PersistError::Io(io::Error::other(
-                        "a tile reader thread panicked",
-                    )))),
+                    Err(_) => results.push((
+                        u32::try_from(slot * per_thread).unwrap_or(u32::MAX),
+                        Err(PersistError::Io(io::Error::other(
+                            "a tile reader thread panicked",
+                        ))),
+                    )),
                 }
             }
         });
-        let mut tiles = Vec::with_capacity(count);
-        for (index, result) in results.into_iter().enumerate() {
+        let mut tiles = Vec::with_capacity(results.len());
+        let mut failure = None;
+        for (index, result) in results {
             match result {
                 Ok(tile) => tiles.push(tile),
                 Err(error) => {
-                    let reason = RebuildReason::Corrupt {
-                        tile: u32::try_from(index).unwrap_or(u32::MAX),
-                        detail: error.to_string(),
-                    };
-                    return Err(discard(&self.dir, reason));
+                    if failure.as_ref().is_none_or(|&(lowest, _)| index < lowest) {
+                        failure = Some((index, error));
+                    }
                 }
             }
         }
-        Ok(tiles)
+        let Some((tile, error)) = failure else {
+            return Ok(tiles);
+        };
+        let transient = matches!(&error, PersistError::Io(io_error) if io_error.kind() != io::ErrorKind::NotFound);
+        let reason = RebuildReason::Corrupt {
+            tile,
+            detail: error.to_string(),
+        };
+        if transient {
+            tracing::warn!(folder = %self.dir.display(), %reason, "path cache: a tile could not be read, the cache is kept");
+            return Err(reason);
+        }
+        Err(discard(&self.dir, reason))
     }
 }
 

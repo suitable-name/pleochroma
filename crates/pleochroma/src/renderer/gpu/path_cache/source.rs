@@ -95,7 +95,7 @@ const COMPLETION_PATCHES: [CompletionPatch; 7] = [
     CompletionPatch {
         what: "transport_main: the cover test and the add into the fired sample's tuple slot",
         anchor: "transport_finalize_ray(idx, lambdas, &radiance, split_radiance, path_pdf, compat, path_escaped, nee_xyz);",
-        replacement: "pcc_finalize(idx, lambdas, &radiance, split_radiance, path_pdf, compat, path_escaped, nee_xyz, current_dir);",
+        replacement: "pcc_finalize(idx, lambdas, &radiance, split_radiance, path_pdf, compat, path_escaped, nee_xyz);",
     },
 ];
 
@@ -350,6 +350,56 @@ mod tests {
             .parse()
             .expect("an f32 literal");
         assert_eq!(floor.to_bits(), shade::RESIDUAL_FLOOR.to_bits());
+    }
+
+    #[test]
+    fn the_position_streams_flags_and_comb_are_the_cpu_twins() {
+        let literal = |name: &str| const_literal(PHASE_B_SHADER_SRC, name);
+        assert_eq!(
+            literal("PCB_POSITION_BASE"),
+            format!("{}u", shade::POSITION_BASE)
+        );
+        assert_eq!(
+            literal("PCB_POSITION_ROTATION_STREAM"),
+            format!("{:#X}u", shade::POSITION_ROTATION_STREAM).replace("0X", "0x")
+        );
+        assert_eq!(
+            literal("PCB_RESIDUAL_FIRE_STREAM"),
+            format!("{:#X}u", shade::RESIDUAL_FIRE_STREAM).replace("0X", "0x")
+        );
+        // The flag bits the shader reads.
+        assert_eq!(
+            literal("PCB_FLAG_PER_BIN"),
+            format!("{}u", record::FLAG_PER_BIN)
+        );
+        assert_eq!(
+            literal("PCB_FLAG_GLARE"),
+            format!("{}u", record::FLAG_GLARE)
+        );
+        assert_eq!(
+            literal("PCB_FLAG_DIRECT"),
+            format!("{}u", record::FLAG_DIRECT)
+        );
+        assert_eq!(record::BIN_SHIFT, 8, "the shader reads the bin at bit 8");
+        // The comb the weights are stored on.
+        let float = |name: &str| -> f32 { literal(name).parse().expect("an f32 literal") };
+        assert_eq!(
+            float("PCB_COMB_FIRST_NM").to_bits(),
+            record::COMB_NM[0].to_bits()
+        );
+        assert_eq!(
+            float("PCB_COMB_STEP_NM").to_bits(),
+            record::COMB_STEP_NM.to_bits()
+        );
+        assert_eq!(
+            float("PCB_REFERENCE_NM").to_bits(),
+            record::REFERENCE_NM.to_bits()
+        );
+        assert_eq!(
+            float("PCB_DERIVATIVE_SPAN_NM").to_bits(),
+            record::DERIVATIVE_SPAN_NM.to_bits()
+        );
+        assert_eq!(float("PCB_BIN_ORIGIN_NM").to_bits(), 385.0_f32.to_bits());
     }
 
     #[test]

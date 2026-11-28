@@ -26,7 +26,7 @@ use std::{
 use glam::{DVec2, Vec3};
 
 use super::{
-    BeamProgress, BeamRun, BeamSettings, ResidualMode,
+    BeamOff, BeamProgress, BeamRun, BeamSettings, ResidualMode,
     beam::{Leaf, PackedKept, PackedLeaves},
     engines::{Batch, BatchResidual, BeamEngine, CpuBeamEngine, EngineOutcome, EngineSet, assign},
     frame::BeamFrame,
@@ -34,7 +34,7 @@ use super::{
     lighting::tau_omega,
     pipeline::{HybridInput, combine_pixel, default_threads, render_hybrid_with_threads, run_jobs},
     primary::TileRect,
-    residual::{KeptIndex, pack_kept},
+    residual::{KeptIndex, try_pack_kept},
     retrace::{RetraceKit, refine_leaf},
     stats::BeamStats,
     tile_residual::ResidualScene,
@@ -59,6 +59,28 @@ const SHORT_RESIDUAL_TARGET_NOISE: f32 = 1.0e-6;
 /// The log target of the beam renderer's debug lines.
 const LOG_TARGET: &str = "pleochroma::beam";
 
+/// Why a re-light gave no image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RelightError {
+    /// The cancel token was set.
+    Cancelled,
+    /// Nothing is retained, so there is nothing to re-light.
+    EmptyCache,
+    /// The frame is not beam traced, for the reason given.
+    NotBeamTraced(BeamOff),
+    /// The retained batches fit no tile grid of the frame.
+    TileGrid,
+    /// A retained leaf names a spectral node the frame's grid does not have.
+    SpectralGrid,
+    /// The Whitted background is not frame-sized.
+    BackgroundSize,
+    /// A fresh render of the tiles no batch is retained for failed, for the reason given.
+    Render(BeamOff),
+    /// No engine, the CPU fallback included, could shade a retained batch.
+    Shading,
+}
+
 /// Refined leaf groups of a cache, by `(batch, group)` position in ascending order: what
 /// [`LeafCache::refinements`] computes without touching the cache.
 #[derive(Clone, Debug, Default)]
@@ -67,9 +89,17 @@ pub struct Refinements {
     groups: Vec<((usize, usize), Vec<Leaf>)>,
     /// The stale leaves that could not be retraced and were kept at their coarse tolerance.
     unrefined_leaves: usize,
+    /// The counters of the refinement's trees (beams, leaves, drops), merged in group order.
+    stats: BeamStats,
 }
 
 impl Refinements {
+    /// The counters of the refinement's own trees, merged in group order.
+    #[must_use]
+    pub const fn stats(&self) -> &BeamStats {
+        &self.stats
+    }
+
     /// The number of stale leaves that could not be refined (kept unchanged, so the re-lit image
     /// can differ from a fresh render there); zero when every stale leaf was refined.
     #[must_use]
@@ -95,6 +125,9 @@ impl Refinements {
 }
 
 /// One retained batch: its tiles, leaves and kept index.
+///
+/// The three lists are parallel: tile `i` has the leaf group `leaves[i]` and the kept entry
+/// `kept[i]`, whose rectangle is the tile's ([`RetainedBatch::is_well_formed`]).
 #[derive(Clone, Debug, Default)]
 pub struct RetainedBatch {
     /// The batch's tiles, in tile order.
@@ -103,6 +136,24 @@ pub struct RetainedBatch {
     pub leaves: Vec<(u32, Vec<Leaf>)>,
     /// The kept index per tile.
     pub kept: Vec<(TileRect, KeptIndex)>,
+}
+
+impl RetainedBatch {
+    /// `true` when the batch has exactly one leaf group and one kept entry per tile and the kept
+    /// entry of each tile has the tile's rectangle.
+    ///
+    /// A batch that fails this is never retained: a tile with leaves and no kept entry would be
+    /// re-lit with the beam part and the complete path-traced radiance.
+    #[must_use]
+    pub fn is_well_formed(&self) -> bool {
+        self.leaves.len() == self.tiles.len()
+            && self.kept.len() == self.tiles.len()
+            && self
+                .kept
+                .iter()
+                .zip(&self.tiles)
+                .all(|((rect, _), tile)| rect == tile)
+    }
 }
 
 /// The retained leaves of one beam render.
@@ -132,8 +183,19 @@ impl LeafCache {
     ///
     /// The batch's size is [`retained_bytes`]: its tiles, its leaves with their vertex vectors and
     /// its kept regions with their per-pixel tables. A batch that does not fit is not retained,
-    /// but a later, smaller one may be.
+    /// but a later, smaller one may be. A batch that is not [well formed](RetainedBatch::is_well_formed)
+    /// (not one leaf group and one kept entry per tile) is refused too.
     pub fn retain(&mut self, batch: RetainedBatch) -> bool {
+        if !batch.is_well_formed() {
+            tracing::debug!(
+                target: LOG_TARGET,
+                tiles = batch.tiles.len(),
+                leaf_groups = batch.leaves.len(),
+                kept_entries = batch.kept.len(),
+                "beam leaf cache: the batch has no leaf group and kept entry per tile, it is not retained"
+            );
+            return false;
+        }
         let size = retained_bytes(&batch);
         if self.bytes.saturating_add(size) > self.cap_bytes {
             tracing::debug!(
@@ -173,6 +235,8 @@ impl LeafCache {
     /// batches.
     /// `scene` and `settings` must be those of the render the leaves came from, with the new
     /// lighting.
+    ///
+    /// [`LeafCache::relight_checked`] gives the reason when there is no image.
     #[must_use]
     pub fn relight(
         &mut self,
@@ -181,6 +245,25 @@ impl LeafCache {
         engines: &EngineSet<'_>,
         cancel: &AtomicBool,
     ) -> Option<Vec<Vec3>> {
+        self.relight_checked(scene, settings, engines, cancel).ok()
+    }
+
+    /// [`LeafCache::relight`] with the reason when there is no image.
+    ///
+    /// # Errors
+    ///
+    /// [`RelightError::Cancelled`] when `cancel` is set, [`RelightError::EmptyCache`] when nothing
+    /// is retained, [`RelightError::NotBeamTraced`] when the frame is not beam traced,
+    /// [`RelightError::TileGrid`] when the retained batches fit no tile grid of the frame,
+    /// [`RelightError::Shading`] when no engine could shade a retained batch and
+    /// [`RelightError::Render`] when the fresh render of the missing tiles failed.
+    pub fn relight_checked(
+        &mut self,
+        scene: &FrameScene<'_>,
+        settings: &BeamSettings,
+        engines: &EngineSet<'_>,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<Vec3>, RelightError> {
         let plan = self.prepare(scene, settings, cancel, false)?;
         let width = plan.size.0 as usize;
         let mut out = vec![Vec3::ZERO; width * plan.size.1 as usize];
@@ -198,7 +281,7 @@ impl LeafCache {
                 )?;
                 scatter(&mut out, width, &batch.tiles, &shaded.pixels());
             }
-            Some(())
+            Ok(())
         })?;
         // Fresh batches are admitted as they arrive. The pixels come from the requested tile set,
         // so a residual-only tile is not lost.
@@ -213,7 +296,10 @@ impl LeafCache {
             },
         )?;
         scatter_from(&mut out, &image, width, &missing_rects(&plan));
-        (!cancel.load(Ordering::Relaxed)).then_some(out)
+        if cancel.load(Ordering::Relaxed) {
+            return Err(RelightError::Cancelled);
+        }
+        Ok(out)
     }
 
     /// The Ray-Traced view's re-light (§14.10): a defined image of its own, not a path-traced one.
@@ -234,6 +320,8 @@ impl LeafCache {
     ///
     /// `None` when cancelled, the frame is not beam traced, or `whitted_background` is not
     /// frame-sized.
+    ///
+    /// [`LeafCache::relight_ray_traced_checked`] gives the reason when there is no image.
     #[must_use]
     pub fn relight_ray_traced(
         &mut self,
@@ -242,10 +330,27 @@ impl LeafCache {
         whitted_background: &[Vec3],
         cancel: &AtomicBool,
     ) -> Option<Vec<Vec3>> {
+        self.relight_ray_traced_checked(scene, settings, whitted_background, cancel)
+            .ok()
+    }
+
+    /// [`LeafCache::relight_ray_traced`] with the reason when there is no image.
+    ///
+    /// # Errors
+    ///
+    /// As [`LeafCache::relight_checked`], and [`RelightError::BackgroundSize`] when
+    /// `whitted_background` is not frame-sized. An empty cache is built, not an error.
+    pub fn relight_ray_traced_checked(
+        &mut self,
+        scene: &FrameScene<'_>,
+        settings: &BeamSettings,
+        whitted_background: &[Vec3],
+        cancel: &AtomicBool,
+    ) -> Result<Vec<Vec3>, RelightError> {
         let width = scene.width as usize;
         let count = width * scene.height as usize;
         if whitted_background.len() != count {
-            return None;
+            return Err(RelightError::BackgroundSize);
         }
         let plan = self.prepare(scene, settings, cancel, true)?;
         // No engine, but the plan's frame already prepared the material: the fresh tiles'
@@ -267,7 +372,7 @@ impl LeafCache {
                 scatter(&mut beams, width, &batch.tiles, &shaded.pixels());
                 add_coverage(&mut covered, width, batch);
             }
-            Some(())
+            Ok(())
         })?;
         // The pixels come from the requested tile set (a residual-only tile has no retained
         // batch and falls back to the Whitted background); the coverage comes from the retained
@@ -285,19 +390,17 @@ impl LeafCache {
         )?;
         scatter_from(&mut beams, &image, width, &missing_rects(&plan));
         if cancel.load(Ordering::Relaxed) {
-            return None;
+            return Err(RelightError::Cancelled);
         }
-        Some(
-            beams
-                .iter()
-                .zip(&covered)
-                .zip(whitted_background)
-                .map(|((&beam, &share), &whitted)| {
-                    let uncovered = uncovered_share(share);
-                    (beam + finite_or_zero(whitted) * uncovered).max(Vec3::ZERO)
-                })
-                .collect(),
-        )
+        Ok(beams
+            .iter()
+            .zip(&covered)
+            .zip(whitted_background)
+            .map(|((&beam, &share), &whitted)| {
+                let uncovered = uncovered_share(share);
+                (beam + finite_or_zero(whitted) * uncovered).max(Vec3::ZERO)
+            })
+            .collect())
     }
 
     /// The bytes retained.
@@ -359,29 +462,37 @@ impl LeafCache {
     /// The common first steps of both re-lights: the beam frame of `scene`, the tile edge of the
     /// retained batches, the refinement of their stale leaves and the tiles nothing is retained
     /// for. With `build_when_empty` an empty cache plans every tile at [`build_tile`]'s edge (the
-    /// Ray-Traced view's first call is its build); without it an empty cache gives `None`. `None`
-    /// also when cancelled or the frame is not beam traced.
+    /// Ray-Traced view's first call is its build); without it an empty cache is an error. An error
+    /// also when cancelled, the frame is not beam traced, the retained batches fit no tile grid
+    /// of the frame or a retained leaf lies outside the frame's spectral grid.
     fn prepare<'s, 'a>(
         &mut self,
         scene: &'s FrameScene<'a>,
         settings: &BeamSettings,
         cancel: &AtomicBool,
         build_when_empty: bool,
-    ) -> Option<Plan<'s, 'a>> {
+    ) -> Result<Plan<'s, 'a>, RelightError> {
         let empty = self.batches.is_empty();
-        if (empty && !build_when_empty) || cancel.load(Ordering::Relaxed) {
-            return None;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(RelightError::Cancelled);
         }
-        let frame = BeamFrame::new(scene, settings).ok()?;
+        if empty && !build_when_empty {
+            return Err(RelightError::EmptyCache);
+        }
+        let frame = BeamFrame::new(scene, settings).map_err(RelightError::NotBeamTraced)?;
+        if !fits_nodes(&self.batches, frame.n_lambda()) {
+            return Err(RelightError::SpectralGrid);
+        }
         let size = (scene.width, scene.height);
         let tile = if empty {
             build_tile(size)
         } else {
-            infer_tile(&self.batches, size)?
+            infer_tile(&self.batches, size).ok_or(RelightError::TileGrid)?
         };
-        self.refine(scene, settings, (&frame, tile), cancel)?;
+        self.refine(scene, settings, (&frame, tile), cancel)
+            .ok_or(RelightError::Cancelled)?;
         let missing = missing_tiles(&self.batches, size, tile);
-        Some(Plan {
+        Ok(Plan {
             frame,
             size,
             tile,
@@ -520,13 +631,18 @@ impl LeafCache {
                 .with_cancel(cancel);
             Some(refine_group(leaves, &kit, target))
         })?;
-        let unrefined_leaves: usize = refined.iter().map(|(_, count)| count).sum();
+        let unrefined_leaves: usize = refined.iter().map(|(_, count, _)| count).sum();
+        let mut stats = BeamStats::default();
+        for (_, _, group_stats) in &refined {
+            stats.merge(group_stats);
+        }
         Some(Refinements {
             groups: jobs
                 .into_iter()
-                .zip(refined.into_iter().map(|(leaves, _)| leaves))
+                .zip(refined.into_iter().map(|(leaves, _, _)| leaves))
                 .collect(),
             unrefined_leaves,
+            stats,
         })
     }
 
@@ -683,6 +799,19 @@ fn missing_tiles(batches: &[RetainedBatch], size: (u32, u32), tile: u32) -> Vec<
         .collect()
 }
 
+/// `true` when every leaf of `batches` names only spectral nodes below `n_lambda`.
+///
+/// A leaf past the frame's grid comes from another render (another node count) or from a damaged
+/// file; it would read the CIE table and the wavelength bins out of range.
+#[must_use]
+pub fn fits_nodes(batches: &[RetainedBatch], n_lambda: u32) -> bool {
+    batches
+        .iter()
+        .flat_map(|batch| &batch.leaves)
+        .flat_map(|(_, leaves)| leaves)
+        .all(|leaf| u32::from(leaf.spectrum.last) < n_lambda)
+}
+
 /// `true` when `leaf` was built with a coarser exit-direction tolerance than `target` and
 /// interpolates its directions approximately (a reflection leaf is exact).
 fn is_stale(leaf: &Leaf, target: f32) -> bool {
@@ -703,8 +832,8 @@ fn stale_groups(batches: &[RetainedBatch], target: f32) -> Vec<(usize, usize)> {
 }
 
 /// The leaves of one tile with the stale ones refined in place (a leaf that cannot be refined is
-/// kept as it is), in the order the tile's tree produced them, and the number of stale leaves that
-/// could not be refined.
+/// kept as it is), in the order the tile's tree produced them, the number of stale leaves that
+/// could not be refined and the counters of the refinement's trees.
 ///
 /// A reflection leaf of the group records `target` too, so a refined group holds one `τ_ω` for its
 /// reflection leaves (they are lighting independent; only the recorded value changes).
@@ -718,7 +847,7 @@ fn refine_group(
     leaves: &[Leaf],
     kit: &super::interact::InteractKit<'_, '_>,
     target: f32,
-) -> (Vec<Leaf>, usize) {
+) -> (Vec<Leaf>, usize, BeamStats) {
     let mut stats = BeamStats::default();
     let mut unrefined = 0_usize;
     let mut out = Vec::with_capacity(leaves.len());
@@ -746,7 +875,7 @@ fn refine_group(
             "beam leaf cache: stale leaves that cannot be retraced stay at their coarse tolerance"
         );
     }
-    (out, unrefined)
+    (out, unrefined, stats)
 }
 
 /// The engines of a re-light.
@@ -755,6 +884,9 @@ struct Ctx<'c, 'e> {
     engines: &'c [Box<dyn BeamEngine + 'e>],
     /// The CPU engine for when the set is empty or every engine has declined.
     fallback: &'c dyn BeamEngine,
+    /// The memory cap a packed kept table of one batch must stay within
+    /// (`BeamSettings::memory_cap_bytes`).
+    memory_cap_bytes: u64,
 }
 
 /// Runs `run` with the engines of `engines` and a CPU fallback engine of `scene` whose residual is
@@ -789,6 +921,7 @@ fn with_engines<R>(
     run(&Ctx {
         engines: engines.engines.as_slice(),
         fallback: &fallback,
+        memory_cap_bytes: settings.memory_cap_bytes,
     })
 }
 
@@ -881,51 +1014,74 @@ fn try_engine(
 }
 
 /// Shades a retained batch on the engine `assign` names for its ordinal, failing over to the next
-/// on a decline and to the CPU fallback when none is left (the pipeline's rule). `None` when
-/// cancelled.
+/// on a decline and to the CPU fallback when none is left (the pipeline's rule). An error when
+/// cancelled, or when the fallback declines too.
 fn shade_batch(
     ctx: &Ctx<'_, '_>,
     frame: &BeamFrame<'_, '_>,
     (batch, ordinal): (&RetainedBatch, u32),
     (failed, want_residual): (&mut [bool], bool),
     cancel: &AtomicBool,
-) -> Option<Shaded> {
+) -> Result<Shaded, RelightError> {
+    // The view lends the retained leaves (pointers only, no leaf is copied).
+    let lent: Vec<(u32, Cow<'_, [Leaf]>)> = batch
+        .leaves
+        .iter()
+        .map(|(tile, leaves)| (*tile, Cow::Borrowed(leaves.as_slice())))
+        .collect();
+    // The GPU layouts are built once, for the first engine that wants them.
+    let mut packed: Option<(PackedLeaves, PackedKept)> = None;
+    let (empty_leaves, empty_kept) = (PackedLeaves::default(), PackedKept::default());
+    // Engines whose packed kept table would pass the memory cap for this batch.
+    let mut skipped = vec![false; failed.len()];
     loop {
-        let slot = assign(ordinal, failed);
+        let unusable: Vec<bool> = failed
+            .iter()
+            .zip(&skipped)
+            .map(|(&down, &skip)| down || skip)
+            .collect();
+        let slot = assign(ordinal, &unusable);
         let engine: &dyn BeamEngine = slot
             .and_then(|e| ctx.engines.get(e))
             .map_or(ctx.fallback, |boxed| &**boxed);
-        let (packed_leaves, packed_kept) = if engine.needs_packed() {
-            (pack_leaves(&batch.leaves), pack_kept(&batch.kept))
-        } else {
-            (PackedLeaves::default(), PackedKept::default())
-        };
-        // The view lends the retained leaves (pointers only, no leaf is copied).
-        let lent: Vec<(u32, Cow<'_, [Leaf]>)> = batch
-            .leaves
-            .iter()
-            .map(|(tile, leaves)| (*tile, Cow::Borrowed(leaves.as_slice())))
-            .collect();
+        if engine.needs_packed() && packed.is_none() {
+            let Some(kept_form) = try_pack_kept(&batch.kept, ctx.memory_cap_bytes) else {
+                match slot.and_then(|e| skipped.get_mut(e)) {
+                    Some(mark) => {
+                        *mark = true;
+                        continue;
+                    }
+                    None => return Err(RelightError::Shading),
+                }
+            };
+            packed = Some((pack_leaves(&batch.leaves), kept_form));
+        }
+        let (packed_leaves, packed_kept) = packed
+            .as_ref()
+            .map_or((&empty_leaves, &empty_kept), |(l, k)| (l, k));
         let view = Batch {
             index: ordinal,
             tiles: &batch.tiles,
             leaves: &lent,
             kept: &batch.kept,
-            packed_leaves: &packed_leaves,
-            packed_kept: &packed_kept,
+            packed_leaves,
+            packed_kept,
         };
         match try_engine(engine, frame, &view, want_residual, cancel) {
-            Attempt::Done(done) => return Some(done),
-            Attempt::Cancelled => return None,
-            Attempt::Declined => match slot.and_then(|e| failed.get_mut(e)) {
-                Some(mark) => *mark = true,
-                None => {
-                    return Some(Shaded {
-                        beam: vec![Vec3::ZERO; view.pixel_count()],
-                        residual: None,
-                    });
+            Attempt::Done(done) => return Ok(done),
+            Attempt::Cancelled => return Err(RelightError::Cancelled),
+            Attempt::Declined => {
+                if let Some(mark) = slot.and_then(|e| failed.get_mut(e)) {
+                    *mark = true;
+                } else {
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        batch = ordinal,
+                        "beam leaf cache: the CPU fallback engine declined a retained batch"
+                    );
+                    return Err(RelightError::Shading);
                 }
-            },
+            }
         }
     }
 }
@@ -944,8 +1100,8 @@ fn missing_rects(plan: &Plan<'_, '_>) -> Vec<TileRect> {
 ///
 /// Every finished batch is handed to `admit` as it arrives, so the caller's cap applies batch by
 /// batch and nothing accumulates; a residual-only tile has no batch.
-/// Nothing is handed over once `cancel` is set. `(cancel, want_residual)`; `None` when the render
-/// fails or is cancelled.
+/// Nothing is handed over once `cancel` is set. `(cancel, want_residual)`; an error when the
+/// render fails or is cancelled.
 fn render_missing(
     scene: &FrameScene<'_>,
     settings: &BeamSettings,
@@ -953,9 +1109,9 @@ fn render_missing(
     plan: &Plan<'_, '_>,
     (cancel, want_residual): (&AtomicBool, bool),
     admit: &mut dyn FnMut(RetainedBatch),
-) -> Option<Vec<Vec3>> {
+) -> Result<Vec<Vec3>, RelightError> {
     if plan.missing.is_empty() {
-        return Some(Vec::new());
+        return Ok(Vec::new());
     }
     let soa = build_plane_soa(scene.planes);
     let adaptive = short_residual(settings, plan.tile);
@@ -987,11 +1143,12 @@ fn render_missing(
         retain: Some(&mut keep),
         preloaded: None,
     };
-    let (image, _) = render_hybrid_with_threads(&input, default_threads(), cancel, run).ok()?;
+    let (image, _) = render_hybrid_with_threads(&input, default_threads(), cancel, run)
+        .map_err(RelightError::Render)?;
     if cancel.load(Ordering::Relaxed) {
-        return None;
+        return Err(RelightError::Cancelled);
     }
-    Some(image.pixels)
+    Ok(image.pixels)
 }
 
 /// Writes `pixels` (the pixels of `tiles` in batch order) into the row-major `out`.
@@ -1045,9 +1202,19 @@ fn floor_to(v: f64, hi: u32) -> u32 {
     index
 }
 
-/// The polygon `ring` clipped to the half-plane `p[axis] >= bound` (`keep_greater`) or
-/// `p[axis] <= bound`.
-fn clip_axis(ring: &[DVec2], axis: usize, bound: f64, keep_greater: bool) -> Vec<DVec2> {
+/// The most vertices a convex ring has while it is clipped to a pixel cell: at most
+/// `MAX_VERTICES` (12) to begin with, and each of the four clips adds at most one.
+const CELL_RING_MAX: usize = 16;
+
+/// Clips the polygon `ring` to the half-plane `p[axis] >= bound` (`keep_greater`) or
+/// `p[axis] <= bound` into `out` and returns the vertex count; a convex ring gives at most
+/// `ring.len() + 1` vertices.
+fn clip_axis(
+    ring: &[DVec2],
+    out: &mut [DVec2; CELL_RING_MAX],
+    axis: usize,
+    (bound, keep_greater): (f64, bool),
+) -> usize {
     let inside = |p: DVec2| {
         if keep_greater {
             p[axis] >= bound
@@ -1055,41 +1222,62 @@ fn clip_axis(ring: &[DVec2], axis: usize, bound: f64, keep_greater: bool) -> Vec
             p[axis] <= bound
         }
     };
-    let mut out = Vec::with_capacity(ring.len() + 2);
+    let mut count = 0_usize;
+    let mut push = |p: DVec2| {
+        if let Some(slot) = out.get_mut(count) {
+            *slot = p;
+            count += 1;
+        }
+    };
     for (i, &a) in ring.iter().enumerate() {
         let b = ring[(i + 1) % ring.len()];
         let (a_in, b_in) = (inside(a), inside(b));
         if a_in {
-            out.push(a);
+            push(a);
         }
         if a_in != b_in {
             let t = (bound - a[axis]) / (b[axis] - a[axis]);
-            out.push(a + (b - a) * t);
+            push(a + (b - a) * t);
         }
     }
-    out
+    count
 }
 
 /// The area of the convex `ring` inside the pixel cell centred on `(x, y)`.
 fn cell_area(ring: &[DVec2], (x, y): (u32, u32)) -> f64 {
     let (cx, cy) = (f64::from(x), f64::from(y));
-    let mut clipped = ring.to_vec();
+    let mut first = [DVec2::ZERO; CELL_RING_MAX];
+    let mut second = [DVec2::ZERO; CELL_RING_MAX];
+    let mut len = ring.len().min(CELL_RING_MAX);
+    first[..len].copy_from_slice(&ring[..len]);
+    // The clips ping-pong between the two buffers; `in_first` says which one holds the ring.
+    let mut in_first = true;
     for (axis, bound, greater) in [
         (0, cx - 0.5, true),
         (0, cx + 0.5, false),
         (1, cy - 0.5, true),
         (1, cy + 0.5, false),
     ] {
-        if clipped.len() < 3 {
+        if len < 3 {
             return 0.0;
         }
-        clipped = clip_axis(&clipped, axis, bound, greater);
+        len = if in_first {
+            clip_axis(&first[..len], &mut second, axis, (bound, greater))
+        } else {
+            clip_axis(&second[..len], &mut first, axis, (bound, greater))
+        };
+        in_first = !in_first;
     }
-    if clipped.len() < 3 {
+    if len < 3 {
         return 0.0;
     }
-    let twice: f64 = (0..clipped.len())
-        .map(|i| clipped[i].perp_dot(clipped[(i + 1) % clipped.len()]))
+    let clipped = if in_first {
+        &first[..len]
+    } else {
+        &second[..len]
+    };
+    let twice: f64 = (0..len)
+        .map(|i| clipped[i].perp_dot(clipped[(i + 1) % len]))
         .sum();
     twice.abs() * 0.5
 }
@@ -1164,6 +1352,7 @@ mod disk {
 
     use super::{BEAM_CACHE_FORMAT_VERSION, LeafCache, RetainedBatch};
     use crate::renderer::{
+        adaptive::MAX_TILE,
         beam::{
             beam::{BranchPrefix, KeptRegion, Leaf, MAX_PREFIX, SpectralInterval},
             geom::{frame::Frame2, polygon::ConvexPolygon},
@@ -1319,15 +1508,37 @@ mod disk {
         Ok(())
     }
 
-    /// The polygon [`put_polygon`] wrote.
+    /// `true` when every turn of `polygon` is left or straight, beyond rounding.
+    fn is_convex(polygon: &ConvexPolygon) -> bool {
+        let (points, n) = polygon.points_2d();
+        (0..n).all(|i| {
+            let (a, b, c) = (points[i], points[(i + 1) % n], points[(i + 2) % n]);
+            let (ab, bc) = (b - a, c - b);
+            let slack = 1.0e-9_f64.mul_add(
+                ab.length() * bc.length(),
+                1.0e-12 * (ab.length() + bc.length()),
+            );
+            ab.perp_dot(bc) >= -slack
+        })
+    }
+
+    /// The polygon [`put_polygon`] wrote: an image-space polygon (the identity frame) that is
+    /// valid and convex.
     fn get_polygon(r: &mut WordReader<'_>) -> Result<ConvexPolygon, ChunkError> {
         let frame = get_frame(r)?;
+        if frame != Frame2::IMAGE {
+            return Err(layout("a leaf polygon is not in image space"));
+        }
         let vertex_count = r.get_count(6)?;
         let vertices = (0..vertex_count)
             .map(|_| r.get_dvec3())
             .collect::<Result<Vec<_>, _>>()?;
-        ConvexPolygon::with_frame(&vertices, frame)
-            .ok_or_else(|| layout("a leaf polygon is not valid"))
+        let polygon = ConvexPolygon::with_frame(&vertices, frame)
+            .ok_or_else(|| layout("a leaf polygon is not valid"))?;
+        if !is_convex(&polygon) {
+            return Err(layout("a leaf polygon is not convex"));
+        }
+        Ok(polygon)
     }
 
     fn put_leaf(w: &mut WordWriter, leaf: &Leaf) -> Result<(), ChunkError> {
@@ -1402,6 +1613,12 @@ mod disk {
                 "a leaf's vertex data do not match its polygon and interval",
             ));
         }
+        // A non-finite value would zero the whole pixel's beam part while its region stays kept.
+        if !(dirs.iter().all(|d| d.is_finite()) && weights.iter().all(|w| w.is_finite())) {
+            return Err(layout(
+                "a leaf has a direction or weight that is not finite",
+            ));
+        }
         let sig = [r.get()?, r.get()?];
         let prefix = get_prefix(r)?;
         let flags = r.get()?;
@@ -1432,32 +1649,20 @@ mod disk {
         })
     }
 
-    /// The leaf group `index` (a kept entry at `position`) was built from: the group at the same
-    /// position when it matches, else the first group that does.
-    fn kept_group(
-        batch: &RetainedBatch,
-        position: usize,
-        rect: TileRect,
-        index: &KeptIndex,
-    ) -> Option<usize> {
-        let matches = |group: usize| {
-            batch.leaves.get(group).is_some_and(|(_, leaves)| {
-                leaves.len() == index.len() && KeptIndex::from_leaves(rect, leaves) == *index
-            })
-        };
-        if matches(position) {
-            return Some(position);
-        }
-        (0..batch.leaves.len()).find(|&group| group != position && matches(group))
-    }
-
     /// The words of a retained batch.
     ///
     /// # Errors
     ///
-    /// Returns [`ChunkError::Layout`] when a kept index is not the one its leaves give (the
-    /// index cannot be rebuilt on load) and [`ChunkError::BadLength`] for a count past `u32`.
+    /// Returns [`ChunkError::Layout`] when the batch is not [well
+    /// formed](RetainedBatch::is_well_formed) or a kept index is not the one its tile's leaves
+    /// give (the index cannot be rebuilt on load), and [`ChunkError::BadLength`] for a count past
+    /// `u32`.
     pub fn encode_batch(batch: &RetainedBatch) -> Result<Vec<u32>, ChunkError> {
+        if !batch.is_well_formed() {
+            return Err(layout(
+                "the batch does not hold one leaf group and one kept entry per tile",
+            ));
+        }
         let mut w = WordWriter::default();
         w.put_len(batch.tiles.len())?;
         for &tile in &batch.tiles {
@@ -1473,10 +1678,16 @@ mod disk {
         }
         w.put_len(batch.kept.len())?;
         for (position, (rect, index)) in batch.kept.iter().enumerate() {
-            let group = kept_group(batch, position, *rect, index)
-                .ok_or_else(|| layout("a kept index does not derive from the batch leaves"))?;
+            let derived = batch.leaves.get(position).is_some_and(|(_, leaves)| {
+                leaves.len() == index.len() && KeptIndex::from_leaves(*rect, leaves) == *index
+            });
+            if !derived {
+                return Err(layout(
+                    "a kept index does not derive from its tile's leaves",
+                ));
+            }
             w.put_rect(*rect);
-            w.put_len(group)?;
+            w.put_len(position)?;
         }
         Ok(w.0)
     }
@@ -1584,6 +1795,17 @@ mod disk {
         let tiles = (0..tile_count)
             .map(|_| r.get_rect())
             .collect::<Result<Vec<_>, _>>()?;
+        // A tile edge never passes `MAX_TILE`, and a tile has pixels.
+        if tiles.iter().any(|rect| {
+            rect.x0 >= rect.x1
+                || rect.y0 >= rect.y1
+                || rect.x1 - rect.x0 > MAX_TILE
+                || rect.y1 - rect.y0 > MAX_TILE
+        }) {
+            return Err(layout(
+                "a tile rectangle is empty or larger than the maximum tile",
+            ));
+        }
         let group_count = r.get_count(2)?;
         let mut leaves = Vec::new();
         for _ in 0..group_count {
@@ -1591,22 +1813,44 @@ mod disk {
             let leaf_count = r.get_count(1)?;
             let mut group = Vec::new();
             for _ in 0..leaf_count {
-                group.push(get_leaf(&mut r)?);
+                let leaf = get_leaf(&mut r)?;
+                if leaf.tile != tile {
+                    return Err(layout("a leaf names another tile than its group"));
+                }
+                group.push(leaf);
             }
             leaves.push((tile, group));
         }
         let kept_count = r.get_count(5)?;
+        // One leaf group and one kept entry per tile, in tile order: a tile without its kept
+        // entry would be re-lit with the beams and the complete path-traced radiance.
+        if group_count != tile_count || kept_count != tile_count {
+            return Err(layout(
+                "the batch does not hold one leaf group and one kept entry per tile",
+            ));
+        }
         let mut kept = Vec::new();
         let mut planned = 0_u64;
         let mut fits = true;
-        for _ in 0..kept_count {
+        let mut memberships = 0_u64;
+        for position in 0..kept_count {
             let rect = r.get_rect()?;
             let group = r.get()? as usize;
+            if group != position || tiles.get(position) != Some(&rect) {
+                return Err(layout("a kept entry is not the entry of its tile"));
+            }
             let (group_tile, group_leaves) = leaves
                 .get(group)
                 .ok_or_else(|| layout("a kept entry names a missing leaf group"))?;
             if !kept_rect_valid(rect, &tiles, *group_tile, grid) {
                 return Err(layout("a kept rectangle is not a tile of the frame"));
+            }
+            // The index and the packed GPU tables count memberships in `u32` words.
+            memberships = memberships.saturating_add(kept_memberships(rect, group_leaves));
+            if memberships > u64::from(u32::MAX) {
+                return Err(layout(
+                    "the kept index of the batch has too many memberships",
+                ));
             }
             // The cheap plan first (a huge rectangle is refused without looking at the leaves),
             // then the complete footprint with the memberships.
@@ -1653,44 +1897,67 @@ mod disk {
         }
     }
 
+    /// Why a stored cache gave no leaves.
+    #[derive(Debug)]
+    pub enum Rejected {
+        /// The folder is damaged or inconsistent: it is deleted and rebuilt.
+        Corrupt(String),
+        /// The chunk is intact but is not the one of the frame asked for (its tiles are off the
+        /// frame's grid): the folder is left alone.
+        OffGrid(String),
+    }
+
     /// Reads every chunk of `folder` into a cache that retains what fits under `cap_bytes`.
     ///
-    /// The outer error is a real I/O failure; the inner one is the reason the cache is corrupt.
+    /// The outer error is a real I/O failure; the inner one is the reason there is no cache.
     ///
-    /// With a `grid` every kept rectangle must lie on that frame's tile grid. The retained size
+    /// With a `grid` every kept rectangle must lie on that frame's tile grid; a chunk that is
+    /// otherwise intact but off the grid is [`Rejected::OffGrid`], not corrupt. The retained size
     /// of a loaded batch is [`super::retained_bytes`], the live accounting.
     pub fn load_all(
         folder: &KeyFolder,
         cap_bytes: u64,
         grid: Option<Grid>,
-    ) -> Result<Result<LeafCache, String>, PersistError> {
+    ) -> Result<Result<LeafCache, Rejected>, PersistError> {
         let mut chunk = match read_chunk(folder, 0)? {
             Ok(chunk) => chunk,
-            Err(reason) => return Ok(Err(reason)),
+            Err(reason) => return Ok(Err(Rejected::Corrupt(reason))),
         };
         let count = chunk.batch_count;
         if count == 0 {
-            return Ok(Err("the cache holds no batch".to_owned()));
+            return Ok(Err(Rejected::Corrupt(
+                "the cache holds no batch".to_owned(),
+            )));
         }
         let mut cache = LeafCache::new(cap_bytes);
         for index in 0..count {
             if index > 0 {
                 chunk = match read_chunk(folder, index)? {
                     Ok(chunk) => chunk,
-                    Err(reason) => return Ok(Err(reason)),
+                    Err(reason) => return Ok(Err(Rejected::Corrupt(reason))),
                 };
             }
             if chunk.batch_count != count {
-                return Ok(Err(format!(
+                return Ok(Err(Rejected::Corrupt(format!(
                     "chunk {index} counts {} batches, chunk 0 counts {count}",
                     chunk.batch_count
-                )));
+                ))));
             }
             let room = cap_bytes.saturating_sub(cache.bytes);
             let batch = match decode_batch_within(&chunk.words, room, grid) {
                 Ok(Some(batch)) => batch,
                 Ok(None) => continue,
-                Err(error) => return Ok(Err(format!("chunk {index}: {error}"))),
+                Err(error) => {
+                    let reason = format!("chunk {index}: {error}");
+                    // A chunk that decodes without the grid is intact but another frame's.
+                    let intact =
+                        grid.is_some() && decode_batch_within(&chunk.words, room, None).is_ok();
+                    return Ok(Err(if intact {
+                        Rejected::OffGrid(reason)
+                    } else {
+                        Rejected::Corrupt(reason)
+                    }));
+                }
             };
             let size = super::retained_bytes(&batch);
             if cache.bytes.saturating_add(size) <= cap_bytes {
@@ -1699,7 +1966,9 @@ mod disk {
             }
         }
         if folder.tile_path(count).exists() {
-            return Ok(Err(format!("chunk {count} exists beyond the batch count")));
+            return Ok(Err(Rejected::Corrupt(format!(
+                "chunk {count} exists beyond the batch count"
+            ))));
         }
         Ok(Ok(cache))
     }
@@ -1740,13 +2009,14 @@ mod pre_clip_persist_tests {
     use glam::{DVec2, Vec3};
 
     use super::{
-        RetainedBatch,
+        LeafCache, RetainedBatch,
         disk::{decode_batch, encode_batch},
     };
     use crate::renderer::beam::{
         beam::{BranchPrefix, Leaf, SpectralInterval},
         geom::polygon::ConvexPolygon,
         primary::TileRect,
+        residual::KeptIndex,
     };
 
     /// A one-leaf batch whose leaf has a pre-clip polygon when `with_pre_clip`.
@@ -1774,15 +2044,18 @@ mod pre_clip_persist_tests {
             tau_omega: 1.0e-4,
             pre_clip: with_pre_clip.then(|| corners(3.0)),
         };
+        let tile = TileRect {
+            x0: 0,
+            y0: 0,
+            x1: 8,
+            y1: 8,
+        };
+        let leaves = vec![leaf];
+        let kept = vec![(tile, KeptIndex::from_leaves(tile, &leaves))];
         RetainedBatch {
-            tiles: vec![TileRect {
-                x0: 0,
-                y0: 0,
-                x1: 8,
-                y1: 8,
-            }],
-            leaves: vec![(0, vec![leaf])],
-            kept: Vec::new(),
+            tiles: vec![tile],
+            leaves: vec![(0, leaves)],
+            kept,
         }
     }
 
@@ -1804,7 +2077,43 @@ mod pre_clip_persist_tests {
     fn damaged(damage: impl FnOnce(&mut Leaf)) -> Vec<u32> {
         let mut broken = batch(false);
         damage(&mut broken.leaves[0].1[0]);
+        // The kept entry follows the damaged leaf, so the encoder accepts the batch.
+        let tile = broken.tiles[0];
+        broken.kept = vec![(tile, KeptIndex::from_leaves(tile, &broken.leaves[0].1))];
         encode_batch(&broken).expect("the encoder does not check the vectors")
+    }
+
+    #[test]
+    fn a_batch_without_one_kept_entry_per_tile_is_refused_everywhere() {
+        let good = batch(false);
+        let words = encode_batch(&good).expect("encodes");
+        assert!(decode_batch(&words).is_ok());
+        // The same chunk with its kept list emptied (the kept count word is the sixth from the
+        // end): the decoder used to take it and `relight` then ran the plain reference tracer.
+        let mut without = words.clone();
+        without.truncate(without.len() - 6);
+        without.push(0);
+        assert!(decode_batch(&without).is_err());
+        // A kept entry for another group or another rectangle is refused too.
+        let mut off_group = words;
+        *off_group.last_mut().expect("words") = 1;
+        assert!(decode_batch(&off_group).is_err());
+        // The encoder and the cache refuse such a batch as well.
+        let mut missing = good.clone();
+        missing.kept.clear();
+        assert!(!missing.is_well_formed());
+        assert!(encode_batch(&missing).is_err());
+        let mut cache = LeafCache::new(u64::MAX);
+        assert!(!cache.retain(missing));
+        assert!(cache.is_empty());
+        assert!(cache.retain(good));
+    }
+
+    #[test]
+    fn a_leaf_with_a_non_finite_value_or_another_tile_than_its_group_is_refused() {
+        assert!(decode_batch(&damaged(|leaf| leaf.dirs[0] = Vec3::NAN)).is_err());
+        assert!(decode_batch(&damaged(|leaf| leaf.weights[0] = f32::INFINITY)).is_err());
+        assert!(decode_batch(&damaged(|leaf| leaf.tile = 3)).is_err());
     }
 
     #[test]
@@ -1832,7 +2141,10 @@ mod kept_rect_tests {
     //! A persisted kept rectangle is checked before any index is built.
 
     use super::disk::{decode_batch_within, encode_batch, index_plan_bytes};
-    use crate::renderer::beam::{primary::TileRect, residual::KeptIndex};
+    use crate::renderer::{
+        adaptive::MAX_TILE,
+        beam::{primary::TileRect, residual::KeptIndex},
+    };
 
     /// The words of a batch with one tile of `side` pixels, an empty leaf group and a kept entry.
     fn words_with_tile(side: u32) -> Vec<u32> {
@@ -1852,8 +2164,11 @@ mod kept_rect_tests {
             y1: 65_536,
         };
         assert_eq!(index_plan_bytes(huge, 0), Some((2 * (1_u64 << 32) + 1) * 4));
-        let words = words_with_tile(65_536);
-        let loaded = decode_batch_within(&words, 1 << 20, None).expect("well formed");
+        // A tile past the largest tile edge is refused before any plan is made.
+        assert!(decode_batch_within(&words_with_tile(65_536), 1 << 20, None).is_err());
+        // The largest tile still passes the shape rules and is then planned against the limit.
+        let words = words_with_tile(MAX_TILE);
+        let loaded = decode_batch_within(&words, 16, None).expect("well formed");
         assert!(loaded.is_none());
     }
 
@@ -1890,9 +2205,12 @@ mod kept_rect_tests {
         let on_grid = decode_batch_within(&words, u64::MAX, Some(((8, 8), 8)));
         assert_eq!(on_grid.expect("on the grid").map(|b| b.kept.len()), Some(1));
         assert!(decode_batch_within(&words, u64::MAX, Some(((16, 16), 4))).is_err());
+        // A batch without its tile is not well formed: the encoder refuses it, and the same
+        // words written by hand (no tile, a kept entry for a tile that is not there) are refused.
         batch.tiles.clear();
-        let words = encode_batch(&batch).expect("encodes");
-        assert!(decode_batch_within(&words, u64::MAX, None).is_err());
+        assert!(encode_batch(&batch).is_err());
+        let by_hand = vec![0, 1, 0, 0, 1, 0, 0, 8, 8, 0];
+        assert!(decode_batch_within(&by_hand, u64::MAX, None).is_err());
     }
 }
 
@@ -1925,11 +2243,19 @@ impl LeafCache {
             let words = disk::encode_batch(batch)?;
             total += folder.write_beam_chunk(index, count, BEAM_CACHE_FORMAT_VERSION, &words)?;
         }
-        // A longer cache stored here earlier must not leave its next chunk behind.
-        match std::fs::remove_file(folder.tile_path(count)) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+        // A longer cache stored here earlier must not leave its further chunks behind: they are
+        // numbered without a gap, so the first missing one ends them.
+        let mut stale = count;
+        loop {
+            match std::fs::remove_file(folder.tile_path(stale)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) => return Err(error.into()),
+            }
+            let Some(next) = stale.checked_add(1) else {
+                break;
+            };
+            stale = next;
         }
         let mut finished = folder.clone();
         finished.finish(total)?;
@@ -2004,8 +2330,16 @@ impl LeafCache {
                 disk::stamp_used(folder);
                 Ok(Some(cache))
             }
-            Err(reason) => {
+            Err(disk::Rejected::Corrupt(reason)) => {
                 disk::discard(folder, &reason);
+                Ok(None)
+            }
+            Err(disk::Rejected::OffGrid(reason)) => {
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    %reason,
+                    "beam cache: the stored cache is not of this frame's tile grid, it is left on disk"
+                );
                 Ok(None)
             }
         }
@@ -2490,9 +2824,27 @@ mod dispersive_relight_tests {
         let _ = fresh(&rig, &scene, Some(&mut all));
         // A clone has tight capacities, so its size is the same for every further clone.
         let first = all.retained_batches().first().expect("a batch").clone();
-        let mut cache = LeafCache::new(super::retained_bytes(&first));
-        assert!(cache.retain(first.clone()));
-        assert!(!cache.retain(first), "the second copy exceeds the cap");
+        assert!(
+            first.tiles.len() > 1,
+            "the first batch holds more than one tile"
+        );
+        // A batch of the first tile alone is smaller than the whole first batch.
+        let one = RetainedBatch {
+            tiles: vec![first.tiles[0]],
+            leaves: vec![first.leaves[0].clone()],
+            kept: vec![first.kept[0].clone()],
+        };
+        assert!(one.is_well_formed());
+        let (one_bytes, first_bytes) = (super::retained_bytes(&one), super::retained_bytes(&first));
+        assert!(one_bytes < first_bytes);
+        let mut cache = LeafCache::new(one_bytes);
+        assert!(!cache.retain(first), "the whole batch exceeds the cap");
+        assert_eq!(cache.batch_count(), 0);
+        assert!(
+            cache.retain(one.clone()),
+            "a later, smaller batch still fits"
+        );
+        assert!(!cache.retain(one), "a second copy exceeds the cap");
         assert_eq!(cache.batch_count(), 1);
     }
 

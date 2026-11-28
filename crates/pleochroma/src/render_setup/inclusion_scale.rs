@@ -9,7 +9,7 @@
 //! No dependency on any UI toolkit: the desktop and browser sliders both call these, so they
 //! mean the same thing.
 
-/// The coefficient at the top of the slider: milky. A stone about 2.5 model units of
+/// The coefficient at the top of the slider: milky. A stone about 2.83 model units of
 /// face-up path (`MODEL_UNIT_FACE_UP_PATH`) deep scatters nearly everything it returns.
 pub const SLIDER_MAX_SIGMA_S: f32 = 2.0;
 

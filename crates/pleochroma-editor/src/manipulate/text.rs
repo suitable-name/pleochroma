@@ -103,7 +103,8 @@ const fn snap_clause(kind: HandleKind, snap: SnapMode) -> &'static str {
         (HandleKind::Angle, SnapMode::Fine) => "Snaps to 0.01 deg.",
         (HandleKind::Depth, SnapMode::Coarse) => "Snaps to 0.01; hold Shift for 0.001.",
         (HandleKind::Depth, SnapMode::Fine) => "Snaps to 0.001.",
-        (HandleKind::Angle | HandleKind::Depth, SnapMode::Off) => "Snapping is off.",
+        (HandleKind::Angle, SnapMode::Off) => "Snapping is off. Angle holds to 0.01 deg.",
+        (HandleKind::Depth, SnapMode::Off) => "Snapping is off.",
     }
 }
 

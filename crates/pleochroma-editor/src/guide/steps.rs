@@ -28,7 +28,7 @@ pub enum Group {
     PreformTab,
     /// Deep Solve, Optimize, Retarget, Snapshot, Tilt Curves.
     Advanced,
-    /// Live Render, the catalogue tabs.
+    /// The Design place and the catalogue tabs.
     ViewTabs,
     /// Load/Open/Save/Export.
     FileOps,
@@ -192,13 +192,13 @@ pub const STEPS: &[Step] = &[
         title: "Pick a real material",
         intro: "The material sets the refractive index, and with it the critical angle every pavilion facet is judged against.",
         actions: &[
-            "Open the Stone tab of the Parameters dock (View > Stone Properties, or Ctrl+Alt+1).",
+            "Open the Stone tab of the side panel (View > Stone Properties, or Ctrl+Alt+1).",
             "Set Material: Diamond. It applies at once.",
         ],
         check: "The RI and Critical chips update, and the mark at the right end of the P1 row turns green and reads +15.6\u{b0}.",
         why: "Diamond's critical angle (about 24.4 degrees) is much smaller than the default's 40.5 degrees, so 40.0 now sits well above it and reads Safe. A lower-RI material could move P1 to Marginal (amber) or Windows (red).",
         waiting: "Diamond to be applied",
-        highlight_target: "design_settings",
+        highlight_target: "stone_tab",
         completion: "material:Diamond",
         allow: &[Group::DesignSettings, Group::History],
     },
@@ -207,7 +207,7 @@ pub const STEPS: &[Step] = &[
         intro: "Solve computes every tier's depth and checks that the result is a closed stone.",
         actions: &[
             "Click Solve on the command bar (or press F5).",
-            "Read the status strip at the bottom of the Edit tab.",
+            "Read the status strip at the bottom of the Tiers tab.",
         ],
         check: "the status strip reports \"Closed solid\" and the stone's volume.",
         why: "If auto-solve already finished, this step completes by itself. A \"no anchor\" message names a block that has no exact scale value: fix it here with the tier form, or with Add Anchor in the row's \u{2026} menu (Actions for Tier N). A Degenerate or Unbounded message names the tier to check: look at its angle and its Meets setting.",
@@ -267,7 +267,7 @@ pub const STEPS: &[Step] = &[
         title: "You have a working design",
         intro: "A girdle, pavilion, crown and table that solve to a closed stone: the full worked example.",
         actions: &[
-            "Switch to Live Render to see the stone rendered in Diamond.",
+            "Click Path-Traced above the picture to see the stone rendered in Diamond.",
             "The verdict may report a Problem for light lost inside the stone (extinction). The stone is closed and sound, but four tiers return little light; refining the angles and adding tiers is what the next chapter is for.",
             "Save it with Save (Ctrl+S), or keep editing.",
             "Continue with Chapter 8 of the manual: Deep Solve, Optimize, Adopt and Apply.",

@@ -50,7 +50,8 @@ export global CrystalAxisModel {
     callback show_axis_toggled(bool);
     // Whether the axis is drawn: the toggle is on, the material has an axis and a frame is shown.
     in property <bool> overlay_visible: false;
-    // Live Render has its own viewport/letterbox, independent of the editor's pick frame.
+    // Whether the axis is drawn while the picture shows a library design (view-only): that picture
+    // has its own viewport/letterbox, independent of the editor's pick frame.
     in property <bool> live_overlay_visible: false;
     in property <length> live_axis_x0;
     in property <length> live_axis_y0;

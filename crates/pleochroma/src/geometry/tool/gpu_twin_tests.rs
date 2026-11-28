@@ -192,6 +192,10 @@ fn carve_step(mut st: Carve, acc: Scan, b: f32) -> Carve {
     clippy::suboptimal_flops,
     reason = "mirrors the WGSL twin (`ct_reach`) bit for bit: the same one fused product, the rest plain"
 )]
+#[expect(
+    clippy::imprecise_flops,
+    reason = "mirrors the WGSL twin (`ct_reach`) term by term: a fused sum of squares, not `hypot`"
+)]
 fn reach(t: &ToolPrimitive) -> f32 {
     let rmax = t.origin[3].max(t.profile[0].max(t.profile[1]));
     let ext_a = t.axis[3] + t.profile[2];

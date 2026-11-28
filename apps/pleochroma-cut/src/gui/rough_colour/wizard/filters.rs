@@ -147,8 +147,9 @@ pub fn load_filter_set(set_file: &Path) -> Result<Vec<ReferenceFilter>, String> 
         let path = spectrum_path(set_file, entry);
         let table = std::fs::read_to_string(&path)
             .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
-        let filter = ReferenceFilter::from_csv(&entry.name, &table, entry.rgb)
-            .map_err(|e: SpectralError| format!("Filter {}: {e}", entry.name))?;
+        let (filter, _partial_range) =
+            ReferenceFilter::from_csv_checked(&entry.name, &table, entry.rgb)
+                .map_err(|e: SpectralError| format!("Filter {}: {e}", entry.name))?;
         filters.push(filter);
     }
     Ok(filters)

@@ -40,7 +40,7 @@ use pleochroma_net::{
 use rustls::pki_types::ServerName;
 use std::{
     collections::{HashMap, VecDeque},
-    io::{Read, Write},
+    io::Write,
     net::{IpAddr, SocketAddr, TcpStream},
     path::{Path, PathBuf},
     sync::{
@@ -692,7 +692,7 @@ fn handshake_over(
         role,
         ..handshake::local_hello()
     };
-    let welcome = handshake_with_hello(&mut tls, &hello).map_err(|e| match e {
+    handshake_with_hello(&mut tls, &hello).map_err(|e| match e {
         ClientError::Refused(refusal) if refusal.code == error_codes::BUILD_MISMATCH => {
             ConnectFail::Mismatch(known_version.map(str::to_owned))
         }
@@ -706,14 +706,9 @@ fn handshake_over(
     })?;
     // An administrator needs the same protocol, not the same render build: the coordinator's
     // `WELCOME` to a Monitor or Admin carries no build identity (`UNKNOWN_BUILD_HASH`, see
-    // `crate::admin::session::serve_connection`), so only the protocol version is compared
-    // here. A build-hash check would refuse every coordinator as "a different build".
-    if welcome.protocol_version != messages::PROTOCOL_VERSION {
-        return Err(ConnectFail::Mismatch(Some(format!(
-            "protocol {}",
-            welcome.protocol_version
-        ))));
-    }
+    // `crate::admin::session::serve_connection`). `handshake_with_hello` compares the protocol
+    // version for every peer and the build hash only for a peer that renders, so a different
+    // protocol is refused above and a coordinator without a build identity is not.
     Ok(tls)
 }
 
@@ -862,31 +857,18 @@ fn send(tls: &mut Tls, request: &AdminRequest) -> Result<(), String> {
 
 /// Waits up to `poll` for the next push. `Ok(None)` means nothing came in that time.
 fn read_push(tls: &mut Tls, poll: Duration) -> Result<Option<AdminPush>, String> {
-    let mut first = [0_u8; 1];
-    match tls.read(&mut first) {
-        Ok(0) => return Err("the coordinator closed the connection".to_owned()),
-        Ok(_) => {}
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::WouldBlock
-                    | std::io::ErrorKind::TimedOut
-                    | std::io::ErrorKind::Interrupted
-            ) =>
-        {
-            return Ok(None);
+    // Once the first byte is in, the rest of the message is due without a long wait.
+    let frame = crate::poll::poll_control_frame(tls, poll, MESSAGE_TIMEOUT, |tls, timeout| {
+        tls.sock.set_read_timeout(timeout)
+    });
+    let frame = match frame {
+        Ok(Some(frame)) => frame,
+        Ok(None) => return Ok(None),
+        Err(framing::FramingError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Err("the coordinator closed the connection".to_owned());
         }
         Err(e) => return Err(e.to_string()),
-    }
-    // The first byte is in; the rest of the message is due without a long wait.
-    tls.sock
-        .set_read_timeout(Some(MESSAGE_TIMEOUT))
-        .map_err(|e| e.to_string())?;
-    let frame = framing::read_frame_continuing(tls, &first, framing::MAX_CONTROL_FRAME_LEN)
-        .map_err(|e| e.to_string())?;
-    tls.sock
-        .set_read_timeout(Some(poll))
-        .map_err(|e| e.to_string())?;
+    };
     messages::decode_control_frame::<AdminPush>(&frame)
         .map(Some)
         .map_err(|e| e.to_string())
@@ -1076,7 +1058,7 @@ mod tests {
                             id: TokenId(9),
                             token: "SECRET-TOKEN".to_owned(),
                             link: "pleochroma://pair?SECRET".to_owned(),
-                            expires_at: SystemTime::UNIX_EPOCH,
+                            expires_at: 0,
                         }),
                     ),
                 ),
@@ -1188,7 +1170,10 @@ mod tests {
         let logs = backend.logs(tracing::Level::WARN, 10);
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0].message, "hello from the stub");
-        assert!(backend.logs(tracing::Level::ERROR, 10).is_empty());
+        assert_eq!(
+            backend.logs(tracing::Level::ERROR, 10),
+            [] as [pleochroma_net::admin::status::LogLine; 0]
+        );
         assert_eq!(*stub.roles.lock().unwrap(), vec![PeerRole::Admin]);
         std::fs::remove_dir_all(&base).ok();
     }

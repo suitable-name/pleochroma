@@ -746,7 +746,10 @@ fn run_solve_job(
         let elapsed_secs = ((now - start_ms) / 1000.0) as f32;
         let counting = matches!(
             report.stage,
-            SearchStage::Screening | SearchStage::Coordinate | SearchStage::Polish
+            SearchStage::Screening
+                | SearchStage::Rows
+                | SearchStage::Coordinate
+                | SearchStage::Polish
         );
         let fraction = (counting && report.max_evaluations > 0)
             .then(|| (report.evaluations as f32 / report.max_evaluations as f32).clamp(0.0, 1.0));

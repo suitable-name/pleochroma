@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use pleochroma_vault::db::sqlite::Database;
+use pleochroma_vault::db::sqlite::{Database, LibraryTooNew};
 
 use crate::cli::ServeArgs;
 
@@ -136,6 +136,14 @@ pub(super) fn open_library_database(path: &std::path::Path) -> Result<Database, 
         .to_str()
         .ok_or_else(|| format!("--db {}: path is not valid Unicode", path.display()))?;
     Database::open_read_only(path_str).map_err(|e| {
+        // A library written by a newer build is not served: its message names the cause and
+        // what to do (update this program).
+        if let Some(too_new) = e.downcast_ref::<LibraryTooNew>() {
+            return format!(
+                "the design library at {} cannot be served: {too_new}",
+                path.display()
+            );
+        }
         format!(
             "failed to open the design-library database read-only at {}: {e:#}",
             path.display()

@@ -340,7 +340,7 @@ pub(super) fn do_new_design_create(
     // one event-loop tick: the empty-state card grid must give way to the new
     // design, even an Empty one with zero tiers.
     push_has_design(ui, &state.borrow());
-    // The new design is worked on in the Edit view, so the cutter is taken there from whichever
+    // The new design is worked on in the Design place, so the cutter is taken there from whichever
     // page Create was pressed on (the dialog floats over all of them). Asked for before the
     // guide hears of the design: a design a guide launched must leave the page to the guide,
     // and that launch ends inside `guide::notify`. The view itself changes after the refresh
@@ -356,14 +356,15 @@ pub(super) fn do_new_design_create(
     // was created. Only this success path reaches here, never a rejected form.
     guide::notify(ui, guide::NEW_DESIGN_CREATED);
     // Last, so no other toast of the create overwrites it: what the material did to the
-    // facet angles (adapted, or kept because the adapted stone would not be valid).
+    // facet angles (adapted, used as authored because none has to move, or kept because the
+    // adapted stone would not be valid, which is the one that warns).
     if let Some(adaptation) = adaptation
         && let Some(message) = adaptation.message()
     {
-        let kind = if adaptation.adapted() {
-            "info"
-        } else {
+        let kind = if adaptation.refused() {
             "warning"
+        } else {
+            "info"
         };
         show_toast(ui, &message, kind);
     }

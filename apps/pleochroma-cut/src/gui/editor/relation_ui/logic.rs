@@ -430,10 +430,7 @@ mod tests {
 
     #[test]
     fn a_wrong_edit_that_is_no_relation_problem_is_classified_by_its_wording() {
-        let error = SessionEditError::Edit(pleochroma_cut_core::EditError {
-            index: 9,
-            tier_count: 3,
-        });
+        let error = SessionEditError::Edit(pleochroma_cut_core::EditError::at(9, 3));
         let (text, field) = save_error_text_and_field(&error);
         assert_eq!(field, tier_form_error_field(&text));
     }

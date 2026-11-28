@@ -147,7 +147,7 @@ impl ToneAccumulator {
             path_len,
             principal_path,
         });
-        self.weighted_path = path_len.mul_add(transmittance, self.weighted_path);
+        self.weighted_path += path_len * transmittance;
         self.weight_sum += transmittance;
         self.returned += 1;
     }
@@ -164,7 +164,7 @@ impl ToneAccumulator {
     pub(super) fn offer(&mut self, transmittance: f32, path_len: f32) {
         let bin = ((path_len / self.bin_width) as usize).min(PATH_BINS - 1);
         self.bins[bin] += transmittance;
-        self.weighted_path = path_len.mul_add(transmittance, self.weighted_path);
+        self.weighted_path += path_len * transmittance;
         self.weight_sum += transmittance;
         self.returned += 1;
     }
@@ -323,10 +323,14 @@ impl ToneAccumulator {
             )
             .max(0.0)
         };
+        #[expect(
+            clippy::suboptimal_flops,
+            reason = "the mixture is written as `acc + w * exp(..)`, the expression the CPU metrics evaluate"
+        )]
         let mixture = |alpha: f64| -> f64 {
             occupied
                 .iter()
-                .fold(0.0, |acc, &(w, path)| w.mul_add((-alpha * path).exp(), acc))
+                .fold(0.0, |acc, &(w, path)| acc + w * (-alpha * path).exp())
         };
 
         let tensor = &material.absorption;
@@ -396,6 +400,10 @@ impl ToneAccumulator {
 /// rays carry no weight. The one place the per-ray principal paths turn into a spectrum, so the
 /// doubling tracer can reuse it per mode.
 #[cfg(test)]
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "the depth and the sum are written as `a * b + c`, the expressions the CPU metrics evaluate"
+)]
 pub(super) fn principal_transmittance(
     rays: &[PrincipalRay],
     tensor: &AbsorptionTensor,
@@ -406,14 +414,10 @@ pub(super) fn principal_transmittance(
     let (sum, weight_sum) = rays.iter().fold((0.0f64, 0.0f64), |(sum, weights), ray| {
         let w = f64::from(ray.weight);
         let depth = scale
-            * alpha[2].mul_add(
-                f64::from(ray.principal_path[2]),
-                alpha[1].mul_add(
-                    f64::from(ray.principal_path[1]),
-                    alpha[0] * f64::from(ray.principal_path[0]),
-                ),
-            );
-        (w.mul_add((-depth).exp(), sum), weights + w)
+            * (alpha[2] * f64::from(ray.principal_path[2])
+                + (alpha[1] * f64::from(ray.principal_path[1])
+                    + alpha[0] * f64::from(ray.principal_path[0])));
+        (sum + w * (-depth).exp(), weights + w)
     });
     if weight_sum > 0.0 {
         sum / weight_sum
@@ -428,6 +432,10 @@ mod cuda_input_tests {
 
     /// Executes the prepared CUDA expressions with CPU exp, isolating packing/order from
     /// backend transcendental differences. This does not initialize or launch a GPU.
+    #[expect(
+        clippy::suboptimal_flops,
+        reason = "the depth and the sums are written as `a * b + c`, the expressions the CPU metrics evaluate"
+    )]
     fn prepared_spectrum(input: &ToneInput) -> ToneSpectrum {
         std::array::from_fn(|wave| {
             let alpha = input.alpha[wave];
@@ -435,8 +443,7 @@ mod cuda_input_tests {
                 input.paths.iter().fold(0.0, |sum, path| {
                     let depth = if input.principal {
                         input.scale
-                            * alpha[2]
-                                .mul_add(path[3], alpha[1].mul_add(path[2], alpha[0] * path[1]))
+                            * (alpha[2] * path[3] + (alpha[1] * path[2] + alpha[0] * path[1]))
                     } else {
                         alpha[if input.channels == 2 && channel == 1 {
                             2
@@ -444,7 +451,7 @@ mod cuda_input_tests {
                             channel
                         }] * path[1]
                     };
-                    path[0].mul_add((-depth).exp(), sum)
+                    sum + path[0] * (-depth).exp()
                 })
             };
             if input.principal {

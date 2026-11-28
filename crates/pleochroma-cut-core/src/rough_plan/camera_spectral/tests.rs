@@ -3,17 +3,12 @@
 use pleochroma::color::{cie1931::cie_1931_cmf, led::LedKind};
 
 use super::{
-    fallback::{bradford_d50_to_d65, mul_vec3},
+    fallback::{SRGB_TO_XYZ, bradford_d50_to_d65, mul_vec3},
     linalg::{cholesky, cholesky_solve, nnls_normal},
     response::trapezoid_weight,
     *,
 };
-
-const SRGB_TO_XYZ: [[f64; 3]; 3] = [
-    [0.412_456_4, 0.357_576_1, 0.180_437_5],
-    [0.212_672_9, 0.715_152_2, 0.072_175_0],
-    [0.019_333_9, 0.119_192_0, 0.950_304_1],
-];
+use crate::rough_plan::colour_fit::test_rng::Noise;
 
 fn gauss(lambda: f64, centre: f64, sigma: f64) -> f64 {
     (-0.5 * ((lambda - centre) / sigma).powi(2)).exp()
@@ -39,30 +34,7 @@ fn true_response() -> CameraResponse {
 }
 
 fn led_spd(kind: LedKind) -> [f64; GRID_LEN] {
-    *BacklightSpectrum::from_led(kind).unwrap().spd()
-}
-
-/// Deterministic Gaussian noise (splitmix64 + Box-Muller).
-struct Noise(u64);
-
-impl Noise {
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn uniform(&mut self) -> f64 {
-        ((self.next_u64() >> 11) as f64 + 0.5) / (1u64 << 53) as f64
-    }
-
-    fn gaussian(&mut self) -> f64 {
-        let u1 = self.uniform();
-        let u2 = self.uniform();
-        (-2.0 * u1.ln()).sqrt() * (2.0 * core::f64::consts::PI * u2).cos()
-    }
+    *BacklightSpectrum::from_led(kind).spd()
 }
 
 fn make_filters(
@@ -158,12 +130,89 @@ fn csv_is_resampled_linearly_onto_the_grid() {
 
 #[test]
 fn csv_accepts_comments_blank_lines_and_other_delimiters() {
-    let csv = "# camera\n\n380;0.1;0.2;0.3\n780\t0.5\t0.6\t0.7 extra\n";
+    let csv = "# camera\n\n380;0.1;0.2;0.3\n780\t0.5\t0.6\t0.7\n";
     let response = CameraResponse::from_csv(csv).unwrap();
     assert!((response.sensitivity()[0][0] - 0.1).abs() < 1e-12);
     assert!((response.sensitivity()[2][GRID_LEN - 1] - 0.7).abs() < 1e-12);
     // Linear in between: r(580) is halfway.
     assert!((response.sensitivity()[0][40] - 0.3).abs() < 1e-12);
+}
+
+/// A semicolon file with decimal commas (what a German-locale spreadsheet writes) is read with
+/// the commas as decimal separators, and a row of the wrong width is an error.
+#[test]
+fn csv_reads_decimal_commas_and_refuses_rows_of_the_wrong_width() {
+    let csv = "380;12,5;30,1;25,7\n390;13,5;31,1;26,7\n";
+    let response = CameraResponse::from_csv(csv).unwrap();
+    assert!((response.sensitivity()[0][0] - 12.5).abs() < 1e-12);
+    assert!((response.sensitivity()[1][0] - 30.1).abs() < 1e-12);
+    assert!((response.sensitivity()[2][0] - 25.7).abs() < 1e-12);
+    // A backlight and a filter row keep their whole number.
+    let backlight = BacklightSpectrum::from_csv("380;1234,5\n780;617,25\n").unwrap();
+    assert!((backlight.spd()[0] - 1.0).abs() < 1e-12);
+    assert!((backlight.spd()[GRID_LEN - 1] - 0.5).abs() < 1e-12);
+    let (filter, _) =
+        ReferenceFilter::from_csv_checked("f", "380;0,85\n780;0,85\n", [0.5; 3]).unwrap();
+    assert!((filter.transmission[10] - 0.85).abs() < 1e-12);
+    // Commas as delimiters with a surplus or missing field: an error, not shifted columns.
+    assert!(matches!(
+        CameraResponse::from_csv("380,12,5,30,1\n390,13,5,31,1\n"),
+        Err(SpectralError::Parse { line: 1, .. })
+    ));
+    assert!(matches!(
+        CameraResponse::from_csv("380,1,2,3\n390,1,2\n"),
+        Err(SpectralError::Parse { line: 2, .. })
+    ));
+}
+
+/// A byte order mark is skipped, a header is a line that does not start like a number, and a
+/// damaged first data row is an error instead of a silent header.
+#[test]
+fn csv_skips_a_byte_order_mark_and_does_not_take_a_damaged_first_row_for_a_header() {
+    let with_mark = "\u{feff}380,1,2,3\n780,4,5,6\n";
+    let response = CameraResponse::from_csv(with_mark).unwrap();
+    assert!((response.sensitivity()[0][0] - 1.0).abs() < 1e-12);
+    assert!(matches!(
+        CameraResponse::from_csv("380,1,x,3\n780,4,5,6\n"),
+        Err(SpectralError::Parse { line: 1, .. })
+    ));
+    assert!(CameraResponse::from_csv("nm,r,g,b\n380,1,2,3\n780,4,5,6\n").is_ok());
+}
+
+/// A filter measured from 400 to 700 nm is not opaque outside that range, and the caller is told
+/// the file did not cover the grid; a table finer than the grid is averaged over each cell.
+#[test]
+fn csv_holds_filter_ends_and_averages_fine_tables_over_the_grid_cell() {
+    let (filter, range) =
+        ReferenceFilter::from_csv_checked("f", "400,0.8\n700,0.6\n", [0.5; 3]).unwrap();
+    assert_eq!(range, Some([400.0, 700.0]));
+    assert!((filter.transmission[0] - 0.8).abs() < 1e-12);
+    assert!((filter.transmission[GRID_LEN - 1] - 0.6).abs() < 1e-12);
+    let (_, covered) =
+        ReferenceFilter::from_csv_checked("f", "380,0.8\n780,0.6\n", [0.5; 3]).unwrap();
+    assert_eq!(covered, None);
+    // A camera response and a backlight stay zero outside the file's range.
+    let csv = "400,1,1,1\n700,1,1,1\n";
+    assert_eq!(
+        CameraResponse::from_csv(csv).unwrap().sensitivity()[0][0],
+        0.0
+    );
+
+    // A narrow line at 502 nm on a 1 nm table: point sampling at 500 and 505 nm loses it, the
+    // cell mean keeps all of its area (a triangle of base 2 nm and height 5, over 5 nm cells).
+    let wavelengths: Vec<f64> = (380..=780).map(f64::from).collect();
+    let values: Vec<f64> = wavelengths
+        .iter()
+        .map(|&w| if (w - 502.0).abs() < 0.5 { 5.0 } else { 0.0 })
+        .collect();
+    let response = CameraResponse::from_samples(&wavelengths, &values, &values, &values).unwrap();
+    let row = &response.sensitivity()[0];
+    assert!(row[(500 - 380) / 5] > 0.5, "{}", row[(500 - 380) / 5]);
+    let area: f64 = row.iter().map(|v| v * GRID_STEP_NM).sum();
+    assert!(
+        (area - 5.0).abs() < 1e-9,
+        "the area of the line is kept: {area}"
+    );
 }
 
 #[test]
@@ -291,7 +340,10 @@ fn six_filters_give_a_degraded_but_bounded_recovery() {
     let filters = make_filters(&truth, &backlight, &CENTRES_6, None);
     let (response, _) = calibrate_from_filters(&filters, &backlight).unwrap();
     let rms = recovery_rms(&response, &truth, &backlight);
-    assert!(rms.is_finite() && rms < 0.20, "recovery RMS {rms}");
+    // Six filters leave the 380 to 780 nm fit short of equations, so the recovery is worse than
+    // with eight (3 percent) but still of the right shape: a response of another shape misses by
+    // far more than this share of the peak. The bound is the one of the noisy eight-filter fit.
+    assert!(rms.is_finite() && rms < 0.12, "recovery RMS {rms}");
 }
 
 #[test]
@@ -329,6 +381,40 @@ fn calibration_report_is_sane() {
     assert!(report.effective_dof > 0.0 && report.effective_dof <= 9.0 + 1e-6);
 }
 
+/// The white row is met exactly (the response is rescaled after the solve), and copies of one
+/// filter do not pass for independent ones.
+#[test]
+fn calibration_normalises_the_white_row_and_refuses_copies_of_one_filter() {
+    let truth = true_response();
+    let backlight = led_spd(LedKind::B3);
+    let filters = make_filters(&truth, &backlight, &CENTRES_8, None);
+    let (response, _) = calibrate_from_filters(&filters, &backlight).unwrap();
+    let omega = backlight_weights(&backlight).unwrap();
+    for channel in response.sensitivity() {
+        let white: f64 = (0..GRID_LEN).map(|i| omega[i] * channel[i]).sum();
+        assert!((white - 1.0).abs() < 1e-9, "white row {white}");
+    }
+
+    let copies = make_filters(&truth, &backlight, &[520.0; 6], None);
+    assert!(matches!(
+        calibrate_from_filters(&copies, &backlight),
+        Err(SpectralError::DegenerateFilters { .. })
+    ));
+}
+
+/// The matrix the fallback inverts is the sRGB-to-XYZ matrix: its rows sum to the D65 white point
+/// (white maps to white) and its middle row is the Rec. 709 luminance. Both are facts of the
+/// standard, not of this code.
+#[test]
+fn the_fallback_matrix_maps_srgb_white_to_the_d65_white_and_has_the_rec709_luminance_row() {
+    for (row, want) in SRGB_TO_XYZ.iter().zip([0.950_47, 1.0, 1.088_83]) {
+        assert!((row.iter().sum::<f64>() - want).abs() < 1e-3, "{row:?}");
+    }
+    for (got, want) in SRGB_TO_XYZ[1].iter().zip([0.2126, 0.7152, 0.0722]) {
+        assert!((got - want).abs() < 2e-4, "{:?}", SRGB_TO_XYZ[1]);
+    }
+}
+
 #[test]
 fn calibration_rejects_too_few_filters_and_bad_inputs() {
     let truth = true_response();
@@ -352,7 +438,7 @@ fn calibration_rejects_too_few_filters_and_bad_inputs() {
 #[test]
 fn reference_filter_csv_is_resampled() {
     let csv = "wavelength_nm,T\n380,0.0\n780,1.0\n";
-    let filter = ReferenceFilter::from_csv("ramp", csv, [0.5, 0.5, 0.5]).unwrap();
+    let (filter, _) = ReferenceFilter::from_csv_checked("ramp", csv, [0.5, 0.5, 0.5]).unwrap();
     assert!((filter.transmission[40] - 0.5).abs() < 1e-12);
     assert_eq!(filter.name, "ramp");
 }
@@ -367,7 +453,7 @@ fn backlight_weights_sum_to_one() {
 
 #[test]
 fn srgb_fallback_reproduces_xyz_of_any_spectrum() {
-    let response = CameraResponse::from_srgb().unwrap();
+    let response = CameraResponse::from_srgb();
     assert_eq!(response.tier(), ResponseTier::MatrixFallback);
     let spectrum = |l: f64| 0.5f64.mul_add((l / 60.0).sin(), 1.0);
     let rgb = response.camera_rgb(&spectrum);
@@ -439,7 +525,7 @@ fn singular_camera_matrix_is_rejected() {
 
 #[test]
 fn led_backlight_is_peak_normalised_and_interpolates() {
-    let backlight = BacklightSpectrum::from_led(LedKind::B3).unwrap();
+    let backlight = BacklightSpectrum::from_led(LedKind::B3);
     assert_eq!(backlight.source(), BacklightSource::Led(LedKind::B3));
     assert_eq!(backlight.tilt(), SpectralTilt::IDENTITY);
     let peak = backlight.spd().iter().fold(0.0_f64, |m, v| m.max(*v));
@@ -449,10 +535,35 @@ fn led_backlight_is_peak_normalised_and_interpolates() {
     assert!((mid - expected).abs() < 1e-12);
     assert_eq!(backlight.spectral_power(379.0), 0.0);
     assert_eq!(backlight.spectral_power(781.0), 0.0);
-    assert_eq!(
-        BacklightSpectrum::from_cct_k(6500.0).unwrap().source(),
-        BacklightSource::Led(LedKind::closest_to_cct(6500.0))
-    );
+}
+
+/// Every bundled LED table is a valid spectrum: `from_led` has nothing to refuse, and it gives the
+/// same spectrum as the validating constructor of a measured one.
+#[test]
+fn every_bundled_led_table_is_a_valid_peak_normalised_spectrum() {
+    for kind in LedKind::ALL {
+        let led = BacklightSpectrum::from_led(kind);
+        let checked = BacklightSpectrum::from_grid(kind.samples())
+            .unwrap_or_else(|e| panic!("{} is not a valid spectrum: {e:?}", kind.name()));
+        assert_eq!(led.spd(), checked.spd(), "{}", kind.name());
+        assert_eq!(led.source(), BacklightSource::Led(kind));
+    }
+}
+
+/// A tilt that is not finite, or that overflows the spectrum, is refused.
+#[test]
+fn a_tilt_that_is_not_finite_is_refused() {
+    let base = BacklightSpectrum::from_led(LedKind::B3);
+    for slope in [f64::NAN, f64::INFINITY, 1e6] {
+        assert!(
+            base.with_tilt(SpectralTilt {
+                slope,
+                curvature: 0.0,
+            })
+            .is_err(),
+            "slope {slope}"
+        );
+    }
 }
 
 #[test]
@@ -487,7 +598,6 @@ fn a_mild_tilt_does_not_change_the_picked_kind() {
         curvature: -0.01,
     };
     let tilted = BacklightSpectrum::from_led(LedKind::B4)
-        .unwrap()
         .with_tilt(tilt)
         .unwrap();
     let white = tilted.camera_rgb(&response);
@@ -500,7 +610,7 @@ fn a_mild_tilt_does_not_change_the_picked_kind() {
 #[test]
 fn the_tilt_fit_recovers_a_known_tilt() {
     let response = true_response();
-    let base = BacklightSpectrum::from_led(LedKind::B3).unwrap();
+    let base = BacklightSpectrum::from_led(LedKind::B3);
     let truth = SpectralTilt {
         slope: 0.4,
         curvature: -0.2,
@@ -519,7 +629,6 @@ fn the_tilt_fit_recovers_a_known_tilt() {
 fn the_white_frame_fit_matches_the_measured_chromaticity() {
     let response = true_response();
     let white = BacklightSpectrum::from_led(LedKind::B2)
-        .unwrap()
         .with_tilt(SpectralTilt {
             slope: 0.25,
             curvature: -0.10,

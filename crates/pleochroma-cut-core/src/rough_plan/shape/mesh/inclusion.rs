@@ -15,7 +15,7 @@
 use glam::{DMat3, DVec3};
 
 use super::{
-    MAX_MESH_TRIANGLES, MeshError, RoughMesh,
+    MAX_MESH_TRIANGLES, MeshError, RAY_DIRECTIONS, RoughMesh,
     geometry::bounds_of,
     intersect::{TOLERANCE_FRACTION, triangles_cross},
 };
@@ -160,13 +160,16 @@ impl RoughMesh {
     /// inclusion number `index` of a call: its surface must not cross the rough's, and all
     /// of it must lie in the rough's material.
     ///
-    /// An inclusion that wraps a hollow or another inclusion of the rough is not detected.
+    /// An inclusion that wraps a hollow or another inclusion of the rough is refused, as one
+    /// that crosses them is: the surfaces then do not cross, but a vertex of a hollow or an
+    /// earlier inclusion lies inside the new one.
     ///
     /// # Errors
     ///
     /// [`MeshError::InclusionReachesSurface`] when the two surfaces cross (that is a notch,
-    /// to be modelled in the rough's own mesh), or [`MeshError::InclusionOutside`] when they
-    /// do not cross but a vertex is not in the material.
+    /// to be modelled in the rough's own mesh), [`MeshError::InclusionOutside`] when they
+    /// do not cross but a vertex is not in the material, or [`MeshError::InclusionsOverlap`]
+    /// when the inclusion wraps a hollow or an inclusion the rough already has.
     pub fn check_inclusion(&self, inclusion: &Self, index: usize) -> Result<(), MeshError> {
         let tolerance = TOLERANCE_FRACTION * (self.hi - self.lo).max_element();
         if self.crossed_by(inclusion, tolerance) {
@@ -175,7 +178,21 @@ impl RoughMesh {
         if !inclusion.verts.iter().all(|&p| self.contains_point(p)) {
             return Err(MeshError::InclusionOutside(index));
         }
+        // Every vertex of this mesh (the outer surface, its hollows, its inclusions) must lie
+        // outside the new solid; one that wraps them would make their volume "material".
+        if self.verts.iter().any(|&p| inclusion.strictly_contains(p)) {
+            return Err(MeshError::InclusionsOverlap);
+        }
         Ok(())
+    }
+
+    /// Whether `p` is inside the solid by all three rays: a point on the surface, which may
+    /// answer either way in [`contains_point`](Self::contains_point), is not counted.
+    fn strictly_contains(&self, p: DVec3) -> bool {
+        !(p.cmplt(self.lo).any() || p.cmpgt(self.hi).any())
+            && RAY_DIRECTIONS
+                .iter()
+                .all(|&dir| self.crossings(p, dir) % 2 == 1)
     }
 
     /// The mesh `outer` with `inclusions` added as extra closed shells inside it.

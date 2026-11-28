@@ -88,7 +88,7 @@ impl Scale {
     fn of(design: &Design, solved: &[SolvedTier], size: f64) -> Result<Self, CliError> {
         if size.is_finite() && size > 0.0 {
             Ok(Self {
-                mm_per_unit: design.yield_report(solved).mm_per_unit,
+                mm_per_unit: design.mm_per_unit_from_solved(solved),
                 size,
             })
         } else {

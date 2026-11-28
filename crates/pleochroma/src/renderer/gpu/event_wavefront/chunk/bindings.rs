@@ -27,14 +27,17 @@ pub const fn kernel_slots(kernel: EwKernel) -> &'static [u32] {
     match kernel {
         EwKernel::Generate => &[0, 1, 40, 41, 42],
         EwKernel::Extend => &[1, 2, 3, 10, 11, 12, 14, 40, 41, 42, 43],
-        EwKernel::Scatter | EwKernel::ScatterOriented => &[1, 2, 3, 40, 41, 42, 43],
+        EwKernel::ScatterOriented => &[1, 2, 3, 40, 41, 42, 43],
         // No ray_hit: the parked scatter event lives in the core, which keeps this kernel at
         // 8 storage buffers (material, planes, finishes, texels, func, cdf, core, chan).
         EwKernel::NeeHg => &[1, 2, 3, 8, 10, 11, 12, 13, 14, 40, 41, 42],
         EwKernel::Surface => &[1, 2, 3, 8, 40, 41, 42, 43],
         EwKernel::ArmFrosted => &[1, 2, 3, 10, 11, 12, 13, 14, 40, 41, 42, 43],
-        // `ZonedAbsorb` reads only the zone table of the material and the hit's `t` and arm.
-        EwKernel::ArmTir
+        // `Scatter` (the plain haze) reads no plane: no shared copy is filled and `planes` is not
+        // bound. `ZonedAbsorb` reads only the zone table of the material and the hit's `t` and
+        // arm.
+        EwKernel::Scatter
+        | EwKernel::ArmTir
         | EwKernel::ArmUniEntry
         | EwKernel::ArmUniEntryTransmit
         | EwKernel::ArmUniEntryFinish

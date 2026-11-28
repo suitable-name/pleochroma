@@ -48,11 +48,13 @@ component DesignItem inherits Rectangle {
     }
 }
 
-// Your designs that work here: the "Mine" designs whose traced RI range holds this material's
-// index, each labelled as an estimate. Rust (`gui::material_reference::designs`) fills the rows.
-// Before any range is computed the card says so and offers the batch.
+// Designs that work here: the library designs ("Mine" first, then the catalog) whose traced RI
+// range holds this material's index, each labelled as an estimate. Rust
+// (`gui::material_reference::designs`) fills at most 50 rows and `design_more` counts the rest, so
+// nothing here depends on the length of the model. Before any range is computed the card says so
+// and offers the batch.
 export component DesignsCard inherits RefCard {
-    title: "YOUR DESIGNS THAT WORK HERE";
+    title: "DESIGNS THAT WORK HERE";
 
     if MaterialReferenceModel.design_state == 0: VerticalLayout {
         spacing: 6px;
@@ -69,7 +71,7 @@ export component DesignsCard inherits RefCard {
         }
     }
     if MaterialReferenceModel.design_state == 2: WrapText {
-        text: "None of your designs with a computed RI range works in this material.";
+        text: "None of the designs with a computed RI range works in this material.";
         font-size: 12px;
         ink: Theme.text-secondary;
     }
@@ -86,7 +88,7 @@ export component DesignsCard inherits RefCard {
                 text: "Compute RI Ranges...";
                 kind: 1;
                 h: 28px;
-                hint: "Trace the RI range of every design in Mine. This list then shows the designs that work in this material.";
+                hint: "Trace the RI range of every design in the library. This list then shows the designs that work in this material.";
                 clicked => { MaterialReferenceModel.compute_ri_ranges(); }
             }
         }

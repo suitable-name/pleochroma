@@ -33,12 +33,20 @@ const PAGE_HEIGHT: f32 = 792.0;
 /// The page margin on every side: 0.4 in.
 const MARGIN: f32 = 28.8;
 /// The width between the margins.
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "a layout constant: kept as a plain multiply and add so its value does not move in the last bit"
+)]
 const CONTENT_WIDTH: f32 = PAGE_WIDTH - 2.0 * MARGIN;
 /// The lowest a line may reach before the next page starts.
 const BOTTOM: f32 = PAGE_HEIGHT - MARGIN;
 /// The left column's width: 37 % of the content width.
 const LEFT_WIDTH: f32 = 0.37 * CONTENT_WIDTH;
 /// The views grid's left edge: the left column, then a 5 % gap.
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "a layout constant: kept as a plain multiply and add so its value does not move in the last bit"
+)]
 const VIEWS_X: f32 = MARGIN + 0.42 * CONTENT_WIDTH;
 /// The views grid's width: 58 % of the content width.
 const VIEWS_WIDTH: f32 = 0.58 * CONTENT_WIDTH;
@@ -326,7 +334,7 @@ fn block_rows(
                 );
             }
         }
-        extra += ((lines - 1) as f32) * LINE_PITCH;
+        extra = ((lines - 1) as f32).mul_add(LINE_PITCH, extra);
     }
     let middle = MARGIN + LEFT_WIDTH / 2.0;
     let bottom = (rows.len() as f32).mul_add(ROW_PITCH, top) + extra;
@@ -690,7 +698,8 @@ mod tests {
     fn a_section_that_does_not_fit_continues_under_its_heading() {
         let design = round_brilliant_design();
         let solved = design.solve().expect("every tier is pinned");
-        let layout = SheetLayout::build(&design, &solved, &[], &SheetDetails::default());
+        let layout = SheetLayout::build(&design, &solved, &[], &SheetDetails::default())
+            .expect("the solve has one entry per tier");
         let lines = layout.pavilion_lines();
         let mut canvas = Canvas::new();
         // Room for the heading and one tier only.
@@ -716,7 +725,8 @@ mod tests {
     fn a_heading_never_stands_alone_at_the_foot_of_a_page() {
         let design = round_brilliant_design();
         let solved = design.solve().expect("every tier is pinned");
-        let layout = SheetLayout::build(&design, &solved, &[], &SheetDetails::default());
+        let layout = SheetLayout::build(&design, &solved, &[], &SheetDetails::default())
+            .expect("the solve has one entry per tier");
         let mut canvas = Canvas::new();
         draw_section(&mut canvas, "Crown", &layout.crown_lines(), BOTTOM - 30.0);
         let pages = canvas.pages();
@@ -746,7 +756,7 @@ mod tests {
         let second = "(Pleochroma estimate; Sapphire 1.768)";
         let room = cell_room(0.75);
         let size = shrink_to_fit(second, Font::Regular, 10.0, SECOND_LINE_MIN_FONT, room);
-        assert!(size < 10.0 && size >= SECOND_LINE_MIN_FONT, "{size}");
+        assert!((SECOND_LINE_MIN_FONT..10.0).contains(&size), "{size}");
         assert!(text_width(second, Font::Regular, size) <= room + 0.01);
     }
 

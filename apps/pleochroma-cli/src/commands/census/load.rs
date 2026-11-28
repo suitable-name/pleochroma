@@ -109,8 +109,8 @@ pub(super) fn plan_sources(
             database
                 .matching_entry_ids(
                     "",
-                    "All",
-                    "All",
+                    None,
+                    None,
                     &RangeFilter::default(),
                     DisplayFilters::default(),
                 )

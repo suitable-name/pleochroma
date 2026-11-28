@@ -9,6 +9,10 @@
 //! The display step is the export's sRGB conversion **before** its 8-bit rounding
 //! (`tonemap_pixel_unquantized`): rounding both halves to display codes would read noise below
 //! one code value as zero and stop dark or flat tiles too early.
+//!
+//! The display step is always sRGB with the ACES curve, whatever color space is exported, and it
+//! follows the process-wide highlight rule ([`crate::color::highlight_rule`]); the GPU reduction
+//! reads the same rule, so a run's stop decisions are reproducible only for a fixed rule.
 
 use glam::Vec3;
 
@@ -91,6 +95,12 @@ pub fn pixel_error_with_offset(
         mean_a += beam;
         mean_b += beam;
     }
+    // A non-finite half mean (one bad sample in the pixel) shows black whichever half holds it;
+    // the pixel carries no noise information, so it reports no error and zero lightness for both
+    // parities of the bad sample alike.
+    if !(mean_a.is_finite() && mean_b.is_finite()) {
+        return Some((0.0, 0.0));
+    }
     let lab_a = display_lab(mean_a, scale);
     let lab_b = display_lab(mean_b, scale);
     let error = delta_e_2000(lab_a, lab_b) / 2.0;
@@ -157,7 +167,12 @@ pub fn tile_measure_with_offset(
             else {
                 return unmeasurable;
             };
-            max_error = max_error.max(error);
+            // A NaN error propagates (`f32::max` would drop it) so the tile never converges by it.
+            max_error = if error.is_nan() || max_error.is_nan() {
+                f32::NAN
+            } else {
+                max_error.max(error)
+            };
             lightness_sum += f64::from(lightness);
             pixels += 1;
         }

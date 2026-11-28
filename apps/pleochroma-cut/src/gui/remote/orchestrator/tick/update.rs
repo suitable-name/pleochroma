@@ -280,7 +280,7 @@ fn lane_is_display_only(state: &Arc<Mutex<Orchestrator>>) -> bool {
 /// # Errors
 ///
 /// A message when the frame's size is not the epoch's `width x height` or it does not
-/// decode (`pleochroma_net::display::decode_rgba8`'s bounded checks).
+/// decode (`pleochroma_net::display::decode_rgba8_cow`'s bounded checks).
 fn display_frame_rgba(
     accumulator: &Accumulator,
     width: u32,
@@ -295,8 +295,9 @@ fn display_frame_rgba(
             frame.width, frame.height
         ));
     }
-    pleochroma_net::display::decode_rgba8(frame.encoding, width, height, &frame.bytes)
-        .map(Some)
+    // The accumulator is locked only for this call, so the pixels leave it as an owned buffer.
+    pleochroma_net::display::decode_rgba8_cow(frame.encoding, width, height, &frame.bytes)
+        .map(|rgba| Some(rgba.into_owned()))
         .map_err(|e| e.to_string())
 }
 

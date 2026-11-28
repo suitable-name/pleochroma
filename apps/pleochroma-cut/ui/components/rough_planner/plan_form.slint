@@ -236,7 +236,7 @@ export component PlanForm inherits VerticalLayout {
                     label: "Saw Kerf";
                     alabel: "Saw Kerf (mm)";
                     unit: "mm";
-                    hint: "The width of the saw cut, in millimetres: rough that turns to dust at every saw cut.";
+                    hint: "The width of the saw cut, in millimeters: rough that turns to dust at every saw cut.";
                     editable: !root.busy;
                     value <=> RoughPlanModel.kerf_mm;
                 }
@@ -244,7 +244,7 @@ export component PlanForm inherits VerticalLayout {
                     label: "Allowance / Side";
                     alabel: "Allowance / Side (mm)";
                     unit: "mm";
-                    hint: "Extra rough kept around each stone on every side, in millimetres, for the cutting itself.";
+                    hint: "Extra rough kept around each stone on every side, in millimeters, for the cutting itself.";
                     editable: !root.busy;
                     value <=> RoughPlanModel.allowance_mm;
                 }
@@ -256,7 +256,7 @@ export component PlanForm inherits VerticalLayout {
                     label: "Rough Skin";
                     alabel: "Rough Skin (mm)";
                     unit: "mm";
-                    hint: "The thickness of the rough's outer skin that cannot be used, in millimetres.";
+                    hint: "The thickness of the rough's outer skin that cannot be used, in millimeters.";
                     editable: !root.busy;
                     value <=> RoughPlanModel.skin_mm;
                 }
@@ -264,7 +264,7 @@ export component PlanForm inherits VerticalLayout {
                     label: "Min Stone Width";
                     alabel: "Min Stone Width (mm)";
                     unit: "mm";
-                    hint: "The narrowest stone the planner may place, in millimetres.";
+                    hint: "The narrowest stone the planner may place, in millimeters.";
                     editable: !root.busy;
                     value <=> RoughPlanModel.min_width_mm;
                 }

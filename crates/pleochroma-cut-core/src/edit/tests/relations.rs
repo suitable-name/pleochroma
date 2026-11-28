@@ -84,13 +84,7 @@ fn a_tier_that_does_not_exist_is_refused_and_nothing_changes() {
     let error = design
         .apply_edit(set(9, Some(reads_c1)))
         .expect_err("tier 9 does not exist");
-    assert_eq!(
-        error,
-        EditError {
-            index: 9,
-            tier_count: 3
-        }
-    );
+    assert_eq!(error, EditError::at(9, 3));
     assert_eq!(design, before);
 }
 

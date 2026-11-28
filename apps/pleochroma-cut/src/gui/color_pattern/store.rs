@@ -80,17 +80,12 @@ pub fn save_pattern(
         return Err(PatternError::NeedsColor {
             zone: pattern
                 .zone(at.zone)
-                .map(|zone| zone.name.clone())
-                .unwrap_or_default(),
+                .map_or_default(|zone| zone.name.clone()),
         }
         .into());
     }
     let zoned = pattern.to_zoned()?;
-    let Some(row) = db
-        .get_custom_materials()?
-        .into_iter()
-        .find(|row| row.name.eq_ignore_ascii_case(material_name))
-    else {
+    let Some(row) = db.get_custom_material(material_name)? else {
         bail!("Save the material '{material_name}' before giving it a color pattern");
     };
     let name = row.name.as_str();

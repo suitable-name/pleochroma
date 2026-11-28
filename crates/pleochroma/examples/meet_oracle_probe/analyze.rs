@@ -432,7 +432,7 @@ pub fn analyze_one(row: &AscRow) -> DesignResult {
                     .min_by(|(_, (va, _)), (_, (vb, _))| {
                         let ea = (n0.dot(*va) - masts[i]).abs();
                         let eb = (n0.dot(*vb) - masts[i]).abs();
-                        ea.partial_cmp(&eb).unwrap()
+                        ea.total_cmp(&eb)
                     })
                     .map(|(idx, _)| idx)
             })
@@ -512,8 +512,12 @@ pub fn analyze_one(row: &AscRow) -> DesignResult {
             .filter(|&i| !is_anchor[i] && masts[i] > 1e-6)
             .map(|i| (solved_masts[i] - masts[i]).abs() / masts[i])
             .collect();
-        errs.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        out.solver_median_err = errs.get(errs.len() / 2).copied();
+        errs.sort_by(f64::total_cmp);
+        out.solver_median_err = match errs.len() {
+            0 => None,
+            n if n % 2 == 1 => Some(errs[n / 2]),
+            n => Some(f64::midpoint(errs[n / 2 - 1], errs[n / 2])),
+        };
 
         out.degeneracy_truth = Some(total_degeneracy(&normals, &masts));
         out.degeneracy_solved = Some(total_degeneracy(&normals, &solved_masts));

@@ -4,14 +4,19 @@
 use super::*;
 use crate::rough_plan::{
     Axis, PlacedStone,
+    colour_fit::solve::{
+        ChoiceReason, ColourFit, FIT_VERSION, ModelComparison, ModelFit, ModelKind, ModelScore,
+        ResidualMap,
+    },
     fit::StonePose,
-    photometry::{PixelMask, ResampledImage, WorkingGrid, flag},
 };
 use glam::DVec3;
 use pleochroma::optics::{
     absorption::{AbsorptionBand, AbsorptionTensor},
     materials::{AbsorptionUnit, GemMaterial},
-    zoning::{MAX_ZONES, Zone, ZoneAbsorption, ZoneShape, ZonedAbsorption, zone_lengths},
+    zoning::{
+        MAX_ZONES, Zone, ZoneAbsorption, ZoneShape, ZonedAbsorption, ZoningError, zone_lengths,
+    },
 };
 
 const EPS: f64 = 1e-9;
@@ -46,6 +51,11 @@ fn cube_stone() -> PlacedStone {
         volume_mm3: 100.0,
         pose: identity_pose([0.0; 3], 1.0),
     }
+}
+
+/// The stone's height along its table axis, from its bounding box: the height of a box pose.
+fn box_height(stone: &PlacedStone) -> f64 {
+    stone.stone_size_mm[stone.table_axis.index()]
 }
 
 /// Zone 1 is everything above the plane `y = 1`.
@@ -184,7 +194,8 @@ fn an_unusable_pose_or_placement_gives_no_frame() {
 fn the_face_up_prediction_splits_the_path_between_the_zones() {
     let stone = cube_stone();
     let layers = layered();
-    let up = face_up_prediction(&layers, &stone, &stone.pose);
+    let height = box_height(&stone);
+    let up = face_up_prediction_with_height(&layers, &stone, &stone.pose, height);
     // Table up: every line starts at y = 3. Zone 1 (above y = 1) is 2 mm of each. The centre
     // line is 6 mm long and the ring lines 3.75 mm, so zone 1 is 18 of the 36 mm.
     assert!((up.fractions[1] - 0.5).abs() < EPS, "{:?}", up.fractions);
@@ -193,7 +204,7 @@ fn the_face_up_prediction_splits_the_path_between_the_zones() {
     assert!(up.path_mm > 0.0, "a face-up path in mm");
 
     let flipped = pose_variant(&stone.pose, 1).unwrap();
-    let down = face_up_prediction(&layers, &stone, &flipped);
+    let down = face_up_prediction_with_height(&layers, &stone, &flipped, height);
     // Table down: only the centre line reaches y = 1 at all (2 of 36 mm).
     assert!(
         (down.fractions[1] - 2.0 / 36.0).abs() < EPS,
@@ -206,12 +217,19 @@ fn the_face_up_prediction_splits_the_path_between_the_zones() {
 fn best_colour_turns_a_watermelon_stone_so_the_core_is_face_up() {
     let stone = cube_stone();
     let rough = watermelon();
-    let canonical = face_up_prediction(&rough, &stone, &stone.pose).fractions[1];
-    let flipped =
-        face_up_prediction(&rough, &stone, &pose_variant(&stone.pose, 1).unwrap()).fractions[1];
+    let height = box_height(&stone);
+    let canonical =
+        face_up_prediction_with_height(&rough, &stone, &stone.pose, height).fractions[1];
+    let flipped = face_up_prediction_with_height(
+        &rough,
+        &stone,
+        &pose_variant(&stone.pose, 1).unwrap(),
+        height,
+    )
+    .fractions[1];
     assert!(
         flipped > canonical + 0.05,
-        "the core lies below the centre, so turning the stone over shows more of it: \
+        "the core lies below the center, so turning the stone over shows more of it: \
          {flipped} against {canonical}"
     );
 
@@ -259,6 +277,63 @@ fn a_symmetric_zoning_keeps_the_canonical_pose_on_a_tie() {
         choose_pose(&rough, &stone, false, PoseGoal::MostOfZone(7)),
         0
     );
+}
+
+/// A stone 8 x 5 x 6 mm in the rough's axes whose table faces rough x; its caliper axes are
+/// `(y, x, -z)`, so the lines run along x and the ring is spread over 5 mm (y) and 6 mm (z).
+fn sideways_stone() -> PlacedStone {
+    PlacedStone {
+        stone_size_mm: [8.0, 5.0, 6.0],
+        table_axis: Axis::X,
+        pose: StonePose {
+            center_mm: [0.0; 3],
+            axes: [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]],
+            mm_per_unit: 1.0,
+        },
+        ..cube_stone()
+    }
+}
+
+#[test]
+fn the_face_up_prediction_reads_the_height_and_the_ring_from_the_right_axes() {
+    let stone = sideways_stone();
+    let layers = layered();
+    // The centre line (8 mm, y = 0) misses the zone above y = 1. The ring is 1.25 mm wide along
+    // y and 1.5 mm along z; only the line at angle 0 (y = 1.25) lies above y = 1, over its whole
+    // length of 8 * (0.75 * 0.5 + 0.25) = 5 mm. The weight is 8 + 8 * 5 = 48 mm.
+    let up = face_up_prediction_with_height(
+        &layers,
+        &stone,
+        &stone.pose,
+        stone.stone_size_mm[stone.table_axis.index()],
+    );
+    assert!(
+        (up.fractions[1] - 5.0 / 48.0).abs() < EPS,
+        "{:?}",
+        up.fractions
+    );
+    // A stone only 5 mm high along its table normal has shorter lines: 5 mm in the centre, 3.125
+    // mm in the ring, so the zone holds 3.125 of 30 mm.
+    let low = face_up_prediction_with_height(&layers, &stone, &stone.pose, 5.0);
+    assert!(
+        (low.fractions[1] - 3.125 / 30.0).abs() < EPS,
+        "{:?}",
+        low.fractions
+    );
+}
+
+#[test]
+fn a_zoning_placed_by_a_pose_does_not_follow_the_crystal_axis() {
+    let mut rough = watermelon();
+    rough.follows_axis = true;
+    let placed = zones_in_stone_frame(
+        &rough,
+        &identity_pose([0.0; 3], 1.0),
+        &DesignPlacement::IDENTITY,
+    )
+    .expect("usable placement");
+    assert!(!placed.follows_axis);
+    assert_eq!(placed.zones.len(), rough.zones.len());
 }
 
 #[test]
@@ -456,11 +531,11 @@ fn invalid_or_hostile_zone_text_is_refused() {
     }
     assert!(matches!(
         encode_zoned(&too_many),
-        Err(CodecError::Invalid(_))
+        Err(CodecError::Zoning(_))
     ));
     // The same zones sneaked in as text are refused on the way back.
     let text = serde_json::to_string(&too_many).unwrap();
-    assert!(matches!(decode_zoned(&text), Err(CodecError::Invalid(_))));
+    assert!(matches!(decode_zoned(&text), Err(CodecError::Zoning(_))));
     assert!(matches!(
         decode_zoned("{\"not\":\"zones\"}"),
         Err(CodecError::Json(_))
@@ -473,167 +548,149 @@ fn invalid_or_hostile_zone_text_is_refused() {
     );
 }
 
-// ---- cached photos ---------------------------------------------------------------------------
+#[test]
+fn hostile_zone_values_are_refused_with_their_cause() {
+    let mut value = serde_json::to_value(watermelon()).unwrap();
+    value["boundary_softness_mm"] = serde_json::json!(-1.0);
+    assert_eq!(
+        decode_zoned(&value.to_string()),
+        Err(CodecError::Zoning(ZoningError::BadSoftness))
+    );
+
+    let mut value = serde_json::to_value(watermelon()).unwrap();
+    value["frame"]["rotation"] = serde_json::json!([0.0, 0.0, 0.0, 2.0]);
+    assert_eq!(
+        decode_zoned(&value.to_string()),
+        Err(CodecError::Zoning(ZoningError::BadFrame))
+    );
+
+    // A text over the limit is refused before it is parsed.
+    let long = " ".repeat(MAX_TEXT_BYTES + 1);
+    assert_eq!(
+        decode_zoned(&long),
+        Err(CodecError::TooLarge(MAX_TEXT_BYTES + 1))
+    );
+}
+
+/// A fit report of `n_zones` zones with one empty model.
+fn minimal_fit(n_zones: usize) -> ColourFit {
+    ColourFit {
+        version: FIT_VERSION,
+        n_zones,
+        fits: vec![ModelFit {
+            kind: ModelKind::SmoothBasis,
+            host_id: None,
+            param_names: Vec::new(),
+            params: Vec::new(),
+            view_ids: Vec::new(),
+            log_gains: Vec::new(),
+            covariance: Vec::new(),
+            zone_tensors: Vec::new(),
+            cost: 0.0,
+            data_cost: 0.0,
+            prior_terms: Vec::new(),
+            birge_ratio: 1.0,
+            chi2: 0.0,
+            n_data: 0,
+            effective_params: 0.0,
+            aic: 0.0,
+            iterations: 0,
+            iterations_per_stage: Vec::new(),
+            converged: true,
+            seed_costs: Vec::new(),
+            at_bound: Vec::new(),
+            predictions: Vec::new(),
+        }],
+        chosen_index: 0,
+        comparison: ModelComparison {
+            scores: vec![ModelScore {
+                kind: ModelKind::SmoothBasis,
+                chi2: 0.0,
+                effective_params: 0.0,
+                aic: 0.0,
+            }],
+            noise_scale2: 1.0,
+            likelihood_ratio: None,
+            chosen: ModelKind::SmoothBasis,
+            reason: ChoiceReason::OnlyOneModel,
+        },
+        roughness: None,
+        alignment: None,
+        lovo: None,
+        residuals: Vec::new(),
+        structured_score: 0.0,
+        residual_rms: 0.0,
+        suggest_zoning: false,
+        warnings: Vec::new(),
+    }
+}
+
+/// The stored record of `fit` over the two-zone `layered()` zoning, as a row that was not
+/// written by `RoughColour::new` would be.
+fn stored_with(fit: &ColourFit) -> RoughColour {
+    RoughColour {
+        zoned: layered(),
+        fit_json: serde_json::to_string(fit).unwrap(),
+        version: ZONING_FORMAT_VERSION,
+        created: 0,
+    }
+}
 
 #[test]
-fn half_floats_round_trip_the_values_a_transmittance_takes() {
-    for value in [
-        0.0_f32,
-        1.0,
-        0.5,
-        0.25,
-        0.125,
-        2.0,
-        65504.0,
-        -1.0,
-        1.5,
-        1365.0 / 4096.0,
-    ] {
-        let back = f16_round_trip(value);
-        assert_eq!(back, value, "{value} is exactly representable");
-    }
-    assert!(f16_round_trip(f32::INFINITY).is_infinite());
-    assert!(f16_round_trip(f32::NAN).is_nan());
-    assert!(
-        f16_round_trip(1.0e6).is_infinite(),
-        "overflow gives infinity"
-    );
-    // Any value in [0, 1] is off by at most half a unit in the eleventh bit.
-    for step in 0..=1000 {
-        let value = step as f32 / 1000.0;
-        let back = f16_round_trip(value);
-        assert!(
-            (back - value).abs() <= value.max(6.0e-8) * 5.0e-4,
-            "{value} -> {back}"
-        );
-    }
-    // Subnormal halves and the round-to-even tie.
-    assert_eq!(
-        f16_round_trip(f32::from_bits(0x3380_0000)),
-        f32::from_bits(0x3380_0000)
-    );
-    assert_eq!(
-        f16_round_trip(1.0 + 1.0 / 2048.0),
-        1.0,
-        "a tie rounds to even"
-    );
-    assert_eq!(f16_round_trip(1.0 + 3.0 / 2048.0), 1.0 + 4.0 / 2048.0);
-}
+fn a_stored_fit_that_breaks_its_own_rules_is_refused_not_trusted() {
+    // The control: a consistent report is read back.
+    let fit = minimal_fit(2);
+    assert!(stored_with(&fit).fit().is_ok());
 
-fn f16_round_trip(value: f32) -> f32 {
-    photo::f16_bits_to_f32(photo::f32_to_f16_bits(value))
-}
+    // A model index past the end would panic in `chosen_fit` once the report is opened.
+    let mut past_the_end = minimal_fit(2);
+    past_the_end.chosen_index = 7;
+    assert!(matches!(
+        stored_with(&past_the_end).fit(),
+        Err(CodecError::Invalid(_))
+    ));
+    assert!(matches!(
+        decode_fit(&serde_json::to_string(&past_the_end).unwrap()),
+        Err(CodecError::Invalid(_))
+    ));
 
-fn small_view() -> ResampledImage {
-    let grid = WorkingGrid {
-        width: 3,
+    let mut no_models = minimal_fit(2);
+    no_models.fits.clear();
+    assert!(matches!(
+        stored_with(&no_models).fit(),
+        Err(CodecError::Invalid(_))
+    ));
+
+    // A report of another zone count does not belong to this zoning.
+    assert!(matches!(
+        stored_with(&minimal_fit(3)).fit(),
+        Err(CodecError::Invalid(_))
+    ));
+
+    // A residual map whose arrays do not match its grid.
+    let mut bad_map = minimal_fit(2);
+    bad_map.residuals.push(ResidualMap {
+        view: 0,
+        width: 2,
         height: 2,
-        origin: [10.25, 20.5],
-        scale: 4.0,
-    };
-    let mut mask = PixelMask::new(3, 2);
-    mask.set(1, 0, flag::SATURATED);
-    mask.set(2, 1, flag::OUTSIDE_OUTLINE | flag::EDGE_BAND);
-    ResampledImage {
-        grid,
-        values: vec![
-            [0.0, 0.5, 1.0],
-            [0.25, 0.25, 0.25],
-            [0.125, 0.75, 0.5],
-            [1.0, 1.0, 1.0],
-            [0.0, 0.0, 0.0],
-            [0.5, 0.5, 0.5],
-        ],
-        variance: vec![
-            [1e-4, 2e-4, 3e-4],
-            [f32::INFINITY; 3],
-            [1e-5; 3],
-            [1e-3; 3],
-            [0.1; 3],
-            [1e-6; 3],
-        ],
-        coverage: vec![1.0, 0.5, 1.0, 1.0, 0.0, 0.25],
-        mask,
-    }
-}
-
-#[test]
-fn a_view_survives_packing_into_blobs_and_back() {
-    let image = small_view();
-    let blobs = blobs_from_resampled(&image).expect("packs");
-    assert_eq!(blobs.len(), 5);
-    let kinds: Vec<&str> = blobs.iter().map(|b| b.kind.as_str()).collect();
-    assert_eq!(
-        kinds,
-        ["transmittance", "variance", "coverage", "mask", "grid"]
-    );
-    let transmittance = &blobs[0];
-    assert_eq!((transmittance.width, transmittance.height), (3, 2));
-    assert_eq!(
-        transmittance.data.len(),
-        3 * 2 * 3 * 2,
-        "f16, three channels"
-    );
-    assert_eq!(
-        PhotoEncoding::parse(blobs[1].encoding.as_str()),
-        Some(PhotoEncoding::F32)
-    );
-
-    let back = resampled_from_blobs(&blobs).expect("unpacks");
-    assert_eq!(back.grid, image.grid);
-    assert_eq!(back.values, image.values, "these values are exact halves");
-    assert_eq!(
-        back.variance, image.variance,
-        "variance is stored in full precision"
-    );
-    assert_eq!(back.coverage, image.coverage);
-    assert_eq!(back.mask.bits(), image.mask.bits());
-}
-
-#[test]
-fn a_damaged_blob_set_is_refused_with_a_reason() {
-    let image = small_view();
-    let blobs = blobs_from_resampled(&image).unwrap();
-
-    let mut missing = blobs.clone();
-    missing.retain(|b| b.kind != "mask");
-    assert_eq!(
-        resampled_from_blobs(&missing),
-        Err(PhotoCodecError::Missing("mask"))
-    );
-
-    let mut short = blobs.clone();
-    short[0].data.pop();
+        whitened: vec![[0.0; 3]; 3],
+        valid: vec![true; 4],
+        moran: 0.0,
+        rms: 0.0,
+    });
     assert!(matches!(
-        resampled_from_blobs(&short),
-        Err(PhotoCodecError::Size {
-            kind: "transmittance",
-            ..
-        })
+        stored_with(&bad_map).fit(),
+        Err(CodecError::Invalid(_))
     ));
 
-    let mut wrong_encoding = blobs.clone();
-    wrong_encoding[2].encoding = PhotoEncoding::F32;
+    // A report of a newer fit is refused by its version, not by the rules of this one.
+    let mut newer = minimal_fit(2);
+    newer.version = FIT_VERSION + 1;
+    newer.chosen_index = 7;
     assert_eq!(
-        resampled_from_blobs(&wrong_encoding),
-        Err(PhotoCodecError::Encoding("coverage"))
+        stored_with(&newer).fit(),
+        Err(CodecError::UnsupportedFitVersion(FIT_VERSION + 1))
     );
-
-    let mut bad_grid = blobs;
-    bad_grid[4].data = b"{\"width\":3}".to_vec();
-    assert!(matches!(
-        resampled_from_blobs(&bad_grid),
-        Err(PhotoCodecError::Grid(_))
-    ));
-
-    // An image whose arrays do not match its grid cannot be packed.
-    let mut inconsistent = small_view();
-    inconsistent.coverage.pop();
-    assert!(matches!(
-        blobs_from_resampled(&inconsistent),
-        Err(PhotoCodecError::Size {
-            kind: "coverage",
-            ..
-        })
-    ));
 }
+
+// The cached photos are tested in `tests_photo`.

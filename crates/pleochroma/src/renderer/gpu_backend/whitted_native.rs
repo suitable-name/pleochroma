@@ -16,6 +16,9 @@ use std::{sync::Mutex, time::Instant};
 
 pub struct WhittedGpuBackend {
     renderer: Mutex<Option<WhittedGpuRenderer>>,
+    /// The current renderer's adapter label, `None` while there is no renderer. Kept outside the
+    /// `renderer` mutex, so [`Self::adapter_label`] and [`Self::is_lost`] never wait for a render.
+    label: Mutex<Option<String>>,
     recovery: Mutex<RecoveryPolicy>,
     turnstile: Turnstile,
     recoverable: bool,
@@ -23,10 +26,12 @@ pub struct WhittedGpuBackend {
 }
 
 impl WhittedGpuBackend {
-    const fn with_renderer(renderer: Option<WhittedGpuRenderer>) -> Self {
+    /// A backend over `renderer`, whose adapter label is `label`.
+    const fn with_renderer(renderer: Option<WhittedGpuRenderer>, label: Option<String>) -> Self {
         let recoverable = renderer.is_some();
         Self {
             renderer: Mutex::new(renderer),
+            label: Mutex::new(label),
             recovery: Mutex::new(RecoveryPolicy::new()),
             turnstile: Turnstile::new(),
             recoverable,
@@ -35,7 +40,7 @@ impl WhittedGpuBackend {
     }
     #[must_use]
     pub const fn disabled() -> Self {
-        Self::with_renderer(None)
+        Self::with_renderer(None, None)
     }
     #[must_use]
     pub fn acquire() -> Self {
@@ -44,17 +49,25 @@ impl WhittedGpuBackend {
     #[must_use]
     pub fn acquire_with_diagnostics() -> (Self, Option<String>) {
         match WhittedGpuRenderer::new() {
-            Ok(renderer) => (Self::with_renderer(Some(renderer)), None),
+            Ok(renderer) => {
+                let label = renderer.adapter_label().to_owned();
+                (Self::with_renderer(Some(renderer), Some(label)), None)
+            }
             Err(error) => (Self::disabled(), Some(error.to_string())),
         }
     }
+    /// The adapter's label; `None` without a renderer, while the device is lost and after a
+    /// panic poisoned the renderer. Never waits for a render.
     pub fn adapter_label(&self) -> Option<String> {
-        self.renderer
+        if self.renderer.is_poisoned() {
+            return None;
+        }
+        self.label
             .lock()
-            .ok()?
-            .as_ref()
-            .map(|renderer| renderer.adapter_label().to_owned())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
+    /// Whether the device was lost (or poisoned) and not yet recovered. Never waits for a render.
     pub fn is_lost(&self) -> bool {
         self.recoverable && self.adapter_label().is_none()
     }
@@ -72,11 +85,17 @@ impl WhittedGpuBackend {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(limits);
     }
+    /// `true` when the backend is usable on return: it was never lost, or a fresh device was
+    /// just acquired. `false` when it is still lost (cool-down, a failed attempt) or poisoned,
+    /// like [`super::GpuBackend::try_recover`].
     pub fn try_recover(&self) -> bool {
         // A panic while owning GPU state makes its invariants unknown. A fresh
         // backend may be acquired, but this instance never reuses poisoned state.
-        if self.renderer.is_poisoned() || !self.is_lost() {
+        if self.renderer.is_poisoned() {
             return false;
+        }
+        if !self.is_lost() {
+            return true;
         }
         {
             let mut policy = self
@@ -89,6 +108,11 @@ impl WhittedGpuBackend {
             }
             policy.record_attempt(now);
         }
+        // The slow acquisition runs before the turn and the renderer lock, so concurrent
+        // requests decline meanwhile instead of waiting for it.
+        let Ok(renderer) = WhittedGpuRenderer::new() else {
+            return false;
+        };
         let ticket = self.turnstile.take_ticket();
         let _turn = self.turnstile.wait_for_turn(ticket);
         let Ok(mut current) = self.renderer.lock() else {
@@ -97,9 +121,11 @@ impl WhittedGpuBackend {
         if current.is_some() {
             return true;
         }
-        let Ok(renderer) = WhittedGpuRenderer::new() else {
-            return false;
-        };
+        *self
+            .label
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(renderer.adapter_label().to_owned());
         *current = Some(renderer);
         self.recovery
             .lock()
@@ -111,6 +137,10 @@ impl WhittedGpuBackend {
     fn record_error(&self, current: &mut Option<WhittedGpuRenderer>, error: &WhittedGpuError) {
         if matches!(error, WhittedGpuError::DeviceLost(_)) {
             *current = None;
+            *self
+                .label
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             self.recovery
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -254,7 +284,15 @@ impl WhittedGpuBackend {
             };
             match renderer.trace_turn(&prepared.inner, remaining, turn_limits, cancel) {
                 Ok(Some(part)) => {
-                    let count = u32::try_from(part.len()).expect("bounded to two GPU chunks");
+                    // The loop advances by what the renderer returned: never by nothing, never
+                    // past the frame.
+                    let count = u32::try_from(part.len())
+                        .ok()
+                        .filter(|&count| count > 0 && count <= total - first);
+                    let Some(count) = count else {
+                        tracing::info!("Ray-Traced GPU request declined: unexpected chunk size");
+                        return GpuAccumulate::Declined;
+                    };
                     let range = first as usize..(first + count) as usize;
                     sums[range].copy_from_slice(&part);
                     first += count;

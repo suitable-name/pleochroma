@@ -159,8 +159,7 @@ fn ask_export_path(host: &Rc<Host>, id: i64, default_name: String, starting_dir:
         if target != path && target.exists() {
             let name = target
                 .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
+                .map_or_default(|name| name.to_string_lossy().into_owned());
             let dir = target.parent().map(Path::to_path_buf);
             on_host(|host| ask_export_path(host, id, name, dir));
             return;

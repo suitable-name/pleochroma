@@ -1,6 +1,6 @@
 //! Drawing the design at one step into a small picture, on the worker thread.
 //!
-//! The same flat solid raster the compare window and the Edit tab's Solid view use, at
+//! The same flat solid raster the compare window and the Design picture's Solid view use, at
 //! one fixed three-quarter pose so the pictures of different steps can be compared at a
 //! glance. The background is transparent: the tile the picture sits in follows the theme.
 //! The stone is drawn with the cuts of its concave tiers (the grooves and dimples), the

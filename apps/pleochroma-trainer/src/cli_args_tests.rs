@@ -98,6 +98,10 @@ fn the_help_names_the_update_check_flag_and_variable() {
         pleochroma_update::NO_UPDATE_CHECK_FLAG
     )));
     assert!(HELP.contains(pleochroma_update::NO_UPDATE_CHECK_ENV));
+    // The check runs in the background and its line is printed when the run ends.
+    assert!(HELP.contains("release is named in one info line on standard error when the"));
+    assert!(HELP.contains("run ends (never on standard output)"));
+    assert!(!HELP.contains("before starting"));
 }
 
 #[test]

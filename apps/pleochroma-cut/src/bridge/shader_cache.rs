@@ -23,7 +23,7 @@
 //! Nothing runs while the processor alone renders (Local Compute set to the CPU).
 //!
 //! The card (`ShaderCacheModel`) and a status-strip activity show the progress. While the job
-//! runs, the Live Render stage names its step too ([`waiting_stage`]).
+//! runs, the picture's render stage names its step too ([`waiting_stage`]).
 
 use crate::{
     ActivityModel, MainWindow, ShaderCacheModel, ViewportModel,
@@ -70,7 +70,7 @@ const LINGER: Duration = Duration::from_secs(4);
 const TICK: Duration = Duration::from_millis(200);
 /// The Ray-Traced kernel's share of the status-strip activity.
 const RAY_SHARE: f32 = 0.1;
-/// What every Live Render stage this module writes begins with.
+/// What every render stage this module writes begins with.
 const STAGE_PREFIX: &str = "Building shader cache";
 const NOTE_ONCE: &str = "Path-Traced and Ray-Traced render on the graphics card, which needs its \
                          shaders compiled first. This runs in the background after an install or \
@@ -155,7 +155,7 @@ impl Bar {
     }
 }
 
-/// The job's progress, as the card and the Live Render stage read it.
+/// The job's progress, as the card and the render stage read it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Progress {
     /// The job runs.
@@ -188,7 +188,7 @@ impl Progress {
         !self.running && self.fresh && self.path.state == BarState::Stopped
     }
 
-    /// The Live Render stage while the job builds: the renderer and the step it is on.
+    /// The render stage while the job builds: the renderer and the step it is on.
     #[must_use]
     pub fn stage_text(&self) -> Option<String> {
         if !self.running {
@@ -304,7 +304,7 @@ pub fn path_backend() -> Option<Arc<GpuBackend>> {
     HANDOFF.after(|state| state.path_pending, |state| state.path.clone())
 }
 
-/// The Live Render stage while no sample has landed and the job builds: its step. `None` once it
+/// The render stage while no sample has landed and the job builds: its step. `None` once it
 /// is done (or when it never ran).
 #[must_use]
 pub fn waiting_stage() -> Option<String> {
@@ -705,7 +705,7 @@ fn watch(ui: &MainWindow, baseline: u64) {
     TIMER.with(|slot| *slot.borrow_mut() = Some(timer));
 }
 
-/// One look at the job: the card, the activity and the Live Render stage. Returns whether to
+/// One look at the job: the card, the activity and the render stage. Returns whether to
 /// look again.
 fn tick(ui: &MainWindow, card: &mut Card, now: Instant) -> bool {
     let mut progress = HANDOFF.progress();
@@ -826,7 +826,7 @@ fn publish(ui: &MainWindow, progress: &Progress, visible: bool) {
     model.set_path_fraction(progress.path.fraction());
 }
 
-/// Keeps the Live Render stage on the job's step while no sample has landed, and gives
+/// Keeps the render stage on the job's step while no sample has landed, and gives
 /// [`PREPARING_TRACE`] back once the job ends. The render loop writes the stage when a frame
 /// starts, and a viewport waiting for its kernels starts none.
 fn refresh_stage(ui: &MainWindow, progress: &Progress) {
@@ -897,7 +897,7 @@ mod tests {
             vec![shared(false), shared(true)]
         );
         assert_eq!(steps(3, false, false, false), vec![shared(false)]);
-        assert!(steps(0, true, true, true).is_empty());
+        assert_eq!(steps(0, true, true, true), [] as [Step; 0]);
     }
 
     #[test]

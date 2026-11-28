@@ -307,7 +307,7 @@ pub fn render_view(job: &PreviewJob<'_>, view: PreviewView, gpu: &GpuBackend) ->
         camera_roll: 0.0,
         // A thumbnail is centred whatever the live view's framing.
         camera_pan: [0.0, 0.0],
-        // And shows the stone as designed, whatever the Live Render pose.
+        // And shows the stone as designed, whatever the Stone Pose.
         stone_pose: pleochroma::render_setup::StonePose::IDENTITY,
         engine: pleochroma::renderer::engine::EngineSpec::default(),
         optical_diagnostics: None,

@@ -412,7 +412,8 @@ fn read_faces(
                     *triangle_count += corners.len() - 2;
                     if *triangle_count > MAX_MESH_TRIANGLES {
                         // Not used past the limit: drop what is held and only count the rest.
-                        *faces = Vec::new();
+                        faces.clear();
+                        faces.shrink_to_fit();
                     } else {
                         faces.push((item + 1, corners));
                     }

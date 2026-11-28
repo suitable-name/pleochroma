@@ -14,6 +14,11 @@ use super::{
 use crate::rough_plan::shape::RoughMesh;
 
 /// The mesh, the rig and the transform that puts the mesh in the rig.
+///
+/// The rig must have passed [`RigProfile::validate`]: the ray functions work per ray and do
+/// not check it. The entry points that build a scene themselves (`locate_point`,
+/// `align_mesh_to_rig`, the calibration) validate once; a caller that builds one for
+/// [`trace_ray`] or `reproject` validates the rig first.
 #[derive(Debug, Clone, Copy)]
 pub struct Scene<'a> {
     /// The rough, in its own frame.
@@ -57,6 +62,7 @@ impl<'a> Scene<'a> {
 
 /// Why a ray could not be followed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TraceError {
     /// The view does not exist.
     NoSuchView,
@@ -133,6 +139,9 @@ pub struct Path {
 ///
 /// It is refracted at the first surface it meets, then runs inside to the first exit, or, for
 /// `bounces > 0`, is reflected totally at that many exits and runs on.
+///
+/// The scene's rig must be validated ([`RigProfile::validate`]); an unusable rig gives
+/// meaningless rays here, not an error.
 ///
 /// # Errors
 ///

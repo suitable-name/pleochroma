@@ -130,6 +130,17 @@ fn the_stone_size_never_changes_the_scattering_coefficient() {
 fn effective_width_defaults_to_seven_mm() {
     assert_eq!(effective_stone_width_mm(0.0), 7.0);
     assert_eq!(effective_stone_width_mm(5.0), 5.0);
+    assert_eq!(effective_stone_width_mm(f32::INFINITY), 7.0);
+    assert_eq!(effective_stone_width_mm(f32::NAN), 7.0);
+}
+
+#[test]
+fn unusable_axis_overrides_are_dropped_and_non_unit_ones_normalised() {
+    assert_eq!(usable_axis(Vec3::ZERO), None);
+    assert_eq!(usable_axis(Vec3::new(f32::NAN, 0.0, 0.0)), None);
+    assert_eq!(usable_axis(Vec3::Y), Some(Vec3::Y));
+    let scaled = usable_axis(Vec3::new(0.0, 3.0, 0.0)).expect("a non-zero axis");
+    assert!((scaled.length() - 1.0).abs() < 1e-6);
 }
 
 // ---- regression locks ----

@@ -3,7 +3,7 @@
 use crate::{app_state::AppState, design_state::DirtyScope, recipe_steps::Recipe};
 use pleochroma_cut_core::{
     Design,
-    native::{DesignExtras, LoadedDesign, design_to_string, gem_material_from_custom_snapshot},
+    native::{DesignExtras, LoadedDesign, design_to_string, try_gem_material_from_custom_snapshot},
 };
 use pleochroma_editor::variants::{open_label, replacement_edit};
 use pleochroma_web_core::custom_material::builtin_name_conflict;
@@ -76,27 +76,38 @@ impl VariantCapture {
 /// The catalogue entry a variant file would install, with the material's name: `None` when
 /// the variant needs no change (a built-in material, no recipe in the file, or the same
 /// recipe the catalogue already has).
-fn recipe_change(state: &AppState, loaded: &LoadedDesign) -> Option<(String, Recipe)> {
+///
+/// # Errors
+///
+/// A message when the file's material data is out of range, so no material can be built
+/// from it.
+fn recipe_change(
+    state: &AppState,
+    loaded: &LoadedDesign,
+) -> Result<Option<(String, Recipe)>, String> {
     let (Some(name), Some(snapshot)) = (
         loaded.design.material.name.as_deref(),
         loaded.restorable_custom_material.as_ref(),
     ) else {
-        return None;
+        return Ok(None);
     };
     // A built-in's name resolves on its own; the file's data is never registered under it.
     if builtin_name_conflict(name).is_some() {
-        return None;
+        return Ok(None);
     }
     if state.props.snapshot_for(name) == Some(snapshot) {
-        return None;
+        return Ok(None);
     }
-    Some((
+    let material = try_gem_material_from_custom_snapshot(name, snapshot).map_err(|error| {
+        format!("This variant's material \"{name}\" cannot be restored: {error}")
+    })?;
+    Ok(Some((
         name.to_owned(),
         Recipe {
-            material: gem_material_from_custom_snapshot(name, snapshot),
+            material,
             snapshot: Some(snapshot.clone()),
         },
-    ))
+    )))
 }
 
 /// Opens a loaded variant as one labeled edit.
@@ -124,7 +135,7 @@ pub fn open(
     // holds brings that definition with it. The catalogue is not part of a design, so the
     // change is recorded against the history step below (`recipe_steps`): Undo restores
     // the old recipe with the old design, Redo the variant's with the variant.
-    let recipe = recipe_change(state, loaded);
+    let recipe = recipe_change(state, loaded)?;
     let Some(edit) = replacement_edit(&state.session.design, &loaded.design)? else {
         if recipe.is_some() {
             return Err("This variant has the same cutting design but another definition of its custom material, so opening it would change no step to undo. Save the material under a new name first.".into());
@@ -196,7 +207,7 @@ mod tests {
         state
             .props
             .find_custom("Zorbium")
-            .expect("the material is in the catalogue")
+            .expect("the material is in the catalog")
             .dispersion
             .n_d()
     }

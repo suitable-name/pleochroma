@@ -96,9 +96,13 @@ fn scales_in_background(model: &RoughModel) -> bool {
 ///
 /// # Errors
 ///
-/// Returns the message for a scaled rough that is too large (or not positive).
+/// Returns the message for a scaled rough that is too large (or not positive), and for one
+/// whose mesh or inclusions cannot be scaled (a factor that is not a positive number, or a
+/// shell that would collapse).
 fn scaled_model(model: &RoughModel, factor: f64) -> Result<RoughModel, String> {
-    let scaled = model.scaled(factor);
+    let scaled = model
+        .try_scaled(factor)
+        .ok_or_else(|| "the rough or its inclusions cannot be scaled by that factor".to_owned())?;
     scaled.base.validate().map_err(|e| e.to_string())?;
     Ok(scaled)
 }

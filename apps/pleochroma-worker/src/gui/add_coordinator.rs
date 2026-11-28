@@ -322,8 +322,7 @@ fn check_link(text: &str) -> Outcome {
                 let place = link
                     .addrs
                     .first()
-                    .map(ToString::to_string)
-                    .unwrap_or_default();
+                    .map_or_default(ToString::to_string);
                 Outcome {
                     ok: true,
                     text: "Link looks valid".to_owned(),

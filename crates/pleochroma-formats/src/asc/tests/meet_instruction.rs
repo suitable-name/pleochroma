@@ -57,6 +57,34 @@ fn parses_meet_instruction_drops_connector_words() {
     );
 }
 
+/// The verb is a whole word: `Meets` and `Meeting` are the verb, `Meetpoint` too, and
+/// the connector words around the names are dropped rather than read as names.
+#[test]
+fn meet_verb_is_a_word_and_connectors_are_dropped() {
+    let names = |text: &str| match parse_meet_instruction(text) {
+        Some(MeetInstruction::Meet(names)) => names,
+        other => panic!("{text:?} read as {other:?}"),
+    };
+    assert_eq!(names("Meets P1, P2"), ["P1", "P2"]);
+    assert_eq!(names("Meeting P1, P2"), ["P1", "P2"]);
+    assert_eq!(names("MEET P1"), ["P1"]);
+    assert_eq!(names("Meetpoint C1 C2"), ["C1", "C2"]);
+    assert_eq!(names("Meet at P1 with P2"), ["P1", "P2"]);
+    assert_eq!(names("Meet point of C1 to C2"), ["C1", "C2"]);
+    // Facet names glued to the verb, as real files write them.
+    assert_eq!(names("Meet1"), ["1"]);
+    assert_eq!(names("MeetG1"), ["G1"]);
+    // A longer word that merely starts with "meet" is not the verb.
+    assert_eq!(
+        parse_meet_instruction("Meetings are fun"),
+        Some(MeetInstruction::Other("Meetings are fun".to_string()))
+    );
+    assert_eq!(
+        parse_meet_instruction("Meety"),
+        Some(MeetInstruction::Other("Meety".to_string()))
+    );
+}
+
 #[test]
 fn parses_meet_instruction_with_four_named_facets() {
     let instr = parse_meet_instruction("Meet G1, G2, C1, C2").expect("must parse");

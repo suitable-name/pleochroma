@@ -28,11 +28,12 @@ use crate::{
     storage::library,
 };
 use pleochroma_editor::guide::viewing_events as events;
+use pleochroma_vault::local::search::SearchRecord;
 use pleochroma_web_core::{
     library_record::{LibraryEntry, StorageEstimate},
     library_view::{
         FilterOptions, LibraryQuery, LibrarySort, PAGE_SIZE, QueryResult, combo_index, combo_items,
-        combo_value, filter_options, row_text, run_query, storage_line,
+        combo_value, filter_options, row_text, run_query_in, search_records, storage_line,
     },
 };
 use slint::{ComponentHandle, Image, ModelRc, SharedString, VecModel};
@@ -49,6 +50,9 @@ use wasm_bindgen_futures::JsFuture;
 struct State {
     /// Every readable entry, as last read from the store.
     entries: Vec<LibraryEntry>,
+    /// What the search reads of each entry, in the same order; made again by [`rebuild`] when
+    /// the entries change, so a keystroke does not map every entry again.
+    records: Vec<SearchRecord>,
     /// Stored records this build could not read (shown in the storage line).
     unreadable: usize,
     /// What the filter combos offer.
@@ -272,7 +276,8 @@ fn rebuild(ctx: &Ctx) {
         if selected_gone {
             state.selected = None;
         }
-        state.result = run_query(&state.entries, &previous);
+        state.records = search_records(&state.entries);
+        state.result = run_query_in(&state.records, &previous);
         state.shown = state.result.indexes.len().min(PAGE_SIZE);
         state.last_query = previous.clone();
         state.options.clone()
@@ -297,7 +302,7 @@ fn query_changed(ctx: &Ctx) {
     let model = ui.global::<LibraryModel>();
     let query = with_state(|state| read_query(&model, &state.options));
     let before = with_state(|state| {
-        state.result = run_query(&state.entries, &query);
+        state.result = run_query_in(&state.records, &query);
         state.shown = state.result.indexes.len().min(PAGE_SIZE);
         std::mem::replace(&mut state.last_query, query.clone())
     });

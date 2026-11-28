@@ -7,8 +7,12 @@
 //! - `P`: Pavilion (`P1`, `P2`, `P3`, ...)
 //! - `G`: Girdle (`G1`, `G2`, ...)
 //! - `C`: Crown (`C1`, `C2`, `C3`, ...)
-//! - `T`: the flat table facet (shown as "Table" in names)
-//! - `Culet`: Flat culet facet (`Culet`)
+//! - `T`: the flat table facet, a tier at `+0.0` degrees (shown as "Table" in names); a
+//!   second one is `T2`, so no two tiers share a code
+//! - `Culet`: the flat culet facet, a tier at `-0.0` degrees (`Culet`; a second one is `Culet2`)
+//!
+//! A tier is the table or the culet by its angle alone, as it is for the cutting order; a
+//! facet that is only named "Table" or "Culet" is numbered like the others of its block.
 //!
 //! # Numbered in cutting order
 //!
@@ -23,6 +27,7 @@
 use super::{
     ConcaveTier, ConstraintTier, Design, TierRef,
     cutting_order::{flat_cutting_order, meet_inputs},
+    is_horizontal_angle,
 };
 use pleochroma::geometry::meet_solver::{Block, classify_blocks};
 
@@ -77,46 +82,6 @@ pub fn is_legacy_123_abc(name: &str) -> bool {
             .is_some_and(|c| c.is_ascii_alphabetic())
 }
 
-/// Converts a single legacy facet or tier name to its canonical PF-P-G-C label.
-///
-/// If `name` already follows modern conventions (or is descriptive), it is returned
-/// unchanged (or normalized). The table becomes `T`, like the code
-/// [`compute_tier_labels`] gives it.
-#[must_use]
-pub fn convert_legacy_facet_name(name: &str, block: Block, ordinal_in_block: usize) -> String {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return match block {
-            Block::Crown => format!("C{ordinal_in_block}"),
-            Block::Pavilion => format!("P{ordinal_in_block}"),
-            Block::Girdle => format!("G{ordinal_in_block}"),
-        };
-    }
-    if trimmed.eq_ignore_ascii_case("t") || trimmed.eq_ignore_ascii_case("table") {
-        return "T".to_string();
-    }
-    if trimmed.eq_ignore_ascii_case("culet") {
-        return "Culet".to_string();
-    }
-    if trimmed.eq_ignore_ascii_case("g") || trimmed.eq_ignore_ascii_case("girdle") {
-        return format!("G{ordinal_in_block}");
-    }
-    // Digits on pavilion side: "1" -> "P1"
-    if block == Block::Pavilion && trimmed.chars().all(|c| c.is_ascii_digit()) {
-        return format!("P{trimmed}");
-    }
-    // Single letter on crown side: "A" -> "C1", "B" -> "C2"
-    if block == Block::Crown
-        && trimmed.len() == 1
-        && let Some(first) = trimmed.chars().next()
-        && first.is_ascii_alphabetic()
-    {
-        let letter_idx = (first.to_ascii_uppercase() as u8).saturating_sub(b'A') + 1;
-        return format!("C{letter_idx}");
-    }
-    trimmed.to_string()
-}
-
 /// Whether `name` indicates a pavilion-side facet (e.g. starts with "PF", "P", or "pavilion").
 #[must_use]
 pub fn name_indicates_pavilion(name: &str) -> bool {
@@ -138,47 +103,66 @@ struct LetterCounts {
     p: usize,
     g: usize,
     c: usize,
+    table: usize,
+    culet: usize,
+}
+
+/// Whether `name` starts with `code` (ASCII case-insensitively) and goes on with something
+/// that is not a letter or a digit, so it already shows the code: `P1 Main` and `P1-Main`
+/// do for the code `P1`, `P10` does not.
+fn names_the_code(name: &str, code: &str) -> bool {
+    name.len() > code.len()
+        && name.is_char_boundary(code.len())
+        && name[..code.len()].eq_ignore_ascii_case(code)
+        && !name[code.len()..].starts_with(char::is_alphanumeric)
 }
 
 /// What a tier is shown as next to its `code`: the code alone when the tier is unnamed, has
 /// an old-style name or is named like its code, the name when it already starts with the
-/// code, else `"<code> (<name>)"`.
+/// code ([`names_the_code`]), else `"<code> (<name>)"`.
 fn display_name_for(code: &str, name: &str) -> String {
     if name.is_empty() || is_legacy_123_abc(name) || name.eq_ignore_ascii_case(code) {
         code.to_string()
-    } else if name
-        .to_ascii_uppercase()
-        .starts_with(&code.to_ascii_uppercase())
-    {
+    } else if names_the_code(name, code) {
         name.to_string()
     } else {
         format!("{code} ({name})")
     }
 }
 
+/// The label of the table or culet that is the `ordinal`th of its kind (counted from 1): the
+/// first has `code` and `display` as they are, a later one has its number after both, so no
+/// two tiers share a code (`T`, `T2`; `Culet`, `Culet2`).
+fn flat_end_label(code: &str, display: &str, ordinal: usize) -> TierLabelInfo {
+    if ordinal <= 1 {
+        TierLabelInfo {
+            code: code.to_string(),
+            display_name: display.to_string(),
+        }
+    } else {
+        TierLabelInfo {
+            code: format!("{code}{ordinal}"),
+            display_name: format!("{display} {ordinal}"),
+        }
+    }
+}
+
 /// The label of one flat tier of block `block`, advancing `counts` for its letter.
+///
+/// A tier is the table or the culet by its angle alone, the way the cutting order reads it
+/// ([`super::cutting_order::flat_cutting_sections`]): a horizontal tier ([`is_horizontal_angle`])
+/// is the table at `+0.0` and the culet at `-0.0`. A tier that is merely named `table` or
+/// `culet` is numbered like any other facet of its block.
 fn label_of(tier: &ConstraintTier, block: Block, counts: &mut LetterCounts) -> TierLabelInfo {
     let name_trimmed = tier.name.trim();
 
-    let is_table =
-        (tier.angle_deg == 0.0 && !tier.angle_deg.is_sign_negative() && block == Block::Crown)
-            || name_trimmed.eq_ignore_ascii_case("table")
-            || name_trimmed.eq_ignore_ascii_case("t");
-
-    let is_culet = (tier.angle_deg == 0.0 && tier.angle_deg.is_sign_negative())
-        || name_trimmed.eq_ignore_ascii_case("culet");
-
-    if is_table {
-        return TierLabelInfo {
-            code: "T".to_string(),
-            display_name: "Table".to_string(),
-        };
-    }
-
-    if is_culet {
-        return TierLabelInfo {
-            code: "Culet".to_string(),
-            display_name: "Culet".to_string(),
+    if is_horizontal_angle(tier.angle_deg) {
+        return if tier.angle_deg.is_sign_negative() {
+            counts.culet += 1;
+            flat_end_label("Culet", "Culet", counts.culet)
+        } else {
+            counts.table += 1;
+            flat_end_label("T", "Table", counts.table)
         };
     }
 

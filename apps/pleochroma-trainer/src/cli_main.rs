@@ -38,7 +38,9 @@ use std::{
 use cli_args::{CliArgs, HELP, Parsed, parse_args};
 use cli_console::Console;
 use dataset::{DEFAULT_SPLIT_SEED, DatasetSplit, load_db_designs_from};
-use pleochroma_update::{NO_UPDATE_CHECK_ENV, cli_notice, take_update_check};
+use pleochroma_update::{
+    NO_UPDATE_CHECK_ENV, default_state_path, start_cli_check, take_update_check,
+};
 use runner::{EvalFidelity, EvalPasses, SKIPPED_PREFIX, TrainingRunner, evaluation_threads};
 use stats::{EvaluationSnapshot, describe_drops, rfc3339_utc_now, save_evaluations};
 
@@ -52,21 +54,33 @@ fn main() -> ExitCode {
     if args.first().is_some_and(|arg| arg == "--pgo") {
         return pgo_workload::main(&args[1..]);
     }
-    // The new-version check is the very first output: one `info:` line when a newer release
-    // exists, nothing when up to date, switched off or on any failure.
+    // The new-version check runs off the main thread (once a day, the notice otherwise comes from
+    // the remembered record); its `info:` line is printed at exit, only when an answer is known
+    // without waiting: nothing when up to date, switched off or on any failure.
     let skip = std::env::var_os(NO_UPDATE_CHECK_ENV);
-    if take_update_check(&mut args, skip.as_deref())
-        && let Some(line) = cli_notice("pleochroma-trainer-cli", env!("CARGO_PKG_VERSION"))
-    {
-        println!("info: {line}");
+    let check = take_update_check(&mut args, skip.as_deref()).then(|| {
+        start_cli_check(
+            "pleochroma-trainer-cli",
+            env!("CARGO_PKG_VERSION"),
+            default_state_path().as_deref(),
+        )
+    });
+    let code = run_cli(&args);
+    if let Some(line) = check.and_then(pleochroma_update::CliCheck::finish) {
+        eprintln!("info: {line}");
     }
-    match parse_args(&args) {
+    code
+}
+
+/// Parses `args` and runs the command; the exit status of the process.
+fn run_cli(args: &[String]) -> ExitCode {
+    match parse_args(args) {
         Ok(Parsed::Help) => {
             print!("{HELP}");
             ExitCode::SUCCESS
         }
         Ok(Parsed::Run(parsed)) => match with_heartbeat("recovery checkpoint verification", || {
-            cli_resume::prepare(*parsed, &args)
+            cli_resume::prepare(*parsed, args)
         })
         .and_then(|(args, mut recovery)| cli_run::run(&args, &mut recovery))
         {

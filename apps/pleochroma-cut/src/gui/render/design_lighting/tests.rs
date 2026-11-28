@@ -642,7 +642,7 @@ fn a_map_chosen_by_hand_while_the_lookup_waits_is_not_replaced_by_the_saved_map(
         "nothing chosen yet: the saved lighting's map may be used"
     );
 
-    // The cutter loads small.hdr through the Parameters panel meanwhile.
+    // The cutter loads small.hdr through the Lighting tab meanwhile.
     env_map_chosen();
     assert!(map_chosen_since_open());
     assert!(

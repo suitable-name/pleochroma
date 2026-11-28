@@ -8,6 +8,7 @@ use pleochroma::{
             TrayMirror,
             tray_shadow::{TrayShadowKey, TrayShadowMap},
         },
+        surface::merged_facet_finishes,
     },
     renderer::{
         frame_scene::FrameScene,
@@ -92,7 +93,13 @@ fn prepared(scene: &SceneState, tray: TrayRef<'_>) -> Option<Arc<Prepared>> {
         let camera = Camera::new(scene.yaw, scene.pitch, scene.distance, DEFAULT_FOV_DEG)
             .with_roll(scene.camera_roll)
             .with_pan(scene.camera_pan);
-        let finishes = super::resolve_facet_finishes(scene);
+        // A ground surface word is a frosted facet for this engine too, as for the path tracer
+        // (`render_core::live`).
+        let finishes = merged_facet_finishes(
+            &super::resolve_facet_finishes(scene),
+            &scene.effects.surfaces(),
+        )
+        .into_owned();
         let hdr = crate::assets::resolved_hdr_map(scene);
         let environment = crate::assets::environment_for(scene, hdr.as_deref(), tray);
         let prep = WhittedPrep::new(

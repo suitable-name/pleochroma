@@ -170,6 +170,17 @@ fn the_summary_and_the_orientation_line_say_how_the_axis_runs() {
     assert_eq!(orientation_line(&state), None);
 }
 
+/// The sentence names the axis of a biaxial stone as the gamma direction, not as its c axis.
+#[test]
+fn the_orientation_line_of_a_biaxial_stone_names_the_gamma_direction() {
+    let mut state = state_with("Tanzanite");
+    apply_axis_preset(&mut state, 0).expect("applies");
+    let line = orientation_line(&state).expect("an axis is set");
+    assert!(line.contains("gamma direction"), "{line}");
+    assert!(!line.contains("c-axis"), "{line}");
+    assert_eq!(stone_view(&state).axis_summary, line);
+}
+
 /// A custom material that stores a default orientation: it shows as the material's own axis, and
 /// the design's setting still wins over it.
 #[test]

@@ -94,14 +94,15 @@ fn the_palette_step_is_not_met_by_either_half_alone() {
 }
 
 #[test]
-fn the_keyboard_lesson_switches_the_view_the_tab_and_opens_the_list() {
+fn the_keyboard_lesson_switches_the_view_folds_the_panel_and_opens_the_list() {
     walk(
         "app-keyboard-shortcuts",
         vec![
             read(),
             act(|sim| sim.show(3)),
             act(|sim| sim.show(0)),
-            event(events::LIVE_RENDER_OPENED),
+            // Ctrl+E folds the side panel: nothing on screen reports it, so Next ends the step.
+            read(),
             event(events::SHORTCUTS_OPENED),
             read(),
         ],

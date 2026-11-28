@@ -4,7 +4,8 @@ use super::*;
 use crate::EditorSession;
 use pleochroma::geometry::meet_solver::MeetConstraint;
 use pleochroma_cut_core::{
-    CANONICAL_LIGHTING_PRESET, ConstraintTier, PreformSpec, ScheduleMeta, ToneGoal,
+    CANONICAL_LIGHTING_PRESET, ConstraintTier, LookGuard, PreformSpec, ScheduleMeta, ToneGoal,
+    meet_preservation::PreservationPolicy,
 };
 
 fn tier(name: &str, angle_deg: f64, constraint: MeetConstraint) -> ConstraintTier {
@@ -56,6 +57,7 @@ fn form<'a>() -> RunForm<'a> {
         tone: 0.0,
         vary_anchored: false,
         keep_girdle: true,
+        keep_look: false,
         budget_text: "200",
         starts: 1,
         seed_text: "0",
@@ -246,6 +248,57 @@ fn the_plan_carries_the_what_may_change_switches() {
     .expect("builds");
     assert!(!run.options.vary_anchored);
     assert_eq!(run.options.min_girdle_fraction, None);
+}
+
+#[test]
+fn keep_look_maps_to_the_keep_look_options() {
+    let design = imported();
+    let on = plan(
+        &design,
+        &RunForm {
+            keep_look: true,
+            ..form()
+        },
+    )
+    .expect("builds");
+    assert_eq!(
+        on.options.preservation_policy,
+        PreservationPolicy::KEEP_LOOK
+    );
+    assert_eq!(on.options.look_guard, Some(LookGuard::DEFAULT));
+    assert_eq!(
+        on.options.row_search, None,
+        "the tab never asks for the row search"
+    );
+    assert!(!on.options.look_badges);
+
+    let off = plan(&design, &form()).expect("builds");
+    assert_eq!(
+        off.options.preservation_policy,
+        PreservationPolicy::OPTIMIZE
+    );
+    assert_eq!(off.options.look_guard, None);
+    assert_eq!(off.options.row_search, None);
+    assert!(off.options.look_badges);
+}
+
+#[test]
+fn the_free_plan_is_todays_plan_plus_badges() {
+    let design = adopted();
+    let run = plan(&design, &form()).expect("builds");
+    let expected = OptimizeOptions {
+        vary_anchored: false,
+        anchor_hinges: BTreeMap::new(),
+        angle_bounds: range_bounds(&design, false, &[]).expect("default ranges"),
+        min_girdle_fraction: Some(DEFAULT_GIRDLE_FRACTION),
+        min_girdle_thinnest_fraction: None,
+        keep_candidates: DEFAULT_CANDIDATES,
+        candidate_separation_deg: Some(0.5),
+        shape_target: None,
+        look_badges: true,
+        ..OptimizeOptions::default()
+    };
+    assert_eq!(run.options, expected);
 }
 
 #[test]

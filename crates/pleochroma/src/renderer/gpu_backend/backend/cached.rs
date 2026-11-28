@@ -171,7 +171,7 @@ impl GpuBackend {
 
         let started = Instant::now();
         let built_before = cache.frame().built_tiles();
-        let result = cache.with_prefetch(last_live, || {
+        let result = cache.with_prefetch(last_live, cancel, || {
             self.run_cached_pass(mutex, &request, live, cache, last_live)
         });
         let sums = match result {
@@ -206,11 +206,17 @@ impl GpuBackend {
 
     /// The largest slab, in bytes, this device can bind: the figure to build a
     /// [`GpuPathCache`] with (`with_slab_budget_bytes`). `None` without a usable GPU.
+    ///
+    /// Never waits for a render: while the renderer is busy the figure is the one last read from
+    /// it.
     #[must_use]
     pub fn path_cache_slab_limit(&self) -> Option<u64> {
         let mutex = self.renderer.as_ref()?;
-        let renderer = self.lock_renderer(mutex)?;
-        Some(renderer.storage_binding_limit())
+        if let Some(renderer) = self.peek_renderer(mutex) {
+            self.slab_limit
+                .store(renderer.storage_binding_limit(), Ordering::Relaxed);
+        }
+        Some(self.slab_limit.load(Ordering::Relaxed)).filter(|&limit| limit > 0)
     }
 
     /// The whole pass into private sums: every slab with cached pixels, then the live pixels the
@@ -231,9 +237,22 @@ impl GpuBackend {
         let mut rest_pixels: Vec<u32> = Vec::new();
         let mut slabs = Vec::new();
         let mut index = 0_usize;
-        let mut current = next_slab(cache, live, last_live, &mut index, &mut rest_pixels);
+        let cancel = request.cancel;
+        let mut current = next_slab(
+            cache,
+            (live, last_live),
+            cancel,
+            &mut index,
+            &mut rest_pixels,
+        )?;
         while let Some(host) = current {
-            let ahead = next_slab(cache, live, last_live, &mut index, &mut rest_pixels);
+            let ahead = next_slab(
+                cache,
+                (live, last_live),
+                cancel,
+                &mut index,
+                &mut rest_pixels,
+            )?;
             let sums = self.run_slab(mutex, request, cache, (&host, ahead.as_ref()), geometry)?;
             slabs.push(sums);
             current = ahead;
@@ -386,24 +405,41 @@ impl GpuBackend {
     }
 }
 
-/// The next slab at or after `*index` that has cached live pixels, with `*index` moved past it.
-/// The live pixels of the slabs on the way that the cache does not cover go to `rest`.
+/// The next slab at or after `*index` that has cached live pixels, with `*index` moved past it,
+/// or `None` when the live tiles end first. The live pixels of the slabs on the way that the
+/// cache does not cover go to `rest`.
+///
+/// `Err` ends the pass: [`GpuAccumulate::Cancelled`] when `cancel` is set before a slab is
+/// built, [`GpuAccumulate::Declined`] when a slab of the plan cannot be prepared (its pixels
+/// would get no samples).
 fn next_slab<'f>(
     cache: &GpuPathCache<'f, '_, '_>,
-    live: &LiveTiles,
-    last_live: u32,
+    (live, last_live): (&LiveTiles, u32),
+    cancel: Option<&AtomicBool>,
     index: &mut usize,
     rest: &mut Vec<u32>,
-) -> Option<HostSlab<'f>> {
+) -> Result<Option<HostSlab<'f>>, GpuAccumulate> {
     loop {
-        if cache.slab(*index)?.first_tile > last_live {
-            return None;
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(GpuAccumulate::Cancelled);
         }
-        let mut host = cache.prepare_slab(*index, live)?;
+        let Some(span) = cache.slab(*index) else {
+            return Ok(None);
+        };
+        if span.first_tile > last_live {
+            return Ok(None);
+        }
+        let Some(mut host) = cache.prepare_slab(*index, live) else {
+            tracing::debug!(
+                slab = *index,
+                "GPU declined this cached pass: a slab could not be prepared"
+            );
+            return Err(GpuAccumulate::Declined);
+        };
         *index += 1;
         rest.append(&mut host.rest);
         if !host.pixels.is_empty() {
-            return Some(host);
+            return Ok(Some(host));
         }
     }
 }

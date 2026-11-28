@@ -20,8 +20,37 @@ export struct PhysicsRow {
     // The data behind this item is an estimate / unknown (an "estimated data" note per item).
     estimated: bool,
     confidence: string,
+    // The tier word of a growth-chemistry chromophore: "Measured", "Estimated" or "From a
+    // grower's description"; empty for the older confidence values.
+    tier: string,
     // The Sources popover text: confidence, band sources, skipped bands.
     sources: string,
+}
+
+// One element column of the Fermi energy chart: the element and its main species with the
+// share ("Ni3+ 92 %").
+export struct PhysicsFermiColumn {
+    element: string,
+    caption: string,
+    // A level of this element is only an estimate.
+    estimated: bool,
+}
+
+// One transition level of the Fermi energy chart: its column, the energy in eV above the
+// valence band and the two species it lies between ("Ni3+/Ni2+").
+export struct PhysicsFermiLevel {
+    column: int,
+    ev: float,
+    label: string,
+    estimated: bool,
+}
+
+// One finding of the crystal check: the sentence, the source on hover and how bad it is
+// (0 passes, 1 at risk, 2 fails).
+export struct PhysicsCheckReason {
+    text: string,
+    source: string,
+    verdict: int,
 }
 
 // One entry of the "+ Add" list: an offered item that is not in the recipe yet. Impossible
@@ -88,6 +117,36 @@ export global PhysicscolorModel {
     // Reference path in mm, labelled "equivalent path"; defaults to 1.5 x the design's girdle.
     in-out property <float> reference_path_mm: 5.0;
     in property <string> path_hint: "";
+
+    // ---- growth chemistry (a host with a Fermi model: corundum) ----
+    // The host has the model; the section is shown.
+    in property <bool> growth_available: false;
+    // The recipe uses growth chemistry ("Use Growth Chemistry"); two-way bound to the switch.
+    in-out property <bool> growth_on: false;
+    // 0 Melt, 1 Flux.
+    in property <int> growth_index: 0;
+    // 0 Reducing, 1 Neutral, 2 Oxidizing, 3 Strongly Oxidizing.
+    in property <int> atmosphere_index: 1;
+    // The Fermi level is fixed by the user (false: it follows from the dopants).
+    in property <bool> fermi_fixed: false;
+    // The Fermi level in use, eV above the valence band; two-way bound to the slider.
+    in-out property <float> fermi_level_ev: 0.0;
+    // The host's band gap in eV: the chart's height and the slider's end.
+    in property <float> band_gap_ev: 9.31;
+    // "Fermi level 3.12 eV (the dopants alone: 3.80 eV)" and the co-dopant amount that reaches
+    // a fixed level ("Add Mg 45.2 ppm to reach it").
+    in property <string> fermi_readout: "";
+    in property <string> fermi_reach: "";
+    in property <[PhysicsFermiColumn]> fermi_columns: [];
+    in property <[PhysicsFermiLevel]> fermi_levels: [];
+    in property <bool> fermi_has_estimated: false;
+    // The crystal check: 0 passes, 1 at risk, 2 fails.
+    in property <int> check_verdict: 0;
+    in property <string> check_text: "";
+    in property <[PhysicsCheckReason]> check_reasons: [];
+    // "Total 120 ppma" of all items, and its log slider position 0..1.
+    in property <string> total_text: "";
+    in property <float> total_slider: 0.0;
 
     // ---- swatches (D65 and 3200 K; unpolarised, o-ray, e-ray, beta-ray) ----
     in property <color> d65_unpol: #ffffff;
@@ -176,6 +235,19 @@ export global PhysicscolorModel {
     callback treatment_toggled(string, bool);
     callback path_changed(float);
     callback path_released();
+    // Growth chemistry on or off (one undo step).
+    callback growth_chemistry_toggled(bool);
+    // Melt (0) or Flux (1); one undo step.
+    callback growth_chosen(int);
+    // Reducing (0), Neutral (1), Oxidizing (2) or Strongly Oxidizing (3); one undo step.
+    callback atmosphere_chosen(int);
+    // From the Dopants (false) or Fixed Fermi Level (true); one undo step.
+    callback fermi_mode_chosen(bool);
+    // A drag step of the fixed Fermi level (eV); its release is `amount_released`.
+    callback fermi_level_changed(float);
+    // A drag step of the total amount (log slider position 0..1); its release is
+    // `amount_released`.
+    callback total_changed(float);
     // Solve for this picked color (sRGB) on the worker; the latest request wins.
     callback pick_solve(color);
     // The fantasy picker's result: fits the three legacy bands on a thread; the preset to select

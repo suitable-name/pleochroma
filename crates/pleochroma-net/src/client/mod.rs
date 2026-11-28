@@ -13,13 +13,12 @@
 //! - [`accumulate`]: [`accumulate::Accumulator`], the epoch-gated radiance sum -- FRAME
 //!   deltas sum into it, PREVIEW snapshots replace a display-only slot (never summed),
 //!   and anything whose `request_id` doesn't match the current epoch is dropped.
-//! - [`session`]: wires a `RenderRequest` write and the reply stream together --
-//!   [`session::send_render_request`]/[`session::send_cancel`] for the write side,
-//!   [`session::run_client_session`] to drive an [`accumulate::Accumulator`] for as
-//!   long as the connection stays open. Also carries
-//!   [`session::send_tilt_curves_request`]/[`session::recv_tilt_curves_response`],
-//!   deliberately NOT routed through [`session::run_client_session`]/[`Accumulator`]
-//!   since `TILT_CURVES` is a single request/response family, not a stream.
+//! - [`session`]: the request writes ([`session::send_render_request_for_peer`],
+//!   [`session::send_cancel`], ...), whose replies the caller reads itself with
+//!   [`crate::messages::read_stream_event`] and applies to an [`accumulate::Accumulator`].
+//!   Also carries [`session::send_tilt_curves_request`]/
+//!   [`session::recv_tilt_curves_response`], which are a single request/response family, not
+//!   a stream.
 
 pub mod accumulate;
 pub mod handshake;
@@ -27,22 +26,24 @@ pub mod handshake;
 pub mod session;
 
 pub use accumulate::{Accumulator, ApplyOutcome, PictureSnapshot, PreviewSnapshot};
-pub use handshake::{ConnectionInfo, handshake_with_hello, test_connection};
-pub use session::{SessionUpdate, run_client_session, send_cancel, send_library_request};
+pub use handshake::{ConnectionInfo, handshake_with_hello, test_connection, verify_render_peer};
 #[cfg(feature = "render")]
 pub use session::{
-    recv_tilt_curves_response, send_asset, send_contribution, send_contribution_with_link,
-    send_final_image_request, send_ping, send_render_request, send_tilt_curves_request,
+    recv_ri_range_response, recv_tilt_curves_response, send_asset, send_asset_with_hash,
+    send_contribution, send_contribution_with_link, send_final_image_request_for_peer, send_ping,
+    send_render_request_for_peer, send_ri_range_request, send_tilt_curves_request,
 };
+pub use session::{send_cancel, send_library_request};
 
 use crate::messages::{ErrorMsg, NetError};
 
 /// Everything that can go wrong on the client side of a `pleochroma-net` connection, from
 /// the initial `HELLO`/`WELCOME` handshake through the render stream itself.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ClientError {
-    /// A transport-level failure: a malformed frame, or an I/O error other than a
-    /// clean EOF (handled separately, see [`session::run_client_session`]).
+    /// A transport-level failure: a malformed frame, or an I/O error, an end of the stream
+    /// included.
     Net(NetError),
     /// The worker itself refused to pair, replying `ERROR` instead of `WELCOME`.
     /// Carries the worker's own `ErrorMsg` verbatim.
@@ -53,10 +54,14 @@ pub enum ClientError {
     Incompatible(crate::handshake::Incompatible),
     /// The reply to `HELLO` decoded as neither `WELCOME` nor `ERROR`.
     MalformedHandshakeReply,
-    /// A `FRAME`/`PREVIEW` payload failed to decode -- wrong length (a worker/viewer
-    /// dimension mismatch), misaligned bytes, or a compressed payload that failed the
-    /// bounded-decode checks of `crate::radiance::payload`.
+    /// A stream event was refused by the [`accumulate::Accumulator`]: a `FRAME` or `PREVIEW`
+    /// payload that failed to decode (wrong length, a compressed payload that failed the
+    /// bounded-decode checks of `crate::radiance::payload`), a frame or preview that breaks the
+    /// accumulator's range, size or order rules, or a raw display picture of the wrong length.
     Radiance(crate::radiance::RadianceError),
+    /// The request's scene carries color zones, but the peer's `WELCOME` did not advertise the
+    /// zoning capability: a peer without it cannot decode the zones, so nothing was sent.
+    PeerLacksZoning,
 }
 
 impl std::fmt::Display for ClientError {
@@ -68,7 +73,11 @@ impl std::fmt::Display for ClientError {
             Self::MalformedHandshakeReply => {
                 write!(f, "handshake reply decoded as neither WELCOME nor ERROR")
             }
-            Self::Radiance(e) => write!(f, "malformed radiance payload: {e}"),
+            Self::Radiance(e) => write!(f, "refused stream event: {e}"),
+            Self::PeerLacksZoning => write!(
+                f,
+                "this scene has color zones, which the peer cannot render (no zoning capability)"
+            ),
         }
     }
 }

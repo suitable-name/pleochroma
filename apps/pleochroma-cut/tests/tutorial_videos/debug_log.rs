@@ -123,7 +123,7 @@ pub fn start(cfg: &Config, id: &str, ui: Option<&MainWindow>) -> Result<(), Stri
     let sink = Sink {
         dir,
         words: cfg.private_words.clone(),
-        ui: ui.map(ComponentHandle::as_weak).unwrap_or_default(),
+        ui: ui.map_or_default(ComponentHandle::as_weak),
         started: Instant::now(),
         header,
         done: Vec::new(),
@@ -561,8 +561,7 @@ pub fn finish(ui: Option<&MainWindow>, cfg: &Config, id: &str, outcome: &Result<
                 .iter()
                 .rev()
                 .find(|record| record.error.is_some())
-                .map(marks_of)
-                .unwrap_or_default();
+                .map_or_default(marks_of);
             match failure_capture::capture_windows(ui, cfg) {
                 Ok(shots) => {
                     for (window, shot) in shots {
@@ -645,8 +644,7 @@ pub fn target(spot: &Spot) {
             .handle
             .as_ref()
             .and_then(crate::support::ElementHandle::accessible_label)
-            .map(|label| label.to_string())
-            .unwrap_or_default();
+            .map_or_default(|label| label.to_string());
         sink.hint = Some(format!(
             "{} at [{:.0}, {:.0}, {:.0} x {:.0}]",
             sink.mask(&format!("{label:?}")),

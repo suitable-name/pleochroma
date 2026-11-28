@@ -18,11 +18,14 @@ use crate::{
 };
 use pleochroma::geometry::meet_solver::MeetConstraint;
 
+mod error;
 mod frosting_label;
 mod meet_pick_label;
 mod relation_labels;
 mod retarget_labels;
 mod surface_label;
+
+pub use error::{EditError, EditRefusal};
 
 /// One reversible change to a [`crate::design::Design`].
 ///
@@ -120,7 +123,9 @@ pub enum Edit {
     /// at `index`.
     ///
     /// The offset is keyed by position on `Design` (see
-    /// [`crate::design::Design::cheater_offsets_deg`]), so it replaces one entry in place.
+    /// [`crate::design::Design::cheater_offsets_deg`]), so it replaces one entry in place. It
+    /// turns the index positions the solver reads, so it can move the mast of any tier that
+    /// is not an anchor: [`crate::resolve::resolve_after_edit`] solves the whole design again.
     SetCheaterOffset {
         index: usize,
         offset_deg: Option<f64>,
@@ -187,6 +192,19 @@ pub enum Edit {
     /// id, so the undo of [`Edit::RemoveTier`] needs this step. It sets [`Design::tier_ids`]
     /// at `index` to `id`; its inverse is the same variant holding the previous id.
     RestoreTierId { index: usize, id: TierId },
+    /// Inserts `tier` at position `index` under the given `id`; the design's id counter is not
+    /// touched.
+    ///
+    /// Never constructed by a caller directly: the undo of [`Edit::RemoveTier`] is this edit, so
+    /// a restored tier comes back as the very tier it was, and undoing and redoing a removal
+    /// again and again neither allocates ids nor grows the recorded step. Otherwise it is
+    /// [`Edit::AddTier`]: the position-keyed maps are renumbered, and the inverse is
+    /// [`Edit::RemoveTier`].
+    InsertTier {
+        index: usize,
+        tier: ConstraintTier,
+        id: TierId,
+    },
     /// Replaces the index-gear tooth count, symmetry order and mirror flag.
     ///
     /// A tier's own `indices`/`detached` stay numerically unchanged; [`Edit::RemapIndices`]
@@ -211,6 +229,10 @@ pub enum Edit {
     /// reverse remap on undo, applying this records every tier's REAL previous
     /// `indices`/`detached` and returns [`Edit::RestoreIndices`] as the exact
     /// inverse.
+    ///
+    /// The design's own gear is the truth: [`Design::apply_edit`] refuses a `from_gear` whose
+    /// magnitude differs from the design's gear ([`EditRefusal::RemapMismatch`]) and a `to_gear`
+    /// of zero ([`EditRefusal::InvalidGear`]).
     RemapIndices {
         from_gear: i32,
         to_gear: i32,
@@ -236,9 +258,9 @@ pub enum Edit {
     /// mutation, when the tier fails [`ConcaveTier::validate`] or reuses a flat
     /// tier's name. Inverse: [`Edit::RemoveConcaveTier`].
     AddConcaveTier { index: usize, tier: ConcaveTier },
-    /// Removes the concave tier at `index`. Inverse: an [`Edit::Batch`] of
-    /// [`Edit::AddConcaveTier`] and [`Edit::RestoreConcaveTierId`], so the same
-    /// [`TierId`] comes back (see [`Edit::RestoreTierId`] for why).
+    /// Removes the concave tier at `index`. Inverse: an [`Edit::Batch`] of one
+    /// [`Edit::InsertConcaveTier`], so the same [`TierId`] comes back (see
+    /// [`Edit::RestoreTierId`] for why ids are kept).
     RemoveConcaveTier { index: usize },
     /// Replaces the concave tier at `index` wholesale, validated like
     /// [`Edit::AddConcaveTier`]. Inverse: the same variant holding the previous
@@ -251,6 +273,13 @@ pub enum Edit {
     /// Never constructed by a caller directly -- the concave twin of
     /// [`Edit::RestoreTierId`], needed because that one writes `tier_ids`.
     RestoreConcaveTierId { index: usize, id: TierId },
+    /// Never constructed by a caller directly -- the concave twin of [`Edit::InsertTier`]:
+    /// inserts a concave tier at `index` holding `id`. Inverse: [`Edit::RemoveConcaveTier`].
+    InsertConcaveTier {
+        index: usize,
+        tier: ConcaveTier,
+        id: TierId,
+    },
     /// Never constructed by a caller directly -- the concave half of the inverse
     /// [`Edit::RemapIndices`] produces. Restores each named concave tier's
     /// `indices` verbatim, as `(index, indices)`.
@@ -279,8 +308,8 @@ pub enum Edit {
 
 impl Edit {
     /// A short, cutter-facing summary of what this [`Edit`] does -- e.g. "Set P1 angle
-    /// to 41.0 degrees", "Remap gear 96 to 80", "Remove tier C1", "Optimize 12
-    /// tiers" -- rather than a debug dump of the variant's fields. What the editor
+    /// to 41.0 degrees", "Remap gear 96 to 80", "Remove tier C1", "Change angles of
+    /// 12 tiers" -- rather than a debug dump of the variant's fields. What the editor
     /// feeds [`super::History::peek_undo`]/[`super::History::peek_redo`] through to
     /// label the undo/redo hover hints and Edit menu items, so a cutter can tell what
     /// Ctrl+Z/Ctrl+Y will actually do before pressing it.
@@ -293,9 +322,15 @@ impl Edit {
     /// comments). A stale/out-of-range index (defensive only -- every real caller
     /// satisfies that promise) falls back to `"tier {index + 1}"`.
     #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one match over every kind of edit; a split would only scatter the arms"
+    )]
     pub fn describe(&self, design: &Design) -> String {
         match self {
-            Self::AddTier { tier, .. } => format!("Add tier {}", tier_display_name(&tier.name)),
+            Self::AddTier { tier, .. } | Self::InsertTier { tier, .. } => {
+                format!("Add tier {}", tier_display_name(&tier.name))
+            }
             Self::RemoveTier { index } => format!("Remove tier {}", tier_label_at(design, *index)),
             Self::MoveTier { from, to } => describe_move_tier(*from, *to, design),
             Self::ModifyTier { index, .. } => {
@@ -374,7 +409,7 @@ impl Edit {
                 format!("Restore index positions for {} tier(s)", tiers.len())
             }
             Self::RetargetAngles { changes } => describe_retarget_angles(changes, design),
-            Self::AddConcaveTier { tier, .. } => {
+            Self::AddConcaveTier { tier, .. } | Self::InsertConcaveTier { tier, .. } => {
                 format!("Add concave tier {}", tier_display_name(&tier.name))
             }
             Self::RemoveConcaveTier { index } => {
@@ -513,8 +548,9 @@ fn describe_set_material(material: &MaterialSelection, design: &Design) -> Strin
 
 /// [`Edit::describe`]'s [`Edit::RetargetAngles`] arm: a single-tier retarget names
 /// that tier and its new angle (the "Set P1 angle to 41.0 degrees" example); several
-/// at once is always an Optimize/batch result in practice, so it reads as "Optimize N
-/// tiers" instead of an unreadable per-tier list.
+/// at once (a multi-tier nudge, an Optimize result) reads as "Change angles of N tiers"
+/// instead of an unreadable per-tier list. An Optimize step passes its own words
+/// ([`super::History::apply_labeled`]).
 ///
 /// The angle is a magnitude: a pavilion tier stored at -41 reads `41.0`, because the side
 /// of the girdle is the tier's, never a sign a person has to read.
@@ -528,7 +564,7 @@ fn describe_retarget_angles(changes: &[(usize, f64, f64)], design: &Design) -> S
                 new_deg.abs()
             )
         }
-        many => format!("Optimize {} tiers", many.len()),
+        many => format!("Change angles of {} tiers", many.len()),
     }
 }
 
@@ -568,10 +604,39 @@ fn describe_batch(edits: &[Edit], design: &Design) -> String {
             )
         })
         .collect();
+    // A removed tier's undo: its `AddTier` and the per-tier settings it carries back. It reads
+    // as the one thing the cutter did, "Add tier X".
+    let mut adds = visible.iter().filter_map(|edit| match edit {
+        Edit::AddTier { index, .. } | Edit::InsertTier { index, .. } => Some((*edit, *index)),
+        _ => None,
+    });
+    if let (Some((add, index)), None) = (adds.next(), adds.next())
+        && visible.iter().all(|edit| {
+            matches!(edit, Edit::AddTier { .. } | Edit::InsertTier { .. })
+                || sets_one_tier_detail(edit, index)
+        })
+    {
+        return add.describe(design);
+    }
     match visible.as_slice() {
         [] => "No-op".to_string(),
         [only] => only.describe(design),
         many => format!("{} combined edits", many.len()),
+    }
+}
+
+/// Whether `edit` is a per-tier setting (cheater offset, note, target, relation, frosting,
+/// surface or picked corner) of the tier at `tier_index`.
+const fn sets_one_tier_detail(edit: &Edit, tier_index: usize) -> bool {
+    match edit {
+        Edit::SetCheaterOffset { index, .. }
+        | Edit::SetTierNote { index, .. }
+        | Edit::SetTierTarget { index, .. }
+        | Edit::SetTierRelation { index, .. }
+        | Edit::SetTierFrosting { index, .. }
+        | Edit::SetTierSurface { index, .. }
+        | Edit::SetTierMeetPick { index, .. } => *index == tier_index,
+        _ => false,
     }
 }
 
@@ -589,31 +654,3 @@ pub enum RemapRounding {
     /// Rounds up (`f64::ceil`).
     Ceil,
 }
-
-/// Why an [`Edit`] could not be applied.
-///
-/// Almost always a position out of range for the design's current tier list.
-/// The one exception: [`Design::apply_edit`]'s own [`Edit::SetSchedule`] arm
-/// also returns this (with `index: 0`) for a zero gear-tooth count or symmetry
-/// order, a schedule-wide validation failure that names no tier at all --
-/// reusing this type's only shape rather than widening this crate's one
-/// edit-error type for that single caller.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EditError {
-    /// Tier position this refers to.
-    pub index: usize,
-    /// Number of tiers the design had when the edit was rejected.
-    pub tier_count: usize,
-}
-
-impl std::fmt::Display for EditError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "tier index {} out of range (schedule has {} tier(s))",
-            self.index, self.tier_count
-        )
-    }
-}
-
-impl std::error::Error for EditError {}

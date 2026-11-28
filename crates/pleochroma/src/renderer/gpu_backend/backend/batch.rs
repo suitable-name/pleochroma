@@ -3,13 +3,13 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{GpuBackend, batch_output::BatchOutput};
+use super::{DECLINE_BATCH_WITH_LIMITS, GpuBackend, batch_output::BatchOutput};
 use crate::{
     geometry::tool::GPU_MAX_TOOL_PRIMITIVES,
     renderer::{
         buffers::GpuSurfaceScene,
         gpu::frame::{TurnRequest, classify_material},
-        gpu_backend::{GpuAccumulate, GpuBatchItem},
+        gpu_backend::{GpuAccumulate, GpuBatchItem, bragg_density_decline},
     },
 };
 
@@ -40,6 +40,8 @@ impl GpuBackend {
         on_done: &mut dyn FnMut(usize, GpuAccumulate),
     ) {
         if self.configured_limits().is_some() {
+            tracing::debug!("GPU declined: a batch is not run on a backend with work limits");
+            self.record_decline(DECLINE_BATCH_WITH_LIMITS);
             for index in 0..items.len() {
                 on_done(index, GpuAccumulate::Declined);
             }
@@ -59,6 +61,21 @@ impl GpuBackend {
             .iter()
             .any(|item| item.tools.len() > GPU_MAX_TOOL_PRIMITIVES)
         {
+            tracing::debug!("GPU declined: a batch picture has too many concave tools");
+            self.record_decline(super::DECLINE_TOO_MANY_TOOLS);
+            for index in 0..count {
+                on_done(index, GpuAccumulate::Declined);
+            }
+            return;
+        }
+        // A picture whose play-of-color structure is too dense for the GPU declines the whole
+        // batch before any dispatch, like a picture over the tool limit.
+        if let Some(reason) = items
+            .iter()
+            .find_map(|item| bragg_density_decline(item.scene.material, item.scene.planes))
+        {
+            tracing::debug!("GPU declined: {reason}");
+            self.record_decline(reason);
             for index in 0..count {
                 on_done(index, GpuAccumulate::Declined);
             }
@@ -68,6 +85,11 @@ impl GpuBackend {
             .then_some(self.renderer.as_ref())
             .flatten();
         let Some(mutex) = usable else {
+            self.record_decline(if self.renderer.is_some() {
+                super::DECLINE_DEVICE_LOST
+            } else {
+                super::DECLINE_NO_ADAPTER
+            });
             for index in 0..count {
                 on_done(index, GpuAccumulate::Declined);
             }

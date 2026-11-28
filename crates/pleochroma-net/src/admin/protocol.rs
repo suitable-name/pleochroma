@@ -330,7 +330,6 @@ mod tests {
         admin::status::{CoordinatorState, RenderMode},
         messages::{read_control_message, write_message},
     };
-    use std::time::SystemTime;
 
     fn job() -> JobId {
         JobId([9; 16])
@@ -421,7 +420,7 @@ mod tests {
                     id: TokenId(3),
                     token: "TOKEN".to_string(),
                     link: "pleochroma://pair?t=TOKEN".to_string(),
-                    expires_at: SystemTime::UNIX_EPOCH + Duration::from_secs(600),
+                    expires_at: 600,
                 }),
             ),
             AdminPush::ok(3, AdminReply::Status(status)),
@@ -480,7 +479,7 @@ mod tests {
         let ids: Vec<u64> = requests.iter().map(AdminRequest::req_id).collect();
         assert_eq!(ids, (1..=13).collect::<Vec<u64>>());
         for request in &requests {
-            assert!(!request.action().is_empty());
+            assert_ne!(request.action(), "");
         }
         assert!(!requests[0].is_command());
         assert!(!requests[2].is_command());
@@ -537,9 +536,44 @@ mod tests {
                 id: TokenId(3),
                 token: "SECRET-TOKEN".to_string(),
                 link: "pleochroma://pair?t=SECRET-TOKEN".to_string(),
-                expires_at: SystemTime::UNIX_EPOCH,
+                expires_at: 0,
             }),
         );
         assert!(!format!("{push:?}").contains("SECRET"));
+    }
+
+    /// A status the readers would refuse is refused at the sender: every control reader stops
+    /// at one MiB, so a larger frame would cost the administrator its connection.
+    #[test]
+    fn a_status_over_the_control_limit_is_refused_when_it_is_written() {
+        let mut status =
+            CoordinatorStatus::minimal("Studio PC", "0.12.0", 45, CoordinatorState::Running);
+        status.warnings = vec!["w".repeat(1024); 1100];
+        let push = AdminPush::Status(status);
+
+        let mut wire = Vec::new();
+        let err = crate::messages::write_control_message(&mut wire, &push).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::messages::NetError::Framing(
+                    crate::framing::FramingError::FrameTooLarge { .. }
+                )
+            ),
+            "{err:?}"
+        );
+        assert!(wire.is_empty(), "nothing is written before the refusal");
+
+        let small = AdminPush::Status(CoordinatorStatus::minimal(
+            "Studio PC",
+            "0.12.0",
+            45,
+            CoordinatorState::Running,
+        ));
+        crate::messages::write_control_message(&mut wire, &small).unwrap();
+        assert_eq!(
+            read_control_message::<_, AdminPush>(&mut wire.as_slice()).unwrap(),
+            small
+        );
     }
 }

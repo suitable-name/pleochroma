@@ -110,7 +110,7 @@ pub fn train_guide(scale: f32) -> f32 {
     for (w, h) in [(800u32, 600u32), (1920, 1080)] {
         let (w, h) = (scaled_dim(w, scale, 64), scaled_dim(h, scale, 48));
         let t0 = Instant::now();
-        let reps = 3;
+        let reps = scaled_dim(3, scale, 1);
         for _ in 0..reps {
             let g = generate_guide_buffers_geom_with_index(
                 w,
@@ -186,10 +186,13 @@ pub fn train_denoise_signature(scale: f32) -> f32 {
 
 /// Stage `tilt_sweep`: the whole-stone sweep entry points the apps call
 /// (`evaluate_all_axes_profiles_geom`, parallel, and the `_stepped_geom` variant the batch
-/// tilt engine uses), once each -- 724 raytrace evaluations apiece, spread over all cores.
-/// `stages::train_tilt` covers the per-azimuth inner function; this covers the sweep
+/// tilt engine uses), once each -- 724 raytrace evaluations apiece at `scale >= 1`, spread over
+/// all cores. `stages::train_tilt` covers the per-azimuth inner function; this covers the sweep
 /// wrapper, the batch scheduler and the progress hook around it.
-pub fn train_tilt_sweep() -> f32 {
+///
+/// Below `scale = 1` the stepped sweep stops through its progress hook after that share of the
+/// evaluations, and below `0.25` the parallel sweep, which has no hook, is left out.
+pub fn train_tilt_sweep(scale: f32) -> f32 {
     let planes = StandardGemCuts::standard_round_brilliant();
     let geom = StoneGeometry::planes_only(&planes);
     let env = LightingPreset::RingLights.studio(1.0, 0.85, 0.95);
@@ -197,9 +200,14 @@ pub fn train_tilt_sweep() -> f32 {
 
     let t0 = Instant::now();
     let diamond = GemMaterial::diamond();
-    for axis in evaluate_all_axes_profiles_geom(geom, &diamond, env) {
-        checksum = f32::mul_add(axis.brilliance.iter().sum::<f32>(), 1e-4, checksum);
-        checksum = f32::mul_add(axis.windowing.iter().sum::<f32>(), 1e-4, checksum);
+    if scale >= 0.25 {
+        for axis in evaluate_all_axes_profiles_geom(geom, &diamond, env)
+            .iter()
+            .filter(|axis| axis.measured)
+        {
+            checksum = f32::mul_add(axis.brilliance.iter().sum::<f32>(), 1e-4, checksum);
+            checksum = f32::mul_add(axis.windowing.iter().sum::<f32>(), 1e-4, checksum);
+        }
     }
     println!("  tilt_sweep: parallel Diamond: {:.2?}", t0.elapsed());
 
@@ -210,16 +218,25 @@ pub fn train_tilt_sweep() -> f32 {
         &[],
     );
     let mut steps = 0usize;
+    let share = scale.clamp(0.0, 1.0);
     let stepped = evaluate_all_axes_profiles_stepped_geom(
         geom,
         &alexandrite,
         env,
-        &mut |_: SweepProgress| {
+        &mut |progress: SweepProgress| {
             steps += 1;
-            true
+            // Truncation is fine: the limit is a share of a few hundred evaluations.
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "a share of the evaluation count is far below usize::MAX"
+            )]
+            let limit = (progress.total as f32 * share).ceil() as usize;
+            share >= 1.0 || progress.done < limit.max(1)
         },
     );
-    for axis in stepped.expect("the hook never stops the sweep") {
+    // A stopped sweep returns `None`; the stage still ran its code.
+    for axis in stepped.iter().flatten().filter(|axis| axis.measured) {
         checksum = f32::mul_add(axis.extinction.iter().sum::<f32>(), 1e-4, checksum);
     }
     println!(

@@ -21,6 +21,32 @@ pub const MAX_INCLUSION_SIGMA_S: f64 = 3.0;
 /// Largest facet-edge rounding radius, in model units, the file may hold.
 pub const MAX_EDGE_ROUNDING_RADIUS: f64 = 0.03;
 
+/// `v` rounded to six decimals, the precision of [`StoneRenderEffects::from_render_values`].
+fn round6(v: f32) -> f64 {
+    (f64::from(v) * 1e6).round() / 1e6
+}
+
+/// A finite `tilt` folded into `0..=90` degrees, with the turn of the azimuth (`0.0` or
+/// `180.0`) that keeps the axis on the same line: the fold of
+/// [`crate::crystal_axis::CrystalAxis::from_angles`]. A tilt already inside the range is
+/// returned as it is, with no turn.
+fn fold_tilt(tilt: f64) -> (f64, f64) {
+    if (0.0..=90.0).contains(&tilt) {
+        return (tilt, 0.0);
+    }
+    let mut tilt = tilt.rem_euclid(360.0);
+    let mut turned = false;
+    if tilt > 180.0 {
+        tilt = 360.0 - tilt;
+        turned = !turned;
+    }
+    if tilt > 90.0 {
+        tilt = 180.0 - tilt;
+        turned = !turned;
+    }
+    (tilt, if turned { 180.0 } else { 0.0 })
+}
+
 /// The per-design stone render effects. `Default` is "everything off".
 ///
 /// The last three fields (oriented inclusions, play-of-color and abraded edges) are each
@@ -132,8 +158,11 @@ impl StoneRenderEffects {
         {
             next.inclusions = None;
         }
+        // The haze is the catalogue value as `with_material_look` sets it, or, once it has
+        // passed through `from_render_values`, which rounds to six decimals, that value rounded.
         if let Some(sigma_s) = look.haze_sigma_s
-            && (next.inclusion_sigma_s - f64::from(sigma_s)).abs() < 1e-9
+            && ((next.inclusion_sigma_s - f64::from(sigma_s)).abs() < 1e-9
+                || (next.inclusion_sigma_s - round6(sigma_s)).abs() < 1e-9)
         {
             next.inclusion_sigma_s = 0.0;
         }
@@ -148,14 +177,34 @@ impl StoneRenderEffects {
 
     /// These effects with every value inside its legal range; anything not a number
     /// becomes the default for that field.
+    ///
+    /// A tilt outside `0..=90` is folded onto the same axis line, as
+    /// [`crate::crystal_axis::CrystalAxis::from_angles`] folds it (a tilt of 135 degrees
+    /// is a tilt of 45 degrees with the azimuth turned half a revolution), not clamped to 90.
+    /// The azimuth is wrapped onto `0..=360` the same way (a full turn is the same direction).
+    /// The second azimuth is clamped to `0..=180`, not wrapped: that range is one half turn of
+    /// the Second Axis, and a turn past it is a different direction for a tilted family, so
+    /// no wrap names the same one.
     #[must_use]
     pub fn sanitised(self) -> Self {
         let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
+        let (tilt, azimuth_turn) = fold_tilt(finite(self.c_axis_tilt_deg));
+        let azimuth = finite(self.c_axis_azimuth_deg);
         Self {
             inclusion_sigma_s: finite(self.inclusion_sigma_s).clamp(0.0, MAX_INCLUSION_SIGMA_S),
             c_axis_override_enabled: self.c_axis_override_enabled,
-            c_axis_tilt_deg: finite(self.c_axis_tilt_deg).clamp(0.0, 90.0),
-            c_axis_azimuth_deg: finite(self.c_axis_azimuth_deg).clamp(0.0, 360.0),
+            c_axis_tilt_deg: tilt,
+            c_axis_azimuth_deg: if azimuth_turn == 0.0 {
+                // A full turn names the same direction, so an azimuth outside `0..=360` is
+                // wrapped onto it; one inside is kept as it is (`360.0` stays `360.0`).
+                if (0.0..=360.0).contains(&azimuth) {
+                    azimuth
+                } else {
+                    azimuth.rem_euclid(360.0)
+                }
+            } else {
+                (azimuth + azimuth_turn).rem_euclid(360.0)
+            },
             c_axis_second_azimuth_deg: self
                 .c_axis_second_azimuth_deg
                 .filter(|v| v.is_finite())
@@ -171,29 +220,44 @@ impl StoneRenderEffects {
 
     /// Builds effects from the `f32` values the render context holds, rounded to six
     /// decimals so a value read back from a TOML file compares equal to the one written.
+    ///
+    /// The result carries none of the render-physics parts (inclusions, play-of-color,
+    /// abraded edges); [`Self::with_physics_of`] adds them from the effects being replaced.
     #[must_use]
-    pub fn from_render_values(
-        inclusion_sigma_s: f32,
-        c_axis_override_enabled: bool,
-        c_axis_tilt_deg: f32,
-        c_axis_azimuth_deg: f32,
-        c_axis_second_azimuth_deg: Option<f32>,
-        girdle_frosted: bool,
-        edge_rounding_radius: f32,
-    ) -> Self {
-        let round6 = |v: f32| (f64::from(v) * 1e6).round() / 1e6;
+    pub fn from_render_values(values: RenderValues) -> Self {
         Self {
-            inclusion_sigma_s: round6(inclusion_sigma_s),
-            c_axis_override_enabled,
-            c_axis_tilt_deg: round6(c_axis_tilt_deg),
-            c_axis_azimuth_deg: round6(c_axis_azimuth_deg),
-            c_axis_second_azimuth_deg: c_axis_second_azimuth_deg.map(round6),
-            girdle_frosted,
-            edge_rounding_radius: round6(edge_rounding_radius),
+            inclusion_sigma_s: round6(values.inclusion_sigma_s),
+            c_axis_override_enabled: values.c_axis_override_enabled,
+            c_axis_tilt_deg: round6(values.c_axis_tilt_deg),
+            c_axis_azimuth_deg: round6(values.c_axis_azimuth_deg),
+            c_axis_second_azimuth_deg: values.c_axis_second_azimuth_deg.map(round6),
+            girdle_frosted: values.girdle_frosted,
+            edge_rounding_radius: round6(values.edge_rounding_radius),
             ..Self::default()
         }
         .sanitised()
     }
+}
+
+/// The app-level stone values as the render context holds them, in `f32`: the input of
+/// [`StoneRenderEffects::from_render_values`]. The field names are those of
+/// [`StoneRenderEffects`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RenderValues {
+    /// Inclusion `sigma_s` per model unit; `0.0` is off.
+    pub inclusion_sigma_s: f32,
+    /// Whether the crystal-axis orientation override is on.
+    pub c_axis_override_enabled: bool,
+    /// Tilt of the override axis from the table normal, degrees.
+    pub c_axis_tilt_deg: f32,
+    /// Azimuth of the override axis around the table normal, degrees.
+    pub c_axis_azimuth_deg: f32,
+    /// Turn of the Second Axis about the Crystal Axis, degrees; `None` is "not set".
+    pub c_axis_second_azimuth_deg: Option<f32>,
+    /// Whether the girdle is frosted.
+    pub girdle_frosted: bool,
+    /// Facet-edge rounding radius in model units; `0.0` is off.
+    pub edge_rounding_radius: f32,
 }
 
 #[cfg(test)]
@@ -213,8 +277,75 @@ mod tests {
         .sanitised();
         assert_eq!(wild.inclusion_sigma_s.to_bits(), 3.0f64.to_bits());
         assert_eq!(wild.c_axis_tilt_deg.to_bits(), 0.0f64.to_bits());
-        assert_eq!(wild.c_axis_azimuth_deg.to_bits(), 360.0f64.to_bits());
+        // 720 degrees is two full turns: the same direction as 0.
+        assert_eq!(wild.c_axis_azimuth_deg.to_bits(), 0.0f64.to_bits());
         assert_eq!(wild.edge_rounding_radius.to_bits(), 0.0f64.to_bits());
+    }
+
+    #[test]
+    fn an_azimuth_outside_a_full_turn_is_wrapped_and_one_inside_is_kept() {
+        let azimuth_of = |azimuth: f64| {
+            StoneRenderEffects {
+                c_axis_azimuth_deg: azimuth,
+                ..StoneRenderEffects::default()
+            }
+            .sanitised()
+            .c_axis_azimuth_deg
+        };
+        assert_eq!(azimuth_of(-10.0).to_bits(), 350.0f64.to_bits());
+        assert_eq!(azimuth_of(400.0).to_bits(), 40.0f64.to_bits());
+        assert_eq!(azimuth_of(360.0).to_bits(), 360.0f64.to_bits());
+        assert_eq!(azimuth_of(0.0).to_bits(), 0.0f64.to_bits());
+        assert_eq!(azimuth_of(123.5).to_bits(), 123.5f64.to_bits());
+    }
+
+    #[test]
+    fn a_tilt_past_a_quarter_turn_is_folded_onto_the_same_axis_line_not_clamped() {
+        let with = |tilt: f64, azimuth: f64| {
+            StoneRenderEffects {
+                c_axis_tilt_deg: tilt,
+                c_axis_azimuth_deg: azimuth,
+                ..StoneRenderEffects::default()
+            }
+            .sanitised()
+        };
+        for (tilt, azimuth) in [
+            (135.0, 30.0),
+            (135.0, 270.0),
+            (-30.0, 10.0),
+            (200.0, 45.0),
+            (300.0, 100.0),
+            (45.0, 80.0),
+            (90.0, 0.0),
+        ] {
+            let kept = with(tilt, azimuth);
+            let line = crate::crystal_axis::CrystalAxis::from_angles(tilt, azimuth);
+            assert!(
+                (kept.c_axis_tilt_deg - line.tilt_deg()).abs() < 1e-12,
+                "tilt {tilt}: {} vs {}",
+                kept.c_axis_tilt_deg,
+                line.tilt_deg()
+            );
+            assert!(
+                (0.0..=90.0).contains(&kept.c_axis_tilt_deg),
+                "tilt {tilt} is out of range"
+            );
+            // The same direction on the sphere (the line's azimuth is `0` at a zero tilt).
+            let direction = |tilt: f64, azimuth: f64| {
+                let (t, a) = (tilt.to_radians(), azimuth.to_radians());
+                [t.sin() * a.cos(), t.cos(), t.sin() * a.sin()]
+            };
+            let (want, got) = (
+                direction(line.tilt_deg(), line.azimuth_deg()),
+                direction(kept.c_axis_tilt_deg, kept.c_axis_azimuth_deg),
+            );
+            for (w, g) in want.into_iter().zip(got) {
+                assert!((w - g).abs() < 1e-9, "tilt {tilt} azimuth {azimuth}");
+            }
+        }
+        let folded = with(135.0, 30.0);
+        assert!((folded.c_axis_tilt_deg - 45.0).abs() < 1e-12);
+        assert!((folded.c_axis_azimuth_deg - 210.0).abs() < 1e-12);
     }
 
     #[test]
@@ -328,5 +459,28 @@ mod tests {
         );
         assert!(left.structure.is_none(), "the untouched play-of-color goes");
         assert_eq!(opal.without_material_look("Sapphire"), opal);
+    }
+
+    /// The app rebuilds the effects from its `f32` controls after any Stone-tab commit; the
+    /// haze that came from the material is still recognised afterwards.
+    #[test]
+    fn leaving_a_material_after_a_stone_tab_commit_takes_its_haze_away() {
+        let opal = StoneRenderEffects::default()
+            .with_material_look("Precious Opal (White)")
+            .expect("white opal switches its look on");
+        #[expect(clippy::cast_possible_truncation, reason = "the app holds f32 values")]
+        let rebuilt = StoneRenderEffects::from_render_values(RenderValues {
+            inclusion_sigma_s: opal.inclusion_sigma_s as f32,
+            c_axis_override_enabled: opal.c_axis_override_enabled,
+            c_axis_tilt_deg: opal.c_axis_tilt_deg as f32,
+            c_axis_azimuth_deg: opal.c_axis_azimuth_deg as f32,
+            c_axis_second_azimuth_deg: None,
+            girdle_frosted: opal.girdle_frosted,
+            edge_rounding_radius: opal.edge_rounding_radius as f32,
+        })
+        .with_physics_of(&opal);
+        let left = rebuilt.without_material_look("Precious Opal (White)");
+        assert_eq!(left.inclusion_sigma_s.to_bits(), 0.0f64.to_bits());
+        assert!(left.structure.is_none());
     }
 }

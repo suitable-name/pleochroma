@@ -21,8 +21,8 @@ use pleochroma_editor::{
     retarget::{
         CrownShift, GirdleAllowance,
         check::{AnalysisResult, CheckInputs, RetargetCheck, run_check},
-        plan::build_plan,
-        search::{SearchInputs, SearchSettings, run_search},
+        plan::build_shift_plan,
+        search::{SearchCandidate, SearchInputs, SearchSettings, run_search},
         view::resolved_material_from_selection,
     },
     stone_orientation::oriented_for_effects,
@@ -141,7 +141,7 @@ impl RetargetJob {
             crate::operation_material::target(&self.controls.target, &self.custom)?,
             &effects,
         );
-        let plan = build_plan(&self.design, &target, self.controls.crown, &self.custom);
+        let plan = build_shift_plan(&self.design, &target, self.controls.crown, &self.custom);
         if let Some(error) = &plan.relation_error {
             return Err(error.clone());
         }
@@ -167,9 +167,16 @@ impl RetargetJob {
         )
         .ok_or_else(|| "Retarget interrupted; run again to start a new calculation.".to_owned())?;
         worker.original = Some((self.original_key, Arc::clone(&analysis)));
+        // The rows read what Apply commits: the checked stone's angles, which the check may
+        // have turned a little from the plan's (`RetargetPlan::with_checked`).
+        // The search starts from the plan itself, as on the desktop.
+        let shown = match check.candidate.as_ref().filter(|_| check.allows_apply()) {
+            Some(candidate) => plan.with_checked(&self.design, candidate),
+            None => plan.clone(),
+        };
         let mut checks = vec![check];
         let mut labels = vec!["Checked Shift".to_owned()];
-        let mut notes = plan.notes.clone();
+        let mut notes = shown.notes.clone();
         if let Some(settings) = &self.controls.search {
             let report = run_search(
                 &SearchInputs {
@@ -194,17 +201,17 @@ impl RetargetJob {
                 .ok()
                 .and_then(|analysis| analysis.preservation.clone())
                 .ok_or_else(|| "No original preservation baseline is available.".to_owned())?;
-            checks.clear();
-            labels.clear();
             notes.extend(report.notes());
+            // A Shift that changes no angle starts the search from the design itself, which is
+            // no option of the search. When the search found nothing better, the checked Shift
+            // (the new material alone) stays the one option there is to apply.
+            let keep_shift = report.candidates.is_empty() && report.shift_changes_nothing();
+            if !keep_shift {
+                checks.clear();
+                labels.clear();
+            }
             for candidate in report.candidates {
-                labels.push(format!(
-                    "{:?} · score {:.2} · window {:.2}% · brilliance {:.2}%",
-                    candidate.kind,
-                    candidate.numbers.display_score(),
-                    candidate.numbers.windowing_pct,
-                    candidate.numbers.brilliance_pct
-                ));
+                labels.push(option_label(&candidate));
                 checks.push(RetargetCheck {
                     candidate: Some(candidate.design),
                     baseline: Some(Arc::clone(&baseline)),
@@ -227,9 +234,26 @@ impl RetargetJob {
             checks,
             labels,
             notes,
-            plan,
+            plan: shown,
         })
     }
+}
+
+/// The line an option of the search is listed with: its kind, its score, two of its optical
+/// figures and a mark when its look changed (the option's details name the change).
+fn option_label(candidate: &SearchCandidate) -> String {
+    let look = if candidate.validity.keeps_look() == Some(false) {
+        " · look changed"
+    } else {
+        ""
+    };
+    format!(
+        "{:?} · score {:.2} · window {:.2}% · brilliance {:.2}%{look}",
+        candidate.kind,
+        candidate.numbers.display_score(),
+        candidate.numbers.windowing_pct,
+        candidate.numbers.brilliance_pct,
+    )
 }
 
 /// The original design's solve and one prepared preview per checked candidate.

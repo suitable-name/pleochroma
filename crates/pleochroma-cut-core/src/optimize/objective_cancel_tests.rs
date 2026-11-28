@@ -2,22 +2,12 @@
 //! (with nothing scored) when something does.
 
 use super::*;
-use crate::{
-    design::{ConstraintTier, Design, ScheduleMeta},
-    optimize::scored_stone::ScoredStone,
-    preform::PreformSpec,
+use crate::optimize::{
+    scored_stone::ScoredStone,
+    tests::fixtures::{brilliant, component_bits as bits},
 };
 use pleochroma::{color::metrics::total_evaluations, geometry::meet_solver::SolvedTier};
 use std::cell::Cell;
-
-/// The standard round brilliant in a rough deep enough that the preform never touches it.
-fn brilliant() -> Design {
-    Design::new(
-        PreformSpec::block(2.0, 1.0, 4.0),
-        ScheduleMeta::standard_round_brilliant(),
-        ConstraintTier::standard_round_brilliant(),
-    )
-}
 
 /// The brilliant's solved tiers and planes: the stone every test here scores (as diamond).
 fn solved_planes() -> (Vec<SolvedTier>, Vec<(DVec3, f64)>) {
@@ -27,14 +17,6 @@ fn solved_planes() -> (Vec<SolvedTier>, Vec<(DVec3, f64)>) {
     (solved, planes)
 }
 
-fn bits(components: &ObjectiveComponents) -> [u32; 3] {
-    [
-        components.windowing_pct.to_bits(),
-        components.extinction_pct.to_bits(),
-        components.tilt_brilliance_pct.to_bits(),
-    ]
-}
-
 #[test]
 fn a_cancellable_full_scoring_that_never_cancels_is_the_ungated_scoring_bit_for_bit() {
     let design = brilliant();
@@ -42,8 +24,8 @@ fn a_cancellable_full_scoring_that_never_cancels_is_the_ungated_scoring_bit_for_
     let stone = ScoredStone::of(&design, &solved, &planes);
     let material = GemMaterial::diamond();
 
-    let ungated = evaluate_objective_geom_under(
-        stone.geometry(),
+    let ungated = evaluate_objective_finished_under(
+        FinishedStone::polished(stone.geometry()),
         &material,
         ObjectiveFidelity::Full,
         LightingPreset::Daylight,
@@ -67,8 +49,8 @@ fn the_cancellable_fast_scoring_ignores_the_flag_and_equals_the_plain_one() {
     let stone = ScoredStone::of(&design, &solved, &planes);
     let material = GemMaterial::diamond();
 
-    let plain = evaluate_objective_with_tone_geom_under_threaded(
-        stone.geometry(),
+    let plain = evaluate_objective_with_tone_finished_under_threaded(
+        FinishedStone::polished(stone.geometry()),
         &material,
         ObjectiveFidelity::Fast,
         LightingPreset::Daylight,

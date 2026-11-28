@@ -6,11 +6,8 @@
 //! reference to the later one. Every generator here therefore checks candidates with
 //! [`name_collides`].
 
+use pleochroma_cut_core::is_girdle_angle;
 use pleochroma_formats::asc::asc_safe_tier_name;
-
-/// The girdle band of `meet_solver::blocks::classify_blocks`: a tier is a girdle when
-/// `|cos(theta)|` is at most this (about 5.7e-5 degrees either side of 90).
-const GIRDLE_COS_TOLERANCE: f64 = 1e-6;
 
 /// The suffix a mirrored tier's name gets when the caller supplies none (or only
 /// whitespace).
@@ -119,13 +116,6 @@ pub fn series_names(prefix: &str, angles_deg: &[f64], existing_names: &[String])
     names
 }
 
-/// Whether `angle_deg` (either sign) is a girdle angle, by the same
-/// `|cos(theta)| <= 1e-6` test `classify_blocks` uses. Not a call into that function:
-/// it needs `MeetTierInput`s and the previous-tier side rule.
-fn is_girdle_angle(angle_deg: f64) -> bool {
-    angle_deg.abs().to_radians().cos().abs() <= GIRDLE_COS_TOLERANCE
-}
-
 /// The auto-name for a brand-new tier saved with a blank Name field.
 ///
 /// An empty name can never become a `MeetNamed` target (`ConstraintTier::names()` returns
@@ -133,7 +123,7 @@ fn is_girdle_angle(angle_deg: f64) -> bool {
 ///
 /// The block letter is `G` for a girdle tier (`|angle|` at 90 degrees), `P` for a pavilion
 /// tier (negative angle) and `C` for a crown tier (non-negative angle). The girdle test is
-/// `meet_solver::blocks::classify_blocks`'s (`|cos(theta)| <= 1e-6`), so a tier named `G1`
+/// [`pleochroma_cut_core::is_girdle_angle`] (the solver's `|cos(theta)| <= 1e-6`), so a tier named `G1`
 /// is classified as a girdle there too. The crown/pavilion split is simplified: it only
 /// picks a default name the cutter can retype, without reproducing that module's
 /// unsigned-zero side rule. A collision with `existing_names` ([`name_collides`]) counts up

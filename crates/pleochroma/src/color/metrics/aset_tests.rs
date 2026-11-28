@@ -19,9 +19,9 @@ const SPOTS: usize = ASET_GRID * ASET_GRID;
 /// Whether spot `(ix, iz)` lies inside the metrics grid's disc, by the grid pass's own test.
 fn in_disc(ix: usize, iz: usize) -> bool {
     let side = ASET_GRID as f32;
-    let u = ((ix as f32 + 0.5) / side).mul_add(2.0, -1.0);
-    let v = ((iz as f32 + 0.5) / side).mul_add(2.0, -1.0);
-    v.mul_add(v, u * u) <= GRID_DISC_RADIUS_SQ
+    let u = ((ix as f32 + 0.5) / side) * 2.0 - 1.0;
+    let v = ((iz as f32 + 0.5) / side) * 2.0 - 1.0;
+    v * v + u * u <= GRID_DISC_RADIUS_SQ
 }
 
 /// A grid with `value(ix, iz)` on every spot inside the disc and `None` outside.

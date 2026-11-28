@@ -25,8 +25,9 @@ pub const ENV_REMOTE: &str = "PLEOCHROMA_SCREENS_REMOTE";
 /// The shots that render on this computer even with [`ENV_REMOTE`] set: they show the remote
 /// choices themselves (the Compute card, the export dialogs' remote pills, the Remote
 /// Coordinator dialog with its placeholder endpoint), which keep their local-only look.
-const LOCAL_ONLY_SHOTS: [&str; 4] = [
+const LOCAL_ONLY_SHOTS: [&str; 5] = [
     "parameters_render",
+    "design_render",
     "emerald_export_settings_4k",
     "tilt_performance_export",
     "remote_coordinator",

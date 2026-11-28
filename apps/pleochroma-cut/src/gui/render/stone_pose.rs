@@ -1,5 +1,5 @@
 //! The Stone Pose controls: the Lighting tab's STONE POSE group, the Alt-drag and Ctrl+Shift-drag
-//! gesture in the Live Render view, Face the Camera, Product Shot and the chip that stands the
+//! gesture in the Design picture, Face the Camera, Product Shot and the chip that stands the
 //! stone as designed.
 //!
 //! Every change goes one way: the pose is written to `RenderContext::stone_pose`, the context is
@@ -251,7 +251,7 @@ pub fn product_shot_for_stone(
 }
 
 /// [`product_shot_for_stone`] for the stone the render context holds, framed for the picture the
-/// view shows (the Live Render viewport, or a traced picture's own shape). The camera yaw and the
+/// view shows (the Design viewport, or a traced picture's own shape). The camera yaw and the
 /// Stone Pose spin are the context's. Measured outside the context lock, which the render thread
 /// shares.
 #[must_use]

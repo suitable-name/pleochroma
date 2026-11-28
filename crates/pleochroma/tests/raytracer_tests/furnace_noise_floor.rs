@@ -2,7 +2,11 @@
 //! can be set from measured runs instead of by hand.
 //!
 //! Each anchor in the default suite compares one furnace mean with the analytic radiance
-//! at a tolerance of 5 to 8 percent. Two things sit inside that tolerance. The first is
+//! at a tolerance of 1 to 3 percent, read from the anchor tests' own constants (the two
+//! anchors that live in `src` are copied, see [`anchors`]). The anchors in `tests/`
+//! average over the pixels whose primary ray enters the stone; the two in `src` average over
+//! every pixel of the furnace grid, and are measured the same way. Two things sit inside
+//! that tolerance. The first is
 //! the bounce cap: a path still inside the gem when the cap is reached is dropped with
 //! its energy, so a furnace traced at cap 12 or 16 reads low by a systematic fraction
 //! (about one to two percent here), while the same scene at [`HIGH_CAP`] reads the
@@ -34,17 +38,33 @@ use std::thread;
 
 use glam::Vec3;
 use pleochroma::{
-    geometry::{GpuFacetPlane, cuts::StandardGemCuts},
+    geometry::{GpuFacetPlane, StoneGeometry, cuts::StandardGemCuts},
     optics::{
+        fluorescence::Fluorescence,
         materials::GemMaterial,
         raytracer::{
-            EnvironmentSource, FacetFinish, Ray, trace_spectral_ray, trace_spectral_ray_with_finish,
+            EnvironmentSource, FacetFinish, Ray, intersect_polyhedron, intersect_stone,
+            trace_spectral_ray, trace_spectral_ray_geom, trace_spectral_ray_with_finish,
         },
     },
     renderer::env_map::EnvironmentMap,
 };
 
-use crate::fixtures::{bruted_girdle_finishes, furnace_mean_xyz, uniform_furnace_target};
+use crate::{
+    fixtures::{
+        bruted_girdle_finishes, concave_groove_tools, furnace_mean_xyz, furnace_stone_run,
+        uniform_furnace_target,
+    },
+    material_equivalence_finish::{
+        FROSTED_ISOTROPIC_CAP, FROSTED_ISOTROPIC_SAMPLES_PER_PIXEL, FROSTED_ISOTROPIC_TOLERANCE,
+    },
+    white_furnace_energy_conservation::{
+        BIREFRINGENT_ANALYTIC_TOLERANCE, BIREFRINGENT_CAP, BIREFRINGENT_CROSS_CAP_TOLERANCE,
+        BIREFRINGENT_SAMPLES_PER_PIXEL, CONCAVE_CAP, CONCAVE_SAMPLES_PER_PIXEL, CONCAVE_TOLERANCE,
+        FROSTED_BIREFRINGENT_CAP, FROSTED_BIREFRINGENT_SAMPLES_PER_PIXEL,
+        FROSTED_BIREFRINGENT_TOLERANCE,
+    },
+};
 
 /// Radiance of the uniform environment, as in every anchor.
 const L0: f32 = 2.5;
@@ -74,6 +94,11 @@ struct Anchor {
     material: GemMaterial,
     /// Per-facet finishes, `None` for all polished.
     finishes: Option<Vec<FacetFinish>>,
+    /// Whether the mean is over the stone pixels only, as the anchors in `tests/` take it,
+    /// or over every furnace pixel, as the two anchors in `src` take it.
+    stone_only: bool,
+    /// Whether the stone carries the table groove of the concave anchor.
+    concave: bool,
 }
 
 /// Bias, noise and worst run of the relative error at one cap and sample count.
@@ -97,53 +122,85 @@ fn probe(name: &'static str, delta: f32) -> GemMaterial {
 }
 
 /// The anchors, with the caps, sample counts and tolerances their tests use.
+///
+/// The first four read their numbers from the anchor tests' constants. The two `src` anchors
+/// (`intersect::tests` and `scattering::tests`) cannot be imported, so their numbers are
+/// copied: tolerance 0.02 and 0.03, 96 samples per pixel, cap 16.
 fn anchors(plane_count: usize) -> Vec<Anchor> {
     let frosted = || Some(bruted_girdle_finishes(plane_count));
     vec![
         Anchor {
             name: "birefringent",
-            test: "birefringent_white_furnace_energy_conservation_holds (cross-cap drift 0.15)",
-            tolerance: 0.05,
-            spp: 64,
-            max_bounces: 12,
+            test: "birefringent_white_furnace_energy_conservation_holds",
+            tolerance: BIREFRINGENT_ANALYTIC_TOLERANCE,
+            spp: BIREFRINGENT_SAMPLES_PER_PIXEL,
+            max_bounces: BIREFRINGENT_CAP,
             material: probe("birefringent furnace probe", 0.03),
             finishes: None,
+            stone_only: true,
+            concave: false,
         },
         Anchor {
             name: "frosted girdle, birefringent",
             test: "frosted_girdle_birefringent_white_furnace_energy_conservation_holds",
-            tolerance: 0.05,
-            spp: 64,
-            max_bounces: 12,
+            tolerance: FROSTED_BIREFRINGENT_TOLERANCE,
+            spp: FROSTED_BIREFRINGENT_SAMPLES_PER_PIXEL,
+            max_bounces: FROSTED_BIREFRINGENT_CAP,
             material: probe("frosted birefringent furnace probe", 0.03),
             finishes: frosted(),
+            stone_only: true,
+            concave: false,
         },
         Anchor {
             name: "frosted girdle, isotropic",
             test: "frosted_girdle_white_furnace_energy_conservation_still_holds",
-            tolerance: 0.06,
-            spp: 96,
-            max_bounces: 12,
+            tolerance: FROSTED_ISOTROPIC_TOLERANCE,
+            spp: FROSTED_ISOTROPIC_SAMPLES_PER_PIXEL,
+            max_bounces: FROSTED_ISOTROPIC_CAP,
             material: probe("frosted furnace probe", 0.0),
             finishes: frosted(),
+            stone_only: true,
+            concave: false,
+        },
+        Anchor {
+            name: "concave groove",
+            test: "concave_fixture_white_furnace_energy_conservation_holds (after the dropped \
+                   exit-split energy is added back)",
+            tolerance: CONCAVE_TOLERANCE,
+            spp: CONCAVE_SAMPLES_PER_PIXEL,
+            max_bounces: CONCAVE_CAP,
+            material: GemMaterial::new_custom(
+                "Concave furnace probe",
+                1.5,
+                0.02,
+                0.0,
+                [0.0, 0.0, 0.0],
+            ),
+            finishes: None,
+            stone_only: true,
+            concave: true,
         },
         Anchor {
             name: "edge rounding",
             test: "intersect::tests::edge_rounding_white_furnace_energy_conservation_holds",
-            tolerance: 0.06,
+            tolerance: 0.02,
             spp: 96,
             max_bounces: 16,
             material: probe("edge rounding furnace probe", 0.0).with_edge_rounding(0.03),
             finishes: None,
+            stone_only: false,
+            concave: false,
         },
         Anchor {
             name: "lossless scattering",
             test: "scattering::tests::lossless_scattering_white_furnace_energy_conservation_holds",
-            tolerance: 0.08,
+            tolerance: 0.03,
             spp: 96,
             max_bounces: 16,
             material: probe("scattering furnace probe", 0.0).with_scattering(1.2, 0.4),
             finishes: None,
+            stone_only: false,
+            concave: false,
         },
     ]
 }
@@ -158,6 +215,32 @@ fn furnace_mean(
     spp: u32,
     salt: u32,
 ) -> Vec3 {
+    if anchor.concave {
+        let tools = concave_groove_tools();
+        let geom = StoneGeometry {
+            planes,
+            tools: &tools,
+        };
+        return furnace_stone_run(
+            spp,
+            salt,
+            |ray| intersect_stone(ray, geom).map(|hit| hit.facet_idx),
+            |ray, seed, hero| {
+                trace_spectral_ray_geom(
+                    ray,
+                    geom,
+                    &anchor.material,
+                    Fluorescence::none(),
+                    max_bounces,
+                    EnvironmentSource::hdr(env),
+                    seed,
+                    hero,
+                    None,
+                )
+            },
+        )
+        .mean;
+    }
     let trace = |ray: Ray, seed: u32, hero: f32| {
         anchor.finishes.as_deref().map_or_else(
             || {
@@ -187,7 +270,17 @@ fn furnace_mean(
             },
         )
     };
-    furnace_mean_xyz(spp, salt, trace).0
+    if anchor.stone_only {
+        furnace_stone_run(
+            spp,
+            salt,
+            |ray| intersect_polyhedron(ray, planes).map(|hit| hit.facet_idx),
+            trace,
+        )
+        .mean
+    } else {
+        furnace_mean_xyz(spp, salt, trace).0
+    }
 }
 
 /// Signed relative error of each component of `mean` against `target`.
@@ -335,7 +428,7 @@ fn report(anchor: &Anchor, own: &Level, high: &Level) {
     );
     println!(
         "    cross-cap drift to cap {HIGH_CAP}: the measurements justify {:.3} (the birefringent \
-         anchor checks 0.150 today)",
+         anchor checks {BIREFRINGENT_CROSS_CAP_TOLERANCE:.3} today)",
         justified_drift(own, high)
     );
     println!(

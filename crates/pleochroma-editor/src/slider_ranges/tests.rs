@@ -4,6 +4,7 @@ use super::*;
 use pleochroma_cut_core::{Risk, tier_margin_deg, windowing_risk};
 
 const QUARTZ: f64 = 1.544;
+const FLUORITE: f64 = 1.434;
 const SAPPHIRE: f64 = 1.762;
 const DIAMOND: f64 = 2.417;
 
@@ -156,13 +157,18 @@ fn standard_for_diamond_is_the_middle_of_the_published_window() {
 
 #[test]
 fn standard_for_a_low_index_stone_is_raised_to_the_safe_margin() {
-    // Quartz: critical 40.35, rule-of-thumb window 40 to 43, middle 41.5 is only +1.1.
-    let presets = angle_presets(AngleSide::Pavilion, QUARTZ, "Quartz");
+    // Quartz: critical 40.35, the low-index window 42.5 to 45.5, middle 44.0 is already +3.6, so
+    // its standard is not raised.
+    let quartz = angle_presets(AngleSide::Pavilion, QUARTZ, "Quartz");
+    assert!((quartz[0].value_deg - 44.0).abs() < 1e-9);
+    assert!(!quartz[0].reason.contains("Raised"));
+    // Fluorite: critical 44.2, the same window, whose middle 44.0 is below the critical angle.
+    let presets = angle_presets(AngleSide::Pavilion, FLUORITE, "Fluorite");
     let standard = &presets[0];
-    let safe = angle_over_critical(critical_angle_deg(QUARTZ), 2.0);
+    let safe = angle_over_critical(critical_angle_deg(FLUORITE), 2.0);
     assert!((standard.value_deg - safe).abs() < 1e-9);
     assert!(standard.reason.contains("Raised to keep 2"));
-    assert_eq!(windowing_risk(-standard.value_deg, QUARTZ), Risk::Safe);
+    assert_eq!(windowing_risk(-standard.value_deg, FLUORITE), Risk::Safe);
     // The plus-2 entry repeats that angle and is dropped; plus-4 stays.
     assert_eq!(presets.len(), 2);
     assert!(presets[1].label.starts_with("Critical Angle + 4"));

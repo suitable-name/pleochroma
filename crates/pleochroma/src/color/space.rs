@@ -11,7 +11,7 @@
 //! [`ColorSpace::Srgb.encode`](ColorSpace::encode) with ACES filmic tone mapping at
 //! `exposure: 1.0`:
 //!
-//! ```ignore
+//! ```text
 //! pub fn xyz_to_srgb_gamma(xyz: Vec3) -> [u8; 4] {
 //!     ColorSpace::Srgb.encode(xyz, ToneMap::AcesFilmic { exposure: 1.0 })
 //! }

@@ -37,6 +37,8 @@ tracing = { workspace = true }
 [dev-dependencies]
 # Benchmark harness for `benches/` (`harness = false` targets below).
 divan = { workspace = true }
+# `Design::concave_fixture` for this crate's tests.
+pleochroma-cut-core = { workspace = true, features = ["test-fixtures"] }
 
 [[bench]]
 name = "retarget_refit"

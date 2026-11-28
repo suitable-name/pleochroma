@@ -88,11 +88,11 @@ pub const WEB_WORDING: &[(&str, &str)] = &[
         "Click New Design... on the start page (or File > New Design..., or Alt+N).",
     ),
     (
-        "Read the status strip at the bottom of the Edit tab.",
+        "Read the status strip at the bottom of the Tiers tab.",
         "Read the status strip at the bottom of the window.",
     ),
     (
-        "Open the Stone tab of the Parameters dock (View > Stone Properties, or Ctrl+Alt+1).",
+        "Open the Stone tab of the side panel (View > Stone Properties, or Ctrl+Alt+1).",
         "In Design Settings, set Material: Diamond.",
     ),
     (
@@ -104,7 +104,7 @@ pub const WEB_WORDING: &[(&str, &str)] = &[
         "The carat estimate uses the specific gravity of the material set in Design Settings unless you type an override; neither changes the render. Click Skip Step if you do not need real units.",
     ),
     (
-        "Switch to Live Render to see the stone rendered in Diamond.",
+        "Click Path-Traced above the picture to see the stone rendered in Diamond.",
         "Switch to the Render tab to see the stone rendered in Diamond. Render Settings offers Path-Traced or the faster, deterministic Ray-Traced view.",
     ),
     (
@@ -156,10 +156,10 @@ mod tests {
         let catalogue = GuideCatalog::new();
         let desktop = catalogue
             .guide_for(WORKED_EXAMPLE_ID, Platform::Desktop)
-            .expect("the catalogue has the walkthrough");
+            .expect("the catalog has the walkthrough");
         let web = catalogue
             .guide_for(WORKED_EXAMPLE_ID, Platform::Web)
-            .expect("the catalogue has the walkthrough");
+            .expect("the catalog has the walkthrough");
         assert_eq!(desktop.steps.len(), web.steps.len(), "no step is omitted");
         let (desktop_lines, web_lines) = (step_lines(&desktop), step_lines(&web));
         for (from, to) in WEB_WORDING {
@@ -188,7 +188,7 @@ mod tests {
         {
             let guide = catalogue
                 .web_guide(lesson.id, WebFeatures::ALL)
-                .unwrap_or_else(|| panic!("{} is offered but not in the catalogue", lesson.id));
+                .unwrap_or_else(|| panic!("{} is offered but not in the catalog", lesson.id));
             let problems = web_text_problems(&guide, lesson.needs == Some(WebFeature::Library));
             assert!(problems.is_empty(), "{problems:#?}");
             checked += 1;

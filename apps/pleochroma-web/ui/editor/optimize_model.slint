@@ -28,6 +28,8 @@ export global OptimizeModel {
     in-out property <string> seed-text: "0";
     in-out property <bool> polish-enabled: true;
     in-out property <bool> only-selected: false;
+    // "Keep the Design's Look": fine-tune angles only, every facet keeps its place and size.
+    in-out property <bool> keep-look: true;
 
     // -- State ----------------------------------------------------------------------------
     // Whether any tier is free to move, and the explanatory hint either way.
@@ -37,6 +39,9 @@ export global OptimizeModel {
     // The live status line while running, the result summary after.
     in property <string> status: "";
     in property <bool> status-is-problem: false;
+    // The look badge of the result ("Look kept", or "Look changed: ..." with what moved);
+    // empty when the run reported none.
+    in-out property <string> look-note;
     // Fraction of the run's evaluation budget, -1 when the stage does not count.
     in property <float> progress: -1;
     in property <[OptimizeResultRow]> result-rows: [];

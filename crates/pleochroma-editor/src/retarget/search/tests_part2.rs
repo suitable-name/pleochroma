@@ -116,7 +116,13 @@ fn a_shift_that_is_not_valid_never_leaves_an_invalid_option() {
             report.notes()
         );
     } else {
-        assert_eq!(report.start, StartPoint::Shift);
+        // A valid Shift result is the start, unless it changes the look and the search left
+        // it for a part that keeps it.
+        assert!(
+            report.start == StartPoint::Shift || report.look_start,
+            "{:?}",
+            report.start
+        );
     }
     for candidate in &report.candidates {
         assert_eq!(candidate.validity.status, ValidityStatus::Valid);
@@ -325,11 +331,8 @@ fn every_option_carries_the_numbers_of_the_stone_that_is_delivered() {
         );
     }
     assert!(
-        report
-            .candidates
-            .windows(2)
-            .all(|pair| pair[0].numbers.score <= pair[1].numbers.score),
-        "best first, by the delivered stone's score"
+        listed_in_order(&report),
+        "the options that keep the look first, each group best first by the delivered stone's score"
     );
 }
 
@@ -379,6 +382,8 @@ fn bare_report(start: StartPoint, free_tiers: usize) -> SearchReport {
         evaluations: 0,
         free_tiers,
         keep_look: false,
+        look_fallback: false,
+        look_start: false,
         baseline: None,
     }
 }
@@ -456,4 +461,394 @@ fn the_notes_say_what_to_try_when_nothing_better_was_found() {
             .any(|note| note.contains("nothing to search"))
     );
     assert!(no_free.iter().all(|note| !note.contains("no valid option")));
+}
+// --- The look ---
+
+/// Whether the options are listed the way a search with "Keep the design's look" promises:
+/// those that keep the look before the others, and each of the two groups best score first.
+fn listed_in_order(report: &SearchReport) -> bool {
+    let changes = |candidate: &SearchCandidate| candidate.validity.keeps_look() != Some(true);
+    report.candidates.windows(2).all(|pair| {
+        let (first, second) = (changes(&pair[0]), changes(&pair[1]));
+        (!first && second)
+            || (first == second && pair[0].numbers.score <= pair[1].numbers.score)
+    })
+}
+
+#[test]
+fn the_options_that_keep_the_look_come_first_and_a_changed_look_is_marked() {
+    let design = brilliant_at_172();
+    let plan = build_plan(&design, &target_at(1.7681), SAPPHIRE_CROWN, &[]);
+    let report = run(&design, &plan, &quick()).expect("the search runs");
+    assert!(report.keep_look);
+    assert_ne!(report.candidates, Vec::new());
+    assert!(
+        report.shift_validity.look.is_some(),
+        "the Shift result is valid here, so its look is read"
+    );
+    let keeps: Vec<Option<bool>> = report
+        .candidates
+        .iter()
+        .map(|candidate| candidate.validity.keeps_look())
+        .collect();
+    assert!(
+        keeps.iter().all(Option::is_some),
+        "every option's look is read: {keeps:?}"
+    );
+    assert!(listed_in_order(&report), "{keeps:?}");
+    // The search gives the look up only when no option keeps it.
+    if !report.look_fallback {
+        assert_eq!(keeps.first(), Some(&Some(true)), "{keeps:?}");
+    }
+    let some_keep = keeps.contains(&Some(true));
+    for candidate in &report.candidates {
+        let changed = candidate.validity.keeps_look() == Some(false);
+        let marked = candidate
+            .validity
+            .warnings
+            .iter()
+            .any(|warning| warning.starts_with("The design's look changes"));
+        assert_eq!(marked, changed, "{:?}", candidate.validity.warnings);
+        if changed && some_keep {
+            assert_eq!(
+                candidate.role, None,
+                "the roles are for the options that keep the look"
+            );
+        }
+    }
+    let said = report
+        .notes()
+        .iter()
+        .any(|note| note.contains("ran again without that limit"));
+    assert_eq!(said, report.look_fallback, "{:?}", report.notes());
+}
+
+#[test]
+fn a_search_that_does_not_keep_the_look_runs_once_and_still_marks_a_changed_look() {
+    let design = brilliant_at_172();
+    let plan = build_plan(&design, &target_at(1.7681), SAPPHIRE_CROWN, &[]);
+    let free = SearchSettings {
+        keep_look: false,
+        ..quick()
+    };
+    let report = run(&design, &plan, &free).expect("the search runs");
+    assert!(!report.keep_look && !report.look_fallback);
+    for candidate in &report.candidates {
+        let marked = candidate
+            .validity
+            .warnings
+            .iter()
+            .any(|warning| warning.starts_with("The design's look changes"));
+        assert_eq!(
+            marked,
+            candidate.validity.keeps_look() == Some(false),
+            "{:?}",
+            candidate.validity.warnings
+        );
+    }
+    assert!(
+        report
+            .candidates
+            .windows(2)
+            .all(|pair| pair[0].numbers.score <= pair[1].numbers.score),
+        "best first, whatever the look"
+    );
+}
+
+#[test]
+fn the_notes_say_when_the_search_gave_the_look_up() {
+    let mut report = bare_report(StartPoint::Shift, 4);
+    report.keep_look = true;
+    assert!(
+        report
+            .notes()
+            .iter()
+            .all(|note| !note.contains("without that limit")),
+        "{:?}",
+        report.notes()
+    );
+    report.look_fallback = true;
+    assert!(
+        report
+            .notes()
+            .iter()
+            .any(|note| note.contains("ran again without that limit")),
+        "{:?}",
+        report.notes()
+    );
+}
+
+// --- A start that keeps the look ---
+
+#[test]
+fn the_notes_say_when_the_search_left_its_start_for_the_look() {
+    // The Shift result is valid and changes the look.
+    let valid_shift = RetargetValidity {
+        status: ValidityStatus::Valid,
+        reasons: Vec::new(),
+        ..RetargetValidity::unchecked(&InvalidReason::GirdleGone)
+    };
+    let mut report = bare_report(StartPoint::Partial { percent: 40 }, 3);
+    report.keep_look = true;
+    report.look_start = true;
+    report.shift_validity = valid_shift.clone();
+    assert_eq!(
+        report.notes()[0],
+        "The Shift result changes the design's look, and a search from it found no stone that keeps it. The search started again from 40 % of the Shift change, the largest part that keeps the look."
+    );
+    report.start = StartPoint::Unchanged;
+    assert_eq!(
+        report.notes()[0],
+        "The Shift result changes the design's look, and a search from it found no stone that keeps it. The search started again from the design as it is: no part of the Shift change that was tried keeps the look."
+    );
+
+    // The Shift result is not valid, and its largest valid part changes the look.
+    let mut report = bare_report(StartPoint::Partial { percent: 20 }, 3);
+    report.keep_look = true;
+    report.look_start = true;
+    assert_eq!(
+        report.notes()[0],
+        "Shift alone is not valid here. The girdle disappears. Its largest valid part changes the design's look, and a search from it found no stone that keeps it. The search started again from 20 % of the Shift change, the largest part that is valid and keeps the look."
+    );
+    report.start = StartPoint::Unchanged;
+    assert_eq!(
+        report.notes()[0],
+        "Shift alone is not valid here. The girdle disappears. Its largest valid part changes the design's look, and a search from it found no stone that keeps it. The search started again from the design as it is: no part of the Shift change that was tried is valid and keeps the look."
+    );
+
+    // A search that started from the Shift result says nothing about its start.
+    let mut report = bare_report(StartPoint::Shift, 3);
+    report.keep_look = true;
+    report.shift_validity = valid_shift;
+    assert!(
+        report
+            .notes()
+            .iter()
+            .all(|note| !note.contains("The search started from")),
+        "{:?}",
+        report.notes()
+    );
+}
+
+/// A listed option with the given loss (the displayed score is `100 - loss`) that keeps the
+/// design's look or changes it.
+fn listed_option(kind: CandidateKind, loss: f32, changes_look: bool) -> SearchCandidate {
+    let swaps = if changes_look {
+        vec![pleochroma_cut_core::OrderSwap {
+            steeper: 0,
+            shallower: 1,
+            inversion_deg: 0.4,
+        }]
+    } else {
+        Vec::new()
+    };
+    let look = pleochroma_cut_core::LookReport {
+        kept: !changes_look,
+        largest_share_change: None,
+        order_swaps: swaps,
+        shape_limit: None,
+    };
+    SearchCandidate {
+        preservation: None,
+        kind,
+        role: None,
+        angles: Vec::new(),
+        anchors: Vec::new(),
+        validity: RetargetValidity {
+            status: ValidityStatus::Valid,
+            reasons: Vec::new(),
+            look: Some(look),
+            ..RetargetValidity::unchecked(&InvalidReason::GirdleGone)
+        },
+        metrics: crate::retarget::metrics::RetargetMetrics::default(),
+        numbers: CandidateNumbers {
+            score: loss,
+            ..bare_report(StartPoint::Shift, 3).start_numbers
+        },
+        design: brilliant_at_172(),
+    }
+}
+
+/// A report whose search started again for the look and lists `candidates`.
+fn look_start_report(candidates: Vec<SearchCandidate>) -> SearchReport {
+    let mut report = bare_report(StartPoint::Partial { percent: 10 }, 3);
+    report.keep_look = true;
+    report.look_start = true;
+    report.shift_validity = RetargetValidity {
+        status: ValidityStatus::Valid,
+        reasons: Vec::new(),
+        ..RetargetValidity::unchecked(&InvalidReason::GirdleGone)
+    };
+    report.candidates = candidates;
+    report
+}
+
+#[test]
+fn the_start_note_says_what_keeping_the_look_costs() {
+    let report = look_start_report(vec![
+        listed_option(CandidateKind::Partial { percent: 10 }, 60.0, false),
+        listed_option(CandidateKind::Shift, 47.9, true),
+        listed_option(CandidateKind::Optimized, 50.0, true),
+    ]);
+    // The best of the options that change the look is the one the sentence quotes.
+    assert_eq!(
+        report.notes()[0],
+        "The Shift result changes the design's look, and a search from it found no stone that keeps it. The search started again from 10 % of the Shift change, the largest part that keeps the look. The first option keeps the look and scores 40.0; the option that changes it scores 52.1."
+    );
+}
+
+#[test]
+fn the_start_note_has_no_cost_without_a_higher_scoring_option_that_changes_the_look() {
+    let plain = "The Shift result changes the design's look, and a search from it found no stone that keeps it. The search started again from 10 % of the Shift change, the largest part that keeps the look.";
+    // No listed option changes the look.
+    let kept_only = look_start_report(vec![
+        listed_option(CandidateKind::Partial { percent: 10 }, 60.0, false),
+        listed_option(CandidateKind::Optimized, 30.0, false),
+    ]);
+    assert_eq!(kept_only.notes()[0], plain);
+    // The option that changes the look scores lower, or the same at the printed precision.
+    let lower = look_start_report(vec![
+        listed_option(CandidateKind::Partial { percent: 10 }, 60.0, false),
+        listed_option(CandidateKind::Shift, 70.0, true),
+    ]);
+    assert_eq!(lower.notes()[0], plain);
+    let same = look_start_report(vec![
+        listed_option(CandidateKind::Partial { percent: 10 }, 60.0, false),
+        listed_option(CandidateKind::Shift, 59.98, true),
+    ]);
+    assert_eq!(same.notes()[0], plain);
+}
+
+#[test]
+fn the_largest_part_of_the_shift_change_stays_under_its_ceiling_and_is_one_that_was_accepted() {
+    let design = brilliant_at_172();
+    let plan = build_plan(&design, &target_at(1.7681), SAPPHIRE_CROWN, &[]);
+    let settings = quick();
+    let inputs = SearchInputs {
+        design: &design,
+        plan: &plan,
+        current_gem: None,
+        lighting: LightingPreset::RingLights,
+        settings: &settings,
+    };
+    let original = analyze(&design, true).expect("the design solves and closes");
+    let part = |upper: f64, accepts: &dyn Fn(&Attempt) -> bool| {
+        largest_part(&inputs, &original, upper, accepts, &|| false)
+            .expect("not stopped")
+            .map(|(fraction, _)| fraction)
+    };
+
+    let any = part(1.0, &|_| true).expect("a part of this small change is valid");
+    assert!(any > 0.0 && any < 1.0, "{any}");
+    let half = part(0.5, &|_| true).expect("a part under the ceiling is valid");
+    assert!(half > 0.0 && half < 0.5, "{half}");
+    assert_eq!(part(1.0, &|_| false), None, "nothing was accepted");
+
+    // Only the parts that turn the pavilion main by at most six tenths of its whole turn: the
+    // request of an attempt carries the angles it was asked for.
+    let main = tier_named(&design, "Pavilion Main");
+    let from = design.tiers[main].angle_deg;
+    let to = plan
+        .moving_angles()
+        .into_iter()
+        .find(|&(index, _)| index == main)
+        .expect("the pavilion main moves")
+        .1;
+    let near = |attempt: &Attempt| {
+        (attempt.requested.tiers[main].angle_deg - from).abs() <= 0.6 * (to - from).abs()
+    };
+    let bounded = part(1.0, &near).expect("a part within the bound");
+    assert!(bounded > 0.0 && bounded <= 0.6, "{bounded}");
+    assert!(bounded <= any, "{bounded} against {any}");
+}
+
+#[test]
+fn a_start_is_left_only_when_it_changes_the_look() {
+    let design = brilliant_at_172();
+    let plan = build_plan(&design, &target_at(1.7681), SAPPHIRE_CROWN, &[]);
+    let settings = quick();
+    let inputs = SearchInputs {
+        design: &design,
+        plan: &plan,
+        current_gem: None,
+        lighting: LightingPreset::RingLights,
+        settings: &settings,
+    };
+    let original = analyze(&design, true).expect("the design solves and closes");
+    let (start, _) = choose_start(&inputs, &original, &|| false).expect("not stopped");
+    assert_eq!(start.point, StartPoint::Shift, "the known-good sapphire case");
+
+    // The design's own look: a change this small keeps it, so the start stays.
+    let own = look_baseline(&original).expect("the brilliant has a look");
+    assert_eq!(start.keeps_look(&own), Some(true));
+    assert!(
+        look_keeping_start(&inputs, &original, &own, &start, &|| false)
+            .expect("not stopped")
+            .is_none(),
+        "a start that keeps the look is the start"
+    );
+
+    // The look of another stone (the same tiers, the stars nine degrees steeper): the Shift
+    // result does not keep it and neither does any part of the Shift change, the design as it
+    // is included, so the search is sent back to the design as it is.
+    let mut steeper = design.clone();
+    let star_tier = tier_named(&steeper, "Star");
+    steeper.tiers[star_tier].angle_deg = 24.0;
+    let steeper = analyze(&steeper, false).expect("the other stone solves and closes");
+    let foreign = look_baseline(&steeper).expect("the other stone has a look");
+    assert_eq!(start.keeps_look(&foreign), Some(false));
+    let left = look_keeping_start(&inputs, &original, &foreign, &start, &|| false)
+        .expect("not stopped")
+        .expect("a start that changes the look is left");
+    assert_eq!(left.point, StartPoint::Unchanged);
+    assert!(left.fraction <= 0.0, "{}", left.fraction);
+}
+
+#[test]
+fn a_search_that_keeps_the_look_ends_with_an_option_that_keeps_it_or_says_that_none_does() {
+    // Whatever the case turns out to be, the report is consistent: the first option keeps the
+    // look (found from the first start, or from the part of the Shift change the search started
+    // again from), or the search ran without the look and says so.
+    let design = brilliant_at_172();
+    let cases = [
+        (1.7681, SAPPHIRE_CROWN),
+        (1.5791, EMERALD_CROWN),
+        (2.2, SAPPHIRE_CROWN),
+    ];
+    for (index, crown) in cases {
+        let plan = build_plan(&design, &target_at(index), crown, &[]);
+        let report = run(&design, &plan, &quick()).expect("the search runs");
+        assert!(report.keep_look);
+        assert!(
+            !(report.look_start && report.look_fallback),
+            "{index}: a report of the run without the look starts where such a search starts"
+        );
+        if report.look_start {
+            assert_ne!(report.start, StartPoint::Shift, "{index}");
+            assert_eq!(
+                report.best().and_then(|best| best.validity.keeps_look()),
+                Some(true),
+                "{index}: the first option keeps the look"
+            );
+            assert!(
+                report
+                    .notes()
+                    .iter()
+                    .any(|note| note.contains("The search started again from")),
+                "{index}: {:?}",
+                report.notes()
+            );
+        } else if !report.look_fallback && report.free_tiers > 0 {
+            // The first run found it.
+            assert_ne!(
+                report.best().and_then(|best| best.validity.keeps_look()),
+                Some(false),
+                "{index}: the first option changes the look and no note says why"
+            );
+        }
+        assert!(listed_in_order(&report), "{index}");
+        for candidate in &report.candidates {
+            assert_eq!(candidate.validity.status, ValidityStatus::Valid, "{index}");
+        }
+    }
 }

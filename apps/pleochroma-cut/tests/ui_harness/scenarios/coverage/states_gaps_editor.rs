@@ -1,11 +1,11 @@
 //! Editor and viewport states that the other click-through states do not reach.
 //!
-//! They are the Files &
-//! Downloads tab pill, the editor's File menu, the Path-Traced Live Render view with its Optical
-//! Diagnostics button, metrics strip and panel, the Edit figures card's Contrast cell, the tier table's orbit column, the Tune tab's Jump
-//! to Best and Revert This Tier, the trial's Compare to Current, the Export dialog's Ray-Traced
-//! Fire box, the Optimize comparison pane, the Material Editor's Crystal Axis, Inclusion Families
-//! and Play-of-Color Size controls, and the Stone tab's Silk Turn.
+//! They are the places segment's three pills, the editor's File menu, the Path-Traced picture with
+//! its Optical Diagnostics button, metrics strip and panel, the figures card's Contrast cell
+//! against the Baseline, the tier table's orbit column, the Tune tab's Jump to Best and Revert
+//! This Tier, the trial's Compare to Current, the Export dialog's Ray-Traced Fire box, the
+//! Optimize comparison pane, the Material Editor's Crystal Axis, Inclusion Families and
+//! Play-of-Color Size controls, and the Stone tab's Silk Turn.
 //!
 //! Proves: in each state every enabled button, tab, check box and combo box of the scope is
 //! pressed once and every field touched (the engine of `overlays.rs`), after the state's `open`
@@ -13,12 +13,11 @@
 //!
 //! Some controls exist only in some shapes:
 //!
-//! * the Live Render tab starts in Solid (`startup_settings` writes `live_view_mode` 0 whatever
-//!   the settings remember), and the Optical Diagnostics button, the metrics strip and the panel
-//!   exist only in Path-Traced (mode 1);
-//! * the File menu items and the Files & Downloads pill are pressed by `press_typed`, which
-//!   records the activation; the smoke engine denies the pill by its label ("download" matches
-//!   the word in "Files & Downloads", a local tab, not a network call);
+//! * the picture starts in Solid, and the Optical Diagnostics button, the metrics strip and the
+//!   panel exist only in Path-Traced (`SolidPreviewModel.view_mode` 1);
+//! * the File menu items and the places pills are pressed by `press_typed`, which records the
+//!   activation; the smoke engine denies the Files & Downloads pill by its label ("download"
+//!   matches the word in "Files & Downloads", a local tab, not a network call);
 //! * the tier table's orbit button needs a column that fits: in a narrow dock the orbit column is
 //!   the first one `data_limit` hides;
 //! * the Tune tab's Jump to Best and Revert This Tier are enabled only for a tuned tier of
@@ -29,9 +28,11 @@
 use super::{
     super::{Piece, existing_install},
     overlay_states::{
-        Base, NONE, State, edit_tab, inspector, live_tab, parameters_stone_open, press,
+        Base, NONE, State, design_tab, edit_tab, inspector, parameters_stone_open, press,
     },
-    overlays, state_pieces,
+    overlays,
+    setups::wait_editor_design,
+    state_pieces,
     states_axis::design_material,
     states_dialogs::{material_open, saved_material},
     states_reach::scroll_scope,
@@ -44,8 +45,8 @@ use crate::support::{
 };
 use pleochroma_cut::{
     BaselineCell, BaselineModel, CompareModel, CrystalAxisEditorModel, EditorModel, EditorTierItem,
-    ExportModel, InclusionFamiliesModel, OpticalModel, RenderEffectsModel, StructureParamsModel,
-    TrialsModel, TuneModel, VariantsModel, ViewportModel, harness_support,
+    ExportModel, InclusionFamiliesModel, OpticalModel, RenderEffectsModel, SolidPreviewModel,
+    StructureParamsModel, TrialsModel, TuneModel, VariantsModel, ViewportModel, harness_support,
 };
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::time::Duration;
@@ -113,13 +114,18 @@ fn press_typed(app: &HarnessApp, label: &str, kind: &str) -> bool {
 // Top tab pill
 // ---------------------------------------------------------------------------------------------
 
-/// The Files & Downloads segment of the places segment, pressed through its accessible label (the
-/// segment's text carries no shortcut hint, and its accessible name is the full name), then the
-/// Live Render segment back. Proves each press selects its tab. The smoke engine never presses the pill: its deny rule "download" (network) matches
-/// the word in the label, but the pill only switches to the local Attachments view.
+/// The Files & Downloads and Cutting Instructions segments of the places segment, pressed through
+/// their accessible labels (the segment's text carries no shortcut hint, and its accessible name
+/// is the full name), then the Design segment back. Proves each press selects its place. The smoke
+/// engine never presses the Files & Downloads pill: its deny rule "download" (network) matches the
+/// word in the label, but the pill only switches to the local Attachments view.
 fn files_tab_pill(ctx: &mut Ctx<'_>) {
-    for (label, tab) in [("Files & Downloads", 2), ("Live Render", 0)] {
-        let pressed = press(ctx.app, label, None);
+    for (label, tab) in [
+        ("Files & Downloads", 2),
+        ("Cutting Instructions", 1),
+        ("Design", 0),
+    ] {
+        let pressed = press(ctx.app, label, Some("PlaceSeg")) || press(ctx.app, label, None);
         ctx.expect(
             pressed,
             "tab-pill",
@@ -170,13 +176,29 @@ fn file_menu_items(ctx: &mut Ctx<'_>) {
         return;
     }
     edit_tab(ctx.app);
-    // Load Selected from the empty Edit view; when the File button is not shown without a design,
-    // the callback it calls is driven and the item is pressed again further down.
+    // Load Selected over the library design (the base's click opened it for editing already; the
+    // item loads it again); when the File button is not shown, the callback it calls is driven
+    // and the item is pressed again further down. The File button belongs to the editor's dock,
+    // which the Tiers tab shows only while the picture is the editor's design
+    // (`ViewportModel.view_owner` 1); while a library design is on the picture the tab shows the
+    // read-only list instead. So the load is waited for until the editor's design is on the
+    // picture, and the dock is shown again.
     let loaded_by_menu = try_file_item(ctx.app, "Load Selected");
     if !loaded_by_menu {
-        ctx.report
-            .note("file menu: no File button over the empty Edit view; Load Selected was invoked");
-        ctx.app.ui().global::<EditorModel>().invoke_load_selected();
+        let ui = ctx.app.ui().clone_strong();
+        let viewport = ui.global::<ViewportModel>();
+        ctx.report.note(format!(
+            "file menu: no File button on the Tiers tab (view_owner {}, view_only_reason {}); Load Selected was invoked",
+            viewport.get_view_owner(),
+            viewport.get_view_only_reason()
+        ));
+        ui.global::<EditorModel>().invoke_load_selected();
+        wait_editor_design(&ui);
+        edit_tab(ctx.app);
+        let owner = viewport.get_view_owner();
+        ctx.report.note(format!(
+            "file menu: after Load Selected the picture's owner is {owner} (1 is the editor's design)"
+        ));
     }
     let has_design = {
         let editor = ctx.app.ui().global::<EditorModel>();
@@ -318,14 +340,14 @@ fn trials_compare_current(ctx: &mut Ctx<'_>) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Path-Traced Live Render view
+// Path-Traced picture
 // ---------------------------------------------------------------------------------------------
 
-/// The Live Render tab in Path-Traced mode, through the property the mode pill writes (its
-/// `changed` handler does the rest).
+/// The Design place with the picture in Path-Traced mode, through the property the mode pill
+/// writes (its `changed` handler does the rest).
 fn path_traced(a: &HarnessApp) {
-    live_tab(a);
-    a.ui().global::<ViewportModel>().set_live_view_mode(1);
+    design_tab(a);
+    a.ui().global::<SolidPreviewModel>().set_view_mode(1);
     pump(400);
 }
 
@@ -334,9 +356,10 @@ fn path_traced(a: &HarnessApp) {
 fn viewport_states() -> Vec<State> {
     vec![
         State {
-            // The Edit viewport's figures card with Baseline cells: Contrast sits after
-            // Extinction and carries its change; the card's click copies the figures.
-            name: "Edit view, figures card with a Contrast cell",
+            // The design viewport's figures card with Baseline cells (the editor's own design is on
+            // the picture): Contrast sits after Extinction and carries its change; the card's
+            // click copies the figures.
+            name: "Design place, figures card with a Contrast cell",
             base: Base::Design,
             scope: Some("EditFigures"),
             deny: NONE,
@@ -363,20 +386,20 @@ fn viewport_states() -> Vec<State> {
                     cell("Extinction", "Ext.", "28.9 %", "-1.1"),
                     cell("Contrast", "Contr.", "27.3", "+9"),
                     cell("Yield", "Yield", "41 %", "0"),
-                    cell("Warnings", "Warn.", "0", "0"),
+                    cell("Problem Facets", "Prob. Facets", "0", "0"),
                 ])));
                 pump(300);
             },
         },
         State {
-            name: "Live Render, Path-Traced, toolbar and metrics",
+            name: "Design place, Path-Traced, toolbar and metrics",
             base: Base::Design,
-            scope: Some("GemViewportView"),
+            scope: Some("SolidViewportView"),
             deny: NONE,
             open: path_traced,
         },
         State {
-            name: "Live Render, Optical Diagnostics panel",
+            name: "Design place, Optical Diagnostics panel",
             base: Base::Design,
             scope: Some("OpticalPanel"),
             deny: NONE,
@@ -549,8 +572,8 @@ fn table_states() -> Vec<State> {
 // Panes and dialogs
 // ---------------------------------------------------------------------------------------------
 
-/// Presses the Export dialog's own Ray-Traced renderer pill (the Live Render toolbar has a pill of
-/// the same name that sets the viewport's mode, not the export's).
+/// Presses the Export dialog's own Ray-Traced renderer pill (the picture toolbar has a pill of the
+/// same name that sets the viewport's mode, not the export's).
 fn dialog_ray_traced(a: &HarnessApp) {
     let pill = overlays::find_scope(a, "ExportDialog").and_then(|view| {
         view.by_label("Ray-Traced")
@@ -567,7 +590,7 @@ fn dialog_ray_traced(a: &HarnessApp) {
 fn pane_states() -> Vec<State> {
     vec![
         State {
-            name: "Edit view, Optimize comparison pane",
+            name: "Design place, Optimize comparison pane",
             base: Base::Design,
             scope: Some("OptimizerComparePane"),
             deny: NONE,
@@ -593,7 +616,7 @@ fn pane_states() -> Vec<State> {
             // dialog shows is overwritten: the dialog's own pill is pressed, as a user does, and
             // the pass then lists the box.
             open: |a| {
-                live_tab(a);
+                design_tab(a);
                 a.ui().global::<ExportModel>().set_is_open(true);
                 pump(300);
                 dialog_ray_traced(a);

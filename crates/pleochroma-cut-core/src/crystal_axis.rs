@@ -45,7 +45,7 @@ pub use rules::{
     DEFAULT_TOLERANCE_DEG, DEFAULT_WEIGHT_PER_DEG, OrientationRule, OrientationRuleKind,
     RuleStrength, default_rule,
 };
-pub use sentence::{orientation_sentence, orientation_sentence_with_index};
+pub use sentence::orientation_sentence_for_character;
 
 /// Components smaller than this count as exactly zero when a direction is turned into angles
 /// (the `y` of a tilt-90 axis comes out of `cos(90 deg)` as `6e-17`, not `0`).

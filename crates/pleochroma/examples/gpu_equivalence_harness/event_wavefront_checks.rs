@@ -5,6 +5,8 @@ use pleochroma::renderer::gpu::{
     frame::run_event_wavefront_equivalence,
 };
 
+use crate::summary::record_check;
+
 /// Runs event wavefront equivalence checks across material classes 1, 2, and 3.
 ///
 /// Class 1 covers studio and HDR environments, a frosted girdle, scattering (studio and
@@ -26,7 +28,11 @@ pub fn run_event_wavefront_pipeline_checks(ctx: &GpuContext) -> bool {
             _ => "unknown",
         };
         let equiv = run_event_wavefront_equivalence(ctx, class);
-        let passed = equiv.passed();
+        let passed = record_check(
+            &format!("event wavefront vs megakernel: {label}"),
+            equiv.total_pixels,
+            equiv.passed(),
+        );
         println!(
             "[Event Wavefront] {label} equivalence ... {}",
             if passed { "PASS" } else { "FAIL" }

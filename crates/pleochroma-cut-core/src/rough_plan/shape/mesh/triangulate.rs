@@ -31,7 +31,9 @@ pub(super) fn triangulate(loops: &[Vec<DVec3>], normal: DVec3, min_area: f64) ->
             holes.push(outline.clone());
         }
     }
-    // A hole goes into the first outline that contains it, rightmost hole first.
+    // A hole goes into the innermost (smallest) outline that contains it, rightmost hole
+    // first: an island inside a cavity is an outline of its own, and its holes belong to it.
+    let areas: Vec<f64> = outlines.iter().map(|outline| signed(outline)).collect();
     holes.sort_by(|a, b| {
         let right = |h: &[DVec3]| {
             h.iter()
@@ -40,14 +42,17 @@ pub(super) fn triangulate(loops: &[Vec<DVec3>], normal: DVec3, min_area: f64) ->
         };
         right(b).total_cmp(&right(a))
     });
-    for hole in holes {
+    for (index, hole) in holes.iter().enumerate() {
         let probe = flat(hole[0]);
-        let home = outlines.iter().position(|outline| {
-            let ring: Vec<(f64, f64)> = outline.iter().map(|&p| flat(p)).collect();
-            point_in_ring(probe, &ring)
-        });
+        let home = (0..outlines.len())
+            .filter(|&k| {
+                let ring: Vec<(f64, f64)> = outlines[k].iter().map(|&p| flat(p)).collect();
+                point_in_ring(probe, &ring)
+            })
+            .min_by(|&a, &b| areas[a].total_cmp(&areas[b]));
         if let Some(home) = home {
-            outlines[home] = bridge(&outlines[home], &hole, &flat);
+            // The holes not joined yet must not lie across the bridge either.
+            outlines[home] = bridge(&outlines[home], hole, &holes[index + 1..], &flat);
         }
     }
 
@@ -82,8 +87,14 @@ fn segments_cross(a1: (f64, f64), a2: (f64, f64), b1: (f64, f64), b2: (f64, f64)
 }
 
 /// `outline` with `hole` joined in along the shortest bridge from the hole's rightmost
-/// vertex to an outline vertex that sees it.
-fn bridge(outline: &[DVec3], hole: &[DVec3], flat: &impl Fn(DVec3) -> (f64, f64)) -> Vec<DVec3> {
+/// vertex to an outline vertex that sees it: the bridge crosses neither the outline, nor the
+/// hole, nor any of the `others` (holes not joined yet).
+fn bridge(
+    outline: &[DVec3],
+    hole: &[DVec3],
+    others: &[Vec<DVec3>],
+    flat: &impl Fn(DVec3) -> (f64, f64),
+) -> Vec<DVec3> {
     let hi = (0..hole.len())
         .max_by(|&a, &b| flat(hole[a]).0.total_cmp(&flat(hole[b]).0))
         .unwrap_or(0);
@@ -104,7 +115,7 @@ fn bridge(outline: &[DVec3], hole: &[DVec3], flat: &impl Fn(DVec3) -> (f64, f64)
             (0..ring.len())
                 .all(|i| !segments_cross(from, to, flat(ring[i]), flat(ring[(i + 1) % ring.len()])))
         };
-        clear_of(outline) && clear_of(hole)
+        clear_of(outline) && clear_of(hole) && others.iter().all(|other| clear_of(other))
     };
     let at = candidates
         .iter()

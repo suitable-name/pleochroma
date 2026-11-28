@@ -175,6 +175,7 @@ fn session(
             peer: None,
             label: None,
             payload_encoding: PayloadEncoding::Raw,
+            source_differs: false,
         };
         registry.insert(info, Box::new(near), None);
         listener.accept().unwrap().0

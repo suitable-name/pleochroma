@@ -43,6 +43,48 @@ fn frosting_row_count(db: &Database) -> i64 {
         .unwrap()
 }
 
+/// A damaged row is skipped and never widened: a slot list with a token that is not a number
+/// would read as the whole tier once the bad token was dropped, and a tier outside the `u32`
+/// range would fail the read of the whole design.
+#[test]
+fn a_damaged_frosting_row_is_skipped_and_never_widened() {
+    let db = in_memory_db();
+    let id = save_entry(&db, "Damaged");
+    db.set_diagram_frosting(id, &sample()).unwrap();
+    db.conn
+        .execute_batch(&format!(
+            "INSERT INTO diagram_frosting (entry_id, tier, facet_slots)
+             VALUES ({id}, 5, 'x'), ({id}, 6, '1,,2'), ({id}, -3, '1'), ({id}, 4294967296, '')"
+        ))
+        .expect("raw rows");
+    assert_eq!(db.diagram_frosting(id).unwrap(), sample());
+    assert_eq!(db.all_diagram_frosting().unwrap()[&id], sample());
+    assert_eq!(
+        db.get_diagram_full(id).unwrap().unwrap().frosting,
+        sample(),
+        "one damaged row does not block opening the design"
+    );
+}
+
+/// A write that fails after the old rows were removed puts them back: the design keeps the
+/// frosting it had.
+#[test]
+fn a_failing_write_keeps_the_frosting_the_design_had() {
+    let db = in_memory_db();
+    let id = save_entry(&db, "Failing");
+    db.set_diagram_frosting(id, &sample()).unwrap();
+    db.conn
+        .execute_batch(
+            "CREATE TRIGGER refuse_tier_nine BEFORE INSERT ON diagram_frosting
+             WHEN NEW.tier = 9 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+
+    let refused = [StoredTierFrosting::whole(1), StoredTierFrosting::whole(9)];
+    assert!(db.set_diagram_frosting(id, &refused).is_err());
+    assert_eq!(db.diagram_frosting(id).unwrap(), sample());
+}
+
 #[test]
 fn a_design_without_frosting_reads_as_unfrosted() {
     let db = in_memory_db();

@@ -9,6 +9,7 @@
 //! ([`setup_help_callbacks`]) and the glossary dialog's list.
 
 use super::{
+    figures,
     glossary::{self, GlossaryEntry},
     history::Trail,
     manual::{self, NavRow, nav_rows},
@@ -22,8 +23,8 @@ use crate::{
 };
 use pleochroma_editor::guide::viewing_events as events;
 use slint::{
-    CloseRequestResponse, ComponentHandle, ModelRc, SharedString, StyledText, Timer, TimerMode,
-    VecModel, Weak, winit_030::WinitWindowAccessor,
+    CloseRequestResponse, ComponentHandle, Image, ModelRc, SharedString, StyledText, Timer,
+    TimerMode, VecModel, Weak, winit_030::WinitWindowAccessor,
 };
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
@@ -137,6 +138,11 @@ fn slint_block(block: &Block) -> HelpBlock {
         )),
         weights: ModelRc::new(VecModel::from(block.weights.clone())),
         header: block.header,
+        image: if block.kind == BlockKind::Figure {
+            figures::image_for(&block.marker).unwrap_or_default()
+        } else {
+            Image::default()
+        },
         section: to_i32(block.section),
     }
 }
@@ -232,6 +238,15 @@ fn show_place(host: &Host, place: Place, record: bool) {
     };
     let model = host.window.global::<HelpModel>();
     if reload {
+        // The pictures of the chapter left behind are dropped before this one's are decoded.
+        figures::keep_only(
+            chapter
+                .parsed
+                .blocks
+                .iter()
+                .filter(|block| block.kind == BlockKind::Figure)
+                .map(|block| block.marker.as_str()),
+        );
         model.set_blocks(blocks_model(&chapter.parsed.blocks));
         model.set_chapter_title(chapter.label.as_str().into());
     }

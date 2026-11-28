@@ -5,7 +5,7 @@ use super::{
     dp::run_order_dp,
     dp_capped::run_order_dp_capped,
     piece::{ASSIGNMENTS, Norm, best_pick, stone_value},
-    tests::{Lcg, box_design, close, random_designs, settings_with},
+    tests::{Lcg, box_design, close, cube, random_designs, settings_with},
     tree::layout_from_tree,
     *,
 };
@@ -94,6 +94,21 @@ fn assert_table_picks(grid: &Grid, table: &PieceTable, norms: &[Norm], min_width
                 }
             }
         }
+    }
+}
+
+#[test]
+fn the_stone_box_of_a_run_of_cells_is_the_hand_counted_kerf_and_allowance_arithmetic() {
+    // 10 mm, four cells: a unit is (10 + 0.3 kerf) / 4 = 2.575 mm. A run of g cells loses one
+    // kerf, and the stone loses the allowance (0.2) on both sides of the piece.
+    let settings = settings_with(1, 0.3, 0.2, 0.5);
+    let grid = Grid::with_cells(&cube(10.0), &settings, [4, 4, 4]);
+    for (cells, expected) in [(1, 2.575 - 0.3 - 0.4), (2, 4.45), (3, 7.025), (4, 9.6)] {
+        let stone_box = grid.stone_box([cells; 3]);
+        assert!(
+            stone_box.iter().all(|&side| close(side, expected, 1e-12)),
+            "{cells} cells: {stone_box:?}, expected {expected}"
+        );
     }
 }
 

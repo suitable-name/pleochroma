@@ -434,8 +434,27 @@ mod tests {
         );
     }
 
-    /// The case table reaches every branch of the estimator: reflections and passes, with and
-    /// without the second order.
+    /// The shader clamps its tentative-collision cap to the CPU's floor of 1024, so a case whose
+    /// CPU cap is above it would compare a longer CPU loop with the clamped GPU one. No case of
+    /// the table is, which keeps the bank a comparison of equal loops.
+    #[test]
+    fn no_case_needs_more_tentative_collisions_than_the_gpu_follows() {
+        use crate::optics::raytracer::scattering::delta_tracking::{
+            MAX_TENTATIVE_COLLISIONS, tentative_collision_cap,
+        };
+        for (case, structure) in build_cases() {
+            let cap = tentative_collision_cap(structure.majorant(), case.dir[3]);
+            assert!(
+                cap <= MAX_TENTATIVE_COLLISIONS,
+                "cap {cap} for majorant {} over length {}",
+                structure.majorant(),
+                case.dir[3]
+            );
+        }
+    }
+
+    /// The case table reaches both outcomes of the estimator: reflections and passes. It does
+    /// not assert the second order.
     #[test]
     fn the_case_table_covers_reflections_and_passes() {
         let (mut reflected, mut passed) = (0, 0);

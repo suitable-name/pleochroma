@@ -24,9 +24,9 @@ Two kinds of inclusion are modeled:
 
 A third kind, **Random Needles**, points in every direction. It gives a rutilated quartz its look: the same scattering strength whichever way you look.
 
-### Why Blue or Grey
+### Why Blue or Gray
 
-Fine inclusions scatter short wavelengths more than long ones, so very fine silk looks bluish-white. Coarse inclusions scatter every wavelength alike and look grey or white. The **Silk Color** setting chooses between them (see below).
+Fine inclusions scatter short wavelengths more than long ones, so very fine silk looks bluish-white. Coarse inclusions scatter every wavelength alike and look gray or white. The **Silk Color** setting chooses between them (see below).
 
 ### Faceted Stones and Cabochons, Honestly
 
@@ -58,12 +58,12 @@ The strengths are anchored on the plain haze values the program already uses for
 
 ## In the Stone Tab
 
-Open the **Stone** tab of the Parameters dock (Chapter 2). The **Inclusions** group is under **Edge Rounding**. It shows the presets of the stone's material as buttons, **None** first. **None** is the plain stone. The settings below show once a preset is on, and each change is one undoable edit that is saved in the design:
+Open the **Stone** tab of the side panel (Chapter 2). The **Inclusions** group is under **Edge Rounding**. It shows the presets of the stone's material as buttons, **None** first. **None** is the plain stone. The settings below show once a preset is on, and each change is one undoable edit that is saved in the design:
 
 - **Density**: how many inclusions the stone holds, from 0 to 1. About 0.35 is the usual amount.
 - **Set Silk Turn** and **Silk Turn**: see below.
 - **Sheen**: how widely the light spreads off the inclusions. **Preset's Own** keeps the preset's width, **Soft** makes the cone wider (a diffuse glow), **Sharp** narrower (sharp streaks).
-- **Silk Color**: **Preset's Own**, **Grey** (white scattered light), **Slightly Blue** or **Blue** (the bluish look of fine silk). **Fine Silk** is blue by default.
+- **Silk Color**: **Preset's Own**, **Gray** (white scattered light), **Slightly Blue** or **Blue** (the bluish look of fine silk). **Fine Silk** is blue by default.
 - **Show Silk Directions**: see below.
 
 A preset that needs a Second Axis you have not set is dimmed, and its tooltip says "Not available yet: this preset needs a Second Axis. Set the Crystal Axis for this stone and set its Second Axis first." An amber note under the group explains why when a preset is not available. With the view on **Ray-Traced**, the group adds "Ray-Traced ignores Inclusions. Switch to Path-Traced to see them."
@@ -91,11 +91,11 @@ A custom material can carry up to four inclusion **families** of its own. Open t
 - **Kind**: **Needles**, **Plates** or **Random Needles**.
 - **Needle Axis** (or **Plate Normal**): **Along the Crystal Axis**, **In the Basal Plane**, **Along the Alpha Axis** or **Tilted**. The basal plane and the tilted direction show a **Turn** in degrees, and the tilted one also a **Tilt**, the angle from the crystal axis. Random Needles have no direction.
 - **Density**: how strongly the family scatters. The design's Density slider scales it further.
-- **Color**: **Grey**, **Slightly Blue**, **Blue** or **Strong Blue**.
+- **Color**: **Gray**, **Slightly Blue**, **Blue** or **Strong Blue**.
 - **Cone Width** (**Gloss Width** for plates): a small value gives a sharp streak, a large one a soft glow.
 - **Forwardness** for needles: how far the scattered light is thrown forward along the cone.
 
-Under the list a note says what the families do for the material's character, and warns when a direction is not available for it (the alpha direction needs a biaxial material). The families are saved with the material, in your catalogue and in the `[material.custom]` table of any design that uses it. They are expressed in the material's own crystal frame, so they follow the stone's Crystal Axis when a design sets one.
+Under the list a note says what the families do for the material's character, and warns when a direction is not available for it (the alpha direction needs a biaxial material). The families are saved with the material, in your catalog and in the `[material.custom]` table of any design that uses it. They are expressed in the material's own crystal frame, so they follow the stone's Crystal Axis when a design sets one.
 
 ## Where the Inclusions Show and Where They Do Not
 
@@ -123,7 +123,7 @@ A design's inclusion choice is saved in an optional `[render_effects.inclusions]
 | The **Inclusions** group says "This material has no inclusion presets." | The material is isotropic or has no entry. | Pick another material, or add families to a custom material. |
 | **Cat's-Eye Silk** is dimmed | The stone's Crystal Axis or Second Axis is not set. | Set both in the **Crystal Axis** section (Chapter 25). |
 | The preset shows no change | The view is Ray-Traced, or Density is near 0. | Switch to Path-Traced; raise the Density. |
-| The silk looks grey, not blue | **Silk Color** is Grey, or the preset is coarse. | Pick **Blue**. |
+| The silk looks gray, not blue | **Silk Color** is Gray, or the preset is coarse. | Pick **Blue**. |
 | A sapphire shows no six rays | A faceted stone shows broken fragments, not a smooth star. | See "Faceted Stones and Cabochons, Honestly". |
 
 ## Next Steps

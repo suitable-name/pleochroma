@@ -8,17 +8,17 @@
 //! release.
 
 use pleochroma::render_setup::inclusion_scale;
-use pleochroma_cut_core::{Edit, StoneRenderEffects, crystal_axis::orientation_sentence};
+use pleochroma_cut_core::{Edit, StoneRenderEffects};
 
 use super::{
-    axis::{effective_orientation, has_axis, material_default_orientation},
+    axis::{effective_orientation, has_axis, material_default_orientation, orientation_words},
     materials::{
         MaterialIdentity, body_color_available, body_color_label, effective_ri_text,
         material_identity, material_summary, resolved_gem,
     },
     narrow, parse_optional_positive, trimmed,
 };
-use crate::app_state::AppState;
+use crate::{app_state::AppState, design_state::apply_keeping_solve};
 
 /// The edge-rounding slider's range, in model units (the furnace-verified ceiling).
 pub const EDGE_ROUNDING_RANGE: (f32, f32) = (0.0, 0.03);
@@ -125,8 +125,7 @@ pub fn stone_view(state: &AppState) -> StoneView {
         axis_second_deg: effects.c_axis_second_azimuth_deg.map_or(0.0, narrow),
         axis_material_default: material_default.is_some(),
         axis_summary: effective_orientation(state)
-            .map(|orientation| orientation_sentence(&orientation))
-            .unwrap_or_default(),
+            .map_or_default(|orientation| orientation_words(state, &orientation)),
     }
 }
 
@@ -140,7 +139,7 @@ pub fn set_stone_width(state: &mut AppState, text: &str) -> Result<bool, String>
     let girdle_diameter_mm = parse_optional_positive("Stone width", text)?;
     if girdle_diameter_mm.is_some_and(|mm| mm > MAX_WIDTH_MM) {
         return Err(format!(
-            "Stone width must be at most {MAX_WIDTH_MM} millimetres."
+            "Stone width must be at most {MAX_WIDTH_MM} millimeters."
         ));
     }
     if girdle_diameter_mm == state.session.design.girdle_diameter_mm {
@@ -172,9 +171,7 @@ pub(super) fn update_effects(
     if next == current {
         return Ok(false);
     }
-    state
-        .session
-        .apply(Edit::SetRenderEffects { effects: next })
+    apply_keeping_solve(state, Edit::SetRenderEffects { effects: next })
         .map(|_| true)
         .map_err(|error| error.to_string())
 }

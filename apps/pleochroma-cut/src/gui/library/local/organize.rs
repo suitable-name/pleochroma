@@ -652,7 +652,7 @@ mod tests {
             shape: Some("Oval".to_string()),
             lw_ratio: Some("0.30000000000000004".to_string()),
             refractive_index: Some("1.0000000000000002".to_string()),
-            ..MetadataUpdate::default()
+            ..MetadataUpdate::clear_all()
         };
         db.update_diagram_metadata(entry_id, &update)
             .expect("store the doubles");

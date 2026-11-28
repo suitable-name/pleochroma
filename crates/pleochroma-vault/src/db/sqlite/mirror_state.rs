@@ -164,21 +164,13 @@ fn hash_from_blob(bytes: &[u8]) -> Option<[u8; 32]> {
 mod tests {
     use super::*;
 
+    /// An in-memory database: nothing is written to disk, so the returned path is empty and
+    /// removing it does nothing.
     fn temp_db() -> (Database, std::path::PathBuf) {
-        // Parallel tests can build the same process-id and clock-nanos name in one tick,
-        // so a monotonic counter makes each call's name unique.
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "pleochroma-vault-mirror-state-test-{}-{}-{n}.sqlite",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let db = Database::new(Some(path.to_str().unwrap())).unwrap();
-        (db, path)
+        (
+            Database::new(Some(":memory:")).unwrap(),
+            std::path::PathBuf::new(),
+        )
     }
 
     #[test]

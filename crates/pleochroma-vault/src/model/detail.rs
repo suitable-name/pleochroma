@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 /// [`crate::model::metadata_update::MetadataUpdate`] for the narrower, hand-correction
 /// path that does NOT go through this type (a naive read-modify-write through this
 /// struct would silently zero every field a scraped record doesn't carry).
+///
+/// The serde form of this type is part of the browser library's storage format
+/// (`pleochroma-web-core`'s record store). A field added later carries `#[serde(default)]`, so
+/// a record stored before it existed still loads.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct FacetingDiagramDetail {
     /// The source page's URL this detail was scraped from, or empty for a locally
@@ -109,9 +113,11 @@ pub struct FacetingDiagramDetail {
     /// What `RangeFilter::has_concave` tests. Separate from [`Self::facets_count`],
     /// whose `"55+6"` text is parsed into `facets`/`girdle_facets` and must stay
     /// two-component.
+    #[serde(default)]
     pub concave_tiers: u32,
     /// How many concave placements the design has in total (a concave tier can be
     /// repeated around the stone); `0` for a planar design. Counted apart from the
     /// flat `facets` so existing facet-count filters keep their meaning.
+    #[serde(default)]
     pub concave_facets: u32,
 }

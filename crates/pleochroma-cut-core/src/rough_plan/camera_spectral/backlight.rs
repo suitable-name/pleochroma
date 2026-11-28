@@ -4,8 +4,10 @@
 use pleochroma::color::led::LedKind;
 
 use super::{
-    GRID_FIRST_NM, GRID_LEN, GRID_STEP_NM, SpectralError, csv::read_curve, grid_wavelength_nm,
-    response::CameraResponse,
+    GRID_LEN, SpectralError,
+    csv::read_curve,
+    grid_wavelength_nm,
+    response::{CameraResponse, interpolate_on_grid},
 };
 
 /// Where a backlight spectrum came from.
@@ -65,23 +67,30 @@ pub struct BacklightSpectrum {
     tilt: SpectralTilt,
 }
 
+/// `spd` divided by its largest value; unchanged when that is not positive.
+fn scaled_to_peak(spd: &[f64; GRID_LEN]) -> [f64; GRID_LEN] {
+    let peak = spd.iter().fold(0.0_f64, |m, v| m.max(*v));
+    let mut out = *spd;
+    if peak > 0.0 {
+        for v in &mut out {
+            *v /= peak;
+        }
+    }
+    out
+}
+
 fn normalise_peak(spd: &[f64; GRID_LEN]) -> Result<[f64; GRID_LEN], SpectralError> {
     if spd.iter().any(|e| !e.is_finite() || *e < 0.0) {
         return Err(SpectralError::InvalidInput(
             "backlight SPD must be finite and non-negative".to_owned(),
         ));
     }
-    let peak = spd.iter().fold(0.0_f64, |m, v| m.max(*v));
-    if peak <= 0.0 {
+    if spd.iter().all(|e| *e <= 0.0) {
         return Err(SpectralError::InvalidInput(
             "backlight SPD is zero everywhere".to_owned(),
         ));
     }
-    let mut out = *spd;
-    for v in &mut out {
-        *v /= peak;
-    }
-    Ok(out)
+    Ok(scaled_to_peak(spd))
 }
 
 impl BacklightSpectrum {
@@ -98,7 +107,8 @@ impl BacklightSpectrum {
     }
 
     /// A measured SPD from a `wavelength_nm, power` CSV (any spacing; resampled linearly,
-    /// 0 outside the source range).
+    /// 0 outside the source range; a table finer than the grid is averaged over each grid
+    /// cell; a decimal comma is read in lines with a semicolon or tab).
     ///
     /// # Errors
     /// See [`SpectralError`].
@@ -106,24 +116,17 @@ impl BacklightSpectrum {
         Self::from_grid(&read_curve(text)?)
     }
 
-    /// A bundled CIE LED illuminant.
+    /// A bundled CIE LED illuminant, normalised to peak 1.
     ///
-    /// # Errors
-    /// Never in practice (the table is non-empty); the `Result` keeps the signature uniform.
-    pub fn from_led(kind: LedKind) -> Result<Self, SpectralError> {
-        Ok(Self {
-            spd: normalise_peak(kind.samples())?,
+    /// The bundled tables are finite, non-negative and not zero everywhere (a test checks every
+    /// kind), so there is nothing to refuse.
+    #[must_use]
+    pub fn from_led(kind: LedKind) -> Self {
+        Self {
+            spd: scaled_to_peak(kind.samples()),
             source: BacklightSource::Led(kind),
             tilt: SpectralTilt::IDENTITY,
-        })
-    }
-
-    /// The CIE LED illuminant whose published CCT is nearest to `cct_k`.
-    ///
-    /// # Errors
-    /// As [`Self::from_led`].
-    pub fn from_cct_k(cct_k: f64) -> Result<Self, SpectralError> {
-        Self::from_led(LedKind::closest_to_cct(cct_k))
+        }
     }
 
     /// The SPD on the grid, peak 1.
@@ -147,24 +150,14 @@ impl BacklightSpectrum {
     /// Linear interpolation of the SPD; 0 outside 380 to 780 nm.
     #[must_use]
     pub fn spectral_power(&self, lambda_nm: f64) -> f64 {
-        let position = (lambda_nm - GRID_FIRST_NM) / GRID_STEP_NM;
-        if !(0.0..=(GRID_LEN - 1) as f64).contains(&position) {
-            return 0.0;
-        }
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "position is checked to lie in 0..=GRID_LEN-1 above, so the floor is a small non-negative index"
-        )]
-        let lo = (position.floor() as usize).min(GRID_LEN - 2);
-        let t = position - lo as f64;
-        (self.spd[lo + 1] - self.spd[lo]).mul_add(t, self.spd[lo])
+        interpolate_on_grid(&self.spd, lambda_nm)
     }
 
     /// This spectrum multiplied by `tilt` (peak renormalised); tilts accumulate.
     ///
     /// # Errors
-    /// Cannot fail for a valid spectrum and finite tilt; kept for uniformity.
+    /// [`SpectralError::InvalidInput`] when the tilt is not finite or so large that the product
+    /// is not finite, or leaves the spectrum zero everywhere.
     pub fn with_tilt(&self, tilt: SpectralTilt) -> Result<Self, SpectralError> {
         let mut spd = self.spd;
         for (i, v) in spd.iter_mut().enumerate() {
@@ -209,7 +202,7 @@ impl BacklightSpectrum {
         let target = chromaticity(white_rgb);
         let mut best: Option<(LedKind, f64)> = None;
         for kind in LedKind::ALL {
-            let led = Self::from_led(kind)?;
+            let led = Self::from_led(kind);
             let rgb = led.camera_rgb(response);
             if rgb.iter().any(|v| !v.is_finite() || *v <= 0.0) {
                 continue;
@@ -225,7 +218,7 @@ impl BacklightSpectrum {
                 "no LED illuminant gives a positive camera RGB under this response".to_owned(),
             ));
         };
-        let base = Self::from_led(kind)?;
+        let base = Self::from_led(kind);
         let (tilt, residual) = fit_white_point_tilt(&base, response, white_rgb)?;
         Ok(BacklightFit {
             backlight: base.with_tilt(tilt)?,

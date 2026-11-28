@@ -58,7 +58,9 @@ fn mark_done(progress: &mut Progress, plan: &CuttingPlan, positions: &[usize]) {
 fn a_planar_designs_steps_follow_the_sheet_rows() {
     let design = round_brilliant();
     let solved = design.solve().expect("every tier is pinned");
-    let sheet = design.cutting_sheet(&solved);
+    let sheet = design
+        .try_cutting_sheet(&solved)
+        .expect("the solve has one entry per tier");
     let plan = build_plan(&design, &solved, &[]).expect("a plan");
 
     assert_eq!(plan.steps.len(), sheet.rows.len());
@@ -68,7 +70,7 @@ fn a_planar_designs_steps_follow_the_sheet_rows() {
         assert_eq!(step.code, row.code);
         assert_eq!(step.name, row.name);
         assert_eq!(step.angle_deg, row.angle_deg);
-        assert_eq!(step.meet, row.instruction());
+        assert_eq!(step.meet, row.instruction_on_gear(plan.gear_teeth));
         assert_eq!(step.mast, Some(row.mast));
         assert_eq!(step.depth_mm, row.depth_mm);
     }
@@ -116,7 +118,9 @@ fn a_reordered_planar_design_changes_the_steps_not_the_rule() {
 fn a_design_with_a_concave_tier_follows_the_cutting_order_of_the_sheet() {
     let design = Design::concave_fixture();
     let solved = design.solve().expect("the fixture's flat tiers solve");
-    let sheet = design.cutting_sheet(&solved);
+    let sheet = design
+        .try_cutting_sheet(&solved)
+        .expect("the solve has one entry per tier");
     let plan = build_plan(&design, &solved, &[]).expect("a plan");
 
     let tiers: Vec<TierRef> = plan.steps.iter().map(|step| step.tier).collect();
@@ -141,7 +145,7 @@ fn a_design_with_a_concave_tier_follows_the_cutting_order_of_the_sheet() {
         };
         assert_eq!(step.name, expected_name);
         assert_eq!(step.angle_deg, row.angle_deg);
-        assert_eq!(step.meet, row.instruction());
+        assert_eq!(step.meet, row.instruction_on_gear(plan.gear_teeth));
     }
 
     // Pavilion and girdle tiers first, then the groove, the crowns, then the dimple; a concave
@@ -188,7 +192,7 @@ fn a_concave_step_carries_its_tool_line_and_no_mast() {
         );
         assert!(
             line.contains("mm"),
-            "the fixture has a girdle diameter, so the tool is also given in millimetres"
+            "the fixture has a girdle diameter, so the tool is also given in millimeters"
         );
     }
     for position in 0..design.tiers.len() {
@@ -373,7 +377,7 @@ fn the_signature_changes_with_the_depth_and_the_cheater_offset() {
     let flat = TierRef::Flat(1);
     assert!(
         step_for(&before, flat).depth_mm.is_some(),
-        "the fixture has a girdle diameter, so a depth in millimetres"
+        "the fixture has a girdle diameter, so a depth in millimeters"
     );
     assert_ne!(
         step_for(&before, flat).depth_mm,
@@ -387,7 +391,7 @@ fn the_signature_changes_with_the_depth_and_the_cheater_offset() {
     assert_ne!(
         step_named(&before, "Groove").signature,
         step_named(&after, "Groove").signature,
-        "so is a tool of a different size in millimetres"
+        "so is a tool of a different size in millimeters"
     );
 
     let mut with_offset = round_brilliant();
@@ -649,7 +653,7 @@ fn a_page_reads_like_the_cutting_sheet_row() {
     assert!(page.chips.iter().all(|chip| !chip.ticked));
     assert_eq!(
         page.depth, "Mast 0.5900",
-        "no girdle diameter, so no millimetres"
+        "no girdle diameter, so no millimeters"
     );
     assert_eq!(page.cheater, "");
     assert_eq!(page.tool, "");

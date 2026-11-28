@@ -63,7 +63,11 @@ fn polish_stage_is_deterministic_for_identical_inputs() {
     let a = run();
     let b = run();
     assert_eq!(a.point, b.point);
-    assert!((a.score - b.score).abs() < f32::EPSILON);
+    assert_eq!(
+        a.score.to_bits(),
+        b.score.to_bits(),
+        "the same inputs give the same score bit for bit"
+    );
     assert_eq!(a.evaluations, b.evaluations);
     assert_eq!(a.cancelled, b.cancelled);
 }

@@ -1,9 +1,11 @@
 // Adapted from pleochroma geometry/stone_metrics; MIT, Copyright (c) 2026 Niklas Gussek.
 // Full license: LICENSE-MIT in this directory.
-use super::{caliper::caliper_extents, normalize::SolidVertex};
+use super::{
+    caliper::caliper_extents,
+    normalize::{EPS_FACE, SolidVertex},
+};
 use glam::DVec3;
 use pleochroma::geometry::stone_metrics::{SolidMesh, SolidMetrics, SolidStatus};
-const EPS_FACE: f64 = 2e-5;
 const GIRDLE_NY: f64 = 1e-3_f32 as f64;
 pub(super) type FaceRing = Option<(Vec<DVec3>, DVec3)>;
 pub(super) struct Arrangement {

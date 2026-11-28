@@ -1,4 +1,4 @@
-# 2. Browsing the Catalogue and Viewing a Design
+# 2. Browsing the Catalog and Viewing a Design
 
 ## What You Will Do
 
@@ -8,14 +8,16 @@ tilt-performance graph to judge how a cut behaves as it tilts.
 
 ## Searching and Filtering
 
-The catalogue panel on the left lists every design matching your current
+The catalog panel on the left lists every design matching your current
 search and filters, and its header reads "Catalog (N of M)" — how many
 match versus how many exist in total. If nothing matches, it shows "No
 diagrams found / Try adjusting your search terms or filters."
 
 - **Search box** (top toolbar): matches against a design's title and
   designer. Its hint text reads "Search title or designer... (Ctrl+F)", and
-  Ctrl+F jumps to it. A note is not part of the match — see Chapter 12. A small
+  Ctrl+F jumps to it, on every page and in every tab of the side panel (the tier list's own filter
+  is Ctrl+Shift+F, Chapter 3). Clicking into the box, Tab or Ctrl+F unfolds the catalog panel if it was folded, so
+  typing always shows the rows. A note is not part of the match — see Chapter 12. A small
   "×" appears once you've typed something, to clear it in one click.
 - **Shape** and **Gear** drop-downs: filter to a specific shape
   classification or index-gear size.
@@ -31,20 +33,20 @@ top to bottom:
 
 1. A live count: "N of M designs match."
 2. Four range sliders, each spanning the *actual* range present in your
-   catalogue (not a fixed scale): **Refractive Index**, **L/W Ratio**,
+   catalog (not a fixed scale): **Refractive Index**, **L/W Ratio**,
    **Volume (Vol/W³)**, **Facet Count**. Drag either handle; dragging one
    past the other pushes it along.
 3. **RI Match (Current Material)** — a second, independent way to filter
-   by refractive index: instead of a min/max range, this centres a
-   tolerance band on a chosen value ("Centre X ± Y"). The **Use Current
-   Material** button snaps the centre to whatever material is currently
+   by refractive index: instead of a min/max range, this centers a
+   tolerance band on a chosen value ("Center X ± Y"). The **Use Current
+   Material** button snaps the center to whatever material is currently
    loaded in the 3D viewport, so you can quickly ask "what else in my
    library has roughly this stone's RI?"
 4. **Show Ignored Designs** — a toggle to include designs you have marked
-   Ignored (see the catalogue card's right-click menu, below) in your
+   Ignored (see the catalog card's right-click menu, below) in your
    results. Off by default; ignored rows that are shown render visually
    distinct (dimmed, amber-bordered).
-5. **Tilt Performance** filters — narrow the catalogue by how a design
+5. **Tilt Performance** filters — narrow the catalog by how a design
    actually performs when tilted, e.g. "Windowing at most 20% (worst,
    ±45°)." Build one with the metric drop-down (Brilliance / Extinction /
    Windowing), the "at most" / "at least" choice, a threshold percentage
@@ -52,12 +54,12 @@ top to bottom:
    then click **+ Add Filter**. If any active tilt filter is excluding
    designs that have no computed tilt curve yet, an amber notice tells you
    how many. In the Advanced interface (Chapter 17) it also offers a **Compute
-   Missing Tilt Curves** button to fill that gap for the whole catalogue in the
+   Missing Tilt Curves** button to fill that gap for the whole catalog in the
    background; in the Simple interface the notice says to switch to Advanced
    for it.
 6. **My Designs Only** and **Tags** — restrict the list to the designs you
    imported yourself, or to one tag (click a tag chip again to stop). **My
-   Designs Only** is greyed out while a remote library is showing.
+   Designs Only** is grayed out while a remote library is showing.
 7. **Reset Filters** — snaps every slider back to its full, unfiltered
    range and clears the toggles above.
 8. **Regenerate for Filtered Set** (Advanced interface only) — **Regenerate
@@ -70,7 +72,10 @@ everything, including designs with no recorded value for that attribute.
 
 ## Selecting and Inspecting a Design
 
-Click a card in the catalogue to select it. Each card shows two small
+Click a card in the catalog to select it. The picture shows the selected design,
+and, when nothing can be lost, the design opens for editing at once (Chapter 3,
+"Loading a Design from the Catalog"); otherwise it is shown view-only, with the
+reason on the **Tiers** tab. Each card shows two small
 preview thumbnails (front and top view, once generated — otherwise a
 placeholder "F"/"T"), the title, an optional shape badge, the designer, and
 the gear/facet count. **Right-click** a card for:
@@ -96,7 +101,7 @@ the gear/facet count. **Right-click** a card for:
 The same actions are on the three-dot button that appears when you point at a
 card, and in the **Library > Selected Design** menu, which works from the keyboard
 too. To move through the list without the mouse, Tab into it and use Up and Down;
-Enter or Space opens the card.
+Enter or Space selects the card.
 
 Previews and tilt curves are rendered from the design's own design file (its
 `.asc`, else `.gem`, else `.gcs` attachment) when the record has one, and from
@@ -149,8 +154,8 @@ time from a design's context menu.
 **Quick (Ray-Traced)** is another import stand-in: eight fixed AA taps with Fire.
 Its draft cache identity differs from a full preview, so a quick draft remains eligible
 for full regeneration. **Render & Output → Library Thumbnails** independently selects
-Path-Traced (the unchanged default) or Ray-Traced for persistent catalogue pictures, and
-**Thumbnail Backdrop** the tray they are drawn on: **Grey** by default, so a colorless stone
+Path-Traced (the unchanged default) or Ray-Traced for persistent catalog pictures, and
+**Thumbnail Backdrop** the tray they are drawn on: **Gray** by default, so a colorless stone
 stands apart from its background, or **White** or **Black**. It is independent of the live
 view's Backdrop. Changing either setting marks the old pictures outdated once; regenerate
 to replace them.
@@ -175,7 +180,7 @@ says what the figure is. Local designs get an inline pencil to rename, an
 header can be reached with Tab, and a screen reader hears each one by name. The
 **Export .gcs** button (the "gcs" icon) is part of the Advanced interface
 (Chapter 17). The **?** at the right opens this section of the manual. At the right end
-of the header is the places segment: **Live Render (1)**, **Edit**,
+of the header is the places segment: **Design (1)**,
 **Cutting Instructions (2)** and **Files & Downloads (3)** — covered further in Chapters 1 and 3.
 
 ### The Cutting Instructions Tab
@@ -183,16 +188,16 @@ of the header is the places segment: **Live Render (1)**, **Edit**,
 The **Cutting Instructions** page (press 2) lists the selected design's steps as
 cards, one per tier in cutting order: the step number, the facet name, its angle, its
 index positions, and any notes (a note is read-only here and opens the tier in
-Edit). A concave tier takes two lines, the facet and the tool line under it. From
-1000 px wide a side panel shows the selected step with its index wheel. When the Edit
-view holds a design, the cards follow that design.
+the Design place). A concave tier takes two lines, the facet and the tool line under it. From
+1000 px wide a side panel shows the selected step with its index wheel. When the editor
+holds a design, the cards follow that design.
 
 ![The Cutting Instructions tab: the design header above the table of tiers, angles and indices.](../../../../assets/cutting_instructions.png)
 
 Every angle is a plain positive number; the side of the girdle comes from the
 block the row belongs to, which the **Pavilion** and **Crown** pills below filter
 on. The facet column shows the standard code (`P1`, `G1`, `C1`, `T`). A design
-catalogued with older labels (`1`, `2`, `A`, `B`) shows the code with the
+cataloged with older labels (`1`, `2`, `A`, `B`) shows the code with the
 original label beside it in small type, for example `P2` with "was 3", so a
 printed sheet that says 3 can still be matched to the row.
 
@@ -211,24 +216,40 @@ If a design has no recorded cutting instructions, the tab says so.
 
 ## The 3D Viewport
 
-Click **Live Render** in the places segment at the right end of the design header
-(Live Render, Edit, Cutting Instructions, Files & Downloads).
+Click **Design** in the places segment at the right end of the design header
+(Design, Cutting Instructions, Files & Downloads), or press Ctrl+1. The place has one
+picture of the stone and one side panel (below). The picture shows the design open in
+the editor; with no design open it shows the design selected in the catalog, and with
+neither, the start cards (Chapter 1). While a catalog design is on the picture
+instead of the editor's own, the picture works as described here, but its tier list is
+read-only and the facets cannot be clicked or dragged (Chapter 3).
 
-![The Live Render panel in Solid shading.](../../../../assets/solid_rendering.png)
+![The picture in Solid shading.](../../../../assets/solid_rendering.png)
 
 **The layout of the view.** The picture fills the whole area, and its border takes
 the color of the render's own edge, so there are no bars beside it. Everything else
 floats over it as glass:
 
-- **Top left:** the mode segment **Solid**, **Path-Traced** and **Ray-Traced** (below
-  about 1000 px wide it reads Solid, Path and Ray; the full names stay for screen
-  readers). The Live Cut badge, the **Previewing** badge and the **Color Data
-  Updated** badge sit as chips under it.
-- **Top right**, one toolbar: the **Lighting chip** (a picture of the rig, its short
-  name and a chevron; it opens the rig menu, see Lighting below), the view tools
-  **Reset Camera**, **Front**, **Top** and **Turn 90°** (below about 1000 px they fold
-  into a **View** menu), **Tilt Curve** and **Optical Diagnostics**, the accent
-  **Export** button and the **?** button.
+- **Top left:** the view switch **Solid**, **Path-Traced**, **Ray-Traced** and, for the
+  design open in the editor, **Diagram** (below about 1000 px wide it reads Solid,
+  Path and Ray; the full names stay for screen readers). Solid is the flat-shaded
+  stone with its handles and tools. Path-Traced and Ray-Traced are the traced
+  pictures; keeping **Solid** selected with one of them draws the facet edges over the
+  traced picture (click Solid again to leave it). Under the switch, in the Solid view,
+  the **Show** group lists the overlays the Solid view has (Preform, Snap, Crystal Axis,
+  Surface Finish, Slice and Pick Meet; in a narrow view a **Show** menu button holds
+  them). In a traced picture without the Solid layer, Snap, Slice and Pick Meet are
+  not listed and the drag handles and the Cut To slider are not drawn, so the picture
+  stays clean; a cut that is active shows its Live Cut badge beside Show. The **Previewing** badge and the
+  **Color Data Updated** badge sit as chips under the switch.
+- **Top right**, one toolbar: **View** (a menu with the eight camera poses **Reset
+  Camera**, **Front**, **Top**, **Bottom**, **Left**, **Right**, **Fit** and **Turn
+  90°** when the picture is under about 1040 px wide, eight buttons above that),
+  **Tilt Curve** (Advanced interface), **Diagnostics** (shown while the
+  Path-Traced view is on), the accent **Export** button, a menu with **Picture…**,
+  **Tilt Video…**, **Cutting Sheet (PDF)…** and **Render Jobs…**, and the **?**
+  button. The lighting is not on the picture; it is the **Lighting** tab of the side
+  panel.
 - **Left:** the **FACE-UP** figures card (Brilliance, Fire, Scintillation, Windowing,
   Extinction and **Contrast**, with a bar for each; below them, in the Advanced
   interface, the **Zones (ASET-style)** block: a stacked bar and a legend of four
@@ -241,16 +262,19 @@ floats over it as glass:
   header folds it to one line such as "Bril 55.7 · Wind 12.1 · Ext 32.2". It folds by
   itself in a narrow view, and the choice is remembered. A flagged value carries an
   amber dot and is announced as outside the usual range.
-- **Bottom right:** the **status pill**: a pause or resume button, the stage, "96 / 256
-  samples" and the time left. It turns amber when the render is paused or held back
-  by an export or a batch (the button is then disabled and says why). A muted note
+- **Bottom right**, in a traced view: the **status pill**: a pause or resume button
+  and the state ("Live" or "Paused"), the stage, "96 / 256 samples" and the time left. It turns
+  amber when the render is paused or held back by an export, a batch, or a long action:
+  Optimize, Deep Solve and the Angle Sweep hold the render while they run and the pill
+  reads "Paused while Optimize runs", "Paused while Deep Solve runs" or "Paused while
+  the Angle Sweep runs" (the button is then disabled and says why). A muted note
   chip beside it carries the render's notes, and a thin line along the bottom edge
   grows from the left as the samples come in.
 - **Bottom left:** a **mouse button** that opens the gestures card (below). It opens
   by itself the first time, closes when you first drag in the view and does not
   return by itself.
 - **Problems** (an out-of-date render with its **Recompute** button, a graphics-card
-  status, a refused render) appear as one banner at the top centre, under the toolbar,
+  status, a refused render) appear as one banner at the top center, under the toolbar,
   which says in words what is wrong and holds its fix. The toolbar itself never
   changes shape.
 
@@ -259,10 +283,10 @@ floats over it as glass:
 | Action | Effect |
 |---|---|
 | Left-drag | Orbit the camera around the stone, freely: over the table, under the culet, all the way round |
-| Middle-drag, or Ctrl + left-drag (Cmd on macOS) | Move the stone within the picture to frame it, for example together with its reflection; the camera shifts sideways, so the stone is also seen from a slightly different angle. Orbiting, zooming, **Turn 90°** and a restart keep it there; **Reset Camera** and the named views (**Front**, **Top**) centre it again |
-| **Front** / **Top** buttons | Snap to the canonical poses: girdle edge-on with index 0 towards you, or straight down onto the table. Distance and lighting stay as they were |
+| Middle-drag, or Ctrl + left-drag (Cmd on macOS) | Move the stone within the picture to frame it, for example together with its reflection; the camera shifts sideways, so the stone is also seen from a slightly different angle. Orbiting, zooming, **Turn 90°** and a restart keep it there; **Reset Camera** and the named views (**Front**, **Top**) center it again |
+| **Front** / **Top** (View) | Snap to the canonical poses: girdle edge-on with index 0 towards you, or straight down onto the table. Distance and lighting stay as they were |
 | **Turn 90°** button | Turns the stone a quarter turn about its vertical axis and keeps the viewing angle, distance and lighting: an oval that runs top to bottom then lies across the picture, ready for a landscape export |
-| Right-drag, or Shift + left-drag | Move the light; with an HDR map loaded, turn the map instead |
+| Right-drag, or Shift + left-drag (traced views) | Move the light; with an HDR map loaded, turn the map instead |
 | Alt + left-drag, or Ctrl + Shift + left-drag | Turn the stone itself, freely and the same way the orbit does, while the camera, the lights and the tray stay put (Stone Pose, below). **Reset Camera** keeps the pose |
 | Scroll | Zoom |
 | Click the FACE-UP figures card | Copy the face-up figures to the clipboard: Brilliance, Fire Index, Scintillation, Windowing, Extinction and, when measured, Contrast and the zones |
@@ -273,7 +297,8 @@ genuine right-drag gesture.)
 
 **The controls:**
 
-- **View mode** — Solid, Path-Traced or Ray-Traced. Ray-Traced carries an
+- **View switch** — Solid, Path-Traced, Ray-Traced or Diagram (Chapter 13 describes
+  the Solid view and the Diagram). Ray-Traced carries an
   **Approximate** chip, and its tooltip holds the note that it is an approximation.
   Ray-Traced is deterministic,
   uses the Advanced Render & Output tab's fixed AA taps and Fire, and bypasses denoising.
@@ -282,29 +307,29 @@ genuine right-drag gesture.)
   are hidden; metrics and tilt curves themselves keep their existing analytic model.
 
 - **Material and the Previewing badge** — the material belongs to the design; you see and
-  change it in the **Stone** tab of the Parameters dock (the gem button on the sidebar,
-  below and Chapter 6). While you look at the stone in another material, an
+  change it in the **Stone** tab of the side panel (below and Chapter 6). While you look at the stone in another material, an
   amber badge, **Previewing <material>: not the design's material**, shows under the
-  mode segment and carries a **Back to Design** button. The badge also shows in the Edit view's toolbar, in the
+  view switch and carries a **Back to Design** button. The badge also shows in the
   Design Settings material row, and in the Export and Tilt Video dialogs, so you
   always know which material a picture or a file will use. Nothing starts a
   preview by itself.
-- **Parameters sidebar** — the sidebar's gem, light and gear buttons open **Stone**,
-  **Lighting & Environment** and **Render & Output**. The sidebar is available in
-  both Edit and Live Render.
-- **Lighting** — the **Lighting chip** opens the **rig menu**: your SAVED lightings
-  first (the design's own marked with a star), then the rigs in the groups LIT
-  MODELS, STUDIO and ANALYSIS (and UV in a build with physical color), then **Save
-  Current Lighting...** (a name row, as in the Lighting tab), **Use This Lighting for
-  This Design** and **All Rigs and Settings...**, which opens the Lighting tab. The
-  thirteen **lighting rigs** are also in the Lighting tab's gallery. They are listed
+- **Side panel** — one panel with four tabs, **Tiers**, **Stone**, **Lighting** and
+  **Render** (below). It sits beside the picture; the fold button at the top right of
+  its header puts it on a rail of four buttons (tiers, stone, lighting, render), so the
+  picture takes the room, and a press on a rail button unfolds the panel on that tab.
+  **Ctrl+E** folds and unfolds it.
+- **Lighting** — the **Lighting** tab of the side panel holds the lighting: the rig
+  card and its gallery, the main light, the surroundings, the saved lightings and **Use
+  This Lighting for This Design**. Nothing about lighting sits on the picture; in a
+  traced view you move the light by right-dragging in it. The
+  thirteen **lighting rigs** are in the Lighting tab's gallery. They are listed
   here in two families:
   - **Lit models** — what a stone looks like in a real scene. They darken the facets
     that would reflect your own head, the way a face-up stone really shows a dark table
     (the Head Shadow slider below sets how much), and their brilliance, windowing and
     extinction figures count every direction that is really lit, not only the brightest
     lamp:
-    - **Light tent + black cards** — the default. A jewellery light tent: grey walls,
+    - **Light tent + black cards** — the default. A jewellery light tent: gray walls,
       one broad overhead softbox, three black cards for facet contrast and a small hard
       spark light for scintillation. The softbox follows the light azimuth/elevation
       controls; the cards sit 90°, 180° and 270° around from it.
@@ -350,8 +375,8 @@ genuine right-drag gesture.)
   the Grading tray's, a Studio key with its ring lights four to nine times as much.
   The app meters every rig the way a camera's light meter does, so at exposure 1×
   white paper under any rig, at any light direction, shows as the same off-white
-  sheet the Grading tray gives it. A black velvet stays black and a grey card mid
-  grey; only a direct reflection of a light source clips to white.
+  sheet the Grading tray gives it. A black velvet stays black and a gray card mid
+  gray; only a direct reflection of a light source clips to white.
 - **Exposure** (Lighting tab, last row of MAIN LIGHT) — a correction on top of
   the meter reading, a slider from 0.2× to 5× (default 1×, shown next to the label): 1×
   is the metered picture, below is darker, above brighter. It works the same for the lit
@@ -386,12 +411,12 @@ genuine right-drag gesture.)
   loaded map away and returns to its lighting rig; applying one that stores
   no camera pose leaves the camera alone, its turn around the stone and its zoom
   alike. A camera pose includes where the stone sits in the picture; one saved by an
-  older version centres the stone. The built-in **Grading tray** sets its pose and fits the stone in the picture. Eight views come
+  older version centers the stone. The built-in **Grading tray** sets its pose and fits the stone in the picture. Eight views come
   with the app and cannot be renamed or deleted:
 
   | View | Lighting rig | Light azimuth / elevation | Exposure | Backdrop | Stone Shadow | Camera |
   |---|---|---|---|---|---|---|
-  | Studio Softbox | Gem Studio Ring Lights | 48° / 54° | 1× | Grey | on | not set |
+  | Studio Softbox | Gem Studio Ring Lights | 48° / 54° | 1× | Gray | on | not set |
   | Daylight Bright | D65 Daylight (6500K) | 30° / 65° | 1.3× | White | on | not set |
   | Dramatic Spotlight | Dramatic Dark Spotlight | 300° / 25° | 0.7× | Black | off | not set |
   | Light Tent | Light tent + black cards | 48° / 72° | 1× | White | on | not set |
@@ -412,7 +437,7 @@ genuine right-drag gesture.)
   export's picture shape the same way. The lighting is still just a lighting afterwards:
   change the Tray Reflection, the Stone Pose or the camera as you like.
 
-  The views on a white or grey tray switch the **Stone Shadow** on, so the stone sits on the
+  The views on a white or gray tray switch the **Stone Shadow** on, so the stone sits on the
   paper; it shows best from a low angle. On black velvet nothing of it shows, and the
   Grading tray's even dome casts none worth drawing, so those views switch it off; on the
   Presentation view the stone stands on the tray, so it is on there too. Only **Presentation**
@@ -424,8 +449,8 @@ genuine right-drag gesture.)
   24° for head and shoulders at close inspection) shows more of it, but then the
   brilliance figures do not match the ones Optimize scores with.
 
-  **Save Current Lighting...** in the rig menu, and **Save Current...** in the title of
-  the SAVED LIGHTINGS section, open the same name row. It holds a switch **Include the
+  **Save Current...** in the title of
+  the SAVED LIGHTINGS section opens a name row. It holds a switch **Include the
   camera pose**: off (the default) saves the lighting alone, on also keeps the camera
   pose. The name box opens pre-filled with
   "<rig> – <date>" (for example "Light tent + black cards – 2026-10-12", numbered
@@ -440,17 +465,17 @@ genuine right-drag gesture.)
   lies on: a matte tray under the stone, lit by the lighting rig and extending to the
   horizon. It is seen around the stone and through the stone's windows alike, so what
   shows behind a window is what is really there. Four choices: **White** (the default;
-  white paper, 90 % reflectance), **Grey** (an 18 % grey card, the photographic
+  white paper, 90 % reflectance), **Gray** (an 18 % gray card, the photographic
   standard), **Black** (black velvet, 2 %) and **As Lit** (the lighting's own ground; for
   the Grading tray that is nothing below the girdle, the ISO convention for light return,
   so windows look black). The tray is lit, not a light source: its brightness follows the
   lighting rig, the light direction (for the rigs that have one) and the exposure. In a
   view from the side the horizon is where it physically is, sky above and tray below with
   a soft band between. Three built-in looks bring their own tray: **Studio Softbox** sets
-  Grey, because under the Studio rigs' ring lights a white tray is very bright, and
+  Gray, because under the Studio rigs' ring lights a white tray is very bright, and
   **Dramatic Spotlight** and **Presentation** set Black (you can still pick another pill after
   applying them). An HDR environment
-  map ignores the backdrop (the map is the whole world), and the choice greys out while
+  map ignores the backdrop (the map is the whole world), and the choice grays out while
   one is loaded. The backdrop does not change the numbers: brilliance, extinction,
   windowing and the tilt curves are the same on every choice. Windowing is light that
   leaves through the pavilion; the render shows what that light looks at. Saved settings
@@ -466,7 +491,7 @@ genuine right-drag gesture.)
   a change to the light rebuilds it. Exports, jobs, final images and batches compute a
   Final map before tracing. The setting belongs to saved lighting and this design's
   lighting. Tilt views do not show the stone shadow; a tilt video draws it only when its own
-  **Stone Shadow** switch is on (Chapter 14). Metrics and catalogue previews omit it.
+  **Stone Shadow** switch is on (Chapter 14). Metrics and catalog previews omit it.
 - **Tray Reflection** (Lighting tab, SURROUNDINGS, under Stone Shadow) — a
   0–100 % slider in steps of 1, "Off" at 0 (the default). It turns the tray under the stone into a
   glossy surface; the value is how much light the surface reflects when seen straight on. About
@@ -477,7 +502,7 @@ genuine right-drag gesture.)
   row dims with an HDR map, As Lit or "Contrast view (ASET-style)"; while it is dimmed the
   row shows its name and the reason chip instead of a slider, as the Stone Shadow row does. The setting belongs to saved lighting and this design's lighting. Tilt views do not show it ("Tilt views don't show the tray
   reflection."); a tilt video draws it only when its own **Tray Reflection** switch is on
-  (Chapter 14). Metrics and catalogue previews omit it. The path cache declines it, and so does
+  (Chapter 14). Metrics and catalog previews omit it. The path cache declines it, and so does
   beam tracing (in a build with the `beam` feature), with a note each; with the Spectral GPU
   renderer, a graphics card that cannot run it leaves the render to the processor.
 - **Stone Pose** (Lighting tab, SURROUNDINGS, under Tray Reflection) — stands the stone on the
@@ -512,11 +537,12 @@ genuine right-drag gesture.)
   inclusions and the polishing scratches turn with the stone. A pose is a picture setting: it
   changes nothing about the design.
 
-  While the stone is posed, a chip over the Live Render picture reads "Stone Pose · tilted 70°"
+  While the stone is posed, a chip over the picture reads "Stone Pose · tilted 70°"
   (with the current tilt; "Stone Pose · rotated" for a stone that is only turned or spun). It
   is a button: its note says "Stand the stone as designed", and a
-  click resets the pose. You can also turn the stone freely in the picture itself with
-  **Alt + drag** or **Ctrl + Shift + drag**. The stone moves with the hand, the way the camera
+  click resets the pose. You can also turn the stone freely in the picture itself, in
+  every view mode except the Diagram, with **Alt + drag** or **Ctrl + Shift + drag**. In the Solid view the drag has to start
+  beside the handles of a selected facet, and the Slice tool keeps drawing its line. The stone moves with the hand, the way the camera
   orbit moves it: dragging down rolls its top towards you, dragging up away from you, and
   dragging sideways turns it about the vertical. The stone never stops at table up or table
   down; it keeps turning over, like the orbit, and the sliders follow. Ctrl + Shift + drag is
@@ -524,15 +550,19 @@ genuine right-drag gesture.)
   rebuilt (the picture shows the stone without it) and the shadow comes back a moment after you
   let go; the Tray Reflection stays on, so the mirror image moves while you drag.
 
-  What shows the stone as designed, whatever the pose: tilt views and tilt videos (a tilt video
-  can add the Stone Shadow and the Tray Reflection around the stone as options of its section;
-  the stone's pose stays as designed), the metrics
-  and figures (the FACE-UP card, the tilt curves), catalogue previews and thumbnails, and the
-  Edit tab (the Edit view, including its Solid view, is never posed). The Solid mode of the Live
-  Render view shows the posed stone. **Optical Diagnostics** is off while the stone is posed
-  and says "Not with a Stone Pose", because the overlay describes the stone
-  as designed. An export or a queued job draws the pose of the Live Render view, even when it
-  is started from the Edit tab (Chapter 9).
+  The picture shows the posed stone in every mode: Solid,
+  Path-Traced, Solid + Path-Traced and Ray-Traced. The Solid view is turned the same way, so with
+  Solid selected over a traced picture its edges lie on the traced picture. Clicking, hovering, the handles and
+  slice lines of the Solid view work on the stone as you see it, and an orbit, a pan, a zoom, Fit
+  or a named view moves the camera only: the design is never changed by the pose.
+
+  What shows the stone as designed, whatever the pose: the Diagram, tilt views and tilt videos (a
+  tilt video can add the Stone Shadow and the Tray Reflection around the stone as options of its
+  section; the stone's pose stays as designed), the metrics and figures (the FACE-UP card, the
+  tilt curves), the cutting sheet, catalog previews and thumbnails. **Optical Diagnostics** is
+  off while the stone is posed and says "Not with a Stone Pose", because the
+  overlay describes the stone as designed. An export or a queued job draws the pose too, also
+  when it is started from the Export menu of the picture (Chapter 9).
 
   The pose is remembered with the other settings. A saved lighting that was saved with
   **Include the camera pose** keeps the stone pose with the camera. Applying a lighting with a
@@ -541,45 +571,48 @@ genuine right-drag gesture.)
   judge; applying a lighting without a camera pose leaves the current pose alone. A design's own
   lighting (**Use This Lighting for This Design**) never carries a pose. **Reset this tab**
   at the bottom of the Lighting tab resets the pose as well; **Reset Camera** keeps it.
-- **Surface Glare** (Lighting tab, the Viewer card) — a 0–100 % slider in steps of 5
+- **Surface Glare** (Lighting tab, the Viewer card; Advanced interface) — a 0–100 % slider in steps of 5
   (default 100 %). It scales the white mirror image of the light that a polished
   surface reflects, which is what a cross-polarised photograph removes: at 0 % the
   bright reflection of the light on the table disappears and the inner facets stay
   visible, while the light that entered the stone is untouched. It applies to the
   built-in lighting rigs (Studio and the lit models), not to an HDR environment
-  map (the slider greys out while one is loaded), and it follows into the live view,
+  map (the slider grays out while one is loaded), and it follows into the live view,
   remote and hybrid rendering and every export. The brilliance, windowing and
-  extinction numbers, tilt curves and catalogue previews never use it, and the Solid
+  extinction numbers, tilt curves and catalog previews never use it, and the Solid
   view is unaffected. "Reset to 100 %" restores the default.
-- **Head Shadow** (Lighting tab, the Viewer card) — a 0–30° slider (default 16°,
+- **Head Shadow** (Lighting tab, the Viewer card; Advanced interface) — a 0–30° slider (default 16°,
   0 = Off). On the lit models it is how much of the sky your own head hides: the
   dark table reflections a face-up stone shows. 16° is a head at arm's length. The
   slider also changes the brilliance, windowing and extinction figures under those
   presets, so a wider head shadow lowers the face-up brilliance.
   The Studio rigs (D65 Daylight, Incandescent, Incandescent A, Ring Lights, Dark
-  Spotlight) ignore it, and so does an HDR map (the slider greys out
-  while one is loaded; with a studio rig it greys out too and says "(not used by studio rigs)"). It follows into the live view, remote and hybrid rendering
+  Spotlight) ignore it, and so does an HDR map (the slider grays out
+  while one is loaded; with a studio rig it grays out too and says "(not used by studio rigs)"). It follows into the live view, remote and hybrid rendering
   and every export; "Reset to 16°" restores the default.
-- **Tilt Curve** and **Optical Diagnostics** — the analysis group of the toolbar (the
+- **Tilt Curve** and **Diagnostics** — the analysis group of the toolbar (the
   texts drop below about 1000 px). Tilt Curve opens the tilt-performance dialog
-  (below); Simple mode hides it (Chapter 17); switch to Advanced to use it.
-- **Reset Camera**, **Front**, **Top** and **Turn 90°** (the View menu in a narrow
-  view), the pause and resume button of the status pill, and the **Export** button
-  (Chapter 9). The pencil that opened the Custom Material editor is gone from the
-  view: **New/Edit Material...** is in the Stone tab's Material Menu.
+  (below); Simple mode hides it (Chapter 17); switch to Advanced to use it. Diagnostics
+  (**Optical Diagnostics** to a screen reader) shows while the Path-Traced view is
+  on, in both interfaces.
+- **View** — **Reset Camera**, **Front**, **Top**, **Bottom**, **Left**, **Right**,
+  **Fit** and **Turn 90°** (buttons on a wide picture, a menu on a narrow one), the pause
+  and resume button of the status pill, and the **Export** menu (Chapter 9).
+  **New/Edit Material...** is in the Stone tab's Material Menu.
 - A round **?** button opens this part of the manual. Every button on the toolbar
   also has a hover note saying what it does, and you can reach each one with the
   Tab key and press it with Space or Enter.
 
-**A stone that is cut back.** The Edit tab's Cut slider (Chapter 13) can show the
-stone part-way through the cutting, and the Live Render view follows it. While it does,
+**A stone that is cut back.** The picture's Cut To slider (Chapter 13) can show the
+stone part-way through the cutting. The slider shows while Solid is selected; a traced
+picture without Solid follows the cut too and keeps its badge. While it does,
 a small amber badge over the picture says so and names the step, and its **Show
 Finished** button puts the slider back to the finished stone. The badge appears only
-for the design open in the Edit tab: a catalogue row you are browsing is always drawn
+for the design open in the editor: a catalog row you are browsing is always drawn
 whole. Exports, the tilt video and the tilt curves never use the part-cut stone; they
 always draw the finished gem (Chapter 9).
 
-The material lists (the Stone tab's Material and Preview as combos, the New Design
+The material lists (the Stone tab's Material and Preview As combos, the New Design
 dialog and the others) all show the same built-in
 materials (including the zoned Ametrine) in alphabetical order (Diamond, Sapphire, Tourmaline, the
 various garnets, Aquamarine, Morganite, and the rest — see Appendix C's
@@ -687,7 +720,7 @@ numbers are 0 or 1 to keep it short):
 
 There are 12 neighbor pairs (6 left-right, 6 up-down). Only the 3 pairs across the middle
 boundary differ, by 1 each, so Contrast = 100 x 3 / 12 = **25**. A single blue spot in
-the centre of an otherwise bright grid differs from its 4 neighbors: 100 x 4 / 12 =
+the center of an otherwise bright grid differs from its 4 neighbors: 100 x 4 / 12 =
 **33.3**. A checkerboard of blue and bright spots differs in every pair and reads **100**.
 A face that is all bright, all blue, or one smooth blue patch reads low.
 
@@ -719,14 +752,16 @@ card under every lighting, within rounding:
 
 **Where the figures show.**
 
-- The **Live Render FACE-UP card**: the Contrast row in both interfaces; the **Zones
+- The **FACE-UP card** (the card on the picture while it shows a catalog design, and in
+  the Simple interface also for the open design): the Contrast row in both interfaces; the **Zones
   (ASET-style)** block (a stacked bar and a legend of four equal cells, Red, Green, Blue and Dark, each
   with its share as a bare number, and the Leak and Lost split of Dark in the line "Dark =
   Leak ... % + Lost ... %") only in the **Advanced** interface. The block's note reads "%
   of the face": the numbers are percentages of the face. The shares are the same under every
   lighting.
-- The **Edit** figures card: the Contrast cell and its change since the Baseline (no zones block,
-  to keep the card short).
+- The card of the design open in the editor, in the Advanced interface (titled **VS
+  BASELINE** once a Baseline is set, otherwise **FIGURES**): the Contrast cell and its
+  change since the Baseline (no zones block, to keep the card short).
 - The **Baseline strip**, **Compare** and the **Angle Sweep** (Chapters 5, 14 and 21).
 - The command line: `pleochroma-cli metrics` prints Contrast and the six zone figures
   in the "Optics, table up" group, and the flag `--aset-grid` adds the 18 by 18 grid of
@@ -744,44 +779,48 @@ ASET is a registered trademark of the Gemological Institute of America, Inc. (GI
 
 ## The Parameters Dock
 
-Everything that describes the stone, its light and the technical render options lives in
-one **Parameters dock**, a panel on the right-hand side with three tabs:
+The design's tiers, the stone, its light and the technical render options live in
+one **side panel**, the panel on the right-hand side of the Design place, with four tabs:
 
 | Tab | What it holds |
 |---|---|
+| **Tiers** | The editor: the command bar, the Design Settings panel, the tier list and the inspector (Chapters 3 to 8). While the picture shows a catalog design instead of the editor's own, the tab holds that design's steps as a read-only list |
 | **Stone** | The design's material and color, the stone width, and the stone's render effects |
 | **Lighting** | The lighting rig, the main light (dome, exposure), the surroundings (backdrop, Stone Shadow, Tray Reflection, HDR map), the viewer (glare, head shadow), saved lightings and this design's lighting |
 | **Render** | Quality presets (Draft, Balanced, High, Custom), live-view details and compute, the Ray-Traced view, library thumbnails, and where exports start from |
 
-The three tabs are a segment at the top of the panel (**Stone**, **Lighting**, **Render**). The Render tab's name on screen is "Render"; its accessible name is still Render & Output. 
+The four tabs are a segment at the top of the panel (**Tiers**, **Stone**, **Lighting**,
+**Render**). The Render tab's name on screen is "Render"; its accessible name is still Render & Output.
 
-Open it from any of these places; they all lead to the same panel:
+Open a tab from any of these places; they all lead to the same panel:
 
-- The gem, light and gear buttons on the **sidebar rail**, present in both Live Render
-  and Edit even on narrow windows. Expand a tab there, and fold it with the panel's
-  close button.
-- The **View** menu: **Stone Properties**, **Lighting & Environment**, **Render &
-  Output**, and **Show the Parameters Panel** (which reads **Fold the Parameters Panel
+- The segment at the top of the panel, and the four buttons of the **rail** the folded
+  panel leaves (tiers, stone, lighting, render); the rail lights the open tab's button.
+  The fold button at the right end of the panel's header (**Fold the panel away to its
+  rail: the picture takes the room**) puts the panel on the rail, and a press on a rail
+  button unfolds it on that tab.
+- The **View** menu: **Stone Properties...**, **Lighting & Environment...**, **Render &
+  Output...**, and **Show the Side Panel** (which reads **Fold the Side Panel
   Away** while the panel is open).
-- The keyboard: **Ctrl+Alt+1**, **Ctrl+Alt+2**, **Ctrl+Alt+3** (Appendix B).
+- The keyboard: **Ctrl+Alt+1**, **Ctrl+Alt+2**, **Ctrl+Alt+3** open Stone, Lighting
+  and Render; **Ctrl+E** folds and unfolds the panel (Appendix B).
 - The command palette (Chapter 19): "Stone Properties...", "Lighting & Environment..." and
   "Render & Output...". The "Render Settings..." entry is an alias that opens the
   Render & Output tab.
 
-The dock is available in the Live Render view *and* in the Edit view, so the same
-controls are within reach while you cut. Which tab is open, and whether the dock is
-folded, is remembered for the next start. A folded dock leaves a narrow rail of three
-icon buttons. The dock sits beside the picture when the viewport keeps room: in Live
-Render the window must be about 1444 pixels wide with the library open (about 1144 with
-the library on its rail); in the Edit view about 1458 pixels with the library on its
-rail (about 1758 with it open), plus about 272 pixels while the guide is docked. Where
-the dock fits only with the library on its rail (Live Render 1144 to 1444 pixels wide,
-the Edit view 1458 to 1758), the library folds itself to its rail and comes back when
-the window is wide enough for both; folding or opening the dock does not change that
-(a library you folded yourself stays folded). In a narrower window the open panel floats over the right edge
-instead; **Esc** folds it back to the rail. F1 with the panel open opens the manual at the section of
-the tab that shows. The round **?** in the dock's header opens
-this section of the manual.
+The panel belongs to the Design place, so the same controls are within reach while you
+cut. Which tab is open, and whether the panel is folded, is remembered for the next
+start; the first start opens the panel on Tiers. The
+Tiers tab keeps the width you drag it to (600 to 1000 pixels); the Stone, Lighting
+and Render tabs are 360 pixels wide, so the picture stays large while the stone is looked
+at; a folded panel is a 40 pixel rail. Where the window is too narrow for the library, the picture and the
+panel together, the library folds itself to its rail and comes back when the window is
+wide enough for all of them (a library you folded yourself stays folded); the library
+unfolds again whenever you click into its search box. In a narrow window the panel
+lies under the picture at the full width, and in a window under 700 pixels high the
+**3D View | Tier Editor** switch shows one of the two (Chapter 3). F1 with the panel open
+opens the manual at the section of the tab that shows. The round **?** in the header
+of the Stone, Lighting and Render tabs opens that tab's section of the manual.
 
 At the foot of each tab, **Reset This Tab** (a quiet link) asks for confirmation (press it once to see
 "Reset <tab>?", then **Confirm**, or **Cancel**). It puts back the defaults of that tab
@@ -818,21 +857,20 @@ warning mark when the cleavage is a cutting risk (perfect, good or distinct). A 
 material with no gem data shows "No gem data yet — add it in the Material Editor" there,
 and the link opens the editor. At the card's foot the **Material Details...** button opens
 the Material Reference window on this material, for care, fracture, sources, the weight and
-the curves (Chapter 6). The former Gem Data fold card is gone: its facts are the chips and
-the cleavage line. Below the card
-are the **Material** combo (built-in materials, then your own, then "Custom RI...") and
-**Preview As...**, then the body color as a list of tiles (one per color of the
+the curves (Chapter 6). Below the card
+are the **Material** combo (built-in materials, then your own, then "Custom RI...") and,
+in the Advanced interface, **Preview As...**, then the body color as a list of tiles (one per color of the
 material; a stone with two body colors shows split tiles) plus a **Custom** tile that
 opens the tone/saturation/hue editor, and the Color Pattern card.
 The effects sit in cards that fold (Crystal Axis, Girdle & Edges, Clarity, Play-of-Color
 or Schiller); each card remembers whether it was open.
-Choosing a material or color is an undoable edit of the design; the Edit view's Design
-Settings panel shows the same material as a compact read-only chip with an **Edit in
+Choosing a material or color is an undoable edit of the design; the Design
+Settings panel of the Tiers tab shows the same material as a compact read-only chip with an **Edit in
 Stone Tab** link. Chapter 6 explains what the material changes and what it does not.
 
-**Preview As...** A second combo that shows the stone in another material *without
+**Preview As...** (Advanced interface) A second combo that shows the stone in another material *without
 changing the design*. While you preview, the picture, exports and tilt videos use the
-preview material, and a persistent amber badge says so in the Stone tab, in both toolbars,
+preview material, and a persistent amber badge says so in the Stone tab, on the picture,
 in the Design Settings panel and in the Export and Tilt Video dialogs: "Previewing
 <material>: not the design's material". **Back to Design** ends it. A preview never starts by itself, and
 no other control can leave the view on a material different from the design's: choosing
@@ -841,15 +879,17 @@ a preview, and while a preview is on the design's own edits are still made to th
 design. While previewing, a **Preview Color** control tries a color on the preview
 material (view only). **Save & Apply** in the material editor and a color taken from the
 Rough Planner are explicit changes of the design's material: each is one undo step and
-ends a running preview.
+ends a running preview. A preview that is running keeps its badge, with **Back to
+design**, on the picture in both interfaces.
 
-**Library designs.** When the Live Render view shows a catalogue row you are only
-browsing, there is no design material to change. The tab then says **Library design:
+**Library designs.** When the picture shows a catalog row you are only
+browsing and the editor's design is not on it, there is no design material to change. The tab then says **Library design:
 shown as <material>** and offers a view-only **Material** and **Color**, remembered as
-your preference for library rows and never saved with the catalogue entry. The stone is
+your preference for library rows and never saved with the catalog entry. The stone is
 shown at the girdle diameter its design file sets, or at the default 7 mm when the file
 sets none, and the effects below start from the defaults and are marked
-**Not Saved (View Only)**. Open the design in the Edit tab and its own values return.
+**Not Saved (View Only)**. Open the design for editing (a click on its card does it
+when nothing can be lost) and its own values return.
 
 **Stone Width (mm).** One field, the design's girdle diameter, with undo. The Preform tab's
 **Girdle Diameter** is the very same value, so editing either field changes both, and a
@@ -888,12 +928,12 @@ parts, from the top:
 
 - **The rig card** — a picture of the rig, its short name, a one-line blurb, a chip
   (Lit model, Studio or Analysis) and **Change**. Change opens the **gallery of rigs**,
-  grouped as in the rig menu of the viewport (the thirteen rigs listed under *Lighting*
+  grouped into LIT MODELS, STUDIO and ANALYSIS (the thirteen rigs listed under *Lighting*
   above); **Close Lighting Rigs** closes it. A studio rig, a lit model or an HDR map
   replaces the others.
 - **MAIN LIGHT** — the **dome** seen from above and its two fields, **Light Azimuth in
   Degrees** and **Light Elevation in Degrees** (see *Main light* above), then **Exposure**.
-  You can also move the light by right-dragging, or Shift + left-dragging, in the viewport.
+  You can also move the light by right-dragging, or Shift + left-dragging, in a traced view of the picture.
   While an HDR map is loaded the dome becomes the map's rotation dial: only the azimuth
   works, the caption reads **Map Rotation**, and the field is **Map Rotation in Degrees**
   (0° to 360°; right-dragging, or Shift + left-dragging, in the viewport turns the map
@@ -901,19 +941,23 @@ parts, from the top:
   orbiting turns the stone under the same surroundings; off keeps the map fixed in the
   world. Switching it keeps the picture as it is. The turn belongs to the map: it is
   saved with a saved lighting, and used by exports, render jobs and tilt videos.
-- **SURROUNDINGS** — the **Backdrop** segment (As Lit, Black, Grey, White, each with a
+- **SURROUNDINGS** — the **Backdrop** segment (As Lit, Black, Gray, White, each with a
   color dot), the **Stone Shadow** and **Tray Reflection** rows (a row that cannot work
   shows a reason chip, for example "not with HDR", in place of its slider), and the
   **HDR Environment Map** row: "None" or the file name, **Choose...** (which picks a .hdr
   file and loads it in one step) and a clear button once one is loaded. After the Tray
   Reflection row comes the **STONE POSE** group: the rows **Tilt**, **Turn** and **Spin**
   (slider and field each), the buttons **Face the Camera** and **Product Shot**, and **Reset**
-  in the group's title row, with the line "The stone rests on the tray at its lowest point; the shadow and
-  the reflection follow. Tilt views, metrics and the Edit view show the stone as designed."
-  (see *Stone Pose* above).
-- **The Viewer card** (folded until opened, unless a value is off its default) —
+  in the group's title row, with a line saying that the stone rests on the tray at its lowest
+  point, that the shadow and the reflection follow, and that the design, the Diagram, the
+  metrics and the Tilt views stay as designed
+  (see *Stone Pose* above). In the Simple interface the three rows Tilt, Turn and Spin are
+  hidden; Reset, **Face the Camera**, **Product Shot** and the Alt + drag in the picture stay.
+- **The Viewer card** (Advanced interface; folded until opened, unless a value is off its default) —
   **Surface Glare** and **Head Shadow**, each with its reset link. Its summary reads
-  "Glare 100 % · head shadow 16°". Both grey out while an HDR map is loaded.
+  "Glare 100 % · head shadow 16°". Both gray out while an HDR map is loaded. In the Simple
+  interface a value of the card that is off its default shows the note "Some advanced
+  settings are in use. Switch to Advanced to see them."
 - **SAVED LIGHTINGS** — chips with a rig picture and the name, the design's own
   starred. Click a chip to apply it; the "..." menu of a chip (**Saved Lighting
   Options**) holds Rename, Usable for Export and Delete. **Save Current...** in the
@@ -924,10 +968,10 @@ parts, from the top:
   glare, backdrop, head shadow, the "Stone Shadow" and "Tray Reflection" settings, the
   HDR map if any, and optionally the camera pose, which then includes the Stone Pose.
 
-The camera buttons are not in this tab any more: the viewport has them (Reset Camera,
-Front, Top, Turn 90°).
+The camera buttons are not in this tab: the picture's View buttons or menu have them
+(Reset Camera, Front, Top, Bottom, Left, Right, Fit, Turn 90°).
 
-Because the tab is in the Edit view too, the Path-Traced and Solid + Path-Traced modes can be lit without
+Because the tab sits beside the picture, a traced view can be lit without
 leaving it, and the Optimize tab's note about the studio rig links straight here
 (**Change the Lighting Rig...**).
 
@@ -944,8 +988,7 @@ resolution and the bounces; changing any detail below switches the tile to Custo
 Custom remembers your own values. Below the tiles the settings sit in cards that fold:
 **Live View Details**, **Compute**, **Ray-Traced View**, **Library Thumbnails**, and an
 **EXPORTS START FROM** card that shows where the Export and Tilt Video dialogs begin.
-The tilt performance curve is no longer on this tab (it is the Tilt Curve button of the
-viewport).
+The tilt performance curve opens from the Tilt Curve button of the picture.
 
 In **Simple mode** (Chapter 17) the tab shows the presets, Target Samples, Render Resolution, Denoise
 Live View and the output defaults. It hides Library Thumbnails (Preview Image Size and
@@ -983,7 +1026,7 @@ or "... + remote", and its first row, **This PC**, says what traces the picture.
 
 - **Live Compute** — Local Only, Remote Only, or Local + Remote (default,
   once a remote coordinator is configured) — see Chapters 9 and 10. The remote choices are
-  offered only when a coordinator is configured, and a greyed choice says why in its hover
+  offered only when a coordinator is configured, and a grayed choice says why in its hover
   note. Below it, the **Live Transfer** of the remote is shown read-only, with an **Open
   Remote Settings...** link; it is one control per remote, set in the Remote Coordinator
   dialog (Chapter 10).
@@ -1010,9 +1053,9 @@ The links **Open Export Dialog...** (**Export…**) and **Open Tilt Video...** (
 the lines open those dialogs. Resetting the tab puts the defaults back.
 
 **Library Thumbnails (Advanced card)** — **Renderer** (announced as Thumbnail Renderer:
-Path-Traced or Ray-Traced), **Backdrop** (Thumbnail Backdrop: White, Grey or Black; Grey by
+Path-Traced or Ray-Traced), **Backdrop** (Thumbnail Backdrop: White, Gray or Black; Gray by
 default), **Preview Image Size** (96 to 256 pixels) and **Preview Samples** (32 to 512; shown
-for the Path-Traced renderer only) for the small pictures the catalogue draws. The same
+for the Path-Traced renderer only) for the small pictures the catalog draws. The same
 choices appear as **Picture Quality** in the preview question, in either interface (above);
 both places change the same settings.
 
@@ -1021,7 +1064,7 @@ The tilt-performance graph is not on this tab; it opens from the **Tilt Curve** 
 
 ## Reading the Tilt-Performance Graph
 
-Click **Tilt Curve** (in the Live Render toolbar, or in the Edit view's command bar) to open **Tilt Performance Curve Analysis**. This
+Click **Tilt Curve** (in the picture's toolbar, or on the editor's command bar) to open **Tilt Performance Curve Analysis**. This
 answers a real cutting question: how does the stone's performance hold up
 as it tips away from being viewed straight-on?
 

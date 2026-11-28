@@ -12,8 +12,8 @@ use pleochroma::{
     optics::materials::{GemMaterial, OpticalCharacter},
 };
 use pleochroma_cut_core::{
-    AxisPreset, CrystalOrientation, color_presets, crystal_axis::orientation_sentence,
-    stone_orientation, width_azimuth_deg,
+    AxisPreset, CrystalOrientation, color_presets,
+    crystal_axis::orientation_sentence_for_character, stone_orientation, width_azimuth_deg,
 };
 
 use super::{
@@ -82,7 +82,17 @@ pub fn effective_orientation(state: &AppState) -> Option<CrystalOrientation> {
 /// isotropic.
 #[must_use]
 pub fn orientation_line(state: &AppState) -> Option<String> {
-    effective_orientation(state).map(|orientation| orientation_sentence(&orientation))
+    effective_orientation(state).map(|orientation| orientation_words(state, &orientation))
+}
+
+/// `orientation` as a sentence, naming the axis the way the design's material has it: the c axis
+/// of a uniaxial stone, the gamma direction of a biaxial one. A material that cannot be resolved
+/// (a custom material that stores a default orientation) reads as uniaxial.
+pub(super) fn orientation_words(state: &AppState, orientation: &CrystalOrientation) -> String {
+    let character = resolved_gem(state).map_or(OpticalCharacter::UniaxialPositive, |gem| {
+        gem.optical_character
+    });
+    orientation_sentence_for_character(orientation, None, character)
 }
 
 /// The azimuth in `[0, 180)` of the width direction of the solved stone (the rotating-caliper

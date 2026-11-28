@@ -1,6 +1,6 @@
 //! The cached finished-solid convex hull vertices stored per design for the Rough Planner.
 //!
-//! See `crate::db::sqlite::Database::save_solid_hull`/`solid_hulls_for` for the storage
+//! See `crate::db::sqlite::Database::save_solid_extents_and_hull`/`solid_hulls_for` for the storage
 //! side and `crate::db::sqlite::Database::migrate_diagram_solid_hull_table` for why this
 //! is a side table keyed by `entry_id`.
 //!
@@ -19,6 +19,7 @@ pub const SOLID_HULL_VERSION: u32 = 2;
 
 /// The error type returned when decoding a [`SolidHull`] from raw bytes fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SolidHullError {
     /// The input slice length is not a multiple of 12 bytes (3 x 4-byte `f32`).
     InvalidByteLength {

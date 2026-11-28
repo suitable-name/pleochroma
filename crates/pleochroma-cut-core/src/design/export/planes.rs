@@ -42,13 +42,34 @@ impl Design {
     /// panic contract.
     #[must_use]
     pub fn planes_from_solved(&self, solved: &[SolvedTier]) -> Vec<(DVec3, f64)> {
+        self.planes_and_schedule_from_solved(solved).0
+    }
+
+    /// [`Self::planes_from_solved`] with the schedule its facet planes were built from, for a
+    /// caller that needs both (the tier boundaries of the facet planes, say) and would
+    /// otherwise build the schedule twice.
+    ///
+    /// # Panics
+    ///
+    /// Same alignment contract as [`Self::planes_from_solved`].
+    pub(crate) fn planes_and_schedule_from_solved(
+        &self,
+        solved: &[SolvedTier],
+    ) -> (Vec<(DVec3, f64)>, AscSchedule) {
         let schedule = self.to_asc_schedule_from_solved(solved);
+        (self.planes_from_schedule(&schedule), schedule)
+    }
+
+    /// The arrangement [`Self::planes_from_solved`] gives, from the schedule it builds: the
+    /// preform's planes, then the schedule's facet planes with the cheater offsets applied.
+    /// `schedule` must be this design's own ([`Self::to_asc_schedule_from_solved`]).
+    pub(crate) fn planes_from_schedule(&self, schedule: &AscSchedule) -> Vec<(DVec3, f64)> {
         let mut planes = self.preform.planes_offset(self.preform_y_offset);
-        let facet_planes: Vec<(DVec3, f64)> = StandardGemCuts::from_asc_schedule(&schedule)
+        let facet_planes: Vec<(DVec3, f64)> = StandardGemCuts::from_asc_schedule(schedule)
             .into_iter()
             .map(GpuFacetPlane::to_halfspace_f64)
             .collect();
-        planes.extend(apply_cheater_offsets(self, &schedule, facet_planes));
+        planes.extend(apply_cheater_offsets(self, schedule, facet_planes));
         planes
     }
 
@@ -122,12 +143,7 @@ impl Design {
         &self,
         solved: &[SolvedTier],
     ) -> Result<Option<SolidMetrics>, ConcaveResolveError> {
-        let (planes, tools, _) = self.geometry_from_solved(solved)?;
-        Ok(Self::carved_metrics(
-            measure_solid(&planes),
-            &planes,
-            &tools,
-        ))
+        self.carved_measure_from_solved(solved)
     }
 
     /// The flat stone's `flat` metrics ([`measure_solid`] of `planes`) with `volume`
@@ -211,12 +227,15 @@ impl Design {
             .into_iter()
             .map(GpuFacetPlane::to_halfspace_f64)
             .collect();
+        // The same count as building the schedule cut at `cutoff`: dedup only drops a plane
+        // for an earlier one, so every prefix count is one entry of the boundary list.
         let facet_count_through_cutoff = if cutoff == full_schedule.tiers.len() {
             facet_planes.len()
         } else {
-            let mut truncated = full_schedule.clone();
-            truncated.tiers.truncate(cutoff);
-            StandardGemCuts::from_asc_schedule(&truncated).len()
+            crate::manufacturability::facet_plane_boundaries(&full_schedule)
+                .get(cutoff - 1)
+                .copied()
+                .unwrap_or(facet_planes.len())
         };
         let mut rotated = apply_cheater_offsets(self, &full_schedule, facet_planes);
         rotated.truncate(facet_count_through_cutoff);
@@ -354,8 +373,10 @@ impl Design {
     /// Which tier (index into [`Self::tiers`]) contributed the facet plane at
     /// `plane_index` of [`Self::planes_from_solved`]'s combined arrangement, for example
     /// one of the escaping indices named by
-    /// [`pleochroma::geometry::stone_metrics::SolidStatus::Unbounded`]. The preform's
-    /// plane count is subtracted here, so callers need not.
+    /// [`pleochroma::geometry::stone_metrics::SolidStatus::Unbounded`]. `plane_index` is an
+    /// index into that combined arrangement, the preform's planes included: it is compared
+    /// with the tiers' plane ranges as it is ([`crate::design::tier_plane_ranges`], which
+    /// start after the preform's planes), and no plane count is subtracted from it.
     ///
     /// Returns `None` for a preform plane (before any tier's own
     /// contribution starts) or an index past the end of the arrangement --
@@ -367,16 +388,19 @@ impl Design {
     /// have one entry per tier `self` currently has, in the same order.
     #[must_use]
     pub fn tier_for_plane_index(&self, solved: &[SolvedTier], plane_index: usize) -> Option<usize> {
-        let local_index = plane_index.checked_sub(self.preform.planes().len())?;
-        let schedule = self.to_asc_schedule_from_solved(solved);
-        let boundaries = crate::manufacturability::facet_plane_boundaries(&schedule);
-        boundaries.iter().position(|&end| local_index < end)
+        if plane_index < self.preform.plane_count() {
+            return None;
+        }
+        crate::design::hinge::tier_plane_ranges(self, solved)
+            .iter()
+            .position(|range| range.contains(&plane_index))
     }
 }
 
 #[cfg(test)]
 impl Design {
-    /// How many times the calling thread has run [`Design::solve_with`] so far: the test-only
+    /// How many times the calling thread has solved a design so far, through
+    /// [`Design::solve`], [`Design::solve_with`] or the `resolve_dirty` pair: the test-only
     /// witness the optimizer's "a certified candidate is not solved again" tests difference.
     pub(crate) fn solve_call_count() -> usize {
         crate::design::solve::SOLVE_CALLS.with(std::cell::Cell::get)

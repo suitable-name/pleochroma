@@ -58,3 +58,29 @@ fn frame_rejects_a_bad_normal_and_the_image_frame_is_the_identity() {
     let f = Frame2::from_normal(DVec3::ZERO, DVec3::Z).unwrap();
     assert!((f.u.cross(f.v) - DVec3::Z).length() < 1e-15);
 }
+
+#[test]
+fn frame_of_a_very_short_or_very_long_normal_is_the_frame_of_its_direction() {
+    let direction = DVec3::new(1.0, -2.0, 0.5);
+    let reference = Frame2::from_normal(DVec3::ZERO, direction).unwrap();
+    // The squared length underflows to zero (1e-200), is subnormal (1e-160) or overflows.
+    for scale in [1.0e-200, 1.0e-160, 1.0e160, 1.0e200] {
+        let f = Frame2::from_normal(DVec3::ZERO, direction * scale)
+            .unwrap_or_else(|| panic!("no frame at scale {scale:e}"));
+        assert!(
+            (f.normal.length() - 1.0).abs() < 1e-14,
+            "normal length at scale {scale:e}"
+        );
+        assert!(
+            (f.normal - reference.normal).length() < 1e-14,
+            "normal at scale {scale:e}"
+        );
+        assert!((f.u - reference.u).length() < 1e-14, "u at scale {scale:e}");
+        assert!((f.v - reference.v).length() < 1e-14, "v at scale {scale:e}");
+    }
+    // An infinite component is still refused.
+    assert_eq!(
+        Frame2::from_normal(DVec3::ZERO, DVec3::new(f64::INFINITY, 0.0, 1.0)),
+        None
+    );
+}

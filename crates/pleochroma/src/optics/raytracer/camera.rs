@@ -15,7 +15,7 @@ pub struct Ray {
     pub dir: Vec3,
 }
 
-/// The entry hit of a ray against a faceted solid.
+/// The hit of a ray against a faceted solid: the entry, or the exit of a ray that starts inside.
 #[derive(Clone, Copy, Debug)]
 pub struct HitRecord {
     /// Ray parameter of the hit.
@@ -118,7 +118,10 @@ impl Camera {
         // to keep `right = (cos_yaw, 0, -sin_yaw)` continuous and the image unmirrored.
         // Exactly at the pole the cross product degenerates; `right` then follows the yaw
         // circle's tangent (signed by the pole), so the Top and Bottom views turn with yaw
-        // like every other view. At yaw 0 this equals `forward x -Z`.
+        // like every other view. At yaw 0 this equals `forward x -Z`. The Bottom view
+        // deliberately keeps the image-up of the Top view (`up = -Z` at yaw 0, the faceting
+        // diagram convention), so it is a half turn away from the orbit limit just beside the
+        // bottom pole, where `right` is `+(cos_yaw, 0, -sin_yaw)`.
         let right = if cos_p.abs() < 1e-4 {
             Vec3::new(cos_y, 0.0, -sin_y) * sin_p.signum()
         } else {
@@ -152,9 +155,17 @@ impl Camera {
 
     /// Moves the eye parallel to the image plane so the orbit centre appears at `pan` (image
     /// half-heights, x right, y up, in the picture's axes). `[0.0, 0.0]` keeps the camera
-    /// exact. Apply after [`Camera::with_roll`].
+    /// exact. Apply after [`Camera::with_roll`]. A component beyond [`MAX_CAMERA_PAN`] is clamped
+    /// to it and a non-finite one counts as zero.
     #[must_use]
     pub fn with_pan(mut self, pan: [f32; 2]) -> Self {
+        let pan = pan.map(|p| {
+            if p.is_finite() {
+                p.clamp(-MAX_CAMERA_PAN, MAX_CAMERA_PAN)
+            } else {
+                0.0
+            }
+        });
         if pan[0] != 0.0 || pan[1] != 0.0 {
             let scale = self.origin.length() * self.fov_tan;
             self.origin -= (self.right * pan[0] + self.up * pan[1]) * scale;
@@ -271,6 +282,28 @@ mod tests {
             assert!((to_centre.dot(c.right) / depth / c.fov_tan - pan[0]).abs() < 1e-4);
             assert!((to_centre.dot(c.up) / depth / c.fov_tan - pan[1]).abs() < 1e-4);
         }
+    }
+
+    /// The Bottom view keeps the image-up of the Top view: at yaw 0, `right` is `-X` and `up` is
+    /// `-Z`, the same `up` as at the top pole. Just beside the pole `right` is `+X`, so the
+    /// view at the pole is a half turn from the orbit limit.
+    #[test]
+    fn the_bottom_pole_keeps_the_up_of_the_top_pole() {
+        let bottom = Camera::new(0.0, -FRAC_PI_2, 2.4, 42.0);
+        let top = Camera::new(0.0, FRAC_PI_2, 2.4, 42.0);
+        assert!(
+            bottom.right.abs_diff_eq(glam::Vec3::NEG_X, 1e-6),
+            "{:?}",
+            bottom.right
+        );
+        assert!(
+            bottom.up.abs_diff_eq(glam::Vec3::NEG_Z, 1e-6),
+            "{:?}",
+            bottom.up
+        );
+        assert!(bottom.up.abs_diff_eq(top.up, 1e-6));
+        let beside = Camera::new(0.0, -FRAC_PI_2 + 0.01, 2.4, 42.0);
+        assert!(beside.right.abs_diff_eq(glam::Vec3::X, 1e-3));
     }
 
     /// A free orbit crosses the pole without the image mirroring: `right` on either

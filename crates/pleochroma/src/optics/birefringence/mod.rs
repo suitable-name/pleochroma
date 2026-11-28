@@ -19,6 +19,6 @@ pub use absorption_tensor::{
     AbsorptionTensor3, assigned_mode_alpha, assigned_mode_e_field_uniaxial,
     effective_pleochroic_alpha, pleochroic_channel_alpha,
 };
-pub use biaxial::{BiaxialIndicatrix, poynting_direction};
+pub use biaxial::{BiaxialIndicatrix, BiaxialModeState, poynting_direction};
 pub use frame::alpha_axis_from_turn;
 pub use uniaxial::BirefringenceParams;

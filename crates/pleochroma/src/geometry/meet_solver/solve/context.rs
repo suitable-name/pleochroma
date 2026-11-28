@@ -4,12 +4,13 @@
 use glam::DVec3;
 
 use super::super::{
-    BLANK_DOMINATION_FACTOR, DEFAULT_PLAUSIBLE_SCALE, MAX_PLANES, MeetConstraint, MeetPick,
-    MeetTierInput, PICK_INDEX_TOL, PICK_MIN_DET, SolveStrategy, SolvedTier,
+    BLANK_DOMINATION_FACTOR, DEFAULT_PLAUSIBLE_SCALE, MeetConstraint, MeetPick, MeetTierInput,
+    PICK_INDEX_TOL, PICK_MIN_DET, SolveError, SolveStrategy, SolvedTier,
     blocks::{Block, classify_blocks, tier_sides},
     candidates::tier_normals,
     names::MeetNameResolver,
 };
+use crate::geometry::stone_metrics::pow2_scale_norm;
 
 /// Precomputed, immutable per-design solve state: everything every pipeline run
 /// shares (normals, block classification, name resolution, anchors, priors).
@@ -27,7 +28,8 @@ pub(in crate::geometry::meet_solver) struct SolveContext<'a> {
     pub(in crate::geometry::meet_solver) is_anchor: Vec<bool>,
     pub(super) scale_prior: f64,
     /// The design's absolute scale, rounded to the nearest power of two
-    /// (`2^round(log2(scale_prior))`). The geometric thresholds of this module
+    /// (`stone_metrics::pow2_scale_norm`, computed from the IEEE bits, so every platform
+    /// rounds alike). The geometric thresholds of this module
     /// ([`super::super::EPS_FEAS`], [`super::super::LEVEL_TOL`] and others) are absolute
     /// and tuned for masts of order 1. `run_pipeline` therefore divides every anchor mast
     /// by this value, and `to_solved` multiplies the results back. A scale that rounds
@@ -86,21 +88,6 @@ fn resolve_pick(
         return Err(PICK_CAUSE_PARALLEL);
     }
     Ok(planes)
-}
-
-/// Rounds a strictly positive, finite scale to the nearest power of two. Other input
-/// falls back to `1.0` (no normalisation). Callers already pass a clamped, finite scale,
-/// so this only guards the division.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "scale is finite and positive, so log2 rounds to an exponent within about +-1075"
-)]
-fn pow2_scale_norm(scale: f64) -> f64 {
-    if scale.is_finite() && scale > 0.0 {
-        2f64.powi(scale.log2().round() as i32)
-    } else {
-        1.0
-    }
 }
 
 impl<'a> SolveContext<'a> {
@@ -199,14 +186,27 @@ impl<'a> SolveContext<'a> {
         }
     }
 
-    /// The over-[`MAX_PLANES`] early-out result: anchors keep their given masts,
-    /// everything else is a flagged placeholder.
-    pub(in crate::geometry::meet_solver) fn failed_solved(&self) -> Vec<SolvedTier> {
+    /// The early-out result for a refused solve (`error` is what the checked entry point
+    /// returned): a finite anchor keeps its given mast, everything else is a flagged
+    /// placeholder whose text names the reason. Only the plane-cap wording contains
+    /// "plane cap"; callers key on that phrase.
+    pub(in crate::geometry::meet_solver) fn failed_solved(
+        &self,
+        error: &SolveError,
+    ) -> Vec<SolvedTier> {
         let total_planes = self.total_planes;
+        let reason = match error {
+            SolveError::TooManyPlanes { max, .. } => format!(
+                "design has {total_planes} planes, above the {max}-plane cap \
+                 for candidate-vertex enumeration"
+            ),
+            SolveError::NonFiniteInput { .. } => format!("not solved: {error}"),
+            SolveError::Cancelled => "solve cancelled".to_string(),
+        };
         self.tiers
             .iter()
             .map(|t| match &t.constraint {
-                MeetConstraint::ScaleReference(v) => SolvedTier {
+                MeetConstraint::ScaleReference(v) if v.is_finite() => SolvedTier {
                     mast: v.abs(),
                     strategy: SolveStrategy::ScaleReference,
                     detail: "given (scale reference)".to_string(),
@@ -214,10 +214,7 @@ impl<'a> SolveContext<'a> {
                 _ => SolvedTier {
                     mast: self.scale_prior,
                     strategy: SolveStrategy::Failed,
-                    detail: format!(
-                        "design has {total_planes} planes, above the {MAX_PLANES}-plane cap \
-                         for candidate-vertex enumeration"
-                    ),
+                    detail: reason.clone(),
                 },
             })
             .collect()

@@ -407,8 +407,7 @@ pub fn copied_texts(kind: ModelKind, name: &str) -> Vec<String> {
     copy_sources(kind)
         .into_iter()
         .find(|material| material.name == name)
-        .map(|material| coefficient_texts(&material.dispersion))
-        .unwrap_or_default()
+        .map_or_default(|material| coefficient_texts(&material.dispersion))
 }
 
 /// The Cauchy coefficients, as field text, that reproduce a refractive index and an
@@ -513,16 +512,10 @@ pub(super) fn setup_dispersion_callbacks(ui: &MainWindow) {
         view_of(Readout::new(kind, &texts))
     });
     model.on_copy_options(|kind| {
-        string_model(
-            ModelKind::from_index(kind)
-                .map(copy_options)
-                .unwrap_or_default(),
-        )
+        string_model(ModelKind::from_index(kind).map_or_default(copy_options))
     });
     model.on_coefficient(|kind, name, index| {
-        let texts = ModelKind::from_index(kind)
-            .map(|kind| copied_texts(kind, &name))
-            .unwrap_or_default();
+        let texts = ModelKind::from_index(kind).map_or_default(|kind| copied_texts(kind, &name));
         usize::try_from(index)
             .ok()
             .and_then(|i| texts.get(i).cloned())

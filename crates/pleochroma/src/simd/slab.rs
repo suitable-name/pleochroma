@@ -33,8 +33,14 @@ impl PlanesSoA32 {
 
     /// Builds the arena from an iterator of `(normal, d)` pairs whose length
     /// is `count` (extra items are ignored, missing items stay zero).
+    ///
+    /// # Panics
+    ///
+    /// Panics when `count` does not fit in an `i32`.
     #[must_use]
     pub fn from_normals_d(iter: impl Iterator<Item = ([f32; 3], f32)>, count: usize) -> Self {
+        // The scan kernels index planes with `i32` (`SlabScan` reports `-1` for "none").
+        assert!(i32::try_from(count).is_ok(), "plane count fits in i32");
         let mut buf = vec![0f32; count * 4];
         for (i, (n, d)) in iter.take(count).enumerate() {
             buf[i] = n[0];
@@ -118,16 +124,16 @@ impl SlabState {
 
     /// Returns `false` on the parallel-outside early exit.
     #[inline]
-    fn step(&mut self, i: usize, denom: f32, side: f32, t: f32) -> bool {
+    fn step(&mut self, idx: i32, denom: f32, side: f32, t: f32) -> bool {
         if denom.abs() > 1e-7 {
             if denom < 0.0 {
                 if t > self.t_near {
                     self.t_near = t;
-                    self.near_idx = i32::try_from(i).expect("plane index fits in i32");
+                    self.near_idx = idx;
                 }
             } else if t < self.t_far {
                 self.t_far = t;
-                self.far_idx = i32::try_from(i).expect("plane index fits in i32");
+                self.far_idx = idx;
             }
         } else if side > 0.0 {
             return false;
@@ -147,12 +153,14 @@ impl SlabState {
 
 fn slab_scan_scalar(planes: &PlanesSoA32, origin: Vec3, dir: Vec3) -> SlabScan {
     let mut st = SlabState::new();
-    for i in 0..planes.len() {
+    // The plane count fits in `i32` (checked when the arena is built), so the
+    // counter that pairs with the index never overflows.
+    for (i, idx) in (0..planes.len()).zip(0i32..) {
         let normal = planes.normal(i);
         let denom = normal.dot(dir);
         let side = planes.dvals()[i] + normal.dot(origin);
         let t = (-side) / denom;
-        if !st.step(i, denom, side, t) {
+        if !st.step(idx, denom, side, t) {
             return SlabScan::Outside;
         }
     }
@@ -193,7 +201,7 @@ unsafe fn hmin_ps256(v: std::arch::x86_64::__m256) -> f32 {
 #[target_feature(enable = "avx2")]
 fn slab_scan_avx2(planes: &PlanesSoA32, origin: Vec3, dir: Vec3) -> SlabScan {
     use std::arch::x86_64::{
-        _CMP_GT_OQ, _CMP_LE_OQ, _CMP_LT_OQ, _mm256_add_ps, _mm256_and_ps, _mm256_andnot_ps,
+        _CMP_GT_OQ, _CMP_LT_OQ, _CMP_NGT_UQ, _mm256_add_ps, _mm256_and_ps, _mm256_andnot_ps,
         _mm256_blendv_ps, _mm256_cmp_ps, _mm256_div_ps, _mm256_loadu_ps, _mm256_movemask_ps,
         _mm256_mul_ps, _mm256_set1_ps, _mm256_setzero_ps, _mm256_storeu_ps, _mm256_sub_ps,
     };
@@ -213,6 +221,8 @@ fn slab_scan_avx2(planes: &PlanesSoA32, origin: Vec3, dir: Vec3) -> SlabScan {
     let mut side_l = [0f32; 8];
     let mut t_l = [0f32; 8];
     let mut i = 0usize;
+    // `i` as `i32`: the plane count fits in `i32` (checked when the arena is built).
+    let mut base = 0i32;
     // The plane columns: the three normal components, then the offsets.
     let columns = [planes.nx(), planes.ny(), planes.nz(), planes.dvals()];
     while i + 8 <= n {
@@ -237,7 +247,8 @@ fn slab_scan_avx2(planes: &PlanesSoA32, origin: Vec3, dir: Vec3) -> SlabScan {
             // blocks change nothing, so bit-identity is untouched.
             let abs_denom = _mm256_andnot_ps(sign_mask, denom);
             let valid = _mm256_cmp_ps::<_CMP_GT_OQ>(abs_denom, thr);
-            let invalid = _mm256_cmp_ps::<_CMP_LE_OQ>(abs_denom, thr);
+            // Unordered-true, so a NaN lane is invalid exactly as in the scalar `step`.
+            let invalid = _mm256_cmp_ps::<_CMP_NGT_UQ>(abs_denom, thr);
             let par_bad = _mm256_and_ps(
                 invalid,
                 _mm256_cmp_ps::<_CMP_GT_OQ>(side, _mm256_setzero_ps()),
@@ -263,23 +274,25 @@ fn slab_scan_avx2(planes: &PlanesSoA32, origin: Vec3, dir: Vec3) -> SlabScan {
             interesting
         };
         if interesting {
-            for lane in 0..8 {
-                if !st.step(i + lane, denom_l[lane], side_l[lane], t_l[lane]) {
+            for (idx, ((&denom, &side), &t)) in
+                (base..).zip(denom_l.iter().zip(side_l.iter()).zip(t_l.iter()))
+            {
+                if !st.step(idx, denom, side, t) {
                     return SlabScan::Outside;
                 }
             }
         }
         i += 8;
+        base += 8;
     }
-    while i < n {
+    for (i, idx) in (i..n).zip(base..) {
         let normal = planes.normal(i);
         let denom = normal.dot(dir);
         let side = planes.dvals()[i] + normal.dot(origin);
         let t = (-side) / denom;
-        if !st.step(i, denom, side, t) {
+        if !st.step(idx, denom, side, t) {
             return SlabScan::Outside;
         }
-        i += 1;
     }
     st.finish()
 }
@@ -288,7 +301,7 @@ fn slab_scan_avx2(planes: &PlanesSoA32, origin: Vec3, dir: Vec3) -> SlabScan {
 #[target_feature(enable = "avx512f")]
 fn slab_scan_avx512(planes: &PlanesSoA32, origin: Vec3, dir: Vec3) -> SlabScan {
     use std::arch::x86_64::{
-        _CMP_GT_OQ, _CMP_LE_OQ, _CMP_LT_OQ, _mm512_add_ps, _mm512_and_si512, _mm512_castps_si512,
+        _CMP_GT_OQ, _CMP_LT_OQ, _CMP_NGT_UQ, _mm512_add_ps, _mm512_and_si512, _mm512_castps_si512,
         _mm512_castsi512_ps, _mm512_cmp_ps_mask, _mm512_div_ps, _mm512_loadu_ps,
         _mm512_mask_blend_ps, _mm512_mul_ps, _mm512_reduce_max_ps, _mm512_reduce_min_ps,
         _mm512_set1_epi32, _mm512_set1_ps, _mm512_setzero_ps, _mm512_storeu_ps, _mm512_sub_ps,
@@ -309,6 +322,8 @@ fn slab_scan_avx512(planes: &PlanesSoA32, origin: Vec3, dir: Vec3) -> SlabScan {
     let mut side_l = [0f32; 16];
     let mut t_l = [0f32; 16];
     let mut i = 0usize;
+    // `i` as `i32`: the plane count fits in `i32` (checked when the arena is built).
+    let mut base = 0i32;
     // The plane columns: the three normal components, then the offsets.
     let columns = [planes.nx(), planes.ny(), planes.nz(), planes.dvals()];
     while i + 16 <= n {
@@ -332,7 +347,7 @@ fn slab_scan_avx512(planes: &PlanesSoA32, origin: Vec3, dir: Vec3) -> SlabScan {
             let abs_denom =
                 _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(denom), abs_mask));
             let valid = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(abs_denom, thr);
-            let invalid = _mm512_cmp_ps_mask::<_CMP_LE_OQ>(abs_denom, thr);
+            let invalid = _mm512_cmp_ps_mask::<_CMP_NGT_UQ>(abs_denom, thr);
             let side_pos = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(side, _mm512_setzero_ps());
             if invalid & side_pos != 0 {
                 return SlabScan::Outside;
@@ -350,23 +365,25 @@ fn slab_scan_avx512(planes: &PlanesSoA32, origin: Vec3, dir: Vec3) -> SlabScan {
             interesting
         };
         if interesting {
-            for lane in 0..16 {
-                if !st.step(i + lane, denom_l[lane], side_l[lane], t_l[lane]) {
+            for (idx, ((&denom, &side), &t)) in
+                (base..).zip(denom_l.iter().zip(side_l.iter()).zip(t_l.iter()))
+            {
+                if !st.step(idx, denom, side, t) {
                     return SlabScan::Outside;
                 }
             }
         }
         i += 16;
+        base += 16;
     }
-    while i < n {
+    for (i, idx) in (i..n).zip(base..) {
         let normal = planes.normal(i);
         let denom = normal.dot(dir);
         let side = planes.dvals()[i] + normal.dot(origin);
         let t = (-side) / denom;
-        if !st.step(i, denom, side, t) {
+        if !st.step(idx, denom, side, t) {
             return SlabScan::Outside;
         }
-        i += 1;
     }
     st.finish()
 }
@@ -449,6 +466,36 @@ mod tests {
                             assert_eq!(bits_of(slab_scan_avx512(&soa, origin, dir)), bits_of(want));
                         };
                     }
+                }
+            }
+        }
+    }
+
+    /// A NaN direction sends every plane to the parallel branch: an origin outside a
+    /// plane is `Outside` at every dispatch level, as in the scalar step.
+    #[test]
+    fn nan_direction_matches_scalar() {
+        for count in [1usize, 8, 9, 16, 17, 40] {
+            let raw: Vec<([f32; 3], f32)> = (0..count).map(|_| ([1.0, 0.0, 0.0], -1.0)).collect();
+            let soa = PlanesSoA32::from_planes(&raw);
+            let origin = Vec3::new(3.0, 0.0, 0.0);
+            let dir = Vec3::new(f32::NAN, f32::NAN, f32::NAN);
+            let want = slab_scan_scalar(&soa, origin, dir);
+            assert_eq!(want, SlabScan::Outside);
+            assert_eq!(slab_scan(&soa, origin, dir), want);
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    // SAFETY: guarded by runtime detection above.
+                    unsafe {
+                        assert_eq!(slab_scan_avx2(&soa, origin, dir), want);
+                    };
+                }
+                if std::arch::is_x86_feature_detected!("avx512f") {
+                    // SAFETY: guarded by runtime detection above.
+                    unsafe {
+                        assert_eq!(slab_scan_avx512(&soa, origin, dir), want);
+                    };
                 }
             }
         }

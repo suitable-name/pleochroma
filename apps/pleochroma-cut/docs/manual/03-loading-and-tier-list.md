@@ -6,12 +6,13 @@ This chapter gets a design open in the editor and explains every part of a
 row in the tier list, so the numbers on screen make sense before you touch
 anything.
 
-The editor described in this chapter and Chapters 4–8 is the "Edit" sub-tab,
-next to "Live Render."
+The editor described in this chapter and Chapters 4–8 is the **Tiers** tab of the
+side panel in the **Design** place: the command bar, the design settings, the
+tier list and the inspector, beside the picture of the stone.
 
 ## The Editor's Toolbar
 
-The command bar is one compact row of grouped buttons; in a narrower dock it
+The command bar is one compact row of grouped buttons; in a narrower panel it
 wraps into two rows. Each row ends in empty space rather than spreading its
 buttons out, and a single hint line underneath shows an explanation of
 whatever button you are currently hovering. Tab reaches every button and Space
@@ -24,8 +25,8 @@ the manual. The groups, left to right:
   checks; the chevron on its right holds the Auto-Solve menu (Auto-Solve Off / 150 ms /
   300 ms / 1 s / 3 s — Chapter 5) and Abandon Solve. When the design has checks to
   report, the button reads "Solved" and a "N checks" chip beside it opens the check
-  details. Deep Solve is Advanced; it greys out when there is nothing for it to do,
-  and hovering a greyed-out button shows the specific reason right on the button.
+  details. Deep Solve is Advanced; it grays out when there is nothing for it to do,
+  and hovering a grayed-out button shows the specific reason right on the button.
 - **Retarget..., Tilt Batch..., Tilt Chart, Cut Mode** — Retarget is an automated
   proposal for adapting a design to a different material (Chapter 6). **Tilt Batch...**
   computes the tilt curves and **Tilt Chart** opens the chart (Chapter 14).
@@ -40,7 +41,7 @@ the manual. The groups, left to right:
 Undo and Redo are icon buttons at the left end, and a design's **Design Actions
 Menu** (the "..." in the header; **Export .asc** stays visible beside it) holds the
 rest of the per-design actions. A problem with the solid (a failed solve, an
-unclosed stone) appears as a banner over the Edit viewport that names the tier and
+unclosed stone) appears as a banner over the picture that names the tier and
 holds its fix. Below about 990 px the command bar shows icons only.
 
 The tier actions are not on the command bar. **+ Add Tier** and **More Ways to Add a Tier**
@@ -74,41 +75,65 @@ or an Apply Optimize Result.
   facet's actual depth is determined by where its plane meets its
   neighbours — you rarely set a depth number directly; you say what the
   facet *meets*, and the app works the depth out.
-- **Mast**: the solved distance of a facet's plane from the centre, along
+- **Mast**: the solved distance of a facet's plane from the center, along
   its own normal — this is the number a real cutting machine's mast gauge
   would read. It is always a solver *output*, never something you type in.
 - **Anchor**: a tier whose scale is stated directly rather than derived from
   meeting other facets. Every block (crown, pavilion, girdle) needs at
   least one anchor, or its overall size has nothing to be measured against.
 
-## Loading a Design from the Catalogue
+## Loading a Design from the Catalog
 
-1. Select a design in the catalogue panel (Chapter 2).
-2. Open the 3D tab's **Edit** sub-tab.
-3. Choose **File**, then **Load Selected**, on the command bar.
+**Click a design in the catalog.** A click on a card opens the design for
+editing. The picture shows the library design while it loads, then the design
+is solved and the picture, the tier list and the inspector belong to it. The
+open tab of the side panel and the place you are on do not change. Stepping
+through the list with the arrow keys does not open every row it passes: the
+design opens once the selection has rested for a moment.
 
-From any other page, press **Ctrl+K** and run **Load Selected Library Design**
-(Chapter 19) instead of steps 2 and 3.
+A click opens a design only when nothing can be lost. It does not open while:
 
-**The design opens in the Edit view.** When a design lands in the editor, the
-window shows the 3D tab's Edit view, where its tier list, inspector and
-viewport are. This holds for Load Selected, **Open...** (Ctrl+O), **Open
-Recent**, a new design, and the offer to reopen your last design when the app
-starts, and it holds on every page: load a design while you look at the Live
-Render, the Cutting Instructions or Files & Downloads, and you are taken to the
-Edit view once the design is there. A file that takes a moment to read, or a
-remote design that has to download, moves you when it arrives. Nothing moves
-when the load is cancelled or fails. Two cases leave the page alone: a design
-file named on the command line opens with the app on the Live Render, and a
-design that a tutorial loads for you is shown the way that tutorial's first
-step needs it (Chapter 22).
+- the design that is open has unsaved changes. The clicked design is shown
+  view-only, with the line "This library design is shown view-only: <name> has
+  unsaved changes." above a read-only list of its steps, and two buttons:
+  **Back to <name>** shows your own design again and loads nothing, and
+  **Edit This Design** opens the clicked one, after the Save / Discard / Cancel
+  question;
+- a Solve, Deep Solve, Optimize or Angle Sweep is running. The line then reads
+  "This library design is shown view-only while <action> runs." with **Back to
+  <name>**;
+- the design cannot be opened. The line gives the reason, with **Back to
+  <name>** while a design is open;
+- a guide step locks file actions.
+
+A design opened by a click and left unchanged is replaced by the next click
+without a question.
+
+**Load Selected.** **File**, then **Load Selected**, on the command bar, and
+the command palette's **Load Selected Library Design** (**Ctrl+K**, Chapter 19)
+open the selected design in every state, and ask what to do with unsaved
+changes first. They are the way to open a design when you want the
+Save / Discard / Cancel question, or when a click did not open it.
+
+**The design opens in the Tiers tab.** A design that arrives in the editor by
+New Design, **Open...** (Ctrl+O), **Open Recent**, Load Selected, or the offer
+to reopen your last design when the app starts shows the **Design** place with
+the **Tiers** tab of the side panel, whichever page or tab you were on, because
+that is where its tier list, inspector and picture are. This holds on every
+page: load a design while you look at Cutting Instructions or Files &
+Downloads, and you are taken to the Design place once the design is there. A
+file that takes a moment to read, or a remote design that has to download,
+moves you when it arrives. Nothing moves when the load is cancelled or fails.
+Two cases leave the page alone: a design file named on the command line opens
+with the app on the Design place's picture, and a design that a tutorial loads
+for you is shown the way that tutorial's first step needs it (Chapter 22).
 
 What happens next depends on the design and where it lives:
 
-- **A remote-library design**: Load Selected fetches that entry's own
+- **A remote-library design**: opening it fetches that entry's own
   `.asc` file over the network from the worker and loads it exactly like a
   local one, with a matching toast, `Loaded '<name>' into the editor.`,
-  naming the file itself rather than the catalogue title (a remote fetch
+  naming the file itself rather than the catalog title (a remote fetch
   never carries the two together). This needs a real attached `.asc` file
   on the worker's side; a remote design with none fails with
   a clear error message instead of the placeholder reconstruction a local
@@ -140,7 +165,7 @@ Choose **File**, then **New Design...** on the command bar (or File → New Desi
 than loading an existing design: pick the preform shape and dimensions, the
 index gear, symmetry order, mirror, and a starting material, then click
 **Create**. Every one of these stays editable afterward — gear, symmetry,
-mirror and material through the Edit tab's Design Settings panel (Chapter
+mirror and material through the Design Settings panel of the Tiers tab (Chapter
 6), the preform through the inspector's own Preform tab (Chapter 4) — see
 the worked example in Chapter 7.
 
@@ -154,19 +179,21 @@ stone by hand from the blank draft.
 
 The dialog floats over every page (Ctrl+N and the command palette open it
 anywhere), and opening it does not move you. When you click **Create**, the
-window shows the Edit view with the new design, as it does for a loaded one.
+window shows the Design place with the new design on the Tiers tab, as it does for a loaded one.
 Cancel leaves you where you were.
 
 ## Reading the Tier List
 
 ![The Edit view: the Solid view of the stone, the tier list and the inspector with a crown tier selected.](../../../../assets/cad.png)
 
-In a short window (under 700 px high) the Edit tab shows one pane at a time: a
-**3D View | Tier Editor** switch at the bottom left picks the Solid view or the
-tier list with its inspector. It starts on the tier editor when a design is open,
-and on the 3D view (the start cards) when none is. A guide step that needs the
-other pane switches it for you. Text typed into the tier form but not applied is
-dropped when you switch, as it is when you go to another tab.
+In a short window (under 700 px high) the Design place shows one pane at a time: a
+**3D View | Tier Editor** switch at the bottom left picks the picture or the
+side panel. The second segment of the switch carries the name of the open tab:
+**Tier Editor** on the Tiers tab, otherwise Stone, Lighting or Render. It starts
+on the tier editor when a design is open, and on the 3D view (the start cards)
+when none is. A guide step that needs the other pane switches it for you. Text
+typed into the tier form but not applied is dropped when you switch, as it is
+when you go to another tab.
 
 Each row is one tier, in cutting order. Rows are grouped under small PAVILION,
 CROWN and GIRDLE headings that also say how many tiers the group holds. From the
@@ -177,7 +204,7 @@ left, a row reads:
 | **Stripe and step number** | A stripe in the color of the tier's block, then the tier's position in the schedule. In Select mode (see "Tier List Menu" below) the number gives way to a tick box; a ticked row shows a check mark. |
 | **Code** | The tier's label on the cutting sheet (Chapter 11): P1, P2, ... for pavilion tiers, G1, ... for girdle tiers, C1, C2, ... for crown tiers, T for the table and Culet for the culet. The codes are numbered separately for each letter, in the order the tiers are cut, so the numbers do not have to follow the order of the rows; a concave tier carries on the count of its side. The letter is the block this tier's angle actually classifies into: Crown, Pavilion, or Girdle, regardless of what you meant it to be (see "Anchors and Blocks" below). At exactly 0 degrees the code is a button: click it to flip the facet to the other block. Hover for the full block name. |
 | **Angle** | An editable cell: the facet's cutting angle, in degrees off the girdle plane, always shown as a plain positive number. Which side of the girdle the facet is on is not in the number: the letter of the code says it (a pavilion facet sits below the girdle, a crown facet above it), and a tier keeps its side when you edit its angle. Only the files keep the older convention of a negative angle for the pavilion (Chapters 4 and 11). A single click on this cell selects the row, like clicking anywhere else in it; double-click it (or press F2 on the selected row) to edit the value in place. See Chapter 4. |
-| **Index positions** | The index position(s) the tier occupies, in full; a long list wraps to a second line. This part stretches with the width of the dock. |
+| **Index positions** | The index position(s) the tier occupies, in full; a long list wraps to a second line. This part stretches with the width of the side panel. |
 | **Detail line** | A small line under the index positions: the tier's name when it has one that differs from its code, then what the tier's constraint is: "scale" and the value for an exact scale value, "meets" and the names for named facets, the depth, girdle or table figure in mm for a depth target, "meet point" for an unspecified vertex, or "Concave tool" for a concave tier. When the tier's orbit is incomplete the line also gives the count, such as "6/8 orbit" (see "Orbits" below); a complete orbit is not listed. A detached tier says "detached". |
 | **Marks** | At the right end, a margin mark for a tier that has one (a pavilion tier; a crown tier gets an estimate, Chapter 6): how far its angle sits above the design's critical angle, in green (for example "+15.6°"), in amber with "thin" in front when it is small, and in red with "window" in front (for example "window -0.5°") when the facet would let light leak. See Chapter 6. A frost icon marks a frosted tier, a link icon marks an angle that follows another tier, and the last mark is the state mark: a green tick when the tier is solved and clear, an amber triangle when it needs a look ("Not solved yet", "Needs an anchor", or its own manufacturability warning). Hover a mark to read it. |
 | **"..." menu** | A button at the very end of the row, labeled "Actions for Tier N" to a screen reader. Right-clicking the row opens the same menu. It holds the row's actions, described below. |
@@ -312,13 +339,13 @@ release counts as a pick.
 
 ### The Cutting Order: Cutting Instructions
 
-The Edit tab's inspector no longer has a Schedule tab (its tabs are Tiers,
+The inspector has no Schedule tab (its tabs are Tiers,
 Preform, Optimize and History). The cut order of the design you are editing is
-on the **Cutting Instructions** page, the third place in the places segment at
-the right end of the design header (Live Render, Edit, Cutting Instructions,
+on the **Cutting Instructions** page, the second place in the places segment at
+the right end of the design header (Design, Cutting Instructions,
 Files & Downloads). It lists one card per step in cutting order (the pavilion
 and girdle tiers first, then the crown, the table last: Chapter 11), built from
-this design's own current, solved tier list, not the catalogue's stored
+this design's own current, solved tier list, not the catalog's stored
 original. The palette command **Go to Cutting Instructions** (Chapter 19) opens
 it. For a copyable text, use **Copy Cutting Schedule** in the File menu of the
 command bar, or Copy as Text on the page; for a file, use Export .asc. A screen
@@ -336,7 +363,7 @@ index.
   plane actually meets its neighbours.
 
 This distinction matters for two later chapters: Optimize (Chapter 8) can
-only move free tiers, and a freshly loaded catalogue design starts with
+only move free tiers, and a freshly loaded catalog design starts with
 *zero* free tiers — you convert a pinned tier back to a free, meet-based
 one with **Adopt** when you want to let the solver (or Optimize) move it.
 

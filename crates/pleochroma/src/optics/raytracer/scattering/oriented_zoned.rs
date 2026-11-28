@@ -41,10 +41,10 @@ use glam::Vec3;
 /// hero depth `depth_full_hero`, `None` when the hero survives to `hit_t`.
 ///
 /// `depth_to(t)` is the per-channel optical depth of the first `t` model units. The 48-step
-/// bisection is the one [`maybe_scatter_oriented_zoned`] and
-/// [`maybe_scatter_oriented_zoned_bragg`] share, so both land on the same flight for the same
-/// draw.
-fn zoned_hero_free_flight(
+/// bisection is the one [`maybe_scatter_oriented_zoned`],
+/// [`maybe_scatter_oriented_zoned_bragg`] and the plain-haze zoned estimator share, so all land
+/// on the same flight for the same draw.
+pub(super) fn zoned_hero_free_flight(
     depth_to: &impl Fn(f32) -> [f32; NUM_CHANNELS],
     hero: usize,
     hit_t: f32,
@@ -96,22 +96,108 @@ pub(in super::super) fn maybe_scatter_oriented_zoned(
     stokes: &mut [StokesVector; NUM_CHANNELS],
     path_pdf: &mut [f32; NUM_CHANNELS],
 ) -> Option<OrientedScatter> {
+    let flight = zoned_flight(medium, zoned, zone_alphas, ray, hit_t, rng_seed, bounce);
+    decide_zoned(
+        medium,
+        zoned,
+        zone_alphas,
+        ray,
+        hit_t,
+        rng_seed,
+        bounce,
+        &flight,
+        stokes,
+        path_pdf,
+    )
+}
+
+/// What the zoned estimators share before they decide anything: the per-channel scattering
+/// coefficient, the optical depth of the whole segment, the free-flight draw and the hero's
+/// free flight.
+struct ZonedFlight {
+    /// `sigma_s,k(w)` per absorption-length unit, like the zone alphas.
+    sigma_s: [f32; NUM_CHANNELS],
+    /// The per-channel optical depth of the whole segment.
+    depth_full: [f32; NUM_CHANNELS],
+    /// `1 - u` of the distance draw (at least `1e-7`).
+    one_minus_u: f32,
+    /// The hero's free flight, model units; `None` when the hero survives to the facet.
+    t_free: Option<f32>,
+}
+
+/// The optical depth per channel of the first `t` model units of the segment.
+fn zoned_depth_to(
+    zoned: &ZonedCache,
+    zone_alphas: &ZoneAlphas,
+    ray: Ray,
+    path_scale: f32,
+    sigma_s: &[f32; NUM_CHANNELS],
+    t: f32,
+) -> [f32; NUM_CHANNELS] {
+    let lengths = zoned.lengths_mm(ray.origin, ray.dir, 0.0, t, path_scale);
+    optical_depths_spectral(zone_alphas, &lengths, sigma_s)
+}
+
+/// The [`ZonedFlight`] of a segment.
+fn zoned_flight(
+    medium: &OrientedMedium<'_>,
+    zoned: &ZonedCache,
+    zone_alphas: &ZoneAlphas,
+    ray: Ray,
+    hit_t: f32,
+    rng_seed: u32,
+    bounce: u32,
+) -> ZonedFlight {
     let hero = medium.hero_idx;
     let path_scale = medium.path_scale;
     // Per absorption-length unit, like the zone alphas.
-    let sigma_s: [f32; NUM_CHANNELS] =
-        std::array::from_fn(|k| medium.sigma_s(ray.dir, medium.lambdas[k]) / path_scale);
+    let sigma_s: [f32; NUM_CHANNELS] = medium.sigma_s_channels(ray.dir).map(|s| s / path_scale);
     let depth_to = |t: f32| -> [f32; NUM_CHANNELS] {
-        let lengths = zoned.lengths_mm(ray.origin, ray.dir, 0.0, t, path_scale);
-        optical_depths_spectral(zone_alphas, &lengths, &sigma_s)
+        zoned_depth_to(zoned, zone_alphas, ray, path_scale, &sigma_s, t)
     };
-
     let dist_rand = stream_draw(rng_seed, bounce, DISTANCE_SAMPLE_STREAM);
     let one_minus_u = (1.0 - dist_rand).max(1e-7);
     let target = -(one_minus_u.ln());
-
     let depth_full = depth_to(hit_t);
-    if let Some(t_free) = zoned_hero_free_flight(&depth_to, hero, hit_t, target, depth_full[hero]) {
+    let t_free = zoned_hero_free_flight(&depth_to, hero, hit_t, target, depth_full[hero]);
+    ZonedFlight {
+        sigma_s,
+        depth_full,
+        one_minus_u,
+        t_free,
+    }
+}
+
+/// The decision and weights of [`maybe_scatter_oriented_zoned`] for a computed [`ZonedFlight`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "maybe_scatter_oriented_zoned's own inputs plus the flight it computed"
+)]
+fn decide_zoned(
+    medium: &OrientedMedium<'_>,
+    zoned: &ZonedCache,
+    zone_alphas: &ZoneAlphas,
+    ray: Ray,
+    hit_t: f32,
+    rng_seed: u32,
+    bounce: u32,
+    flight: &ZonedFlight,
+    stokes: &mut [StokesVector; NUM_CHANNELS],
+    path_pdf: &mut [f32; NUM_CHANNELS],
+) -> Option<OrientedScatter> {
+    let hero = medium.hero_idx;
+    let path_scale = medium.path_scale;
+    let ZonedFlight {
+        sigma_s,
+        depth_full,
+        one_minus_u,
+        t_free,
+    } = flight;
+    let (sigma_s, one_minus_u) = (*sigma_s, *one_minus_u);
+    let depth_to = |t: f32| -> [f32; NUM_CHANNELS] {
+        zoned_depth_to(zoned, zone_alphas, ray, path_scale, &sigma_s, t)
+    };
+    if let Some(t_free) = *t_free {
         let sigma_t_local =
             local_extinction_spectral(zoned, zone_alphas, ray, t_free, hit_t, path_scale, &sigma_s);
         let pdf_hero = (sigma_t_local[hero] * one_minus_u).max(1e-12);
@@ -146,7 +232,7 @@ pub(in super::super) fn maybe_scatter_oriented_zoned(
         })
     } else {
         let mut survive_args = [0f32; NUM_CHANNELS];
-        for (a, d) in survive_args.iter_mut().zip(&depth_full) {
+        for (a, d) in survive_args.iter_mut().zip(depth_full) {
             *a = -d;
         }
         let survive = crate::simd::exp_f32x8(survive_args);
@@ -172,9 +258,9 @@ pub(in super::super) fn maybe_scatter_oriented_zoned(
 ///   `exp(-(depth_k(t_model) - depth_hero(t_model)))` times its tracking ratio
 ///   ([`bragg_reflect_weights`]), depolarizes, and carries no phase ratio (`bragg` is set: no
 ///   scattering-point NEE, no phase MIS partner).
-/// * With nothing found, [`maybe_scatter_oriented_zoned`] decides the zoned event
-///   (it re-draws the same `u` and lands on the same `t_h`) and the product of the null-collision
-///   ratios multiplies the result.
+/// * With nothing found, the zoned event is decided as [`maybe_scatter_oriented_zoned`] decides
+///   it, from the same flight `t_h`, and the product of the null-collision ratios multiplies the
+///   result.
 #[expect(
     clippy::too_many_arguments,
     reason = "maybe_scatter_oriented_zoned's own inputs plus the structure"
@@ -193,27 +279,14 @@ pub(in super::super) fn maybe_scatter_oriented_zoned_bragg(
 ) -> Option<BraggScatter> {
     let hero = medium.hero_idx;
     let path_scale = medium.path_scale;
-    // Per absorption-length unit, like the zone alphas.
-    let sigma_s: [f32; NUM_CHANNELS] =
-        std::array::from_fn(|k| medium.sigma_s(ray.dir, medium.lambdas[k]) / path_scale);
-    let depth_to = |t: f32| -> [f32; NUM_CHANNELS] {
-        let lengths = zoned.lengths_mm(ray.origin, ray.dir, 0.0, t, path_scale);
-        optical_depths_spectral(zone_alphas, &lengths, &sigma_s)
-    };
-
-    let dist_rand = stream_draw(rng_seed, bounce, DISTANCE_SAMPLE_STREAM);
-    let one_minus_u = (1.0 - dist_rand).max(1e-7);
-    let target = -(one_minus_u.ln());
-
-    let depth_full = depth_to(hit_t);
-    let t_homogeneous = zoned_hero_free_flight(&depth_to, hero, hit_t, target, depth_full[hero]);
+    let flight = zoned_flight(medium, zoned, zone_alphas, ray, hit_t, rng_seed, bounce);
 
     let track = track_bragg(
         structure,
         &TrackSegment {
             origin: ray.origin,
             dir: ray.dir,
-            t_max_model: t_homogeneous.unwrap_or(hit_t).min(hit_t),
+            t_max_model: flight.t_free.unwrap_or(hit_t).min(hit_t),
             lambdas: medium.lambdas,
             hero_idx: hero,
             rng_seed,
@@ -225,7 +298,14 @@ pub(in super::super) fn maybe_scatter_oriented_zoned_bragg(
         BraggEvent::Reflect { t_model, domain } => {
             // The zoned medium's survival to the reflection, relative to the hero's, times the
             // tracking ratio.
-            let depth = depth_to(t_model);
+            let depth = zoned_depth_to(
+                zoned,
+                zone_alphas,
+                ray,
+                path_scale,
+                &flight.sigma_s,
+                t_model,
+            );
             let weights = bragg_reflect_weights(&depth, hero, &track.null_weight);
             for k in 0..NUM_CHANNELS {
                 let w = weights[k];
@@ -249,7 +329,7 @@ pub(in super::super) fn maybe_scatter_oriented_zoned_bragg(
             })
         }
         BraggEvent::Pass => {
-            let event = maybe_scatter_oriented_zoned(
+            let event = decide_zoned(
                 medium,
                 zoned,
                 zone_alphas,
@@ -257,6 +337,7 @@ pub(in super::super) fn maybe_scatter_oriented_zoned_bragg(
                 hit_t,
                 rng_seed,
                 bounce,
+                &flight,
                 stokes,
                 path_pdf,
             );

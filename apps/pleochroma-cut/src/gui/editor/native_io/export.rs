@@ -448,6 +448,9 @@ fn export_edited_schedule(
                 st.design.gcs_frosting_spec(),
             )
         };
+        // What the written file keeps differently from the design (the relations as plain
+        // angles), as the sentences the success toast ends with.
+        let export_notes = export_notes_text(&design);
         // The same marker Save writes: a schedule whose masts came from the angle-table
         // reconstruction says so in the file itself.
         if used_placeholder {
@@ -478,18 +481,11 @@ fn export_edited_schedule(
                             default_file_name,
                             format,
                             omitted,
-                            (frosting, ri_range),
+                            (frosting, ri_range, export_notes),
                         ),
                         StatusDecision::NeedsConfirm(message) => {
                             // One dialog for both questions, so the cutter is never asked twice.
-                            let shown = omitted.map_or_else(
-                                || message.clone(),
-                                |(_, notice)| format!("{message}\n\n{notice}"),
-                            );
-                            let heading_message = format!(
-                                "{shown}\n\nExport anyway? The written file will note this in \
-                                 its own header."
-                            );
+                            let heading_message = export_confirm_text(&message, omitted);
                             ask_write_confirm(
                                 ui,
                                 "This Design Is Not a Closed Solid",
@@ -508,7 +504,7 @@ fn export_edited_schedule(
                                         &schedule,
                                         default_file_name,
                                         format,
-                                        (frosting.as_slice(), ri_range),
+                                        (frosting.as_slice(), ri_range, export_notes),
                                     );
                                 },
                             );
@@ -518,6 +514,19 @@ fn export_edited_schedule(
             },
         );
     });
+}
+
+/// The text of the "not a closed solid" dialog of an export: `message`, then the notice of what
+/// the format omits (one dialog for both questions), then the question itself.
+fn export_confirm_text(message: &str, omitted: Option<(&'static str, String)>) -> String {
+    let shown = omitted.map_or_else(
+        || message.to_string(),
+        |(_, notice)| format!("{message}\n\n{notice}"),
+    );
+    format!(
+        "{shown}\n\nExport anyway? The written file will note this in \
+         its own header."
+    )
 }
 
 /// What a file export of `design` loses, as one dialog paragraph; `None` for a planar
@@ -562,9 +571,10 @@ fn finish_export_after_notice(
     default_file_name: String,
     format: ScheduleFormat,
     omitted: Option<(&'static str, String)>,
-    (frosting, ri_range): (
+    (frosting, ri_range, export_notes): (
         Vec<(usize, pleochroma_formats::gcs::GcsTierFrosting)>,
         RiRangeChoice,
+        String,
     ),
 ) {
     match omitted {
@@ -574,7 +584,7 @@ fn finish_export_after_notice(
             &schedule,
             default_file_name,
             format,
-            (frosting.as_slice(), ri_range),
+            (frosting.as_slice(), ri_range, export_notes),
         ),
         Some((title, notice)) => ask_write_confirm(
             ui,
@@ -588,10 +598,21 @@ fn finish_export_after_notice(
                     &schedule,
                     default_file_name,
                     format,
-                    (frosting.as_slice(), ri_range),
+                    (frosting.as_slice(), ri_range, export_notes),
                 );
             },
         ),
+    }
+}
+
+/// The sentences [`Design::export_notes`] gives for the exported file, joined and led by a
+/// space to follow the sentence before them; empty when the file loses nothing of that kind.
+fn export_notes_text(design: &Design) -> String {
+    let notes = design.export_notes();
+    if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", notes.join(" "))
     }
 }
 
@@ -630,9 +651,10 @@ fn finish_export_schedule(
     schedule: &pleochroma_formats::asc::AscSchedule,
     default_file_name: String,
     format: ScheduleFormat,
-    (frosting, ri_range): (
+    (frosting, ri_range, export_notes): (
         &[(usize, pleochroma_formats::gcs::GcsTierFrosting)],
         RiRangeChoice,
+        String,
     ),
 ) {
     let text = match schedule_file_text_with_frosting(schedule, format, frosting, ri_range) {
@@ -684,7 +706,7 @@ fn finish_export_schedule(
                     show_toast(
                         &ui,
                         &format!(
-                            "Exported edited schedule to {}{note}.{precision}",
+                            "Exported edited schedule to {}{note}.{precision}{export_notes}",
                             dest_path.display()
                         ),
                         "success",

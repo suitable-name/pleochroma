@@ -1,12 +1,13 @@
-// State for the Edit tab's solid-inspection viewport (`SolidViewportView`): a
+// State for the Design place's viewport (`SolidViewportView`): a
 // flat-shaded CPU render of the design's solid, independent of the GPU path tracer
 // (`gui::solid_preview`). Rust reaches this via `ui.global::<SolidPreviewModel>()`.
 export global SolidPreviewModel {
     in property <image> image;
     in property <bool> has_solid: false;
     in property <string> status: "";
-    // Durable Edit modes: 0 Solid, 1 Path-Traced, 2 Solid + Path-Traced,
-    // 3 Diagram, 4 Ray-Traced, 5 Solid + Ray-Traced. Keep legacy mode 2 intact.
+    // The one view mode of the picture: 0 Solid, 1 Path-Traced, 2 Solid + Path-Traced,
+    // 3 Diagram, 4 Ray-Traced, 5 Solid + Ray-Traced. The Diagram is offered only while the editor
+    // owns the picture (`ViewportModel.view_owner == 1`).
     in-out property <int> view_mode: 0;
     out property <bool> combined: view_mode == 2 || view_mode == 5;
     out property <bool> solid_selected: view_mode == 0 || combined;
@@ -30,24 +31,12 @@ export global SolidPreviewModel {
     // widget's rendered size back to Rust.
     in-out property <length> viewport_width: 800px;
     in-out property <length> viewport_height: 600px;
-    // The Live Render tab's own viewport size (`gem_viewport.slint`). Kept apart from
-    // `viewport_width`/`viewport_height` so that resizing one viewport cannot change the
-    // other's pending redraw size. `render::camera_lighting::resubmit_at_current_pose` and
-    // `resubmit_live_solid` read these for the Live tab.
-    in-out property <length> live_viewport_width: 800px;
-    in-out property <length> live_viewport_height: 600px;
     // Fired (debounced ~50 ms, see `solid_viewport.slint`'s `resize_pulse`) once
     // `viewport_width`/`viewport_height` settle. Until then the image stays rescaled and the
     // pick buffer misaligned. Handled in `gui::mod`'s `build_main_window`, which calls
     // `render::camera_lighting::resubmit_at_current_pose` one event-loop turn later so it
     // reads the post-layout size.
     callback viewport_resized();
-    // The Live Render tab's counterpart of `viewport_resized`: fired by `gem_viewport.slint`
-    // whenever `live_viewport_width`/`live_viewport_height` change. Rust debounces it and
-    // re-plans the Live tab's solid frame at the new size
-    // (`gui::main_window::callbacks::setup_solid_view_mode_callbacks`), so resizing the
-    // window or a dock no longer leaves the raster scaled from its old size.
-    callback live_viewport_resized();
     // `true` while the shown solid is the last SOLVED one, not the current
     // (edited-past-budget) design (`solid_preview::live_update::Freshness::Stale`).
     in property <bool> stale: false;
@@ -152,7 +141,7 @@ export global SolidPreviewModel {
     callback tier_cutoff_changed();
 
     // Puts the Cut slider back on the finished design and asks for the replan, exactly as
-    // dragging it to the far right does. Live Render's "Show finished" button calls this; it
+    // dragging it to the far right does. The cut badge's "Show finished" button calls this; it
     // does nothing when the stone is not cut.
     public function show_finished() {
         if (tier_cutoff != -1) {

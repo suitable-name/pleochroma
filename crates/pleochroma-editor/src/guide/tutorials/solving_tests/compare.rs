@@ -159,9 +159,9 @@ fn the_compare_table_reads_changed_for_the_crown_and_same_for_the_rest() {
     let after = sim.session.design.clone();
     let after_solved = after.solve().expect("the design solves");
     let rows: Vec<_> = diff_tiers(
-        &before.tiers,
+        &before,
         Some(before_solved.as_slice()),
-        &after.tiers,
+        &after,
         Some(after_solved.as_slice()),
     )
     .iter()

@@ -11,23 +11,16 @@
 //! forwards a worker's `ErrorMsg` verbatim to a viewer; it translates it (see the
 //! coordinator guide).
 //!
-//! Values are wire-load-bearing: never renumber, only add. The one deliberate
-//! duplicate is [`VALIDATION_FAILED`] == [`NO_RENDER_CAPACITY`]; every
-//! other value is unique (pinned by this module's test).
+//! Values are wire-load-bearing: never renumber, only add. Every value is unique (pinned by
+//! this module's test, which reads every constant of this file).
 
 /// The `HELLO` was refused: protocol-version or `build_hash` mismatch.
 ///
 /// Sent in place of `WELCOME`; the message names both sides' values.
 pub const BUILD_MISMATCH: u32 = 1;
 
-/// A render or tilt request reached a server with no render capacity.
-///
-/// A library-only build, or a connection paired as library-only.
-pub const NO_RENDER_CAPACITY: u32 = 2;
-
-/// A request failed validation (scene, sample range, stream config).
-///
-/// Same value as [`NO_RENDER_CAPACITY`]; the message tells them apart.
+/// A request failed validation (scene, sample range, stream config). Permanent: the same
+/// request fails again.
 pub const VALIDATION_FAILED: u32 = 2;
 
 /// The tracer panicked on a validation-passing but pathological scene.
@@ -36,10 +29,13 @@ pub const TRACE_PANIC: u32 = 3;
 /// The server is already at its `--max-connections` cap. Sent in place of `WELCOME`.
 pub const CONNECTION_LIMIT_REACHED: u32 = 4;
 
-/// The request is well-formed but this server does not implement it.
+/// The request is well-formed but this server does not take it, or does not take it in the
+/// form it came.
 ///
-/// For now a `FinalImageRequest`, or a `RenderRequest` with
-/// `TransferMode::DisplayOnly`, on a plain worker. The connection stays usable.
+/// A `FinalImageRequest`, or a `RenderRequest` with `TransferMode::DisplayOnly`, on a plain
+/// worker; a live pass or beam tiles on a build without the feature; an RI range for another
+/// threshold version; a job on a server without an asset cache; and the refusal of a
+/// Ray-Traced request that fails validation on a coordinator. The connection stays usable.
 pub const UNSUPPORTED_REQUEST: u32 = 5;
 
 /// A coordinator lost every lane that could finish the request.
@@ -105,36 +101,55 @@ pub const JOB_STATE: u32 = 14;
 /// message names the role and the action.
 pub const PERMISSION_DENIED: u32 = 15;
 
+/// A request reached a server that has no render capacity at this moment, and the refusal is
+/// over as soon as capacity returns.
+///
+/// A coordinator with no idle joined worker (a worker may join or finish any moment), and a
+/// library-only build or a connection paired as library-only for a render or tilt request.
+/// A viewer treats it as "try again later" and falls back to its own lane meanwhile; it is
+/// not [`VALIDATION_FAILED`], which repeats for the same request.
+pub const NO_RENDER_CAPACITY: u32 = 16;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Every code in the shared table has its own value, except the one documented
-    /// alias ([`VALIDATION_FAILED`] == [`NO_RENDER_CAPACITY`]).
+    /// The `u32` constants this file declares, as `(name, value)`, read from its own source
+    /// so that a constant added later is checked without anyone editing a list.
+    fn declared_codes() -> Vec<(String, u32)> {
+        include_str!("error_codes.rs")
+            .lines()
+            .filter_map(|line| {
+                let rest = line.strip_prefix("pub const ")?;
+                let (name, value) = rest.split_once(": u32 = ")?;
+                let value = value.strip_suffix(';')?.parse().ok()?;
+                Some((name.to_owned(), value))
+            })
+            .collect()
+    }
+
+    /// Every code in the module has its own value.
     #[test]
-    fn every_code_is_unique_apart_from_the_documented_alias() {
-        assert_eq!(VALIDATION_FAILED, NO_RENDER_CAPACITY);
-        let codes = [
-            ("BUILD_MISMATCH", BUILD_MISMATCH),
-            ("NO_RENDER_CAPACITY / VALIDATION_FAILED", NO_RENDER_CAPACITY),
-            ("TRACE_PANIC", TRACE_PANIC),
-            ("CONNECTION_LIMIT_REACHED", CONNECTION_LIMIT_REACHED),
-            ("UNSUPPORTED_REQUEST", UNSUPPORTED_REQUEST),
-            ("ALL_WORKERS_LOST", ALL_WORKERS_LOST),
-            ("ROLE_REFUSED", ROLE_REFUSED),
-            ("ASSET_FAILED", ASSET_FAILED),
-            ("LIBRARY_FAILED", LIBRARY_FAILED),
-            ("LIBRARY_REQUEST_INVALID", LIBRARY_REQUEST_INVALID),
-            ("PRODUCER_STALLED", PRODUCER_STALLED),
-            ("JOB_UNKNOWN", JOB_UNKNOWN),
-            ("JOB_LIMIT", JOB_LIMIT),
-            ("JOB_STATE", JOB_STATE),
-            ("PERMISSION_DENIED", PERMISSION_DENIED),
-        ];
+    fn every_code_is_unique() {
+        let codes = declared_codes();
+        assert!(codes.len() >= 16, "found only {} constants", codes.len());
         for (i, (name_a, a)) in codes.iter().enumerate() {
             for (name_b, b) in &codes[i + 1..] {
                 assert_ne!(a, b, "{name_a} and {name_b} share the value {a}");
             }
         }
+    }
+
+    /// The two refusals a viewer must tell apart keep different values, and the old value
+    /// keeps meaning validation failure.
+    #[test]
+    fn no_render_capacity_is_not_a_validation_failure() {
+        assert_eq!(VALIDATION_FAILED, 2);
+        assert_ne!(NO_RENDER_CAPACITY, VALIDATION_FAILED);
+        assert!(
+            declared_codes()
+                .iter()
+                .any(|(name, value)| name == "NO_RENDER_CAPACITY" && *value == NO_RENDER_CAPACITY)
+        );
     }
 }

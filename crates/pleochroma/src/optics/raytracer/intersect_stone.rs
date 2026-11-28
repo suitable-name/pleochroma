@@ -4,68 +4,23 @@
 //! With no tools both entry points return exactly what
 //! [`intersect_polyhedron`] / [`intersect_polyhedron_soa`] return, so a design
 //! without concave facets is bit-identical to before. With tools the slab
-//! interval `[a, b]` of the polyhedron is computed by the same loop (copied
-//! here as `slab_interval`, so `intersect.rs` keeps its exact scalar path),
+//! interval `[a, b]` of the polyhedron is computed by the same loop
+//! (`intersect::slab_interval`, which `intersect_polyhedron` itself uses),
 //! each tool contributes its analytic interval `[c, d]`, and the hit is the
 //! first boundary of `[a, b] \ (union of [c, d])` past the `1e-4` floor.
 
 use super::{
     camera::{HitRecord, Ray},
-    intersect::{intersect_polyhedron, intersect_polyhedron_soa},
+    intersect::{Slab, intersect_polyhedron, intersect_polyhedron_soa, slab_interval},
 };
 use crate::{
-    geometry::{
-        plane::GpuFacetPlane,
-        tool::{MAX_TOOL_PRIMITIVES, StoneGeometry, ToolPrimitive},
-    },
+    geometry::tool::{MAX_TOOL_PRIMITIVES, StoneGeometry, ToolPrimitive},
     simd::{PlanesSoA32, SlabScan, slab_scan},
 };
 use glam::Vec3;
 
 /// Hits at or before this parameter are the ray's own origin surface.
 const T_FLOOR: f32 = 1e-4;
-
-/// The polyhedron's slab interval with the facets that bound it, mirroring the
-/// running state of `intersect_polyhedron`'s loop.
-#[derive(Debug, Clone, Copy)]
-struct Slab {
-    t_near: f32,
-    near: Option<usize>,
-    t_far: f32,
-    far: Option<usize>,
-}
-
-/// The slab loop of `intersect_polyhedron`, returning both ends and both
-/// facets instead of choosing between them. `None` when the ray misses.
-fn slab_interval(ray: Ray, planes: &[GpuFacetPlane]) -> Option<Slab> {
-    let mut slab = Slab {
-        t_near: -1e30,
-        near: None,
-        t_far: 1e30,
-        far: None,
-    };
-    for (i, p) in planes.iter().enumerate() {
-        let n = Vec3::from_array(p.normal);
-        let denom = n.dot(ray.dir);
-        let side = p.d + n.dot(ray.origin);
-        let numer = -side;
-        if denom.abs() > 1e-7 {
-            let t = numer / denom;
-            if denom < 0.0 {
-                if t > slab.t_near {
-                    slab.t_near = t;
-                    slab.near = Some(i);
-                }
-            } else if t < slab.t_far {
-                slab.t_far = t;
-                slab.far = Some(i);
-            }
-        } else if side > 0.0 {
-            return None;
-        }
-    }
-    (slab.t_near <= slab.t_far).then_some(slab)
-}
 
 /// One boundary on the ray. `key` orders ties: plane entry `0`, plane exit
 /// `1`, then tool `k` as `2 + 2k` (entry) and `3 + 2k` (exit), i.e. a plane
@@ -96,8 +51,26 @@ fn carve(
     // Excess tools are ignored rather than overflowing the stack array; the
     // validators reject such scenes before they get here.
     let tools = &tools[..tools.len().min(MAX_TOOL_PRIMITIVES)];
+    // A stone has a handful of tools: the small event array spares clearing the full one.
+    if tools.len() <= SMALL_TOOL_COUNT {
+        carve_sized::<{ 2 * SMALL_TOOL_COUNT + 2 }>(ray, slab, plane_count, tools, plane_normal)
+    } else {
+        carve_sized::<{ 2 * MAX_TOOL_PRIMITIVES + 2 }>(ray, slab, plane_count, tools, plane_normal)
+    }
+}
 
-    let mut events = [Boundary { t: 0.0, key: 0 }; 2 * MAX_TOOL_PRIMITIVES + 2];
+/// Tool counts up to this use the small event array of [`carve`].
+const SMALL_TOOL_COUNT: usize = 8;
+
+/// [`carve`] with an event array of `N` boundaries: the slab's two plus two per tool.
+fn carve_sized<const N: usize>(
+    ray: Ray,
+    slab: Slab,
+    plane_count: usize,
+    tools: &[ToolPrimitive],
+    plane_normal: impl Fn(usize) -> Vec3,
+) -> Option<(HitRecord, bool)> {
+    let mut events = [Boundary { t: 0.0, key: 0 }; N];
     events[0] = Boundary {
         t: slab.t_near,
         key: 0,
@@ -246,7 +219,7 @@ pub(crate) fn intersect_stone_soa_side(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::geometry::StandardGemCuts;
+    use crate::geometry::{StandardGemCuts, plane::GpuFacetPlane};
 
     fn unit_cube_planes() -> Vec<GpuFacetPlane> {
         [

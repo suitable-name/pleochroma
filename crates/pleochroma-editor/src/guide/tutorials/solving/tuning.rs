@@ -114,7 +114,7 @@ fn keep_trials() -> Guide {
             "A trial is the design as it is now, kept with its figures, so you can try something else and come back to it.",
         )
         .actions([
-            "The VS BASELINE card at the left of the Edit viewport shows the figures of the design against the Baseline (in the Advanced interface; Simple shows the figures alone).",
+            "The VS BASELINE card at the left of the picture shows the figures of the design against the Baseline (in the Advanced interface; Simple shows the figures alone).",
             "Click Keep as Trial in the header of that card, or press Ctrl+Shift+K. A narrow view folds the card to one line: click the arrow at its right end to open it.",
         ])
         .check("a toast says Kept as Trial 1.")
@@ -319,7 +319,7 @@ fn tune_by_hand() -> Guide {
             "Tune is the same tools in a smaller loop.",
         )
         .actions([
-            "The VS BASELINE figures over the Edit viewport show the change against the Baseline after every nudge. Set as Baseline in this view makes the design as it is now the new Baseline.",
+            "The VS BASELINE figures over the picture show the change against the Baseline after every nudge. Set as Baseline in this view makes the design as it is now the new Baseline.",
             "Accept and Next accepts the picked tier and moves on in one click.",
             "The History tab's Trials view lists the two accepted tiers as trials with the origin Tune.",
             "The small sweep of the picked tier's angle is folded until you ask for it: click Show sweep (or Jump to Best, which opens it). A star marks the best angle, and a click on the chart or Jump to Best sets that angle. Pair With opens Two Tiers with the tier filled in. Up and Dn on the picked row reorder the list, and so does Alt+Up and Alt+Down.",

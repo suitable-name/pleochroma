@@ -40,8 +40,10 @@
 //! of Mineralogy (measured density), the GIA gem encyclopedia, the International Gem Society
 //! property pages and its table of specific-gravity values, webmineral.com, Gems & Gemology
 //! Winter 1997 (Table 1, for YAG and GGG), the Schott optical glass datasheets (for the two
-//! glasses) and Gems & Gemology Summer 2026 (the measured range of the glass-ceramic Nanosital). The garnet rows hold the values of the gem (Pyrope 3.74, Almandine 4.19), not the
-//! pure end-members (Handbook of Mineralogy: Pyrope 3.582, Almandine 4.318).
+//! glasses) and Gems & Gemology Summer 2026 (the measured range of the glass-ceramic Nanosital). The Pyrope row holds the gem value (3.74), not the pure end-member (Handbook of
+//! Mineralogy: 3.582); the Almandine row holds the gem value too (4.19, webmineral's average),
+//! not the end-member density 4.318 (Handbook of Mineralogy) that the tracer's almandine host
+//! uses.
 //!
 //! Three rows are derived, not printed by any source: Morganite (the midpoint of the GIA range
 //! 2.80-2.91), the Color-Change Garnet (the midpoint of the range merged from two Gems &
@@ -86,6 +88,7 @@
 
 mod catalogue;
 pub mod color;
+mod custom_build;
 mod custom_physics;
 mod gem_data;
 mod library_row;
@@ -95,7 +98,19 @@ mod specific_gravity;
 mod variant_choice;
 
 #[cfg(test)]
+mod selection_tests;
+#[cfg(test)]
+mod test_fixtures;
+#[cfg(test)]
 mod tests;
+
+/// The `absorption_path_scale` of a material whose band rows are per millimeter: half of the
+/// 7 mm reference path, the scale a stone of the default width needs
+/// (`MATERIAL_DEFAULT_REFERENCE_PATH_MM`, which `with_library_ray_bands` also uses).
+pub(crate) const PER_MM_PATH_SCALE: f32 =
+    pleochroma::optics::materials::variants::MATERIAL_DEFAULT_REFERENCE_PATH_MM / 2.0;
+
+pub(crate) use custom_build::{CustomBuild, custom_base};
 
 pub use catalogue::{MaterialCatalogue, MaterialEntry, MaterialKind};
 pub use color::{ActiveColor, ColorMode, RecipeHistory};

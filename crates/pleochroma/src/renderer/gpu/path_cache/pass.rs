@@ -23,9 +23,9 @@
 //! # Double buffering
 //!
 //! After the first chunk of a slab is submitted (the GPU is busy), and before the host waits for
-//! it, the next slab of the pass is staged: its words are written into a fresh buffer with
-//! `Queue::write_buffer` (wgpu's staging buffer; the copy is ordered before every later
-//! submission) while the GPU shades the current slab. The staged slab goes into the resident map,
+//! it, the next slab of the pass is staged: its words are copied into the creation mapping of a
+//! fresh buffer (the unmap is ordered before every later submission) while the GPU shades the
+//! current slab. The staged slab goes into the resident map,
 //! so the next turn sequence finds it uploaded. The system-RAM tier drops a slab when its sequence
 //! is done; the video-memory tier keeps it for the next pass.
 //!
@@ -161,7 +161,7 @@ pub struct CachedSlabProgress {
     /// The fired samples read back for the host completion: `[virtual pixel, absolute sample,
     /// position, tuple]`; empty when the GPU completes them.
     pub(crate) fired: Vec<[u32; 4]>,
-    /// Whether the GPU completes this slab's fired samples, decided on the slab's first turn.
+    /// Whether the GPU completes this slab's fired samples, decided again on every turn.
     completed_on_gpu: bool,
 }
 
@@ -302,29 +302,44 @@ struct SubmittedChunk {
 }
 
 /// Uploads a slab: its tiles back to back in one storage buffer, and the table of tile offsets.
-fn upload_slab(device: &wgpu::Device, queue: &wgpu::Queue, host: &HostSlab<'_>) -> GpuSlab {
+///
+/// The tiles are copied straight into the buffer's creation mapping, so no staging copy of the
+/// whole slab is made.
+///
+/// # Errors
+///
+/// [`GpuFrameError::DeviceLost`] when the creation mapping cannot be read for writing.
+fn upload_slab(device: &wgpu::Device, host: &HostSlab<'_>) -> Result<GpuSlab, GpuFrameError> {
     let words = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("path cache slab words"),
         size: host.bytes().max(4),
         usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-        mapped_at_creation: false,
+        mapped_at_creation: true,
     });
-    let mut offset = 0_u64;
-    for tile in &host.tiles {
-        let bytes: &[u8] = bytemuck::cast_slice(tile.as_words());
-        queue.write_buffer(&words, offset, bytes);
-        offset += bytes.len() as u64;
+    {
+        let mut mapped = words.slice(..).get_mapped_range_mut().map_err(|error| {
+            GpuFrameError::DeviceLost(format!("mapped buffer range could not be written: {error}"))
+        })?;
+        let mut offset = 0_usize;
+        for tile in &host.tiles {
+            let bytes: &[u8] = bytemuck::cast_slice(tile.as_words());
+            mapped
+                .slice(offset..offset + bytes.len())
+                .copy_from_slice(bytes);
+            offset += bytes.len();
+        }
     }
+    words.unmap();
     let tile_offsets = compute::upload(
         device,
         "path cache slab tile offsets",
         &host.tile_offsets,
         BufferUsages::STORAGE,
     );
-    GpuSlab {
+    Ok(GpuSlab {
         words,
         tile_offsets,
-    }
+    })
 }
 
 impl GpuFrameRenderer {
@@ -386,8 +401,8 @@ impl GpuFrameRenderer {
         self.turn_in_progress = true;
         let result = self.accumulate_cached_slab_body(request, job, progress, sums, cursor);
         self.turn_in_progress = false;
-        if matches!(&result, Err(GpuFrameError::DeviceLost(_))) {
-            self.abandon_in_flight();
+        if let Err(error) = &result {
+            self.settle_after_error(error);
         }
         result
     }
@@ -447,7 +462,7 @@ impl GpuFrameRenderer {
         progress.completed_on_gpu =
             job.fire && !job.cpu_completion && self.ensure_completion(state.pipeline_class);
         self.ensure_cached_buffers(byte_budget_pixels.min(count));
-        self.ensure_slab_resident(job);
+        self.ensure_slab_resident(job)?;
         if progress.list.is_none() {
             let upload: &[u32] = &job.slab.pixels;
             progress.list = Some(compute::upload(
@@ -469,6 +484,16 @@ impl GpuFrameRenderer {
         self.check_uncaptured_error()?;
 
         if cancelled {
+            // A slab staged for a turn that will not come stays no longer than the pass.
+            if !job.resident
+                && progress.next_staged
+                && let Some(next) = job.next
+            {
+                self.live
+                    .cached
+                    .resident
+                    .remove(&(job.cache_id, next.index));
+            }
             return Ok(ChunkTurnOutcome::Cancelled);
         }
         if cursor.first_pixel >= count {
@@ -592,7 +617,7 @@ impl GpuFrameRenderer {
     }
 
     /// Makes sure the slab of `job` is on the GPU, dropping the slabs of every other cache.
-    fn ensure_slab_resident(&mut self, job: &CachedSlabJob<'_, '_>) {
+    fn ensure_slab_resident(&mut self, job: &CachedSlabJob<'_, '_>) -> Result<(), GpuFrameError> {
         let cached = &mut self.live.cached;
         cached.resident.retain(|(id, _), _| *id == job.cache_id);
         let key = (job.cache_id, job.slab.index);
@@ -600,8 +625,9 @@ impl GpuFrameRenderer {
             if !job.stage_delay.is_zero() {
                 std::thread::sleep(job.stage_delay);
             }
-            slot.insert(upload_slab(&self.ctx.device, &self.ctx.queue, job.slab));
+            slot.insert(upload_slab(&self.ctx.device, job.slab)?);
         }
+        Ok(())
     }
 
     /// Stages the next slab of the pass while the GPU is busy with the current one.
@@ -620,8 +646,11 @@ impl GpuFrameRenderer {
         if !job.stage_delay.is_zero() {
             std::thread::sleep(job.stage_delay);
         }
-        let slab = upload_slab(&self.ctx.device, &self.ctx.queue, next);
-        self.live.cached.resident.insert(key, slab);
+        // A failed staging upload is retried, with the error reported, by the turn that needs
+        // the slab.
+        if let Ok(slab) = upload_slab(&self.ctx.device, next) {
+            self.live.cached.resident.insert(key, slab);
+        }
     }
 
     /// The chunk loop of one turn; returns whether `request.cancel` fired.

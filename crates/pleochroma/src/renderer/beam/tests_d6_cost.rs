@@ -10,7 +10,7 @@
 //! them and writes everything to one log.
 
 use std::{
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -151,16 +151,14 @@ fn measure(
     let frame = BeamFrame::new(&scene, settings).map_err(|off| format!("{off:?}"))?;
     let (columns, rows) = TileRect::grid((FRAME, FRAME), TILE);
     let count = usize::try_from(columns * rows).unwrap_or(0);
-    let finished = AtomicUsize::new(0);
     let (costs, _) = within(budget, |cancel| {
         thread::scope(|scope| {
             let workers: Vec<_> = (0..count)
                 .map(|index| {
-                    let (frame, finished) = (&frame, &finished);
+                    let frame = &frame;
                     scope.spawn(move || {
                         let started = Instant::now();
                         let traced = frame.tile_leaves(index, TILE, cancel);
-                        finished.fetch_add(1, Ordering::Relaxed);
                         TileCost {
                             seconds: started.elapsed().as_secs_f64(),
                             stats: traced.map(|(_, stats, _)| stats),
@@ -338,16 +336,16 @@ fn the_ray_traced_build_of_the_relight_rig_within_a_time_limit() {
     let (built, seconds) = within(budget, |cancel| {
         cache.relight_ray_traced(&scene, &settings, &background, cancel)
     });
-    match built {
-        Some(pixels) => eprintln!(
-            "COST ray-traced build: {seconds:.2} s, {} pixels, {} bytes retained",
-            pixels.len(),
-            cache.bytes()
-        ),
-        None => eprintln!(
+    let Some(pixels) = built else {
+        panic!(
             "COST ray-traced build: no image after {seconds:.1} s (budget {} s: over budget, or \
              declined)",
             budget.as_secs()
-        ),
-    }
+        );
+    };
+    eprintln!(
+        "COST ray-traced build: {seconds:.2} s, {} pixels, {} bytes retained",
+        pixels.len(),
+        cache.bytes()
+    );
 }

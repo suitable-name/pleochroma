@@ -338,7 +338,7 @@ pub fn run_oriented(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<Or
         &ctx.device,
         "oriented bind group",
         &pipeline,
-        &[(110, &in_buf), (111, &out_buf)],
+        &[(102, &in_buf), (103, &out_buf)],
     );
     let workgroups = u32::try_from(total)
         .expect("the dispatched case count fits in u32")

@@ -9,9 +9,11 @@
 //! that forwards instead: the constraint
 //! ([`pleochroma::geometry::meet_solver::MeetConstraint`], the exact three-case enum
 //! the solver classifies real schedules into) is the field a tier's own mutation
-//! methods touch; the mast is never stored on a tier at all, only produced by
-//! [`Design::solve`] on demand. This is what makes the editor CAD instead of a text
-//! form over `.asc` fields.
+//! methods touch; a tier has no mast field, the mast is produced by [`Design::solve`]
+//! on demand. A design imported from a file carries the file's masts as
+//! [`MeetConstraint::ScaleReference`] constraints ([`Design::from_asc_schedule`] pins
+//! every tier), which solve back to those same masts. This is what makes the editor CAD
+//! instead of a text form over `.asc` fields.
 //!
 //! # Scale anchoring
 //!
@@ -28,11 +30,11 @@
 //! [`pleochroma::geometry::meet_solver::apply_ratio_anchors`] (the corpus tool's
 //! estimate-from-printed-ratios fallback, 10-40% error): an in-progress editor design
 //! has no printed ratios to estimate from either, so the only input it could be fed
-//! here would itself be another guess. [`Design::from_asc_schedule`] instead
-//! synthesizes a missing block anchor from its own first tier's real recorded mast
-//! (not a fitted ratio) while that mast is still available on import -- see that
-//! function's doc comment. A block with no tiers at all gets no anchor manufactured
-//! either: [`Design::solve`] reports exactly which block(s) are missing one via
+//! here would itself be another guess. [`Design::from_asc_schedule`] instead pins
+//! every tier to its own real recorded mast (not a fitted ratio), so every block of an
+//! imported design is anchored -- see that function's doc comment. A block of a design
+//! built in the editor gets no anchor manufactured:
+//! [`Design::solve`] reports exactly which block(s) are missing one via
 //! [`MissingAnchor`], and the editor must ask the user for a real
 //! `MeetConstraint::ScaleReference` tier rather than silently picking a number.
 
@@ -56,14 +58,16 @@ pub mod surface;
 mod targets;
 #[cfg(test)]
 mod tests;
-mod tier;
+pub(crate) mod tier;
 mod tier_id;
+#[cfg(test)]
+pub(crate) mod timing_support;
 
 pub use concave::{
     ConcaveTableRow, ConcaveTier, ConcaveTierError, ConcaveTool, TierRef, ToolMotion,
     UnknownToolCode,
 };
-pub use construct::FreshDesignSpec;
+pub use construct::{FreshDesignError, FreshDesignSpec};
 pub use cut_meets::{
     CutMeet, CutMeetAnchor, CutMeets, DEFAULT_SNAP_MAX_MOVE_FRACTION, MEET_TOLERANCE_FRACTION,
     MeetPickBlock, MeetPickLoss, MeetPickState, MeetPlace, MeetTarget, PickCorner, PickedFacet,
@@ -72,8 +76,8 @@ pub use cut_meets::{
 pub use effects_spec::{EdgeAbrasionEffects, InclusionEffects, StructureEffects};
 pub(crate) use export::meet_name_is_asc_safe;
 pub use export::{
-    CONCAVE_FOOTNOTE_MARKER, ConcaveResolveError, FlatAndTools, ToolPlacements,
-    concave_facet_footnote, concave_frame, concave_tool_footnote, resolve_tiers_on_planes,
+    CONCAVE_FOOTNOTE_MARKER, ConcaveFrame, ConcaveResolveError, FlatAndTools, ToolPlacements,
+    concave_facet_footnote, concave_frame, concave_tool_footnote, resolve_tiers_on_planes_in,
 };
 pub use frosting::{TierFrosting, TierFrostingMap};
 pub use girdle_band::{GirdleBand, KNIFE_EDGE_GAP, girdle_band_in};
@@ -82,19 +86,18 @@ pub use hinge::{
     tier_hinge_points, tier_hinges, tier_hinges_in, tier_plane_ranges,
 };
 pub use labelling::{
-    DesignTierCodes, TierLabelInfo, compute_tier_labels, convert_legacy_facet_name,
-    is_legacy_123_abc, name_indicates_pavilion,
+    DesignTierCodes, TierLabelInfo, compute_tier_labels, is_legacy_123_abc, name_indicates_pavilion,
 };
 pub use missing_anchor::MissingAnchor;
 pub use relation::{
     Expr, ExprError, MAX_RELATION_CHARS, RawName, RelationError, RelationExpr, TierRelation,
     TierRelationMap, snap_noise,
 };
-pub use render_effects::StoneRenderEffects;
+pub use render_effects::{RenderValues, StoneRenderEffects};
 pub use solve_error::{DesignSolveError, SolveMismatch};
 pub use surface::{SurfaceFinish, SurfaceGrade, TierSurface, TierSurfaceMap};
 pub use targets::{TargetResolveError, TierTarget};
-pub use tier::{ConstraintTier, ScheduleMeta};
+pub use tier::{ConstraintTier, ScheduleMeta, is_girdle_angle, is_horizontal_angle};
 pub use tier_id::TierId;
 
 use crate::{material::MaterialSelection, native::UnknownFileKeys, preform::PreformSpec};
@@ -189,7 +192,7 @@ pub struct Design {
     /// slowly"), keyed by the tier's CURRENT position in [`Self::tiers`] -- the
     /// same positional addressing [`Self::cheater_offsets_deg`] already uses (the
     /// history-trail counterpart lives separately as
-    /// [`crate::native::SaveExtras::history_entries`]).
+    /// [`crate::native::DesignExtras::history_entries`]).
     ///
     /// # Why this is a `Design`-level map, not a [`ConstraintTier`] field
     ///
@@ -240,6 +243,10 @@ pub struct Design {
     /// output bytes) unchanged. Real authored content, so it participates in
     /// `PartialEq`.
     pub concave_tiers: Vec<ConcaveTier>,
+    /// The frame the concave tools are placed in: [`ConcaveFrame::V1`] for a new design,
+    /// [`ConcaveFrame::V0`] for one opened from a file that says `v0`, which keeps its tools
+    /// where they were. Part of `PartialEq`, because it moves the tools.
+    pub concave_frame: ConcaveFrame,
     /// A stable [`TierId`] per concave tier, parallel to [`Self::concave_tiers`]
     /// and drawn from the same [`Self::next_tier_id`] counter as [`Self::tier_ids`]
     /// so notes, selection and diffs can address either kind. Bookkeeping, so
@@ -410,13 +417,17 @@ impl Design {
 /// self-sync on its first real edit -- see that method's own doc comment.
 /// [`Self::tier_targets`] IS real authored content, so it still participates,
 /// but through [`Self::tier_targets_by_position`] rather than raw map
-/// equality, for the same id-numbering-should-not-matter reason.
+/// equality, for the same id-numbering-should-not-matter reason. The same goes for
+/// [`Self::tier_relations`], whose leaves are compared as the positions of the tiers they
+/// read. A tier's angle compares with its sign (see [`ConstraintTier`]'s `PartialEq`), so a
+/// culet (`-0.0`) is never equal to a table (`0.0`).
 impl PartialEq for Design {
     fn eq(&self, other: &Self) -> bool {
         self.preform == other.preform
             && self.meta == other.meta
             && self.tiers == other.tiers
             && self.concave_tiers == other.concave_tiers
+            && self.concave_frame == other.concave_frame
             && self.girdle_diameter_mm == other.girdle_diameter_mm
             && self.render_effects == other.render_effects
             && self.crystal_axis_plan == other.crystal_axis_plan

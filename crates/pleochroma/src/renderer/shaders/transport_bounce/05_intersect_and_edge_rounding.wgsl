@@ -37,12 +37,7 @@ fn intersect_ray_tools(
     far_idx: u32,
     far_normal: vec3<f32>,
 ) -> HitInfo {
-    var result: HitInfo;
-    result.hit = false;
-    result.t = 0.0;
-    result.normal = vec3<f32>(0.0, 0.0, 0.0);
-    result.facet_idx = 0u;
-    result.side = HIT_SIDE_NONE;
+    var result = HitInfo(false, 0.0, vec3<f32>(0.0, 0.0, 0.0), 0u, HIT_SIDE_NONE);
     let n_tools = params.num_tools;
     var st = ct_carve_begin(t_near, t_far);
     // Each scan either settles the answer or moves `pos` past one more tool interval, so
@@ -102,11 +97,11 @@ fn intersect_ray_via(origin: vec3<f32>, dir: vec3<f32>, via_shared: bool) -> Hit
     var far_normal = vec3<f32>(0.0, 0.0, 0.0);
     var near_idx: u32 = 0u;
     var far_idx: u32 = 0u;
-    var result: HitInfo;
+    var result = HitInfo(false, 0.0, vec3<f32>(0.0, 0.0, 0.0), 0u, HIT_SIDE_NONE);
     // The real planes only: with tools, `planes` also holds their records.
     let num_planes = scene_plane_count();
     for (var i: u32 = 0u; i < num_planes; i = i + 1u) {
-        var p: FacetPlane;
+        var p = FacetPlane(vec3<f32>(0.0, 0.0, 0.0), 0.0);
         if (via_shared) {
             p = plane_at(i, num_planes);
         } else {
@@ -169,6 +164,35 @@ fn intersect_ray_via(origin: vec3<f32>, dir: vec3<f32>, via_shared: bool) -> Hit
         result.normal = vec3<f32>(0.0, 0.0, 0.0);
         result.facet_idx = 0u;
         result.side = HIT_SIDE_NONE;
+    }
+    return result;
+}
+
+// optics::raytracer::transport::inner::bounce_body::miss::interior_exit_hit: the exit facet of an
+// interior ray `intersect_ray` reported as a miss (its next facet lies within the `1e-4` restart
+// offset). The nearest plane the ray faces, at the smallest distance `t >= 0` along it or at most
+// `1e-4` outside it (taken as `t = 0`), is that facet. The caller gates on an interior ray and
+// `params.num_tools == 0u`. `hit` is false when no plane lies ahead.
+fn interior_exit_hit(origin: vec3<f32>, dir: vec3<f32>) -> HitInfo {
+    var result = HitInfo(false, 0.0, vec3<f32>(0.0, 0.0, 0.0), 0u, HIT_SIDE_NONE);
+    let num_planes = scene_plane_count();
+    for (var i: u32 = 0u; i < num_planes; i = i + 1u) {
+        let p = plane_at(i, num_planes);
+        let denom = dot(p.normal, dir);
+        if (denom <= 1e-7) {
+            continue;
+        }
+        let t_raw = -(p.d + dot(p.normal, origin)) / denom;
+        if (t_raw < -1e-4) {
+            continue;
+        }
+        let t = max(t_raw, 0.0);
+        if (!result.hit || t < result.t) {
+            result.hit = true;
+            result.t = t;
+            result.normal = p.normal;
+            result.facet_idx = i;
+        }
     }
     return result;
 }
@@ -275,17 +299,41 @@ fn shading_normal_for_hit(hit_point: vec3<f32>, hit_facet_idx: u32, hit_normal: 
     return shading_normal_near_edge(hit_point, hit_facet_idx, hit_normal, rounding_radius);
 }
 
+// The smallest sine of the angle between two facet normals that `surface_along_facet_distance`
+// divides by (`MIN_EDGE_SIN` of `surface/edge.rs`).
+const SURF_MIN_EDGE_SIN: f32 = 1e-3;
+
+// optics::raytracer::surface::edge::along_facet_distance: the distance from `point` on the facet
+// with normal `own` to the line where that facet meets plane `p`, measured along the facet: the
+// signed distance to `p`, negated as in `shading_normal_near_edge`, divided by the sine of the
+// angle between the two normals. `has_own` is false when `facet_idx` names no plane: the plain
+// plane distance.
+fn surface_along_facet_distance(own: vec3<f32>, has_own: bool, p: FacetPlane, point: vec3<f32>) -> f32 {
+    let to_plane = -(p.d + dot(p.normal, point));
+    if (!has_own) {
+        return to_plane;
+    }
+    let cos_n = dot(own, p.normal);
+    let sin_n = max(sqrt(max(fma(cos_n, -cos_n, 1.0), 0.0)), SURF_MIN_EDGE_SIN);
+    return to_plane / sin_n;
+}
+
 // optics::raytracer::surface::edge::in_edge_band: whether `point` on facet `facet_idx` lies
-// within `width` of another facet's plane, that is, in the band along an edge. The signed
-// distance is negated so that it is zero at a shared edge and positive inside the stone (the
-// convention of `shading_normal_near_edge`). Planar stones only: the caller gates on
-// `params.num_tools == 0u`.
+// within `width` of another facet's edge, measured along the facet, that is, in the band along
+// an edge. The signed distance is negated so that it is zero at a shared edge and positive inside
+// the stone (the convention of `shading_normal_near_edge`). Planar stones only: the caller gates
+// on `params.num_tools == 0u`.
 fn surface_in_edge_band(point: vec3<f32>, facet_idx: u32, width: f32) -> bool {
     let num_planes = scene_plane_count();
+    let has_own = facet_idx < num_planes;
+    var own = vec3<f32>(0.0, 0.0, 0.0);
+    if (has_own) {
+        own = plane_at(facet_idx, num_planes).normal;
+    }
     for (var i: u32 = 0u; i < num_planes; i = i + 1u) {
         if (i != facet_idx) {
             let p = plane_at(i, num_planes);
-            if (-(p.d + dot(p.normal, point)) < width) {
+            if (surface_along_facet_distance(own, has_own, p, point) < width) {
                 return true;
             }
         }
@@ -294,14 +342,20 @@ fn surface_in_edge_band(point: vec3<f32>, facet_idx: u32, width: f32) -> bool {
 }
 
 // optics::raytracer::surface::edge::edge_distance: the distance of `point` on facet
-// `facet_idx` to the nearest OTHER facet plane (a huge value for a stone with one plane).
+// `facet_idx` to the nearest OTHER facet's edge, measured along the facet (a huge value for a
+// stone with one plane).
 fn surface_edge_distance(point: vec3<f32>, facet_idx: u32) -> f32 {
     var nearest: f32 = 1e30;
     let num_planes = scene_plane_count();
+    let has_own = facet_idx < num_planes;
+    var own = vec3<f32>(0.0, 0.0, 0.0);
+    if (has_own) {
+        own = plane_at(facet_idx, num_planes).normal;
+    }
     for (var i: u32 = 0u; i < num_planes; i = i + 1u) {
         if (i != facet_idx) {
             let p = plane_at(i, num_planes);
-            nearest = min(nearest, -(p.d + dot(p.normal, point)));
+            nearest = min(nearest, surface_along_facet_distance(own, has_own, p, point));
         }
     }
     return nearest;

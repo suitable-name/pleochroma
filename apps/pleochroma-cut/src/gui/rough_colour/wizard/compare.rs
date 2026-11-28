@@ -371,7 +371,7 @@ pub fn zoned_prompt(fit: &ColourFit) -> Option<String> {
 pub(super) mod fixtures {
     use super::*;
     use pleochroma_cut_core::rough_plan::colour_fit::solve::{
-        FitWarning, LikelihoodRatio, LovoEntry, ModelFit, ModelScore, ZonePrediction,
+        FIT_VERSION, FitWarning, LikelihoodRatio, LovoEntry, ModelFit, ModelScore, ZonePrediction,
     };
 
     fn prediction(zone: usize, size: f64, illuminant: Illuminant) -> ZonePrediction {
@@ -419,7 +419,7 @@ pub(super) mod fixtures {
             ],
         };
         ColourFit {
-            version: 1,
+            version: FIT_VERSION,
             n_zones: 2,
             fits: vec![model_fit],
             chosen_index: 0,

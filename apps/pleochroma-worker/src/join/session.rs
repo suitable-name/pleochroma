@@ -14,10 +14,11 @@ use crate::{
 };
 use pleochroma::renderer::gpu_backend::GpuBackend;
 use pleochroma_net::{
-    client::{ClientError, handshake_with_hello},
+    client::{ClientError, handshake_with_hello, verify_render_peer},
     handshake,
     messages::{
-        ErrorMsg, Hello, NetError, PayloadEncoding, RenderCapability, adaptive::PayloadChoice,
+        ErrorMsg, NetError, RenderCapability,
+        adaptive::{PayloadChoice, encodings_after_welcome},
         error_codes,
     },
 };
@@ -239,12 +240,7 @@ pub(super) fn join_once_observed(
     let registration = welcome.registration.ok_or(JoinError::NotACoordinator)?;
     // `handshake_with_hello` only re-checks build compatibility when WELCOME advertises
     // render capacity, which a coordinator's worker WELCOME never does -- check here.
-    let remote = Hello::viewer(
-        welcome.protocol_version,
-        welcome.build_hash,
-        welcome.source_hash,
-    );
-    handshake::verify_compatible(&hello, &remote)
+    verify_render_peer(&hello, &welcome)
         .map_err(|e| JoinError::Handshake(format!("refusing to serve this coordinator: {e}")))?;
     tracing::info!(
         "pleochroma-worker join: joined coordinator {} as worker #{} (payload encoding {:?})",
@@ -259,15 +255,15 @@ pub(super) fn join_once_observed(
     // No fixed timeout: the idle deadline of `IdleDeadlineStream` applies.
     let _ = tls.set_read_timeout(None);
     let _ = tls.set_write_timeout(None);
-    // One adaptive link per connection to the coordinator, keyed by its address. This
-    // build runs on both ends (the build hash was just verified), so the coordinator
-    // decodes every encoding this one can encode.
+    // One adaptive link per connection to the coordinator, keyed by its address. This side
+    // sent the `HELLO`, so all it knows about the coordinator's decoders is the encoding
+    // `WELCOME` named: the link may use that one and `Raw`.
     let link = serve::LinkSettings {
         choice: setup.payload,
         peer: target.addr.clone(),
         loopback: serve::is_loopback_peer(tls.sock.tcp.peer_addr().ok()),
     }
-    .open(&PayloadEncoding::default_accept_list());
+    .open(&encodings_after_welcome(welcome.payload_encoding));
     // The color zones the coordinator sends ahead of a chunk belong to this connection only.
     let _zoning_guard = crate::serve::zoning::ConnectionGuard::new();
     let ended = serve::serve_requests(

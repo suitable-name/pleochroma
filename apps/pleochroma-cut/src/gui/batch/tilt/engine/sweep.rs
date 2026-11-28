@@ -19,7 +19,7 @@ use pleochroma::{
     color::metrics::{
         FinishedStone, PROFILE_AZIMUTHS_DEG, SweepProgress,
         evaluate_all_axes_profiles_stepped_finished_threaded,
-        evaluate_full_axis_profile_at_azimuth_finished_threaded,
+        evaluate_full_axis_profile_at_azimuth_finished_threaded, profile_is_measured,
     },
     geometry::tool::StoneGeometry,
     optics::{
@@ -112,7 +112,9 @@ pub(super) fn fetch_tilt_curves_remote(
     material: &GemMaterial,
     cancel: &AtomicBool,
 ) -> Option<TiltPerformanceCurves> {
-    if cancel.load(Ordering::Relaxed) {
+    // A stone with no planes has no curves to fetch: the worker would answer with the neutral
+    // placeholders, which are not measurements.
+    if cancel.load(Ordering::Relaxed) || !profile_is_measured(stone) {
         return None;
     }
     let scene = SceneState {
@@ -124,7 +126,7 @@ pub(super) fn fetch_tilt_curves_remote(
         camera_roll: 0.0,
         // The curves are metrics from their own cameras; no framing reaches them.
         camera_pan: [0.0, 0.0],
-        // The curves are a property of the stone as designed: never the Live Render pose.
+        // The curves are a property of the stone as designed: never the Stone Pose.
         stone_pose: [0.0, 0.0, 0.0],
         stone_shadow: false,
         tray_reflection: 0.0,
@@ -163,6 +165,11 @@ pub(super) fn fetch_tilt_curves_remote(
     pleochroma_net::client::send_tilt_curves_request(&mut stream, &request).ok()?;
     match pleochroma_net::client::recv_tilt_curves_response(&mut stream) {
         Ok(TiltCurvesResponse::Curves(result)) => {
+            // Curves that cannot be curves are never stored.
+            if let Err(reason) = result.validate() {
+                warn!("Remote tilt-curve reply is not usable: {reason}");
+                return None;
+            }
             let mut axes_vec = Vec::with_capacity(result.axes.len());
             for axis in result.axes {
                 match wire_axis_to_storage(axis) {
@@ -200,11 +207,17 @@ fn inner_threads_per_lane() -> usize {
 ///
 /// Reports no per-axis progress: with several local lanes mid-design at once, a per-axis
 /// readout means nothing to the UI.
+///
+/// Returns `None` for a stone with no planes: its curves would be the neutral placeholders, not
+/// measurements, and are never saved.
 pub(super) fn compute_tilt_curves_locally(
     stone: FinishedStone<'_>,
     material: &GemMaterial,
     cancel: &AtomicBool,
 ) -> Option<TiltPerformanceCurves> {
+    if !profile_is_measured(stone.geom) {
+        return None;
+    }
     let mut axes = Vec::with_capacity(PROFILE_AZIMUTHS_DEG.len());
     for &azimuth_deg in &PROFILE_AZIMUTHS_DEG {
         if cancel.load(Ordering::Relaxed) {
@@ -233,7 +246,8 @@ pub(super) fn compute_tilt_curves_locally(
 /// It serves the single-design progress bar. It uses the shared stepped sweep
 /// (`pleochroma::color::metrics::evaluate_all_axes_profiles_stepped_finished_threaded`),
 /// whose curves are bit-identical to the plain per-axis calls, and it honours `cancel`
-/// between evaluations instead of between axes.
+/// between evaluations instead of between axes. It returns `None` when any axis was not
+/// measured (a stone with no planes).
 pub(super) fn compute_tilt_curves_locally_stepped(
     stone: FinishedStone<'_>,
     material: &GemMaterial,
@@ -250,6 +264,9 @@ pub(super) fn compute_tilt_curves_locally_stepped(
             !cancel.load(Ordering::Relaxed)
         },
     )?;
+    if profiles.iter().any(|profile| !profile.measured) {
+        return None;
+    }
     let axes: Vec<StorageAxisTiltCurves> = profiles
         .into_iter()
         .map(|profile| StorageAxisTiltCurves {
@@ -260,4 +277,22 @@ pub(super) fn compute_tilt_curves_locally_stepped(
         .collect();
     let axes: [StorageAxisTiltCurves; TILT_CURVE_AXIS_COUNT] = axes.try_into().ok()?;
     Some(TiltPerformanceCurves { axes })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stone with no planes has only placeholder curves: no sweep returns them, so none is
+    /// ever saved.
+    #[test]
+    fn a_stone_with_no_planes_has_no_tilt_curves() {
+        let stone = FinishedStone::polished(StoneGeometry::planes_only(&[]));
+        let material = GemMaterial::diamond();
+        let cancel = AtomicBool::new(false);
+        assert!(compute_tilt_curves_locally(stone, &material, &cancel).is_none());
+        assert!(
+            compute_tilt_curves_locally_stepped(stone, &material, &cancel, &mut |_| {}).is_none()
+        );
+    }
 }

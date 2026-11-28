@@ -10,7 +10,8 @@ and what the app's "preview then handoff" behaviour means while you work.
 
 ### Choose The Renderer
 
-The live and Edit viewports offer **Path-Traced** and **Ray-Traced**. Path-Traced is the
+The picture of the Design place offers **Path-Traced** and **Ray-Traced** (and the flat
+**Solid** view). Path-Traced is the
 spectral model and accumulates samples. Ray-Traced is a deterministic RGB approximation:
 one d-line refractive index, or three indices with **Fire**, with **Anti-Aliasing** set to
 Off, 4×, 8× or 16×. The first tap is visible before the remaining taps finish. No denoiser
@@ -31,19 +32,23 @@ keep their own analytic model; choosing Ray-Traced does not change their calcula
 The sampling, convergence and denoise descriptions below refer to Path-Traced.
 
 **Color Patterns** (Chapter 29), the zones of different colors in a custom material,
-render in the Path-Traced views only: Path-Traced, Solid + Path-Traced, Live Render with the
-Path-Traced engine, render jobs and remote workers that support zoning. Ray-Traced
+render in the Path-Traced views only: Path-Traced, Solid + Path-Traced (Solid selected over the
+Path-Traced view), render jobs and remote workers that support zoning. Ray-Traced
 shows the material's base color.
 
-From the Live Render viewport (Chapter 2), open **Export High-Resolution
-Render**. The dialog has these sections.
+From the picture (Chapter 2), choose **Export**, then **Picture…**; the dialog
+**Export High-Resolution Render** opens. (The **Export** menu of the picture
+also holds **Tilt Video…**, **Cutting Sheet (PDF)…** and **Render Jobs…**, which
+start what **Files & Downloads** and the File menu start; the Cutting Sheet entry
+works while the editor's design is on the picture. While an export runs, the button
+reads "Exporting..." and shows the export's progress window again.) The dialog has these sections.
 
 ![The Export dialog set to 4K, Rec.2020, Emerald, Local Only.](../../../../assets/emerald_export_settings_4k.png)
 
 **Remembered settings.** The dialog opens with the settings of your last export: the
 output size, sample count, bounces, color space, compute choice and transfer. Starting
 an export, adding it to the queue or just closing the dialog remembers the values, so the
-next dialog starts there, also after the program was closed. These are the *output defaults* of the Parameters dock's **Render &
+next dialog starts there, also after the program was closed. These are the *output defaults* of the side panel's **Render &
 Output** tab, which lists them (Chapter 2); the dialog's own controls are per-export
 overrides on top of them. The Tilt Video export keeps its own set the same way, including
 the angles, step, frame rate, axes and its other switches (Chapter 14).
@@ -100,11 +105,10 @@ turned HDR map, format 7 with the stone moved within the picture, format 8 with 
 
 ### Stone Pose
 
-An export, an extra preset image and a queued job draw the stone in the **Stone Pose** of the Live
-Render view (Chapter 2): the same tilt, turn and spin, with the shadow and the mirror image
-that go with it. This holds when the export is started from the Edit tab too: the Edit view
-is never posed, but the export takes the pose the Live Render view has, so a posed export
-started beside an unposed Edit view is not a surprise. When the stone is posed, the dialog
+An export, an extra preset image and a queued job draw the stone in the **Stone Pose** the
+picture shows (Chapter 2): the same tilt, turn and spin, with the shadow and the
+mirror image that go with it. This holds when the export is started from the picture's
+Export menu or the Tiers tab, so a posed export matches the picture beside it. When the stone is posed, the dialog
 shows the line "Stone Pose: tilt 75°, turn 20°, spin 0°" (with the actual angles), and a queued
 job's row in the render queue carries the same line. A job keeps its pose as `stone_pose` and is
 saved as a format 8 render job, so an older program refuses it instead of drawing the stone as
@@ -152,7 +156,7 @@ saturated.
 Choose **Local Only**, **Remote Only**, or **Local + Remote**. If a usable
 remote (coordinator) is already configured and reachable, **Local + Remote**
 is selected for you by default; otherwise the remote options are shown
-greyed out with the reason underneath (see Chapter 10 for what those
+grayed out with the reason underneath (see Chapter 10 for what those
 reasons mean and how to fix them).
 
 ### Transfer
@@ -232,7 +236,7 @@ settings: the dialog opens with your last choice, and **Add to Queue** saves the
 the job.
 
 Adaptive sampling is for the Path-Traced renderer. With Ray-Traced selected the box is
-greyed out and says "Adaptive sampling is for the path tracer." A picture drawn with it
+grayed out and says "Adaptive sampling is for the path tracer." A picture drawn with it
 renders on this computer only for now, so choose **Local Only** under Compute.
 When it finishes, a short message tells how many samples it saved.
 
@@ -297,7 +301,7 @@ view or the size makes a new cache. Kept caches live in the cache folder that
 Queue** saves them in the job.
 
 The path cache is for the Path-Traced renderer. With Ray-Traced selected the box is
-greyed out and says "The path cache is for the path tracer." It combines with Adaptive
+grayed out and says "The path cache is for the path tracer." It combines with Adaptive
 Sampling.
 
 ### Beam Tracing (Faceted Stones)
@@ -361,7 +365,7 @@ as they do for Adaptive Sampling. With no worker set up the stone is drawn on th
 and the line says "Beam tracing renders on this computer". Every worker must run the same
 version as the app (Chapter 10).
 
-Beam tracing is for the Path-Traced renderer. With Ray-Traced selected the box is greyed
+Beam tracing is for the Path-Traced renderer. With Ray-Traced selected the box is grayed
 out and says "Beam tracing needs the Path-Traced renderer." The box is remembered like the
 other export settings, and **Add to Queue** saves it in the job.
 
@@ -385,7 +389,7 @@ oldest are deleted first when the limit is reached; a damaged file is simply dra
 When a picture starts from saved beams, the line under the progress bar ends with "Loaded from
 the kept beams." Saved beams are kept and used on this computer: with a remote worker chosen,
 the line says "Keeping the beams renders on this computer." A stone that cannot use beams saves nothing. If a build of the app cannot store beams, the
-box is greyed out with a note, and the beams stay in memory for the one picture. The box is
+box is grayed out with a note, and the beams stay in memory for the one picture. The box is
 remembered, and **Add to Queue** saves it in the job.
 
 For a tilt video (Chapter 14) there is no extra box: **Keep Path Cache for This Video**
@@ -426,7 +430,7 @@ in a build with the `beam` feature.
 ### Also Render With Saved Lighting
 
 If you have saved lighting marked as usable for export (Chapter 2, the Lighting &
-Environment tab's **Saved Lighting**), you can tick any number of them here to render one
+Environment tab's **Saved Lighting** section of the Lighting tab), you can tick any number of them here to render one
 extra image per ticked lighting alongside your current view. Each extra image uses
 that saved lighting's whole look: rig, light direction, exposure, surface glare,
 backdrop (the lit tray under the stone), head shadow and HDR map (a lighting saved without a map renders without one).
@@ -457,13 +461,14 @@ library and can be paused, resumed and exported as a script. See Chapter 23.
 
 A job you have queued is not final. Change its compute, size, samples, material, file
 name and more later with **Edit...** in the Render Jobs window (Chapter 23), and load
-its view back into the Live Render with **Load Job View**. The export dialog itself
+its view back onto the picture with **Load Job View**. The picture then shows the job's
+view, and the Tiers tab a read-only list with **Back to my view**. The export dialog itself
 never changes a queued job.
 
 ### Which Stone Is Drawn
 
-An export always draws the **finished** gem. The Edit tab's Cut slider (Chapter 13)
-can show the stone part-way through the cutting, and the Live Render view follows it
+An export always draws the **finished** gem. The picture's Cut To slider (Chapter 13)
+can show the stone part-way through the cutting, and the traced picture follows it
 (a badge over the picture says so and has a **Show Finished** button), but that is only
 for looking. The high-resolution export, the extra preset images, the tilt video, the
 tilt curves and their hover pictures, and every render done by a remote worker for an
@@ -472,7 +477,7 @@ picture, including the part a remote worker traces for it, keeps following the s
 
 An export draws the stone from the live view's camera, framing included: a stone you moved
 within the picture (Chapter 2) keeps its place there, in the tilt video and in a queued job
-too. A picture of another shape keeps the stone's distance from the centre, measured in
+too. A picture of another shape keeps the stone's distance from the center, measured in
 picture heights, so in a narrower picture a stone moved far to one side can reach the edge.
 
 ## The Stone's Color in a Render
@@ -486,8 +491,7 @@ direction, and the **Custom** tile, which opens the color editor (Chapter 6, Col
 can choose any color, one for each direction of a birefringent crystal. That is always the
 design's own color: one undo step, and the design counts as changed.
 
-The **Color** control (a pill with a color dot, in the Stone tab; it is no longer in the Live
-Render toolbar) offers the same list. For the design open in the editor, a pick becomes the design's own color; the control
+The **Color** control (a pill with a color dot, in the Stone tab) offers the same list. For the design open in the editor, a pick becomes the design's own color; the control
 then shows the variant's own name and swatch ("Rubellite", "Custom Color") instead of
 "Material Default". A pleochroic material lists no generic presets there either, and a stone
 with an old single color on such a material shows a **Legacy** row with the note "Legacy Color:
@@ -500,8 +504,8 @@ view-only choice:
 
 - **While previewing another material** (Chapter 6, "Preview As..."), the **Preview Color**
   control in the Stone tab changes only the picture. **Back to Design** clears it.
-- **A catalogue row you are only browsing.** The Stone tab's **Color** changes this view
-  only. The catalogue entry is never changed, and the app remembers the choice the next
+- **A catalog row you are only browsing.** The Stone tab's **Color** changes this view
+  only. The catalog entry is never changed, and the app remembers the choice the next
   time it starts. Pick **Material Default** to clear it.
 
 Whatever color the view shows is the color everything rendered from it uses: the live
@@ -511,7 +515,7 @@ export always matches the picture you were looking at.
 
 A few details:
 
-- The control is greyed out for a material that defines its own color (a custom material
+- The control is grayed out for a material that defines its own color (a custom material
   whose color comes from a physical recipe). Its hover note says so. The color is never
   replaced.
 - A custom color is matched to the closest color the material model can show, so the
@@ -531,7 +535,7 @@ Frosted Girdle, Edge Rounding) belong to the design (Chapter 2, the Stone tab). 
 render uses the open design's values: the live picture, exports, saved-lighting images,
 the tilt video and render jobs. A render job freezes them with the stone, so a queued
 job renders the way the stone looked when you queued it, whatever you change afterwards. The newer effects (Inclusions, Surface Finish, Abraded Edges and Play-of-Color, Chapters 26 to 28) belong to the design in the same way. Your Faceting Machine preference, which gives the scratch direction of a polish (Chapter 17), is frozen into a queued job with the stone.
-A catalogue row you are only browsing is drawn with the girdle diameter its design file
+A catalog row you are only browsing is drawn with the girdle diameter its design file
 sets (the default width of 7 mm when it sets none) and no effects, unless you set
 view-only effects in the Stone tab. The library's preview thumbnails and tilt curves use
 that same width, and the material the design file names, so a design looks the same in
@@ -544,30 +548,30 @@ library on this computer, never in the design file, so copying the file does not
 copy it and saving never changes it.
 
 To save it, set the lighting up the way you want in the live view, then open the
-**Lighting & Environment** tab of the Parameters dock and look under **This Design**
+**Lighting** tab of the side panel and look under **This Design**
 (**Lighting This Design Opens With**). Press **Use This Lighting for This Design**. This
 saves the lighting rig, the light's position and height, the exposure, the surface
 glare, the head shadow, the backdrop (a lit tray) and, if one is loaded, the HDR environment map. It
 does not save the camera. (Lighting saved by an older version has no head shadow; it
 opens with the default 16° one.) The button is
-greyed out until a design is open (a new design, a file you opened, or a design you
-loaded from the catalogue), and the line above it says so.
+grayed out until a design is open (a new design, a file you opened, or a design you
+loaded from the catalog), and the line above it says so.
 
 Press the button again at any time to replace what is saved. **Forget for This
 Design** removes it and brings your normal lighting back.
 
 When you open a design that has saved lighting in the editor (Open, Open Recent,
-Load Selected or New), the live view uses it and a note says "Using this design's
+a click on a catalog design, Load Selected or New), the live view uses it and a note says "Using this design's
 saved lighting." When you then open a design that has none, the note says "Back to
 your normal lighting." and the lighting you had before comes back. The saved
-lighting never changes your normal lighting. Browsing a row in the catalogue list
-does not apply it.
+lighting never changes your normal lighting. A catalog row shown view-only
+(Chapter 3) does not apply it.
 
-**Why browsing does not apply it.** A row you click in the catalogue list is only a
-preview. It is drawn under the lighting you have set, not under that design's saved
-lighting, so you can flip through many designs and compare them under one lighting.
-The saved lighting comes back when you open the design in the Edit tab, because that
-is when you are working on it, and it is keyed by that design's id.
+**Why a view-only row does not apply it.** A row that is on the picture without being
+opened for editing is only a preview. It is drawn under the lighting you have set, not
+under that design's saved lighting, so you can compare designs under one lighting. The
+saved lighting comes back when the design is opened for editing, because that is when
+you are working on it, and it is keyed by that design's id.
 
 A few details:
 
@@ -657,9 +661,9 @@ collect exports as render jobs and render them one after another.
 
 ## Optical diagnostics
 
-In Live Render, choose **Optical Diagnostics**, then **Enable Optical Diagnostics**. This adds a separate camera-aligned analytical layer. It works over local CPU, GPU, combined and remote beauty images. It follows the currently displayed Cut-slider geometry. It is off initially and does not change radiance, beauty sampling, denoising, standard HUD scores or saved catalogue thumbnails.
+With the Path-Traced view on, choose **Diagnostics** on the picture's toolbar, then **Enable Optical Diagnostics**. This adds a separate camera-aligned analytical layer. It works over local CPU, GPU, combined and remote beauty images. It follows the currently displayed Cut-slider geometry. It is off initially and does not change radiance, beauty sampling, denoising, standard HUD scores or saved catalog thumbnails.
 
-Start with one layer. Cyan diagonal lines show **Windowing (/)**, magenta crosses show **Extinction (X)**, and green dots show **Brilliance (Dots)**. Select several to mix their hit-ray fractions. Gold stipple is **Fire (Dispersion Potential)**, independent of the three base fractions. Opacity starts at 45%; **Reset to 45%** restores it. **Diagnostic Map on Neutral Stone** replaces unselected stone regions with neutral grey. The interface high-contrast preference also selects brighter diagnostic colors. Patterns and text identify effects without relying on hue.
+Start with one layer. Cyan diagonal lines show **Windowing (/)**, magenta crosses show **Extinction (X)**, and green dots show **Brilliance (Dots)**. Select several to mix their hit-ray fractions. Gold stipple is **Fire (Dispersion Potential)**, independent of the three base fractions. Opacity starts at 45%; **Reset to 45%** restores it. **Diagnostic Map on Neutral Stone** replaces unselected stone regions with neutral gray. The interface high-contrast preference also selects brighter diagnostic colors. Patterns and text identify effects without relying on hue.
 
 The legend reports **visible-area diagnostic shares**: count divided by samples that hit the stone. Unknown/entry-blocked observations remain in that denominator. Silhouette alpha follows hit coverage; misses stay transparent. The ordinary metrics HUD samples a girdle-scaled disc with an angular aperture, so its percentages can differ. These are ray counts, not radiance percentages or brightness in nits.
 
@@ -669,7 +673,7 @@ Fire replays qualifying returns at 486.1 and 656.3 nm, alongside the 589.3 nm d-
 
 Scintillation is a fifth, separate checkbox. Violet diamonds mark pixels where the stone sparkles: the pixel's center ray is traced again at five viewing angles within plus or minus 3 degrees of yaw, and the more often its return flips between them, the higher the flicker; that is blended 60/40 with the local contrast of the brilliance share over a 5 by 5 pixel neighborhood. The result is a fixed 0 to 100 scale (no per-image normalization) drawn as the diamonds' opacity, and it is traced only while the checkbox is on. The summary line then adds **Visible-Area Scintillation (Map)**, which is not the HUD's Scintillation value: the HUD samples a parallel ray fan against the camera axis, this map samples the visible area judged from each pixel's own viewing direction. Hovering a pixel reads its index and how many of the five poses returned light. Exported stills, videos and job files carry the choice, and the companion legend gains a line naming it.
 
-Orbiting and incompatible frames hide the old layer. A 128-pixel-long-edge one-sample draft appears after settling; a 320-pixel, four-sample map refines it. The status records the actual grid and samples. Coarse maps use nearest-neighbor display. Opacity/layer changes reuse compatible data; enabling uncomputed Fire or Scintillation requests its extra traces. **Refresh Diagnostic Map** can recompute a matching paused view without restarting beauty accumulation. A changed scene while paused waits for a matching beauty frame. Solid mode suspends diagnostics; its existing hatching is a critical-angle risk indication. ASET already has a false-color legend, so this additional layer is unavailable there.
+Orbiting and incompatible frames hide the old layer. A 128-pixel-long-edge one-sample draft appears after settling; a 320-pixel, four-sample map refines it. The status records the actual grid and samples. Coarse maps use nearest-neighbor display. Opacity/layer changes reuse compatible data; enabling uncomputed Fire or Scintillation requests its extra traces. **Refresh Diagnostic Map** can recompute a matching paused view without restarting beauty accumulation. A changed scene while paused waits for a matching beauty frame. The Solid view alone suspends diagnostics; its existing hatching is a critical-angle risk indication. ASET already has a false-color legend, so this additional layer is unavailable there.
 
 Hover a stone region with the panel open to read fractions, Fire qualification, the center-ray entry surface and exit surface, reflection count and termination reason. Border pixels can contain mixed subpixel surfaces. Entry and leakage-exit facets are different roles. Tier labels are shown only when a generation-bound mapping matches the captured geometry; otherwise the surface is explicitly labelled with its numeric ID and unavailable tier label. Concave tool IDs are resolved independently of planar IDs.
 

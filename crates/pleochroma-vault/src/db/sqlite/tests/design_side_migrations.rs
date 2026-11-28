@@ -111,7 +111,7 @@ fn migrating_an_old_database_adds_the_per_design_tables_and_keeps_its_rows() {
         .conn
         .query_row("SELECT COUNT(*) FROM diagram_entries", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(entry_count, 1, "the old catalogue rows are untouched");
+    assert_eq!(entry_count, 1, "the old catalog rows are untouched");
     assert_eq!(
         db.list_variants(DESIGN).unwrap(),
         Vec::<VariantSummary>::new()

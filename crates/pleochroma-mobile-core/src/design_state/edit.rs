@@ -21,11 +21,12 @@ use std::{fmt, time::Duration};
 use pleochroma_cut_core::{Edit, EditError};
 use pleochroma_editor::{
     EditChange, EditorSession,
+    adoption::AdoptionBaseline,
     session::{InlineAngle, RemoveTierError, TierIndexMap, selection_after_remove},
 };
 
 use super::solve::DirtyScope;
-use crate::app_state::AppState;
+use crate::{app_state::AppState, operations::OperationToken};
 
 pub use add::{QuickAdd, add_tier, quick_add};
 pub use indices::{add_index, remove_index, rotate_indices, set_indices_from_text, set_name};
@@ -125,6 +126,44 @@ fn tracked<R>(state: &mut AppState, run: impl FnOnce(&mut AppState) -> (R, Dirty
         state.solve.note_edit(before, after, scope);
     }
     result
+}
+
+/// Applies `edit` to the session and keeps a finished solve current when the edit moved no
+/// mast (`Edit::keeps_masts`: effects, material, frosting, surface, note, RI range).
+///
+/// The one place a design-properties edit goes through, so the Android app needs no call per
+/// screen. The solve record is keyed by the session generation; it is re-stamped to the new
+/// generation only when it was current right before the edit. A stale or failed design, and
+/// every edit that does move masts, keep the old behavior (the solve is not current, so the
+/// design reads "Not solved since the last edit"). Everything keyed by the generation itself
+/// (the render, the figures and verdict, the Deep Solve and Optimize results) still sees a
+/// new generation and re-runs, because haze and material change what they score.
+///
+/// # Errors
+///
+/// The session's [`EditError`], verbatim; nothing changes then.
+pub fn apply_keeping_solve(state: &mut AppState, edit: Edit) -> Result<EditChange, EditError> {
+    let keeps = edit.keeps_masts(&state.session.design);
+    let before = state.session.current_generation();
+    let held = keeps
+        .then(|| crate::deep_solve::hold_result(state))
+        .flatten();
+    let change = state.session.apply(edit)?;
+    if keeps {
+        rebase_solve(state, before, held.as_ref());
+    }
+    Ok(change)
+}
+
+/// Re-stamps a solve that was current at `before` to the session's generation now, and the
+/// Deep Solve result `held` from before the edit (it is geometry-only; Optimize and Retarget
+/// results are not held and go stale with the refresh).
+fn rebase_solve(state: &mut AppState, before: u64, held: Option<&OperationToken>) {
+    let after = state.session.current_generation();
+    if after != before {
+        state.solve.rebase_after_finish_edit(before, after);
+        crate::deep_solve::keep_current(state, held);
+    }
 }
 
 const fn tier_count(state: &AppState) -> usize {
@@ -453,12 +492,24 @@ pub fn mirror_indices(state: &mut AppState, tier: usize) -> EditOutcome {
     })
 }
 
+/// After an Adopt that changed the design: keeps the pinned depths it replaced (`baseline`,
+/// read before the edit) until the design is solved, when
+/// [`super::solve::take_adoption_notice`] says how far the meets land from them.
+fn expect_adoption(state: &mut AppState, outcome: &EditOutcome, baseline: AdoptionBaseline) {
+    if outcome.as_ref().is_ok_and(|edited| edited.changed) {
+        state
+            .solve
+            .expect_adoption(state.session.current_generation(), baseline);
+    }
+}
+
 /// Switches tier `tier` to the meet its source file stated.
 ///
 /// # Errors
 /// The apply error, as text.
 pub fn adopt(state: &mut AppState, tier: usize) -> EditOutcome {
-    tracked(state, |state| {
+    let baseline = AdoptionBaseline::capture_one(&state.session.design, tier);
+    let outcome = tracked(state, |state| {
         let outcome = match state.session.adopt_imported_meet(tier) {
             Ok(true) => Ok(Edited::applied()),
             Ok(false) => Ok(Edited::unchanged(
@@ -467,7 +518,9 @@ pub fn adopt(state: &mut AppState, tier: usize) -> EditOutcome {
             Err(error) => Err(failed(refusal_text(&mut state.session, &error))),
         };
         (outcome, DirtyScope::one(tier))
-    })
+    });
+    expect_adoption(state, &outcome, baseline);
+    outcome
 }
 
 fn adopted(count: usize, from_selection: bool) -> Edited {
@@ -490,13 +543,16 @@ fn adopted(count: usize, from_selection: bool) -> Edited {
 /// # Errors
 /// The apply error, as text.
 pub fn adopt_all(state: &mut AppState) -> EditOutcome {
-    tracked(state, |state| {
+    let baseline = AdoptionBaseline::capture(&state.session.design, None);
+    let outcome = tracked(state, |state| {
         let outcome = match state.session.adopt_all_imported_meets() {
             Ok(count) => Ok(adopted(count, false)),
             Err(error) => Err(failed(refusal_text(&mut state.session, &error))),
         };
         (outcome, DirtyScope::All)
-    })
+    });
+    expect_adoption(state, &outcome, baseline);
+    outcome
 }
 
 /// Adopts the imported meets of the multi-selected tiers (one undo step).
@@ -504,13 +560,17 @@ pub fn adopt_all(state: &mut AppState) -> EditOutcome {
 /// # Errors
 /// The apply error, as text.
 pub fn adopt_selected(state: &mut AppState) -> EditOutcome {
-    tracked(state, |state| {
+    let baseline =
+        AdoptionBaseline::capture(&state.session.design, Some(&state.session.multi_selected));
+    let outcome = tracked(state, |state| {
         let outcome = match state.session.adopt_selected_imported_meets() {
             Ok(count) => Ok(adopted(count, true)),
             Err(error) => Err(failed(refusal_text(&mut state.session, &error))),
         };
         (outcome, DirtyScope::All)
-    })
+    });
+    expect_adoption(state, &outcome, baseline);
+    outcome
 }
 
 // ---- undo and redo --------------------------------------------------------------------
@@ -585,7 +645,12 @@ fn follow_recipes(state: &mut AppState) {
 /// The failed replay of the recorded inverse, as text.
 pub fn undo(state: &mut AppState) -> EditOutcome {
     let hint = undo_hint(state);
-    tracked(state, |state| {
+    let keeps = replay_keeps_masts(&state.session.design, state.session.history.peek_undo());
+    let held = keeps
+        .then(|| crate::deep_solve::hold_result(state))
+        .flatten();
+    let before = state.session.current_generation();
+    let outcome = tracked(state, |state| {
         let outcome = match state.session.undo_mapped() {
             Ok(Some((change, renumbering))) => {
                 follow_selection(state, &change, &renumbering);
@@ -596,7 +661,28 @@ pub fn undo(state: &mut AppState) -> EditOutcome {
             Err(error) => Err(failed(error.to_string())),
         };
         (outcome, DirtyScope::All)
-    })
+    });
+    finish_history_move(state, keeps, before, held.as_ref(), &outcome);
+    outcome
+}
+
+/// Whether replaying `edit` (what `History::peek_undo` or `peek_redo` returns) moves no mast.
+/// `None`, nothing to replay, is not.
+fn replay_keeps_masts(design: &pleochroma_cut_core::Design, edit: Option<&Edit>) -> bool {
+    edit.is_some_and(|edit| edit.keeps_masts(design))
+}
+
+/// After an undo or redo: a finish-only step that went through keeps the solve current.
+fn finish_history_move(
+    state: &mut AppState,
+    keeps: bool,
+    before: u64,
+    held: Option<&OperationToken>,
+    outcome: &EditOutcome,
+) {
+    if keeps && outcome.as_ref().is_ok_and(|edited| edited.changed) {
+        rebase_solve(state, before, held);
+    }
 }
 
 /// Redoes the last undone step; the selection follows its tier.
@@ -605,7 +691,12 @@ pub fn undo(state: &mut AppState) -> EditOutcome {
 /// The failed replay of the recorded edit, as text.
 pub fn redo(state: &mut AppState) -> EditOutcome {
     let hint = redo_hint(state);
-    tracked(state, |state| {
+    let keeps = replay_keeps_masts(&state.session.design, state.session.history.peek_redo());
+    let held = keeps
+        .then(|| crate::deep_solve::hold_result(state))
+        .flatten();
+    let before = state.session.current_generation();
+    let outcome = tracked(state, |state| {
         let outcome = match state.session.redo_mapped() {
             Ok(Some((change, renumbering))) => {
                 follow_selection(state, &change, &renumbering);
@@ -616,7 +707,9 @@ pub fn redo(state: &mut AppState) -> EditOutcome {
             Err(error) => Err(failed(error.to_string())),
         };
         (outcome, DirtyScope::All)
-    })
+    });
+    finish_history_move(state, keeps, before, held.as_ref(), &outcome);
+    outcome
 }
 
 fn history_notice(verb: &str, hint: &str) -> String {

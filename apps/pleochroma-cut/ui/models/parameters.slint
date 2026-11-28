@@ -1,21 +1,27 @@
 import { EditorModel } from "editor.slint";
 
-// The Parameters dock: one right-hand panel with three tabs -- Stone, Lighting & Environment
-// and Render & Output -- reachable from the Live Render view and from the Edit view.
+// The Design place's one side panel: four tabs -- Tiers, Stone, Lighting & Environment and
+// Render & Output -- beside the picture.
 //
-// This global holds only the dock's own state. What the tabs edit lives in the models it
+// This global holds only the panel's own state. What the tabs edit lives in the models it
 // always did (`SettingsModel`, `ViewportModel`, `DesignLightingModel`, ...); the tabs bind to
 // those properties and callbacks directly.
 //
-// `open` and `active_tab` persist: Rust (`gui::parameters_dock`) pushes the saved values at
-// start-up and writes them back through `layout_changed`, the same shape as
-// `EditorModel.layout_changed`.
+// `open`, `active_tab` and `tiers_shown` persist: Rust (`gui::parameters_dock`) pushes the saved
+// values at start-up and writes them back through `layout_changed`, the same shape as
+// `EditorModel.layout_changed`. No code writes the three directly except `show_panel`, `collapse`,
+// the panel's fold button and that start-up push.
 export global ParametersModel {
-    // Whether the panel is expanded. Every window size keeps a thin rail when
-    // collapsed. On narrow windows the expanded panel floats over the viewport.
-    in-out property <bool> open: false;
-    // The tab that shows: 0 Stone, 1 Lighting & Environment, 2 Render & Output.
+    // Whether the panel is expanded; false folds it to its rail.
+    in-out property <bool> open: true;
+    // The look tab that shows while the Tiers tab is not: 0 Stone, 1 Lighting & Environment,
+    // 2 Render & Output.
     in-out property <int> active_tab: 0;
+    // The Tiers tab is the one on screen.
+    in-out property <bool> tiers_shown: true;
+    // The tab on screen, as the panel's four segments number them: 0 Tiers, 1 Stone, 2 Lighting,
+    // 3 Render.
+    out property <int> panel_tab: tiers_shown ? 0 : active_tab + 1;
 
     // --- R2S ---
     // Which folding cards of the Stone tab are open, one bit each: 1 Crystal Axis, 2 Girdle &
@@ -25,7 +31,8 @@ export global ParametersModel {
     callback stone_fold_set(int, bool);
     // --- end R2S ---
 
-    // Fired after `open` or `active_tab` changed, so a listener always reads the new values.
+    // Fired after `open`, `active_tab` or `tiers_shown` changed, so a listener always reads the
+    // new values.
     callback layout_changed();
     // Folding unmounts the panel's fields, and a destroyed field never runs its `changed
     // has-focus`, so a focused one would leave `EditorModel.text_focus` stuck on `true` (and the
@@ -37,30 +44,31 @@ export global ParametersModel {
         layout_changed();
     }
     changed active_tab => { layout_changed(); }
+    changed tiers_shown => { layout_changed(); }
 
-    // The tab names, for the panel's title and the buttons' accessible labels.
+    // The look tabs' names (`tab` 0 Stone, 1 Lighting, 2 Render), for the "Reset ...?" question.
     public pure function tab_title(tab: int) -> string {
         return tab == 1 ? "Lighting & Environment" : (tab == 2 ? "Render & Output" : "Stone");
     }
 
-    // Shows tab `tab` and expands the panel: the View menu, the palette and the rail buttons.
-    public function show_tab(tab: int) {
-        active_tab = tab;
+    // Shows panel tab `tab` (0 Tiers, 1 Stone, 2 Lighting, 3 Render) and expands the panel: the
+    // rail buttons, the segment bar, the keys, the palette and the tutorial steps.
+    public function show_panel(tab: int) {
+        if (tab <= 0) {
+            tiers_shown = true;
+        } else {
+            active_tab = min(tab - 1, 2);
+            tiers_shown = false;
+        }
         open = true;
     }
 
-    // What a toolbar button for tab `tab` does: a second press on the tab that is showing
-    // collapses the panel, any other press shows that tab.
-    public function toggle_tab(tab: int) {
-        if (open && active_tab == tab) {
-            open = false;
-        } else {
-            active_tab = tab;
-            open = true;
-        }
+    // Shows look tab `tab` (0 Stone, 1 Lighting, 2 Render) and expands the panel.
+    public function show_tab(tab: int) {
+        show_panel(tab + 1);
     }
 
-    // Collapses the panel to its rail (or hides it, when it floats).
+    // Folds the panel to its rail.
     public function collapse() {
         open = false;
     }

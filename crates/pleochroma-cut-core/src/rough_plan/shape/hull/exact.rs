@@ -7,14 +7,13 @@
 //! longer a loop, and the face list doubles at every later point that sees the duplicates.
 //!
 //! Here a face sees a point when the exact orientation of the face's three corners and the
-//! point is positive ([`orient3d`]: a float determinant with an error bound, and exact rational
+//! point is positive ([`orient3d`]: a float determinant with an error bound, and exact integer
 //! arithmetic when the float cannot tell). Exact signs cannot contradict each other, so the hull
 //! stays a closed, convex surface; a point exactly on a face is inside. The incremental
 //! insertion is the same as `hull_faces`', so the faces are the same where both are right.
 
 use glam::DVec3;
 use num_bigint::{BigInt, Sign};
-use num_rational::Ratio;
 
 use super::{Face, first_tetrahedron};
 
@@ -42,21 +41,54 @@ pub(super) fn orient3d(a: DVec3, b: DVec3, c: DVec3, d: DVec3) -> Sign {
     exact_orient3d(a, b, c, d)
 }
 
-/// [`orient3d`] in exact rational arithmetic (every finite `f64` is a rational number).
+/// A finite `x` as `(m, e)` with `x = m * 2^e` exactly: the signed 53-bit significand and its
+/// power of two (zero is `(0, -1074)`, a subnormal keeps the smallest exponent).
+fn split_float(x: f64) -> (i64, i32) {
+    let bits = x.to_bits();
+    let biased = i32::try_from((bits >> 52) & 0x7ff).expect("an 11-bit exponent fits in i32");
+    let fraction = bits & ((1_u64 << 52) - 1);
+    let (magnitude, exponent) = if biased == 0 {
+        (fraction, -1074)
+    } else {
+        (fraction | (1_u64 << 52), biased - 1075)
+    };
+    let magnitude = i64::try_from(magnitude).expect("a 53-bit significand fits in i64");
+    let signed = if x.is_sign_negative() {
+        -magnitude
+    } else {
+        magnitude
+    };
+    (signed, exponent)
+}
+
+/// [`orient3d`] in exact integer arithmetic. Every finite `f64` is an integer times a power of
+/// two, so after scaling all twelve coordinates by the same power of two (the lowest exponent
+/// among them) each one is an exact integer. The determinant is cubic in the coordinates, so the
+/// common factor `2^(-3 lowest)` is positive and leaves its sign unchanged.
 #[expect(
     clippy::many_single_char_names,
     reason = "the same corner and edge names as `orient3d`"
 )]
 fn exact_orient3d(a: DVec3, b: DVec3, c: DVec3, d: DVec3) -> Sign {
-    let exact = |p: DVec3| {
-        p.to_array().map(|x| {
-            Ratio::<BigInt>::from_float(x).expect("orient3d is only called for finite points")
+    let parts = [a, b, c, d].map(|p| {
+        debug_assert!(p.is_finite(), "orient3d is only called for finite points");
+        p.to_array().map(split_float)
+    });
+    let lowest = parts
+        .iter()
+        .flatten()
+        .map(|&(_, exponent)| exponent)
+        .min()
+        .unwrap_or(0);
+    let exact = |p: [(i64, i32); 3]| {
+        p.map(|(significand, exponent)| {
+            let shift =
+                usize::try_from(exponent - lowest).expect("no exponent is below the lowest");
+            BigInt::from(significand) << shift
         })
     };
-    let [a, b, c, d] = [exact(a), exact(b), exact(c), exact(d)];
-    let minus = |p: &[Ratio<BigInt>; 3]| -> [Ratio<BigInt>; 3] {
-        [&p[0] - &a[0], &p[1] - &a[1], &p[2] - &a[2]]
-    };
+    let [a, b, c, d] = parts.map(exact);
+    let minus = |p: &[BigInt; 3]| -> [BigInt; 3] { [&p[0] - &a[0], &p[1] - &a[1], &p[2] - &a[2]] };
     let (u, v, w) = (minus(&b), minus(&c), minus(&d));
     let cross = [
         &u[1] * &v[2] - &u[2] * &v[1],
@@ -64,7 +96,32 @@ fn exact_orient3d(a: DVec3, b: DVec3, c: DVec3, d: DVec3) -> Sign {
         &u[0] * &v[1] - &u[1] * &v[0],
     ];
     let det = &cross[0] * &w[0] + &cross[1] * &w[1] + &cross[2] * &w[2];
-    det.numer().sign()
+    det.sign()
+}
+
+/// Whether `faces` are a closed surface: every directed edge belongs to one face and its
+/// reverse to exactly one other.
+pub(super) fn is_closed_surface(faces: &[Face]) -> bool {
+    let mut edges: Vec<(usize, usize)> = faces.iter().flat_map(Face::edges).collect();
+    edges.sort_unstable();
+    !edges.windows(2).any(|pair| pair[0] == pair[1])
+        && edges
+            .iter()
+            .all(|&(a, b)| edges.binary_search(&(b, a)).is_ok())
+}
+
+/// Whether `faces`, built from `pts` with float visibility tests, are the closed convex surface
+/// of a hull: a closed surface (see [`is_closed_surface`]) with no point more than `10 * eps`
+/// above any face.
+///
+/// A float hull that fails this was misled by its own tolerance (see the module
+/// documentation); [`exact_hull_faces`] builds it again.
+pub(super) fn float_hull_is_sound(pts: &[DVec3], faces: &[Face], eps: f64) -> bool {
+    let slack = 10.0 * eps;
+    is_closed_surface(faces)
+        && faces
+            .iter()
+            .all(|face| pts.iter().all(|&p| face.n.dot(p) - face.d <= slack))
 }
 
 /// The triangles of the convex hull of `pts`, outward wound, with exact visibility; `None` when
@@ -81,18 +138,11 @@ pub(super) fn exact_hull_faces(pts: &[DVec3], eps: f64) -> Option<Vec<Face>> {
         if !faces.iter().any(faces_point) {
             continue;
         }
-        let (lit, rest): (Vec<Face>, Vec<Face>) = std::mem::take(&mut faces)
+        let (gone, rest): (Vec<Face>, Vec<Face>) = std::mem::take(&mut faces)
             .into_iter()
             .partition(faces_point);
-        let lit_edges: std::collections::BTreeSet<(usize, usize)> =
-            lit.iter().flat_map(Face::edges).collect();
         faces = rest;
-        faces.extend(
-            lit.iter()
-                .flat_map(Face::edges)
-                .filter(|&(a, b)| !lit_edges.contains(&(b, a)))
-                .map(|(a, b)| Face::new(pts, a, b, index)),
-        );
+        faces.extend(super::grow::cone_over(pts, &gone, index));
     }
     Some(faces)
 }
@@ -131,6 +181,46 @@ mod tests {
         assert_eq!(orient3d(a, c, b, tiny), Sign::Minus);
     }
 
+    /// Every finite float splits into a significand and a power of two that give it back
+    /// exactly: normal and subnormal numbers, both signs, and zero.
+    #[test]
+    fn a_float_splits_exactly_into_significand_and_power_of_two() {
+        assert_eq!(split_float(0.0), (0, -1074));
+        assert_eq!(split_float(1.0), (1_i64 << 52, -52));
+        assert_eq!(split_float(-0.75), (-(3_i64 << 51), -53));
+        assert_eq!(
+            split_float(f64::from_bits(1)),
+            (1, -1074),
+            "the smallest subnormal"
+        );
+        for x in [1.0e-5, -3.25, 123_456.789, 1.0e300, -2.0e-310] {
+            let (significand, exponent) = split_float(x);
+            // Rebuild in two steps so neither the significand nor the power over- or underflows.
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "a 53-bit significand is exact in f64"
+            )]
+            let rebuilt =
+                significand as f64 * 2_f64.powi(exponent / 2) * 2_f64.powi(exponent - exponent / 2);
+            assert_eq!(rebuilt.to_bits(), x.to_bits(), "{x}");
+        }
+    }
+
+    /// The exact path scales all twelve coordinates by one power of two; a point a subnormal
+    /// distance off a plane of large coordinates still gets its sign.
+    #[test]
+    fn the_exact_sign_holds_across_a_huge_exponent_range() {
+        let (a, b, c) = (
+            DVec3::ZERO,
+            DVec3::new(1.0e300, 0.0, 0.0),
+            DVec3::new(0.0, 1.0e300, 0.0),
+        );
+        let above = DVec3::new(1.0, 1.0, f64::from_bits(1));
+        assert_eq!(orient3d(a, b, c, above), Sign::Plus);
+        assert_eq!(orient3d(a, b, c, -above), Sign::Minus);
+        assert_eq!(orient3d(a, b, c, DVec3::new(-2.5, 7.0, 0.0)), Sign::NoSign);
+    }
+
     #[test]
     fn the_float_hull_hands_a_stuck_outline_to_the_exact_hull_instead_of_hanging() {
         let pts = stuck_points();
@@ -146,6 +236,69 @@ mod tests {
                 .map(|f| f.v)
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// The float hull of the first `k` points of the stuck outline, for every `k`, is a closed
+    /// surface with no point more than `10 * eps` above a face, whatever the float visibility
+    /// tests made of it on the way.
+    #[test]
+    fn the_float_hull_of_every_prefix_of_a_stuck_outline_is_closed_and_holds_every_point() {
+        let pts = stuck_points();
+        assert!(pts.len() > 300, "the fixture has {} points", pts.len());
+        for k in 4..=pts.len().min(314) {
+            let prefix = &pts[..k];
+            let lo = prefix.iter().fold(DVec3::INFINITY, |m, &p| m.min(p));
+            let hi = prefix.iter().fold(DVec3::NEG_INFINITY, |m, &p| m.max(p));
+            let eps = 1e-9 * (hi - lo).max_element();
+            let Some(faces) = super::super::hull_faces(prefix, eps) else {
+                continue;
+            };
+            assert!(faces.len() <= 2 * k, "{k} points, {} faces", faces.len());
+            let edges: std::collections::BTreeSet<(usize, usize)> =
+                faces.iter().flat_map(Face::edges).collect();
+            assert_eq!(edges.len(), 3 * faces.len(), "{k} points: a repeated edge");
+            for &(a, b) in &edges {
+                assert!(edges.contains(&(b, a)), "{k} points: edge {a}-{b} is open");
+            }
+            for face in &faces {
+                for &p in prefix {
+                    assert!(
+                        face.n.dot(p) - face.d <= 10.0 * eps,
+                        "{k} points: a point above a face"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The corners of a flat 20 mm face, written to a file with a few digits, are not coplanar
+    /// by up to a micron. Its triangles still bound one plane, and the plane holds every point.
+    #[test]
+    fn the_triangles_of_a_flat_face_that_a_file_rounded_bound_one_plane() {
+        let mut pts = Vec::new();
+        for x in [0.0, 20.0] {
+            for y in [0.0, 20.0] {
+                for z in [0.0, 20.0] {
+                    pts.push(DVec3::new(x, y, z));
+                }
+            }
+        }
+        // The top corners at (20, 0) and (0, 20) a little high: the two triangles of the face
+        // have offsets 8e-7 apart, forty hull tolerances (2e-8).
+        for p in &mut pts {
+            if p.z > 10.0 && (p.x + p.y - 20.0).abs() < 1.0 {
+                p.z += 4e-7;
+            }
+        }
+        let eps = 1e-9 * 20.0;
+        let faces = super::super::hull_faces(&pts, eps).expect("the box has volume");
+        let planes = super::super::distinct_planes(&faces, eps);
+        assert_eq!(planes.len(), 6);
+        for &(n, d) in &planes {
+            for &p in &pts {
+                assert!(n.dot(p) <= d + 1e-12, "a point above a plane");
+            }
+        }
     }
 
     #[test]

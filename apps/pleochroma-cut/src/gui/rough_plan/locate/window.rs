@@ -884,7 +884,7 @@ fn prepare_accept(host: &LocateHost) -> Result<AcceptInputs, String> {
         let Some(alignment) = state.alignment else {
             return Err("Align the mesh to the rig first.".to_owned());
         };
-        let name = state.rig().map(|rig| rig.name.clone()).unwrap_or_default();
+        let name = state.rig().map_or_default(|rig| rig.name.clone());
         (located.clone(), state.marks.clone(), alignment, name)
     };
     let radius = parse_number(host.window.get_radius_text().as_str(), "The radius")?;

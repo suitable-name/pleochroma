@@ -125,14 +125,12 @@ pub fn trial_rows_sorted(
             let best = marks
                 .iter()
                 .find(|(number, _)| *number == trial.number)
-                .map(|&(_, marks)| marks)
-                .unwrap_or_default();
+                .map_or_default(|&(_, marks)| marks);
             let deltas = trial
                 .metrics
                 .as_ref()
                 .zip(baseline)
-                .map(|(now, was)| figure_deltas(was, now))
-                .unwrap_or_default();
+                .map_or_default(|(now, was)| figure_deltas(was, now));
             let cells = trial.metrics.as_ref().map_or_else(Vec::new, |m| {
                 DeltaFigure::ALL
                     .iter()

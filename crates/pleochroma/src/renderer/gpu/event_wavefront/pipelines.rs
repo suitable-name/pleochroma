@@ -18,14 +18,22 @@ pub struct EwPipelines {
     reduce_pipeline: wgpu::ComputePipeline,
     /// The adapter the device came from: the shards are stored per adapter and driver.
     adapter_info: wgpu::AdapterInfo,
+    /// Whether the adapter runs indirect dispatches (`DownlevelFlags::INDIRECT_EXECUTION`): the
+    /// bounce rounds then dispatch each kernel by its flag record, else over every ray slot.
+    indirect_dispatch: bool,
 }
 
 impl EwPipelines {
     /// Creates a new pipeline cache and compiles `reduce_xyz_main`.
     ///
-    /// `adapter_info` is the device's adapter (`ctx.adapter.get_info()`).
+    /// `adapter_info` is the device's adapter (`ctx.adapter.get_info()`), and
+    /// `indirect_dispatch` whether that adapter runs indirect dispatches.
     #[must_use]
-    pub fn new(device: &wgpu::Device, adapter_info: wgpu::AdapterInfo) -> Self {
+    pub fn new(
+        device: &wgpu::Device,
+        adapter_info: wgpu::AdapterInfo,
+        indirect_dispatch: bool,
+    ) -> Self {
         let reduce_pipeline = crate::renderer::gpu::compute::create_persisted_compute_pipeline(
             device,
             &adapter_info,
@@ -38,7 +46,14 @@ impl EwPipelines {
             pipelines: HashMap::new(),
             reduce_pipeline,
             adapter_info,
+            indirect_dispatch,
         }
+    }
+
+    /// Whether the bounce rounds dispatch each kernel by its flag record (an indirect dispatch).
+    #[must_use]
+    pub const fn indirect_dispatch(&self) -> bool {
+        self.indirect_dispatch
     }
 
     /// Ensures that the pipeline for `(kernel, class)` is compiled and returns a reference to it.

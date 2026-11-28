@@ -17,7 +17,7 @@
 //!
 //! `gui::editor::native_io::picker` wraps [`pick`] as its own `pick_file`/`PickKind`.
 //! A Slint callback cannot await a dialog, so a dialog whose result fills a field
-//! (the Parameters panel's HDR map, the remote worker's certificate folder) fills it
+//! (the Lighting tab's HDR map, the remote worker's certificate folder) fills it
 //! from its continuation on the UI thread.
 
 use crate::MainWindow;

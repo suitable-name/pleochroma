@@ -50,3 +50,24 @@ fn a_file_saved_without_source_loads_with_no_printed_proportions() {
     let loaded = reopen(&simple_design());
     assert!(loaded.printed_proportions.is_none());
 }
+
+#[test]
+fn the_file_version_follows_the_content() {
+    use crate::preform::PreformSpec;
+    use pleochroma_formats::native::design::{DESIGN_VERSION, DESIGN_VERSION_PLANES};
+
+    let mut design = simple_design();
+    assert_eq!(
+        design_to_file(&design, None, &DesignExtras::default()).version,
+        DESIGN_VERSION
+    );
+    let planes = PreformSpec::block(2.0, 1.0, 2.0).planes();
+    design.preform =
+        PreformSpec::from_planes(planes, "a sawn piece".to_owned()).expect("the block closes");
+    let file = design_to_file(&design, None, &DesignExtras::default());
+    assert_eq!(file.version, DESIGN_VERSION_PLANES);
+    let loaded =
+        design_from_str(&design_to_string(&design, None, &DesignExtras::default()).expect("saves"))
+            .expect("opens");
+    assert_eq!(loaded.design.preform, design.preform);
+}

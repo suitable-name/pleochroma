@@ -31,7 +31,7 @@ use crate::renderer::gpu::{
     frame::classify_material,
     z_stats::{
         NULL_OVER_3_SIGMA_RATE, SIGMA_THRESHOLD, connected_components, count_non_finite,
-        passes_z_criteria,
+        mean_z_within_bound, passes_z_criteria,
     },
 };
 
@@ -46,8 +46,9 @@ pub struct ImageComparisonResult {
     pub cpu_samples_per_pixel: u32,
     /// Gpu samples per pixel.
     pub gpu_samples_per_pixel: u32,
-    /// Image-aggregate mean z (averaged over every pixel's per-pixel z, luminance
-    /// channel).
+    /// Image-aggregate mean z (averaged over every pixel's per-pixel z). The per-pixel
+    /// statistics below are luminance; a comparison built by `compute_image_comparison_result`
+    /// reports the aggregate of whichever of X, Y and Z is farthest from zero here.
     pub mean_z: f64,
     /// Over 3 sigma count.
     pub over_3_sigma_count: usize,
@@ -69,10 +70,13 @@ pub struct ImageComparisonResult {
 impl ImageComparisonResult {
     /// Passes if the observed `|z|>3` rate is within a generous multiple of its
     /// binomial expectation AND no cluster is larger than a handful of pixels --
-    /// see this module's doc comment: a structured bias clusters, noise does not.
+    /// see this module's doc comment: a structured bias clusters, noise does not -- AND the
+    /// image-aggregate mean z stays within five standard errors of zero, which catches a
+    /// uniform bias that no per-pixel rule sees.
     #[must_use]
     pub fn passed(&self) -> bool {
         self.non_finite_samples == 0
+            && mean_z_within_bound(self.mean_z, self.total_pixels)
             && passes_z_criteria(
                 self.over_3_sigma_count,
                 self.total_pixels,
@@ -384,8 +388,8 @@ pub fn run_image_comparison_daylight_sun(
 /// Tier 3 statistical image comparison under the Daylight sky + direct sun model, frosted girdle.
 ///
 /// A bruted (frosted) girdle: the frosted-exterior next-event-estimation toward the sun disc
-/// and its MIS-weighted escape (`nee_contribution_frosted_exterior`, CPU and WGSL twin) are
-/// both exercised, which a polished stone cannot do.
+/// and its MIS-weighted escape (`nee_contribution_frosted_exterior` on the CPU, the frosted
+/// arm of the megakernel on the GPU) are both exercised, which a polished stone cannot do.
 ///
 /// # Panics
 ///
@@ -594,7 +598,9 @@ fn run_image_comparison_with_shadow(
     .with_studio_model(preset.model().gpu_id())
     .with_tent(preset.params().tent)
     .with_backdrop(backdrop)
-    .with_surface_glare(surface_glare);
+    .with_surface_glare(surface_glare)
+    // Tier 3 reads `out_xyz` only, as a production frame does.
+    .with_debug_buffers_disabled();
     let total_gpu = (width * height * gpu_samples_per_pixel) as usize;
     // Dispatch through whichever pipeline `GpuFrameRenderer::accumulate` would actually
     // pick for `material` (via `frame::classify_material`), not the GENERIC one every
@@ -707,7 +713,8 @@ pub(super) fn run_image_comparison_hdr_for(
         0.0,
         0.0,
         [1.0, 1.0, 1.0],
-    );
+    )
+    .with_debug_buffers_disabled();
     let total_gpu = (width * height * gpu_samples_per_pixel) as usize;
     let gpu_hdr = HdrEnvGpuData::upload(&ctx.device, &env_map);
     let gpu_dispatch = dispatch_transport_for_class(
@@ -738,6 +745,12 @@ pub(super) fn run_image_comparison_hdr_for(
     )
 }
 
+/// The comparison of two sample sets on luminance (Y), with the aggregate rule over X, Y and Z.
+///
+/// The per-pixel statistics (failing count, clusters, maximum) are those of Y. The reported
+/// `mean_z` is the image-aggregate mean z of the component whose magnitude is largest, X, Y or
+/// Z, so a uniform factor error or a color shift that leaves Y alone fails the aggregate bound
+/// of [`ImageComparisonResult::passed`]. A non-finite mean z of any component wins.
 pub(super) fn compute_image_comparison_result(
     width: u32,
     height: u32,
@@ -746,13 +759,23 @@ pub(super) fn compute_image_comparison_result(
     cpu_flat: &[Vec3],
     gpu_xyz: &[f32],
 ) -> ImageComparisonResult {
-    compute_image_comparison_result_channel(
-        width,
-        height,
-        (cpu_samples_per_pixel, gpu_samples_per_pixel),
-        (cpu_flat, gpu_xyz),
-        1,
-    )
+    let component = |channel: usize| {
+        compute_image_comparison_result_channel(
+            width,
+            height,
+            (cpu_samples_per_pixel, gpu_samples_per_pixel),
+            (cpu_flat, gpu_xyz),
+            channel,
+        )
+    };
+    let mut result = component(1);
+    for channel in [0, 2] {
+        let mean_z = component(channel).mean_z;
+        if mean_z.is_nan() || mean_z.abs() > result.mean_z.abs() {
+            result.mean_z = mean_z;
+        }
+    }
+    result
 }
 
 /// [`compute_image_comparison_result`] on one XYZ component, `channel` 0 = X, 1 = Y (the
@@ -817,6 +840,54 @@ pub(super) fn compute_image_comparison_result_channel(
             .map(|v| count_non_finite(&v.to_array()))
             .sum::<usize>()
             + count_non_finite(gpu_xyz),
+    }
+}
+
+#[cfg(test)]
+mod aggregate_tests {
+    use super::*;
+
+    const SIDE: u32 = 8;
+    const SAMPLES: u32 = 50;
+
+    /// A deterministic sample value with spread, the same for every component.
+    fn pattern(pixel: usize, sample: usize) -> f32 {
+        0.1f32.mul_add(((sample * 7 + pixel * 3) % 5) as f32, 1.0)
+    }
+
+    /// The CPU samples (a `Vec3` of the pattern) and GPU samples (XYZ triples of the pattern)
+    /// for a `SIDE x SIDE` frame; `gpu_shift` adds a constant to one GPU component.
+    fn samples(gpu_shift: Option<(usize, f32)>) -> (Vec<Vec3>, Vec<f32>) {
+        let pixels = (SIDE * SIDE) as usize;
+        let per_pixel = SAMPLES as usize;
+        let mut cpu = Vec::with_capacity(pixels * per_pixel);
+        let mut gpu = Vec::with_capacity(pixels * per_pixel * 3);
+        for pixel in 0..pixels {
+            for sample in 0..per_pixel {
+                let v = pattern(pixel, sample);
+                cpu.push(Vec3::splat(v));
+                for channel in 0..3 {
+                    gpu.push(match gpu_shift {
+                        Some((shifted, delta)) if shifted == channel => v + delta,
+                        _ => v,
+                    });
+                }
+            }
+        }
+        (cpu, gpu)
+    }
+
+    #[test]
+    fn equal_sample_sets_pass_and_a_shift_in_z_alone_fails_the_aggregate() {
+        let (cpu, gpu) = samples(None);
+        let same = compute_image_comparison_result(SIDE, SIDE, SAMPLES, SAMPLES, &cpu, &gpu);
+        assert!(same.passed());
+
+        // Y is untouched, so Y alone would pass; the Z aggregate must fail the image.
+        let (cpu, gpu) = samples(Some((2, 0.05)));
+        let shifted = compute_image_comparison_result(SIDE, SIDE, SAMPLES, SAMPLES, &cpu, &gpu);
+        assert!(shifted.mean_z > 1.0, "mean z {}", shifted.mean_z);
+        assert!(!shifted.passed());
     }
 }
 

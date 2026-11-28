@@ -10,7 +10,7 @@ use glam::Mat4;
 
 use super::{
     key::{CACHE_FORMAT_VERSION, CacheKey, CacheKeyInputs},
-    persist::{CacheMeta, KeyFolder, RebuildReason, read_meta},
+    persist::{CacheMeta, KeyFolder, RebuildReason, read_meta, unix_now},
     positions::BuildSettings,
     tests_support::{Rig, glass},
 };
@@ -91,7 +91,7 @@ fn meta_json_round_trips_and_stays_readable() {
         meta.size_bytes = u64::MAX;
         meta.complete = true;
         let text = meta.to_json();
-        assert_eq!(CacheMeta::from_json(&text), Some(meta.clone()));
+        assert_eq!(CacheMeta::from_json(&text), Some(meta));
         assert!(text.contains("\"material\": \"cache test glass\""));
         assert!(text.contains("\"width\": 12"));
         assert!(text.contains("\"tile_count\": 4"));
@@ -284,6 +284,41 @@ fn create_replaces_what_was_there() {
     let second = KeyFolder::create(root.path(), &key, meta).expect("creates again");
     assert!(!stray.exists());
     assert!(second.dir().join("tiles").is_dir());
+}
+
+#[test]
+fn a_tile_count_that_is_not_the_frames_deletes_the_folder() {
+    let root = TempDir::new("tilecount");
+    let (key, meta) = sample_meta(CacheCompression::Zstd);
+    for tile_count in [3, 5, u32::MAX] {
+        let mut wrong = meta.clone();
+        wrong.tile_count = tile_count;
+        let mut folder = KeyFolder::create(root.path(), &key, wrong).expect("creates");
+        folder.finish(10).expect("finishes");
+        assert_eq!(
+            KeyFolder::open(root.path(), &key).err(),
+            Some(RebuildReason::BadMeta),
+            "tile count {tile_count}"
+        );
+        assert!(!folder.dir().exists());
+    }
+}
+
+#[test]
+fn an_unfinished_folder_used_a_moment_ago_is_left_alone() {
+    let root = TempDir::new("grace");
+    let (key, mut meta) = sample_meta(CacheCompression::Zstd);
+    meta.created_unix = unix_now();
+    meta.last_used_unix = unix_now();
+    let folder = KeyFolder::create(root.path(), &key, meta).expect("creates");
+    assert_eq!(
+        KeyFolder::open(root.path(), &key).err(),
+        Some(RebuildReason::Incomplete)
+    );
+    assert!(
+        folder.dir().exists(),
+        "another process may be writing this folder"
+    );
 }
 
 #[test]

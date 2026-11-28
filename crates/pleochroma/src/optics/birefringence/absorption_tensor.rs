@@ -71,6 +71,16 @@ impl AbsorptionTensor3 {
         }
     }
 
+    /// This tensor's axis frame with the principal coefficients `alpha`, for building several
+    /// tensors of one frame without rebuilding the axes.
+    #[must_use]
+    pub const fn with_alpha(self, alpha: Vec3) -> Self {
+        Self {
+            alpha,
+            axes: self.axes,
+        }
+    }
+
     /// Evaluates the quadratic form `alpha = e_hat . A . e_hat` for a unit electric-
     /// field polarization direction `e_hat`. Since `A` is diagonal in `axes`, this is
     /// just the alpha-weighted sum of `e_hat`'s squared components along each

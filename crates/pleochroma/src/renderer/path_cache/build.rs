@@ -1,17 +1,22 @@
 //! The deterministic branch tree of one camera ray, and its conversion to exit records.
 //!
 //! A tree is traced for one hero wavelength of the comb: the geometry follows the hero, and the
-//! Stokes vector of all eight comb channels rides along, exactly as in the path tracer's own
-//! bounce loop. Each node also sums the optical-depth coefficients of its interior segments; a
-//! leaf's record stores them and the comb weights with the absorption divided out (`record` says
-//! why). The cache needs three kinds of tree per position:
+//! Stokes vector of all eight comb channels rides along, as in the path tracer's own bounce loop.
+//! Each node also sums the optical-depth coefficients of its interior segments. Where the
+//! material's absorption is carried as such coefficients ([`carries_depth`]) the Stokes
+//! vectors are absorption-free and a node's absorbed intensity per channel is the Stokes
+//! intensity times `exp(-tau)`; the absorbed intensity decides the pruning and the residual, the
+//! absorption-free intensity is what a leaf's record stores (`record` says why). The cache needs
+//! three kinds of tree per position:
 //!
 //! - the **reference** tree at 560 nm, whose leaves become merged records (one direction, eight
 //!   weights);
 //! - the **neighbour** trees at 510 and 610 nm, whose matching leaves give the dispersion
-//!   derivative of the direction;
+//!   derivative of the direction and the wavelength trend of the weights (`trended_weights`);
 //! - **per-bin** trees, one per comb wavelength, for the branches whose facet sequence is not the
-//!   same at all three (these become `PER_BIN` records, one wavelength each).
+//!   same at all three (these become `PER_BIN` records, one wavelength each). They prune like the
+//!   reference tree, by the heaviest channel, so every bin of a branch that survives in any bin
+//!   has its record and the cover test finds the branch whatever bin its hero falls in.
 //!
 //! Two leaves are the same branch when their signatures agree: the hash of the ordered facet ids,
 //! event kinds and eigenmode labels. A branch is merged only if every ancestor and the leaf itself
@@ -23,11 +28,14 @@
 use glam::{Vec2, Vec3};
 
 use super::{
-    bounce::{Child, EventKind, PathState, expand, prepare_bounce_input, segment_principal_depths},
+    bounce::{
+        Child, EventKind, PathState, carries_depth, expand, prepare_bounce_input,
+        segment_principal_depths,
+    },
     record::{
-        BIN_SHIFT, BOUNCE_SHIFT, COMB_LEN, COMB_NM, DEPTH_LEN, ExitRecord, FLAG_DIRECT,
-        FLAG_EXTRAORDINARY, FLAG_GLARE, FLAG_PER_BIN, FLAG_TIR_DOMINATED, REFERENCE_SLOT,
-        oct_encode,
+        BIN_SHIFT, BOUNCE_SHIFT, COMB_LEN, COMB_NM, DEPTH_LEN, DispersionShift, ExitRecord,
+        FLAG_DIRECT, FLAG_EXTRAORDINARY, FLAG_GLARE, FLAG_PER_BIN, FLAG_TIR_DOMINATED,
+        REFERENCE_SLOT, oct_encode,
     },
     signature::{BRANCH_SIG_SEED, branch_step, fold_sig},
 };
@@ -61,6 +69,18 @@ pub const NEAR_CUTOFF_FACTOR: f32 = 4.0;
 
 /// Largest octahedral step between the neighbour directions that still counts as smooth.
 const MAX_OCT_STEP: f32 = 0.25;
+
+/// Smallest factor the wavelength trend may apply to a merged record's weight.
+///
+/// The trend is a small correction; a factor below this bound means the linear model does not
+/// describe the branch.
+const MIN_WEIGHT_TREND: f32 = 0.5;
+
+/// Largest factor the wavelength trend may apply to a merged record's weight.
+///
+/// The trend is a small correction; a factor above this bound means the linear model does not
+/// describe the branch.
+const MAX_WEIGHT_TREND: f32 = 2.0;
 
 /// Hard cap on the nodes of one tree; the rest of the energy goes to the residual.
 pub const MAX_NODES_PER_TREE: usize = 4096;
@@ -129,29 +149,48 @@ fn absorbs(material: &GemMaterial) -> bool {
 }
 
 /// `depth . alphas`, the operation order of `ExitRecord::optical_depth`.
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "plain operations, as in the record's own evaluation"
+)]
 fn optical_depth(depth: &[f32; DEPTH_LEN], alphas: &[f32; DEPTH_LEN]) -> f32 {
-    depth[0].mul_add(alphas[0], depth[1].mul_add(alphas[1], depth[2] * alphas[2]))
+    depth[0] * alphas[0] + (depth[1] * alphas[1] + depth[2] * alphas[2])
 }
 
-/// `true` when no coefficient is above zero.
-fn is_clear(depth: &[f32; DEPTH_LEN]) -> bool {
-    depth.iter().all(|&d| d <= 0.0)
-}
-
-/// The absorption-free weight of an absorbed `weight` whose branch has optical depth `tau`.
+/// The weights of a merged record with the wavelength trend the neighbour trees show.
 ///
-/// Zero for a weight that is not positive, and for a product that left the `f32` range (a channel
-/// absorbed to nothing carries no information about its smooth weight; it shades as nothing).
-fn smooth_weight(weight: f32, tau: f32) -> f32 {
-    if weight.is_nan() || weight <= 0.0 {
-        return 0.0;
+/// `reference` is the reference leaf's weights. `own_lower` is the lower neighbour leaf's weight
+/// for its own wavelength (`LOWER_SLOT`) and `own_upper` the upper neighbour leaf's weight for its
+/// own wavelength (`UPPER_SLOT`). A tree traced at another wavelength meets the facets at slightly
+/// different angles, so it gives its own wavelength a weight that differs from the reference
+/// tree's by a factor that is linear in the index shift. The ratios of the own weights to the
+/// reference weights at the two neighbour slots differ by the slope of that line (the two shifts
+/// differ by one), and each weight is scaled by `1 + slope * shift`, limited to
+/// [`MIN_WEIGHT_TREND`] .. [`MAX_WEIGHT_TREND`]. The weight at the reference slot is unchanged.
+///
+/// `reference` comes back unchanged when a reference weight at a neighbour slot is not a positive
+/// finite number or a ratio is not finite.
+pub(super) fn trended_weights(
+    reference: &[f32; COMB_LEN],
+    (own_lower, own_upper): (f32, f32),
+    shifts: &[f32; COMB_LEN],
+) -> [f32; COMB_LEN] {
+    let reference_lower = reference[LOWER_SLOT];
+    let reference_upper = reference[UPPER_SLOT];
+    let usable = |weight: f32| weight.is_finite() && weight > 0.0;
+    if !usable(reference_lower) || !usable(reference_upper) {
+        return *reference;
     }
-    let smooth = weight * tau.exp();
-    if smooth.is_finite() {
-        smooth.min(1.0)
-    } else {
-        0.0
+    let slope = own_upper / reference_upper - own_lower / reference_lower;
+    if !slope.is_finite() {
+        return *reference;
     }
+    std::array::from_fn(|k| {
+        let factor = shifts[k]
+            .mul_add(slope, 1.0)
+            .clamp(MIN_WEIGHT_TREND, MAX_WEIGHT_TREND);
+        reference[k] * factor
+    })
 }
 
 /// The path tracer's material context and wavelength cache for one hero wavelength of the comb.
@@ -165,9 +204,9 @@ pub struct HeroContext<'a> {
 /// How a tree decides a branch is too light to follow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PruneBy {
-    /// The largest channel intensity (merged records).
+    /// The largest absorbed channel intensity (merged and per-bin records).
     MaxChannel,
-    /// The intensity of one channel (per-bin records).
+    /// The absorbed intensity of one channel.
     Hero(usize),
 }
 
@@ -213,6 +252,10 @@ pub struct Leaf {
     pub dir: Vec3,
     /// Stokes intensity of every comb channel, absorption included.
     pub weight: [f32; COMB_LEN],
+    /// Stokes intensity of every comb channel without the absorption the optical-depth
+    /// coefficients describe: what a record stores. Equal to `weight` where nothing is carried as
+    /// optical depth.
+    pub smooth: [f32; COMB_LEN],
     /// The branch's optical-depth coefficients (`bounce::segment_principal_depths`, summed).
     pub depth: [f32; DEPTH_LEN],
     /// Record flags (without the bin).
@@ -317,6 +360,11 @@ struct Expanded {
 }
 
 /// Everything a tree trace reads.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "four independent per-material switches read in the trace loop; an enum per switch \
+              would only rename them"
+)]
 pub struct TraceKit<'s, 'a> {
     planes: &'s [GpuFacetPlane],
     plane_soa: &'s PlanesSoA32,
@@ -326,7 +374,11 @@ pub struct TraceKit<'s, 'a> {
     dispersive: bool,
     all_per_bin: bool,
     absorbing: bool,
+    /// The nodes' Stokes vectors are absorption-free and the absorption is `optical`'s.
+    depth_absorption: bool,
     comb_alphas: [[f32; DEPTH_LEN]; COMB_LEN],
+    /// The dispersion index shift at each comb wavelength (zero at the reference slot).
+    comb_shifts: [f32; COMB_LEN],
 }
 
 impl<'s, 'a> TraceKit<'s, 'a> {
@@ -346,6 +398,9 @@ impl<'s, 'a> TraceKit<'s, 'a> {
             let (ctx, cache) = prepared.ray_context(COMB_NM, hero);
             HeroContext { ctx, cache }
         });
+        let absorbing = absorbs(prepared.material);
+        let depth_absorption = absorbing && carries_depth(&heroes[0]);
+        let shift = DispersionShift::new(prepared.material);
         Self {
             planes,
             plane_soa,
@@ -354,9 +409,28 @@ impl<'s, 'a> TraceKit<'s, 'a> {
             cutoff,
             dispersive: is_dispersive(prepared.material),
             all_per_bin: dispersion_b_minus_g(prepared.material) > dispersion_gate,
-            absorbing: absorbs(prepared.material),
+            absorbing,
+            depth_absorption,
             comb_alphas: principal_alphas(prepared.material, &COMB_NM),
+            comb_shifts: COMB_NM.map(|lambda| shift.at(lambda)),
         }
+    }
+
+    /// The absorbed intensity of every comb channel of `stokes`, a branch with the optical-depth
+    /// coefficients `optical`.
+    fn absorbed(
+        &self,
+        stokes: &[StokesVector; COMB_LEN],
+        optical: &[f32; DEPTH_LEN],
+    ) -> [f32; COMB_LEN] {
+        std::array::from_fn(|k| {
+            let free = stokes[k].intensity();
+            if self.depth_absorption {
+                free * (-optical_depth(optical, &self.comb_alphas[k])).exp()
+            } else {
+                free
+            }
+        })
     }
 
     /// `true` when every branch gets per-bin records (the material gate).
@@ -377,20 +451,6 @@ impl<'s, 'a> TraceKit<'s, 'a> {
             return smooth;
         }
         std::array::from_fn(|k| smooth[k] * (-record.optical_depth(self.comb_alphas[k])).exp())
-    }
-
-    /// The absorption-free comb weights of `leaf`. A leaf without depth keeps its weights bit for
-    /// bit.
-    fn smooth_weights(&self, leaf: &Leaf) -> [f32; COMB_LEN] {
-        if is_clear(&leaf.depth) {
-            return leaf.weight;
-        }
-        std::array::from_fn(|k| {
-            smooth_weight(
-                leaf.weight[k],
-                optical_depth(&leaf.depth, &self.comb_alphas[k]),
-            )
-        })
     }
 
     /// Traces the branch tree of `primary` for the hero wavelength in comb slot `hero`.
@@ -425,13 +485,22 @@ impl<'s, 'a> TraceKit<'s, 'a> {
         let mut stack = vec![root];
         while let Some(node) = stack.pop() {
             if node.depth >= self.max_bounces {
-                tree.truncated += mean_of(&node.state.stokes.map(|s| s.intensity()));
+                tree.truncated += mean_of(&self.absorbed(&node.state.stokes, &node.optical));
                 continue;
             }
             let hit = intersect_stone_soa_side(node.ray, self.plane_soa, self.planes.len(), &[]);
             let Some((hit, entering)) = hit else {
-                if !node.state.inside {
-                    tree.leaves.push(leaf_of(&node));
+                let weight = self.absorbed(&node.state.stokes, &node.optical);
+                if node.state.inside {
+                    // A ray that leaks out of the stone without a facet: the tracer lets it
+                    // collect the environment, so its energy is part of the residual.
+                    tree.pruned.push(Pruned {
+                        parent: node.id,
+                        mean: mean_of(&weight),
+                        hero: weight[hero],
+                    });
+                } else {
+                    tree.leaves.push(leaf_of(&node, weight));
                 }
                 continue;
             };
@@ -445,7 +514,7 @@ impl<'s, 'a> TraceKit<'s, 'a> {
             let optical: [f32; DEPTH_LEN] = std::array::from_fn(|p| node.optical[p] + segment[p]);
             for child in children {
                 let next = successor(&node, &child, facet, (hit_point, plane_normal), optical);
-                let weights = next.state.stokes.map(|s| s.intensity());
+                let weights = self.absorbed(&next.state.stokes, &next.optical);
                 let heaviest = weights.iter().fold(0.0_f32, |a, &w| a.max(w));
                 let hero_weight = weights[hero];
                 let judged = match prune {
@@ -525,12 +594,11 @@ impl<'s, 'a> TraceKit<'s, 'a> {
         let mut residual = merge.residual;
         if merge.bins_needed {
             for hero in 0..COMB_LEN {
-                let tree = self.trace(primary, hero, PruneBy::Hero(hero));
+                let tree = self.trace(primary, hero, PruneBy::MaxChannel);
                 residual += per_bin_records(
                     &tree,
                     hero,
                     (&merge.ok_leaf_sigs, &merge.ok_node_sigs),
-                    &self.comb_alphas[hero],
                     &mut records,
                 );
             }
@@ -548,17 +616,11 @@ impl<'s, 'a> TraceKit<'s, 'a> {
         let mut residual = 0.0;
         let mut signature = 0;
         for hero in 0..COMB_LEN {
-            let tree = self.trace(primary, hero, PruneBy::Hero(hero));
+            let tree = self.trace(primary, hero, PruneBy::MaxChannel);
             if hero == REFERENCE_SLOT {
                 signature = tree.dominant_signature();
             }
-            residual += per_bin_records(
-                &tree,
-                hero,
-                (&[], &[]),
-                &self.comb_alphas[hero],
-                &mut records,
-            );
+            residual += per_bin_records(&tree, hero, (&[], &[]), &mut records);
         }
         PositionOutput {
             records,
@@ -588,29 +650,32 @@ impl<'s, 'a> TraceKit<'s, 'a> {
         for leaf in &reference.leaves {
             let mut ok = node_ok[leaf.node as usize];
             let mut ddir = Vec2::ZERO;
+            let mut weights = leaf.smooth;
             if ok && let Some((lo, hi)) = neighbours {
                 match (lo.find_leaf(leaf.sig), hi.find_leaf(leaf.sig)) {
                     (Some(a), Some(b)) => {
                         let step = oct_encode(b.dir) - oct_encode(a.dir);
-                        if step.abs().max_element() > MAX_OCT_STEP {
+                        if crosses_oct_seam(a.dir, b.dir) || step.abs().max_element() > MAX_OCT_STEP
+                        {
                             ok = false;
                         } else {
                             ddir = step;
+                            weights = trended_weights(
+                                &leaf.smooth,
+                                (a.smooth[LOWER_SLOT], b.smooth[UPPER_SLOT]),
+                                &self.comb_shifts,
+                            );
                         }
                     }
                     _ => ok = reference.nodes[leaf.node as usize].weight < near,
                 }
             }
             if ok {
+                // The weights are the reference tree's, with the wavelength trend of the
+                // neighbour trees where both neighbour leaves exist.
                 records.push(
-                    ExitRecord::new(
-                        leaf.dir,
-                        ddir,
-                        self.smooth_weights(leaf),
-                        leaf.flags,
-                        fold_sig(leaf.branch),
-                    )
-                    .with_depth(leaf.depth),
+                    ExitRecord::new(leaf.dir, ddir, weights, leaf.flags, fold_sig(leaf.branch))
+                        .with_depth(leaf.depth),
                 );
                 ok_leaf_sigs.push(leaf.sig);
             } else {
@@ -654,27 +719,17 @@ struct Merge {
 /// Appends the per-bin records of `tree` (hero `bin`) that the merged records do not cover, and
 /// returns the share of the bin's dropped weight the merged residual does not count.
 ///
-/// `bin_alphas` are the principal absorption coefficients at the bin's comb wavelength: a record's
-/// weight is the leaf's bin weight with its absorption there divided out, and the record carries
-/// the leaf's optical-depth coefficients.
+/// A record's weight is the leaf's absorption-free weight in the bin, and the record carries the
+/// leaf's optical-depth coefficients.
 fn per_bin_records(
     tree: &Tree,
     bin: usize,
     (ok_leaf_sigs, ok_node_sigs): (&[u64], &[u64]),
-    bin_alphas: &[f32; DEPTH_LEN],
     records: &mut Vec<ExitRecord>,
 ) -> f32 {
     for leaf in &tree.leaves {
-        let weight = leaf.weight[bin];
-        if weight <= 0.0 || ok_leaf_sigs.binary_search(&leaf.sig).is_ok() {
-            continue;
-        }
-        let smooth = if is_clear(&leaf.depth) {
-            weight
-        } else {
-            smooth_weight(weight, optical_depth(&leaf.depth, bin_alphas))
-        };
-        if smooth <= 0.0 {
+        let smooth = leaf.smooth[bin];
+        if smooth.is_nan() || smooth <= 0.0 || ok_leaf_sigs.binary_search(&leaf.sig).is_ok() {
             continue;
         }
         let mut only_bin = [0.0; COMB_LEN];
@@ -735,7 +790,18 @@ fn successor(
     }
 }
 
-fn leaf_of(node: &Node) -> Leaf {
+/// `true` when the octahedral positions of two exit directions are not continuous between them.
+///
+/// For `z < 0` the encoding folds, and its position jumps across `x = 0` and `y = 0`: two nearby
+/// directions on either side of such a plane have positions far apart, and their difference is no
+/// slope. A pair that has a direction on the folded half and differs in the sign of `x` or `y`
+/// counts as crossing, so its branch gets per-bin records.
+#[must_use]
+pub fn crosses_oct_seam(a: Vec3, b: Vec3) -> bool {
+    (a.z < 0.0 || b.z < 0.0) && (a.x * b.x < 0.0 || a.y * b.y < 0.0)
+}
+
+fn leaf_of(node: &Node, weight: [f32; COMB_LEN]) -> Leaf {
     let mut flags = 0;
     if node.depth == 0 {
         flags |= FLAG_DIRECT;
@@ -758,7 +824,8 @@ fn leaf_of(node: &Node) -> Leaf {
         sig: node.sig,
         branch: node.branch,
         dir: node.ray.dir.normalize_or_zero(),
-        weight: node.state.stokes.map(|s| s.intensity()),
+        weight,
+        smooth: node.state.stokes.map(|s| s.intensity()),
         depth: node.optical,
         flags,
     }

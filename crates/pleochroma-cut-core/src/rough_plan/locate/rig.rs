@@ -243,12 +243,14 @@ impl Rigid {
 
 /// What is wrong with a rig profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RigError {
     /// The profile has no views.
     NoViews,
     /// A refractive index is not finite or is below 1.
     BadRefractiveIndex,
-    /// This view (0-based) has a zero or non-finite direction, scale or image size.
+    /// This view (0-based) has a zero or non-finite direction, an unusable up vector or
+    /// principal point, or a bad scale or image size.
     BadView(usize),
 }
 
@@ -261,7 +263,7 @@ impl fmt::Display for RigError {
             }
             Self::BadView(i) => write!(
                 f,
-                "view {} has an unusable direction, scale or image size",
+                "view {} has an unusable direction, up vector, principal point, scale or image size",
                 i + 1
             ),
         }
@@ -342,7 +344,9 @@ impl RigProfile {
     /// # Errors
     ///
     /// [`RigError`] for no views, a refractive index that is not finite or below 1, or a view
-    /// with a zero direction, a scale that is not positive, or an empty image.
+    /// with a zero direction, an `up` that is not finite or is parallel to the direction (the
+    /// image roll would be arbitrary), a principal point that is not finite, a scale that is
+    /// not positive, or an empty image.
     pub fn validate(&self) -> Result<(), RigError> {
         if self.views.is_empty() {
             return Err(RigError::NoViews);
@@ -353,8 +357,13 @@ impl RigProfile {
         }
         for (i, view) in self.views.iter().enumerate() {
             let forward = DVec3::from_array(view.forward);
+            let up = DVec3::from_array(view.up);
             let usable = forward.is_finite()
                 && forward.length_squared() > 0.0
+                && up.is_finite()
+                // The part of `up` across the direction must not vanish (see `basis`).
+                && forward.normalize().cross(up).length_squared() > 1e-18
+                && view.principal_point.iter().all(|v| v.is_finite())
                 && view.position_vec().is_finite()
                 && view.projection.scale_px().is_finite()
                 && view.projection.scale_px() > 0.0

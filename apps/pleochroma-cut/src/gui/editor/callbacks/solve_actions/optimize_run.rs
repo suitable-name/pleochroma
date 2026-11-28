@@ -14,6 +14,7 @@ use crate::{
             stall_guard::stall_guard,
             state::EditorState,
         },
+        render::render_hold::{self, HoldReason},
         show_toast,
     },
 };
@@ -66,6 +67,9 @@ pub(in crate::gui::editor) fn setup_optimize_callback(
 ) {
     let state = Rc::clone(state);
     let render_ctx = Arc::clone(render_ctx);
+    // The render hold's other sites (Deep Solve, a cancel, a replaced design) have no context of
+    // their own and use this one.
+    render_hold::install(&render_ctx);
     let ui_weak = ui.as_weak();
     let run_epoch = Arc::new(AtomicU64::new(0));
     ui.global::<EditorModel>().on_optimize(
@@ -239,6 +243,8 @@ fn begin_tier_optimize_run(
     } = prepare_optimize_run(render_ctx, &st, run_epoch);
 
     mark_run_started(ui, &st, defaulted_ri);
+    // The live render waits for the run; every way the run finishes lets go of it again.
+    render_hold::begin(ui, render_ctx, HoldReason::Optimize);
 
     // As in `super::deep_solve_run::begin_deep_solve_run`: the activity comes from
     // `auto_solve::activity()`, and `cancel` goes through `state`, since `handle` does not
@@ -263,6 +269,7 @@ fn begin_tier_optimize_run(
     }
 
     let started = Instant::now();
+    let render_ctx_done = Arc::clone(render_ctx);
     let ui_weak = ui.as_weak();
     let handle = optimize_solve::spawn_optimize_run(
         ui_weak,
@@ -296,6 +303,9 @@ fn begin_tier_optimize_run(
             if run_epoch_done.load(AtomicOrdering::Relaxed) != this_run {
                 return;
             }
+            // Result, error, cancel or a replaced design: the run is over. A superseded run
+            // returned above, so a newer run keeps its hold.
+            render_hold::end(ui, &render_ctx_done, HoldReason::Optimize);
             handle_optimize_outcome(
                 ui,
                 outcome,

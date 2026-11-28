@@ -411,8 +411,7 @@ pub fn plan_summary(payload: &str) -> String {
     let mut base = summary.rough.base.trim().chars();
     let base: String = base
         .next()
-        .map(|first| first.to_uppercase().chain(base).collect())
-        .unwrap_or_default();
+        .map_or_default(|first| first.to_uppercase().chain(base).collect());
     format!(
         "{base} · {} · {count} result{}",
         summary.rough.material.trim(),

@@ -1,6 +1,6 @@
 [package]
 name = "pleochroma-ai"
-version = "0.12.1"
+version = "0.12.2"
 edition = "2024"
 rust-version = "1.95"
 authors = ["Suitable-Name"]
@@ -39,6 +39,8 @@ cudarc = { version = "=0.19.10", optional = true, default-features = false, feat
 
 [dev-dependencies]
 divan = "0.1.21"
+# `Design::concave_fixture` for `benches/env_step.rs`, `tests/ai_env_training_tests.rs` and the lib tests.
+pleochroma-cut-core = { path = "../pleochroma-cut-core", features = ["test-fixtures"] }
 
 [[bench]]
 name = "env_step"

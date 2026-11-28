@@ -1,5 +1,7 @@
-use super::super::{DesignFigures, EvalCase, Optics};
-use super::*;
+use super::{
+    super::{DesignFigures, EvalCase, Optics},
+    *,
+};
 
 fn completed() -> DesignResult {
     DesignResult::Figures(DesignFigures {

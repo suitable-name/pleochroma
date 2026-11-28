@@ -320,6 +320,50 @@ fn no_girdle_diameter_set_reports_no_mm_figures_but_still_reports_yield() {
     assert!((report.volumetric_yield.unwrap() - 0.75).abs() < 1e-9);
 }
 
+/// The scale alone is the report's scale, bit for bit, with and without a girdle diameter and
+/// for a design with concave tiers (whose finished width is the carved mesh's).
+#[test]
+fn the_mm_scale_alone_is_the_reports_mm_scale() {
+    for girdle_diameter_mm in [Some(8.0), None] {
+        let design = box_design(girdle_diameter_mm, MaterialSelection::none());
+        let solved = design.solve().unwrap();
+        assert_eq!(
+            design.mm_per_unit_from_solved(&solved).map(f64::to_bits),
+            design.yield_report(&solved).mm_per_unit.map(f64::to_bits)
+        );
+    }
+    let mut concave = Design::concave_fixture();
+    concave.girdle_diameter_mm = Some(8.0);
+    let solved = concave.solve().unwrap();
+    let alone = concave.mm_per_unit_from_solved(&solved);
+    assert!(alone.is_some());
+    assert_eq!(
+        alone.map(f64::to_bits),
+        concave.yield_report(&solved).mm_per_unit.map(f64::to_bits)
+    );
+}
+
+/// The fit text carries units and counts the rough's faces from 1.
+#[test]
+fn the_fit_text_names_its_unit_and_a_one_based_face() {
+    let fit = PreformFit {
+        design_width: 1.5,
+        design_length: 1.0,
+        design_height: 1.0,
+        preform_width: 1.0,
+        preform_length: 1.0,
+        preform_height: 1.0,
+        outside_halfspace: Some((0, 0.5)),
+    };
+    let text = fit.to_mm(4.0).describe("mm");
+    assert_eq!(
+        text,
+        "design exceeds its stated rough: width 6.0000 mm > rough 4.0000 mm, \
+         a vertex is outside face 1 of the rough by 2.0000 mm"
+    );
+    assert!(fit.to_string().contains("model units"));
+}
+
 /// A stone entirely inside the preform's own half-spaces must
 /// report no violation.
 #[test]

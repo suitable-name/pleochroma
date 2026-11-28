@@ -17,7 +17,10 @@ use std::time::Duration;
 
 /// The generated tray component.
 mod host {
+    // Edition 1.19: its changes (sizing of `if`/`for` children, state-only properties keeping
+    // their default, nested binding loops reported) cannot reach this layout-free tray menu.
     slint::slint! {
+        #[edition = "1.19"]
         export component TrayHost inherits SystemTrayIcon {
             in property <string> status-text: "Stopped";
             in property <bool> can-pair: false;

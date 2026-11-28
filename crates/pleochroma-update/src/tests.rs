@@ -69,15 +69,129 @@ fn the_release_json_is_read_and_checked() {
         parse_release(&json("nightly", &url, false, false)),
         Err(CheckError::BadResponse(_))
     ));
-    // The link is opened in a browser, so it must point at this repository's releases.
-    assert!(matches!(
-        parse_release(&json("v0.7.3", "https://example.com/x", false, false)),
-        Err(CheckError::BadResponse(_))
+    // The link is opened in a browser: it is built from the tag, whatever the answer says.
+    let hostile = parse_release(&json(
+        "v0.7.3",
+        "https://example.com/\\u001b[2J",
+        false,
+        false,
     ));
+    assert_eq!(hostile.unwrap(), release("0.7.3"));
+    // The tag is trimmed once, for the record and for the link.
+    let padded = parse_release(&json(" v0.7.3 ", &url, false, false)).unwrap();
+    assert_eq!(padded, release("0.7.3"));
     assert!(matches!(
         parse_release("not json"),
         Err(CheckError::BadResponse(_))
     ));
+}
+
+#[test]
+fn build_metadata_is_ignored_when_versions_are_compared() {
+    let with_build = Release {
+        version: v("0.10.1+hotfix"),
+        tag: "v0.10.1+hotfix".to_owned(),
+        url: String::new(),
+    };
+    assert_eq!(newer(&v("0.10.1"), with_build.clone()), None);
+    assert!(newer(&v("0.10.0"), with_build.clone()).is_some());
+    assert_eq!(newer(&v("0.10.1+other"), release("0.10.1")), None);
+    let prefs = UpdatePreferences {
+        enabled: Some(true),
+        skipped_version: Some("0.10.1".to_owned()),
+        ..UpdatePreferences::default()
+    };
+    assert!(!prefs.should_notify(&with_build));
+}
+
+#[test]
+fn an_unparseable_own_version_has_its_own_error() {
+    assert_eq!(
+        check("app", "not-a-version", CLI_TIMEOUT),
+        Err(CheckError::OwnVersion("not-a-version".to_owned()))
+    );
+}
+
+#[test]
+fn only_a_real_rate_limit_is_reported_as_one() {
+    assert_eq!(classify_status(404, None, false), CheckError::NoRelease);
+    assert_eq!(classify_status(429, None, false), CheckError::RateLimited);
+    assert_eq!(
+        classify_status(403, Some("0"), false),
+        CheckError::RateLimited
+    );
+    assert_eq!(classify_status(403, None, true), CheckError::RateLimited);
+    assert!(matches!(
+        classify_status(403, Some("57"), false),
+        CheckError::BadResponse(_)
+    ));
+    assert!(matches!(
+        classify_status(403, None, false),
+        CheckError::BadResponse(_)
+    ));
+    assert!(matches!(
+        classify_status(500, None, false),
+        CheckError::BadResponse(_)
+    ));
+}
+
+#[test]
+fn a_command_line_tool_prints_from_the_cache_and_asks_once_a_day() {
+    let now = 1_800_000_000;
+    let mut state = CliCheckState::default();
+    assert!(state.is_due(now), "never asked");
+    assert_eq!(state.cached_release(&v("0.7.2")), None);
+
+    state.last_check_unix = now - 60;
+    state.last_seen_tag = Some("v0.7.3".to_owned());
+    assert!(!state.is_due(now), "asked a minute ago");
+    assert_eq!(state.cached_release(&v("0.7.2")), Some(release("0.7.3")));
+    assert_eq!(state.cached_release(&v("0.7.3")), None);
+    state.last_check_unix = now - CHECK_INTERVAL_SECS;
+    assert!(state.is_due(now));
+    state.last_check_unix = now + 3600;
+    assert!(state.is_due(now), "a clock set back counts as due");
+
+    // A tampered tag gives no notice.
+    state.last_seen_tag = Some("v9.9.9\u{1b}[2J".to_owned());
+    assert_eq!(state.cached_release(&v("0.7.2")), None);
+}
+
+#[test]
+fn the_state_file_round_trips_and_a_missing_one_is_empty() {
+    let dir = std::env::temp_dir().join(format!("pleochroma-update-test-{}", std::process::id()));
+    let path = dir.join("update-check.json");
+    assert_eq!(CliCheckState::load(&path), CliCheckState::default());
+    let state = CliCheckState {
+        last_check_unix: 1_800_000_000,
+        last_seen_tag: Some("v0.7.3".to_owned()),
+    };
+    state.save(&path);
+    assert_eq!(CliCheckState::load(&path), state);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_fresh_state_file_makes_the_cli_check_answer_from_the_cache_without_a_request() {
+    let dir = std::env::temp_dir().join(format!("pleochroma-update-cache-{}", std::process::id()));
+    let path = dir.join("update-check.json");
+    CliCheckState {
+        last_check_unix: now_unix(),
+        last_seen_tag: Some("v0.7.3".to_owned()),
+    }
+    .save(&path);
+    let check = start_cli_check("pleochroma-cli", "0.7.2", Some(&path));
+    assert!(check.receiver.is_none(), "not due: no request is started");
+    assert_eq!(
+        check.finish(),
+        Some(format!(
+            "Pleochroma 0.7.3 is available (this is 0.7.2): {RELEASE_PAGE_PREFIX}tag/v0.7.3"
+        ))
+    );
+    let up_to_date = start_cli_check("pleochroma-cli", "0.7.3", Some(&path));
+    assert_eq!(up_to_date.finish(), None);
+    assert_eq!(start_cli_check("x", "0.7.2", None).finish(), None);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

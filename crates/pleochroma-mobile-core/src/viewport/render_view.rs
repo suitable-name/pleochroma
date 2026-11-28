@@ -306,18 +306,23 @@ impl RenderDriver {
         }
     }
 
+    /// The live render is not wanted: stops a running trace and forgets the run.
+    fn stop_unwanted(&mut self, state: &mut AppState) -> Maintain {
+        state.viewport.render_live.reset();
+        self.picture_shown = false;
+        if self.active {
+            state.render.stop();
+            self.active = false;
+            self.running = None;
+            self.last_probe = None;
+            return Maintain::Stopped;
+        }
+        Maintain::Idle
+    }
+
     fn step(&mut self, state: &mut AppState, now: Duration, touching: bool) -> Maintain {
         if !wants(state) {
-            state.viewport.render_live.reset();
-            self.picture_shown = false;
-            if self.active {
-                state.render.stop();
-                self.active = false;
-                self.running = None;
-                self.last_probe = None;
-                return Maintain::Stopped;
-            }
-            return Maintain::Idle;
+            return self.stop_unwanted(state);
         }
         // A drag in progress (camera or light) never builds a scene or starts an epoch.
         state.viewport.render_live.stamp(now);

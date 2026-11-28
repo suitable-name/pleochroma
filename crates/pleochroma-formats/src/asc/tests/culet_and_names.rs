@@ -54,15 +54,120 @@ fn positive_zero_after_a_pavilion_tier_is_the_table() {
     assert_eq!(table.mast, 0.576_558_27);
 }
 
-/// A negative distance on a nonzero angle is undocumented: kept as written, with
-/// a warning.
+/// A negative distance on a nonzero angle is undocumented: its magnitude is stored,
+/// with a warning.
 #[test]
-fn negative_mast_on_a_nonzero_angle_warns() {
+fn negative_mast_on_a_nonzero_angle_is_stored_as_its_magnitude_and_warns() {
     let schedule = parse_with("a -41 -0.6 0\n");
     assert_eq!(schedule.tiers[0].angle_deg, -41.0);
-    assert_eq!(schedule.tiers[0].mast, -0.6);
+    assert_eq!(schedule.tiers[0].mast, 0.6);
     assert_eq!(schedule.warnings.len(), 1);
     assert!(schedule.warnings[0].contains("negative mast"));
+}
+
+/// A tier built by hand as a table with a negative mast is written with the mast's
+/// magnitude: `a 0 -0.5` would read back as a culet.
+#[test]
+fn a_table_with_a_negative_mast_is_not_written_as_a_culet() {
+    let schedule = AscSchedule {
+        gemcad_version: "5.0".to_string(),
+        gear_teeth: 96,
+        symmetry_order: 1,
+        refractive_index: 1.54,
+        tiers: vec![AscTier {
+            angle_deg: 0.0,
+            mast: -0.5,
+            indices: vec![96.0],
+            ..AscTier::default()
+        }],
+        ..AscSchedule::default()
+    };
+    assert_eq!(
+        written_tier_lines(&schedule),
+        vec!["a 0 0.5 96".to_string()]
+    );
+    let reparsed = parse_asc(&to_asc_string(&schedule).expect("must write")).expect("reparse");
+    assert!(!reparsed.tiers[0].is_culet());
+}
+
+/// A tier renamed through `name` alone is written under the new name, not under the
+/// names `index_names` still holds.
+#[test]
+fn a_renamed_tier_is_written_under_its_new_name() {
+    let mut schedule = parse_with("a -41 0.6 3 n P1 9 15\n");
+    schedule.tiers[0].name = "Pavilion".to_string();
+    assert_eq!(
+        written_tier_lines(&schedule),
+        vec!["a -41 0.6 3 n Pavilion 9 15".to_string()]
+    );
+}
+
+/// A name-less tier's automatic label skips a label another tier really carries.
+#[test]
+fn an_automatic_label_never_repeats_a_real_name() {
+    let mut schedule = parse_with("a 41 0.5 3 n x\na 30 0.6 3 n C1\n");
+    schedule.tiers[0].name = String::new();
+    schedule.tiers[0].index_names = vec![(0, " ".to_string())];
+    let lines = written_tier_lines(&schedule);
+    assert_eq!(lines[0], "a 41 0.5 3 n C2");
+    assert_eq!(lines[1], "a 30 0.6 3 n C1");
+}
+
+/// A whitespace-only note is not written as an empty `G` field.
+#[test]
+fn a_whitespace_only_note_is_not_written() {
+    let mut schedule = parse_with("a 41 0.5 3\n");
+    schedule.tiers[0].notes = "   ".to_string();
+    assert_eq!(
+        written_tier_lines(&schedule),
+        vec!["a 41 0.5 3".to_string()]
+    );
+}
+
+/// A duplicate `y` or `I` line warns like a duplicate `g` line, and the last one wins.
+#[test]
+fn a_duplicate_symmetry_or_refractive_index_line_warns() {
+    let schedule =
+        parse_asc("GemCad 5.0\ng 96 0\ny 1 n\ny 4 y\nI 1.54\nI 1.76\na 41 0.5 0\n").expect("parse");
+    assert_eq!(schedule.symmetry_order, 4);
+    assert_eq!(schedule.refractive_index, 1.76);
+    assert_eq!(schedule.warnings.len(), 2, "{:?}", schedule.warnings);
+}
+
+/// The banner keyword is read in any letter case.
+#[test]
+fn the_banner_keyword_is_case_insensitive() {
+    let schedule = parse_asc("GEMCAD 5.0\ng 96 0\ny 1 n\nI 1.54\na 41 0.5 0\n").expect("parse");
+    assert_eq!(schedule.gemcad_version, "5.0");
+    assert!(schedule.warnings.is_empty(), "{:?}", schedule.warnings);
+}
+
+/// A name that is a record keyword, wrapped onto the line after its `n` marker, is
+/// still the name.
+#[test]
+fn a_keyword_named_facet_wrapped_after_its_marker_is_the_name() {
+    let schedule = parse_with("a 41 0.5 3 n\ng\n9 15\n");
+    assert_eq!(schedule.tiers[0].name, "g");
+    assert_eq!(schedule.tiers[0].indices, vec![3.0, 9.0, 15.0]);
+}
+
+/// A trailing note that starts with `Infinity` or `NaN` is free text, not a
+/// continuation line of the last tier.
+#[test]
+fn trailing_text_starting_with_inf_or_nan_is_a_warning_not_an_error() {
+    for text in ["Infinity cut, 1999", "Nan Smith design", "inf"] {
+        let schedule = parse_asc(&format!("{HDR}a 41 0.5 3\n{text}\n")).expect("must parse");
+        assert_eq!(schedule.tiers[0].indices, vec![3.0], "{text}");
+        assert_eq!(schedule.warnings.len(), 1, "{text}");
+        assert!(schedule.warnings[0].contains("free text"), "{text}");
+    }
+}
+
+/// A continuation line that starts with a Unicode minus is a continuation.
+#[test]
+fn a_continuation_starting_with_a_unicode_minus_is_read() {
+    let schedule = parse_with("a 41 0.5 3\n\u{2212}2 5\n");
+    assert_eq!(schedule.tiers[0].indices, vec![3.0, -2.0, 5.0]);
 }
 
 /// Real corpus lines survive parse -> write unchanged apart from the writer's

@@ -26,8 +26,9 @@ use std::{num::ParseFloatError, str::SplitWhitespace};
 ///   to `NaN` or an infinity (see [`AscParseError::NonFiniteValue`]) -- these values
 ///   feed the meet solver and stone measurement directly, where a non-finite value
 ///   would otherwise poison a result silently instead of failing loudly;
-/// - the symmetry order is exactly zero, or the refractive index is not greater than
-///   `1.0` (see [`AscParseError::SymmetryOrderZero`] and
+/// - the symmetry order is exactly zero or larger than [`AscParseError::MAX_GEAR_TEETH`],
+///   or the refractive index is not greater than `1.0` (see
+///   [`AscParseError::SymmetryOrderZero`], [`AscParseError::SymmetryOrderTooLarge`] and
 ///   [`AscParseError::RefractiveIndexOutOfRange`]);
 /// - the gear tooth count is zero or larger than [`AscParseError::MAX_GEAR_TEETH`] in
 ///   magnitude (see [`AscParseError::GearTeethZero`]/[`AscParseError::GearTeethTooLarge`]);
@@ -35,13 +36,19 @@ use std::{num::ParseFloatError, str::SplitWhitespace};
 ///
 /// Everything else is handled leniently, and each such case is recorded in
 /// [`AscSchedule::warnings`] rather than rejected or silently folded into tier data:
-/// a duplicate `g` line (last value wins), free text after the last facet tier, a stray
-/// token inside an `a` record that is neither a number nor a name/notes marker, and an
+/// a duplicate `g`, `y` or `I` line (last value wins), free text after the last facet
+/// tier, a stray token inside an `a` record that is neither a number nor a name/notes
+/// marker, a negative mast on a nonzero-angle tier (its magnitude is stored), and an
 /// unrecognized line outside any tier (skipped). A facet name with no indices becomes a
 /// single azimuth-0 tier, as table and culet rows are commonly written. A `g` line
 /// missing its leading keyword (a bare `"96 0.0"`) is read as the gear line (before the
 /// first tier, if none is known yet), and a
 /// `g`/`y`/`I` keyword glued to its value (`g96 0.0`, `y8y`, `I1.54`) is split apart.
+///
+/// A record wrapped right after its `n` marker puts the facet name on the next line. A name that
+/// is a lone record keyword (`g`, `y`, `I`, `H`, `F` or `a` on a line of its own) is read as the
+/// name. A name that is a keyword followed by more tokens (`g 84 76`) cannot be told from a real
+/// record of that keyword and is read as one.
 ///
 /// A leading UTF-8 byte-order mark is ignored, and the line terminator (`\n` or
 /// `\r\n`) is recorded in [`AscSchedule::line_ending`]. This takes text; for raw
@@ -88,7 +95,7 @@ pub fn parse_asc_with_gear_line(
 }
 
 /// Everything [`parse_asc`] accumulates while it walks the lines of a file.
-struct ParseState {
+struct ParseState<'a> {
     /// The schedule being built.
     schedule: AscSchedule,
     /// The `g` record's tooth count, once seen.
@@ -104,10 +111,10 @@ struct ParseState {
     /// Tokens accumulated for the 'a' record currently being assembled (possibly
     /// across several continuation lines), plus the physical line number it started
     /// on (for error messages).
-    pending: Option<(usize, Vec<String>)>,
+    pending: Option<(usize, Vec<&'a str>)>,
 }
 
-impl ParseState {
+impl<'a> ParseState<'a> {
     /// Turns the open `a` record, if any, into a tier.
     fn flush_pending(&mut self) -> Result<(), AscParseError> {
         finalize_pending(
@@ -118,9 +125,17 @@ impl ParseState {
     }
 
     /// Handles one physical line (`line_no` is 1-based).
-    fn parse_line(&mut self, line_no: usize, raw_line: &str) -> Result<(), AscParseError> {
+    fn parse_line(&mut self, line_no: usize, raw_line: &'a str) -> Result<(), AscParseError> {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            return Ok(());
+        }
+        // A lone record keyword right after an `n` marker is the facet name written on
+        // the next line of a wrapped record, not a record of its own.
+        if matches!(line, "g" | "y" | "I" | "H" | "F" | "a") && self.pending_awaits_name() {
+            if let Some((_, buf)) = self.pending.as_mut() {
+                buf.push(line);
+            }
             return Ok(());
         }
         let split_line = split_glued_keyword(line);
@@ -129,6 +144,9 @@ impl ParseState {
                 "line {line_no}: keyword glued to its value, read as {split:?}"
             ));
         }
+        // Only a `g`, `y` or `I` line is ever glued, so every other line is read from the
+        // text itself and its tokens can be borrowed from the input.
+        let trimmed = line;
         let line = split_line.as_deref().unwrap_or(line);
 
         let mut tokens = line.split_whitespace();
@@ -137,7 +155,7 @@ impl ParseState {
         };
 
         match first {
-            "GemCad" | "GemCAD" | "Gemcad" => {
+            banner if banner.eq_ignore_ascii_case("gemcad") => {
                 self.flush_pending()?;
                 self.schedule.gemcad_version = tokens.collect::<Vec<_>>().join(" ");
             }
@@ -164,11 +182,33 @@ impl ParseState {
             "a" => {
                 self.flush_pending()?;
                 self.seen_any_tier = true;
-                self.pending = Some((line_no, tokens.map(str::to_string).collect()));
+                self.pending = Some((line_no, trimmed.split_whitespace().skip(1).collect()));
             }
-            _ => self.read_other_line(line_no, line),
+            _ => self.read_other_line(line_no, trimmed),
         }
         Ok(())
+    }
+
+    /// Whether the open `a` record ends in an `n` marker that is still waiting for its
+    /// facet name.
+    fn pending_awaits_name(&self) -> bool {
+        let Some((_, buf)) = &self.pending else {
+            return false;
+        };
+        let (mut in_notes, mut expect_name) = (false, false);
+        for &tok in buf.iter().skip(2) {
+            if in_notes {
+                continue;
+            }
+            if expect_name {
+                expect_name = false;
+            } else if tok == "n" {
+                expect_name = true;
+            } else if tok == "G" {
+                in_notes = true;
+            }
+        }
+        expect_name
     }
 
     /// The `g` record: gear tooth count and reference angle.
@@ -242,6 +282,17 @@ impl ParseState {
         if order_u32 == 0 {
             return Err(AscParseError::SymmetryOrderZero { line: line_no });
         }
+        if order_u32 > AscParseError::MAX_GEAR_TEETH {
+            return Err(AscParseError::SymmetryOrderTooLarge {
+                line: line_no,
+                order: order_u32,
+            });
+        }
+        if self.symmetry_order.is_some() {
+            self.schedule.warnings.push(format!(
+                "line {line_no}: duplicate 'y' (symmetry) line overrides the previous value"
+            ));
+        }
         self.symmetry_order = Some(order_u32);
         self.schedule.mirror = if rest[1].eq_ignore_ascii_case("y") {
             true
@@ -285,23 +336,29 @@ impl ParseState {
                 value: ri,
             });
         }
+        if self.refractive_index.is_some() {
+            self.schedule.warnings.push(format!(
+                "line {line_no}: duplicate 'I' (refractive index) line overrides the previous value"
+            ));
+        }
         self.refractive_index = Some(ri);
         Ok(())
     }
 
     /// A line whose first token is no record keyword: a wrapped continuation of the open
     /// `a` record, a bare gear line, or stray text.
-    fn read_other_line(&mut self, line_no: usize, line: &str) {
+    fn read_other_line(&mut self, line_no: usize, line: &'a str) {
         if let Some((_, buf)) = self.pending.as_mut() {
-            // A continuation starts with a bare index number, an "n" name marker or a
-            // "G" notes marker. Any other line (such as a trailing "Designed 1999 by X"
-            // annotation) is free text and is only warned about, so it cannot add
-            // bogus indices or names.
+            // A continuation starts with a bare, finite index number (read as the tier
+            // tokens are, so `inf`, `nan` and a note such as "Infinity cut, 1999" are
+            // not numbers), an "n" name marker or a "G" notes marker. Any other line
+            // (such as a trailing "Designed 1999 by X" annotation) is free text and is
+            // only warned about, so it cannot add bogus indices or names.
             let first_tok = line.split_whitespace().next();
-            let looks_like_continuation =
-                first_tok.is_some_and(|t| t.parse::<f64>().is_ok() || t == "n" || t == "G");
+            let looks_like_continuation = first_tok
+                .is_some_and(|t| parse_number(t).is_ok_and(f64::is_finite) || t == "n" || t == "G");
             if looks_like_continuation {
-                buf.extend(line.split_whitespace().map(str::to_string));
+                buf.extend(line.split_whitespace());
             } else {
                 self.schedule.warnings.push(format!(
                     "line {line_no}: ignored free text after the last facet tier: {line:?}"
@@ -511,7 +568,7 @@ fn require_integral_u32(
 }
 
 fn finalize_pending(
-    pending: &mut Option<(usize, Vec<String>)>,
+    pending: &mut Option<(usize, Vec<&str>)>,
     tiers: &mut Vec<AscTier>,
     warnings: &mut Vec<String>,
 ) -> Result<(), AscParseError> {
@@ -526,7 +583,7 @@ fn finalize_pending(
 /// `a`, with continuation-line tokens already appended) into an [`AscTier`].
 fn parse_tier(
     line_no: usize,
-    tokens: &[String],
+    tokens: &[&str],
     warnings: &mut Vec<String>,
 ) -> Result<AscTier, AscParseError> {
     if tokens.len() < 2 {
@@ -535,7 +592,7 @@ fn parse_tier(
             field_count: tokens.len(),
         });
     }
-    let (angle_deg, mast) = parse_angle_and_mast(line_no, &tokens[0], &tokens[1], warnings)?;
+    let (angle_deg, mast) = parse_angle_and_mast(line_no, tokens[0], tokens[1], warnings)?;
 
     let mut indices = Vec::new();
     let mut names: Vec<String> = Vec::new();
@@ -547,7 +604,7 @@ fn parse_tier(
     // number is an index.
     let mut expect_name = false;
 
-    for tok in &tokens[2..] {
+    for &tok in &tokens[2..] {
         if in_notes {
             note_tokens.push(tok);
             continue;
@@ -559,12 +616,12 @@ fn parse_tier(
             expect_name = false;
             // GemCAD binds a name to the index written just before it; a name
             // before any index binds to position 0.
-            index_names.push((indices.len().saturating_sub(1), tok.clone()));
-            if names.last().map(String::as_str) != Some(tok.as_str()) {
+            index_names.push((indices.len().saturating_sub(1), tok.to_string()));
+            if names.last().map(String::as_str) != Some(tok) {
                 // Repeated occurrences of the same name (common when a tier's indices
                 // are split across more than one `n <name>` group) are folded
                 // together rather than duplicated.
-                names.push(tok.clone());
+                names.push(tok.to_string());
             }
             continue;
         }
@@ -581,7 +638,7 @@ fn parse_tier(
                 return Err(AscParseError::NonFiniteValue {
                     line: line_no,
                     field: "index",
-                    token: tok.clone(),
+                    token: tok.to_string(),
                     value: v,
                 });
             }
@@ -610,7 +667,7 @@ fn parse_tier(
 /// culet convention (see [`AscTier::angle_deg`]): a zero angle with a negative
 /// distance is `GemCAD`'s documented culet, stored as a sign-negative zero angle
 /// with a positive mast. Every consumer then reads the side from the angle's sign
-/// alone.
+/// alone. A negative mast on any other tier is stored as its magnitude, with a warning.
 fn parse_angle_and_mast(
     line_no: usize,
     angle_token: &str,
@@ -646,11 +703,12 @@ fn parse_angle_and_mast(
             // The culet: "positive unless the facet is a culet (0° pavilion) facet".
             return Ok((-0.0, -mast));
         }
-        // Outside the documented conventions: the magnitude is used on the angle's side.
+        // Outside the documented conventions: the magnitude is stored on the angle's side.
         warnings.push(format!(
             "line {line_no}: negative mast {mast} on a nonzero-angle tier ({angle_deg} deg); \
              its magnitude is used"
         ));
+        return Ok((angle_deg, -mast));
     }
     Ok((angle_deg, mast))
 }

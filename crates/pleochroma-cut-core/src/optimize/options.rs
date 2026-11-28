@@ -16,10 +16,11 @@
 //! when it carries provenance.
 
 use super::{
+    look::{LookGuard, LookReport, RowSearch},
     objective::{ObjectiveComponents, ToneGoal},
     search::{AngleChange, OptimizeOutcome},
 };
-use crate::design::Design;
+use crate::{design::Design, meet_preservation::PreservationPolicy};
 use glam::DVec3;
 use pleochroma::{
     color::metrics::FaceUpTone, geometry::meet_solver::MeetConstraint,
@@ -30,8 +31,14 @@ use std::collections::{BTreeMap, BTreeSet};
 /// How many distinct `Fast`-good states a run keeps beyond the candidates it was asked
 /// for, as fallbacks for the full-fidelity gate (see [`OptimizeOptions::pool_capacity`]).
 /// Six is the most full-fidelity scorings (about 1.3 s each on a small design) a run
-/// whose every state fails the gate spends before it reports no change.
+/// whose every state fails the gate spends on its fallbacks. Such a run then takes the
+/// state nearest to passing back toward the start, at most three more scorings, before it
+/// reports no change.
 pub const FULL_GATE_RESERVE: usize = 6;
+
+/// The most ranked alternatives a run keeps, whatever [`OptimizeOptions::keep_candidates`]
+/// asks for. Each costs a full-fidelity scoring; the apps ask for five at most.
+pub const MAX_KEPT_CANDIDATES: usize = 64;
 
 /// What [`super::optimize_design_with`] may vary beyond the search knobs of
 /// [`super::OptimizeConfig`], and the guards it keeps while it does.
@@ -83,7 +90,8 @@ pub struct OptimizeOptions {
     /// figure is held to the stricter floor.
     pub min_girdle_thinnest_fraction: Option<f64>,
     /// How many ranked alternatives to return in [`OptimizeResult::candidates`].
-    /// `0` and `1` (the default) both mean the best one only. Each alternative beyond
+    /// `0` and `1` (the default) both mean the best one only; a request above
+    /// [`MAX_KEPT_CANDIDATES`] is read as that cap. Each alternative beyond
     /// the first costs one more full-fidelity scoring (about 1.3 s on a small design)
     /// when the search's states pass the full-fidelity gate; a run whose states fail it
     /// scores up to [`Self::pool_capacity`] of them before it gives up.
@@ -115,6 +123,28 @@ pub struct OptimizeOptions {
     /// the tier count is ignored like `None`. It is not part of the scoring identity: an
     /// Optimize search never sets it, and the policy it widens is in the identity.
     pub turn_request: Option<std::sync::Arc<[f64]>>,
+    /// Keeps the design's look: when `Some`, every state the search accepts and every
+    /// result it returns must keep each facet's share of its zone within the guard's
+    /// tolerance and, when the guard asks for it, the order of the rows. `None` (the
+    /// default) applies no look gate and the run takes the same path as one without this
+    /// field. Part of the scoring identity when `Some`.
+    pub look_guard: Option<LookGuard>,
+    /// The row search of a keep-look run: coordinated row moves before the per-tier
+    /// stages. Only read when [`Self::look_guard`] is `Some`. `None` (the default) skips it,
+    /// and [`Self::with_look_mode`] does not turn it on.
+    pub row_search: Option<RowSearch>,
+    /// Measure a `LookReport` for every returned candidate (free mode). Only the final
+    /// `Full` scoring measures it, so the search itself is unchanged. Never part of the
+    /// scoring identity.
+    pub look_badges: bool,
+    /// The look that [`Self::look_guard`] holds the results to and that the reports of
+    /// [`Self::look_badges`] read against, when it is not the look of the starting design.
+    ///
+    /// A Retarget starts its search from the shifted stone and holds the results to the look
+    /// of the design before the shift. `None` (the default) measures the starting design, and
+    /// so does a baseline with another number of tiers than the design. Part of the scoring
+    /// identity when a look guard is set.
+    pub look_baseline: Option<std::sync::Arc<super::look::LookBaseline>>,
 }
 
 /// The table size and crown-to-pavilion ratio a search should stay near, and how hard.
@@ -192,11 +222,37 @@ impl Default for OptimizeOptions {
             candidate_separation_deg: None,
             shape_target: None,
             turn_request: None,
+            look_guard: None,
+            row_search: None,
+            look_badges: false,
+            look_baseline: None,
         }
     }
 }
 
 impl OptimizeOptions {
+    /// Switches keep-look mode on or off.
+    ///
+    /// On: the policy becomes [`PreservationPolicy::KEEP_LOOK`], the look guard takes its
+    /// default, and no per-candidate look report is measured (the gates already hold every
+    /// result to the look). The row search stays as the request has it, which is off unless
+    /// the caller set [`Self::row_search`] ([`RowSearch`] says why it is not a default).
+    /// Off: the guard and the row search are removed, every returned candidate carries a
+    /// look report, and the policy is left as it is.
+    #[must_use]
+    pub const fn with_look_mode(mut self, keep_look: bool) -> Self {
+        if keep_look {
+            self.preservation_policy = PreservationPolicy::KEEP_LOOK;
+            self.look_guard = Some(LookGuard::DEFAULT);
+            self.look_badges = false;
+        } else {
+            self.look_guard = None;
+            self.row_search = None;
+            self.look_badges = true;
+        }
+        self
+    }
+
     /// The hinge `design`'s tier `index` turns about, if this request lets that tier
     /// vary as an anchored tier: [`Self::vary_anchored`] is on, the tier is a
     /// `ScaleReference` tier with a finite hinge, and the tier has no tier target.
@@ -216,9 +272,51 @@ impl OptimizeOptions {
             .filter(|hinge| hinge.is_finite())
     }
 
-    /// The number of ranked results to keep, never below one.
+    /// This request with the values that would break a run made usable for `design`: the
+    /// look guard's tolerance and floor and the row search's share through their own
+    /// `sanitised`, and every finite angle range widened to hold its tier's starting angle (a
+    /// tier whose angle lies outside its own range could otherwise move nowhere; the editor
+    /// widens its ranges the same way). A valid request comes back equal.
+    pub(super) fn sanitised_for(&self, design: &Design) -> Self {
+        let mut request = self.clone();
+        request.look_guard = request.look_guard.as_ref().map(LookGuard::sanitised);
+        request.row_search = request.row_search.map(RowSearch::sanitised);
+        for (&index, bounds) in &mut request.angle_bounds {
+            let (first, second) = *bounds;
+            let Some(tier) = design.tiers.get(index) else {
+                continue;
+            };
+            if !(first.is_finite() && second.is_finite()) {
+                continue;
+            }
+            let start = tier.angle_deg;
+            let (mut low, mut high) = (first.min(second), first.max(second));
+            if start.is_finite() {
+                low = low.min(start);
+                high = high.max(start);
+            }
+            // A range that already holds its start keeps the caller's order and values.
+            if low.to_bits() != first.min(second).to_bits()
+                || high.to_bits() != first.max(second).to_bits()
+            {
+                *bounds = (low, high);
+            }
+        }
+        request
+    }
+
+    /// The number of ranked results to keep: at least one and at most
+    /// [`MAX_KEPT_CANDIDATES`], so no request can overflow the pool's size or ask for an
+    /// allocation of its own making.
     pub(super) fn candidate_capacity(&self) -> usize {
-        self.keep_candidates.max(1)
+        self.keep_candidates.clamp(1, MAX_KEPT_CANDIDATES)
+    }
+
+    /// The separation, in degrees, two alternatives must have: the request's own
+    /// ([`Self::candidate_separation_deg`]) or `min_step_deg`, read the way the pool reads it
+    /// (a non-finite or tiny value becomes the pool's smallest separation).
+    pub(super) fn separation_deg(&self, min_step_deg: f64) -> f64 {
+        super::pool::sanitised_separation(self.candidate_separation_deg.unwrap_or(min_step_deg))
     }
 
     /// How many distinct `Fast`-good states a run keeps for the full-fidelity gate: the
@@ -280,6 +378,9 @@ pub struct OptimizeCandidate {
     /// preset), measured at full fidelity whether or not the tone was weighted. `None`
     /// only for a hand-built candidate.
     pub tone: Option<FaceUpTone>,
+    /// How the design after the changes compares with the starting design's look. `Some`
+    /// only in free mode with [`OptimizeOptions::look_badges`].
+    pub look: Option<LookReport>,
 }
 
 /// What [`super::optimize_design_with`] found: the familiar [`OptimizeOutcome`] for
@@ -308,11 +409,19 @@ pub struct OptimizeResult {
     pub lighting: LightingPreset,
     /// How many starts the search ran: `1` for a single descent (the default
     /// [`super::OptimizeConfig::starts`]), more for a multi-start run (possibly fewer
-    /// than asked, see [`super::effective_starts`]).
+    /// than asked, see [`super::effective_starts`]). A keep-look run whose row search moved
+    /// the stone may descend twice ([`RowSearch`](super::RowSearch)); the starts of both
+    /// descents count.
     pub starts_run: usize,
-    /// Which start the best result came from; `0` is the design's own descent (always
-    /// `0` for a single-start run).
+    /// Which start the search ended best on, by its `Fast` score; `0` is the design's own
+    /// descent (always `0` for a single-start run). The first of [`Self::candidates`] is
+    /// the best state at `Full` fidelity and may be a pool state of another start. In a
+    /// keep-look run that descended twice the starts of the descent from the rows come
+    /// first, then those of the descent from the starting design.
     pub best_start: usize,
+    /// Whether the run searched with [`OptimizeOptions::look_guard`]. The front ends read
+    /// it for their status texts.
+    pub keep_look: bool,
 }
 
 impl OptimizeResult {
@@ -332,6 +441,7 @@ impl OptimizeResult {
             lighting,
             starts_run: 1,
             best_start: 0,
+            keep_look: false,
         }
     }
 

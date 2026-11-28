@@ -11,11 +11,30 @@
 //! loop internally until the declared length arrives or a real error/EOF occurs -- so a
 //! reader that only hands back a few bytes per call (a slow socket, or a message that
 //! arrives split across two TCP segments) is handled correctly with no special-casing
-//! here. The payload buffer grows with the bytes received, so a lying length prefix
-//! never commits memory before the data exists. See the `tests` module for a reader that
-//! deliberately exercises the partial-read case.
+//! here. A lying length prefix commits at most 1 MiB up front;
+//! the buffer then grows with the bytes received, and the rest of the declared length is
+//! reserved at once only after an eighth of it has arrived. See the `tests` module for a
+//! reader that deliberately exercises the partial-read case.
+//!
+//! # What an error means
+//!
+//! - [`FramingError::Io`] with `UnexpectedEof` and nothing read of a frame: the peer closed
+//!   between frames. (A TLS stream reports a close without `close_notify` as
+//!   `UnexpectedEof` too, so inside a frame the readers turn it into
+//!   [`FramingError::TruncatedFrame`].)
+//! - [`FramingError::TruncatedFrame`]: the stream ended inside a frame.
+//! - [`FramingError::Io`] with a timeout kind: a read timed out. The bytes of a frame that
+//!   were already consumed are gone, so after a timeout INSIDE a frame the connection is
+//!   unusable and must be closed. A timeout before the first byte loses nothing; only
+//!   [`poll_frame`] may treat it as "nothing arrived".
+//! - Any other error: close the connection.
 
-use std::io::{self, Read, Write};
+use std::{
+    io::{self, Read, Write},
+    time::Duration,
+};
+
+use zeroize::Zeroizing;
 
 /// Hard cap on a single frame's payload length.
 ///
@@ -44,19 +63,39 @@ pub const LEN_PREFIX_BYTES: usize = 4;
 /// Payload capacity reserved up front; larger frames grow as bytes arrive.
 const INITIAL_PAYLOAD_CAPACITY: usize = 1024 * 1024;
 
+/// A payload buffer reserves the whole declared length once this fraction of it (one
+/// divided by this number) has arrived. A peer that lies about a length must send that share
+/// first, so the memory it can commit is bounded by this factor over what it sent.
+const RESERVE_SHARE_DIVISOR: usize = 8;
+
+/// Payloads up to this length are written together with their length prefix in one call,
+/// so a TLS stream sends one record and a socket with `TCP_NODELAY` one segment.
+const COALESCE_LIMIT: usize = 64 * 1024;
+
 /// Everything that can go wrong reading or writing one length-prefixed frame.
+///
+/// See the module documentation for which errors mean "close the connection".
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum FramingError {
     /// The underlying reader/writer failed. A reader that ends exactly at a frame
     /// boundary (no byte of the next length prefix) reports `ErrorKind::UnexpectedEof`
-    /// here -- the peer closed the connection cleanly between frames.
+    /// here -- the peer closed the connection cleanly between frames. A read timeout is
+    /// reported here too, with its own error kind.
     Io(io::Error),
     /// The reader ended inside a frame: after part of a length prefix, or before the
-    /// declared payload length arrived. Unlike a clean close at a frame boundary this is
-    /// never a normal way for a connection to end.
+    /// declared payload length arrived (including a TLS stream that reports a close without
+    /// `close_notify` as `UnexpectedEof` after the frame began). Unlike a clean close at a
+    /// frame boundary this is never a normal way for a connection to end.
     TruncatedFrame,
-    /// The length prefix (read or about to be written) exceeds [`MAX_FRAME_LEN`].
-    FrameTooLarge { len: u32, max: u32 },
+    /// The length prefix (read or about to be written) exceeds the cap in force: a
+    /// reader's `max` (at most [`MAX_FRAME_LEN`]) or, when writing, [`MAX_FRAME_LEN`].
+    FrameTooLarge {
+        /// The declared or attempted payload length.
+        len: u32,
+        /// The cap that was exceeded.
+        max: u32,
+    },
 }
 
 impl std::fmt::Display for FramingError {
@@ -95,21 +134,29 @@ pub fn write_frame<W: Write>(writer: &mut W, payload: &[u8]) -> Result<(), Frami
             max: MAX_FRAME_LEN,
         });
     }
-    writer.write_all(&len.to_le_bytes())?;
-    writer.write_all(payload)?;
+    if payload.len() <= COALESCE_LIMIT {
+        // One write for prefix and payload. The copy is wiped on drop because a payload may
+        // be a secret.
+        let mut frame = Zeroizing::new(Vec::with_capacity(LEN_PREFIX_BYTES + payload.len()));
+        frame.extend_from_slice(&len.to_le_bytes());
+        frame.extend_from_slice(payload);
+        writer.write_all(&frame)?;
+    } else {
+        writer.write_all(&len.to_le_bytes())?;
+        writer.write_all(payload)?;
+    }
     Ok(())
 }
 
 /// Reads one length-prefixed frame written by [`write_frame`], blocking (looping on
-/// partial reads via `read_exact`) until the whole length prefix and payload have
-/// arrived.
+/// partial reads) until the whole length prefix and payload have arrived.
 ///
 /// # Errors
 ///
 /// Returns [`FramingError::FrameTooLarge`] if the length prefix exceeds
 /// [`MAX_FRAME_LEN`], [`FramingError::Io`] if the underlying reader fails (an
-/// `UnexpectedEof` there means it ended cleanly at a frame boundary), and
-/// [`FramingError::TruncatedFrame`] if it ends inside a frame.
+/// `UnexpectedEof` there, before any byte of the frame, means it ended cleanly at a frame
+/// boundary), and [`FramingError::TruncatedFrame`] if it ends inside a frame.
 pub fn read_frame<R: Read>(reader: &mut R) -> Result<Vec<u8>, FramingError> {
     read_frame_bounded(reader, MAX_FRAME_LEN)
 }
@@ -128,13 +175,37 @@ pub fn read_frame<R: Read>(reader: &mut R) -> Result<Vec<u8>, FramingError> {
 /// # Errors
 ///
 /// Returns [`FramingError::FrameTooLarge`] (`max` reported as the cap) if the length
-/// prefix exceeds `max`, and [`FramingError::Io`] if the underlying reader fails.
+/// prefix exceeds `max`, [`FramingError::Io`] if the underlying reader fails, and
+/// [`FramingError::TruncatedFrame`] if it ends inside a frame.
 pub fn read_frame_bounded<R: Read>(reader: &mut R, max: u32) -> Result<Vec<u8>, FramingError> {
     let len = read_len_prefix(reader)?;
     if len > max {
         return Err(FramingError::FrameTooLarge { len, max });
     }
     read_payload(reader, len)
+}
+
+/// [`read_frame_bounded`] for a frame that carries a secret: the payload buffer is wiped when
+/// the returned value drops, and also when the read fails after part of the payload has
+/// arrived.
+///
+/// A frame of up to 1 MiB is read into one allocation, so no earlier copy is left behind by
+/// the buffer growing.
+///
+/// # Errors
+///
+/// As [`read_frame_bounded`].
+pub fn read_frame_bounded_zeroizing<R: Read>(
+    reader: &mut R,
+    max: u32,
+) -> Result<Zeroizing<Vec<u8>>, FramingError> {
+    let len = read_len_prefix(reader)?;
+    if len > max {
+        return Err(FramingError::FrameTooLarge { len, max });
+    }
+    let mut payload = Zeroizing::new(Vec::new());
+    read_payload_into(reader, len, &mut payload)?;
+    Ok(payload)
 }
 
 /// Reads one length-prefixed frame and drops its payload without buffering it, returning
@@ -152,7 +223,8 @@ pub fn skip_frame_bounded<R: Read>(reader: &mut R, max: u32) -> Result<u32, Fram
     if len > max {
         return Err(FramingError::FrameTooLarge { len, max });
     }
-    let skipped = io::copy(&mut reader.take(u64::from(len)), &mut io::sink())?;
+    let skipped = io::copy(&mut reader.take(u64::from(len)), &mut io::sink())
+        .map_err(truncated_if_unexpected_eof)?;
     if skipped != u64::from(len) {
         return Err(FramingError::TruncatedFrame);
     }
@@ -185,18 +257,77 @@ pub fn read_frame_continuing<R: Read>(
     );
     let mut len_bytes = [0u8; LEN_PREFIX_BYTES];
     len_bytes[..already_read.len()].copy_from_slice(already_read);
-    let len = match complete_len_prefix(reader, len_bytes, already_read.len()) {
-        Ok(len) => len,
-        // A close right after the caller's first bytes is mid-frame, not a clean close.
-        Err(FramingError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
-            return Err(FramingError::TruncatedFrame);
-        }
-        Err(e) => return Err(e),
-    };
+    // With at least one prefix byte read, an end of stream is mid-frame, not a clean close.
+    let len = complete_len_prefix(reader, len_bytes, already_read.len())?;
     if len > max {
         return Err(FramingError::FrameTooLarge { len, max });
     }
     read_payload(reader, len)
+}
+
+/// Waits for the start of a frame, then reads it to the end: the one loop for a connection
+/// that must stay responsive between frames.
+///
+/// `set_timeout` sets the stream's read timeout (`None` for no timeout). It is called with
+/// `Some(poll)` first; the first read of the length prefix then waits at most `poll`. Once a
+/// byte has arrived it is called with `Some(rest)`, and the remainder of the frame must
+/// arrive under that timeout. The timeout is left at `rest` on return; the next call sets it
+/// again.
+///
+/// Returns `Ok(None)` when nothing arrived within `poll`: the read failed with
+/// `WouldBlock`, `TimedOut` or `WriteZero` (the kinds a socket or a TLS stream reports for
+/// an expired read timeout) before the first byte, so nothing was consumed and the stream
+/// is intact. Returns `Ok(Some(payload))` for one whole frame.
+///
+/// # Errors
+///
+/// Every error means the connection is to be closed, because a frame may have been
+/// half consumed:
+///
+/// - [`FramingError::Io`] with `UnexpectedEof`: the peer closed the connection between
+///   frames (the clean close);
+/// - [`FramingError::TruncatedFrame`]: the stream ended inside a frame;
+/// - [`FramingError::FrameTooLarge`]: the prefix exceeds `max`;
+/// - [`FramingError::Io`] with any other kind, including a timeout after the first byte
+///   or an error of `set_timeout`.
+pub fn poll_frame<R: Read>(
+    reader: &mut R,
+    max: u32,
+    poll: Duration,
+    rest: Duration,
+    mut set_timeout: impl FnMut(Option<Duration>) -> io::Result<()>,
+) -> Result<Option<Vec<u8>>, FramingError> {
+    set_timeout(Some(poll))?;
+    let mut prefix = [0u8; LEN_PREFIX_BYTES];
+    let read = loop {
+        match reader.read(&mut prefix) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
+            Ok(n) => break n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if is_read_timeout(&e) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+    };
+    set_timeout(Some(rest))?;
+    read_frame_continuing(reader, &prefix[..read], max).map(Some)
+}
+
+/// Whether `error` is what an expired read timeout looks like on a socket or a TLS stream.
+fn is_read_timeout(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::WriteZero
+    )
+}
+
+/// An `UnexpectedEof` from inside a frame (a TLS stream reports a close without
+/// `close_notify` that way) is a truncated frame; any other error stays an I/O error.
+fn truncated_if_unexpected_eof(error: io::Error) -> FramingError {
+    if error.kind() == io::ErrorKind::UnexpectedEof {
+        FramingError::TruncatedFrame
+    } else {
+        FramingError::Io(error)
+    }
 }
 
 /// Reads the 4-byte length prefix, telling a clean close from a truncated one: EOF before
@@ -207,7 +338,8 @@ fn read_len_prefix<R: Read>(reader: &mut R) -> Result<u32, FramingError> {
 }
 
 /// Finishes reading a length prefix whose first `filled` bytes are already in
-/// `len_bytes`.
+/// `len_bytes`. A reader that ends, or fails with `UnexpectedEof`, after at least one byte
+/// is a [`FramingError::TruncatedFrame`].
 fn complete_len_prefix<R: Read>(
     reader: &mut R,
     mut len_bytes: [u8; LEN_PREFIX_BYTES],
@@ -221,6 +353,7 @@ fn complete_len_prefix<R: Read>(
             Ok(0) => return Err(FramingError::TruncatedFrame),
             Ok(n) => filled += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if filled > 0 => return Err(truncated_if_unexpected_eof(e)),
             Err(e) => return Err(e.into()),
         }
     }
@@ -230,16 +363,47 @@ fn complete_len_prefix<R: Read>(
 /// Reads exactly `len` payload bytes, growing the buffer as bytes arrive.
 ///
 /// A peer that declares a large length and then stops sending never makes this process
-/// commit more than [`INITIAL_PAYLOAD_CAPACITY`] bytes: the buffer is reserved up to that
-/// size and then grows only with data actually received.
+/// commit more than [`INITIAL_PAYLOAD_CAPACITY`] bytes up front: the buffer grows only with
+/// data actually received. Once `1 / RESERVE_SHARE_DIVISOR` of the declared length (and at
+/// least the initial capacity) has arrived, the rest is reserved in one step, so a large
+/// frame is not copied by a chain of doublings.
 fn read_payload<R: Read>(reader: &mut R, len: u32) -> Result<Vec<u8>, FramingError> {
+    let mut payload = Vec::new();
+    read_payload_into(reader, len, &mut payload)?;
+    Ok(payload)
+}
+
+/// [`read_payload`] into a buffer the caller owns, so a caller that wipes the buffer on drop
+/// also wipes a partial payload when the read fails.
+fn read_payload_into<R: Read>(
+    reader: &mut R,
+    len: u32,
+    payload: &mut Vec<u8>,
+) -> Result<(), FramingError> {
     let wanted = len as usize;
-    let mut payload = Vec::with_capacity(wanted.min(INITIAL_PAYLOAD_CAPACITY));
-    let got = reader.take(u64::from(len)).read_to_end(&mut payload)?;
-    if got != wanted {
+    payload.reserve_exact(wanted.min(INITIAL_PAYLOAD_CAPACITY));
+    let first = wanted.min((wanted / RESERVE_SHARE_DIVISOR).max(INITIAL_PAYLOAD_CAPACITY));
+    let got = reader
+        .by_ref()
+        .take(first as u64)
+        .read_to_end(payload)
+        .map_err(truncated_if_unexpected_eof)?;
+    if got != first {
         return Err(FramingError::TruncatedFrame);
     }
-    Ok(payload)
+    if first < wanted {
+        let rest = wanted - first;
+        payload.reserve_exact(rest);
+        let more = reader
+            .by_ref()
+            .take(rest as u64)
+            .read_to_end(payload)
+            .map_err(truncated_if_unexpected_eof)?;
+        if more != rest {
+            return Err(FramingError::TruncatedFrame);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -415,16 +579,16 @@ mod tests {
     }
 
     /// A hostile length prefix declaring far more than `max` must be
-    /// rejected from the 4-byte prefix alone, before `read_frame_bounded` ever attempts
-    /// `vec![0u8; len as usize]` -- proven here by a reader whose payload doesn't
-    /// actually contain `0x1FFF_FFFF` bytes at all; a pre-allocation would try to read
-    /// them and this test would hang/error on the reader instead of returning cleanly.
+    /// rejected from the 4-byte prefix alone, before `read_frame_bounded` reserves any
+    /// payload buffer -- proven here by a reader whose payload doesn't actually contain
+    /// `0x1FFF_FFFF` bytes at all; a read of the payload would hit EOF and report a
+    /// truncated frame instead of `FrameTooLarge`.
     #[test]
     fn read_frame_bounded_rejects_an_oversized_prefix_without_allocating() {
         let mut buf = Vec::new();
         buf.extend_from_slice(&0x1FFF_FFFFu32.to_le_bytes());
         // Deliberately no payload bytes follow -- if the length prefix were honored
-        // before the bound check, the subsequent `read_exact` would hit EOF instead of
+        // before the bound check, the payload read would hit EOF instead of
         // `read_frame_bounded` reporting `FrameTooLarge` immediately.
         let mut cursor = Cursor::new(buf);
         let err = read_frame_bounded(&mut cursor, 4096).unwrap_err();
@@ -458,7 +622,7 @@ mod tests {
         }
     }
 
-    /// A length prefix at the cap followed by EOF fails as an I/O error without the
+    /// A length prefix at the cap followed by EOF fails as a truncated frame without the
     /// reader ever being offered more than a small buffer: the payload buffer grows with
     /// the bytes that actually arrive.
     #[test]
@@ -500,64 +664,7 @@ mod tests {
             b"small enough"
         );
     }
-
-    /// A `Read` that only ever hands back a handful of bytes per call, however large
-    /// the caller's buffer is -- simulates a message arriving split across many small
-    /// reads (e.g. TCP segments), which `read_exact`'s internal loop must handle
-    /// transparently.
-    struct DribbleReader {
-        data: Vec<u8>,
-        pos: usize,
-        chunk: usize,
-    }
-
-    impl Read for DribbleReader {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let remaining = self.data.len() - self.pos;
-            let n = remaining.min(self.chunk).min(buf.len());
-            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
-            self.pos += n;
-            Ok(n)
-        }
-    }
-
-    #[test]
-    fn survives_partial_reads_split_across_many_small_chunks() {
-        let mut buf = Vec::new();
-        write_frame(&mut buf, b"first-message").unwrap();
-        write_frame(&mut buf, b"second-message-a-bit-longer").unwrap();
-
-        for chunk in [1usize, 2, 3, 7] {
-            let mut reader = DribbleReader {
-                data: buf.clone(),
-                pos: 0,
-                chunk,
-            };
-            assert_eq!(
-                read_frame(&mut reader).unwrap(),
-                b"first-message",
-                "chunk size {chunk}"
-            );
-            assert_eq!(
-                read_frame(&mut reader).unwrap(),
-                b"second-message-a-bit-longer",
-                "chunk size {chunk}"
-            );
-        }
-    }
-
-    #[test]
-    fn one_byte_reads_still_round_trip_a_frame() {
-        let mut buf = Vec::new();
-        write_frame(&mut buf, b"exactly-one-byte-at-a-time").unwrap();
-        let mut reader = DribbleReader {
-            data: buf,
-            pos: 0,
-            chunk: 1,
-        };
-        assert_eq!(
-            read_frame(&mut reader).unwrap(),
-            b"exactly-one-byte-at-a-time"
-        );
-    }
 }
+
+#[cfg(test)]
+mod read_tests;

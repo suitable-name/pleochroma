@@ -1,4 +1,4 @@
-//! Text decoding shared by the binary `.gem` reader and the `.gcs` reader.
+//! Text decoding shared by the binary `.gem` reader, the `.gcs` reader and the `.asc` reader.
 //!
 //! `GemCAD` for Windows and Gem Cut Studio 1.1 are ANSI applications: real `.gem`
 //! labels carry Windows-1252 bytes (`attached_files` id 6430 spells `É` as byte

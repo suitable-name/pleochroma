@@ -216,7 +216,7 @@ fn opal() -> Guide {
     .step(
         GuideStep::new(
             "Move the color range",
-            "Color Range names the colors the patches can show, as wavelengths in nanometres.",
+            "Color Range names the colors the patches can show, as wavelengths in nanometers.",
         )
         .actions([
             "Drag Color Range, Low End to the right.",
@@ -368,7 +368,7 @@ fn axis_curves() -> Guide {
             "The Material Editor opens over the window, so this step carries everything you need.",
         )
         .actions([
-            "Open the Stone tab of the Parameters dock (View > Stone Properties, or Ctrl+Alt+1). Click the \u{2026} button on the material card (Material Menu), then New/Edit Material... to open the Material Editor.",
+            "Open the Stone tab of the side panel (View > Stone Properties, or Ctrl+Alt+1). Click the \u{2026} button on the material card (Material Menu), then New/Edit Material... to open the Material Editor.",
             "Pick Sapphire in Load Preset Template. It fills in a uniaxial material.",
             "Type a Material Name that no built-in material uses, for example Tutorial curves.",
             "Under Per-Axis Curves, click Curves. Curve For reads Extraordinary Ray, and its fields start from a Cauchy fit of the numbers above.",

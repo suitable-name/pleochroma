@@ -171,7 +171,9 @@ fn a_target_that_is_never_met_equals_the_fixed_render() {
             .expect("valid settings");
         assert!(never.counts.iter().all(|&c| c == 64));
         let fixed = trace_pixels_interleaved_surface(scene, extras(), soa, 0, 1, 0, 64);
-        // Eight passes of eight, added up, against one sum of 64: equal up to float rounding.
+        // The passes grow with the samples done: 8, 8, 16 and 32 samples (the pass is as long as
+        // the samples done, cut at the minimum of 64). Added up, they are compared against one
+        // sum of 64: equal up to float rounding.
         for (adaptive, reference) in never.sum.iter().zip(&fixed) {
             let tolerance = 1e-4 * reference.abs().max_element().max(1.0);
             assert!((*adaptive - *reference).abs().max_element() <= tolerance);
@@ -194,13 +196,23 @@ fn variance_of_mean(image: &AdaptiveImage, index: usize) -> f64 {
 #[test]
 fn adaptive_and_fixed_renders_agree_within_the_z_tolerance() {
     with_scene(|scene, soa| {
-        let adaptive = render_adaptive_surface(scene, extras(), soa, &settings(0.35), 0, 1.0)
+        // A cap of 4096 samples at target 0.5 (pass 8, minimum 8: a valid ordering) lets a noisy
+        // tile stop long before the cap, because the tile noise falls as 1 / sqrt(n).
+        let capped = AdaptiveSettings {
+            max_spp: 4096,
+            ..settings(0.5)
+        };
+        let adaptive =
+            render_adaptive_surface(scene, extras(), soa, &capped, 0, 1.0).expect("valid settings");
+        // A reference that never stops, on samples 4096..4160: past every sample the adaptive
+        // render can use, so the two are independent. The offset is even, as the variance needs.
+        let reference = render_adaptive_surface(scene, extras(), soa, &never_stops(), 4096, 1.0)
             .expect("valid settings");
-        // A reference that never stops, on samples 64..128: independent of the adaptive one.
-        let reference = render_adaptive_surface(scene, extras(), soa, &never_stops(), 64, 1.0)
-            .expect("valid settings");
-        let full = u64::from(SIZE * SIZE) * 64;
-        assert!(adaptive.samples_traced <= full);
+        let full = u64::from(SIZE * SIZE) * 4096;
+        assert!(
+            adaptive.samples_traced < full,
+            "no tile stopped early, so the z-test compares an adaptive render against a full one"
+        );
 
         let mut difference = 0.0_f64;
         let mut variance = 0.0_f64;

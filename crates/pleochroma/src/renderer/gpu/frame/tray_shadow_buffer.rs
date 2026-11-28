@@ -28,17 +28,19 @@ fn tray_buffer_key(map: Option<&TrayShadowMap>, mirror: Option<TrayMirror>) -> T
     )
 }
 
-/// Tray buffer retained until the map identity or the mirror changes.
+/// Tray buffer retained until the map identity or the mirror changes, with the buffer it replaced
+/// kept as a spare so two scenes taking turns upload theirs once each.
 #[derive(Default)]
 pub(super) struct TrayShadowGpu {
     key: Option<TrayBufferKey>,
     buffer: Option<wgpu::Buffer>,
+    spare: Option<(TrayBufferKey, wgpu::Buffer)>,
 }
 
 impl TrayShadowGpu {
-    /// Uploads the shadow and mirror pair unless the cached key already matches. A mirror-only
-    /// scene uploads a header-only buffer (shadow flag off, no texels) with header words 10
-    /// through 12 set.
+    /// Uploads the shadow and mirror pair unless the current or the spare buffer already holds
+    /// it. A mirror-only scene uploads a header-only buffer (shadow flag off, no texels) with
+    /// header words 10 through 12 set.
     fn ensure(
         &mut self,
         device: &wgpu::Device,
@@ -49,12 +51,21 @@ impl TrayShadowGpu {
         if self.key == Some(key) && self.buffer.is_some() {
             return;
         }
-        self.buffer = Some(compute::upload(
-            device,
-            "tray shadow and reflection",
-            &pack_gpu_words_with_mirror(map, mirror),
-            wgpu::BufferUsages::STORAGE,
-        ));
+        let buffer = if let Some((_, spare_buffer)) =
+            self.spare.take_if(|(spare_key, _)| *spare_key == key)
+        {
+            spare_buffer
+        } else {
+            compute::upload(
+                device,
+                "tray shadow and reflection",
+                &pack_gpu_words_with_mirror(map, mirror),
+                wgpu::BufferUsages::STORAGE,
+            )
+        };
+        if let (Some(old_key), Some(old_buffer)) = (self.key.take(), self.buffer.replace(buffer)) {
+            self.spare = Some((old_key, old_buffer));
+        }
         self.key = Some(key);
     }
 }

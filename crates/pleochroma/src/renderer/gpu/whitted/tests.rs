@@ -670,8 +670,9 @@ fn check_probe_results(
             )
         };
         let g = g_at(dir);
-        // The studio function chains `pow` lobes (`powi` on the CPU, exp2/log2 on the GPU), which
-        // amplify a few ulp of `dot(d, light)` by the exponent. The budget is
+        // The studio function chains integer-power lobes (`powi` on the CPU, `wt_powi_u`'s
+        // repeated multiplication on the GPU), which amplify a few ulp of `dot(d, light)` by the
+        // exponent. The budget is
         // `STUDIO_ENV_ULP_BUDGET` with its absolute floor.
         assert!(
             within_tolerance(g, result[6], STUDIO_ENV_ULP_BUDGET, STUDIO_ENV_ABS_FLOOR),

@@ -251,7 +251,7 @@ fn a_face_cut_without_base_vertices_is_rejected() {
     let cut = face([0.0, 1.0, 0.0], 1.0);
     assert_eq!(
         cut.to_halfspace(0, &base, &[]),
-        Err(ShapeError::NothingLeft)
+        Err(ShapeError::OutlineUnavailable)
     );
 }
 

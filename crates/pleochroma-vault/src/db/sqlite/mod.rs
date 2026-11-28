@@ -14,7 +14,17 @@
 //! or power loss before the next checkpoint can lose the last commits. That is an accepted
 //! trade for a local design library, which is not a system of record. Both connections set a
 //! 5 s `busy_timeout` as a second guard around the writer's `BEGIN IMMEDIATE`/`COMMIT`, which
-//! WAL narrows but does not remove.
+//! WAL narrows but does not remove. The read-write connection starts every transaction with
+//! `BEGIN IMMEDIATE`, so a transaction that reads before it writes waits for the write lock
+//! (for up to the busy timeout) instead of failing at its first write when another process
+//! committed in between.
+//!
+//! # Writer generation
+//!
+//! A library file records the lowest [`WRITER_GENERATION`] a build must have to write it
+//! safely (the one-row table `library_writer`). [`Database::new`] refuses a file whose
+//! recorded generation is above its own with [`LibraryTooNew`], before it changes anything:
+//! a build that does not know a column would reset it on its next save of a design.
 //!
 //! [`Database::open_read_only`] first tries a plain read-only open. A reader of a WAL database
 //! needs the `-shm` file, so a reader in a directory it cannot write to fails with
@@ -24,12 +34,7 @@
 //! pending frames: a stale read would otherwise go unnoticed.
 
 use anyhow::{Context, Result};
-// `Connection` is re-exported so a caller can build a raw pre-migration fixture: it opens its
-// own connection and hand-writes the old `CREATE TABLE`/`INSERT` statements that this module's
-// migrations rebuild, without a `rusqlite` dependency of its own. A `#[cfg(test)]` fixture would
-// not reach a dependent crate, because `--cfg test` is set only while this crate tests itself.
-pub use rusqlite::Connection;
-use rusqlite::OpenFlags;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use tracing::{debug, info, warn};
 
 mod base_schema;
@@ -55,6 +60,7 @@ mod search;
 mod solid_extents;
 mod solid_hull;
 mod stone_choice_store;
+mod store_clock;
 mod surface_finish;
 mod tags;
 #[cfg(test)]
@@ -63,9 +69,10 @@ mod tilt_curves;
 mod variants;
 mod zoning_store;
 
+pub use entries::EntryNotFound;
 pub use materials::CustomMaterialParams;
-pub use render_jobs::{ExpectedRow, UpdatedJob};
-pub use search::{DisplayFilters, SEARCH_RESULT_CAP, SortOrder};
+pub use render_jobs::{ExpectedRow, RenderJobClaim, RenderJobKind, RenderJobState, UpdatedJob};
+pub use search::{DisplayFilters, SEARCH_RESULT_CAP, SortOrder, filter_text};
 
 // Test-only imports, so the `tests` module can `use super::*;`. Production code reaches these
 // names through the submodules, so they are unused in non-test builds and gated out of them.
@@ -106,12 +113,51 @@ pub const LEGACY_SOURCE_ID: &str = "facetdiagrams.org";
 /// Re-exported so the `db::sqlite::DEFAULT_SHAPES` path resolves.
 pub use crate::model::DEFAULT_SHAPES;
 
+/// The writer generation of this build: the highest `library_writer.min_generation` it can
+/// open (see [`LibraryTooNew`]).
+///
+/// Raise it, in the same change, whenever a build that does not know the change would lose
+/// data by saving a design again. The standing example is a new column on `diagram_details` or
+/// `angle_settings`: `save_diagram_detail` deletes the detail row and inserts it again with
+/// the columns the running build names, so an older build resets every newer column of each
+/// design it saves. A change that an older build ignores harmlessly (a new side table of its
+/// own, a new index) does not raise it. `Database::new` writes this value into the file after
+/// its migrations, and a file whose stored value is higher is refused.
+pub const WRITER_GENERATION: i64 = 1;
+
+/// The error [`Database::new`] returns for a library file written by a newer build.
+///
+/// The file records a generation above [`WRITER_GENERATION`]. A caller finds it with
+/// `error.downcast_ref::<LibraryTooNew>()` and shows its message, which tells the user to
+/// update the app. Nothing in the file has been changed when this is returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LibraryTooNew {
+    /// The generation the file records.
+    pub file_generation: i64,
+    /// The generation this build writes ([`WRITER_GENERATION`]).
+    pub own_generation: i64,
+}
+
+impl std::fmt::Display for LibraryTooNew {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "This library was written by a newer Pleochroma (library generation {}, this \
+             version handles up to {}). Update the app to open it.",
+            self.file_generation, self.own_generation
+        )
+    }
+}
+
+impl std::error::Error for LibraryTooNew {}
+
 /// Whether `path` names SQLite's special in-memory database, for which
 /// `journal_mode=WAL` is meaningless (SQLite always reports `journal_mode` back as
 /// `memory` there and refuses to change it). Only the exact literal SQLite itself
-/// recognizes -- a URI form like `file::memory:` would need its own `SQLITE_OPEN_URI`
-/// handling this crate doesn't otherwise use, and no caller in this workspace passes
-/// one (see `Database::new`'s callers).
+/// recognizes. A URI form such as `file::memory:` is parsed as a URI (rusqlite's default open
+/// flags include `SQLITE_OPEN_URI`) and opens a memory database too, but this check does not
+/// match it, so it would be given the WAL attempt (which SQLite answers with `memory`, logged
+/// at warn); no caller in this workspace passes one (see `Database::new`'s callers).
 fn is_memory_db(path: &str) -> bool {
     path == ":memory:"
 }
@@ -218,6 +264,16 @@ pub struct Database {
     /// Counts the invalidations of cached solid extents and hulls (see
     /// [`Database::solid_extents_epoch`]); bumped only by `delete_solid_extents`.
     extents_epoch: std::sync::atomic::AtomicU64,
+    /// The file this handle opened, `None` for an in-memory database (see [`Database::path`]).
+    path: Option<String>,
+}
+
+/// The file `conn`'s main database lives in, or `None` for an in-memory or temporary database
+/// (SQLite reports an empty name for those).
+fn opened_path(conn: &Connection) -> Option<String> {
+    conn.path()
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
 }
 
 impl Drop for Database {
@@ -240,6 +296,11 @@ impl Database {
     /// Creates a new Database instance, connecting to the SQLite database file.
     /// Creates the file and tables if they don't exist.
     ///
+    /// The connection starts every transaction with `BEGIN IMMEDIATE` (see this module's
+    /// doc comment). Before it changes anything, it refuses a library written by a newer
+    /// build (see [`LibraryTooNew`]); after the migrations it records [`WRITER_GENERATION`]
+    /// in the file.
+    ///
     /// # Arguments
     /// * `db_path` - Optional path to the database file. Defaults to "`facet_diagrams.sqlite`".
     ///
@@ -247,22 +308,38 @@ impl Database {
     ///
     /// Returns an error if the SQLite file at `db_path` cannot be opened (e.g. bad
     /// path, permissions, or a file that isn't a valid SQLite database), if enabling
-    /// the `foreign_keys` pragma or setting the busy timeout fails, or if creating the
-    /// schema (tables/indexes) fails.
+    /// the `foreign_keys` pragma or setting the busy timeout fails, if the library was
+    /// written by a newer build ([`LibraryTooNew`], found with `downcast_ref`), or if
+    /// creating the schema (tables/indexes) or any migration fails.
     pub fn new(db_path: Option<&str>) -> Result<Self> {
         let path = db_path.unwrap_or(DEFAULT_DB_FILE);
         info!("Connecting to database: {}", path);
-        let conn = Connection::open(path).context(format!("Failed to open database at {path}"))?;
+        let mut conn =
+            Connection::open(path).with_context(|| format!("Failed to open database at {path}"))?;
+        // Every transaction this handle starts takes the write lock at once, so one that reads
+        // before it writes waits for the busy timeout instead of failing at its first write.
+        conn.set_transaction_behavior(TransactionBehavior::Immediate);
 
         // Enforce foreign keys: the `ON DELETE CASCADE` clauses depend on it.
         conn.execute("PRAGMA foreign_keys = ON;", [])
             .context("Failed to enable foreign keys")?;
 
-        // Set before the WAL switch below: `enable_wal` issues statements on this connection
-        // that can hit SQLITE_BUSY while another process holds the write lock. Retry a locked
-        // statement for up to 5 s instead of failing at once.
+        // Set before the generation check and the WAL switch below: both issue statements on
+        // this connection that can hit SQLITE_BUSY while another process holds the write lock.
+        // Retry a locked statement for up to 5 s instead of failing at once.
         conn.busy_timeout(std::time::Duration::from_secs(5))
             .context("Failed to set busy timeout")?;
+
+        // Before the WAL switch and before any schema statement: a library from a newer build
+        // is left exactly as it is, not even converted to WAL.
+        if let Some(file_generation) = Self::stored_writer_generation(&conn)?
+            && file_generation > WRITER_GENERATION
+        {
+            return Err(anyhow::Error::new(LibraryTooNew {
+                file_generation,
+                own_generation: WRITER_GENERATION,
+            }));
+        }
 
         // WAL lets this connection's writes proceed without blocking readers, including
         // readers in other processes, which the rollback journal's every-writer-blocks-
@@ -275,10 +352,73 @@ impl Database {
         }
 
         let db = Self {
+            path: opened_path(&conn),
             conn,
             extents_epoch: std::sync::atomic::AtomicU64::new(0),
         };
         db.create_tables_if_not_exist()?;
+        Self::run_migrations(&db)?;
+        db.stamp_writer_generation()?;
+        search::register_fold_function(&db.conn)
+            .context("Failed to register the fold() SQL function")?;
+        Ok(db)
+    }
+
+    /// The file this handle opened, or `None` for an in-memory database.
+    ///
+    /// This is what the handle reads and writes, whatever path a caller keeps beside it. A
+    /// caller that wants a second, read-only connection to the same library takes this
+    /// value once, outside any lock, and gives it to [`Database::with_read_connection_for`].
+    #[must_use]
+    pub fn path(&self) -> Option<&str> {
+        self.path.as_deref()
+    }
+
+    /// The writer generation recorded in the file behind `conn`: `None` for a file without
+    /// the `library_writer` table or without its row (a library no build of this generation
+    /// has written yet, and an in-memory database).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if probing for the table or reading the row fails.
+    fn stored_writer_generation(conn: &Connection) -> Result<Option<i64>> {
+        if !Self::table_exists(conn, "library_writer")? {
+            return Ok(None);
+        }
+        conn.query_row(
+            "SELECT min_generation FROM library_writer WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("Failed to read the library writer generation")
+    }
+
+    /// Records [`WRITER_GENERATION`] in the file when the file holds a lower value or none.
+    /// A file that already holds this value or a higher one is not written to.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading or writing the `library_writer` row fails.
+    fn stamp_writer_generation(&self) -> Result<()> {
+        let stored = Self::stored_writer_generation(&self.conn)?;
+        if stored.is_some_and(|generation| generation >= WRITER_GENERATION) {
+            return Ok(());
+        }
+        self.conn
+            .execute(
+                "INSERT INTO library_writer (id, min_generation) VALUES (1, ?1)
+                 ON CONFLICT (id) DO UPDATE SET min_generation = excluded.min_generation",
+                [WRITER_GENERATION],
+            )
+            .context("Failed to record the library writer generation")?;
+        Ok(())
+    }
+
+    /// Runs every migration, in order, against the schema `create_tables_if_not_exist` has
+    /// just made sure exists. See `migrations` for what each one does and why the order
+    /// matters.
+    fn run_migrations(db: &Self) -> Result<()> {
         db.migrate_numeric_columns()?;
         db.migrate_source_id_column()?;
         db.migrate_proportions_columns()?;
@@ -293,6 +433,8 @@ impl Database {
         db.migrate_custom_material_crystal_axis()?;
         db.migrate_custom_material_inclusions()?;
         db.migrate_custom_material_gem_data()?;
+        // One custom material per name, whatever its letter case (see `materials`).
+        db.migrate_custom_material_name_nocase()?;
         db.migrate_shape_vocabulary()?;
         db.migrate_ignored_column()?;
         db.migrate_diagram_entries_timestamps()?;
@@ -330,21 +472,20 @@ impl Database {
         db.migrate_color_variant_tables()?;
         db.migrate_mirror_state_tombstone_column()?;
         db.migrate_prune_tilt_curve_aggregate_columns()?;
-        // Before `migrate_blob_columns_last`: that rebuild names diagram_details'
-        // columns explicitly (the concave ones included), so they must already
-        // exist on an old table when it copies the rows across.
+        // Before `migrate_blob_columns_last`: a column added after that rebuild lands behind
+        // the image BLOB and the table would be rebuilt again on the next open.
         db.migrate_concave_columns()?;
-        // After every diagram_details/diagram_previews/diagram_tilt_curves column-add
-        // migration above, so it rebuilds each table's FINAL column set exactly once
-        // rather than needing to re-detect a moving target.
+        // The two bit-set columns of a re-import (hand edits and the fields the file supplied)
+        // on `diagram_entries`; also before the rebuild, like every column-add.
+        db.migrate_import_identity_columns()?;
+        // After every diagram_details/diagram_tilt_curves column-add migration above, so it
+        // rebuilds each table's FINAL column set exactly once. A new column on one of those
+        // tables is added by a migration ABOVE this line (and the new column is added to the
+        // table definition in `base_schema`/`migrations::schema`).
         db.migrate_blob_columns_last()?;
         db.migrate_tag_tables()?;
-        // After `migrate_tag_tables`: one of its two indexes is on `diagram_tag_links`,
-        // which a database old enough to predate that migration does not have yet.
         db.migrate_search_indexes()?;
-        search::register_fold_function(&db.conn)
-            .context("Failed to register the fold() SQL function")?;
-        Ok(db)
+        Ok(())
     }
 
     /// Opens `db_path` READ-ONLY at the SQLite connection level (`SQLITE_OPEN_READ_ONLY`,
@@ -362,56 +503,17 @@ impl Database {
     /// # Errors
     ///
     /// Returns an error if `db_path` doesn't exist, isn't a valid SQLite database,
-    /// can't be opened read-only (including the `immutable=1` fallback when it's
-    /// attempted -- see this method's doc comment above), or if enabling the
+    /// can't be opened and read from read-only (including the `immutable=1` fallback when it's
+    /// attempted -- see this module's doc comment), or if enabling the
     /// `foreign_keys` pragma, setting the busy timeout, or registering the `fold()` SQL
     /// function fails.
     pub fn open_read_only(db_path: &str) -> Result<Self> {
-        info!("Connecting to database (read-only): {}", db_path);
+        debug!("Connecting to database (read-only): {}", db_path);
         let read_only_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
 
-        let conn = match Connection::open_with_flags(db_path, read_only_flags) {
+        let conn = match Self::open_probed(db_path, read_only_flags) {
             Ok(conn) => conn,
-            Err(primary_err) => {
-                // The `immutable=1` fallback is only ever correct for the specific
-                // failure this module's doc comment describes (a WAL database's `-shm`
-                // file not creatable/writable by this reader) -- any other open
-                // failure (corrupt file, wrong path, permissions on the main file
-                // itself) means `immutable=1` would fail identically or, worse,
-                // "succeed" against something that isn't actually this database.
-                if !is_cantopen_or_readonly(&primary_err) {
-                    return Err(anyhow::anyhow!(
-                        "Failed to open database read-only at {db_path}: {primary_err}"
-                    ));
-                }
-                // `immutable=1` skips the WAL/`-shm` machinery entirely, so it can
-                // never see any write still sitting in an un-checkpointed `-wal` file
-                // -- reading through it while one exists would silently return a STALE
-                // database instead of failing, which is worse than just erroring out
-                // here and telling the caller why.
-                if has_pending_wal_file(db_path) {
-                    return Err(anyhow::anyhow!(
-                        "Failed to open database read-only at {db_path}: {primary_err} (the \
-                         immutable=1 fallback was not attempted: a `-wal` file with \
-                         un-checkpointed writes is present, and immutable=1 would silently read \
-                         stale data instead of those writes)"
-                    ));
-                }
-                debug!(
-                    "open_read_only: primary open of {db_path} failed ({primary_err}) with \
-                     CannotOpen/ReadOnly and no pending -wal file; retrying with the immutable=1 \
-                     URI fallback"
-                );
-                let uri = to_sqlite_immutable_uri(db_path);
-                Connection::open_with_flags(&uri, read_only_flags | OpenFlags::SQLITE_OPEN_URI).map_err(
-                    |fallback_err| {
-                        anyhow::anyhow!(
-                            "Failed to open database read-only at {db_path}: {primary_err} (immutable=1 \
-                             fallback also failed: {fallback_err})"
-                        )
-                    },
-                )?
-            }
+            Err(primary_err) => Self::open_immutable(db_path, read_only_flags, &primary_err)?,
         };
 
         conn.execute("PRAGMA foreign_keys = ON;", [])
@@ -429,9 +531,69 @@ impl Database {
             .context("Failed to register the fold() SQL function")?;
 
         Ok(Self {
+            path: opened_path(&conn),
             conn,
             extents_epoch: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    /// Opens `target` with `flags` and runs one read against the file.
+    ///
+    /// SQLite opens a file's WAL and maps its `-shm` only at the first statement that reads
+    /// the file, so an open alone does not show that a reader in a folder it cannot write to
+    /// can use the database. The probe makes that failure (`CANTOPEN`/`READONLY`) surface here,
+    /// where [`Self::open_immutable`] can answer it, instead of at the caller's first query.
+    fn open_probed(target: &str, flags: OpenFlags) -> rusqlite::Result<Connection> {
+        let conn = Connection::open_with_flags(target, flags)?;
+        conn.prepare("SELECT 1 FROM sqlite_master LIMIT 1")?
+            .exists([])?;
+        Ok(conn)
+    }
+
+    /// The `immutable=1` fallback of [`Self::open_read_only`], tried after the plain read-only
+    /// open failed with `primary_err`. Returns the error to hand the caller when the fallback
+    /// does not apply or does not work.
+    fn open_immutable(
+        db_path: &str,
+        read_only_flags: OpenFlags,
+        primary_err: &rusqlite::Error,
+    ) -> Result<Connection> {
+        // The `immutable=1` fallback is only ever correct for the specific
+        // failure this module's doc comment describes (a WAL database's `-shm`
+        // file not creatable/writable by this reader) -- any other open
+        // failure (corrupt file, wrong path, permissions on the main file
+        // itself) means `immutable=1` would fail identically or, worse,
+        // "succeed" against something that isn't actually this database.
+        if !is_cantopen_or_readonly(primary_err) {
+            anyhow::bail!("Failed to open database read-only at {db_path}: {primary_err}");
+        }
+        // `immutable=1` skips the WAL/`-shm` machinery entirely, so it can
+        // never see any write still sitting in an un-checkpointed `-wal` file
+        // -- reading through it while one exists would silently return a STALE
+        // database instead of failing, which is worse than just erroring out
+        // here and telling the caller why.
+        if has_pending_wal_file(db_path) {
+            anyhow::bail!(
+                "Failed to open database read-only at {db_path}: {primary_err} (the \
+                 immutable=1 fallback was not attempted: a `-wal` file with \
+                 un-checkpointed writes is present, and immutable=1 would silently read \
+                 stale data instead of those writes)"
+            );
+        }
+        debug!(
+            "open_read_only: primary open of {db_path} failed ({primary_err}) with \
+             CannotOpen/ReadOnly and no pending -wal file; retrying with the immutable=1 \
+             URI fallback"
+        );
+        let uri = to_sqlite_immutable_uri(db_path);
+        Self::open_probed(&uri, read_only_flags | OpenFlags::SQLITE_OPEN_URI).map_err(
+            |fallback_err| {
+                anyhow::anyhow!(
+                    "Failed to open database read-only at {db_path}: {primary_err} (immutable=1 \
+                     fallback also failed: {fallback_err})"
+                )
+            },
+        )
     }
 
     /// Creates every table and index a fresh database needs, in one transaction: the tables

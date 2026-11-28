@@ -204,11 +204,11 @@ component ColorActionRow inherits Rectangle {
 
 // The Stone tab's "Preview colour" (shown only while a material preview is on; the design's own
 // colour is the Body Color there). A quick colour change: a pill with a colour dot that opens a
-// small popup -- the same list as the Edit tab's color box for the viewed material: "Material
+// small popup -- the same list as the design's Body Color box for the viewed material: "Material
 // Default", its color variants, the nine one-color presets (only for a stone that looks the same
 // in every direction) and "Custom Color..." (the per-direction editor). No custom material
 // is needed. While the view shows the linked open design a pick is that design's own
-// colour (undoable, like the Edit tab's box); otherwise it only changes this view. Rust
+// colour (undoable, like the Body Color box); otherwise it only changes this view. Rust
 // (`gui::render::render_body_color`) owns every decision and pushes everything shown here
 // through `ViewportModel.render_color_*`; this file holds no colour logic.
 //

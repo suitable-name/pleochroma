@@ -8,8 +8,8 @@
 //! ```text
 //! -> CANCEL   { request_id }
 //! -> PING     { nonce }
-//! <- FRAME    { request_id, first_sample, samples, payload_len, encoding, raw_len }
-//!              + payload -- DELTA, full-res
+//! <- FRAME    { request_id, first_sample, samples, payload_len, encoding, raw_len,
+//!                width, height } + payload -- DELTA, full-res
 //! <- PREVIEW  { request_id, width, height, samples_done, payload_len, encoding, raw_len }
 //!              + payload -- CUMULATIVE, reduced-res
 //! <- PROGRESS { request_id, samples_done }
@@ -19,6 +19,7 @@
 //! <- DISPLAY_FRAME { request_id, samples_done, width, height, encoding, payload_len } + payload
 //! <- FINAL_IMAGE   { request_id, width, height, samples_done, encoding, payload_len } + payload
 //! <- CAPABILITY_CHANGED { render: Option<RenderCapability> }
+//!                          (between stream requests, only on a connection that has made one)
 //! <- NEED_ASSET { content_hash }
 //! -> ASSET    { content_hash, len } + payload
 //! -> CONTRIBUTION { request_id, first_sample, samples, width, height, encoding,
@@ -47,9 +48,20 @@
 //!
 //! `FRAME` and `PREVIEW` carry their radiance payload as a raw frame, never through
 //! `postcard` (see [`crate::radiance`]): each is sent as two consecutive frames, a small
-//! `postcard`-encoded header then the payload bytes verbatim, via [`write_frame_message`]/
-//! [`read_frame_message`] and [`write_preview_message`]/[`read_preview_message`], all of
-//! which cross-check the header's declared `payload_len` against the actual byte count.
+//! `postcard`-encoded header then the payload bytes verbatim. On the wire the header is the
+//! payload of [`StreamEvent::Frame`] / [`StreamEvent::Preview`], written with
+//! [`write_stream_event`] and read with [`read_stream_event`], which cross-check the
+//! header's declared `payload_len` against the actual byte count and read the frame under
+//! that length and the variant's own bound ([`StreamEvent::max_payload_len`]). The
+//! `*_frame_message`/`*_preview_message` functions write and read the same two frames
+//! without the `StreamEvent` tag.
+//!
+//! # `CAPABILITY_CHANGED`
+//!
+//! A coordinator sends [`StreamEvent::CapabilityChanged`] only between stream requests and
+//! only on a connection that has made a stream request. A library session or a connection
+//! used for one-shot requests (jobs, RI ranges, tilt curves) therefore never has it arrive in
+//! place of a single reply.
 //!
 //! # `FRAME` (delta, full resolution) vs `PREVIEW` (cumulative, reduced resolution)
 //!
@@ -113,9 +125,7 @@ mod wire;
 pub use types::{
     BatchDone, BatchItemDoneHeader, BatchItemFailed, BatchItemProgress, BeamTileStats,
     BeamTilesHeader, Cancel, ClientMessage, DisplayFrameHeader, Done, ErrorMsg, FinalImageHeader,
-    FrameHeader, LivePassHeader, Preparing, PreviewHeader, Progress, Stats, StreamEvent,
+    FrameHeader, LivePassHeader, MAX_BATCH_PICTURE_LEN, MAX_BEAM_TILES_PAYLOAD_LEN,
+    MAX_LIVE_PASS_PAYLOAD_LEN, Preparing, PreviewHeader, Progress, Stats, StreamEvent,
 };
-pub use wire::{
-    read_frame_message, read_preview_message, read_stream_event, write_frame_message,
-    write_preview_message, write_stream_event,
-};
+pub use wire::{read_stream_event, write_stream_event};

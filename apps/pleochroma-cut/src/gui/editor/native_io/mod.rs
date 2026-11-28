@@ -1,4 +1,4 @@
-//! File-based import and export for the Edit tab: the edited `.asc` export and the
+//! File-based import and export for the editor: the edited `.asc` export and the
 //! `.psdd` design file save and open.
 //!
 //! # Module split

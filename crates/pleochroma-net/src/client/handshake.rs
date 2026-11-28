@@ -18,10 +18,12 @@
 //! # Why the client re-verifies compatibility itself
 //!
 //! The worker already refuses an incompatible `HELLO`. [`handshake`] does not simply
-//! trust that: when BOTH sides have render capacity, it also runs
-//! [`crate::handshake::verify_compatible`] against the returned `WELCOME`, refusing
+//! trust that: it always compares the `WELCOME`'s protocol version with its own, and when
+//! BOTH sides have render capacity it also runs [`crate::handshake::verify_compatible`]
+//! (version and build hash, [`verify_render_peer`]) against the returned `WELCOME`, refusing
 //! with [`ClientError::Incompatible`] even if the worker's own check somehow passed
-//! something it shouldn't have. Two independent checks, neither trusting the other --
+//! something it shouldn't have. A peer that gains render capacity after the handshake is
+//! checked by the caller with [`verify_render_peer`]. Two independent checks, neither trusting the other --
 //! there is no runtime signal distinguishing "two different physics builds summed
 //! together" from "a converged render", so refusal has to be the default on either
 //! side noticing a mismatch.
@@ -123,15 +125,20 @@ pub fn handshake_with_hello<S: Read + Write>(
             zoning: zoning_tail,
             ..welcome
         };
+        // The protocol version is compared for every peer: a layout this client cannot read
+        // is never a pairing, whatever the peer renders.
+        if welcome.protocol_version != local.protocol_version {
+            return Err(ClientError::Incompatible(
+                handshake::Incompatible::ProtocolVersionMismatch {
+                    local: local.protocol_version,
+                    remote: welcome.protocol_version,
+                },
+            ));
+        }
+        // The build hash only when both sides can render (see the module doc comment).
         #[cfg(feature = "render")]
         if welcome.render.is_some() {
-            let remote_as_hello = Hello::viewer(
-                welcome.protocol_version,
-                welcome.build_hash,
-                welcome.source_hash,
-            );
-            handshake::verify_compatible(local, &remote_as_hello)
-                .map_err(ClientError::Incompatible)?;
+            verify_render_peer(local, &welcome)?;
         }
         return Ok(welcome);
     }
@@ -156,6 +163,26 @@ pub fn handshake_with_hello<S: Read + Write>(
     Err(ClientError::MalformedHandshakeReply)
 }
 
+/// Runs the client's own compatibility check ([`handshake::verify_compatible`]) against a
+/// `WELCOME`: the protocol version and the build hash, which must be known and equal.
+///
+/// [`handshake_with_hello`] calls it for every `WELCOME` that advertises render capacity. A
+/// caller whose peer gains render capacity later, announced by a `CAPABILITY_CHANGED` with
+/// `render: Some(..)`, runs it on the `WELCOME` it kept, so a peer that connected without
+/// capacity is build-checked before it is given render work.
+///
+/// # Errors
+///
+/// [`ClientError::Incompatible`] with the reason [`handshake::verify_compatible`] gives.
+pub fn verify_render_peer(local: &Hello, welcome: &Welcome) -> Result<(), ClientError> {
+    let remote = Hello::viewer(
+        welcome.protocol_version,
+        welcome.build_hash,
+        welcome.source_hash,
+    );
+    handshake::verify_compatible(local, &remote).map_err(ClientError::Incompatible)
+}
+
 /// What a "test connection" operation reports back to the settings UI -- everything a
 /// user picking/configuring a worker would want to see, without committing to a render.
 ///
@@ -165,6 +192,13 @@ pub fn handshake_with_hello<S: Read + Write>(
 /// [`Self::tilt_curves`] reports `TILT_CURVES` availability (check before ever sending a
 /// `TiltCurvesRequest`) -- see [`Welcome`]'s own doc comment.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "render",
+    expect(
+        clippy::struct_excessive_bools,
+        reason = "public API: four independent facts the peer reports, each read on its own"
+    )
+)]
 pub struct ConnectionInfo {
     /// Wire protocol version the peer speaks.
     pub protocol_version: u16,
@@ -179,14 +213,24 @@ pub struct ConnectionInfo {
     /// The payload encoding the server negotiated -- see
     /// [`Welcome::payload_encoding`].
     pub payload_encoding: crate::messages::PayloadEncoding,
+    /// Whether the peer runs the same version from different source: both source hashes are
+    /// known and differ ([`handshake::source_hashes_differ`]). Pairing is allowed and both
+    /// sides log a warning; a front end shows "same version, different source" next to the
+    /// connection. Always `false` for a build without render capacity, which has no source
+    /// hash of its own.
+    pub source_hashes_differ: bool,
     /// `render` builds only: whether the peer accepts `ZoningPayload` messages
     /// ([`Welcome::zoning`]).
     #[cfg(feature = "render")]
     pub zoning: bool,
 }
 
-impl From<Welcome> for ConnectionInfo {
-    fn from(w: Welcome) -> Self {
+impl ConnectionInfo {
+    /// What `welcome` says about the peer, with the source comparison made against `local`,
+    /// the `HELLO` this side sent.
+    #[must_use]
+    pub fn from_welcome(w: Welcome, local: &Hello) -> Self {
+        let remote = Hello::viewer(w.protocol_version, w.build_hash, w.source_hash);
         Self {
             protocol_version: w.protocol_version,
             build_hash: w.build_hash,
@@ -194,9 +238,17 @@ impl From<Welcome> for ConnectionInfo {
             library: w.library,
             tilt_curves: w.tilt_curves,
             payload_encoding: w.payload_encoding,
+            source_hashes_differ: handshake::source_hashes_differ(local, &remote),
             #[cfg(feature = "render")]
             zoning: w.zoning,
         }
+    }
+}
+
+impl From<Welcome> for ConnectionInfo {
+    /// Compares the peer's source hash with this build's own ([`local_hello_for_this_build`]).
+    fn from(w: Welcome) -> Self {
+        Self::from_welcome(w, &local_hello_for_this_build())
     }
 }
 
@@ -211,7 +263,9 @@ impl From<Welcome> for ConnectionInfo {
 ///
 /// Whatever [`handshake`] returns.
 pub fn test_connection<S: Read + Write>(stream: &mut S) -> Result<ConnectionInfo, ClientError> {
-    handshake(stream).map(ConnectionInfo::from)
+    let local = local_hello_for_this_build();
+    handshake_with_hello(stream, &local)
+        .map(|welcome| ConnectionInfo::from_welcome(welcome, &local))
 }
 
 #[cfg(test)]
@@ -331,8 +385,11 @@ mod tests {
         assert_eq!(welcome, scripted_welcome());
 
         // The HELLO this client sent is exactly `local_hello_for_this_build()`.
+        // Decoded as a server decodes it: on a render build the capability marker follows the
+        // struct, which the generic message readers refuse.
         let mut out_cursor = Cursor::new(duplex.out);
-        let sent_hello: Hello = messages::read_message(&mut out_cursor).unwrap();
+        let frame = crate::framing::read_frame(&mut out_cursor).unwrap();
+        let sent_hello: Hello = postcard::from_bytes(&frame).unwrap();
         // The capability marker (render build) is not part of the decoded struct.
         #[cfg(feature = "render")]
         let expected_hello = Hello {
@@ -428,6 +485,74 @@ mod tests {
         );
     }
 
+    /// A `WELCOME` without render capacity is still held to this client's protocol version, but
+    /// not to its build hash (a library-only pairing has no physics to mismatch).
+    #[test]
+    fn a_render_less_welcome_is_checked_for_its_protocol_version_only() {
+        let mut other_version = scripted_welcome();
+        other_version.render = None;
+        other_version.protocol_version = PROTOCOL_VERSION + 1;
+        let mut input = Vec::new();
+        write_message(&mut input, &other_version).unwrap();
+        let err = handshake(&mut DuplexHalf::new(input)).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ClientError::Incompatible(handshake::Incompatible::ProtocolVersionMismatch {
+                    local: PROTOCOL_VERSION,
+                    remote
+                }) if remote == PROTOCOL_VERSION + 1
+            ),
+            "{err:?}"
+        );
+
+        let mut other_build = scripted_welcome();
+        other_build.render = None;
+        other_build.build_hash = [0xAB; 8];
+        let mut input = Vec::new();
+        write_message(&mut input, &other_build).unwrap();
+        assert_eq!(handshake(&mut DuplexHalf::new(input)).unwrap(), other_build);
+    }
+
+    /// The helper a caller runs when a peer gains render capacity after the handshake refuses a
+    /// different build and accepts the same one.
+    #[cfg(feature = "render")]
+    #[test]
+    fn verify_render_peer_compares_version_and_build() {
+        let local = local_hello_for_this_build();
+        let same = scripted_welcome();
+        assert!(verify_render_peer(&local, &same).is_ok());
+
+        let mut other_build = scripted_welcome();
+        other_build.build_hash = [0xAB; 8];
+        assert!(matches!(
+            verify_render_peer(&local, &other_build),
+            Err(ClientError::Incompatible(
+                handshake::Incompatible::BuildHashMismatch { .. }
+                    | handshake::Incompatible::UnknownBuild
+            ))
+        ));
+    }
+
+    /// "Same version, different source" is reported on the connection info, and a peer with
+    /// the same source or an unknown one is not flagged.
+    #[test]
+    fn connection_info_flags_a_differing_source_hash() {
+        let local = local_hello_for_this_build();
+        let same = ConnectionInfo::from_welcome(scripted_welcome(), &local);
+        assert!(!same.source_hashes_differ);
+
+        let mut other_source = scripted_welcome();
+        other_source.source_hash = [0xCD; 8];
+        let known_local = Hello::viewer(local.protocol_version, local.build_hash, [0x11; 8]);
+        let info = ConnectionInfo::from_welcome(other_source.clone(), &known_local);
+        assert!(info.source_hashes_differ);
+
+        other_source.source_hash = handshake::UNKNOWN_BUILD_HASH;
+        let info = ConnectionInfo::from_welcome(other_source, &known_local);
+        assert!(!info.source_hashes_differ);
+    }
+
     #[test]
     fn handshake_reports_a_malformed_reply_as_neither_welcome_nor_error() {
         let mut input = Vec::new();
@@ -475,7 +600,8 @@ mod tests {
         // Only the HELLO frame went out -- nothing that could decode as a
         // ClientMessage/RenderRequest.
         let mut out_cursor = Cursor::new(duplex.out.clone());
-        let _hello: Hello = messages::read_message(&mut out_cursor).unwrap();
+        let frame = crate::framing::read_frame(&mut out_cursor).unwrap();
+        let _hello: Hello = postcard::from_bytes(&frame).unwrap();
         assert_eq!(
             out_cursor.position(),
             out_cursor.get_ref().len() as u64,

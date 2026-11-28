@@ -5,36 +5,30 @@
 //! renderer cannot use ([`DispersionModel::validate`]) reads as `None`, and the caller falls
 //! back to the refractive index and `n_F - n_C` pair that every custom material carries.
 
-use super::convert::narrow;
+use super::convert::{narrow, stored_f64};
 use pleochroma::optics::dispersion::DispersionModel;
 use pleochroma_formats::native::DispersionModelDto;
 
-/// `value` as an `f64` through its shortest round-trip decimal, so a file reads `1.0396122`
-/// rather than `1.0396122051239014`. The decimal identifies the `f32` uniquely, so
-/// [`dispersion_model_from_dto`] gets the identical bits back.
-fn widen(value: f32) -> f64 {
-    value
-        .to_string()
-        .parse::<f64>()
-        .unwrap_or_else(|_| f64::from(value))
-}
-
 /// The file form of `model`.
+///
+/// Every coefficient goes through [`stored_f64`], its shortest
+/// round-trip decimal, so a file reads `1.0396122` rather than `1.0396122051239014` and
+/// [`dispersion_model_from_dto`] gets the identical bits back.
 #[must_use]
 pub fn dispersion_model_dto(model: &DispersionModel) -> DispersionModelDto {
     match *model {
         DispersionModel::Sellmeier1 { b1, c1 } => DispersionModelDto::Sellmeier1 {
-            b1: widen(b1),
-            c1: widen(c1),
+            b1: stored_f64(b1),
+            c1: stored_f64(c1),
         },
         DispersionModel::Sellmeier3 { b, c } => DispersionModelDto::Sellmeier3 {
-            b: b.map(widen),
-            c: c.map(widen),
+            b: b.map(stored_f64),
+            c: c.map(stored_f64),
         },
         DispersionModel::Cauchy { a, b, c } => DispersionModelDto::Cauchy {
-            a: widen(a),
-            b: widen(b),
-            c: widen(c),
+            a: stored_f64(a),
+            b: stored_f64(b),
+            c: stored_f64(c),
         },
     }
 }

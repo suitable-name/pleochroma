@@ -98,8 +98,9 @@ fn process() -> std::sync::MutexGuard<'static, Process> {
     PROCESS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Once per process, before any GPU work, by the entry point: runs the start-up check and
-/// returns the shader cache folder to set, or `None` when the cache stays off. The report is
+/// Runs the start-up check once per process, before any GPU work, from the entry point.
+///
+/// Returns the shader cache folder to set, or `None` when the cache stays off. The report is
 /// kept for the next `Session::new`.
 #[must_use]
 pub fn process_start(platform: &Arc<dyn Platform>) -> Option<PathBuf> {
@@ -267,12 +268,11 @@ pub(super) fn evaluate(
         // `None` means the step belongs to the graphics card itself: both engines are marked and
         // the sheet names Ray-Traced, the default engine.
         let engine = step.engine.unwrap_or(Engine::RayTraced);
-        match step.engine {
-            Some(engine) => file.set_marked(engine, true),
-            None => {
-                file.set_marked(Engine::PathTraced, true);
-                file.set_marked(Engine::RayTraced, true);
-            }
+        if let Some(engine) = step.engine {
+            file.set_marked(engine, true);
+        } else {
+            file.set_marked(Engine::PathTraced, true);
+            file.set_marked(Engine::RayTraced, true);
         }
         let result = format!(
             "{} uses the CPU on this device for now.",
@@ -417,7 +417,10 @@ fn log_text(entry: &LogEntry<'_>) -> String {
     let _ = writeln!(text, "App version: {version}");
     let _ = writeln!(text, "Device: {}", device_summary(facts));
     if let Some(trace) = exit.and_then(|exit| exit.trace_file.as_deref()) {
-        if trace.ends_with(".pb") {
+        if std::path::Path::new(trace)
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("pb"))
+        {
             let _ = writeln!(text, "Trace file: {trace} (Android tombstone, protobuf)");
         } else {
             let _ = writeln!(text, "Trace file: {trace}");
@@ -552,7 +555,7 @@ mod tests {
         };
         assert_eq!(*engine, Engine::RayTraced);
         assert!(log.starts_with("crash-2023"), "{log}");
-        assert!(!step.is_empty());
+        assert_ne!(step, "");
         assert!(outcome.report.notice_due);
         assert!(file.marked(Engine::RayTraced));
         assert!(!file.marked(Engine::PathTraced));
@@ -708,7 +711,7 @@ mod tests {
         let step = open(StepKind::Compile, Some(Engine::RayTraced));
         let _ = run(&mut file, Some(step.clone()), None, 29, "fp");
         let _ = run(&mut file, None, None, 29, "fp");
-        let _ = run(&mut file, Some(step.clone()), None, 29, "fp");
+        let _ = run(&mut file, Some(step), None, 29, "fp");
         assert!(!file.marked(Engine::RayTraced));
         let other = open(StepKind::FirstDispatch, Some(Engine::RayTraced));
         let _ = run(&mut file, Some(other), None, 29, "fp");

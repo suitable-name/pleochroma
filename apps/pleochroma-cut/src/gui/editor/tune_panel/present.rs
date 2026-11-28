@@ -24,7 +24,15 @@ const NOT_SHOWN: f32 = -1.0;
 /// `pleochroma_editor::sweep::chart_path` uses, so a mark lands on the line.
 const MARGIN_X: f64 = 2.0;
 const MARGIN_Y: f64 = 6.0;
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "a layout constant: kept as a plain multiply and add so its value does not move in the last bit"
+)]
 const PLOT_WIDTH: f64 = 100.0 - 2.0 * MARGIN_X;
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "a layout constant: kept as a plain multiply and add so its value does not move in the last bit"
+)]
 const PLOT_HEIGHT: f64 = 100.0 - 2.0 * MARGIN_Y;
 
 /// Two chart values this close are the same height.

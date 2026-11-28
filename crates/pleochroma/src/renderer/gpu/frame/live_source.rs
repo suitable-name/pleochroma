@@ -22,7 +22,7 @@ use super::SHADER_SRC;
 
 /// `@binding` of the live pixel list (`array<u32>`, real pixel indices) in a live variant.
 ///
-/// 140 is used by no shader unit in the shipped sources.
+/// No shader unit of the shipped sources uses this binding.
 pub const LIVE_PIXELS_BINDING: u32 = 140;
 
 /// The pixel lookup line of `transport_generate_ray`, exactly as shipped.
@@ -33,7 +33,12 @@ const LIVE_PIXEL_LOOKUP: &str =
     "let pixel = live_pixels[idx / camera.num_samples + params.pixel_offset];";
 
 /// The declaration appended to a live variant (WGSL module scope is order-independent).
-const LIVE_PIXELS_DECL: &str = "\n// Adaptive pass: the real pixel index of every live \"virtual\" pixel.\n@group(0) @binding(140) var<storage, read> live_pixels: array<u32>;\n";
+fn live_pixels_decl() -> String {
+    format!(
+        "\n// Adaptive pass: the real pixel index of every live \"virtual\" pixel.\n@group(0) \
+         @binding({LIVE_PIXELS_BINDING}) var<storage, read> live_pixels: array<u32>;\n"
+    )
+}
 
 /// `reduce_xyz_live.wgsl`: the per-pixel sample sum plus the odd-sample half-buffer sum.
 pub const LIVE_REDUCE_SHADER_SRC: &str = include_str!("../../shaders/reduce_xyz_live.wgsl");
@@ -49,7 +54,7 @@ pub fn live_variant(source: &str) -> Option<String> {
         return None;
     }
     let mut text = source.replacen(PIXEL_LOOKUP, LIVE_PIXEL_LOOKUP, 1);
-    text.push_str(LIVE_PIXELS_DECL);
+    text.push_str(&live_pixels_decl());
     Some(text)
 }
 
@@ -97,8 +102,8 @@ mod tests {
     };
 
     use super::{
-        LIVE_PIXEL_LOOKUP, LIVE_PIXELS_BINDING, LIVE_PIXELS_DECL, LIVE_REDUCE_ENTRY,
-        LIVE_REDUCE_SHADER_SRC, PIXEL_LOOKUP, event_wavefront_live_generate_source, live_variant,
+        LIVE_PIXEL_LOOKUP, LIVE_PIXELS_BINDING, LIVE_REDUCE_ENTRY, LIVE_REDUCE_SHADER_SRC,
+        PIXEL_LOOKUP, event_wavefront_live_generate_source, live_pixels_decl, live_variant,
         megakernel_live_source,
     };
     use crate::renderer::gpu::{event_wavefront::EwKernel, frame::SHADER_SRC};
@@ -133,7 +138,8 @@ mod tests {
         assert!(live.contains(LIVE_PIXEL_LOOKUP));
         assert!(!live.contains(PIXEL_LOOKUP));
         let (base_head, base_tail) = SHADER_SRC.split_once(PIXEL_LOOKUP).expect("lookup present");
-        let expected = format!("{base_head}{LIVE_PIXEL_LOOKUP}{base_tail}{LIVE_PIXELS_DECL}");
+        let decl = live_pixels_decl();
+        let expected = format!("{base_head}{LIVE_PIXEL_LOOKUP}{base_tail}{decl}");
         assert_eq!(live, expected);
     }
 

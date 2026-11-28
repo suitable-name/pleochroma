@@ -23,6 +23,9 @@ fn empty_design() -> Design {
         PreformSpec::block(2.0, 1.0, 2.0),
         ScheduleMeta {
             gear_teeth: 96,
+            gear_reference_angle: 0.0,
+            symmetry_order: 8,
+            refractive_index: 1.54,
             ..ScheduleMeta::default()
         },
         Vec::new(),

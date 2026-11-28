@@ -22,7 +22,7 @@ use pleochroma_net::{
     messages::{
         Backend, BeamTilePixel, BeamTileRequest, Cancel, ClientMessage, Done, ErrorMsg,
         LiveTileSet, MAX_BEAM_TILE_PIXELS, PeerRole, Progress, RenderCapability, Stats,
-        StreamEvent, decode_beam_tiles_reply, error_codes,
+        StreamEvent, decode_beam_tile_pixels, error_codes,
     },
 };
 use std::{
@@ -103,8 +103,9 @@ fn read_reply(client: &mut ViewerStream) -> Reply {
         let (event, payload) = pleochroma_net::messages::read_stream_event(client).unwrap();
         match event {
             StreamEvent::Progress(_) | StreamEvent::CapabilityChanged { .. } => {}
-            StreamEvent::BeamTiles(_) => {
-                let (header, pixels) = decode_beam_tiles_reply(&event, &payload.unwrap()).unwrap();
+            StreamEvent::BeamTiles(header) => {
+                let pixels =
+                    decode_beam_tile_pixels(&payload.unwrap(), header.pixels as usize).unwrap();
                 return Reply::Tiles(header.request_id, pixels);
             }
             StreamEvent::Error(error) => return Reply::Error(error),

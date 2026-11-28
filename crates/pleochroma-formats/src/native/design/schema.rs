@@ -37,7 +37,7 @@
 //! - `[[tiers]]`: every tier in full, in cutting order ([`TierTable`]).
 //! - `[[concave_tiers]]`: concave (fantasy-cut) tiers with their tool lines, only when
 //!   present ([`ConcaveTierTable`]). The file is then `version = 2` with
-//!   `concave_frame = "v0"`.
+//!   `concave_frame = "v1"` (or `"v0"` for a design stored with the first frame).
 //! - `[[attachments]]`: files that cannot be recomputed, as base64 with size and SHA-256
 //!   ([`AttachmentTable`]).
 //!
@@ -114,7 +114,11 @@
 //! optional `url`, `size`, lowercase hex `sha256` and `data` (standard base64 with
 //! padding, one line). The summed size is limited to [`super::MAX_ATTACHMENT_BYTES`]; a size
 //! or hash that does not match the bytes, a repeated name or an oversize payload makes
-//! the whole file refused, on read and on write.
+//! the whole file refused on read. The writer refuses the same, except that it compares the
+//! length of `data` with the declared size instead of decoding every entry again (see
+//! [`super::to_string`]). A name is a plain file name: no path separator or colon, no
+//! control character, not `.`, `..` or a name ending in a dot or space, not a Windows device
+//! name, and unique without regard to case.
 //!
 //! # What is deliberately absent
 //!
@@ -254,13 +258,22 @@ pub const DESIGN_VERSION_PLANES: u32 = 4;
 /// tiers, relations and a plane-set preform.
 pub const DESIGN_VERSION_MEET_PICKS: u32 = 5;
 
-/// The concave-tier frame convention this build writes and reads.
+/// The first concave-tier frame convention; this build reads it and writes it back for a
+/// design that was stored with it.
 ///
 /// It fixes where X, Y, Z are measured from and what θ is relative to. Stored next to the
-/// tiers because the numbers mean nothing without it; a reader that meets any
-/// other string refuses the file. `pleochroma-cut-core`'s `concave_frame`
-/// module owns the convention itself and asserts it equals this string.
+/// tiers because the numbers mean nothing without it; a reader that meets a string other
+/// than [`CONCAVE_FRAME_V0`] and [`CONCAVE_FRAME_V1`] refuses the file.
+/// `pleochroma-cut-core`'s `concave_frame` module owns the convention itself and asserts
+/// it equals this string.
 pub const CONCAVE_FRAME_V0: &str = "v0";
+
+/// The concave-tier frame convention a new design gets.
+///
+/// The contact point's tie-break is taken in the placement's own frame, so a symmetric
+/// concave tier gets symmetric tools. `pleochroma-cut-core`'s `concave_frame` module owns the convention itself and asserts
+/// it equals this string.
+pub const CONCAVE_FRAME_V1: &str = "v1";
 
 /// Upper bound on the number of tiers a file may hold (flat and concave together).
 pub const MAX_DESIGN_TIERS: usize = 10_000;
@@ -444,7 +457,9 @@ pub struct DesignFile {
     /// [`DESIGN_VERSION_RELATIONS`] for a file in which a tier has an `angle_relation`,
     /// [`DESIGN_VERSION_PLANES`] for a file whose preform is a plane set, or
     /// [`DESIGN_VERSION_MEET_PICKS`] for a file in which a tier has a `meet_pick`
-    /// (see [`DesignFile::needed_version`]).
+    /// (see [`DesignFile::needed_version`]). The writer refuses a value below
+    /// [`DesignFile::needed_version`], so a field changed after construction needs this
+    /// updated too.
     #[serde(default = "default_version")]
     pub version: u32,
     /// Real-world girdle diameter in millimetres, when the design is anchored.
@@ -454,8 +469,8 @@ pub struct DesignFile {
     /// every tier carries its full geometry either way.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub draft: bool,
-    /// The frame convention the concave tiers are expressed in: [`CONCAVE_FRAME_V0`]
-    /// when [`Self::concave_tiers`] is non-empty, empty otherwise. Declared
+    /// The frame convention the concave tiers are expressed in: [`CONCAVE_FRAME_V0`] or
+    /// [`CONCAVE_FRAME_V1`] when [`Self::concave_tiers`] is non-empty, empty otherwise. Declared
     /// ahead of every table: a TOML scalar written after a table header would
     /// belong to that table.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -597,16 +612,29 @@ impl DesignFile {
 
     /// Sets [`Self::concave_tiers`] and keeps the two fields that depend on them
     /// consistent: a non-empty list makes the file [`DESIGN_VERSION_CONCAVE`] with
-    /// [`CONCAVE_FRAME_V0`]; an empty one restores the planar header (version
+    /// [`CONCAVE_FRAME_V1`]; an empty one restores the planar header (version
     /// [`DESIGN_VERSION`], no frame), so a planar design can never be written as
     /// version 2. A document whose tiers carry relations stays
     /// [`DESIGN_VERSION_RELATIONS`] either way (see [`Self::needed_version`]).
+    /// A design stored with another frame goes through [`Self::with_concave_tiers_in`].
     #[must_use]
-    pub fn with_concave_tiers(mut self, concave_tiers: Vec<ConcaveTierTable>) -> Self {
+    pub fn with_concave_tiers(self, concave_tiers: Vec<ConcaveTierTable>) -> Self {
+        self.with_concave_tiers_in(CONCAVE_FRAME_V1, concave_tiers)
+    }
+
+    /// [`Self::with_concave_tiers`] with the frame string of the design the tiers belong
+    /// to ([`CONCAVE_FRAME_V0`] or [`CONCAVE_FRAME_V1`]). The frame is written only next
+    /// to a non-empty list; the writer refuses any other string.
+    #[must_use]
+    pub fn with_concave_tiers_in(
+        mut self,
+        frame: &str,
+        concave_tiers: Vec<ConcaveTierTable>,
+    ) -> Self {
         self.concave_frame = if concave_tiers.is_empty() {
             String::new()
         } else {
-            CONCAVE_FRAME_V0.to_string()
+            frame.to_string()
         };
         self.concave_tiers = concave_tiers;
         self.version = self.needed_version();

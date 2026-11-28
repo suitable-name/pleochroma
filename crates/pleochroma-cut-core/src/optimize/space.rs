@@ -27,7 +27,7 @@
 //! so the candidate that gets solved and scored is the design the user would really get.
 
 use super::{
-    candidate::{MAX_SAFE_CANDIDATE_ANGLE_DEG, candidate_angle_is_safe},
+    candidate::{MAX_SAFE_CANDIDATE_ANGLE_DEG, candidate_angle_is_safe, free_tier_indices_with},
     options::OptimizeOptions,
 };
 use crate::design::{Design, FacetSide, mast_through, tier_plane_ranges};
@@ -36,8 +36,9 @@ use pleochroma::geometry::meet_solver::{MeetConstraint, SolvedTier};
 use std::collections::BTreeMap;
 
 /// The smallest mast a hinge may produce. A hinge behind the plane (or on the axis)
-/// gives a mast at or below this and the candidate is dropped.
-const MIN_HINGE_MAST: f64 = 1e-9;
+/// gives a mast at or below this and the candidate is dropped. The projection's depth
+/// variables obey the same floor.
+pub(super) const MIN_HINGE_MAST: f64 = 1e-9;
 
 /// How far either side of a tier's current angle a multi-start run draws starting
 /// angles from when the request gives the tier no bounds: the editor's default range.
@@ -55,6 +56,25 @@ pub(super) struct Anchor {
     hinge: DVec3,
     /// The azimuth of that facet's normal, radians.
     azimuth_rad: f64,
+}
+
+/// The tiers a run of `design` may vary, with the anchor of every anchored one among them
+/// ([`measure_anchors`], on the starting design's `solved` and `planes`).
+///
+/// An anchored tier with no facet plane to read an azimuth from cannot turn about its hinge,
+/// so it is not part of the run.
+pub(super) fn free_tiers_with_anchors(
+    design: &Design,
+    options: &OptimizeOptions,
+    solved: &[SolvedTier],
+    planes: &[(DVec3, f64)],
+) -> (Vec<usize>, BTreeMap<usize, Anchor>) {
+    let mut free = free_tier_indices_with(design, options);
+    let anchors = measure_anchors(design, options, &free, solved, planes);
+    free.retain(|&tier| {
+        options.anchored_hinge(design, tier).is_none() || anchors.contains_key(&tier)
+    });
+    (free, anchors)
 }
 
 /// The anchor of every tier in `free` that `options` lets turn about a hinge, measured on
@@ -142,6 +162,9 @@ pub(super) struct SearchSpace {
     /// Anchor of every free tier that is varied as an anchored tier.
     anchors: BTreeMap<usize, Anchor>,
     pub(super) feasible: Option<super::constrained::FeasibleSpace>,
+    /// Whether one finite-difference probe of this run is known to be worth a thread. Every
+    /// copy of the space shares it, so a run learns it once.
+    probe_cost: std::sync::Arc<super::constrained::projection_probes::ProbeCost>,
 }
 
 impl SearchSpace {
@@ -158,7 +181,13 @@ impl SearchSpace {
             bounds,
             anchors,
             feasible: None,
+            probe_cost: std::sync::Arc::default(),
         }
+    }
+
+    /// What the projections of this run know about the cost of one probe.
+    pub(super) fn probe_cost(&self) -> &super::constrained::projection_probes::ProbeCost {
+        &self.probe_cost
     }
 
     /// Whether `angle_deg` is inside tier `tier_index`'s bounds (always, without any).
@@ -224,5 +253,40 @@ impl SearchSpace {
             design.tiers[tier_index].constraint = MeetConstraint::ScaleReference(mast);
         }
         settle_relations(design)
+    }
+
+    /// The height (along the axis) of tier `tier_index`'s hinge; `None` for a tier that
+    /// turns about none.
+    pub(super) fn hinge_height(&self, tier_index: usize) -> Option<f64> {
+        self.anchors.get(&tier_index).map(|anchor| anchor.hinge.y)
+    }
+
+    /// Pins the anchored tier `tier_index` of `design`, at the angle it has now, through its
+    /// hinge moved along the axis to `height`.
+    ///
+    /// What a stretch of the stone along the axis does to the tier: the hinge keeps its place
+    /// seen from above and changes its height. `false` when no usable mast exists; a tier
+    /// without a hinge is left alone (`true`).
+    pub(super) fn pin_at_hinge_height(
+        &self,
+        design: &mut Design,
+        tier_index: usize,
+        height: f64,
+    ) -> bool {
+        let Some(anchor) = self.anchors.get(&tier_index) else {
+            return true;
+        };
+        let angle_deg = design.tiers[tier_index].angle_deg;
+        let mast = mast_through(
+            angle_deg,
+            anchor.azimuth_rad,
+            FacetSide::of_angle_deg(angle_deg),
+            DVec3::new(anchor.hinge.x, height, anchor.hinge.z),
+        );
+        if !(mast.is_finite() && mast > MIN_HINGE_MAST) {
+            return false;
+        }
+        design.tiers[tier_index].constraint = MeetConstraint::ScaleReference(mast);
+        true
     }
 }

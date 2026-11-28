@@ -51,7 +51,7 @@ fn a_design_without_a_pick_writes_no_pick_and_no_version_5() {
     assert!(!design_text(&design).contains("meet_pick"));
     let loaded = reopen(&design);
     assert!(loaded.design.tier_meet_picks.is_empty());
-    assert!(loaded.load_notes.is_empty());
+    assert_eq!(loaded.load_notes, [] as [String; 0]);
 }
 
 /// C8: a picked design is version 5 and equal after a reload.
@@ -62,7 +62,7 @@ fn a_pick_round_trips_as_version_5() {
     let text = design_text(&design);
     assert!(text.starts_with("format = \"pleochroma-design\"\nversion = 5\n"));
     let loaded = design_from_str(&text).expect("opens");
-    assert!(loaded.load_notes.is_empty());
+    assert_eq!(loaded.load_notes, [] as [String; 0]);
     assert_eq!(loaded.design.tier_meet_pick(2), Some(&pick));
     assert_eq!(loaded.design.tier_meet_pick(0), None);
     assert_eq!(loaded.design.tier_meet_picks, design.tier_meet_picks);

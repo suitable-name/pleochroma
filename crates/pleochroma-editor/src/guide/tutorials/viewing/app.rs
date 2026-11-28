@@ -11,8 +11,7 @@ use crate::guide::{
     Goal, Guide, GuideCategory, GuideStep, StartingState,
     tutorials::viewing_events::{
         GLOSSARY_OPENED, HELP_OPENED, HIGH_CONTRAST_CHANGED, INTERFACE_MODE_CHANGED,
-        LARGE_HANDLES_CHANGED, LIVE_RENDER_OPENED, SHORTCUTS_OPENED, TIER_SELECTED,
-        UI_SCALE_CHANGED,
+        LARGE_HANDLES_CHANGED, SHORTCUTS_OPENED, TIER_SELECTED, UI_SCALE_CHANGED,
     },
 };
 
@@ -85,7 +84,7 @@ fn interface_mode() -> Guide {
             "A hidden setting keeps its value and still applies.",
         )
         .actions([
-            "Simple hides the Tilt Curve button, the RI Override of the Stone tab, and the advanced rows of the Render tab: library thumbnails, motion preview resolution, live and local compute and max ray bounces. In Edit it also hides the Tune, Run, Trials and Variants parts of the Optimize and History tabs.",
+            "Simple hides the Tilt Curve button, the RI Override and Preview As... of the Stone tab, the Viewer card and the Tilt, Turn and Spin rows of the Lighting tab, and the advanced rows of the Render tab: library thumbnails, motion preview resolution, live and local compute and max ray bounces. In the tier editor it also hides the Tune, Run, Trials and Variants parts of the Optimize and History tabs.",
             "When one of those settings is not at its default, the tab says Some advanced settings are in use.",
             "The command palette has Use the Simple Interface and Use the Advanced Interface as well.",
         ])
@@ -219,10 +218,10 @@ fn larger_handles() -> Guide {
             "The bigger handles show on the selected facet.",
         )
         .actions([
-            "Click the Edit tab, then a facet of the stone in the Solid view.",
+            "Click a facet of the stone in the Solid view.",
         ])
         .check("The handles A, D and I are bigger than before, and the line under the toolbar names what each one does.")
-        .why("Switch Larger Handles off in the same place if you prefer the small ones. Snap to Gear Steps When Dragging is in the same section; it is the Snap toggle of the Edit viewport.")
+        .why("Switch Larger Handles off in the same place if you prefer the small ones. Snap to Gear Steps When Dragging is in the same section; it is the Snap toggle of the picture.")
         .goal(event(TIER_SELECTED), "A facet selected")
         .highlight("solid_viewport")
         .allow(VIEWPORT),
@@ -263,7 +262,6 @@ fn command_palette() -> Guide {
             "While the palette is open this panel stays visible at the top right of the window, so you can keep reading it.",
         )
         .actions([
-            "Click the Edit tab above the picture, if it is not open.",
             "Press Ctrl+K and type diag.",
             "Check that the highlighted row reads Diagram View, then press Enter.",
         ])
@@ -305,8 +303,9 @@ fn keyboard() -> Guide {
         .actions([
             "File: Ctrl+N new, Ctrl+O open, Ctrl+S save, Ctrl+Shift+S save as.",
             "History: Ctrl+Z undo, Ctrl+Y redo. Solving: F5.",
-            "Tabs: Ctrl+1, Ctrl+2 and Ctrl+3 switch the three top tabs, and Ctrl+E toggles Live Render and Edit.",
-            "Solid viewport: 1, 2, 3, 4 and 5 switch the view mode, and S toggles Slice.",
+            "Places: Ctrl+1, Ctrl+2 and Ctrl+3 switch the three top tabs, and Ctrl+E folds and unfolds the side panel of the Design place.",
+            "Picture: 1, 2, 3, 4 and 5 switch the view mode, and S toggles Slice.",
+            "Search: Ctrl+F searches the library, and Ctrl+Shift+F filters the tier list.",
             "Everywhere: Ctrl+K opens the palette, Ctrl+, Preferences, F1 help for the screen, Esc backs out, and ? shows every shortcut.",
         ])
         .why("A key that types a character does nothing while you are typing in a text box, so a comma in a name stays a comma.")
@@ -315,10 +314,10 @@ fn keyboard() -> Guide {
     .step(
         GuideStep::new(
             "Switch the view with a key",
-            "The number keys choose the Solid viewport's view mode.",
+            "The number keys choose the picture's view mode.",
         )
         .actions([
-            "Click the Edit tab above the picture, then click an empty part of the window so that no text box has the keyboard.",
+            "Click an empty part of the window so that no text box has the keyboard.",
             "Press 4 for the Diagram view.",
         ])
         .check("The Diagram view shows three flat panels.")
@@ -339,16 +338,15 @@ fn keyboard() -> Guide {
     )
     .step(
         GuideStep::new(
-            "Swap tabs",
-            "Ctrl+E flips between Live Render and Edit.",
+            "Fold the side panel",
+            "Ctrl+E folds the side panel of the Design place away to its rail, so the picture takes the room, and unfolds it again.",
         )
         .actions([
             "Press Ctrl+E.",
-            "Press Ctrl+E again to come back to the Edit tab.",
+            "Press Ctrl+E again to bring the panel back.",
         ])
-        .check("The Live Render view opens, and the second press brings back the Edit tab.")
-        .goal(event(LIVE_RENDER_OPENED), "The Live Render view")
-        .highlight("live_render_tab")
+        .check("The panel folds to a narrow rail, and the second press shows it again.")
+        .why("From Cutting Instructions or Files & Downloads, Ctrl+E goes to the Design place first.")
         .allow(VIEWPORT_TABS),
     )
     .step(

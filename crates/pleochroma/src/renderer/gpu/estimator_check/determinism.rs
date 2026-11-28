@@ -8,7 +8,7 @@ use crate::{
 };
 
 use super::{
-    all_polished_finishes, camera_params_for, dispatch_transport, round_brilliant_planes,
+    all_polished_finishes, camera_params_for, dispatch_transport_repeated, round_brilliant_planes,
     test_camera, tier3_material,
 };
 
@@ -35,6 +35,11 @@ impl DeterminismResult {
 /// and no atomics means GPU scheduling order can never affect the result (see
 /// `shaders/spectral_transport.wgsl`'s doc comment), so the two runs' `out_xyz` buffers
 /// must be bit-for-bit identical.
+///
+/// # Panics
+///
+/// Panics if the context recorded a GPU failure or the first run is an all-zero image: two zero
+/// runs agree, so a rejected dispatch would pass.
 #[must_use]
 pub fn run_determinism(ctx: &crate::renderer::gpu::GpuContext) -> DeterminismResult {
     let camera = test_camera();
@@ -59,11 +64,12 @@ pub fn run_determinism(ctx: &crate::renderer::gpu::GpuContext) -> DeterminismRes
         0.0,
         0.0,
         wb.to_array(),
-    );
+    )
+    .with_debug_buffers_disabled();
     let total = (width * height * samples) as usize;
 
     let finishes = all_polished_finishes(planes.len());
-    let run1 = dispatch_transport(
+    let [run1, run2] = dispatch_transport_repeated(
         ctx,
         &camera_params,
         &params,
@@ -72,14 +78,12 @@ pub fn run_determinism(ctx: &crate::renderer::gpu::GpuContext) -> DeterminismRes
         &finishes,
         total,
     );
-    let run2 = dispatch_transport(
-        ctx,
-        &camera_params,
-        &params,
-        &gpu_material,
-        &planes,
-        &finishes,
-        total,
+
+    // A dispatch that wrote nothing leaves both runs at their zero-initialised buffers, which
+    // agree; the daylight image of a gem has light in it.
+    assert!(
+        run1.xyz.iter().any(|&v| v != 0.0),
+        "run_determinism: the dispatch produced an all-zero image"
     );
 
     let mismatches = run1

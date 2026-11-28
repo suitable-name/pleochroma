@@ -42,7 +42,7 @@ use crate::{
         materials::GemMaterial,
         raytracer::{
             Camera, HitRecord, LightingPreset, Ray, build_plane_soa, intersect_stone,
-            intersect_stone::intersect_stone_soa_side,
+            intersect_stone::intersect_stone_soa_side, shading_normal_near_edge,
         },
     },
     renderer::{
@@ -73,6 +73,11 @@ const KEPT_MISMATCHES: usize = 24;
 
 /// Rounding radius used for the shading-normal queries.
 const ROUNDING_RADIUS: f32 = 0.04;
+
+/// Absolute tolerance per component of the planar edge rounding against the CPU's
+/// `shading_normal_near_edge`: the smoothstep blend moves by up to ~37 per unit of plane
+/// distance, so GPU FMA contraction in the four distances reaches a few 1e-6.
+const PLANAR_ROUNDING_TOLERANCE: f32 = 5e-5;
 
 /// One probe query, 48 bytes -- `ToolProbeCase` in `tool_probe.wgsl`.
 #[repr(C)]
@@ -589,8 +594,7 @@ fn check_scenario(
         .map(|&(p, facet, n)| ProbeCase::shading(p, facet, n))
         .collect();
     let with_tools = probe.run(planes, tools, &cases);
-    let planar = probe.run(planes, &[], &cases);
-    for ((&(p, facet, n), got), plain) in hits.iter().zip(&with_tools).zip(&planar) {
+    for (&(p, facet, n), got) in hits.iter().zip(&with_tools) {
         // A probe point within 1e-4 of a tool boundary may land on either side on the GPU.
         if facet < planes.len() && !tools_clear_of_probes(tools, p, n) {
             result.excluded_knife_edge += 1;
@@ -598,13 +602,18 @@ fn check_scenario(
         }
         result.compared += 1;
         let got = Vec3::new(got.b[0], got.b[1], got.b[2]);
-        let plain = Vec3::new(plain.b[0], plain.b[1], plain.b[2]);
-        let (expected, why) = if facet >= planes.len() || near_tool(tools, p, n) {
-            (n, "the geometric normal")
+        // The planar rounding is the CPU's `shading_normal_near_edge`, not the same kernel run
+        // without tools: an error in the megakernel's rounding must not agree with itself.
+        let (expected, why, tolerance) = if facet >= planes.len() || near_tool(tools, p, n) {
+            (n, "the geometric normal", 1e-5)
         } else {
-            (plain, "the planar edge rounding")
+            (
+                shading_normal_near_edge(planes, p, facet, n, ROUNDING_RADIUS),
+                "the planar edge rounding",
+                PLANAR_ROUNDING_TOLERANCE,
+            )
         };
-        if (got - expected).abs().max_element() > 1e-5 {
+        if (got - expected).abs().max_element() > tolerance {
             result.note(
                 name,
                 &format!("shading at {p:?} facet {facet}: GPU {got:?} != {why} {expected:?}"),
@@ -632,7 +641,7 @@ fn tools_clear_of_probes(tools: &[ToolPrimitive], point: Vec3, normal: Vec3) -> 
 ///
 /// # Panics
 ///
-/// Panics on `wgpu` API misuse.
+/// Panics if the context recorded a GPU failure, and on `wgpu` API misuse.
 #[must_use]
 pub fn run(ctx: &GpuContext) -> ToolCheckResult {
     let planes = StandardGemCuts::standard_round_brilliant();
@@ -642,6 +651,7 @@ pub fn run(ctx: &GpuContext) -> ToolCheckResult {
     for (name, tools) in scenarios() {
         check_scenario(&probe, &name, &planes, &tools, &mut rng, &mut result);
     }
+    ctx.assert_no_failure("tool_check::run");
     result
 }
 

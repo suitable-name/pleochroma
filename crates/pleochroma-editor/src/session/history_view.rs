@@ -32,6 +32,11 @@ pub struct JumpOutcome {
     pub change: Option<EditChange>,
     /// The step the design stands at now.
     pub position: usize,
+    /// Whether every step the jump walked (either direction) was finish-only
+    /// ([`pleochroma_cut_core::Edit::keeps_masts`]), so a solve that was current before the
+    /// jump is still the design's solve. `true` when nothing moved. A failed replay carries
+    /// no such flag: treat it as stale.
+    pub finish_only: bool,
 }
 
 /// Why [`EditorSession::jump_to`] did not reach the position.
@@ -186,12 +191,22 @@ impl EditorSession {
         self.expire_relation_notice();
         let before = self.tier_counts();
         let mut moved = false;
+        let mut finish_only = true;
         let failure = loop {
             let current = self.history.len_undo();
             if current == position {
                 break None;
             }
-            match self.step_history(position > current, &mut composed) {
+            let forward = position > current;
+            // The edit the step replays is the one `keeps_masts` classifies, as for a single
+            // undo or redo.
+            let next = if forward {
+                self.history.peek_redo()
+            } else {
+                self.history.peek_undo()
+            };
+            finish_only &= next.is_some_and(|edit| edit.keeps_masts(&self.design));
+            match self.step_history(forward, &mut composed) {
                 Ok(true) => moved = true,
                 // Nothing left to replay in that direction, which the range check above
                 // rules out; stop rather than loop.
@@ -204,6 +219,7 @@ impl EditorSession {
             None => Ok(JumpOutcome {
                 change,
                 position: self.history.len_undo(),
+                finish_only,
             }),
             Some(error) => Err(JumpFailure {
                 error: JumpError::Replay {
@@ -324,6 +340,62 @@ mod tests {
             3,
             "a jump never loses a step"
         );
+    }
+
+    /// Steps 1 to 3: add a tier (geometry), then two finish-only edits.
+    fn add_then_two_finishes() -> EditorSession {
+        let mut session = EditorSession::fresh();
+        session
+            .apply(Edit::AddTier {
+                index: 0,
+                tier: tier("P1", -40.0),
+            })
+            .unwrap();
+        session
+            .apply(Edit::SetTierNote {
+                index: 0,
+                note: Some("a".to_string()),
+            })
+            .unwrap();
+        session
+            .apply(Edit::SetTierNote {
+                index: 0,
+                note: Some("b".to_string()),
+            })
+            .unwrap();
+        session
+    }
+
+    #[test]
+    fn a_jump_over_finish_steps_only_reports_finish_only_both_ways() {
+        let mut session = add_then_two_finishes();
+        let back = session.jump_to(1).unwrap();
+        assert!(back.finish_only, "backward over two finish steps");
+        let forward = session.jump_to(3).unwrap();
+        assert!(forward.finish_only, "forward over two finish steps");
+    }
+
+    #[test]
+    fn a_jump_over_a_geometry_step_is_not_finish_only() {
+        let mut session = add_then_two_finishes();
+        assert!(
+            !session.jump_to(0).unwrap().finish_only,
+            "back over the add"
+        );
+        assert!(
+            !session.jump_to(2).unwrap().finish_only,
+            "forward over the add"
+        );
+        let (mut session, _) = three_adds();
+        assert!(!session.jump_to(1).unwrap().finish_only);
+    }
+
+    #[test]
+    fn a_jump_that_moves_nothing_is_finish_only() {
+        let mut session = add_then_two_finishes();
+        let outcome = session.jump_to(3).unwrap();
+        assert_eq!(outcome.change, None);
+        assert!(outcome.finish_only);
     }
 
     #[test]

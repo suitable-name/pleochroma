@@ -6,7 +6,7 @@ Some choices are about you and your screen, not about one design: how many contr
 you want to see, how big everything is, whether the colors are easy to read, and
 whether the drag handles are easy to grab with a finger or a pen. They all live in
 one place, the **Preferences** dialog. This chapter covers each one, and the two
-viewport buttons the app now remembers between sessions. Every choice is saved
+picture buttons the app remembers between sessions. Every choice is saved
 automatically and comes back the next time you start the app.
 
 ## Opening Preferences
@@ -42,15 +42,21 @@ nothing else, so your designs, your settings and your files are never affected.
 A brand-new installation starts in **Simple**. An installation that already has saved
 settings starts in **Advanced**, with every control shown.
 
-In the two viewports and their dialogs, Simple mode hides the **Tilt Curve** button;
-in the Parameters dock's Render tab, the Library Thumbnails card (Preview Image Size and
+On the picture of the Design place and in its dialogs, Simple mode hides the **Tilt Curve** button;
+in the side panel's Render tab, the Library Thumbnails card (Preview Image Size and
 Preview Samples), Motion Preview Resolution, the Compute card (Live Compute with its live
 transfer, Local Compute), the Ray-Traced View card and Max Ray Bounces (Chapter 2); the two Library Thumbnails sliders
 also appear as Picture Quality in the preview question, in both modes (Chapter 2); in
-the Stone tab, the RI Override;
+the Stone tab, the RI Override and **Preview As...** (which shows the stone in another
+material without changing the design; a preview that is running keeps its badge with
+**Back to design** on the picture in both interfaces); in
+the Lighting tab, the **Viewer** block (Surface Glare, Head Shadow) and the three pose
+rows of Stone Pose (Tilt, Turn and Spin; Reset, **Face the Camera**, **Product Shot** and
+the Alt+drag stay);
 and in the tilt video export, Max Ray Bounces, Color Space, Transfer and the
-folder-name template (Chapter 14). A hidden setting keeps its value and still
-applies. When one of the hidden render settings is not at its default, the tab says
+folder-name template (Chapter 14). The **Diagnostics** button and the Ray-Traced view
+are shown in both interfaces. A hidden setting keeps its value and still
+applies. When one of the hidden render or lighting settings is not at its default, the tab says
 "Some advanced settings are in use. Switch to Advanced to see them." The Reset This
 Tab button restores a tab's defaults in both modes, hidden settings included.
 
@@ -62,8 +68,8 @@ where it is described):
   table filter; the imported-meet line; and "Exact Scale Value" in the Meets list
   (it is shown when the tier already uses it). The Optimize tab's advanced controls
   are hidden too. In History and Variants, the per-row save-as-variant icon and
-  "Compare Text" are hidden. The VS BASELINE figures card of the Edit viewport (Chapter 5) shows the figures
-  alone in Simple and adds the changes and Keep as Trial in Advanced. The Optimize
+  "Compare Text" are hidden. The figures card of the picture (Chapter 5) reads FACE-UP and shows the figures
+  alone in Simple; in Advanced it reads VS BASELINE and adds the changes and Keep as Trial. The Optimize
   tab hides its Tune view, Run settings, Trials and Variants (Chapter 8). The Angle Sweep's Two Tiers mode is in the Angle Sweep dialog, which
   is itself Advanced (Edit > Angle Sweep). The Tier tab's "+ Add Concave Tier" and Offset stay
   visible.
@@ -114,7 +120,7 @@ The choice follows the tilt average wherever the app shows one for a design you 
 looking at:
 
 - the **Tilt Average** rows and the summary sentence of the Compare window (Chapter 14);
-- the Measure Tilt cells of the Baseline figures card in the Edit viewport (Chapter 5).
+- the Measure Tilt cells of the Baseline figures card on the picture (Chapter 5).
 
 Each of these prints its range in a caption, for example "Tilt average to ±90°", so a
 figure is never read under the wrong range. A change applies at once to the rows that
@@ -140,10 +146,10 @@ The Advanced **Render & Output** tab also has **Ray-Traced View** settings:
 Anti-Aliasing (Off, 4×, 8×, 16×) and Fire. They are saved independently from the
 Path-Traced target samples. Ray-Traced finishes after its fixed taps and bypasses
 the live denoiser. Its approximation note lists the omitted optical effects.
-The selected viewport mode is saved but startup still opens Solid in both viewports.
+The selected view is saved but startup still opens Solid.
 
 The **Denoise Live View** switch (on by default) is not in the Preferences dialog: it
-sits in the Parameters dock's Render & Output tab. It smooths the grain out of the
+sits in the side panel's Render tab. It smooths the grain out of the
 live picture while it builds up, and it is the same switch as **Denoise Merged Image**
 in the remote worker dialog (Chapter 10), so changing one changes the other. It is
 saved with your settings like the choices above (`denoise_enabled` in
@@ -169,7 +175,7 @@ or with low vision. It takes effect **immediately**, in the main window and in t
 Compare and Rough Planner windows, including ones you open later.
 
 Everything the app draws itself follows the switch: panels, dialogs, chips, toggles,
-the tilt graph with its grid and hover card, the hint badges over the Live Render
+the tilt graph with its grid and hover card, the hint badges over the
 picture and the warning banners. The standard buttons, text boxes, drop-down lists,
 sliders, number boxes and scroll bars are always drawn in the dark look with white
 text, in normal mode and in high contrast, whatever your system theme is (the app
@@ -252,7 +258,7 @@ Adaptive Sampling in the Viewport, and where beams apply they win over the path 
 Switching the setting off gives back the usual picture exactly.
 
 **Instant Lighting Changes With Beams** (off by default) works only while Beam Tracing in
-Still Views is on; until then the switch is greyed out and its hint says so. The still view
+Still Views is on; until then the switch is grayed out and its hint says so. The still view
 then keeps the stone's beams in memory, and changing the lighting preset, the light
 direction, the exposure or the head shadow re-lights the stone at once, without tracing the
 beams again. The re-lit stone equals a fresh beam picture under the new lighting. Moving
@@ -282,7 +288,7 @@ that needs a cache builds it again. Your designs, pictures and settings are not 
 
 ## Direct Manipulation
 
-**Larger Handles** makes the angle, depth and index handles on the Solid viewport
+**Larger Handles** makes the angle, depth and index handles on the picture
 (Chapter 13) about 60 % bigger, and makes the area you can grab around each one just
 as much bigger. It is meant for touch screens and pens, where a fingertip is far
 less precise than a mouse. A touch screen also has no "hover", so with larger
@@ -301,7 +307,7 @@ and the other follows.
   repeated around the whole symmetric set or is a single index.
 - The Slice tool itself is **not** remembered. While it is on, a left drag draws a
   line instead of turning the stone, so every session starts with it off.
-- The Solid viewport's **Crystal Axis** pill, which draws the stone's crystal axis over it
+- The picture's **Crystal Axis** toggle, which draws the stone's crystal axis over it
   (Chapter 25), is remembered too. It also switches itself on for the rest of a session
   the first time you set an axis.
 
@@ -347,7 +353,7 @@ Every button, switch, list and field of the dialogs and windows can be reached w
 **Tab** and **Shift+Tab**, and pressed with **Space** or **Enter**; the control that has
 the keyboard shows a bright ring. **Esc** closes the dialog (or backs out of its
 comparison or confirmation first). Hover any control for a one-sentence tooltip that
-says what it does, and the reason when it is greyed out. A round **?** button in the
+says what it does, and the reason when it is grayed out. A round **?** button in the
 header of a dialog opens the manual page for it.
 
 - **Lists** (the tutorial browser, Retarget's options, the angle table, the manual's

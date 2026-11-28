@@ -21,9 +21,7 @@ fn at_of(mark: Option<&Mark>) -> f32 {
 
 /// A mark's words, or nothing.
 fn text_of(mark: Option<&Mark>) -> slint::SharedString {
-    mark.map(|mark| mark.text.as_str())
-        .unwrap_or_default()
-        .into()
+    mark.map_or_default(|mark| mark.text.as_str()).into()
 }
 
 /// The slint tick of a built one; a folded name has row -1.

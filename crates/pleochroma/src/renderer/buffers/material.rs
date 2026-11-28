@@ -11,6 +11,7 @@ use crate::optics::{
     absorption::{AbsorptionBand, BandShape},
     dispersion::DispersionModel,
     materials::{CrystalSystem, GemMaterial, OpticalCharacter},
+    raytracer::scattering::hg::{clamped_asymmetry, clamped_sigma_s},
 };
 
 /// One dispersion curve (`optics::dispersion::DispersionModel`), GPU-encoded.
@@ -203,7 +204,11 @@ pub struct GpuGemMaterial {
     pub crystal_system: u32,
     /// Optical character.
     pub optical_character: u32,
-    /// Is pleochroic.
+    /// Is pleochroic (`1` when the absorption tensor says so).
+    ///
+    /// No shader branches on this field: the megakernel declares it only to keep the struct
+    /// layout, and `layout_echo.wgsl` is the one shader that reads it (the layout check copies it
+    /// to its output). The field stays so the layout does not move.
     pub is_pleochroic: u32,
     /// O ray band count.
     pub o_ray_band_count: u32,
@@ -214,7 +219,8 @@ pub struct GpuGemMaterial {
     /// E ray bands.
     pub e_ray_bands: [GpuAbsorptionBand; MAX_ABSORPTION_BANDS],
     /// Inclusion/subsurface scattering: mirrors
-    /// `optics::materials::GemMaterial::scattering_sigma_s`/`scattering_g` exactly.
+    /// `optics::materials::GemMaterial::scattering_sigma_s`/`scattering_g` as the CPU reads them
+    /// (`clamped_sigma_s`, `clamped_asymmetry`: NaN becomes 0, the values are limited).
     pub scattering_sigma_s: f32,
     /// Scattering g.
     pub scattering_g: f32,
@@ -415,8 +421,8 @@ impl GpuGemMaterial {
             e_ray_band_count,
             o_ray_bands,
             e_ray_bands,
-            scattering_sigma_s: material.scattering_sigma_s,
-            scattering_g: material.scattering_g,
+            scattering_sigma_s: clamped_sigma_s(material.scattering_sigma_s),
+            scattering_g: clamped_asymmetry(material.scattering_g),
             edge_rounding_radius: material.edge_rounding_radius,
             has_beta_ray: u32::from(absorption.beta_ray.is_some()),
             beta_ray_band_count,
@@ -470,10 +476,7 @@ impl DispersionParams {
             param_b,
             param_c: [0.0; 4],
             c_axis_and_birefringence: [c_axis.x, c_axis.y, c_axis.z, material.birefringence_delta],
-            is_anisotropic: u32::from(
-                material.crystal_system != CrystalSystem::Cubic
-                    && material.birefringence_delta.abs() > 1e-4,
-            ),
+            is_anisotropic: u32::from(is_anisotropic(material)),
             biaxial_delta_beta_alpha: material.biaxial_delta_beta_alpha.unwrap_or(0.0),
             has_biaxial_delta: u32::from(material.biaxial_delta_beta_alpha.is_some()),
             _pad_tail: 0.0,
@@ -485,6 +488,14 @@ impl DispersionParams {
             },
         }
     }
+}
+
+/// Whether the optics treat `material` as anisotropic: its crystal system is not cubic and
+/// `|birefringence_delta|` exceeds `1e-4`. The one rule behind the CPU tracer's
+/// `RayMaterialContext::is_anisotropic` and the uploaded `DispersionParams::is_anisotropic`.
+#[must_use]
+pub fn is_anisotropic(material: &GemMaterial) -> bool {
+    material.crystal_system != CrystalSystem::Cubic && material.birefringence_delta.abs() > 1e-4
 }
 
 /// The encoding of an absent band set (`material.absorption.beta_ray` is `None`): a zero count

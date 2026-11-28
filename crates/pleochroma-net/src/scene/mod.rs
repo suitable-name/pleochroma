@@ -17,6 +17,16 @@
 pub mod effects;
 pub mod material_inclusions;
 mod serialize;
+mod validate;
+
+pub use validate::{MAX_BACKDROP, MAX_MATERIAL_NAME_LEN, MAX_PLAUSIBLE_RI, MIN_PLAUSIBLE_RI};
+
+/// The most facet planes a scene may carry.
+///
+/// A plausible cut has well under a thousand facets. Without a cap, a huge plane list could
+/// make the plane buffers and the GPU encoding spend unbounded time and memory before any
+/// sample is traced. [`effects::MAX_FACET_SURFACES`] is this value: a facet word needs a plane.
+pub const MAX_PLANES: usize = 4096;
 
 use pleochroma::{
     geometry::{GpuFacetPlane, ToolPrimitive},
@@ -30,7 +40,10 @@ use pleochroma::{
 /// `Serialize` is hand-written (`serialize.rs`): the same fields in the same order, except that
 /// human-readable output (JSON job files) leaves out a default `effects` record, a
 /// `stone_shadow` that is `false`, a `tray_reflection` of `0.0`, an unturned
-/// `hdr_orientation` and a `Branching` `estimator`.
+/// `hdr_orientation`, a `Branching` `estimator`, a centred `camera_pan` and an identity
+/// `stone_pose`.
+///
+/// A scene from a peer or a file is checked with [`SceneState::validate`] before it is used.
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct SceneState {
     /// Output image width, in pixels.

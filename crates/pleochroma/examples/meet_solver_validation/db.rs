@@ -2,12 +2,34 @@
 //! `attached_files` together with its printed proportions, and locates the
 //! database file relative to the current working directory.
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 
 use crate::types::AscRow;
 
-/// Loads every `.asc` attachment row from the database in a stable order.
-pub fn load_asc_rows(conn: &Connection) -> Vec<AscRow> {
+/// The rows [`load_asc_rows`] read, and how many rows it could not convert.
+pub struct LoadedRows {
+    /// The converted rows, in query order.
+    pub rows: Vec<AscRow>,
+    /// How many rows were dropped because a column did not convert.
+    pub dropped: usize,
+    /// The first conversion error, when any row was dropped.
+    pub first_error: Option<String>,
+}
+
+/// Opens the catalogue read-only: it never creates a file, so a missing database is an error
+/// and not an empty file that the next run would find first.
+///
+/// # Errors
+///
+/// The sqlite error text when the file cannot be opened.
+pub fn open_read_only(path: &str) -> Result<Connection, String> {
+    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| format!("cannot open {path} read-only: {error}"))
+}
+
+/// Loads every `.asc` attachment row from the database in a stable order. A row whose column
+/// does not convert is counted, with the first error kept, never dropped silently.
+pub fn load_asc_rows(conn: &Connection) -> LoadedRows {
     let mut stmt = conn
         .prepare(
             "SELECT af.detail_id, af.content, dd.cw_ratio, dd.pw_ratio, \
@@ -31,19 +53,50 @@ pub fn load_asc_rows(conn: &Connection) -> Vec<AscRow> {
             })
         })
         .expect("query attached_files");
-    rows.filter_map(Result::ok).collect()
+    let mut loaded = LoadedRows {
+        rows: Vec::new(),
+        dropped: 0,
+        first_error: None,
+    };
+    for row in rows {
+        match row {
+            Ok(row) => loaded.rows.push(row),
+            Err(error) => {
+                loaded.dropped += 1;
+                loaded.first_error.get_or_insert_with(|| error.to_string());
+            }
+        }
+    }
+    loaded
 }
 
-/// Locates `facet_diagrams.sqlite` relative to the working directory.
-pub fn find_db_path() -> String {
-    for candidate in [
+/// Locates `facet_diagrams.sqlite`: `explicit` when given (it must exist), else the first of
+/// three paths relative to the working directory that exists.
+///
+/// # Errors
+///
+/// A message naming what was looked for when nothing exists.
+pub fn find_db_path(explicit: Option<&str>) -> Result<String, String> {
+    if let Some(path) = explicit {
+        return if std::path::Path::new(path).is_file() {
+            Ok(path.to_string())
+        } else {
+            Err(format!("{path} does not exist"))
+        };
+    }
+    let candidates = [
         "facet_diagrams.sqlite",
         "../../facet_diagrams.sqlite",
         "../facet_diagrams.sqlite",
-    ] {
-        if std::path::Path::new(candidate).exists() {
-            return candidate.to_string();
-        }
-    }
-    "facet_diagrams.sqlite".to_string()
+    ];
+    candidates
+        .iter()
+        .find(|candidate| std::path::Path::new(candidate).is_file())
+        .map(|candidate| (*candidate).to_string())
+        .ok_or_else(|| {
+            format!(
+                "no facet_diagrams.sqlite found (looked for {}); run from the workspace root or pass --db <path>",
+                candidates.join(", ")
+            )
+        })
 }

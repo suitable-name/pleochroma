@@ -117,9 +117,9 @@ pub(in crate::gui::editor) fn setup_open_native_callback(
 /// not resume through the Save/Discard dialog: [`PendingUnsavedAction`] has no variant that
 /// carries a path to resume at. Refusing loses nothing.
 ///
-/// `landing` says whether the design takes the cutter to the Edit view when it lands: Open
+/// `landing` says whether the design takes the cutter to the Design place when it lands: Open
 /// Recent and the restore prompt do, a design given on the command line does not (the app
-/// starts on Live Render).
+/// starts on the Design place).
 pub(in crate::gui::editor) fn open_recent_native_path(
     ui: &MainWindow,
     state: &Rc<RefCell<EditorState>>,
@@ -166,7 +166,7 @@ pub(in crate::gui::editor) fn open_recent_native_path(
 struct OpenTerms {
     /// The re-check for edits made while the file was chosen or read.
     guard: ReplaceGuard,
-    /// Whether the design shows the Edit view when it lands.
+    /// Whether the design shows the Design place when it lands.
     landing: Landing,
 }
 
@@ -175,7 +175,7 @@ struct OpenTerms {
 /// the picked design to the replace-state path for its kind. `None` (a cancelled
 /// picker or a read that already toasted its failure) does nothing.
 ///
-/// A design that landed is reported to [`landing::design_landed`], which shows the Edit view
+/// A design that landed is reported to [`landing::design_landed`], which shows the Design place
 /// as `terms.landing` says. The open paths refresh at once (`finish_state_replace`), so the
 /// view changes here, after that refresh: the viewport is the new design's by then, or its
 /// first solve is running in the background and claims it when it lands.
@@ -244,7 +244,7 @@ pub(in crate::gui::editor) fn do_open_native(
 ) {
     // Captured now, after the dirty check (or the Save/Discard answer that resumed this call).
     // The picker is asynchronous and the editor stays interactive while it is open.
-    // A design the cutter picks shows the Edit view when it lands.
+    // A design the cutter picks shows the Design place when it lands.
     let terms = OpenTerms {
         guard: ReplaceGuard::capture(&state.borrow(), true),
         landing: Landing::ShowEditView,

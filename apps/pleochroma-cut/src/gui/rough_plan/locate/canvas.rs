@@ -63,7 +63,7 @@ fn path(spec: PathSpec) -> CanvasPath {
 pub(super) fn slot(name: &str, photo: Option<&Photo>, status: String, active: bool) -> PhotoSlot {
     PhotoSlot {
         name: name.into(),
-        file: photo.map(Photo::file_name).unwrap_or_default().into(),
+        file: photo.map_or_default(Photo::file_name).into(),
         status: status.into(),
         active,
         loaded: photo.is_some(),
@@ -150,7 +150,7 @@ impl CanvasView {
     pub(super) fn new(photo: Option<&Photo>, drawing: Drawing) -> Self {
         let (markers, paths) = drawing;
         Self {
-            image: photo.map(|p| p.image.clone()).unwrap_or_default(),
+            image: photo.map_or_default(|p| p.image.clone()),
             width: photo.map_or(1, |p| i32::try_from(p.size[0]).unwrap_or(i32::MAX)),
             height: photo.map_or(1, |p| i32::try_from(p.size[1]).unwrap_or(i32::MAX)),
             has_photo: photo.is_some(),

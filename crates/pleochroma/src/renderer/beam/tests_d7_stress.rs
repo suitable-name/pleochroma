@@ -5,8 +5,9 @@
 //! and the overflow of an engine's pixel cap (batches are cut under the memory cap, and an engine
 //! that still declines hands over to the CPU, same image). Every row asserts no panic, no lost tile
 //! (every pixel written exactly once) and finite, non-negative pixels, and prints its numbers. The
-//! long rows are `#[ignore]`d: run them with `cargo test -- --ignored`. The time bounds are
-//! generous named constants.
+//! long rows are `#[ignore]`d and run in step 09 of `scripts/run_beam_tests.sh --with-long`, which
+//! runs every ignored row (the whole-frame 8K row among them). The time bounds are generous named
+//! constants; they are assertions only when `PLEOCHROMA_BEAM_TIME_ASSERTS` is set.
 
 use std::{sync::atomic::AtomicBool, time::Duration};
 
@@ -21,7 +22,7 @@ use super::{
     },
     frame::BeamFrame,
     pipeline::{batch_share, runs_for_share, tile_cost},
-    tests_support::{BeamRig, MAX_BOUNCES, diamond, glass, sapphire},
+    tests_support::{BeamRig, MAX_BOUNCES, assert_time_within, diamond, glass, sapphire},
 };
 use crate::{
     geometry::{GpuFacetPlane, cuts::StandardGemCuts},
@@ -145,7 +146,7 @@ fn s6_scene(rig: &BeamRig) -> FrameScene<'_> {
 }
 
 #[test]
-#[ignore = "stress: run with --ignored"]
+#[ignore = "stress: scripts/run_beam_tests.sh --with-long (step 09) runs it"]
 fn the_s6_stone_at_8k_renders_a_tile_set_spread_over_the_frame() {
     // The whole 8K frame is too long for a test with a residual; this is the job's stone at the
     // job's size on a small tile set: a block at the center, and the first and last tile.
@@ -172,11 +173,11 @@ fn the_s6_stone_at_8k_renders_a_tile_set_spread_over_the_frame() {
     let pixels = check_finished(&run, (S6_WIDTH, S6_HEIGHT), (S6_TILE, S6_SPP), Some(&live));
     assert_eq!(pixels, members.len() * (S6_TILE * S6_TILE) as usize);
     assert!(run.stats.leaves > 0, "the center tiles hold the stone");
-    assert!(run.elapsed <= S6_TILES_BOUND, "took {:?}", run.elapsed);
+    assert_time_within("s6 tile set", run.elapsed, S6_TILES_BOUND);
 }
 
 #[test]
-#[ignore = "stress: run with --ignored (the whole 8K frame, beam part only, about 1.2 GB of image)"]
+#[ignore = "stress: scripts/run_beam_tests.sh --with-long (step 09) runs it (the whole 8K frame, beam part only, about 1.2 GB of image)"]
 fn the_s6_stone_at_8k_renders_the_whole_frame_beam_part() {
     let rig = BeamRig::pentalume(sapphire());
     let scene = s6_scene(&rig);
@@ -191,7 +192,7 @@ fn the_s6_stone_at_8k_renders_the_whole_frame_beam_part() {
     assert!(run.image.pixels.iter().all(|p| p.is_finite()));
     assert!(run.image.pixels.iter().all(|p| p.min_element() >= 0.0));
     assert!(run.stats.leaves > 0);
-    assert!(run.elapsed <= S6_FRAME_BOUND, "took {:?}", run.elapsed);
+    assert_time_within("s6 whole frame", run.elapsed, S6_FRAME_BOUND);
 }
 
 // ---- a 200-facet design ----
@@ -228,7 +229,7 @@ fn the_generated_polyhedron_has_the_facets_it_was_asked_for() {
 }
 
 #[test]
-#[ignore = "stress: run with --ignored"]
+#[ignore = "stress: scripts/run_beam_tests.sh --with-long (step 09) runs it"]
 fn a_200_facet_design_renders_every_tile_once_and_deterministically() {
     let rig = BeamRig::new(
         tangent_polyhedron(MANY_FACETS),
@@ -252,15 +253,36 @@ fn a_200_facet_design_renders_every_tile_once_and_deterministically() {
     );
     assert_eq!(pixels, (SMALL_FRAME * SMALL_FRAME) as usize);
     assert!(first.stats.leaves > 0);
-    assert!(first.elapsed <= SMALL_BOUND, "took {:?}", first.elapsed);
+    assert_time_within("200 facets", first.elapsed, SMALL_BOUND);
     let again = render_cpu(&bench, None, "200 facets, again");
     assert_eq!(image_bits(&first.image), image_bits(&again.image));
+}
+
+#[test]
+fn a_frame_with_partial_edge_tiles_renders_every_pixel_once() {
+    // 20 x 12 pixels in 8 pixel tiles: the last tile column is 4 wide and the last row 4 high.
+    let (width, height) = (20_u32, 12_u32);
+    let rig = BeamRig::cube(glass());
+    let scene = FrameScene {
+        width,
+        height,
+        ..rig.scene(SMALL_FRAME, MAX_BOUNCES)
+    };
+    let bench = Bench::new(
+        &rig,
+        &scene,
+        beam_settings(4, SMALL_SPP),
+        fixed_settings(SMALL_SPP, SMALL_SPP, SMALL_TILE),
+    );
+    let run = render_cpu(&bench, None, "partial edge tiles");
+    let pixels = check_finished(&run, (width, height), (SMALL_TILE, SMALL_SPP), None);
+    assert_eq!(pixels, (width * height) as usize);
 }
 
 // ---- grazing fan-out ----
 
 #[test]
-#[ignore = "stress: run with --ignored"]
+#[ignore = "stress: scripts/run_beam_tests.sh --with-long (step 09) runs it"]
 fn a_camera_a_few_degrees_above_the_girdle_plane_renders_every_tile_once() {
     for pitch in GRAZING_PITCHES {
         let rig = BeamRig::new(
@@ -285,11 +307,7 @@ fn a_camera_a_few_degrees_above_the_girdle_plane_renders_every_tile_once() {
             None,
         );
         assert_eq!(pixels, (SMALL_FRAME * SMALL_FRAME) as usize);
-        assert!(
-            run.elapsed <= SMALL_BOUND,
-            "{label}: took {:?}",
-            run.elapsed
-        );
+        assert_time_within(&label, run.elapsed, SMALL_BOUND);
     }
 }
 
@@ -400,14 +418,14 @@ fn an_engine_over_its_cap_declines_to_the_cpu_and_the_batches_that_fit_stay_on_i
     assert_written_exactly_once(&run, size, SMALL_TILE, None);
 }
 
-#[test]
-fn a_cap_decline_and_a_later_device_loss_in_one_render_still_give_the_same_image() {
-    // Two engines: the first over its cap on the whole batch, the second losing its device after
-    // its first fragments; the pipeline's CPU engine finishes. No panic, nothing lost.
+/// Two engines: the first over its cap on the whole batch, the second losing its device after
+/// its first fragments; the pipeline's CPU engine finishes. No panic, nothing lost. `cap_of` gives
+/// the memory cap of the render from its frame.
+fn decline_then_device_loss(cap_of: impl FnOnce(&FrameScene<'_>) -> Option<u64>) -> Run {
     let rig = BeamRig::cube(glass());
     let scene = rig.scene(SMALL_FRAME, MAX_BOUNCES);
     let cancel = AtomicBool::new(false);
-    let bench = cap_bench(&rig, &scene, Some(1));
+    let bench = cap_bench(&rig, &scene, cap_of(&scene));
     let expected = image_bits(&render_cpu(&bench, None, "cap reference").image);
     let logs = [InjectionLog::new(), InjectionLog::new()];
     let first = Injected::new(bench.cpu(2), "first", &logs[0]).with_pixel_cap(TILE_PIXELS - 1);
@@ -429,6 +447,24 @@ fn a_cap_decline_and_a_later_device_loss_in_one_render_still_give_the_same_image
     assert!(logs[1].lost());
     assert_eq!(image_bits(&run.image), expected);
     assert_written_exactly_once(&run, (SMALL_FRAME, SMALL_FRAME), SMALL_TILE, None);
+    run
+}
+
+/// A memory cap of one byte makes every tile residual-only, so no beam fragment is traced.
+#[test]
+fn a_cap_decline_and_a_later_device_loss_with_every_tile_residual_only_give_the_same_image() {
+    let run = decline_then_device_loss(|_| Some(1));
+    assert_eq!(run.stats.fragments, 0, "every tile is residual-only");
+}
+
+/// The widest-tile cap keeps every tile's beams, as in the cap-overflow row above.
+#[test]
+fn a_cap_decline_and_a_later_device_loss_with_beam_fragments_give_the_same_image() {
+    let run = decline_then_device_loss(|scene| {
+        let costs = cap_tile_costs(scene);
+        Some(costs.iter().copied().max().expect("some tile") * 2)
+    });
+    assert!(run.stats.fragments > 0, "the beams of the tiles are traced");
 }
 
 #[test]

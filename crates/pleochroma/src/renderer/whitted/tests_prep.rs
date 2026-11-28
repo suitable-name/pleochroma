@@ -39,7 +39,7 @@ fn integrated_rgb(spectrum: impl Fn(f32) -> f32) -> Vec3 {
         let wavelength = f32::from(wavelength);
         sum += Vec3::from_array(cie_1931_cmf(wavelength)) * (spectrum(wavelength) * 5.0);
     }
-    ColorSpace::Srgb.xyz_to_linear(sum / 106.856)
+    ColorSpace::Srgb.xyz_to_linear(sum / crate::color::cie1931::CIE_1931_Y_INTEGRAL_5NM)
 }
 
 /// The binned transmission of one mode alone (isotropic), for comparing against spectra.
@@ -649,4 +649,83 @@ fn one_chain_when_fire_is_off_or_dispersion_is_negligible() {
             assert_eq!(prep.chains[0].mask, Vec3::ONE);
         }
     }
+}
+
+#[test]
+fn an_unbounded_bounce_count_is_clamped_to_the_chain_depth_limit() {
+    let camera = Camera::new(0.0, 0.0, 3.0, 42.0);
+    let material = GemMaterial::diamond();
+    let scene = FrameScene {
+        camera: &camera,
+        width: 1,
+        height: 1,
+        planes: &[],
+        facet_finishes: &[],
+        material: &material,
+        max_bounces: u32::MAX,
+        environment: LightingPreset::LightTent.studio(1.0, 0.0, 0.0),
+    };
+    let prep = WhittedPrep::new(&scene, Fluorescence::none(), RayOptions::default()).unwrap();
+    assert_eq!(prep.max_depth, super::MAX_DEPTH);
+    let scene = FrameScene {
+        max_bounces: 12,
+        ..scene
+    };
+    let prep = WhittedPrep::new(&scene, Fluorescence::none(), RayOptions::default()).unwrap();
+    assert_eq!(prep.max_depth, 12);
+}
+
+#[test]
+fn the_approximation_list_names_what_the_engine_leaves_out() {
+    use crate::optics::raytracer::{
+        FacetFinish,
+        surface::{FacetSurface, SurfaceScene},
+    };
+
+    fn frame<'a>(camera: &'a Camera, material: &'a GemMaterial) -> FrameScene<'a> {
+        FrameScene {
+            camera,
+            width: 1,
+            height: 1,
+            planes: &[],
+            facet_finishes: &[],
+            material,
+            max_bounces: 12,
+            environment: LightingPreset::LightTent.studio(1.0, 0.0, 0.0),
+        }
+    }
+
+    let camera = Camera::new(0.0, 0.0, 3.0, 42.0);
+    let clear = GemMaterial::new_custom("clear", 1.57, 0.0, 0.0, [0.0; 3]);
+    let clear_frame = frame(&camera, &clear);
+    assert_eq!(
+        super::approximations(&clear_frame, &SurfaceScene::IDEAL),
+        [] as [super::WhittedApproximation; 0]
+    );
+
+    let ametrine = GemMaterial::by_name("Ametrine").expect("zoned built-in");
+    let listed = super::approximations(&frame(&camera, &ametrine), &SurfaceScene::IDEAL);
+    assert!(listed.contains(&super::WhittedApproximation::Zoning));
+
+    // A ground word renders once folded into the finishes; a polish roughness is listed.
+    let ground = [FacetSurface::ground(0.3, 0.0)];
+    let surface = SurfaceScene {
+        facet_surfaces: &ground,
+        ..SurfaceScene::IDEAL
+    };
+    let merged = super::merged_finishes(&clear_frame, &surface);
+    assert_eq!(merged.as_ref(), [FacetFinish::Frosted]);
+    assert_eq!(
+        super::approximations(&clear_frame, &surface),
+        [] as [super::WhittedApproximation; 0]
+    );
+    let rough = [FacetSurface::polished(50.0, 1.0)];
+    let surface = SurfaceScene {
+        facet_surfaces: &rough,
+        ..SurfaceScene::IDEAL
+    };
+    assert_eq!(
+        super::approximations(&clear_frame, &surface),
+        [super::WhittedApproximation::SurfaceFinish]
+    );
 }

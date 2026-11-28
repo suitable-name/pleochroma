@@ -10,16 +10,20 @@
 //! # Duplicates
 //!
 //! A file is a duplicate when its bytes were already seen in this call, or when the
-//! library already holds an entry with the same `local://<file name>` url whose stored
-//! design file has exactly these bytes. The same name with different bytes replaces the
-//! entry (the desktop's rule; hand-entered metadata is carried over, the cached previews
-//! are dropped) and counts as added.
+//! library already holds an entry with the same `local://<file name>` url (names that differ
+//! only in letter case or Unicode form are the same name) whose stored design file has exactly
+//! these bytes. The same name with different bytes is decided by [`local::reconcile_import`]:
+//! a newer version of the stored design replaces the entry (the desktop's rule; a hand-edited
+//! field keeps its value, the cached previews are dropped) and counts as added, and a file that
+//! is another design under a taken name is stored under the next free `name (2)` beside the
+//! first, counts as added and is counted in [`ImportReport::renamed`] too.
 //!
-//! The one exception is a name a synced design already has (the paired computer's own
-//! `local://` imports): that design is written only by the sync, so the file is stored under
-//! the next free `name (2)` instead, and importing it again is then a duplicate of that copy.
+//! A name a synced design already has (the paired computer's own `local://` imports) is taken
+//! in the same way: that design is written only by the sync, so the file is stored under the
+//! next free `name (2)`, and importing it again is then a duplicate of that copy.
 
 use std::{
+    cell::Cell,
     collections::HashSet,
     panic::{AssertUnwindSafe, catch_unwind},
 };
@@ -28,7 +32,7 @@ use pleochroma_editor::files::InputFileKind;
 use pleochroma_formats::native::sha256_hex;
 use pleochroma_vault::{
     db::sqlite::Database,
-    local::{self, ExistingRow, ImportFailure, ImportKind, ImportStage, ImportedAsc},
+    local::{self, ImportFailure, ImportKind, ImportStage, ImportTarget, ImportedAsc},
 };
 use pleochroma_web_core::input::MAX_DESIGN_FILE_BYTES;
 use tracing::warn;
@@ -38,7 +42,6 @@ use super::{
     handle::db_error,
     measure::{apply_measured_metadata, fill_designer_info},
     search::is_live_mirror,
-    store::numbered_name,
 };
 use crate::platform::PickedFile;
 
@@ -50,7 +53,11 @@ struct Job {
 
 /// What storing one parsed design came to.
 enum Stored {
+    /// A new entry, or a newer version of the entry of the same design.
     Added,
+    /// The file was another design under a taken name: a new entry under the next free
+    /// numbered name.
+    AddedUnderNewName,
     Duplicate,
 }
 
@@ -94,6 +101,10 @@ impl LibraryHandle {
             };
             match self.store_imported(parsed) {
                 Ok(Stored::Added) => report.added += 1,
+                Ok(Stored::AddedUnderNewName) => {
+                    report.added += 1;
+                    report.renamed += 1;
+                }
                 Ok(Stored::Duplicate) => report.duplicates += 1,
                 Err(message) => report.failed.push((name, message)),
             }
@@ -111,7 +122,7 @@ impl LibraryHandle {
     fn name_clear_of_synced(&self, file_name: &str) -> Result<String, String> {
         let database = self.lock();
         for number in 1..=999_u32 {
-            let candidate = numbered_name(file_name, number);
+            let candidate = local::numbered_name(file_name, number);
             if !is_live_mirror(&database, &format!("local://{candidate}")) {
                 return Ok(candidate);
             }
@@ -120,38 +131,61 @@ impl LibraryHandle {
         Err("Too many designs in the library share this name.".to_owned())
     }
 
-    /// Writes one parsed design: a new row, or a replacement of the row with the same
-    /// url (a byte-identical file is a duplicate and writes nothing).
+    /// Writes one parsed design: a new row, a replacement of the row of the same design
+    /// stored under the same file name (a byte-identical file is a duplicate and writes
+    /// nothing), or, for another design under a taken name, a new row under the next free
+    /// numbered name.
+    ///
+    /// The row is found with `local_entry_id_for_file_name` and the file settled against it with
+    /// [`local::reconcile_import`]. The fields the file supplies are taken before the merge
+    /// ([`local::supplied_fields`]) and stored with the design in one transaction
+    /// (`save_design_with_extras`), so a failure in the tags or marks fails the whole import
+    /// instead of leaving a half-written row.
     fn store_imported(&self, parsed: ImportedAsc) -> Result<Stored, String> {
         let ImportedAsc {
-            entry,
+            mut entry,
             mut detail,
             derived_from_entry_id,
             extras,
         } = parsed;
+        let supplied = local::supplied_fields(&entry, &detail);
         let database = self.lock();
-        let existing_id = database
-            .diagram_entry_id_for_url(&entry.url)
-            .map_err(db_error("The library could not be checked for the file"))?;
-        let existing = match existing_id {
-            Some(id) => database
-                .get_diagram_full(id)
-                .map_err(db_error("The stored design could not be read"))?,
-            None => None,
-        };
-        let replaced = match local::reconcile_with_existing(&mut detail, existing.as_ref(), true) {
-            ExistingRow::Identical => return Ok(Stored::Duplicate),
-            ExistingRow::Replaced => true,
-            ExistingRow::Absent => false,
-        };
+        let file_name = entry
+            .url
+            .strip_prefix("local://")
+            .unwrap_or(&entry.url)
+            .to_owned();
+        let existing = existing_record(&database, &file_name)?;
+        let (entry, detail, replaced, renamed) =
+            match local::reconcile_import(&mut entry, &mut detail, existing.as_ref(), true) {
+                ImportTarget::Identical => return Ok(Stored::Duplicate),
+                ImportTarget::Absent => (entry, detail, false, false),
+                ImportTarget::Replaced => {
+                    // The row found may spell the name in another letter case or Unicode form:
+                    // it is that row that is written.
+                    if let Some(row) = &existing {
+                        entry.url.clone_from(&row.url);
+                    }
+                    (entry, detail, true, false)
+                }
+                ImportTarget::OtherDesign => {
+                    // Another design under a taken name stays beside the first. Nothing was
+                    // changed in `entry` and `detail`; the file goes in under a free name, where
+                    // no row exists to settle it against.
+                    let free = free_name(&database, &file_name)?;
+                    let moved = ImportedAsc {
+                        entry,
+                        detail,
+                        derived_from_entry_id,
+                        extras: local::ImportedExtras::default(),
+                    }
+                    .renamed(&free);
+                    (moved.entry, moved.detail, false, true)
+                }
+            };
         let id = database
-            .save_design(&entry, &detail, local::LOCAL_SOURCE_ID)
+            .save_design_with_extras(&entry, &detail, &extras, supplied, local::LOCAL_SOURCE_ID)
             .map_err(db_error("The design could not be stored"))?;
-        // Tags, the ignored mark and the planner exclusion a design file carries. Only
-        // sets: a re-import never clears what the row already has.
-        if let Err(error) = local::apply_imported_extras(&database, id, &extras) {
-            warn!("Library import: could not restore the tags and marks of entry #{id}: {error}");
-        }
         if replaced {
             invalidate_caches(&database, id);
         } else if let Some(source) = derived_from_entry_id {
@@ -161,8 +195,48 @@ impl LibraryHandle {
         if replaced {
             self.remove_thumbs(id);
         }
-        Ok(Stored::Added)
+        Ok(if renamed {
+            Stored::AddedUnderNewName
+        } else {
+            Stored::Added
+        })
     }
+}
+
+/// The stored record of the design file `file_name`, if the library holds one.
+fn existing_record(
+    database: &Database,
+    file_name: &str,
+) -> Result<Option<pleochroma_vault::model::entry::FullDiagramRecord>, String> {
+    let Some(id) = database
+        .local_entry_id_for_file_name(file_name)
+        .map_err(db_error("The library could not be checked for the file"))?
+    else {
+        return Ok(None);
+    };
+    database
+        .get_diagram_full(id)
+        .map_err(db_error("The stored design could not be read"))
+}
+
+/// The first of `file_name`, `name (2)`, `name (3)` and so on that no entry of the library has.
+fn free_name(database: &Database, file_name: &str) -> Result<String, String> {
+    let lookup_failed = Cell::new(false);
+    let free = local::free_local_name(file_name, |candidate| {
+        database
+            .local_entry_id_for_file_name(candidate)
+            .map_or_else(
+                |_| {
+                    lookup_failed.set(true);
+                    true
+                },
+                |id| id.is_some(),
+            )
+    });
+    if lookup_failed.get() {
+        return Err("The library could not be checked for a free file name.".to_owned());
+    }
+    free.ok_or_else(|| "Too many designs in the library share this name.".to_owned())
 }
 
 /// Sorts the picked files into import jobs; files that cannot be imported at all are
@@ -239,18 +313,12 @@ fn failure_text(failure: ImportFailure) -> String {
     }
 }
 
-/// Deletes the cached previews, tilt curves and solid extents of `id`, which describe
-/// the geometry a replacement just overwrote. Logged, not propagated: the import itself
-/// succeeded.
+/// Deletes the cached previews, tilt curves, solid extents and solid hull of `id` in one
+/// transaction: they describe the geometry a replacement just overwrote. Logged, not
+/// propagated: the import itself succeeded.
 pub(super) fn invalidate_caches(database: &Database, id: i64) {
-    if let Err(error) = database.delete_preview_images(id) {
-        warn!("Library: could not drop the stale previews of entry #{id}: {error}");
-    }
-    if let Err(error) = database.delete_tilt_curves(id) {
-        warn!("Library: could not drop the stale tilt curves of entry #{id}: {error}");
-    }
-    if let Err(error) = database.delete_solid_extents(id) {
-        warn!("Library: could not drop the stale solid extents of entry #{id}: {error}");
+    if let Err(error) = database.invalidate_design_caches(id) {
+        warn!("Library: could not drop the stale caches of entry #{id}: {error}");
     }
 }
 

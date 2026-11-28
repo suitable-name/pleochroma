@@ -17,9 +17,10 @@
 //! Every decode runs these checks, in this order, before trusting a byte:
 //!
 //! 1. The decoded size the RECEIVER expects, `width * height * 12` (its own frame size
-//!    for a FRAME, the header's dimensions for a PREVIEW), must not exceed
+//!    for a FRAME, the header's dimensions for a PREVIEW), is computed with checked
+//!    arithmetic ([`super::checked_frame_len`]) and must not exceed
 //!    `framing::MAX_FRAME_LEN` -- the same cap a raw payload is held to
-//!    ([`RadianceError::TooLarge`]).
+//!    ([`RadianceError::TooLarge`]). A product that wraps is refused like an oversized one.
 //! 2. The header's `raw_len` must equal that expected size
 //!    ([`RadianceError::RawLenMismatch`]); a lying header is rejected before any
 //!    decompression starts.
@@ -33,15 +34,15 @@
 //! `framing::MAX_FRAME_LEN` still bounds the compressed bytes themselves, since they
 //! arrive as an ordinary frame.
 
-use super::{BYTES_PER_PIXEL, RadianceError, decode_borrowed, shuffle};
-use crate::{framing::MAX_FRAME_LEN, messages::PayloadEncoding};
+use super::{BYTES_PER_PIXEL, RadianceError, checked_frame_len, decode_borrowed, shuffle};
+use crate::messages::PayloadEncoding;
 use glam::Vec3;
 
 /// One payload as it goes on the wire: its encoding, its decoded size, and the bytes to
 /// send.
 ///
 /// Built by [`PayloadEncoder::encode`]; turned into a header by
-/// `FrameHeader::for_encoded`/`PreviewHeader::for_encoded`.
+/// `FrameHeader::for_encoded_sized`/`PreviewHeader::for_encoded`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncodedPayload<'a> {
     /// The encoding of [`Self::bytes`] -- the encoder's configured one, or `Raw` when it
@@ -55,6 +56,9 @@ pub struct EncodedPayload<'a> {
 
 /// Encodes radiance payloads with one [`PayloadEncoding`], reusing its scratch buffers
 /// and compression context across calls (one per emitter, not per frame).
+///
+/// The scratch buffers keep the length of the largest payload seen and are sliced per call,
+/// so a small payload after a large one zero-fills nothing.
 pub struct PayloadEncoder {
     encoding: PayloadEncoding,
     #[cfg(feature = "compression")]
@@ -132,25 +136,32 @@ impl PayloadEncoder {
         {
             return None;
         }
-        self.planes.resize(raw.len(), 0);
-        shuffle::shuffle_into(raw, &mut self.planes);
+        let n = raw.len();
+        if self.planes.len() < n {
+            self.planes.resize(n, 0);
+        }
+        shuffle::shuffle_into(raw, &mut self.planes[..n]);
         let result = match self.encoding {
             PayloadEncoding::Raw => return None,
             PayloadEncoding::ShuffleZstd { level } => {
-                self.wire
-                    .resize(zstd::zstd_safe::compress_bound(raw.len()), 0);
+                let bound = zstd::zstd_safe::compress_bound(n);
+                if self.wire.len() < bound {
+                    self.wire.resize(bound, 0);
+                }
                 if self.zstd.is_none() {
                     self.zstd = Some(zstd::bulk::Compressor::new(i32::from(level)).ok()?);
                 }
                 self.zstd
                     .as_mut()?
-                    .compress_to_buffer(&self.planes, self.wire.as_mut_slice())
+                    .compress_to_buffer(&self.planes[..n], &mut self.wire[..bound])
                     .map_err(|e| e.to_string())
             }
             PayloadEncoding::ShuffleLz4 => {
-                self.wire
-                    .resize(lz4_flex::block::get_maximum_output_size(raw.len()), 0);
-                lz4_flex::block::compress_into(&self.planes, &mut self.wire)
+                let bound = lz4_flex::block::get_maximum_output_size(n);
+                if self.wire.len() < bound {
+                    self.wire.resize(bound, 0);
+                }
+                lz4_flex::block::compress_into(&self.planes[..n], &mut self.wire[..bound])
                     .map_err(|e| e.to_string())
             }
         };
@@ -176,15 +187,30 @@ impl PayloadEncoder {
     }
 }
 
-/// A payload after the bounds checks: either the raw bytes reinterpreted in place, or
-/// the decompressed (still shuffled) planes in the decoder's scratch buffer.
+/// A payload after the bounds checks: the raw bytes reinterpreted in place, raw bytes the
+/// caller's buffer does not align for that (read value by value), or the decompressed (still
+/// shuffled) planes in the decoder's scratch buffer.
 enum Prepared<'a> {
     Raw(&'a [Vec3]),
+    Unaligned(&'a [u8]),
     Planes(&'a [u8]),
+}
+
+/// One little-endian `Vec3` out of `bytes`' 12-byte pixel.
+const fn pixel_from_le(bytes: &[u8; BYTES_PER_PIXEL]) -> Vec3 {
+    let [x0, x1, x2, x3, y0, y1, y2, y3, z0, z1, z2, z3] = *bytes;
+    Vec3::new(
+        f32::from_le_bytes([x0, x1, x2, x3]),
+        f32::from_le_bytes([y0, y1, y2, y3]),
+        f32::from_le_bytes([z0, z1, z2, z3]),
+    )
 }
 
 /// Decodes radiance payloads of any supported encoding, reusing its scratch buffer and
 /// decompression context across calls (one per client connection or accumulator).
+///
+/// The scratch buffer keeps the length of the largest payload seen and is sliced per call,
+/// so a small payload (a preview) after a large one (a frame) zero-fills nothing.
 #[derive(Default)]
 pub struct PayloadDecoder {
     planes: Vec<u8>,
@@ -209,7 +235,7 @@ impl PayloadDecoder {
 
     /// Decodes a `width * height` payload and adds it onto `acc` element-wise -- the
     /// `FRAME` delta path. For a compressed payload this sums straight from the
-    /// decompressed planes ([`shuffle::add_unshuffled`]), with no second full-frame
+    /// decompressed planes ([`shuffle::add_unshuffled_valid`]), with no second full-frame
     /// buffer; the result is bit-identical to decoding first and adding after.
     ///
     /// # Errors
@@ -218,9 +244,10 @@ impl PayloadDecoder {
     /// [`RadianceError::LengthMismatch`] if `acc.len() != width * height`. `acc` is left
     /// untouched on error.
     ///
-    /// A pixel with a non-finite or negative component is not summed (it adds nothing);
-    /// the returned count is how many pixels were skipped that way. The caller still
-    /// counts the frame's samples as done, matching the tracer's own rule.
+    /// A pixel with a non-finite or negative component is not summed (it adds nothing), and
+    /// neither is a pixel whose sum would not be finite; the returned count is how many pixels
+    /// were skipped that way. The caller still counts the frame's samples as done, matching
+    /// the tracer's own rule.
     pub fn decode_and_add(
         &mut self,
         encoding: PayloadEncoding,
@@ -230,12 +257,13 @@ impl PayloadDecoder {
         height: u32,
         acc: &mut [Vec3],
     ) -> Result<u32, RadianceError> {
-        let pixels = width as usize * height as usize;
-        if acc.len() != pixels {
+        let expected_bytes =
+            checked_frame_len(width, height).ok_or(RadianceError::TooLarge { width, height })?;
+        if acc.len() != expected_bytes / BYTES_PER_PIXEL {
             return Err(RadianceError::LengthMismatch {
                 width,
                 height,
-                expected_bytes: pixels * BYTES_PER_PIXEL,
+                expected_bytes,
                 got_bytes: acc.len() * BYTES_PER_PIXEL,
             });
         }
@@ -243,9 +271,16 @@ impl PayloadDecoder {
             Prepared::Raw(delta) => {
                 let mut dropped = 0u32;
                 for (a, d) in acc.iter_mut().zip(delta) {
-                    if shuffle::is_valid_sample(*d) {
-                        *a += *d;
-                    } else {
+                    if !shuffle::add_valid(a, *d) {
+                        dropped = dropped.saturating_add(1);
+                    }
+                }
+                dropped
+            }
+            Prepared::Unaligned(bytes) => {
+                let mut dropped = 0u32;
+                for (a, pixel) in acc.iter_mut().zip(bytes.as_chunks::<BYTES_PER_PIXEL>().0) {
+                    if !shuffle::add_valid(a, pixel_from_le(pixel)) {
                         dropped = dropped.saturating_add(1);
                     }
                 }
@@ -256,7 +291,9 @@ impl PayloadDecoder {
         Ok(dropped)
     }
 
-    /// Decodes a `width * height` payload into a fresh buffer -- the `PREVIEW` path.
+    /// Decodes a `width * height` payload into a fresh buffer -- the `PREVIEW` path. The
+    /// caller bounds `width` and `height` first (see `crate::client::Accumulator`): the buffer
+    /// is as large as the header says, up to the frame cap.
     ///
     /// # Errors
     ///
@@ -271,6 +308,12 @@ impl PayloadDecoder {
     ) -> Result<Vec<Vec3>, RadianceError> {
         match self.prepare(encoding, raw_len, wire, width, height)? {
             Prepared::Raw(values) => Ok(values.to_vec()),
+            Prepared::Unaligned(bytes) => Ok(bytes
+                .as_chunks::<BYTES_PER_PIXEL>()
+                .0
+                .iter()
+                .map(pixel_from_le)
+                .collect()),
             Prepared::Planes(planes) => {
                 let mut out = vec![Vec3::ZERO; planes.len() / BYTES_PER_PIXEL];
                 shuffle::unshuffle_into(planes, bytemuck::cast_slice_mut(&mut out));
@@ -288,11 +331,8 @@ impl PayloadDecoder {
         width: u32,
         height: u32,
     ) -> Result<Prepared<'a>, RadianceError> {
-        let expected = u64::from(width) * u64::from(height) * BYTES_PER_PIXEL as u64;
-        if expected > u64::from(MAX_FRAME_LEN) {
-            return Err(RadianceError::TooLarge { width, height });
-        }
-        let expected = usize::try_from(expected).expect("bounded by MAX_FRAME_LEN above");
+        let expected =
+            checked_frame_len(width, height).ok_or(RadianceError::TooLarge { width, height })?;
         if raw_len as usize != expected {
             return Err(RadianceError::RawLenMismatch {
                 width,
@@ -302,7 +342,12 @@ impl PayloadDecoder {
             });
         }
         if encoding == PayloadEncoding::Raw {
-            return decode_borrowed(wire, width, height).map(Prepared::Raw);
+            // Bytes the caller's buffer does not align for `Vec3` are read value by value.
+            return match decode_borrowed(wire, width, height) {
+                Ok(values) => Ok(Prepared::Raw(values)),
+                Err(RadianceError::Misaligned) => Ok(Prepared::Unaligned(wire)),
+                Err(e) => Err(e),
+            };
         }
         if !encoding.is_supported() {
             return Err(RadianceError::UnsupportedEncoding(encoding));
@@ -310,24 +355,27 @@ impl PayloadDecoder {
         if expected == 0 {
             return Ok(Prepared::Raw(&[]));
         }
-        self.planes.resize(expected, 0);
-        let got = self.decompress_exact(encoding, wire)?;
+        if self.planes.len() < expected {
+            self.planes.resize(expected, 0);
+        }
+        let got = self.decompress_exact(encoding, wire, expected)?;
         if got != expected {
             return Err(RadianceError::ShortOutput {
                 expected_bytes: expected,
                 got_bytes: got,
             });
         }
-        Ok(Prepared::Planes(&self.planes))
+        Ok(Prepared::Planes(&self.planes[..expected]))
     }
 
-    /// Decompresses `wire` into exactly `self.planes` (already sized to `raw_len`),
-    /// never more, returning how many bytes it produced.
+    /// Decompresses `wire` into the first `len` bytes of `self.planes` (the header's
+    /// `raw_len`), never more, returning how many bytes it produced.
     #[cfg(feature = "compression")]
     fn decompress_exact(
         &mut self,
         encoding: PayloadEncoding,
         wire: &[u8],
+        len: usize,
     ) -> Result<usize, RadianceError> {
         let result = match encoding {
             PayloadEncoding::Raw => return Err(RadianceError::UnsupportedEncoding(encoding)),
@@ -341,18 +389,18 @@ impl PayloadDecoder {
                 self.zstd
                     .as_mut()
                     .ok_or(RadianceError::DecompressFailed(encoding))?
-                    .decompress_to_buffer(wire, self.planes.as_mut_slice())
+                    .decompress_to_buffer(wire, &mut self.planes[..len])
                     .map_err(|e| e.to_string())
             }
             PayloadEncoding::ShuffleLz4 => {
-                lz4_flex::block::decompress_into(wire, &mut self.planes).map_err(|e| e.to_string())
+                lz4_flex::block::decompress_into(wire, &mut self.planes[..len])
+                    .map_err(|e| e.to_string())
             }
         };
         result.map_err(|e| {
             tracing::warn!(
-                "rejecting a {encoding:?} payload ({} B on the wire, raw_len {}): {e}",
+                "rejecting a {encoding:?} payload ({} B on the wire, raw_len {len}): {e}",
                 wire.len(),
-                self.planes.len()
             );
             RadianceError::DecompressFailed(encoding)
         })
@@ -365,6 +413,7 @@ impl PayloadDecoder {
         &mut self,
         encoding: PayloadEncoding,
         _wire: &[u8],
+        _len: usize,
     ) -> Result<usize, RadianceError> {
         self.planes.clear();
         Err(RadianceError::UnsupportedEncoding(encoding))
@@ -372,11 +421,12 @@ impl PayloadDecoder {
 }
 
 /// Decodes one payload into a fresh buffer with a throwaway [`PayloadDecoder`] -- for a
-/// caller that decodes rarely; a hot path keeps its own decoder.
+/// test that decodes once; a hot path keeps its own decoder.
 ///
 /// # Errors
 ///
 /// See [`PayloadDecoder::decode_to_vec`].
+#[cfg(test)]
 pub fn decode_payload(
     encoding: PayloadEncoding,
     raw_len: u32,

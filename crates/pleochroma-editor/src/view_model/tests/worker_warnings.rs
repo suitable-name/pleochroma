@@ -99,3 +99,106 @@ fn a_worker_finding_about_a_concave_tool_badges_its_concave_row() {
         [] as [(usize, String); 0]
     );
 }
+
+/// "(M facets)" counts facets: one vanishing finding that cuts away a tier's whole orbit of 8
+/// facets is one warning and 8 facets, and an undersized facet is one of each.
+#[test]
+fn the_facet_count_counts_real_facets_not_findings() {
+    let design = Design::concave_fixture();
+    let solved = design.solve().expect("the design solves");
+    let findings = [
+        ManufacturabilityWarning::VanishingFacet {
+            tier_index: 0,
+            tier_id: pleochroma_cut_core::TierId(0),
+            tier_name: "P1".to_string(),
+            vanished: 8,
+            total: 8,
+        },
+        ManufacturabilityWarning::UndersizedFacet {
+            tier_index: 1,
+            tier_id: pleochroma_cut_core::TierId(1),
+            tier_name: "P2".to_string(),
+            facet_plane_index: 3,
+            area: 0.001,
+            threshold: 0.01,
+            width_axis: 1.0,
+        },
+    ];
+    let (_, counts) = manufacturability_warnings_counted_with(&design, &solved, Some(&findings));
+    assert_eq!(
+        counts,
+        WarningCounts {
+            findings: 2,
+            problem_facets: 9
+        }
+    );
+}
+
+/// The strip's count includes the findings about concave tools and the whole design, which the
+/// flat rows drop, the Log's list holds every one of them (the concave one on its own table row,
+/// the design-wide one on none), and the problem-facet count is the Baseline figure's.
+#[test]
+fn the_counts_include_concave_and_design_findings_and_match_the_baseline_figure() {
+    let design = Design::concave_fixture();
+    let solved = design.solve().expect("the design solves");
+    let findings = [
+        ManufacturabilityWarning::ToolEnclosed {
+            tier: 1,
+            placement: 0,
+        },
+        ManufacturabilityWarning::ToolsOverlap { a: 0, b: 1 },
+    ];
+    let (tagged, counts) =
+        manufacturability_warnings_counted_with(&design, &solved, Some(&findings));
+    assert_eq!(tagged.len(), 2, "the list holds every finding: {tagged:?}");
+    assert_eq!(
+        tagged[0].0,
+        design.tiers.len() + 1,
+        "the concave tool's row"
+    );
+    assert_eq!(tagged[1].0, NO_ROW, "the overlap names no tier");
+    assert_eq!(
+        log_row_index(tagged[0].0),
+        1 + i32::try_from(design.tiers.len()).expect("small")
+    );
+    assert_eq!(log_row_index(NO_ROW), -1);
+    assert_eq!(
+        tagged.len(),
+        manufacturability_warnings_counted_with(&design, &solved, Some(&findings))
+            .1
+            .findings
+    );
+    assert_eq!(
+        counts,
+        WarningCounts {
+            findings: 2,
+            problem_facets: 0
+        }
+    );
+    for design in [design, crate::EditorSession::fresh().design] {
+        let solved = design.solve().expect("the design solves");
+        let warnings = solved_manufacturability_warnings(&design, &solved);
+        let (tagged, counts) =
+            manufacturability_warnings_counted_with(&design, &solved, Some(&warnings));
+        assert_eq!(counts.findings, warnings.len());
+        // What `sweep::count_warnings` returns for the same findings: real facets.
+        let baseline_figure: usize = warnings
+            .iter()
+            .map(ManufacturabilityWarning::problem_facets)
+            .sum();
+        assert_eq!(counts.problem_facets, baseline_figure);
+        assert_eq!(
+            tagged.len(),
+            counts.findings,
+            "the Log lists what the strip counts"
+        );
+        let flat_only: Vec<(usize, String)> = tagged
+            .into_iter()
+            .filter(|(row, _)| *row < design.tiers.len())
+            .collect();
+        assert_eq!(
+            flat_only,
+            manufacturability_warnings_tagged(&design, Some(&solved))
+        );
+    }
+}

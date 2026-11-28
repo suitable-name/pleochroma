@@ -297,8 +297,6 @@ pub(crate) use context::{RayMaterialContext, RayWavelengthCache};
 pub(in crate::optics::raytracer) use dispatch::{
     apply_collect_bounce, apply_partial_fresnel_bounce,
 };
-#[cfg(feature = "gpu")]
-pub(crate) use geometry::per_channel_uniaxial_indices;
 pub(crate) use geometry::{
     BounceRefractionGeometry, compute_bounce_refraction_geometry, poynting_dir_for_mode,
     theta_c_for_bounce,

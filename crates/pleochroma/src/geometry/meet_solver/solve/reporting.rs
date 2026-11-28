@@ -6,7 +6,7 @@
 use glam::DVec3;
 
 use super::{
-    super::{SolveStrategy, SolvedTier},
+    super::{SolveStrategy, SolvedTier, SolvedTierFacts},
     context::SolveContext,
     pipeline::{Origin, PipelineResult},
 };
@@ -63,8 +63,9 @@ impl SolveContext<'_> {
                         mast,
                         strategy: SolveStrategy::DependencyOrder,
                         detail: {
-                            let cause = result.named_cause[i]
-                                .map_or_else(String::new, |c| format!(" [named fallback: {c}]"));
+                            let cause = result.named_cause[i].map_or_else(String::new, |c| {
+                                format!(" [named fallback: {}]", c.describe())
+                            });
                             format!(
                                 "constructive vertex incidence ({variant} pipeline, rank-1 \
                                  prior{cause}), then {pick_str} after {refine_sweeps} refinement \
@@ -101,6 +102,26 @@ impl SolveContext<'_> {
                     solved.detail.push(')');
                 }
                 solved
+            })
+            .collect()
+    }
+
+    /// The per-tier facts behind [`Self::to_solved`]'s prose, as data: the same cases the
+    /// detail text names (the named rule used, the rank-1 fallback and its cause).
+    pub(in crate::geometry::meet_solver) fn to_facts(
+        result: &PipelineResult,
+    ) -> Vec<SolvedTierFacts> {
+        result
+            .origin
+            .iter()
+            .zip(&result.named_cause)
+            .map(|(&origin, &cause)| SolvedTierFacts {
+                used_named: origin == Origin::ConstructiveNamed,
+                named_fallback: if origin == Origin::ConstructiveRank1 {
+                    cause
+                } else {
+                    None
+                },
             })
             .collect()
     }

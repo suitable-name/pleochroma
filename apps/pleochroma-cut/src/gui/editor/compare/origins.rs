@@ -8,6 +8,7 @@ use crate::{
     bridge::render_thread::RenderContext,
     gui::editor::{
         callbacks::{self, RetargetCompareInputs, RetargetKeepGuard},
+        optimize_panel::with_panel,
         state::EditorState,
         view::try_build_optimize_preview_design,
     },
@@ -247,6 +248,17 @@ pub(super) fn optimize_request(
     let (custom, fluorescent) = custom_materials(render_ctx);
     let (before_design, before_label, offer) =
         pick_before(&st.design, callbacks::original_for_compare(), reference);
+    // A free run judges each candidate's look; the caption says how this one fared.
+    let after_label = with_panel(|panel| {
+        panel
+            .run
+            .as_ref()
+            .and_then(|run| run.look_label_for(&outcome))
+    })
+    .map_or_else(
+        || "Optimize Candidate".to_string(),
+        |look| format!("Optimize Candidate \u{b7} {look}"),
+    );
     Ok(OpenRequest {
         before_unavailable: false,
         reference: offer,
@@ -256,12 +268,7 @@ pub(super) fn optimize_request(
             generation,
         },
         before: side(before_design, before_label, &custom, &fluorescent),
-        after: side(
-            candidate,
-            "Optimize Candidate".to_string(),
-            &custom,
-            &fluorescent,
-        ),
+        after: side(candidate, after_label, &custom, &fluorescent),
     })
 }
 

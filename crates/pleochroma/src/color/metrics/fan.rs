@@ -7,15 +7,16 @@
 //! outline whatever size the design was solved at, instead of a fixed disc that stops
 //! short of the crown rim on a wide stone and overshoots a small one. For an elongated
 //! outline the measured width is the short axis, so the disc spans that axis and the
-//! ends of the long axis stay outside it.
+//! ends of the long axis stay outside it. The stand-off of the ray origins grows with the
+//! stone's bounding sphere, so a long stone's rays also start outside it at every tilt.
 
 use std::cell::Cell;
 
-use glam::Vec3;
+use glam::{DVec3, Vec3};
 
 use crate::{
-    geometry::plane::GpuFacetPlane,
-    render_setup::{hash_planes, measure_model_width},
+    geometry::{plane::GpuFacetPlane, stone_metrics::measure_solid_with_vertices},
+    render_setup::hash_planes,
 };
 
 /// Squared radius, in the grid's unit coordinates, beyond which a cell is skipped.
@@ -25,46 +26,86 @@ pub(super) const GRID_DISC_RADIUS_SQ: f32 = 0.70;
 const OUTLINE_COVERAGE: f32 = 0.95;
 
 /// Distance from the stone's centre back to the plane the rays start on, in girdle
-/// half-widths. Scaling it with the stone keeps every ray origin outside the solid.
+/// half-widths. Scaling it with the stone puts every ray origin outside a stone of
+/// ordinary proportions; [`BOUNDING_MARGIN`] covers the elongated ones.
 const STANDOFF_HALF_WIDTHS: f32 = 2.5;
+
+/// The stand-off is at least this multiple of the radius of the sphere around the model
+/// origin that holds every vertex of the solid, so a ray origin is outside the stone at
+/// every tilt however long the stone is.
+const BOUNDING_MARGIN: f32 = 1.01;
 
 /// Half-width assumed when the design does not measure (an unfinished plane set).
 const FALLBACK_HALF_WIDTH: f32 = 1.0;
 
 thread_local! {
-    /// The last design measured on this thread, as `(hash_planes, half_width)`.
+    /// The last design measured on this thread, as `(hash_planes, extent)`.
     ///
     /// Measuring enumerates every plane triple, far more expensive than one evaluation,
-    /// while a sweep evaluates the same design hundreds of times in a row. The half-width
+    /// while a sweep evaluates the same design hundreds of times in a row. The extent
     /// is a pure function of the planes, so reusing it changes no result.
-    static LAST_MEASURED: Cell<Option<(u64, f32)>> = const { Cell::new(None) };
+    static LAST_MEASURED: Cell<Option<(u64, StoneExtent)>> = const { Cell::new(None) };
 }
 
-/// The girdle half-width of `planes` in model units, [`FALLBACK_HALF_WIDTH`] when the
-/// design does not measure.
+/// What the fan needs to know of a stone, in model units.
+#[derive(Clone, Copy, Debug)]
+struct StoneExtent {
+    /// The girdle half-width.
+    half_width: f32,
+    /// The radius of the sphere around the model origin that holds every vertex; zero when
+    /// the design does not measure.
+    radius: f32,
+}
+
+/// The extent of `planes`: [`FALLBACK_HALF_WIDTH`] and a zero radius when the design does
+/// not measure.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "f32 is the metrics geometry precision; a stone width in model units is in the normal float range"
 )]
-fn girdle_half_width(planes: &[GpuFacetPlane]) -> f32 {
+fn stone_extent(planes: &[GpuFacetPlane]) -> StoneExtent {
     let key = hash_planes(planes);
     let cached = LAST_MEASURED
         .with(Cell::get)
         .filter(|&(hash, _)| hash == key);
-    if let Some((_, half_width)) = cached {
-        return half_width;
+    if let Some((_, extent)) = cached {
+        return extent;
     }
-    let half_width = measure_model_width(planes)
-        .filter(|width| width.is_finite() && *width > 0.0)
-        .map_or(FALLBACK_HALF_WIDTH, |width| (width * 0.5) as f32);
-    LAST_MEASURED.with(|slot| slot.set(Some((key, half_width))));
-    half_width
+    let converted: Vec<(DVec3, f64)> = planes
+        .iter()
+        .map(|p| {
+            (
+                DVec3::new(
+                    f64::from(p.normal[0]),
+                    f64::from(p.normal[1]),
+                    f64::from(p.normal[2]),
+                ),
+                -f64::from(p.d),
+            )
+        })
+        .collect();
+    let extent = measure_solid_with_vertices(&converted)
+        .filter(|(metrics, _)| metrics.width_axis.is_finite() && metrics.width_axis > 0.0)
+        .map_or(
+            StoneExtent {
+                half_width: FALLBACK_HALF_WIDTH,
+                radius: 0.0,
+            },
+            |(metrics, vertices)| StoneExtent {
+                half_width: (metrics.width_axis * 0.5) as f32,
+                radius: vertices.iter().map(|v| v.length()).fold(0.0, f64::max) as f32,
+            },
+        );
+    LAST_MEASURED.with(|slot| slot.set(Some((key, extent))));
+    extent
 }
 
 /// Where the fan's rays start, for one stone: the view-plane offset of a unit-grid cell
 /// and the stand-off of that plane from the stone's centre.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct FanGeometry {
+    /// [`STANDOFF_HALF_WIDTHS`] girdle half-widths, the length scale of the stone.
+    girdle_standoff: f32,
     /// Distance of the ray-origin plane from the stone's centre, along the view axis.
     standoff: f32,
     /// Model units per unit of grid coordinate in the view plane.
@@ -74,22 +115,69 @@ pub(super) struct FanGeometry {
 impl FanGeometry {
     /// The fan for a stone with the given facet planes.
     pub(super) fn for_planes(planes: &[GpuFacetPlane]) -> Self {
-        let half_width = girdle_half_width(planes);
+        let extent = stone_extent(planes);
+        let girdle_standoff = STANDOFF_HALF_WIDTHS * extent.half_width;
         Self {
-            standoff: STANDOFF_HALF_WIDTHS * half_width,
-            lateral: OUTLINE_COVERAGE * half_width / GRID_DISC_RADIUS_SQ.sqrt(),
+            girdle_standoff,
+            standoff: girdle_standoff.max(BOUNDING_MARGIN * extent.radius),
+            lateral: OUTLINE_COVERAGE * extent.half_width / GRID_DISC_RADIUS_SQ.sqrt(),
         }
     }
 
-    /// The measured girdle half-width in model units (the stand-off is a fixed multiple
-    /// of it), the length scale the face-up tone's path histogram is laid out in.
+    /// The measured girdle half-width in model units, the length scale the face-up tone's
+    /// path histogram is laid out in.
     pub(super) fn half_width(self) -> f32 {
-        self.standoff / STANDOFF_HALF_WIDTHS
+        self.girdle_standoff / STANDOFF_HALF_WIDTHS
     }
 
     /// The ray origin for grid cell `(u, v)` (each in `[-1, 1]`) seen along the camera
     /// frame `forward`/`right`/`up`.
     pub(super) fn origin(self, forward: Vec3, right: Vec3, up: Vec3, u: f32, v: f32) -> Vec3 {
         -forward * self.standoff + (u * self.lateral) * right + (v * self.lateral) * up
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An axis-aligned box with the given half extents, as outward-facing planes.
+    fn box_planes(hx: f32, hy: f32, hz: f32) -> Vec<GpuFacetPlane> {
+        vec![
+            GpuFacetPlane::new(Vec3::X, -hx),
+            GpuFacetPlane::new(Vec3::NEG_X, -hx),
+            GpuFacetPlane::new(Vec3::Y, -hy),
+            GpuFacetPlane::new(Vec3::NEG_Y, -hy),
+            GpuFacetPlane::new(Vec3::Z, -hz),
+            GpuFacetPlane::new(Vec3::NEG_Z, -hz),
+        ]
+    }
+
+    #[test]
+    fn a_long_stone_starts_its_rays_outside_the_bounding_sphere() {
+        let planes = box_planes(4.0, 1.0, 1.0);
+        let radius = (4.0_f32 * 4.0 + 1.0 + 1.0).sqrt();
+        let fan = FanGeometry::for_planes(&planes);
+        // Looking along the long axis, and across it: the origin is outside either way.
+        for (forward, right, up) in [
+            (Vec3::X, Vec3::Z, Vec3::Y),
+            (Vec3::Z, Vec3::X, Vec3::Y),
+            (Vec3::Y, Vec3::X, Vec3::Z),
+        ] {
+            let origin = fan.origin(forward, right, up, 0.0, 0.0);
+            assert!(
+                origin.length() > radius,
+                "origin {origin:?} is inside the sphere of radius {radius}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stone_of_ordinary_proportions_keeps_the_girdle_stand_off() {
+        let planes = box_planes(1.0, 1.0, 1.0);
+        let fan = FanGeometry::for_planes(&planes);
+        let origin = fan.origin(Vec3::Z, Vec3::X, Vec3::Y, 0.0, 0.0);
+        assert_eq!(origin.length().to_bits(), 2.5_f32.to_bits());
+        assert_eq!(fan.half_width().to_bits(), 1.0_f32.to_bits());
     }
 }

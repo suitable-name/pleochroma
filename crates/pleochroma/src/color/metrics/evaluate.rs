@@ -322,8 +322,8 @@ fn with_tone(
     (metrics, tone.finish(material, illuminant))
 }
 
-/// Display defaults for "no geometry loaded", not measurements. Also what the Fire-less
-/// fast path reports for the two metrics it does not compute.
+/// Display defaults for "no geometry loaded", not measurements: `measured` is `false`. Also
+/// what the Fire-less fast path reports for the two metrics it does not compute.
 pub(super) const fn placeholder_metrics() -> GemOpticalMetrics {
     GemOpticalMetrics {
         brilliance_pct: 85.0,
@@ -333,6 +333,8 @@ pub(super) const fn placeholder_metrics() -> GemOpticalMetrics {
         extinction_pct: 5.0,
         doubling_arcmin: 0.0,
         aset: None,
+        measured: false,
+        fire_and_scintillation_measured: false,
     }
 }
 
@@ -492,7 +494,7 @@ pub(super) fn evaluate_pose(
 
 /// Fires every grid cell inside the fan's disc and folds the classified rays into `acc`
 /// (and `tone`). The Fire accumulator update is applied here, not inside
-/// `classify_aperture_sample`, to preserve the exact `f32::mul_add` chain across cells.
+/// `classify_aperture_sample`, so the sum runs in cell order across the grid.
 fn run_grid(
     setup: &GridEvalSetup<'_>,
     acc: &mut MetricsAccumulators,
@@ -501,9 +503,9 @@ fn run_grid(
 ) {
     for ix in 0..setup.grid_size {
         for iz in 0..setup.grid_size {
-            let u = ((ix as f32 + 0.5) / (setup.grid_size as f32)).mul_add(2.0, -1.0);
-            let v = ((iz as f32 + 0.5) / (setup.grid_size as f32)).mul_add(2.0, -1.0);
-            if v.mul_add(v, u * u) > GRID_DISC_RADIUS_SQ {
+            let u = ((ix as f32 + 0.5) / (setup.grid_size as f32)) * 2.0 - 1.0;
+            let v = ((iz as f32 + 0.5) / (setup.grid_size as f32)) * 2.0 - 1.0;
+            if v * v + u * u > GRID_DISC_RADIUS_SQ {
                 continue; // Stay within the fan's disc
             }
 
@@ -522,7 +524,7 @@ fn run_grid(
             if cell_total > 0.0 {
                 let frac = cell_returned / cell_total;
                 acc.cell_fraction_sum += frac;
-                acc.cell_fraction_sum_sq = frac.mul_add(frac, acc.cell_fraction_sum_sq);
+                acc.cell_fraction_sum_sq += frac * frac;
                 acc.cell_count += 1;
                 if let Some(temporal) = &setup.temporal_ctx {
                     acc.temporal_variance_sum += cell_temporal_variance(temporal, u, v);
@@ -595,8 +597,7 @@ fn sample_cell(
                 }
 
                 if let Some((angle_deg, weight)) = ray.fire {
-                    acc.fire_energy_weighted_sum_deg =
-                        f32::mul_add(angle_deg, weight, acc.fire_energy_weighted_sum_deg);
+                    acc.fire_energy_weighted_sum_deg += angle_deg * weight;
                     if diag_fire_debug {
                         acc.dbg_fire_qualifying += 1;
                         acc.dbg_fire_angle_sum_unweighted += angle_deg;
@@ -1081,5 +1082,36 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    /// An empty plane set is not measured by any entry point; a real stone is, and only the
+    /// full pass computes Fire and Scintillation.
+    #[test]
+    fn only_a_traced_stone_is_measured() {
+        let environment = LightingPreset::RingLights.studio(1.0, 0.85, 0.95);
+        let material = GemMaterial::diamond();
+        let empty = StoneGeometry::planes_only(&[]);
+        for m in [
+            evaluate_gem_optical_metrics(&[], &material, 0.0, FRAC_PI_2, environment),
+            evaluate_gem_optical_metrics_geom_core(empty, &material, 0.0, FRAC_PI_2, environment),
+            evaluate_gem_optical_metrics_with_tone_geom(
+                empty,
+                &material,
+                0.0,
+                FRAC_PI_2,
+                environment,
+            )
+            .0,
+        ] {
+            assert!(!m.measured);
+            assert!(!m.fire_and_scintillation_measured);
+        }
+        let planes = StandardGemCuts::standard_round_brilliant();
+        let geom = StoneGeometry::planes_only(&planes);
+        let full = evaluate_gem_optical_metrics_geom(geom, &material, 0.0, FRAC_PI_2, environment);
+        assert!(full.measured && full.fire_and_scintillation_measured);
+        let core =
+            evaluate_gem_optical_metrics_geom_core(geom, &material, 0.0, FRAC_PI_2, environment);
+        assert!(core.measured && !core.fire_and_scintillation_measured);
     }
 }

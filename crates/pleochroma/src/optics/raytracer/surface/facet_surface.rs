@@ -333,7 +333,7 @@ impl FacetSurface {
     #[must_use]
     pub fn custom_angle_deg(self) -> Option<f32> {
         (self.0 & CUSTOM_ANGLE_BIT != 0)
-            .then(|| ((self.0 >> ANGLE_SHIFT) & ANGLE_MASK) as f32 * (180.0 / 1023.0))
+            .then_some(((self.0 >> ANGLE_SHIFT) & ANGLE_MASK) as f32 * (180.0 / 1023.0))
     }
 
     /// `true` when the fan of scratch angles is collapsed.

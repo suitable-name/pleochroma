@@ -5,9 +5,12 @@ use std::fmt;
 
 /// Everything that can go wrong parsing a `.gcs` design with [`super::parse_gcs`].
 ///
-/// Every numeric attribute must be a finite number: `nan` and `inf` are reported
-/// through the matching `...NotNumeric` variant like any other garbled value.
+/// Every numeric attribute must be a finite number of at most 1e6 in magnitude: `nan`,
+/// `inf` and a number beyond the bound are reported through the matching
+/// `...NotNumeric` variant like any other garbled value. (The `<index>` integers are
+/// bounded by `u32::MAX` instead.)
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum GcsParseError {
     /// `content` was empty or contained only whitespace.
     EmptyInput,
@@ -16,7 +19,8 @@ pub enum GcsParseError {
         /// 1-based line the unterminated tag started on.
         line: usize,
     },
-    /// An attribute inside a tag had a key but no closing quote for its value.
+    /// An attribute inside a tag had no `=` or no quoted value, or its value had no
+    /// closing quote.
     MalformedAttribute {
         /// 1-based line the tag containing the bad attribute started on.
         line: usize,
@@ -53,6 +57,14 @@ pub enum GcsParseError {
         tier_index: usize,
         /// The attribute's name.
         attr: &'static str,
+        /// The offending raw value.
+        value: String,
+    },
+    /// A `<tier>`'s `angle` lay outside `0..=180` degrees (the polar angle: `0` table,
+    /// `90` girdle, `180` culet). A damaged angle would otherwise change sides silently.
+    TierAngleOutOfRange {
+        /// 0-based position of this tier among the file's `<tier>` elements.
+        tier_index: usize,
         /// The offending raw value.
         value: String,
     },
@@ -112,7 +124,8 @@ pub enum GcsParseError {
         value: String,
     },
     /// A `<tier>` or `<facet>` or `<render>` element was opened but the file ended
-    /// (or the root closed) before its matching close tag appeared.
+    /// (or the root, or a parent element, closed; or another element of the same kind
+    /// opened) before its matching close tag appeared.
     UnterminatedElement {
         /// The element name (`"tier"`, `"facet"`, or `"render"`).
         name: &'static str,
@@ -126,10 +139,9 @@ impl fmt::Display for GcsParseError {
             Self::UnterminatedTag { line } => {
                 write!(f, "line {line}: '<' was never closed by a matching '>'")
             }
-            Self::MalformedAttribute { line, key } => write!(
-                f,
-                "line {line}: attribute {key:?} has no closing quote for its value"
-            ),
+            Self::MalformedAttribute { line, key } => {
+                write!(f, "line {line}: attribute {key:?} has no quoted value")
+            }
             Self::MissingRootElement => {
                 write!(f, "missing '<GemCutStudio ...>' root element")
             }
@@ -139,7 +151,7 @@ impl fmt::Display for GcsParseError {
             }
             Self::IndexAttributeNotNumeric { attr, value } => write!(
                 f,
-                "'<index>' attribute {attr:?} value {value:?} is not a finite number"
+                "'<index>' attribute {attr:?} value {value:?} is not a finite number in range"
             ),
             Self::TierAttributeMissing { tier_index, attr } => {
                 write!(f, "tier #{tier_index} is missing its {attr:?} attribute")
@@ -150,7 +162,11 @@ impl fmt::Display for GcsParseError {
                 value,
             } => write!(
                 f,
-                "tier #{tier_index} attribute {attr:?} value {value:?} is not a finite number"
+                "tier #{tier_index} attribute {attr:?} value {value:?} is not a finite number within 1e6"
+            ),
+            Self::TierAngleOutOfRange { tier_index, value } => write!(
+                f,
+                "tier #{tier_index} angle {value:?} is outside 0 to 180 degrees"
             ),
             Self::FacetAttributeMissing { tier_index, attr } => write!(
                 f,
@@ -162,7 +178,7 @@ impl fmt::Display for GcsParseError {
                 value,
             } => write!(
                 f,
-                "tier #{tier_index}: facet attribute {attr:?} value {value:?} is not a finite number"
+                "tier #{tier_index}: facet attribute {attr:?} value {value:?} is not a finite number within 1e6"
             ),
             Self::VertexAttributeMissing { tier_index, attr } => write!(
                 f,
@@ -174,15 +190,15 @@ impl fmt::Display for GcsParseError {
                 value,
             } => write!(
                 f,
-                "tier #{tier_index}: vertex attribute {attr:?} value {value:?} is not a finite number"
+                "tier #{tier_index}: vertex attribute {attr:?} value {value:?} is not a finite number within 1e6"
             ),
             Self::RenderAttributeNotNumeric { attr, value } => write!(
                 f,
-                "'<render>' attribute {attr:?} value {value:?} is not a finite number"
+                "'<render>' attribute {attr:?} value {value:?} is not a finite number within 1e6"
             ),
             Self::ColorAttributeNotNumeric { attr, value } => write!(
                 f,
-                "'<color>' attribute {attr:?} value {value:?} is not a finite number"
+                "'<color>' attribute {attr:?} value {value:?} is not a finite number within 1e6"
             ),
             Self::UnterminatedElement { name } => {
                 write!(f, "'<{name}>' was opened but never closed")

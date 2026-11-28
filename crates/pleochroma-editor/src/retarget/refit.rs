@@ -44,9 +44,7 @@ use pleochroma::geometry::{
     plane::tier_is_crown_side,
     stone_metrics::{SolidStatus, build_solid_mesh},
 };
-use pleochroma_cut_core::{
-    Design, design::hinge::tier_plane_ranges, optics_hints::is_horizontal_angle_deg,
-};
+use pleochroma_cut_core::{Design, design::hinge::tier_plane_ranges, is_horizontal_angle};
 
 /// A flat facet whose linear size is within this fraction of the original is left alone.
 const REFIT_TOLERANCE: f64 = 0.02;
@@ -226,7 +224,7 @@ impl<'a> Probes<'a> {
             return false;
         };
         let side = tier_is_crown_side(tier.angle_deg);
-        is_horizontal_angle_deg(tier.angle_deg)
+        is_horizontal_angle(tier.angle_deg)
             && self
                 .planes
                 .get(self.flat.plane_index)

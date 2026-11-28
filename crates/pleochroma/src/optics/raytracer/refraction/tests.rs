@@ -166,10 +166,11 @@ mod p2_uniaxial_internal_wiring_energy_conservation_tests {
     /// branches are exercised directly and deterministically here, not sampled) across
     /// at least 6 angles x 3 axis orientations x both incident modes.
     ///
-    /// Sweep excludes genuine TIR (every `r_branch` value swept below is a fixed
-    /// stand-in, not derived from the hero's own reflectance, so every angle here is
-    /// sub-critical for BOTH modes -- the closed-form solver's own TIR-inclusive
-    /// conservation is already covered, at a looser tolerance, by
+    /// The sweep reaches past zircon's critical angle (about 31 degrees): from 35 degrees
+    /// on the transmitted share is 0 and the reflected share 1, which the sum still has to
+    /// reproduce (every `r_branch` value swept below is a fixed stand-in, not derived from
+    /// the hero's own reflectance; the closed-form solver's own TIR-inclusive
+    /// conservation is also covered, at a looser tolerance, by
     /// `internal_exit_energy_conservation_holds_including_tir`); swept across
     /// `r_branch` in `[0.2, 0.5, 0.83]`: a fixed 0.5 cannot tell the two branches'
     /// `1/r_branch` and `1/(1-r_branch)` divisions from a swapped pair. The worst error over
@@ -233,6 +234,7 @@ mod p2_uniaxial_internal_wiring_energy_conservation_tests {
                             n1_ch: [n_inc; NUM_CHANNELS],
                             n2_ch: [1.0; NUM_CHANNELS],
                             n_o_ch: [n_o; NUM_CHANNELS],
+                            n_e_ch: [n_e; NUM_CHANNELS],
                             ..BounceRefractionGeometry::default()
                         };
 
@@ -630,6 +632,10 @@ mod entry_mode_projection_tests {
         }
     }
 
+    /// The mode-selection stream's draw, compared with the mixture `p_o * t_o + (1 - p_o) * t_e`
+    /// of the two real per-mode transmitted intensities. The estimate and the target use the same
+    /// mixture, so what can fail here is the stream's uniformity and the comparison sense of the
+    /// draw, not the weights `p_o` and `t_o` themselves.
     #[test]
     fn mode_selection_draw_is_an_unbiased_estimator_of_the_real_transmitted_intensity() {
         const TRIALS: u32 = 20_000;
@@ -736,5 +742,56 @@ mod directions_match_tests {
         // A channel without a direction and a non-finite one never match.
         assert!(!directions_match(Vec3::ZERO, hero));
         assert!(!directions_match(Vec3::splat(f32::NAN), hero));
+    }
+
+    /// The pairs without the hero are tested at the bound of the trace's own rule.
+    ///
+    /// Three channels 0.5 mrad apart with the middle one as hero: both neighbours match the hero.
+    /// The outer two are 1.0 mrad apart, inside the default bound (1.414 mrad) and outside a bound
+    /// of 0.7 mrad. Under the tighter rule each outer channel must leave the other's family.
+    #[test]
+    fn narrow_compat_tests_the_other_pairs_at_the_bound_of_the_rule() {
+        use super::super::{DirectionMatch, context::narrow_compat};
+        use crate::optics::raytracer::NUM_CHANNELS;
+
+        let mut dirs = [None; NUM_CHANNELS];
+        let mut hero_match = [false; NUM_CHANNELS];
+        for (channel, mrad) in [(0_usize, 0.0_f32), (1, 0.5), (2, 1.0)] {
+            dirs[channel] = Some(off_axis(mrad));
+            hero_match[channel] = true;
+        }
+        let tight = DirectionMatch::Tolerance(0.7e-3 * 0.7e-3);
+
+        let mut compat = [u8::MAX; NUM_CHANNELS];
+        narrow_compat(&mut compat, &dirs, 1, hero_match, tight);
+        assert_eq!(
+            compat[0] & 0b100,
+            0,
+            "channel 2 left the family of channel 0"
+        );
+        assert_eq!(
+            compat[2] & 0b001,
+            0,
+            "channel 0 left the family of channel 2"
+        );
+        assert_eq!(
+            compat[0] & 0b011,
+            0b011,
+            "channel 0 keeps itself and the hero"
+        );
+        assert_eq!(compat[1] & 0b111, 0b111, "the hero keeps both neighbours");
+
+        let mut compat = [u8::MAX; NUM_CHANNELS];
+        narrow_compat(&mut compat, &dirs, 1, hero_match, DirectionMatch::default());
+        assert_eq!(
+            compat[0] & 0b111,
+            0b111,
+            "all three share a family at the default bound"
+        );
+        assert_eq!(
+            compat[2] & 0b111,
+            0b111,
+            "all three share a family at the default bound"
+        );
     }
 }

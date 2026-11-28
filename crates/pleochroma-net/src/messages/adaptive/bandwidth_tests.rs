@@ -68,8 +68,26 @@ fn a_faster_sample_moves_the_estimate_slowly() {
     let mut e = BandwidthEstimator::default();
     e.seed(100.0);
     feed(&mut e, 1000.0);
-    // alpha_up 0.15: 100 + 0.15 * (1000 - 100)
-    assert!(near(e.estimate().unwrap(), 235.0));
+    // The sample counts for at most twice the estimate (200); alpha_up 0.15:
+    // 100 + 0.15 * (200 - 100)
+    assert!(near(e.estimate().unwrap(), 115.0));
+}
+
+#[test]
+fn a_write_at_memory_speed_cannot_jump_a_slow_link_to_the_fast_tiers() {
+    // The send buffer absorbed three 1 MiB writes in 400 microseconds each (~21 Gbit/s)
+    // on a link that really carries 100 Mbit/s.
+    let mut e = BandwidthEstimator::default();
+    e.seed(100.0);
+    for _ in 0..3 {
+        e.record(1 << 20, Duration::from_micros(400));
+    }
+    let v = e.estimate().unwrap();
+    assert!(v < 160.0, "three lucky writes moved 100 to {v}");
+    // And with no estimate yet, the first lucky write stays on the default tier's scale.
+    let mut first = BandwidthEstimator::default();
+    first.record(1 << 20, Duration::from_micros(400));
+    assert!(first.estimate().unwrap() <= 600.0 + 1.0e-9);
 }
 
 #[test]
@@ -114,6 +132,7 @@ fn seed_sets_the_start_and_rejects_nonsense() {
 #[test]
 fn an_instantaneous_write_is_capped() {
     let mut e = BandwidthEstimator::default();
+    e.seed(MAX_PLAUSIBLE_MBPS);
     assert!(e.record(10_000_000, Duration::from_nanos(1)));
     assert_eq!(e.estimate(), Some(MAX_PLAUSIBLE_MBPS));
 }

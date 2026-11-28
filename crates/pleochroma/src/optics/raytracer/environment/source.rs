@@ -391,8 +391,10 @@ impl EnvironmentSource<'_> {
     }
 }
 
-/// Clamps a surface-glare scale to `0.0..=1.0`, mapping NaN to `1.0` (off).
-const fn clamp_surface_glare(value: f32) -> f32 {
+/// Clamps a surface-glare scale to `0.0..=1.0`, mapping NaN to `1.0` (off). The one rule behind
+/// [`EnvironmentSource::with_surface_glare`] and the uniform's
+/// `GpuTransportParams::with_surface_glare`.
+pub const fn clamp_surface_glare(value: f32) -> f32 {
     if value >= 1.0 || value.is_nan() {
         1.0
     } else if value > 0.0 {

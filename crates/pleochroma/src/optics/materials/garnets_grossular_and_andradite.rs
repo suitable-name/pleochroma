@@ -32,9 +32,12 @@ impl GemMaterial {
                 // edge of the high-vanadium type; windows at 520 nm (green) and beyond 700 nm
                 // (deep red). Energy-Gaussian fit (log residual, 380-780 nm) to the Caltech
                 // spectrum of tsavorite GRR 229 (Tanzania, 0.758 mm),
-                // `data/reference_spectra/caltech_tsavorite_grr229_0p758mm.csv`, over the 8.8 mm
-                // face-up path of a 7 mm stone. Peaks are halved from the sample's vanadium
-                // (0.25 x it), and `.scaled(0.7)` applies on top: 0.175 x the sample's vanadium.
+                // `data/reference_spectra/caltech_tsavorite_grr229_0p758mm.csv`, over 8.8 mm (the
+                // stored peaks are 0.25 x the sample's vanadium times that path: the fit of the
+                // CSV gives 2.21 mm = 0.25 x 8.83 mm). The per-model-unit tensor is that fit times
+                // 9.905 / 8.8 (the face-up path of one model unit over the fitted path), so the
+                // stone renders the measured density. Peaks are halved from the sample's vanadium (0.25 x it), and the
+                // `.scaled(0.7)` applies on top: 0.175 x the sample's vanadium.
                 // Swatch (7 mm, D65): L*80 C*62 h 137.
                 // The strength is set by the median hue of dealer photos (139). Saturation is
                 // a little below the x 1 render (s_uv 0.88 against 1.11) because tsavorite is
@@ -49,7 +52,7 @@ impl GemMaterial {
                     AbsorptionBand::energy(606.0, 2_727.0, 1.495),
                     AbsorptionBand::energy(666.0, 1_166.0, 0.331_5),
                 ])
-                .scaled(0.7),
+                .scaled(super::FACE_UP_PATH_OVER_FITTED_PATH * 0.7),
                 c_axis: Vec3::Y,
                 biaxial_delta_beta_alpha: None,
                 alpha_axis: None,

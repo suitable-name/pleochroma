@@ -13,6 +13,12 @@
 //! Adding an inclusion to it first builds the mesh of its hull, which is exactly the rough,
 //! and the inclusion then makes it a mesh rough; removing the last inclusion gives the plain
 //! hull back, under the id of the plain hull.
+//!
+//! An edit that leaves at least one inclusion registers a recipe, not a mesh of its own (see
+//! the registry notes in the parent module): the rough's own mesh without inclusions, shared
+//! by every edit of the rough, and the inclusion bodies. The combined mesh is made by
+//! [`RoughMesh::with_inclusions`] on exactly those two, here at the edit and again when an
+//! evicted id is asked for, so both are the same bits.
 
 use std::sync::Arc;
 
@@ -20,8 +26,8 @@ use glam::DVec3;
 use pleochroma::geometry::stone_metrics::measure_solid_with_vertices;
 
 use super::{
-    Entry, HullError, HullShape, SourceFrame, hull_base, hull_faces, hull_outline, lookup,
-    register_planes_from, registry, shape_id,
+    Entry, HullError, HullShape, Parts, Recipe, SourceFrame, edited_recipe, hull_base, hull_faces,
+    hull_outline, lookup, register_planes_from, registry, shape_id, tolerance_of,
 };
 use crate::rough_plan::shape::{
     RoughBase,
@@ -49,23 +55,33 @@ pub struct InclusionInfo {
 /// mesh, without inclusions, or an id that is not registered.
 #[must_use]
 pub fn inclusion_list(id: u64) -> Vec<InclusionInfo> {
+    // An edited rough lists its bodies from its recipe: the combined mesh is not built.
+    if let Some(recipe) = edited_recipe(id) {
+        return recipe
+            .bodies
+            .iter()
+            .map(|body| InclusionInfo::of(body.as_ref()))
+            .collect();
+    }
     let Some(shape) = lookup(id) else {
         return Vec::new();
     };
     let Some(mesh) = shape.mesh.as_deref() else {
         return Vec::new();
     };
-    mesh.inclusions()
-        .iter()
-        .map(|body| {
-            let (lo, hi) = body.bounds();
-            InclusionInfo {
-                volume_mm3: body.volume(),
-                centre_mm: (lo + hi) * 0.5,
-                extents_mm: hi - lo,
-            }
-        })
-        .collect()
+    mesh.inclusions().iter().map(InclusionInfo::of).collect()
+}
+
+impl InclusionInfo {
+    /// The listing of the inclusion `body`.
+    pub(in crate::rough_plan) fn of(body: &RoughMesh) -> Self {
+        let (lo, hi) = body.bounds();
+        Self {
+            volume_mm3: body.volume(),
+            centre_mm: (lo + hi) * 0.5,
+            extents_mm: hi - lo,
+        }
+    }
 }
 
 /// The registered shape of `base` and its extents.
@@ -88,40 +104,158 @@ fn hull_of(base: &RoughBase) -> Result<(Arc<HullShape>, DVec3), HullError> {
 /// The outer mesh of a block, cylinder or pebble with inclusions is made the same way (see
 /// the `inclusions` module of the shape module).
 pub(in crate::rough_plan) fn convex_outer_mesh(corners: &[DVec3]) -> Result<RoughMesh, HullError> {
-    let lo = corners
-        .iter()
-        .fold(DVec3::splat(f64::INFINITY), |m, &p| m.min(p));
-    let hi = corners
-        .iter()
-        .fold(DVec3::splat(f64::NEG_INFINITY), |m, &p| m.max(p));
-    let eps = 1e-9 * (hi - lo).max_element().max(1e-12);
-    let faces = hull_faces(corners, eps).ok_or(HullError::Flat)?;
-    let tris: Vec<[u32; 3]> = faces
+    let faces = hull_faces(corners, tolerance_of(corners)).ok_or(HullError::Flat)?;
+    let too_complex = || HullError::TooComplex(faces.len());
+    let tris = faces
         .iter()
         .map(|face| {
-            face.v
-                .map(|i| u32::try_from(i).expect("a hull corner index fits u32"))
+            let [a, b, c] = face.v;
+            Some([
+                u32::try_from(a).ok()?,
+                u32::try_from(b).ok()?,
+                u32::try_from(c).ok()?,
+            ])
         })
-        .collect();
+        .collect::<Option<Vec<[u32; 3]>>>()
+        .ok_or_else(too_complex)?;
     RoughMesh::new(corners, &tris).map_err(HullError::OuterUnusable)
 }
 
-/// The base of `shape` (its outline) with `mesh` beside it, registered under the id that
-/// hashes both; `None` registers the plain hull. `extents` are the bounding box's.
-fn register_with(shape: &HullShape, extents: DVec3, mesh: Option<RoughMesh>) -> RoughBase {
-    let shape = HullShape {
-        planes: shape.planes.clone(),
-        vertices: shape.vertices.clone(),
-        mesh: mesh.map(Arc::new),
-        outline_faces: shape.outline_faces,
-        source: shape.source,
+/// What an edit starts from: the outline and the mesh a base holds.
+struct Start {
+    /// The outline, which an edit does not change.
+    parts: Parts,
+    /// The mesh side.
+    held: Held,
+}
+
+/// The mesh a [`Start`] holds.
+enum Held {
+    /// A convex rough without a mesh: its mesh is the hull of its corners.
+    Convex,
+    /// The rough's own mesh, without inclusions.
+    Plain(Arc<RoughMesh>),
+    /// A mesh with inclusions of a root (a rough read back with them), not made by an edit.
+    Loaded(Arc<RoughMesh>),
+    /// The recipe of an edit.
+    Edited(Arc<Recipe>),
+}
+
+impl Start {
+    /// How many inclusions the rough holds.
+    fn inclusion_count(&self) -> usize {
+        match &self.held {
+            Held::Convex | Held::Plain(_) => 0,
+            Held::Loaded(mesh) => mesh.inclusion_count(),
+            Held::Edited(recipe) => recipe.bodies.len(),
+        }
+    }
+
+    /// The rough's own mesh without any inclusion, and the inclusions it already holds
+    /// (grown, as they were added): what a new inclusion is checked and combined against.
+    ///
+    /// An edited rough hands out the mesh and the bodies its recipe shares; a loaded one is
+    /// split once.
+    fn outer_and_bodies(&self) -> Result<(Arc<RoughMesh>, Vec<Arc<RoughMesh>>), HullError> {
+        match &self.held {
+            Held::Convex => Ok((
+                Arc::new(convex_outer_mesh(&self.parts.vertices)?),
+                Vec::new(),
+            )),
+            Held::Plain(mesh) => Ok((Arc::clone(mesh), Vec::new())),
+            Held::Loaded(mesh) => {
+                let outer = RoughMesh::new(mesh.outer_vertices(), mesh.outer_triangles())
+                    .map_err(HullError::OuterUnusable)?;
+                let bodies: Vec<Arc<RoughMesh>> =
+                    mesh.inclusions().iter().cloned().map(Arc::new).collect();
+                Ok((Arc::new(outer), bodies))
+            }
+            Held::Edited(recipe) => Ok((Arc::clone(&recipe.outer), recipe.bodies.clone())),
+        }
+    }
+}
+
+/// What an edit of `base` starts from, and its extents. An edited rough is read from its
+/// recipe, without building its mesh.
+fn start_of(base: &RoughBase) -> Result<(Start, DVec3), HullError> {
+    if let RoughBase::Hull {
+        id,
+        x_mm,
+        y_mm,
+        z_mm,
+    } = *base
+        && let Some(recipe) = edited_recipe(id)
+    {
+        let start = Start {
+            parts: recipe.parts.clone(),
+            held: Held::Edited(recipe),
+        };
+        return Ok((start, DVec3::new(x_mm, y_mm, z_mm)));
+    }
+    let (shape, extents) = hull_of(base)?;
+    let held = match &shape.mesh {
+        None => Held::Convex,
+        Some(mesh) if mesh.inclusion_count() == 0 => Held::Plain(Arc::clone(mesh)),
+        Some(mesh) => Held::Loaded(Arc::clone(mesh)),
     };
+    let start = Start {
+        parts: Parts::of(&shape),
+        held,
+    };
+    Ok((start, extents))
+}
+
+/// The bodies of `bodies` as meshes, for [`combine_inclusions`] and the build function.
+fn meshes_of(bodies: &[Arc<RoughMesh>]) -> Vec<RoughMesh> {
+    bodies.iter().map(|body| (**body).clone()).collect()
+}
+
+/// The outline `parts` with `mesh` beside it, registered as a root under the id that hashes
+/// both; `None` registers the plain hull. `extents` are the bounding box's.
+fn register_root(parts: &Parts, extents: DVec3, mesh: Option<Arc<RoughMesh>>) -> RoughBase {
+    let shape = parts.shape(mesh);
     let id = shape_id(&shape, extents);
     registry()
         .entries
         .entry(id)
         .or_insert_with(|| Entry::Root(Arc::new(shape)));
     hull_base(id, extents)
+}
+
+/// The outline `parts` with the inclusions `bodies` inside the mesh `outer`, registered as a
+/// recipe under the id of `combined`, the mesh that [`RoughMesh::with_inclusions`] made of
+/// them. `extents` are the bounding box's.
+fn register_edited(
+    parts: Parts,
+    extents: DVec3,
+    outer: Arc<RoughMesh>,
+    bodies: Vec<Arc<RoughMesh>>,
+    combined: RoughMesh,
+) -> RoughBase {
+    let shape = Arc::new(parts.shape(Some(Arc::new(combined))));
+    let id = shape_id(&shape, extents);
+    let recipe = Arc::new(Recipe {
+        parts,
+        outer,
+        bodies,
+    });
+    registry().register_edited(id, recipe, shape);
+    hull_base(id, extents)
+}
+
+/// `base` with no inclusion added: the rough as it is, as a base of its own mesh.
+fn register_unchanged(
+    start: &Start,
+    extents: DVec3,
+    base: &RoughBase,
+) -> Result<RoughBase, HullError> {
+    let mesh = match &start.held {
+        // The recipe's shape has the id the base names.
+        Held::Edited(_) => return Ok(*base),
+        Held::Convex => Arc::new(convex_outer_mesh(&start.parts.vertices)?),
+        Held::Plain(mesh) | Held::Loaded(mesh) => Arc::clone(mesh),
+    };
+    Ok(register_root(&start.parts, extents, Some(mesh)))
 }
 
 /// The rough `base` (an imported mesh, convex or not) with `inclusions` added inside it, each
@@ -136,42 +270,89 @@ fn register_with(shape: &HullShape, extents: DVec3, mesh: Option<RoughMesh>) -> 
 ///
 /// [`HullError::NotHull`] for a base that is not an imported mesh,
 /// [`HullError::Inclusion`] for an inclusion that does not fit (it reaches the surface, lies
-/// outside, crosses another), [`HullError::InclusionTooClose`] for one that fits only
-/// without its margin, and [`HullError::OuterUnusable`] when the convex rough's own mesh
-/// cannot be built.
+/// outside, crosses or wraps another), [`HullError::InclusionTooClose`] for one that fits only
+/// without its margin, [`HullError::BadMargin`] for a margin that is negative or not a number,
+/// and [`HullError::OuterUnusable`] when the rough's own mesh cannot be built.
 pub fn add_inclusion_meshes(
     base: &RoughBase,
     inclusions: &[RoughMesh],
     margin_mm: f64,
 ) -> Result<RoughBase, HullError> {
-    let (shape, extents) = hull_of(base)?;
-    let outer = match shape.mesh.as_deref() {
-        Some(mesh) => mesh.clone(),
-        None => convex_outer_mesh(&shape.vertices)?,
-    };
-    if outer.inclusion_count() + inclusions.len() > MAX_INCLUSIONS {
+    let (start, extents) = start_of(base)?;
+    if start.inclusion_count() + inclusions.len() > MAX_INCLUSIONS {
         return Err(HullError::TooManyInclusions);
     }
-    let mut grown = Vec::with_capacity(inclusions.len());
-    for (k, body) in inclusions.iter().enumerate() {
-        // As given first, so a mesh that reaches the surface is said so, not blamed on the
-        // margin.
-        outer
-            .check_inclusion(body, k)
-            .map_err(HullError::Inclusion)?;
-        grown.push(body.grown(margin_mm).map_err(HullError::Inclusion)?);
+    if inclusions.is_empty() {
+        return register_unchanged(&start, extents, base);
     }
-    let combined = RoughMesh::with_inclusions(&outer, &grown).map_err(|error| match error {
+    let (outer, existing) = start.outer_and_bodies()?;
+    let held = meshes_of(&existing);
+    let combined = combine_inclusions(&outer, &held, inclusions, margin_mm)?;
+    // The combined mesh holds the existing bodies and then the grown new ones, in order: the
+    // recipe keeps the existing `Arc`s and wraps the new bodies.
+    let mut bodies = existing;
+    bodies.extend(
+        combined
+            .inclusions()
+            .iter()
+            .skip(held.len())
+            .map(|body| Arc::new(body.clone())),
+    );
+    Ok(register_edited(
+        start.parts,
+        extents,
+        outer,
+        bodies,
+        combined,
+    ))
+}
+
+/// The mesh `outer` (without inclusions) with the inclusions `existing` (already grown) and
+/// then `bodies`, each grown by `margin_mm` first (see [`RoughMesh::grown`]), inside it, in one
+/// build, so every new body is checked against the surface and against every other body,
+/// those of `existing` included: one that crosses or wraps an existing inclusion is refused.
+///
+/// With a margin the bodies are first built as given, so a body that reaches the surface or
+/// another inclusion is said so and not blamed on the margin; [`HullError::InclusionTooClose`]
+/// is for a body that fits only without its margin.
+///
+/// # Errors
+///
+/// [`HullError::BadMargin`] for a margin that is negative or not a number,
+/// [`HullError::Inclusion`] for a body that does not fit, [`HullError::InclusionTooClose`] for
+/// one that fits only without its margin.
+pub(in crate::rough_plan) fn combine_inclusions(
+    outer: &RoughMesh,
+    existing: &[RoughMesh],
+    bodies: &[RoughMesh],
+    margin_mm: f64,
+) -> Result<RoughMesh, HullError> {
+    if !(margin_mm.is_finite() && margin_mm >= 0.0) {
+        return Err(HullError::BadMargin);
+    }
+    let after_existing = |added: &[RoughMesh]| -> Vec<RoughMesh> {
+        let mut all = existing.to_vec();
+        all.extend_from_slice(added);
+        all
+    };
+    let padded = margin_mm > 0.0;
+    if padded {
+        RoughMesh::with_inclusions(outer, &after_existing(bodies)).map_err(HullError::Inclusion)?;
+    }
+    let grown = bodies
+        .iter()
+        .map(|body| body.grown(margin_mm).map_err(HullError::Inclusion))
+        .collect::<Result<Vec<_>, _>>()?;
+    RoughMesh::with_inclusions(outer, &after_existing(&grown)).map_err(|error| match error {
         MeshError::InclusionOutside(_)
         | MeshError::InclusionReachesSurface(_)
         | MeshError::InclusionsOverlap
-            if margin_mm > 0.0 =>
+            if padded =>
         {
             HullError::InclusionTooClose
         }
         other => HullError::Inclusion(other),
-    })?;
-    Ok(register_with(&shape, extents, Some(combined)))
+    })
 }
 
 /// [`add_inclusion_meshes`] for one inclusion. This is the entry point for anything that
@@ -215,19 +396,49 @@ pub fn add_inclusion_points(
 /// [`HullError::NotHull`] for a base that is not an imported mesh, [`HullError::NoInclusion`]
 /// when it has no inclusion `index`.
 pub fn remove_inclusion(base: &RoughBase, index: usize) -> Result<RoughBase, HullError> {
-    let (shape, extents) = hull_of(base)?;
-    let mesh = shape.mesh.as_deref().ok_or(HullError::NoInclusion)?;
-    let reduced = mesh
-        .without_inclusion(index)
-        .ok_or(HullError::NoInclusion)?;
-    let convex_again = reduced.inclusion_count() == 0
-        && shape.outline_faces.is_none()
-        && measure_solid_with_vertices(&shape.planes)
-            .is_some_and(|(metrics, _)| reduced.volume() >= metrics.volume * (1.0 - 1e-6));
-    Ok(register_with(
-        &shape,
+    let (start, extents) = start_of(base)?;
+    let (outer, mut bodies) = match &start.held {
+        Held::Convex | Held::Plain(_) => return Err(HullError::NoInclusion),
+        // The outer mesh is cut from the loaded one exactly as `RoughMesh::without_inclusion`
+        // does it, so the rest below is that function's result bit for bit.
+        Held::Loaded(mesh) => {
+            if index >= mesh.inclusion_count() {
+                return Err(HullError::NoInclusion);
+            }
+            let outer = mesh.outer_only().ok_or(HullError::NoInclusion)?;
+            let bodies: Vec<Arc<RoughMesh>> =
+                mesh.inclusions().iter().cloned().map(Arc::new).collect();
+            (Arc::new(outer), bodies)
+        }
+        // The recipe's outer mesh was built by `RoughMesh::new` or as the hull of the corners,
+        // and `without_inclusion` rebuilds the very same arrays from the combined mesh's own
+        // outer vertices and triangles (the combined mesh copies them from `outer`, and the
+        // tree and the planes depend on them alone), so removing through the recipe gives
+        // what `without_inclusion` gave.
+        Held::Edited(recipe) => (Arc::clone(&recipe.outer), recipe.bodies.clone()),
+    };
+    if index >= bodies.len() {
+        return Err(HullError::NoInclusion);
+    }
+    bodies.remove(index);
+    if bodies.is_empty() {
+        // The rough's own mesh again, shared with the recipe; the plain hull when it is the
+        // hull of the corners.
+        let convex_again = start.parts.outline_faces.is_none()
+            && measure_solid_with_vertices(&start.parts.planes)
+                .is_some_and(|(metrics, _)| outer.volume() >= metrics.volume * (1.0 - 1e-6));
+        let mesh = (!convex_again).then_some(outer);
+        return Ok(register_root(&start.parts, extents, mesh));
+    }
+    // The one build function, on the bodies that remain.
+    let combined = RoughMesh::with_inclusions(&outer, &meshes_of(&bodies))
+        .map_err(|_| HullError::NoInclusion)?;
+    Ok(register_edited(
+        start.parts,
         extents,
-        (!convex_again).then_some(reduced),
+        outer,
+        bodies,
+        combined,
     ))
 }
 

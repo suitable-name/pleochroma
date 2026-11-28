@@ -18,7 +18,7 @@ use crate::optics::{
     raytracer::{
         NUM_CHANNELS,
         sampling::{BIREFRINGENT_SPLIT_STREAM, FRESNEL_BRANCH_STREAM, discrete_draw},
-        uniaxial_fresnel,
+        uniaxial_fresnel::{self, entry::EntryPolarizationSolution},
     },
 };
 use glam::Vec3;
@@ -104,7 +104,7 @@ pub fn entry_eigenmode_selection(
 ///
 /// With `collect` the event draws no reflect-vs-transmit branch: the mirror reflection is
 /// collected as a leaf at once and the path takes the transmit branch undivided
-/// ([`apply_uniaxial_entry_collect`]). The mode draw stays as it is. `None` is the branching
+/// ([`apply_uniaxial_entry_collect`]). The mode draw is the same in both. `None` is the branching
 /// estimator, bit for bit.
 #[expect(
     clippy::similar_names,
@@ -125,9 +125,7 @@ pub(super) fn apply_uniaxial_entry_bounce(
     let hero = ctx.hero_idx;
     let c_axis = ctx.c_axis;
     let n_o_hero = geo.n_o_ch[hero];
-    let n_e_hero = ctx
-        .material
-        .extraordinary_index_at(ctx.lambdas[hero], n_o_hero);
+    let n_e_hero = geo.n_e_ch[hero];
 
     // `k_hat` here always satisfies `k_hat.cross(c_axis).length_squared() > 1e-6`: the
     // dispatcher (`dispatch::try_dispatch_uniaxial_bounce`) sends a wave normal parallel to
@@ -138,9 +136,15 @@ pub(super) fn apply_uniaxial_entry_bounce(
     // channel's solve. `n1 == 1.0` at an air->crystal entry, so it is the same for all;
     // see `EntryIncidenceFrame`.
     let inc_frame = uniaxial_fresnel::entry_incidence_frame(1.0, frame);
-    let (sol_s_hero, sol_p_hero) = uniaxial_fresnel::entry_solve_pair_with_incidence(
+    let hero_pair = uniaxial_fresnel::entry_solve_pair_with_incidence(
         &inc_frame, 1.0, n_o_hero, n_e_hero, c_axis, frame,
     );
+    let (sol_s_hero, sol_p_hero) = &hero_pair;
+    let solves = EntrySolves {
+        inc_frame: &inc_frame,
+        hero: &hero_pair,
+        all: None,
+    };
     let reflect_mueller_hero = uniaxial_fresnel::jones_to_mueller(
         sol_s_hero.r_s,
         sol_p_hero.r_s,
@@ -149,7 +153,7 @@ pub(super) fn apply_uniaxial_entry_bounce(
     );
     let r_branch = reflect_mueller_hero.col(0)[0].clamp(R_UNPOL_SELECT_MIN, R_UNPOL_SELECT_MAX);
 
-    // Amplitude-1 isotropic-mode intrinsic flux (`poynting_z`'s own 0.5 time-average
+    // Amplitude-1 isotropic-mode intrinsic flux (`FrameMode::flux`'s own 0.5 time-average
     // factor included) -- shared by every channel at entry (`n1 == 1.0` for air,
     // `frame.cos_i` is the hero-driven shared geometry every channel's own solve also
     // uses), so computed once here rather than re-derived per `mode_power` call.
@@ -219,7 +223,7 @@ pub(super) fn apply_uniaxial_entry_bounce(
         r_branch,
     };
     if let Some(collect) = collect {
-        apply_uniaxial_entry_collect(ubctx, &inc_frame, ray, &mode, state, (exit_event, collect));
+        apply_uniaxial_entry_collect(ubctx, &solves, ray, &mode, state, (exit_event, collect));
         return (refr_wave_dir, final_refr_dir, true, Some(use_extraordinary));
     }
 
@@ -227,18 +231,11 @@ pub(super) fn apply_uniaxial_entry_bounce(
         (discrete_draw(rng_seed, bounce, FRESNEL_BRANCH_STREAM) as f32) / 4_294_967_295.0;
 
     if rng_bounce < r_branch {
-        apply_uniaxial_entry_reflect_channels(ubctx, &inc_frame, r_branch, state);
+        apply_uniaxial_entry_reflect_channels(ubctx, &solves, r_branch, state);
         let new_k = k_hat - 2.0 * k_hat.dot(normal) * normal;
         (new_k, new_k, false, None)
     } else {
-        apply_uniaxial_entry_transmit_channels(
-            ubctx,
-            &inc_frame,
-            ray,
-            &mode,
-            state,
-            exit_event.exit,
-        );
+        apply_uniaxial_entry_transmit_channels(ubctx, &solves, ray, &mode, state, exit_event.exit);
         (refr_wave_dir, final_refr_dir, true, Some(use_extraordinary))
     }
 }
@@ -256,7 +253,7 @@ pub(super) fn apply_uniaxial_entry_bounce(
 /// cannot re-enter the stone.
 fn apply_uniaxial_entry_collect(
     ubctx: &UniaxialBounceContext<'_, '_>,
-    inc_frame: &uniaxial_fresnel::EntryIncidenceFrame,
+    solves: &EntrySolves<'_>,
     ray: BounceRay,
     mode: &EntryTransmitMode,
     state: &mut BounceState<'_>,
@@ -264,11 +261,17 @@ fn apply_uniaxial_entry_collect(
 ) {
     let ctx = ubctx.ctx;
     let BounceRay { k_hat, normal } = ray;
+    // Both loops read every channel's solve: one solve per channel serves them both.
+    let all: [EntryPair; NUM_CHANNELS] = std::array::from_fn(|k| solves.channel_pair(ubctx, k));
+    let solves = &EntrySolves {
+        all: Some(&all),
+        ..*solves
+    };
     let mut leaf_stokes = *state.stokes;
     let mut leaf_pdf = *state.path_pdf;
     apply_uniaxial_entry_reflect_channels(
         ubctx,
-        inc_frame,
+        solves,
         1.0,
         &mut BounceState {
             stokes: &mut leaf_stokes,
@@ -291,42 +294,62 @@ fn apply_uniaxial_entry_collect(
         r_branch: 0.0,
         ..*mode
     };
-    apply_uniaxial_entry_transmit_channels(
-        ubctx,
-        inc_frame,
-        ray,
-        &undivided,
-        state,
-        exit_event.exit,
-    );
+    apply_uniaxial_entry_transmit_channels(ubctx, solves, ray, &undivided, state, exit_event.exit);
     restore_densities(&saved, state.path_pdf);
 }
 
+/// One entry pair: the closed-form solution for an incident `s` wave and for a `p` wave.
+type EntryPair = (EntryPolarizationSolution, EntryPolarizationSolution);
+
+/// The entry solves of one bounce, so no channel's pair is solved twice.
+///
+/// `inc_frame` is the caller's already-built [`EntryIncidenceFrame`] -- see that type's own doc
+/// comment. `hero` is the hero channel's pair, solved to decide the branch. `all`, when the
+/// caller has solved every channel, holds every channel's pair.
+#[derive(Clone, Copy)]
+struct EntrySolves<'a> {
+    inc_frame: &'a uniaxial_fresnel::EntryIncidenceFrame,
+    hero: &'a EntryPair,
+    all: Option<&'a [EntryPair; NUM_CHANNELS]>,
+}
+
+impl EntrySolves<'_> {
+    /// Channel `k`'s pair, from the solves in hand or solved here.
+    fn channel_pair(&self, ubctx: &UniaxialBounceContext<'_, '_>, k: usize) -> EntryPair {
+        if let Some(all) = self.all {
+            return all[k];
+        }
+        let (ctx, geo) = (ubctx.ctx, ubctx.geo);
+        if k == ctx.hero_idx {
+            return *self.hero;
+        }
+        uniaxial_fresnel::entry_solve_pair_with_incidence(
+            self.inc_frame,
+            1.0,
+            geo.n_o_ch[k],
+            geo.n_e_ch[k],
+            ctx.c_axis,
+            ubctx.frame,
+        )
+    }
+}
+
 /// The reflect branch's per-channel loop, split out of [`apply_uniaxial_entry_bounce`] for
-/// its function-length lint. `inc_frame` is the
-/// caller's already-built [`EntryIncidenceFrame`] -- see that type's own doc comment.
+/// its function-length lint.
 #[expect(
     clippy::similar_names,
-    reason = "n_o/n_e and sol_s_k/sol_p_k are the established ordinary/extraordinary and s/p names"
+    reason = "sol_s_k/sol_p_k are the established s/p polarisation solution names"
 )]
 fn apply_uniaxial_entry_reflect_channels(
     ubctx: &UniaxialBounceContext<'_, '_>,
-    inc_frame: &uniaxial_fresnel::EntryIncidenceFrame,
+    solves: &EntrySolves<'_>,
     r_branch: f32,
     state: &mut BounceState<'_>,
 ) {
-    let ctx = ubctx.ctx;
-    let geo = ubctx.geo;
-    let frame = ubctx.frame;
-    let c_axis = ctx.c_axis;
     let stokes = &mut *state.stokes;
     let path_pdf = &mut *state.path_pdf;
     for k in 0..NUM_CHANNELS {
-        let n_o_k = geo.n_o_ch[k];
-        let n_e_k = ctx.material.extraordinary_index_at(ctx.lambdas[k], n_o_k);
-        let (sol_s_k, sol_p_k) = uniaxial_fresnel::entry_solve_pair_with_incidence(
-            inc_frame, 1.0, n_o_k, n_e_k, c_axis, frame,
-        );
+        let (sol_s_k, sol_p_k) = solves.channel_pair(ubctx, k);
         let mueller_k =
             uniaxial_fresnel::jones_to_mueller(sol_s_k.r_s, sol_p_k.r_s, sol_s_k.r_p, sol_p_k.r_p);
         let r_unpol_k = mueller_k.col(0)[0].clamp(R_UNPOL_PDF_MIN, R_UNPOL_PDF_MAX);
@@ -335,22 +358,13 @@ fn apply_uniaxial_entry_reflect_channels(
     }
 }
 
-/// Unpolarized entry-transmit density `1 - R_unpol` for one channel's `(n_o, n_e)` pair,
-/// clamped to the shared PDF bounds.
+/// Unpolarized entry-transmit density `1 - R_unpol` of one channel's entry pair, clamped to the
+/// shared PDF bounds.
 #[expect(
     clippy::similar_names,
     reason = "sol_s_k/sol_p_k are the established s/p polarisation solution names"
 )]
-fn entry_transmit_unpol_density(
-    inc_frame: &uniaxial_fresnel::EntryIncidenceFrame,
-    n_o_k: f32,
-    n_e_k: f32,
-    c_axis: Vec3,
-    frame: &uniaxial_fresnel::UniaxialFrame,
-) -> f32 {
-    let (sol_s_k, sol_p_k) = uniaxial_fresnel::entry_solve_pair_with_incidence(
-        inc_frame, 1.0, n_o_k, n_e_k, c_axis, frame,
-    );
+fn entry_transmit_unpol_density((sol_s_k, sol_p_k): &EntryPair) -> f32 {
     let mueller_k =
         uniaxial_fresnel::jones_to_mueller(sol_s_k.r_s, sol_p_k.r_s, sol_s_k.r_p, sol_p_k.r_p);
     (1.0 - mueller_k.col(0)[0]).clamp(R_UNPOL_PDF_MIN, R_UNPOL_PDF_MAX)
@@ -375,7 +389,7 @@ struct EntryTransmitMode {
 )]
 fn apply_uniaxial_entry_transmit_channels(
     ubctx: &UniaxialBounceContext<'_, '_>,
-    inc_frame: &uniaxial_fresnel::EntryIncidenceFrame,
+    solves: &EntrySolves<'_>,
     ray: BounceRay,
     mode: &EntryTransmitMode,
     state: &mut BounceState<'_>,
@@ -417,12 +431,11 @@ fn apply_uniaxial_entry_transmit_channels(
         let refr_wave_dir_k =
             (eta_dir_k * k_hat + f32::mul_add(eta_dir_k, geo.cos_i, -cos_t_k) * normal).normalize();
         let final_dir_k = if use_extraordinary {
-            let n_e_eff_k = ctx.material.extraordinary_index_at(ctx.lambdas[k], n_o_k);
             BirefringenceParams::extraordinary_poynting_dir(
                 refr_wave_dir_k,
                 c_axis,
                 n_o_k,
-                n_e_eff_k,
+                geo.n_e_ch[k],
             )
         } else {
             refr_wave_dir_k
@@ -456,18 +469,14 @@ fn apply_uniaxial_entry_transmit_channels(
                 // family -- keep its own entry-transmit density accumulating (the same
                 // `t_unpol_k` the matching case below folds in); only its radiance
                 // ends here. See `apply_refract_channel`'s scalar counterpart.
-                let n_e_k = ctx.material.extraordinary_index_at(ctx.lambdas[k], n_o_k);
-                path_pdf[k] *= entry_transmit_unpol_density(inc_frame, n_o_k, n_e_k, c_axis, frame);
+                path_pdf[k] *= entry_transmit_unpol_density(&solves.channel_pair(ubctx, k));
             } else {
                 path_pdf[k] = 0.0;
             }
             continue;
         }
 
-        let n_e_k = ctx.material.extraordinary_index_at(ctx.lambdas[k], n_o_k);
-        let (sol_s_k, sol_p_k) = uniaxial_fresnel::entry_solve_pair_with_incidence(
-            inc_frame, 1.0, n_o_k, n_e_k, c_axis, frame,
-        );
+        let (sol_s_k, sol_p_k) = solves.channel_pair(ubctx, k);
         let (t_s_row, t_p_row, flux_k, mode_dir) = if use_extraordinary {
             (sol_s_k.t_e, sol_p_k.t_e, sol_s_k.flux_e, sol_s_k.e_hat)
         } else {
@@ -488,6 +497,12 @@ fn apply_uniaxial_entry_transmit_channels(
     // The uniaxial entry is an interior dispersive event -- narrow every channel's MIS
     // family, see `narrow_compat`'s doc comment.
     if exit.enabled {
-        narrow_compat(&mut exit.compat, &dirs, ctx.hero_idx, hero_match);
+        narrow_compat(
+            &mut exit.compat,
+            &dirs,
+            ctx.hero_idx,
+            hero_match,
+            exit.direction_match,
+        );
     }
 }

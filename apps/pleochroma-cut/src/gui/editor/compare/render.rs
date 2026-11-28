@@ -82,7 +82,7 @@ const MAX_SOLID_EDGE: u32 = 4096;
 ///
 /// It stays this colour in high contrast, where `Theme.bg-input` is black: the colour
 /// is baked into the pixels on a worker thread, so a theme switch would not repaint the
-/// frames already delivered, and the picture is content (like the Live Render
+/// frames already delivered, and the picture is content (like the Design
 /// viewport's own backdrop). The frame the picture sits in follows the theme.
 const SOLID_BACKGROUND: [u8; 4] = [0x12, 0x14, 0x1c, 0xff];
 
@@ -95,7 +95,7 @@ const PLACEHOLDER_PERIOD: u32 = 10;
 /// A finished frame's pixels, `Send` so they can cross back to the UI thread.
 pub(super) type Pixels = SharedPixelBuffer<Rgba8Pixel>;
 
-/// The flat grey solid style: the Edit tab's Solid view defaults (Lambert + rim on
+/// The flat grey solid style: the Design picture's Solid view defaults (Lambert + rim on
 /// a light grey base, preform planes tinted) on an opaque background, with no
 /// selection/hover overlays -- a comparison has no selection of its own.
 ///

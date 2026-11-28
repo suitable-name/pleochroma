@@ -4,6 +4,10 @@
 //! Explorer. The titlebar and taskbar icon comes from `assets/icon.png`, set on each Slint
 //! window in `ui/app.slint`, because winit registers its window class without one.
 //!
+//! It also lists the help window's pictures (`assets/help/*.png`) into `$OUT_DIR/help_figures.rs`
+//! for `src/gui/help/figures.rs`. The folder is left out of the published package (see `exclude`
+//! in `Cargo.toml`), so a missing folder gives an empty list and the build still succeeds.
+//!
 //! The target OS is read from `CARGO_CFG_TARGET_OS` at run time. A build script runs on the
 //! host, so `#[cfg(windows)]` would miss Windows binaries cross-compiled from Linux. A missing
 //! resource compiler must not fail the build; a Slint compile error still does.
@@ -23,10 +27,54 @@ fn main() {
     )
     .unwrap();
 
+    write_help_figures();
+
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_OS");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         embed_icon();
     }
+}
+
+/// Writes `$OUT_DIR/help_figures.rs`: a slice expression with one `(name, include_bytes!(file))`
+/// pair for each `assets/help/<name>.png`, sorted by name. The table is empty when the folder is
+/// not there.
+fn write_help_figures() {
+    use std::{env, fmt::Write as _, fs, path::PathBuf};
+
+    println!("cargo:rerun-if-changed=assets/help");
+    let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets it"));
+    let folder = manifest_dir.join("assets").join("help");
+    let mut names: Vec<String> = fs::read_dir(&folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("png") {
+                return None;
+            }
+            path.file_stem()
+                .and_then(|stem| stem.to_str())
+                .map(str::to_owned)
+        })
+        .collect();
+    names.sort();
+
+    let mut table = String::from("&[\n");
+    for name in &names {
+        let file = folder.join(format!("{name}.png"));
+        // `{:?}` writes a valid Rust string literal, backslashes of a Windows path included.
+        writeln!(
+            table,
+            "    ({name:?}, include_bytes!({:?}) as &[u8]),",
+            file.to_string_lossy()
+        )
+        .expect("writing to a String cannot fail");
+    }
+    table.push_str("]\n");
+
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets it"));
+    fs::write(out_dir.join("help_figures.rs"), table).expect("the build directory is writable");
 }
 
 /// Embeds `assets/icon.ico` as the executable's Windows icon resource.

@@ -17,7 +17,7 @@ use super::{
     selection, verify_finished,
 };
 use crate::support::{Ctx, coverage, sample_designs};
-use pleochroma_cut::{BuildDesignModel, EditorModel, LibraryModel, MainWindow};
+use pleochroma_cut::{BuildDesignModel, EditorModel, LibraryModel, MainWindow, ViewportModel};
 use slint::{ComponentHandle, Model};
 use std::{path::PathBuf, time::Duration};
 
@@ -64,6 +64,7 @@ pub fn run(ctx: &mut Ctx<'_>, slot: usize, plan: &BuildPlan) {
         chosen.entry_id, chosen.title
     ));
     ctx.check_health(&format!("{scope}: design selected"));
+    wait_for_click_open(ctx, &scope);
     let Some(guide_id) = start_lesson(ctx, &scope, &chosen) else {
         return;
     };
@@ -240,6 +241,23 @@ fn choose_fixture(ctx: &mut Ctx<'_>, plan: &BuildPlan, title: &str) -> Option<Ch
         title: listed.clone(),
         original_rows: tier_rows_of_asc(fixture.file_name, &fixture.asc, None),
     })
+}
+
+/// A click on a library row opens the design for editing once the selection has rested, and that
+/// load must not land after the lesson has started. Waits until the clicked design is the editor's
+/// (the picture is the editor's design and the tier table has rows). A design that stays held back
+/// is only a note: the lesson starts from the selection either way.
+fn wait_for_click_open(ctx: &mut Ctx<'_>, scope: &str) {
+    let ui = ctx.app.ui();
+    let settled = wait_real(OPEN_TIMEOUT, || {
+        ui.global::<ViewportModel>().get_view_owner() == 1
+            && ui.global::<EditorModel>().get_tiers().row_count() > 0
+    });
+    if !settled {
+        ctx.report.note(format!(
+            "{scope}: the clicked design did not open in the editor within {OPEN_TIMEOUT:?}"
+        ));
+    }
 }
 
 /// Whether the main window shows an error toast.

@@ -7,9 +7,10 @@
 //! accumulator and into half-buffer B, which receives only the samples with an odd absolute
 //! index; pixels outside the live tiles are untouched in both.
 //!
-//! GPU-vs-GPU comparisons use the event-wavefront golden tolerance (`compare_frames`, never
-//! bit-exactness: WGSL may contract to fma); GPU-vs-CPU comparisons are tile totals within a
-//! deliberately loose bound, like `zoned_tests`.
+//! GPU-vs-GPU comparisons between different pass structures use the event-wavefront golden
+//! tolerance (`compare_frames`; WGSL may contract to fma differently between kernels); the same
+//! kernel on the same samples is compared bit for bit, as in `tests` and `cached_tests`.
+//! GPU-vs-CPU comparisons are tile totals within a deliberately loose bound, like `zoned_tests`.
 
 use std::sync::atomic::AtomicBool;
 

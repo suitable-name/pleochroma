@@ -64,7 +64,7 @@ fn carved_volume(design: &Design, solved: &[SolvedTier], flat: SolidMetrics) -> 
 /// GemCad/GemCutStudio-style proportion ratios from `m`: `L/W`, `H/W`, and `C/W`/`P/W` where a
 /// live girdle facet exists. The ratios are dimensionless, so they carry no unit.
 ///
-/// `mm_per_unit` ([`Design::yield_report`]'s scale, `Some` only with a girdle diameter) adds the
+/// `mm_per_unit` ([`Design::mm_per_unit_from_solved`]'s scale, `Some` only with a girdle diameter) adds the
 /// absolute width and total height in millimetres. `None` omits that clause rather than show
 /// model units beside millimetres. Returns `""` for a solid with no width.
 pub(super) fn external_proportions_note(m: &SolidMetrics, mm_per_unit: Option<f64>) -> String {
@@ -141,17 +141,16 @@ pub fn status_text_and_is_problem_from_solved(
     match build_solid_mesh(&planes) {
         SolidStatus::Closed(_) => {
             // Re-meshed rather than cached. `solved` is at hand, so the scale needs no solve.
-            let mm_per_unit = design.yield_report(solved).mm_per_unit;
+            let mm_per_unit = design.mm_per_unit_from_solved(solved);
             let volume_note = measure_solid(&planes)
                 .map(|m| carved_volume(design, solved, m))
-                .map(|m| {
+                .map_or_default(|m| {
                     format!(
                         " \u{b7} volume {:.4} (model units\u{b3}){}",
                         m.volume,
                         external_proportions_note(&m, mm_per_unit)
                     )
-                })
-                .unwrap_or_default();
+                });
             (format!("Closed solid{volume_note}."), false)
         }
         SolidStatus::Degenerate {

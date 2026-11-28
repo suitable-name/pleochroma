@@ -165,7 +165,7 @@ mod tests {
     #[test]
     fn without_a_route_only_the_saved_address_is_dialed() {
         assert_eq!(dial_order("coord.lan:7878", None), vec!["coord.lan:7878"]);
-        assert!(dial_order("  ", None).is_empty());
+        assert_eq!(dial_order("  ", None), [] as [String; 0]);
     }
 
     #[test]

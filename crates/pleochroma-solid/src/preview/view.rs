@@ -3,7 +3,7 @@
 //! The raster size for a view, pointer-to-pixel hit testing through `image-fit: contain`,
 //! the "which panel was double-clicked" toggle, keyboard selection stepping, the
 //! multi-selection overlay, and which tiers an edit touched (so a caller without
-//! per-edit bookkeeping can still ask for a cheap subgraph re-solve).
+//! per-edit bookkeeping can still name the dirty set for a replan).
 
 use super::{
     request::{PlanJob, panel_kind_from_index},
@@ -288,8 +288,12 @@ pub fn facets_of_tiers(facet_tier: &[Option<usize>], tiers: &BTreeSet<usize>) ->
         .collect()
 }
 
-/// The tiers an edit from `previous` to `current` touched, for a subgraph
-/// re-solve against `previous`'s masts: every index whose tier differs.
+/// The tiers an edit from `previous` to `current` touched, for a replan against `previous`'s
+/// masts.
+///
+/// These are every index whose tier differs. Two tiers that differ only in the
+/// sign of a zero angle (the table and the culet) differ. The dirty set names the edit; it
+/// does not make the solve cheaper, because `Design::resolve_dirty` solves every tier.
 ///
 /// `None` when only a full solve is valid -- the tier count changed (an add/remove,
 /// which `Design::resolve_dirty` cannot take), or the gear, reference angle,
@@ -340,7 +344,7 @@ pub fn plans_without_solver(design: &Design) -> bool {
 /// What a replan starts from -- see [`replan_basis`].
 #[derive(Debug, Clone)]
 pub enum ReplanBasis {
-    /// Plan against these masts, re-solving only `dirty`.
+    /// Plan against these masts, with `dirty` naming the edit.
     Chain {
         /// Masts aligned with the current design's tiers.
         last_solved: Vec<SolvedTier>,

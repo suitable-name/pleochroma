@@ -23,7 +23,7 @@ pub mod viewport;
 use crate::{AppWindow, app::Ctx};
 
 pub use export::open_export_dialog;
-pub use live::{hdr_lights_viewport, optics_geometry};
+pub use live::optics_geometry;
 
 /// Wires the render panel, the export dialog and the worker actions, pushes the
 /// panel's initial values and schedules the first sync (which runs once start-up has

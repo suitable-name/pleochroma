@@ -200,7 +200,7 @@ fn nee_on_and_off_agree_on_a_two_hemisphere_hdr_map() {
 /// The NEE-on-vs-off measurement of
 /// [`nee_on_and_off_converge_to_the_same_mean_on_a_uniform_hdr_map`] for a frosted-girdle scene
 /// instead of a Henyey-Greenstein medium. It isolates the frosted NEE contribution
-/// (`scattering::nee_contribution_frosted_exterior`) and its `pending_light_mis` carry, which a
+/// (`scattering::frosted::nee_contribution_frosted_exterior`) and its `pending_light_mis` carry, which a
 /// material with `scattering_sigma_s == 0.0` never reaches through the HG path. A camera-grid
 /// sweep, rather than one ray, exercises both NEE-eligible branches (entry reflect and exit
 /// transmit; see the "Sign convention for NEE eligibility" section of `apply_frosted_bounce`)

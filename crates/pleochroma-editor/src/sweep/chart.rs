@@ -19,9 +19,17 @@ const MARGIN_X: f64 = 2.0;
 const MARGIN_Y: f64 = 6.0;
 
 /// The width the lines use inside the margins, percent.
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "a layout constant: kept as a plain multiply and add so its value does not move in the last bit"
+)]
 const PLOT_WIDTH: f64 = 100.0 - 2.0 * MARGIN_X;
 
 /// The height the lines use inside the margins, percent.
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "a layout constant: kept as a plain multiply and add so its value does not move in the last bit"
+)]
 const PLOT_HEIGHT: f64 = 100.0 - 2.0 * MARGIN_Y;
 
 /// Two values this close are the same height.

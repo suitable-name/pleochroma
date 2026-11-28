@@ -5,7 +5,7 @@
 //! physical stone size). Shared by the desktop viewer and the browser app, so both resolve a
 //! design's rendered material the same way for the same settings -- see `crate::render_setup`.
 
-use super::stone_width::measure_model_width;
+use super::{plane_hash::hash_planes, stone_width::measure_model_width};
 use crate::{
     geometry::plane::GpuFacetPlane,
     optics::{
@@ -15,6 +15,7 @@ use crate::{
     },
 };
 use glam::Vec3;
+use std::cell::Cell;
 
 /// Resolves the current gem material by name: custom materials take priority over the
 /// built-in presets.
@@ -119,6 +120,20 @@ pub fn apply_material_overrides(
     apply_material_overrides_with_inclusions(material, overrides, model_width, None)
 }
 
+/// A crystal-axis override the optics can use: `None` for a zero or non-finite vector (no
+/// direction), the vector itself when it is already unit length (so a unit axis stays bit for
+/// bit), otherwise the normalised vector.
+fn usable_axis(axis: Vec3) -> Option<Vec3> {
+    let len_sq = axis.length_squared();
+    if !len_sq.is_finite() || len_sq <= f32::MIN_POSITIVE {
+        return None;
+    }
+    if (len_sq - 1.0).abs() <= 1e-6 {
+        return Some(axis);
+    }
+    Some(axis / len_sq.sqrt())
+}
+
 /// [`apply_material_overrides`] plus the design's oriented-inclusion choice.
 ///
 /// `inclusions` (the design's `[render_effects.inclusions]`) is resolved against the material
@@ -167,7 +182,7 @@ pub fn apply_material_overrides_with_inclusions(
     // An isotropic material has no birefringence, so its optic axis is meaningless; the
     // guard keeps a leftover override from an anisotropic material out of its `c_axis`.
     let mut material = material;
-    let c_turned = if let Some(axis) = overrides.c_axis_override
+    let c_turned = if let Some(axis) = overrides.c_axis_override.and_then(usable_axis)
         && material.optical_character != OpticalCharacter::Isotropic
     {
         material.c_axis = axis;
@@ -178,7 +193,8 @@ pub fn apply_material_overrides_with_inclusions(
     // The second direction only means something for a genuinely biaxial material (alpha
     // is the `n_alpha` principal axis); a uniaxial or isotropic one has no such axis, so
     // a leftover override can never reach it.
-    let alpha_turned = if let Some(alpha) = overrides.alpha_axis_override
+    let alpha_override = overrides.alpha_axis_override.and_then(usable_axis);
+    let alpha_turned = if let Some(alpha) = alpha_override
         && material.biaxial_delta_beta_alpha.is_some()
     {
         material.alpha_axis = Some(alpha);
@@ -201,7 +217,7 @@ pub fn apply_material_overrides_with_inclusions(
         let second = if material.biaxial_delta_beta_alpha.is_some() {
             material.alpha_axis
         } else {
-            overrides.alpha_axis_override
+            alpha_override
         };
         let to = CrystalFrame::new(material.c_axis, second);
         material = material.with_inclusions(set.rebased(&to));
@@ -209,7 +225,7 @@ pub fn apply_material_overrides_with_inclusions(
     // After the orientation (the families live in its frame) and after the haze (a species
     // preset replaces the haze's asymmetry).
     let material = match inclusions {
-        Some(spec) => material.with_inclusion_spec(spec, overrides.alpha_axis_override),
+        Some(spec) => material.with_inclusion_spec(spec, alpha_override),
         None => material,
     };
 
@@ -219,9 +235,10 @@ pub fn apply_material_overrides_with_inclusions(
         material
     };
 
-    // A degenerate/unmeasurable plane arrangement (`model_width` is `None`) or a
-    // non-finite/non-positive scale leaves the material untouched, rather than risking
-    // a NaN/negative path-length multiplier reaching the tracer.
+    // A non-finite/non-positive scale leaves the material untouched, rather than risking a
+    // NaN/negative path-length multiplier reaching the tracer. An unmeasurable plane
+    // arrangement (`model_width` is `None`) scales a `ModelUnit` material at the reference
+    // width and leaves a `PerMm` one untouched.
     if let Some(scale) = absorption_path_scale_for(
         material.absorption_unit,
         overrides.stone_width_mm,
@@ -266,7 +283,7 @@ pub fn material_for_stone_oriented(
     orientation: Option<(Vec3, Option<Vec3>)>,
 ) -> GemMaterial {
     let model_width = if needs_model_width(&material) {
-        measure_model_width(planes)
+        measure_model_width_cached(planes)
     } else {
         None
     };
@@ -281,6 +298,27 @@ pub fn material_for_stone_oriented(
         },
         model_width,
     )
+}
+
+thread_local! {
+    /// The last design measured by [`material_for_stone_oriented`] on this thread, as
+    /// `(hash_planes, model width)`.
+    ///
+    /// Measuring enumerates every plane triple, while a comparison or sweep sizes many
+    /// materials on one design in a row. The width is a pure function of the planes, so
+    /// reusing it changes no result.
+    static LAST_WIDTH: Cell<Option<(u64, Option<f64>)>> = const { Cell::new(None) };
+}
+
+/// [`measure_model_width`] with a one-entry per-thread cache keyed by [`hash_planes`].
+fn measure_model_width_cached(planes: &[GpuFacetPlane]) -> Option<f64> {
+    let key = hash_planes(planes);
+    if let Some((_, width)) = LAST_WIDTH.with(Cell::get).filter(|&(hash, _)| hash == key) {
+        return width;
+    }
+    let width = measure_model_width(planes);
+    LAST_WIDTH.with(|last| last.set(Some((key, width))));
+    width
 }
 
 /// The stone width in millimetres the absorption was calibrated for, and the width assumed
@@ -319,7 +357,7 @@ pub const MODEL_UNIT_FACE_UP_PATH: f32 = 2.83;
 /// ([`PHYSICS_DEFAULT_STONE_WIDTH_MM`]) when `requested_mm` is 0.0 (unspecified).
 #[must_use]
 pub fn effective_stone_width_mm(requested_mm: f32) -> f32 {
-    if requested_mm > 0.0 {
+    if requested_mm.is_finite() && requested_mm > 0.0 {
         requested_mm
     } else {
         PHYSICS_DEFAULT_STONE_WIDTH_MM
@@ -368,8 +406,8 @@ pub fn absorption_path_scale_for(
     let scale = match unit {
         AbsorptionUnit::ModelUnit => {
             // `effective_stone_width_mm` maps an unset (0.0) width to 7 mm, i.e. factor 1.0; a
-            // NaN or negative width is treated as unset too.
-            let width_mm = if stone_width_mm.is_nan() || stone_width_mm <= 0.0 {
+            // NaN, infinite or negative width is treated as unset too.
+            let width_mm = if !stone_width_mm.is_finite() || stone_width_mm <= 0.0 {
                 PHYSICS_DEFAULT_STONE_WIDTH_MM
             } else {
                 stone_width_mm

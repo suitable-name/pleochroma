@@ -49,16 +49,31 @@
 //!
 //! Every decision reads sorted vectors (corners by position, tiers by cutting order) and takes
 //! the first of equals; nothing iterates a hash map.
+//!
+//! # One set of solids per stone
+//!
+//! The solid of the stone cut before a tier is the costly part of every call here. The calls
+//! ([`Design::cut_meets`], [`Design::meet_targets`], [`Design::pick_corners`],
+//! [`Design::meet_pick_states`], and the walks of the snap and the re-anchor) that an editor
+//! makes one after the other work on the same stone, so the targets of each cutting position are
+//! kept by the stone's content (see the `solids` module) and built once. The answer of every
+//! call is the same with or without a kept solid.
 
-use self::geometry::{StoneContacts, closing_box, ring_bounds, weld};
-use super::{ConstraintTier, Design, TierRef, girdle_level::GirdleLevel};
-use crate::manufacturability::facet_plane_boundaries;
+use self::{
+    anchors::Anchors,
+    geometry::{StoneContacts, closing_box, ring_bounds, weld},
+    owned::{OwnedPlanes, owned_planes, split_planes},
+    snap_offset::snap_offset,
+    solids::{SharedSolids, Targets, no_targets, shared},
+};
+use super::{Design, TierRef, girdle_level::GirdleLevel};
 use glam::DVec3;
 use pleochroma::geometry::{
     meet_solver::{MeetConstraint, SolvedTier},
-    plane::tier_is_crown_side,
     stone_metrics::{SolidStatus, build_solid_mesh},
 };
+use pleochroma_formats::asc::AscSchedule;
+use std::sync::Arc;
 
 /// A vertex closer to a facet plane than this fraction of the stone's size is on it.
 ///
@@ -220,7 +235,8 @@ impl Design {
     ///
     /// `None` when `solved` is not aligned with `self.tiers` or the finished stone does not
     /// close. See the module docs for the rules. Builds one solid per tier (the stone cut
-    /// before it), so a caller with a large design runs it off the UI thread.
+    /// before it) unless an earlier call kept it for the same stone, so a caller with a large
+    /// design runs it off the UI thread.
     #[must_use]
     pub fn cut_meets(&self, solved: &[SolvedTier]) -> Option<CutMeets> {
         let walk = CutWalk::new(self, solved)?;
@@ -251,6 +267,12 @@ impl Design {
     /// Anchors are never moved. The caller re-solves afterwards. Returns `None` when `solved` is
     /// not aligned or the stone does not close.
     ///
+    /// After each move the masts the walk builds the stone from are solved again, so a tier whose
+    /// depth is derived from the moved one follows it. That solve of the whole design is skipped
+    /// when it cannot change anything: when no tier has an authored target and every tier is an
+    /// explicit depth with a non-negative finite mast that `solved` holds bit for bit, no depth
+    /// follows from another tier. That is decided once per call.
+    ///
     /// - A tier whose facets are not all the same distance from their nearest point (an
     ///   asymmetric tier) moves only to a mast that puts every facet on a point within the
     ///   tolerance; of the masts that do, the one closest to its own wins. Otherwise it stays in
@@ -275,6 +297,18 @@ impl Design {
         solved: &[SolvedTier],
         max_move: f64,
     ) -> Option<SnapReport> {
+        let explicit = self.depths_are_all_explicit(solved);
+        self.snap_depths_resolving(solved, max_move, !explicit)
+    }
+
+    /// [`Self::snap_depths_to_meets`] with the decision whether to solve the whole design again
+    /// after each move (`resolve`) given by the caller, so a test can force the full path.
+    fn snap_depths_resolving(
+        &mut self,
+        solved: &[SolvedTier],
+        max_move: f64,
+        resolve: bool,
+    ) -> Option<SnapReport> {
         let mut walk = CutWalk::new(self, solved)?;
         let mut working = solved.to_vec();
         let mut report = SnapReport::default();
@@ -285,7 +319,7 @@ impl Design {
             if !matches!(meet, CutMeet::Floats { .. }) {
                 continue;
             }
-            let moved = self.snap_tier(&mut walk, &mut working, tier, &targets, max_move);
+            let moved = self.snap_tier(&mut walk, &mut working, tier, &targets, max_move, resolve);
             if moved.is_none() {
                 report.still_floating.push(tier);
             }
@@ -297,7 +331,8 @@ impl Design {
     /// Moves floating `tier` onto the mast [`snap_offset`] finds against `targets` (the stone cut
     /// before it), keeping `working` (the masts the walk builds the stone from) and `walk`'s
     /// facets in step. `None`, changing nothing, when the tier is not a movable explicit-depth
-    /// tier or no mast within `max_move` reaches a point with every facet.
+    /// tier or no mast within `max_move` reaches a point with every facet. `resolve` says whether
+    /// the whole design is solved again after the move (see [`Self::resolve_working`]).
     fn snap_tier(
         &mut self,
         walk: &mut CutWalk,
@@ -305,7 +340,10 @@ impl Design {
         tier: usize,
         targets: &[Target],
         max_move: f64,
+        resolve: bool,
     ) -> Option<SnapMove> {
+        // `targets` are the shared targets of the stone before the move; `refresh_facets` below
+        // gives the walk the solids of the moved stone and leaves `targets` as they are.
         let MeetConstraint::ScaleReference(old_mast) = self.tiers.get(tier)?.constraint else {
             return None;
         };
@@ -317,6 +355,9 @@ impl Design {
         // mast keeps its sign.
         let new_mast = offset.copysign(old_mast);
         self.set_explicit_depth(working, tier, new_mast);
+        if resolve {
+            self.resolve_working(working);
+        }
         walk.refresh_facets(self, working);
         if let Reach::Meets(meets) = walk.reach(tier, targets) {
             return Some(SnapMove {
@@ -329,8 +370,55 @@ impl Design {
         // The plane, rounded to the `f32` the solid is built from, missed after all: put the tier
         // back.
         self.set_explicit_depth(working, tier, old_mast);
+        if resolve {
+            self.resolve_working(working);
+        }
         walk.refresh_facets(self, working);
         None
+    }
+
+    /// Whether [`Self::solve`] would return, for every tier, the mast `solved` holds, whatever
+    /// depth any tier is given: then no mast follows from another tier and
+    /// [`Self::resolve_working`] has nothing to change.
+    ///
+    /// That holds when
+    /// - no tier has an authored target (`Design::tier_targets`): a target tier's depth is
+    ///   measured from the other tiers' masts, so a move changes it;
+    /// - every tier is an explicit depth ([`MeetConstraint::ScaleReference`]) with a finite mast
+    ///   that is not negative: the solver gives such a tier `mast.abs()` (scaled by a power of
+    ///   two and back, which is exact) before and after any meet search, and never changes it.
+    ///   Relations between tiers, picks, cheater offsets and indices only steer the tiers that
+    ///   are not explicit, and there are none. With every block anchored the solve cannot fail
+    ///   for a missing anchor. A negative mast would come back as its magnitude, which differs
+    ///   from the signed mast the snap writes, so it keeps the solve;
+    /// - `solved` holds exactly those masts, bit for bit, so a solve would not change an entry
+    ///   that no move has touched.
+    fn depths_are_all_explicit(&self, solved: &[SolvedTier]) -> bool {
+        self.tier_targets.is_empty()
+            && solved.len() == self.tiers.len()
+            && self.tiers.iter().zip(solved).all(|(tier, held)| {
+                matches!(
+                    tier.constraint,
+                    MeetConstraint::ScaleReference(mast)
+                        if mast.is_finite()
+                            && mast.is_sign_positive()
+                            && mast.to_bits() == held.mast.to_bits()
+                )
+            })
+    }
+
+    /// Solves the design again into `working`, so a tier whose depth is derived from the tier
+    /// that just moved (a `MeetNamed` or `MeetExisting` tier cut after it) has the mast the
+    /// move gives it. Leaves `working` as it is when the solve fails or does not align. The
+    /// snap does not call it when [`Self::depths_are_all_explicit`] holds, since the solve then
+    /// returns the masts `working` already has. This is a solve of the whole design, the
+    /// dominant cost of a snap on a large design.
+    fn resolve_working(&self, working: &mut [SolvedTier]) {
+        if let Ok(fresh) = self.solve()
+            && fresh.len() == working.len()
+        {
+            working.clone_from_slice(&fresh);
+        }
     }
 
     /// Sets `tier`'s explicit depth to `mast`, in its constraint and in `working`.
@@ -342,54 +430,6 @@ impl Design {
             slot.mast = mast;
         }
     }
-}
-
-/// The offset (a plane's distance from the origin along its normal) that puts every one of
-/// `facets` within `tolerance` of a target, the closest such offset to the facets' own, when it
-/// is positive and at most `max_move` away; else `None`.
-///
-/// Every facet of a tier has the same offset (the tier's mast), so the candidates are the
-/// offsets that put some facet exactly through some target. They are tried closest first (the
-/// larger offset, which removes less, first among equals), and the first that works for every
-/// facet wins.
-fn snap_offset(
-    facets: &[(DVec3, f64)],
-    targets: &[Target],
-    tolerance: f64,
-    max_move: f64,
-) -> Option<f64> {
-    let &(_, current) = facets.first()?;
-    let projections: Vec<Vec<f64>> = facets
-        .iter()
-        .map(|&(normal, _)| {
-            let mut along: Vec<f64> = targets
-                .iter()
-                .map(|target| normal.dot(target.point))
-                .collect();
-            along.sort_by(f64::total_cmp);
-            along
-        })
-        .collect();
-    let mut candidates: Vec<f64> = projections
-        .iter()
-        .flatten()
-        .copied()
-        .filter(|&offset| offset > 0.0 && (offset - current).abs() <= max_move)
-        .collect();
-    candidates.sort_by(|a, b| {
-        (a - current)
-            .abs()
-            .total_cmp(&(b - current).abs())
-            .then_with(|| b.total_cmp(a))
-    });
-    candidates.into_iter().find(|&offset| {
-        projections.iter().all(|along| {
-            let first = along.partition_point(|&value| value < offset - tolerance);
-            along
-                .get(first)
-                .is_some_and(|&value| value <= offset + tolerance)
-        })
-    })
 }
 
 /// A corner of the stone cut so far that a cutter can cut to: every face incident at it is a
@@ -420,79 +460,6 @@ enum Reach {
     },
 }
 
-/// The tiers that fix a dimension, worked out once from the finished stone.
-struct Anchors {
-    /// [`Design::sizing_tier`].
-    sizing_tier: Option<usize>,
-    /// The first tier in cutting order whose facets all end in one point on the axis.
-    centerpoint_tier: Option<usize>,
-    /// The first crown tier in cutting order (the table excepted), or the table when the design
-    /// has no other flat crown tier, when one of its facets shares a vertex with a girdle tier's
-    /// (or the design has no girdle tier, so the preform's walls are the girdle).
-    girdle_width_tier: Option<usize>,
-    /// Per tier (index into `Design::tiers`): a pavilion tier whose facets share a vertex, in
-    /// the finished stone, with a girdle tier cut before it.
-    reaches_earlier_girdle: Vec<bool>,
-    /// Per tier: the table ([`ConstraintTier::is_table`]).
-    table: Vec<bool>,
-    /// Per tier: a crown-side tier that is not a girdle (the table included), whose vertices
-    /// off the axis a table could meet.
-    crown: Vec<bool>,
-    /// Per tier: a girdle tier ([`ConstraintTier::is_girdle`]).
-    girdle: Vec<bool>,
-}
-
-impl Anchors {
-    /// The anchors of `design` cut in `order` (its flat tiers in cutting order), from the
-    /// finished stone's `contacts`, by the module docs' precedence rules.
-    fn of(design: &Design, order: &[usize], contacts: &StoneContacts) -> Self {
-        let tiers = &design.tiers;
-        let centerpoint_tier = order
-            .iter()
-            .copied()
-            .find(|&tier| contacts.ends_in_axis_point(tier));
-        let girdles: Vec<usize> = order
-            .iter()
-            .copied()
-            .filter(|&tier| tiers[tier].is_girdle())
-            .collect();
-        // A design with no flat crown tier but the table (pavilion mains, girdle, table) sets the
-        // girdle width with the table.
-        let girdle_width_tier = order
-            .iter()
-            .copied()
-            .find(|&tier| {
-                let flat = &tiers[tier];
-                !flat.is_table() && !flat.is_girdle() && tier_is_crown_side(flat.angle_deg)
-            })
-            .or_else(|| order.iter().copied().find(|&tier| tiers[tier].is_table()))
-            .filter(|&crown| {
-                girdles.is_empty() || girdles.iter().any(|&girdle| contacts.touch(crown, girdle))
-            });
-        let mut reaches_earlier_girdle = vec![false; tiers.len()];
-        for (position, &tier) in order.iter().enumerate() {
-            let flat = &tiers[tier];
-            let pavilion = !tier_is_crown_side(flat.angle_deg) && !flat.is_girdle();
-            reaches_earlier_girdle[tier] = pavilion
-                && order[..position]
-                    .iter()
-                    .any(|&earlier| tiers[earlier].is_girdle() && contacts.touch(tier, earlier));
-        }
-        Self {
-            sizing_tier: design.sizing_tier(),
-            centerpoint_tier,
-            girdle_width_tier,
-            reaches_earlier_girdle,
-            table: tiers.iter().map(ConstraintTier::is_table).collect(),
-            crown: tiers
-                .iter()
-                .map(|flat| tier_is_crown_side(flat.angle_deg) && !flat.is_girdle())
-                .collect(),
-            girdle: tiers.iter().map(ConstraintTier::is_girdle).collect(),
-        }
-    }
-}
-
 /// One design's stone, tier by tier as it is cut: what [`Design::cut_meets`] and
 /// [`Design::snap_depths_to_meets`] share, built once by [`CutWalk::new`].
 struct CutWalk {
@@ -509,6 +476,12 @@ struct CutWalk {
     size: f64,
     /// The anchor tiers.
     anchors: Anchors,
+    /// The schedule the facet planes were built from: the plane provenance and the tier
+    /// boundaries of those planes, which the pick code reads instead of building it again.
+    schedule: AscSchedule,
+    /// The solids of the stone cut so far, shared with every walk over the same stone
+    /// (`solids`); always the handle of the current `closing`, `facets`, `order` and `size`.
+    solids: Arc<SharedSolids>,
 }
 
 impl CutWalk {
@@ -518,8 +491,14 @@ impl CutWalk {
         if solved.len() != design.tiers.len() {
             return None;
         }
+        #[cfg(test)]
+        crate::design::timing_support::count_walk();
         let tier_count = design.tiers.len();
-        let (planes, owner) = owned_planes(design, solved);
+        let OwnedPlanes {
+            planes,
+            owner,
+            schedule,
+        } = owned_planes(design, solved);
         let SolidStatus::Closed(mesh) = build_solid_mesh(&planes) else {
             return None;
         };
@@ -550,6 +529,7 @@ impl CutWalk {
             }
         }
         let anchors = Anchors::of(design, &order, &contacts);
+        let solids = shared(&closing, &facets, &order, size);
         Some(Self {
             order,
             position,
@@ -557,6 +537,8 @@ impl CutWalk {
             facets,
             size,
             anchors,
+            schedule,
+            solids,
         })
     }
 
@@ -594,15 +576,15 @@ impl CutWalk {
     /// The meet of the tier at `position` of the cutting order, and the targets of the stone
     /// cut before it (empty for a tier whose anchor needs no stone: the sizing tier and the
     /// girdle-width tier).
-    fn meet_at(&self, position: usize) -> (CutMeet, Vec<Target>) {
+    fn meet_at(&self, position: usize) -> (CutMeet, Targets) {
         let Some(&tier) = self.order.get(position) else {
-            return (CutMeet::Anchor(CutMeetAnchor::NothingToMeet), Vec::new());
+            return (CutMeet::Anchor(CutMeetAnchor::NothingToMeet), no_targets());
         };
         let anchors = &self.anchors;
         let fixed = anchors.sizing_tier == Some(tier)
             || (anchors.girdle_width_tier == Some(tier) && anchors.centerpoint_tier != Some(tier));
         if fixed {
-            return (self.classify(tier, Reach::Nothing, false), Vec::new());
+            return (self.classify(tier, Reach::Nothing, false), no_targets());
         }
         let targets = self.targets(position);
         let reach = self.reach(tier, &targets);
@@ -737,11 +719,27 @@ impl CutWalk {
     /// The targets of the stone cut before the tier at `position` of the cutting order: the
     /// solid of the earlier tiers' facets and the closing planes, one mesh. Empty for the first
     /// tier.
-    fn targets(&self, position: usize) -> Vec<Target> {
+    ///
+    /// Read through the walk's shared solids: the first walk over this stone that asks for a
+    /// position builds it ([`Self::build_targets`]), every later one gets the same targets.
+    fn targets(&self, position: usize) -> Targets {
         let earlier = self.order.get(..position).unwrap_or_default();
         if earlier.is_empty() {
-            return Vec::new();
+            return no_targets();
         }
+        let Some(slot) = self.solids.slot(position) else {
+            return no_targets();
+        };
+        Arc::clone(slot.get_or_init(|| {
+            #[cfg(test)]
+            crate::design::timing_support::count_solid(position);
+            Arc::from(self.build_targets(earlier))
+        }))
+    }
+
+    /// The targets of the stone cut before a tier, built from `earlier`, the tiers before it in
+    /// cutting order (not empty): one solid of the closing planes and those tiers' facets.
+    fn build_targets(&self, earlier: &[usize]) -> Vec<Target> {
         let mut planes = self.closing.clone();
         // Per plane: the facet it is, `(tier, facet index)`, or `None` for a closing plane.
         let mut owner: Vec<Option<(usize, usize)>> = vec![None; planes.len()];
@@ -830,54 +828,25 @@ impl CutWalk {
     /// planes of later tiers can depend on an earlier one through the schedule's duplicate
     /// dropping, so all of them are rebuilt.
     fn refresh_facets(&mut self, design: &Design, solved: &[SolvedTier]) {
-        let (planes, owner) = owned_planes(design, solved);
-        self.facets = split_planes(&planes, &owner, design.tiers.len()).1;
+        let owned = owned_planes(design, solved);
+        self.facets = split_planes(&owned.planes, &owned.owner, design.tiers.len()).1;
+        self.schedule = owned.schedule;
+        // The walk takes the shared solids of the moved stone (the store keeps them by content,
+        // so a stone seen before keeps its own) and never reads a solid of the stone it had.
+        self.solids = shared(&self.closing, &self.facets, &self.order, self.size);
     }
 }
 
-/// The finished stone's planes ([`Design::planes_from_solved`]: the preform's first, then each
-/// tier's facets) and the tier owning each one, `None` for a preform plane. Each face goes to
-/// the tier that cut it the way [`Design::tier_for_plane_index`] gives it.
-///
-/// `solved` must be aligned with `design.tiers` (the caller checks it).
-fn owned_planes(design: &Design, solved: &[SolvedTier]) -> (Vec<(DVec3, f64)>, Vec<Option<usize>>) {
-    let planes = design.planes_from_solved(solved);
-    let preform_len = design.preform.planes().len().min(planes.len());
-    let boundaries = facet_plane_boundaries(&design.to_asc_schedule_from_solved(solved));
-    let owner = (0..planes.len())
-        .map(|plane| {
-            let local = plane.checked_sub(preform_len)?;
-            let tier = boundaries.partition_point(|&end| end <= local);
-            (tier < boundaries.len()).then_some(tier)
-        })
-        .collect();
-    (planes, owner)
-}
-
-/// Planes as `(outward normal, offset)` pairs: one tier's facets, or the planes that close the
-/// stone cut so far.
-type Planes = Vec<(DVec3, f64)>;
-
-/// `planes` split by `owner` ([`owned_planes`]): the planes no tier owns (the preform's), and
-/// each of `tier_count` tiers' facet planes, in plane order.
-fn split_planes(
-    planes: &[(DVec3, f64)],
-    owner: &[Option<usize>],
-    tier_count: usize,
-) -> (Planes, Vec<Planes>) {
-    let mut closing = Vec::new();
-    let mut facets: Vec<Planes> = vec![Vec::new(); tier_count];
-    for (&plane, &tier) in planes.iter().zip(owner) {
-        tier.and_then(|tier| facets.get_mut(tier))
-            .unwrap_or(&mut closing)
-            .push(plane);
-    }
-    (closing, facets)
-}
-
+mod anchors;
 mod geometry;
+mod owned;
 mod pick;
 mod reanchor;
+mod snap_offset;
+mod solids;
+
+#[cfg(test)]
+pub(in crate::design) use self::solids::clear_store;
 
 pub use pick::{
     MeetPickBlock, MeetPickLoss, MeetPickState, PickCorner, PickedFacet, TierMeetPick,
@@ -891,117 +860,13 @@ mod tests;
 /// The tests of [`MeetPlace`]: where the points of each tier's meet lie, on the published
 /// Pentalume and on synthetic targets for the cases a real design has no tier for.
 #[cfg(test)]
-mod place_tests {
-    use super::{CutMeet, CutWalk, GirdleLevel, MeetPlace, Target};
-    use crate::{design::Design, preform::PreformSpec};
-    use glam::DVec3;
+mod place_tests;
 
-    /// The published Pentalume Sapphire (`designs/Pentalume_Sapphire/Pentalume_Sapphire.asc`),
-    /// whose depths are the meet-point re-issue's. Inlined verbatim, line endings aside.
-    const PENTALUME: &str = "\
-GemCad 5.0
-g 80 0
-y 5 y
-I 1.7680773735046387
-H Pentalume Sapphire
-H Designed by Niklas Gussek
-a -44.6 0.7320997926 0 n P1_Five_broad_mains 16 32 48 64
-a 90 1 0 n G1_Five_long_sides 16 32 48 64 G Set stone size.
-a -41.9 0.7652954996 3 n P2_Ten_culet_splits 13 19 29 35 45 51 61 67 77
-a 90 1.1280169178 8 n G2_Five_clipping_flats 24 40 56 72
-a -44.4 0.8192817262 8 n P3_Five_corner_guards 24 40 56 72
-a 37.9 0.6474728844 0 n C1_Five_broad_bezels 16 32 48 64
-a 32 0.6334255166 8 n C2_Five_corner_bezels 24 40 56 72
-a 29.9 0.5941508544 4 n C3_Ten_stars 12 20 28 36 44 52 60 68 76
-a 0 0.3662153277 n Table
-";
+#[cfg(test)]
+mod shared_tests;
 
-    /// Pentalume's tiers, in the order the file stores them.
-    const P2: usize = 2;
-    const G2: usize = 3;
-    const P3: usize = 4;
-    const C2: usize = 6;
-    const C3: usize = 7;
+#[cfg(test)]
+mod timing_snap;
 
-    /// The design the app opens a bare `.asc` file as: every tier pinned to its recorded depth.
-    fn pentalume() -> Design {
-        let schedule = pleochroma_formats::asc::parse_asc(PENTALUME).expect("the fixture parses");
-        let preform = PreformSpec::cylinder_for_schedule(&schedule, 3.0, 1.0, 3.0);
-        Design::from_asc_schedule(preform, &schedule)
-    }
-
-    /// Where a design's tiers are cut to: P2 meets the culet on the axis, and P3, C2 and C3 are
-    /// cut to the level girdle. Every other tier is an anchor or has its own wording.
-    #[test]
-    fn pentalume_places_p2_at_the_centerpoint_and_three_tiers_at_the_girdle_line() {
-        let design = pentalume();
-        let solved = design.solve().expect("every tier is pinned");
-        let meets = design.cut_meets(&solved).expect("the stone closes");
-        assert_eq!(meets.place.len(), design.tiers.len());
-        assert!(matches!(meets.tiers[P2], CutMeet::Meets(_)));
-        assert_eq!(
-            meets.place,
-            [
-                MeetPlace::Other,
-                MeetPlace::Other,
-                MeetPlace::Centerpoint,
-                MeetPlace::Other,
-                MeetPlace::GirdleLine,
-                MeetPlace::Other,
-                MeetPlace::GirdleLine,
-                MeetPlace::GirdleLine,
-                MeetPlace::Other,
-            ]
-        );
-    }
-
-    /// A target `x` off the axis at height `y`, formed by `tiers`.
-    fn target(x: f64, y: f64, tiers: &[usize]) -> Target {
-        Target {
-            point: DVec3::new(x, y, 0.0),
-            tiers: tiers.to_vec(),
-            planes: Vec::new(),
-        }
-    }
-
-    /// Rule B on synthetic targets: it holds for points at the girdle line that each have a
-    /// girdle tier, and fails for a point without one, for points at two heights, for a tier in
-    /// `cut_in`, for a girdle tier, and when the design has no girdle level.
-    #[test]
-    fn the_level_girdle_rule_holds_only_when_all_four_conditions_do() {
-        let design = pentalume();
-        let solved = design.solve().expect("every tier is pinned");
-        let walk = CutWalk::new(&design, &solved).expect("the stone closes");
-        let level = design.girdle_level(&solved).expect("a girdle line");
-        assert!(level.cut_in.is_empty(), "the re-issue's girdle is level");
-        let tolerance = level.tolerance();
-        // The bottom line, where a pavilion tier meets the girdle; G1 is tier 1, P1 tier 0.
-        let bottom = level.bottom.0;
-        let at_girdle = target(1.0, bottom, &[1, P2]);
-        let also_girdle = target(0.5, bottom, &[0, 1, G2]);
-        let off_girdle = target(0.5, bottom, &[0, P2]);
-        let too_high = target(0.5, bottom + 2.0 * tolerance, &[0, 1]);
-
-        let holds = |tier: usize, targets: &[&Target], level: Option<&GirdleLevel>| {
-            walk.meets_on_girdle_line(tier, targets, level)
-        };
-        assert!(holds(P3, &[&at_girdle, &also_girdle], Some(&level)));
-        // One girdle corner and one pavilion meet: the list stays.
-        assert!(!holds(P3, &[&at_girdle, &off_girdle], Some(&level)));
-        // Two heights.
-        assert!(!holds(P3, &[&at_girdle, &too_high], Some(&level)));
-        // A tier that cuts into the girdle.
-        let mut cutting_in = level.clone();
-        cutting_in.cut_in = vec![P3];
-        assert!(!holds(P3, &[&at_girdle, &also_girdle], Some(&cutting_in)));
-        // A girdle tier keeps its own wording.
-        assert!(!holds(G2, &[&at_girdle, &also_girdle], Some(&level)));
-        // No girdle level, no such row.
-        assert!(!holds(P3, &[&at_girdle, &also_girdle], None));
-        // A crown tier is judged against the top line.
-        let top = level.top.1;
-        let crown_at_girdle = target(1.0, top, &[1, C2]);
-        assert!(holds(C3, &[&crown_at_girdle], Some(&level)));
-        assert!(!holds(C3, &[&at_girdle], Some(&level)));
-    }
-}
+#[cfg(test)]
+mod timing_walks;

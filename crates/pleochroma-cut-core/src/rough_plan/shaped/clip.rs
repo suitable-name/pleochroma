@@ -7,7 +7,8 @@
 //! - Interior: all 8 corners satisfy all planes -> size-only table value O(1).
 //! - Exterior: some plane has all 8 corners outside -> `-inf`.
 //! - Partial: solves the LP for the best (design, orientation) pairs of the piece's size,
-//!   taken in descending order of their unclipped box value (see [`CLIP_SHORTLIST`]).
+//!   taken in descending order of their unclipped box value (see [`CLIP_SHORTLIST`]). Only
+//!   the scale is needed, so the LP is solved through its dual ([`PartialSolver::max_k`]).
 //!
 //! A corner counts as outside a plane only when it lies more than [`PLANE_EPS_MM`] beyond it,
 //! so a box that touches a plane is interior however the two positions were rounded.
@@ -21,8 +22,9 @@ use std::ops::Range;
 use glam::DVec3;
 
 use super::{
+    ctx::mesh_clearance_mm,
     grid::ShapedGrid,
-    parallel::{balanced_slices, run_lanes, run_lanes_dynamic},
+    parallel::run_lanes_dynamic,
     rows::{ClipRegion, PartialSolver, caliper_extents},
 };
 use crate::rough_plan::{
@@ -68,34 +70,6 @@ pub const fn grid_poll_events(entries: usize) -> usize {
     entries.div_ceil(GRID_POLL_PIECES)
 }
 
-/// The planes of `halfspaces` (already inset by `inset_mm`) that are not one of
-/// the six faces of the base box with the given `extents`.
-#[must_use]
-pub fn filter_non_box(
-    halfspaces: &[(DVec3, f64)],
-    extents: [f64; 3],
-    inset_mm: f64,
-) -> Vec<(DVec3, f64)> {
-    let box_targets = [
-        (DVec3::X, extents[0] - inset_mm),
-        (DVec3::NEG_X, -inset_mm),
-        (DVec3::Y, extents[1] - inset_mm),
-        (DVec3::NEG_Y, -inset_mm),
-        (DVec3::Z, extents[2] - inset_mm),
-        (DVec3::NEG_Z, -inset_mm),
-    ];
-    let is_box_plane = |n: DVec3, m: f64| -> bool {
-        box_targets
-            .iter()
-            .any(|&(bn, bm)| (n - bn).length_squared() < 1e-12 && (m - bm).abs() < 1e-9)
-    };
-    halfspaces
-        .iter()
-        .copied()
-        .filter(|&(n, m)| !is_box_plane(n, m))
-        .collect()
-}
-
 /// A precomputed clipped piece table over a grid.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClippedTable {
@@ -126,6 +100,16 @@ impl ClippedTable {
         self.values[self.index(ra, rb, rc)]
     }
 
+    /// The corner classification alone: the values, designs and orientations are freed.
+    ///
+    /// The classes depend on the rough alone, so the rounds of the alternatives and of the
+    /// design cap reuse them (see `ShapedAltParams::classes`) while the table, the larger
+    /// part of the memory, goes.
+    #[must_use]
+    pub fn into_classes(self) -> Vec<u8> {
+        self.classes
+    }
+
     /// The table of `cells` made of `parts`: the tables of consecutive `a0`
     /// slices (see [`BuildClipParams::slice`]) in slice order, concatenated.
     ///
@@ -140,6 +124,11 @@ impl ClippedTable {
             orient: Vec::new(),
             classes: Vec::new(),
         };
+        let total: usize = parts.iter().map(|part| part.values.len()).sum();
+        table.values.reserve_exact(total);
+        table.design.reserve_exact(total);
+        table.orient.reserve_exact(total);
+        table.classes.reserve_exact(total);
         for part in parts {
             table.values.extend(part.values);
             table.design.extend(part.design);
@@ -165,22 +154,8 @@ const fn entries_before(grid: &ShapedGrid, a0: usize) -> usize {
     (a0 * grid.cells[0] - a0 * a0.saturating_sub(1) / 2) * per_a
 }
 
-/// Classifies a box `[min_corner, max_corner]` against non-bounding-box planes.
-///
-/// Returns `(class, violated_plane_indices)`.
-#[must_use]
-pub fn classify_box(
-    min_corner: [f64; 3],
-    max_corner: [f64; 3],
-    planes: &[(DVec3, f64)],
-) -> (u8, Vec<usize>) {
-    let mut violated = Vec::new();
-    let class = classify_box_into(min_corner, max_corner, planes, &mut violated);
-    (class, violated)
-}
-
-/// [`classify_box`] writing the violated plane indices into a reusable buffer
-/// (cleared first; empty for an exterior box).
+/// Classifies a box `[min_corner, max_corner]` against non-bounding-box planes, writing the
+/// violated plane indices into a reusable buffer (cleared first; empty for an exterior box).
 ///
 /// This is the one predicate every shaped stage classifies with. A plane `(n, m)`
 /// excludes the box when even the corner nearest to it lies more than
@@ -353,13 +328,17 @@ fn best_pairs(slots: &mut [Pair], norms: &[Norm], dims: [f64; 3], min_width: f64
     len
 }
 
-/// The shortlist of (design, assignment) pairs for every piece size of a grid.
+/// The shortlist of (design, assignment) pairs for the piece sizes of a grid.
 ///
 /// The unclipped box value of a pair depends on the piece's size alone, so the
-/// ranking is done once per size instead of once per partial piece.
+/// ranking is done once per size instead of once per partial piece. A build over several
+/// a-ranges ranks every size once; the job of a single a-range ranks only the sizes with
+/// its own length along the first axis.
 struct SizeShortlist {
     /// Grid cells per axis.
     cells: [usize; 3],
+    /// The first length along the first axis the shortlist holds.
+    first: usize,
     /// [`CLIP_SHORTLIST_MAX`] slots per size.
     pairs: Vec<Pair>,
     /// Filled slots per size.
@@ -367,15 +346,18 @@ struct SizeShortlist {
 }
 
 impl SizeShortlist {
-    /// The shortlists of every size `(gx, gy, gz)` in `1..=cells` for `norms`.
-    fn build(params: &BuildClipParams<'_>, norms: &[Norm]) -> Self {
+    /// The shortlists of every size `(gx, gy, gz)` in `1..=cells` for `norms`, or, with
+    /// `plane` set, of the sizes with `gx == plane` only.
+    fn build(params: &BuildClipParams<'_>, norms: &[Norm], plane: Option<usize>) -> Self {
         let cells = params.grid.cells;
         let grid = Grid::with_cells(&params.grid.block(), params.settings, cells);
-        let sizes = cells[0] * cells[1] * cells[2];
+        let xs = plane.map_or(1..=cells[0], |gx| gx..=gx);
+        let first = *xs.start();
+        let sizes = xs.clone().count() * cells[1] * cells[2];
         let mut pairs = vec![Pair::EMPTY; sizes * CLIP_SHORTLIST_MAX];
         let mut counts = vec![0u8; sizes];
         let mut size = 0;
-        for gx in 1..=cells[0] {
+        for gx in xs {
             for gy in 1..=cells[1] {
                 for gz in 1..=cells[2] {
                     let dims = grid.stone_box([gx, gy, gz]);
@@ -389,6 +371,7 @@ impl SizeShortlist {
         }
         Self {
             cells,
+            first,
             pairs,
             counts,
         }
@@ -396,7 +379,8 @@ impl SizeShortlist {
 
     /// The pairs of a piece `lens` cells in size, best bound first.
     fn pairs_of(&self, lens: [usize; 3]) -> &[Pair] {
-        let size = ((lens[0] - 1) * self.cells[1] + (lens[1] - 1)) * self.cells[2] + (lens[2] - 1);
+        let size = ((lens[0] - self.first) * self.cells[1] + (lens[1] - 1)) * self.cells[2]
+            + (lens[2] - 1);
         &self.pairs[size * CLIP_SHORTLIST_MAX..][..usize::from(self.counts[size])]
     }
 }
@@ -409,16 +393,33 @@ struct PieceWork<'a> {
     violated: Vec<usize>,
     /// Built when the first partial piece asks for it.
     shortlist: Option<SizeShortlist>,
+    /// The one length along the first axis every piece of this build has (the a-range job),
+    /// `None` when the build covers several.
+    plane: Option<usize>,
     /// Progress events this build reports, see [`grid_poll_events`].
     polls: usize,
 }
 
-/// The mesh of `params` and its clearance (`skin + allowance`), `None` for a convex rough.
+/// The mesh of `params` and its clearance (`skin + allowance`, see [`mesh_clearance_mm`]),
+/// `None` for a convex rough.
 fn fit_mesh<'a>(params: &BuildClipParams<'a>) -> Option<FitMesh<'a>> {
     params.mesh.map(|mesh| FitMesh {
         mesh,
-        inset_mm: params.settings.skin_mm + params.settings.allowance_mm,
+        inset_mm: mesh_clearance_mm(params.settings),
     })
+}
+
+/// Where a build fills one plane: the a-range, and the entry numbering.
+#[derive(Debug, Clone, Copy)]
+struct PlaneSpan {
+    /// First cell of the a-range.
+    a0: usize,
+    /// End cell of the a-range.
+    a1: usize,
+    /// The plane's first entry, counted over the whole grid.
+    entry: usize,
+    /// The entry of the whole grid that is entry `0` of the table in hand.
+    base: usize,
 }
 
 impl PieceWork<'_> {
@@ -464,7 +465,7 @@ impl PieceWork<'_> {
                 };
                 let shortlist = self
                     .shortlist
-                    .get_or_insert_with(|| SizeShortlist::build(params, &self.norms));
+                    .get_or_insert_with(|| SizeShortlist::build(params, &self.norms, self.plane));
                 let (val, des, ori) = solve_partial_piece(
                     &region,
                     &self.norms,
@@ -493,16 +494,22 @@ impl PieceWork<'_> {
         })
     }
 
-    /// Fills the entries of the plane `[a0, a1)` starting at `entry`, which counts over
-    /// the whole grid while `table` holds only the slice (its first entry is `base`);
-    /// returns the next free entry, or `None` when `on_progress` cancels.
+    /// Fills the entries of the plane `span`: its entry counts over the whole grid while
+    /// `table` holds only the slice (its first entry is `span.base`); returns the next free
+    /// entry, or `None` when `on_progress` cancels.
     fn fill_plane(
         &mut self,
         table: &mut ClippedTable,
         on_progress: &mut dyn FnMut(PlanProgress) -> bool,
-        a_range: (usize, usize),
-        (mut entry, base): (usize, usize),
+        span: PlaneSpan,
     ) -> Option<usize> {
+        let PlaneSpan {
+            a0,
+            a1,
+            mut entry,
+            base,
+        } = span;
+        let a_range = (a0, a1);
         let [_, gb, gc] = self.params.grid.cells;
         for b0 in 0..gb {
             for b1 in (b0 + 1)..=gb {
@@ -557,60 +564,23 @@ pub fn build_clipped_table(
         solver: PartialSolver::new(),
         violated: Vec::new(),
         shortlist: None,
+        plane: None,
         polls: grid_poll_events(total_slice_entries),
     };
 
     let mut entry = base;
     for a0 in params.slice.clone() {
         for a1 in (a0 + 1)..=ga {
-            entry = work.fill_plane(&mut table, on_progress, (a0, a1), (entry, base))?;
+            let span = PlaneSpan {
+                a0,
+                a1,
+                entry,
+                base,
+            };
+            entry = work.fill_plane(&mut table, on_progress, span)?;
         }
     }
     Some(table)
-}
-
-/// [`build_clipped_table`] of the whole grid (`params.slice` must be `0..cells[0]`) on
-/// `lanes` scoped threads, one `a0` slice per thread.
-///
-/// The slices are balanced by their range count and concatenated in order, so the table
-/// is bitwise the one a single build produces, whatever the lane count. Cached classes
-/// are cut per slice. Progress events of the lanes arrive at `on_progress` on the
-/// calling thread; per slice the events follow [`build_clipped_table`]. With one lane, or
-/// a slice that is not the whole grid, it is [`build_clipped_table`] itself. `None` when
-/// cancelled.
-///
-/// Prefer [`build_clipped_table_jobs`]: whole `a0` planes are coarse jobs that waste
-/// lanes when the entries differ much in cost.
-pub fn build_clipped_table_lanes(
-    params: &BuildClipParams<'_>,
-    lanes: usize,
-    on_progress: &mut dyn FnMut(PlanProgress) -> bool,
-) -> Option<ClippedTable> {
-    let grid = params.grid;
-    if lanes <= 1 || params.slice != (0..grid.cells[0]) {
-        return build_clipped_table(params, on_progress);
-    }
-    let parts = run_lanes(
-        balanced_slices(grid.cells[0], lanes),
-        |slice, report| {
-            let cached = params
-                .cached_classes
-                .map(|classes| &classes[slice_entry_range(grid, &slice)]);
-            let part = BuildClipParams {
-                grid,
-                front: params.front,
-                non_box_planes: params.non_box_planes,
-                size_table: params.size_table,
-                settings: params.settings,
-                mesh: params.mesh,
-                slice,
-                cached_classes: cached,
-            };
-            build_clipped_table(&part, report)
-        },
-        on_progress,
-    )?;
-    Some(ClippedTable::concat(grid.cells, parts))
 }
 
 /// Every a-range `(a0, a1)` of `grid` in `range_index(0, ..)` order: the order the serial
@@ -633,8 +603,8 @@ pub const fn a_range_entry_range(grid: &ShapedGrid, a0: usize, a1: usize) -> Ran
 
 /// The block of the table for one a-range.
 ///
-/// `params.slice` must be `a0..a0 + 1` (it is only read for the cached-class contract);
-/// `cached_classes`, when given, holds exactly this block's classes (cut with
+/// `a_range` names the block; `params.slice` is not read. `cached_classes`, when given,
+/// holds exactly this block's classes (cut with
 /// [`a_range_entry_range`]). Reports `grid_poll_events(per_a)` `Grid` events, each with
 /// that count as its `total`, where `per_a` is the block's entry count; a whole grid built
 /// from its a-range jobs therefore reports `ra_count` times that. `on_progress` is also the
@@ -658,11 +628,18 @@ pub fn build_clipped_a_range(
         solver: PartialSolver::new(),
         violated: Vec::new(),
         shortlist: None,
+        plane: Some(a_range.1 - a_range.0),
         polls: grid_poll_events(per_a),
     };
     // Entry counting starts at 0 with base 0: the entry is the index into the block and
     // into the block's cached classes.
-    work.fill_plane(&mut table, on_progress, a_range, (0, 0))?;
+    let span = PlaneSpan {
+        a0: a_range.0,
+        a1: a_range.1,
+        entry: 0,
+        base: 0,
+    };
+    work.fill_plane(&mut table, on_progress, span)?;
     Some(table)
 }
 
@@ -708,6 +685,15 @@ pub fn build_clipped_table_jobs(
     Some(ClippedTable::concat(grid.cells, parts))
 }
 
+/// Share of the minimum-width floor below which the planes-only scale rules a pair out
+/// before the mesh is consulted.
+///
+/// The dual solver of the screen and the tableau solver of the mesh solve round
+/// differently, so a stone exactly at the floor is left to the mesh solve. A convex rough
+/// uses the same share: a dual scale within it of the floor is decided by the tableau solver
+/// the layout builder uses.
+pub const MESH_SCREEN_SLACK: f64 = 1.0e-9;
+
 /// Solves the LP for the best pairs of a partial piece's size, in descending order of
 /// their unclipped box value.
 ///
@@ -715,10 +701,15 @@ pub fn build_clipped_table_jobs(
 /// value found. Only the first [`CLIP_SHORTLIST`] pairs are solved when one of them
 /// produced a stone; while none has, the search goes on down the list.
 ///
+/// Only the scale of a pair is needed, so it comes from [`PartialSolver::max_k`], the dual
+/// solver. With a `mesh` that scale first screens the pair (below the floor less
+/// [`MESH_SCREEN_SLACK`] it gives no stone, as the mesh rows only shrink the region); a
+/// pair that passes is decided by a [`PartialSolver::solve_in_mesh`], so a stone that would
+/// reach into air is shrunk or dropped. Its value is still at most the pair's box bound,
+/// so the early exits hold.
+///
 /// Returns `(value, design index, assignment)`; the value is `-inf` when no
-/// pair fits. With a `mesh` every solve is a [`PartialSolver::solve_in_mesh`], so a
-/// stone that would reach into air is shrunk or dropped; its value is still at most the
-/// pair's box bound, so the early exits hold.
+/// pair fits.
 fn solve_partial_piece(
     region: &ClipRegion<'_>,
     norms: &[Norm],
@@ -736,8 +727,27 @@ fn solve_partial_piece(
         }
         let norm = &norms[pair.design as usize];
         let extents = caliper_extents(norm, usize::from(pair.orient));
-        if let Some((k, _)) = solver.solve_with(region, extents, mesh)
-            && k >= min_width_floor(min_width)
+        let floor = min_width_floor(min_width);
+        let scale = match mesh {
+            // The dual scale decides, except next to the floor: there the tableau solver
+            // that places the stone decides, so the table and the layout builder agree.
+            None => solver.max_k(region, extents).and_then(|k| {
+                if (k - floor).abs() <= floor * MESH_SCREEN_SLACK {
+                    solver.solve_with(region, extents, None).map(|(k, _)| k)
+                } else {
+                    Some(k)
+                }
+            }),
+            // The mesh rows only shrink the region: a region without a stone of this pair
+            // holds none with them.
+            Some(mesh) => solver
+                .max_k(region, extents)
+                .filter(|&screen| screen >= floor * (1.0 - MESH_SCREEN_SLACK))
+                .and_then(|_| solver.solve_in_mesh(region, extents, mesh))
+                .map(|(k, _)| k),
+        };
+        if let Some(k) = scale
+            && k >= floor
         {
             let val = norm.value_at(k, usize::from(pair.orient));
             if val > best.0 {
@@ -749,128 +759,4 @@ fn solve_partial_piece(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::rough_plan::tests::{Lcg, random_designs};
-
-    /// Every feasible pair in (design, assignment) order, stably sorted by descending
-    /// bound: the list a size shortlist is a prefix of.
-    fn all_pairs(norms: &[Norm], dims: [f64; 3], min_width: f64) -> Vec<(f64, usize, usize)> {
-        let mut all = Vec::new();
-        for (design, norm) in norms.iter().enumerate() {
-            for orient in 0..ASSIGNMENTS.len() {
-                let value = stone_value(norm, orient, dims, min_width);
-                if value > f64::NEG_INFINITY {
-                    all.push((value, design, orient));
-                }
-            }
-        }
-        all.sort_by(|a, b| b.0.total_cmp(&a.0));
-        all
-    }
-
-    #[test]
-    fn the_size_shortlist_is_the_prefix_of_the_stable_sort_of_all_pairs() {
-        let mut rng = Lcg(5);
-        let mut designs = random_designs(&mut rng, 10);
-        // Repeated designs tie on every bound, across design indices.
-        let repeats: Vec<_> = designs[..4].to_vec();
-        designs.extend(repeats);
-        let norms: Vec<Norm> = designs.iter().map(Norm::of).collect();
-        for case in 0..40 {
-            let dims = [
-                rng.range(0.5, 8.0),
-                rng.range(0.5, 8.0),
-                rng.range(0.5, 8.0),
-            ];
-            let min_width = if case % 2 == 0 { 0.3 } else { 2.0 };
-            let expected = all_pairs(&norms, dims, min_width);
-            let mut slots = [Pair::EMPTY; CLIP_SHORTLIST_MAX];
-            let len = best_pairs(&mut slots, &norms, dims, min_width);
-            assert_eq!(len, expected.len().min(CLIP_SHORTLIST_MAX), "case {case}");
-            for (slot, &(bound, design, orient)) in slots[..len].iter().zip(&expected) {
-                assert_eq!(slot.bound.to_bits(), bound.to_bits(), "case {case}");
-                assert_eq!(slot.design as usize, design, "case {case}");
-                assert_eq!(usize::from(slot.orient), orient, "case {case}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_partial_piece_tries_past_the_fifth_pair_only_while_nothing_has_fit() {
-        // In a 4 mm cube (minimum width 1 mm): the slim design scales to 4 / 10 = 0.4 mm
-        // and fails; the good design reaches 4 mm, i.e. 4^3 = 64; the small one has the
-        // same shape with a thousandth of the volume factor: 0.064.
-        let norms = [
-            Norm {
-                l: 10.0,
-                h: 1.0,
-                f: 1.0,
-                factors: [1.0; 6],
-            },
-            Norm {
-                l: 1.0,
-                h: 1.0,
-                f: 1.0,
-                factors: [1.0; 6],
-            },
-            Norm {
-                l: 1.0,
-                h: 1.0,
-                f: 0.001,
-                factors: [1.0; 6],
-            },
-        ];
-        let pair = |bound: f64, design: u32| Pair {
-            bound,
-            design,
-            orient: 0,
-        };
-        let region = ClipRegion {
-            min: [0.0; 3],
-            max: [4.0; 3],
-            planes: &[],
-            violated: &[],
-        };
-        let mut solver = PartialSolver::new();
-        let mut solve =
-            |pairs: &[Pair]| solve_partial_piece(&region, &norms, 1.0, &mut solver, pairs, None);
-
-        // Six failures come first: the search goes on to the seventh pair.
-        let mut pairs: Vec<Pair> = (0..6).map(|i| pair(100.0 - f64::from(i), 0)).collect();
-        pairs.push(pair(50.0, 1));
-        let (value, design, orient) = solve(&pairs);
-        assert!((value - 64.0).abs() < 1e-9, "value {value}");
-        assert_eq!((design, orient), (1, 0));
-
-        // A fit at once stops the search at the fifth pair: the good one at the sixth
-        // place is never tried.
-        let mut pairs = vec![pair(100.0, 2)];
-        pairs.extend((0..4).map(|i| pair(99.0 - f64::from(i), 0)));
-        pairs.push(pair(90.0, 1));
-        let (value, design, _) = solve(&pairs);
-        assert!((value - 0.064).abs() < 1e-9, "value {value}");
-        assert_eq!(design, 2);
-
-        // A pair whose bound is at most the best value found is never tried, and
-        // neither is any after it.
-        let (value, design, _) = solve(&[pair(100.0, 2), pair(0.01, 1)]);
-        assert!((value - 0.064).abs() < 1e-9, "value {value}");
-        assert_eq!(design, 2);
-
-        // Nothing fits: no value.
-        let (value, _, _) = solve(&[pair(100.0, 0)]);
-        assert_eq!(value, f64::NEG_INFINITY);
-        let (value, _, _) = solve(&[]);
-        assert_eq!(value, f64::NEG_INFINITY);
-    }
-
-    #[test]
-    fn the_poll_count_is_the_entries_over_the_poll_interval_rounded_up() {
-        assert_eq!(grid_poll_events(0), 0);
-        assert_eq!(grid_poll_events(1), 1);
-        assert_eq!(grid_poll_events(GRID_POLL_PIECES), 1);
-        assert_eq!(grid_poll_events(GRID_POLL_PIECES + 1), 2);
-        assert_eq!(grid_poll_events(5 * GRID_POLL_PIECES), 5);
-    }
-}
+mod tests;

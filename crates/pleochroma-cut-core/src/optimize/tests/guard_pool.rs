@@ -8,14 +8,11 @@ use super::{
         guard::{self, ShapeGuard},
         pool::{CandidatePool, PoolEntry},
     },
-    fixtures::imported_rbc,
+    fixtures::{brilliant, imported_rbc},
 };
-use crate::{
-    design::{
-        ConstraintTier, Design, FacetSide, GirdleBand, KNIFE_EDGE_GAP, ScheduleMeta,
-        girdle_band_in, mast_through, tier_hinges, tier_plane_ranges,
-    },
-    preform::PreformSpec,
+use crate::design::{
+    Design, FacetSide, GirdleBand, KNIFE_EDGE_GAP, girdle_band_in, mast_through, tier_hinges,
+    tier_plane_ranges,
 };
 use glam::DVec3;
 use pleochroma::{
@@ -124,6 +121,7 @@ fn guard_for(measured: &Measured, fraction: f64) -> ShapeGuard {
         &measured.solved,
         &measured.planes,
         &measured.mesh,
+        measure_solid(&measured.planes).as_ref(),
         fraction,
     )
 }
@@ -188,15 +186,6 @@ fn a_lost_table_facet_is_rejected() {
         !admits(&guard, &lifted),
         "a candidate without the table facet must be rejected"
     );
-}
-
-/// The standard round brilliant in a rough deep enough that the preform never touches it.
-fn standard_brilliant() -> Design {
-    Design::new(
-        PreformSpec::block(2.0, 1.0, 4.0),
-        ScheduleMeta::standard_round_brilliant(),
-        ConstraintTier::standard_round_brilliant(),
-    )
 }
 
 /// The girdle thickness `measure_solid` reports.
@@ -291,7 +280,7 @@ fn band_of(measured: &Measured) -> Option<GirdleBand> {
 /// thinnest point too and refuses it.
 #[test]
 fn a_band_that_pinches_at_its_corners_is_rejected_while_the_measured_thickness_stays() {
-    let start = measured(standard_brilliant());
+    let start = measured(brilliant());
     let guard = guard_for(&start, 0.5);
     assert!(admits(&guard, &start), "a design passes its own guard");
 
@@ -350,7 +339,7 @@ fn pinched_to(start: &Measured, target: f64) -> Measured {
 /// answers when the floors are the same, which is how this tells separate floors from one.
 #[test]
 fn the_overall_floor_and_the_thinnest_floor_are_independent() {
-    let start = measured(standard_brilliant());
+    let start = measured(brilliant());
     let turned = pinched_to(&start, 0.7);
     let overall = measured_thickness(&turned) / measured_thickness(&start);
     let thinnest = band_of(&turned).expect("a girdle band").min_thickness
@@ -510,6 +499,45 @@ fn rivals_leave_out_anything_that_resembles_the_best_state() {
     assert_eq!(rivals, vec![entry(&[3.0], 2.0)]);
 }
 
+/// A pool of three states at 0, 1 and 2 degrees, the best first.
+fn three_states() -> CandidatePool {
+    let mut pool = CandidatePool::new(3, 0.5);
+    for (angle, score) in [(0.0, 1.0), (1.0, 2.0), (2.0, 3.0)] {
+        pool.offer(vec![angle], score);
+    }
+    pool
+}
+
+#[test]
+fn the_lead_comes_first_among_the_rivals() {
+    // The end point is the state at 0; the lead sits a tenth of a degree from the state at 2.
+    let rivals = three_states().rivals_led_by_angles((&[0.0][..], None), (&[2.1][..], None));
+    assert_eq!(rivals, vec![entry(&[2.0], 3.0), entry(&[1.0], 2.0)]);
+}
+
+#[test]
+fn a_lead_beyond_the_cut_is_kept_and_comes_first() {
+    // The end point resembles no kept state, so all three are rivals and the capacity of
+    // three leaves room for two: without the lead the state at 2 would be cut.
+    let rivals = three_states().rivals_led_by_angles((&[9.0][..], None), (&[2.0][..], None));
+    assert_eq!(rivals, vec![entry(&[2.0], 3.0), entry(&[0.0], 1.0)]);
+}
+
+#[test]
+fn a_lead_the_pool_does_not_hold_or_that_is_the_end_point_changes_nothing() {
+    let plain = three_states().rivals(&[0.0]);
+    assert_eq!(
+        three_states().rivals_led_by_angles((&[0.0][..], None), (&[7.0][..], None)),
+        plain,
+        "no kept state resembles the lead"
+    );
+    assert_eq!(
+        three_states().rivals_led_by_angles((&[0.0][..], None), (&[0.1][..], None)),
+        plain,
+        "the lead is the end point itself, which is no rival"
+    );
+}
+
 #[test]
 fn a_worse_look_alike_is_dropped_and_a_better_one_replaces_the_original() {
     let mut pool = CandidatePool::new(3, 0.5);
@@ -581,8 +609,8 @@ fn a_run_with_free_angles_tells_states_apart_by_their_angles_alone() {
     // Tier 0's angle is free: the nudged state is the same candidate, and the better score
     // of the two is what stays.
     let mut pool = CandidatePool::new(3, 0.5);
-    pool.offer_design(design.clone(), &[0], 2.0);
-    pool.offer_design(nudged.clone(), &[0], 1.0);
+    pool.offer_design(&design, &[0], 2.0);
+    pool.offer_design(&nudged, &[0], 1.0);
     let entries = kept(&pool);
     assert_eq!(entries.len(), 1, "a tenth of a degree is one candidate");
     assert_eq!(entries[0].score.to_bits(), 1.0f32.to_bits());
@@ -593,8 +621,8 @@ fn a_run_with_free_angles_tells_states_apart_by_their_angles_alone() {
 
     // No angle is free: the masts are the state, and these two differ.
     let mut pool = CandidatePool::new(3, 0.5);
-    pool.offer_design(design, &[], 2.0);
-    pool.offer_design(nudged, &[], 1.0);
+    pool.offer_design(&design, &[], 2.0);
+    pool.offer_design(&nudged, &[], 1.0);
     assert_eq!(kept(&pool).len(), 2, "a mast-only run keeps both");
 }
 

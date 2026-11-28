@@ -3,7 +3,7 @@
 
 use super::{drive::wait_real, start_builtin};
 use crate::support::{Ctx, app::pump, coverage, query::is_clickable_role};
-use pleochroma_cut::{EditorModel, GuideModel, LibraryModel, harness_support};
+use pleochroma_cut::{EditorModel, GuideModel, LibraryModel, ParametersModel, harness_support};
 use pleochroma_editor::guide::{GuideCatalog, WORKED_EXAMPLE_ID, stage_for};
 use slint::ComponentHandle;
 use std::time::Duration;
@@ -61,7 +61,7 @@ pub fn run(ctx: &mut Ctx<'_>) {
         return;
     }
 
-    // Advance to step 2 (index 1), which stages in Edit view with Tier inspector (tab 0),
+    // Advance to step 2 (index 1), which stages on the Tiers tab with Tier inspector (tab 0),
     // Tier Table expanded, Library hidden, and Girdle camera focus.
     {
         let ui = ctx.app.ui();
@@ -75,13 +75,12 @@ pub fn run(ctx: &mut Ctx<'_>) {
     let wanted = stage_for(guide, 1);
 
     // 1. Pre-condition setup: intentionally force UI out of stage alignment
-    // (Live Render view, Library open, Optimize inspector tab, collapsed Tier Table).
+    // (Stone tab of the side panel, Library open, Optimize inspector tab, collapsed Tier Table).
     {
         let ui = ctx.app.ui();
         ui.set_active_tab(0);
         ui.invoke_active_tab_changed(0);
-        ui.set_render_view_tab(0);
-        ui.invoke_render_view_tab_changed(0);
+        ui.global::<ParametersModel>().invoke_show_panel(1);
 
         let library = ui.global::<LibraryModel>();
         library.set_panel_collapsed(false);
@@ -104,7 +103,7 @@ pub fn run(ctx: &mut Ctx<'_>) {
                 "MainWindow",
                 "show-me-where-not-detected",
                 format!(
-                    "{SCOPE}: GuideModel.stage_mismatched is false despite Live Render + wrong tab"
+                    "{SCOPE}: GuideModel.stage_mismatched is false despite the Stone tab + wrong inspector tab"
                 ),
             );
             return;
@@ -143,14 +142,16 @@ pub fn run(ctx: &mut Ctx<'_>) {
     // 4. Post-transition state verification.
     {
         let ui = ctx.app.ui();
-        if ui.get_active_tab() != 0 || ui.get_render_view_tab() != 1 {
+        let panel = ui.global::<ParametersModel>();
+        if ui.get_active_tab() != 0 || !panel.get_open() || panel.get_panel_tab() != 0 {
             ctx.report.add_simple(
                 "MainWindow",
                 "show-me-where-view-not-switched",
                 format!(
-                    "{SCOPE}: expected Edit view (0, 1), got ({}, {})",
+                    "{SCOPE}: expected the Design place with the Tiers tab open (0, open, 0), got ({}, {}, {})",
                     ui.get_active_tab(),
-                    ui.get_render_view_tab()
+                    panel.get_open(),
+                    panel.get_panel_tab()
                 ),
             );
         }

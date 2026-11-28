@@ -49,8 +49,9 @@ mod warnings;
 
 use warnings::TierWarnings;
 pub use warnings::{
-    manufacturability_warnings_tagged, manufacturability_warnings_tagged_with,
-    solved_manufacturability_warnings,
+    NO_ROW, WarningCounts, log_row_index, manufacturability_warnings_counted,
+    manufacturability_warnings_counted_with, manufacturability_warnings_tagged,
+    manufacturability_warnings_tagged_with, solved_manufacturability_warnings,
 };
 
 /// The per-tier solve results of one row, passed to [`build_tier_row`] as one value to keep its
@@ -141,7 +142,14 @@ fn build_tier_row(
         strategy_is_uncertain: info.strategy_is_uncertain,
         strategy_detail: info.strategy_detail,
         needs_anchor: info.needs_anchor,
-        imported_meet_text: imported_meet_text(tier.imported_meet.as_ref()),
+        // Shown, with the Adopt it points to, only where Adopt can switch the tier now: not on a
+        // tier that follows its imported meet already, and not on the last tier of a block that
+        // is pinned to a depth (`crate::adoption`).
+        imported_meet_text: if crate::adoption::can_adopt_in(design, tier_blocks, index) {
+            imported_meet_text(tier.imported_meet.as_ref())
+        } else {
+            String::new()
+        },
         orbit_status,
         orbit_incomplete,
         is_detached: !tier.detached.is_empty(),
@@ -186,10 +194,7 @@ fn concave_tier_rows(design: &Design, warnings: &BTreeMap<usize, String>) -> Vec
                 angle_deg: format_angle_cell(tier.angle_deg.abs()),
                 angle_full: full_precision(tier.angle_deg.abs()),
                 name: tier.name.clone(),
-                code: codes
-                    .get(index)
-                    .map(|label| label.code.clone())
-                    .unwrap_or_default(),
+                code: codes.get(index).map_or_default(|label| label.code.clone()),
                 indices: tier
                     .indices
                     .iter()
@@ -289,7 +294,7 @@ pub fn tier_items_stale_with_last_solved(
     let tier_blocks = classify_blocks(&design.meet_tier_inputs());
     // The cached solve may be one edit old, so the mast-free checks are tagged "(pre-solve)".
     let warnings = TierWarnings::of(design, None);
-    let mm_per_unit = design.yield_report(last_solved).mm_per_unit;
+    let mm_per_unit = design.mm_per_unit_from_solved(last_solved);
     let (_, pavilion_partner_deg) = representative_crown_and_pavilion_angles_deg(design);
     let tier_labels = pleochroma_cut_core::compute_tier_labels(&design.tiers);
     let row_context = RowContext {
@@ -544,8 +549,8 @@ fn tier_items_from_solved_and(
 ) -> Vec<TierRow> {
     let tier_blocks = classify_blocks(&design.meet_tier_inputs());
     // `None` without a girdle diameter, the only anchor to a real size. Measured once per
-    // list, not per row, since `yield_report` measures the whole solid.
-    let mm_per_unit = design.yield_report(solved).mm_per_unit;
+    // list, not per row, since the scale measures the whole solid.
+    let mm_per_unit = design.mm_per_unit_from_solved(solved);
     let (_, pavilion_partner_deg) = representative_crown_and_pavilion_angles_deg(design);
     let tier_labels = pleochroma_cut_core::compute_tier_labels(&design.tiers);
     let row_context = RowContext {

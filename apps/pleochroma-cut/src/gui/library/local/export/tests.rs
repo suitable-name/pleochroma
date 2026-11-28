@@ -111,6 +111,8 @@ fn record_with(attached_files: Vec<AttachedFile>) -> FullDiagramRecord {
         angle_settings: Vec::new(),
         attached_files,
         frosting: Vec::new(),
+        hand_edits: pleochroma_vault::model::FieldSet::EMPTY,
+        file_fields: pleochroma_vault::model::FieldSet::EMPTY,
     }
 }
 

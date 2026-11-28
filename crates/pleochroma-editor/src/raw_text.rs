@@ -98,6 +98,7 @@ const fn error_line(error: &AscParseError) -> Option<usize> {
         | AscParseError::MastNotNumeric { line, .. }
         | AscParseError::NonFiniteValue { line, .. }
         | AscParseError::SymmetryOrderZero { line }
+        | AscParseError::SymmetryOrderTooLarge { line, .. }
         | AscParseError::RefractiveIndexOutOfRange { line, .. } => Some(*line),
         // The whole-text errors have no line of their own.
         _ => None,

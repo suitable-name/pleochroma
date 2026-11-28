@@ -47,14 +47,16 @@ pub enum Check {
     TiltBatchIdle,
     /// The render queue holds at least one job.
     HasJobs,
-    /// The live view shows the view of a render job.
+    /// The picture shows the view of a render job.
     JobViewShown,
     /// The job view on screen can update its job.
     JobViewCanUpdate,
     /// The material check set can be queued.
     CanQueueCheckSet,
-    /// The Edit view is on screen.
+    /// The Design place is on screen.
     EditView,
+    /// The picture shows the editor's design, not a library design or a render job's view.
+    EditorDesignShown,
     /// The viewport is not in Diagram mode.
     NotDiagramView,
     /// The interface is in Advanced mode, so switching to Simple does something.
@@ -124,7 +126,11 @@ impl Check {
                 state.has(Fact::CanQueueCheckSet),
                 "The material check set cannot be queued right now",
             ),
-            Self::EditView => (state.has(Fact::EditView), "Open the Edit tab first"),
+            Self::EditView => (state.has(Fact::EditView), "Open the Design place first"),
+            Self::EditorDesignShown => (
+                state.has(Fact::EditorDesignShown),
+                "Go back to your own design first",
+            ),
             Self::NotDiagramView => (
                 !state.has(Fact::DiagramView),
                 "Leave the Diagram view first",
@@ -191,6 +197,7 @@ mod tests {
             Check::JobViewCanUpdate,
             Check::CanQueueCheckSet,
             Check::EditView,
+            Check::EditorDesignShown,
             Check::NotDiagramView,
             Check::AdvancedInterfaceOn,
             Check::NeedsAdvancedInterface,
@@ -221,6 +228,7 @@ mod tests {
             Check::JobViewCanUpdate,
             Check::CanQueueCheckSet,
             Check::EditView,
+            Check::EditorDesignShown,
             Check::SimpleInterfaceOn,
             Check::Guide(GuideGroup::Advanced),
         ] {
@@ -271,6 +279,16 @@ mod tests {
             Err("Open or create a design first")
         );
         assert_eq!(first_failure(&[], &CommandState::default()), Ok(()));
+    }
+
+    #[test]
+    fn a_library_design_on_the_picture_blocks_the_designing_checks() {
+        let library = CommandState::ready().with(Fact::EditorDesignShown, false);
+        assert_eq!(
+            Check::EditorDesignShown.verdict(&library),
+            Err("Go back to your own design first")
+        );
+        assert_eq!(Check::EditView.verdict(&library), Ok(()));
     }
 
     #[test]

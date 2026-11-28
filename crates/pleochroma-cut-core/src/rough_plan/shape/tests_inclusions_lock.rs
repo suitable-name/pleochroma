@@ -5,9 +5,15 @@ use crate::rough_plan::{
     Axis, PlacedStone, PlanInput, PlanPath, RoughLayout,
     fit::StonePose,
     orientation::{LockError, rough_with_locked_pieces},
-    plan,
+    plan_with_piece_cap,
     tests::{box_design, settings_with},
 };
+
+/// The cap on the piece table's entries the plan of this file runs on: the sibling tests of
+/// the planner around inclusions use the same one. The properties checked here do not depend
+/// on the resolution, and the default grid of a cube has 287,496 pieces to classify against
+/// the mesh.
+const TEST_PIECE_CAP: usize = 25_000;
 
 fn block_model(cuts: Vec<RoughCut>) -> RoughModel {
     RoughModel::new(
@@ -71,7 +77,7 @@ fn locking_a_stone_on_a_block_with_an_inclusion_keeps_both_out() {
     let model = with_inclusion(&block_model(Vec::new()), [8.0; 3], 3.0);
     let locked_stone = stone_at([1.0; 3], 2.0);
 
-    let locked = rough_with_locked_pieces(&model, &[locked_stone]).expect("the piece locks");
+    let locked = rough_with_locked_pieces(&model, &[locked_stone], &[]).expect("the piece locks");
     // The rough keeps its base, its frame and its own inclusion; the piece joins it.
     assert!(matches!(locked.model.base, RoughBase::Block { .. }));
     assert_eq!(locked.offset_mm, [0.0; 3]);
@@ -93,7 +99,8 @@ fn locking_a_stone_on_a_block_with_an_inclusion_keeps_both_out() {
         hulls: &[],
     };
     assert_eq!(input.path(), PlanPath::Shaped);
-    let replanned = plan(&input, &mut |_| true).expect("not cancelled");
+    let replanned =
+        plan_with_piece_cap(&input, TEST_PIECE_CAP, &mut |_| true).expect("not cancelled");
     assert_ne!(replanned, [] as [RoughLayout; 0]);
     let inclusion_stone = stone_at([8.0; 3], 3.0);
     for stone in &replanned[0].stones {
@@ -117,7 +124,7 @@ fn a_lock_next_to_an_inclusion_that_a_cut_slices_still_locks() {
         depth_mm: 2.0,
     };
     let model = with_inclusion(&block_model(vec![cut]), [10.0, 6.0, 6.0], 3.0);
-    let locked = rough_with_locked_pieces(&model, &[stone_at([1.0; 3], 2.0)]).expect("locks");
+    let locked = rough_with_locked_pieces(&model, &[stone_at([1.0; 3], 2.0)], &[]).expect("locks");
     assert_eq!(locked.model.inclusion_count(), 2);
     assert_eq!(locked.model.cuts, model.cuts);
     assert!(locked.model.measure().is_ok());
@@ -126,7 +133,7 @@ fn a_lock_next_to_an_inclusion_that_a_cut_slices_still_locks() {
 #[test]
 fn a_locked_piece_that_meets_an_inclusion_is_refused() {
     let model = with_inclusion(&block_model(Vec::new()), [8.0; 3], 3.0);
-    let error = rough_with_locked_pieces(&model, &[stone_at([8.0; 3], 2.0)])
+    let error = rough_with_locked_pieces(&model, &[stone_at([8.0; 3], 2.0)], &[])
         .expect_err("the piece lies inside the inclusion");
     assert!(matches!(error, LockError::Shell(_)), "{error:?}");
     // The piece is named as a locked stone; the rough has one inclusion, not two.
@@ -139,7 +146,7 @@ fn a_locked_piece_that_meets_an_inclusion_is_refused() {
 fn a_block_without_inclusions_locks_as_it_always_did() {
     // Such a block still takes the hull route, with its offset and frame.
     let model = block_model(Vec::new());
-    let locked = rough_with_locked_pieces(&model, &[stone_at([1.0; 3], 2.0)]).expect("locks");
+    let locked = rough_with_locked_pieces(&model, &[stone_at([1.0; 3], 2.0)], &[]).expect("locks");
     assert!(matches!(locked.model.base, RoughBase::Hull { .. }));
     assert!(locked.model.inclusions.is_empty());
     assert_eq!(locked.model.inclusion_count(), 1);

@@ -34,10 +34,10 @@ impl Film<'_> {
     /// Opens the Stone tab and the Material Editor from its New/Edit Material... button.
     fn open_pattern_material_editor(&mut self) -> Result<(), String> {
         let panel = self.ui.global::<ParametersModel>();
-        if !panel.get_open() || panel.get_active_tab() != 0 {
+        if !panel.get_open() || panel.get_panel_tab() != 1 {
             self.extra_click_dock("stone")?;
         }
-        if !panel.get_open() || panel.get_active_tab() != 0 {
+        if !panel.get_open() || panel.get_panel_tab() != 1 {
             return Err("Stone panel did not open".into());
         }
         // New/Edit Material... is an item of the identity card's "..." menu.

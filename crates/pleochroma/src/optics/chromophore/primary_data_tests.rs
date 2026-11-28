@@ -186,7 +186,11 @@ impl Table {
                 let n = |i: usize| p[i].parse::<f64>().expect("number");
                 Appendix2 {
                     spec: p[0].to_string(),
-                    illuminant: if p[1] == "D65" { Illuminant::D65 } else { A },
+                    illuminant: match p[1] {
+                        "D65" => Illuminant::D65,
+                        "A" => A,
+                        other => panic!("unknown illuminant {other}"),
+                    },
                     ppma_cm: n(2),
                     lab: [n(3), n(4), n(5)],
                 }

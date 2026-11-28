@@ -41,7 +41,8 @@ use glam::Vec3;
 /// translation. Visibility only.
 #[allow(
     dead_code,
-    reason = "reference of the GPU twin until RP-G2 ports the ground lobe; see the module docs"
+    reason = "the CPU tracer's ground events go through `surface::ground`; this is the reference \
+              the frosted GPU checks and the tests call"
 )]
 pub(crate) fn cosine_weighted_hemisphere(u1: f32, u2: f32, n: Vec3) -> Vec3 {
     let r = u1.sqrt();
@@ -103,7 +104,8 @@ pub(crate) fn cosine_weighted_hemisphere(u1: f32, u2: f32, n: Vec3) -> Vec3 {
 /// precondition on its own `stokes` argument).
 #[allow(
     dead_code,
-    reason = "reference of the GPU twin until RP-G2 ports the ground lobe; see the module docs"
+    reason = "the CPU tracer's ground events go through `surface::ground`; this is the reference \
+              the frosted GPU checks and the tests call"
 )]
 #[expect(
     clippy::too_many_arguments,
@@ -168,7 +170,8 @@ pub(crate) fn nee_contribution_frosted_exterior(
     for k in 0..NUM_CHANNELS {
         // HDR texel lifted to a spectrum, or the analytic sun's `factor * (spd * exposure)`.
         let env_k = sample.radiance(lambdas[k]);
-        radiance[k] = (stokes[k].intensity() * common * env_k).mul_add(1.0, radiance[k]);
+        let contribution = stokes[k].intensity() * common * env_k;
+        radiance[k] += contribution;
     }
 }
 
@@ -290,7 +293,8 @@ pub(crate) fn nee_contribution_frosted_exterior(
 // translation. Visibility only.
 #[allow(
     dead_code,
-    reason = "reference of the GPU twin until RP-G2 ports the ground lobe; see the module docs"
+    reason = "the CPU tracer's ground events go through `surface::ground`; this is the reference \
+              the frosted GPU checks and the tests call"
 )]
 #[expect(
     clippy::too_many_arguments,

@@ -8,13 +8,9 @@
 //!
 //! This is the PURE half only -- the desktop's `settings::model::Backdrop`
 //! (`apps/pleochroma-cut/src/settings/model/app_settings.rs`) carries `serde`
-//! derives for its on-disk settings-file representation, and this crate's own `serde`
-//! dependency is optional/feature-gated (off by default, on only for
-//! `pleochroma-net`'s wire protocol), so adding an unconditional `Serialize`/
-//! `Deserialize` here would grow the base dependency footprint for every consumer,
-//! not just the desktop app. The desktop keeps its own `Backdrop` enum with the serde
-//! derives, mirroring this one variant-for-variant and delegating `resolve`/`index`/
-//! `from_index` here -- see that type's own doc comment.
+//! derives for its on-disk settings-file representation and mirrors this enum
+//! variant-for-variant, delegating `resolve`/`index`/`from_index` here -- see that
+//! type's own doc comment. This enum itself carries no `serde` derives.
 use crate::optics::raytracer::{
     LightingPreset,
     environment::{TRAY_ALBEDO_BLACK, TRAY_ALBEDO_GREY, TRAY_ALBEDO_WHITE, tray_radiance},

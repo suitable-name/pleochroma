@@ -26,9 +26,9 @@ const STARTUP_MAIN_SHARED: &[Row] = rows!(MainWindow, Main, Startup, false;
     // The job edit and copy dialogs have no session in this state: each callback finds nothing
     // to act on and answers with nothing (a job id of 0 names no job).
     JobCopyModel.invoke_cancel();
-    JobCopyModel.invoke_copy(Default::default());
+    JobCopyModel.invoke_copy(slint::ModelRc::default());
     JobCopyModel.invoke_query_changed(slint::SharedString::default());
-    JobCopyModel.invoke_selection_changed(Default::default());
+    JobCopyModel.invoke_selection_changed(slint::ModelRc::default());
     JobCopyModel.invoke_toggle(slint::SharedString::default());
     JobEditModel.invoke_browse_folder();
     JobEditModel.invoke_cancel();
@@ -70,7 +70,7 @@ const STARTUP_MAIN_SHARED: &[Row] = rows!(MainWindow, Main, Startup, false;
     // Job id 0 names no job: edit, duplicate, copy and the job view do nothing.
     RenderJobsModel.invoke_back_to_my_view();
     RenderJobsModel.invoke_cancel_pick_view();
-    RenderJobsModel.invoke_copy_to_materials(Default::default(), Default::default());
+    RenderJobsModel.invoke_copy_to_materials(Default::default(), slint::ModelRc::default());
     RenderJobsModel.invoke_duplicate_job(Default::default());
     RenderJobsModel.invoke_edit_job(Default::default());
     RenderJobsModel.invoke_load_job_view(Default::default());
@@ -254,7 +254,7 @@ fn reference_window(ui: &MainWindow) -> Result<MaterialReferenceWindow, String> 
         .ok_or_else(|| "the Material Reference window closed again".to_owned())
 }
 
-/// "Your designs that work here": a design id of 0 names no design, so the window answers
+/// "Designs that work here": a design id of 0 names no design, so the window answers
 /// without a panic and stays open. The handler lives on the window's own global, which the
 /// generated main-window rows cannot reach.
 fn design_clicked(ui: &MainWindow) -> Result<(), String> {

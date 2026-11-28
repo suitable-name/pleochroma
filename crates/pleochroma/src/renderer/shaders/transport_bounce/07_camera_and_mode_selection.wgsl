@@ -1,5 +1,7 @@
 // ---------------------------------------------------------------------------------
-// optics::raytracer::Camera::generate_ray. Bit-exact with the CPU (`gpu::camera_check`).
+// optics::raytracer::Camera::generate_ray. Bit-exact with the CPU: the probe of
+// `gpu::camera_check` (`shaders/camera_ray.wgsl`) runs a `generate_camera_ray` whose body is this
+// one's text, which the same-name pin in `shader_validation_tests` holds equal.
 // ---------------------------------------------------------------------------------
 
 struct RayGen {
@@ -14,10 +16,7 @@ fn generate_camera_ray(pixel: u32, jx: f32, jy: f32) -> RayGen {
     let u = ((x + jx) / camera.width - 0.5) * 2.0 * aspect * camera.fov_tan;
     let v = (0.5 - (y + jy) / camera.height) * 2.0 * camera.fov_tan;
     let dir = normalize(camera.forward + camera.right * u + camera.up * v);
-    var result: RayGen;
-    result.origin = camera.origin;
-    result.dir = dir;
-    return result;
+    return RayGen(camera.origin, dir);
 }
 
 // optics::raytracer::apply_internal_mode_coupling: stochastic o/e re-coupling at an internal
@@ -51,11 +50,7 @@ fn entry_eigenmode_selection(
     hero_q: f32,
     hero_u: f32,
 ) -> EntryEigenmodeSelection {
-    var result: EntryEigenmodeSelection;
-    result.valid = 0u;
-    result.p_o = 0.5;
-    result.cos_2psi_o = 0.0;
-    result.sin_2psi_o = 0.0;
+    var result = EntryEigenmodeSelection(0u, 0.5, 0.0, 0.0);
     if (hero_i <= 1e-7 || dot(current_plane_normal, current_plane_normal) <= 1e-6) {
         return result;
     }
@@ -106,8 +101,10 @@ fn internal_mode_coupling_draw(
             p_o = sel.p_o;
         }
     }
+    // The integer-to-float conversion rounds the top draws to exactly 1.0. A share of 1.0 means
+    // the reflected extraordinary mode carries no flux, so no draw may pick it.
     let split_rand = f32(discrete_draw(seed0, bounce, MODE_COUPLING_STREAM)) / 4294967295.0;
-    return split_rand >= p_o;
+    return p_o < 1.0 && split_rand >= p_o;
 }
 
 // Return codes of one bounce step. `BOUNCE_STATUS_PARKED` is in `07b_bounce_phases_types.wgsl`.

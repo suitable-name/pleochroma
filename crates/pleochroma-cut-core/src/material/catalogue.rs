@@ -38,16 +38,16 @@ pub struct MaterialEntry {
     /// for a [`MaterialKind::Custom`] one. `None` for a built-in with no row in the SG table,
     /// or a custom material saved with no SG recorded.
     pub sg: Option<f64>,
-    /// Whether this material has any birefringence at all -- `false` only for an
-    /// isotropic material (cubic crystal system, or a custom material saved with zero
-    /// birefringence). Drives the same "is the crystal-axis control meaningful"
+    /// Whether this material's optical character is anything but isotropic -- `false` for a
+    /// material the model calls isotropic (a cubic built-in, or a custom material saved with
+    /// zero birefringence). Drives the same "is the crystal-axis control meaningful"
     /// question `gui::startup_settings::is_c_axis_override_available` answers from a
     /// resolved `GemMaterial` directly.
     pub birefringent: bool,
-    /// Whether this material carries any absorption bands on any ray at all -- `false`
-    /// for the handful of built-ins with zero absorption (Diamond, Synthetic
+    /// Whether this material absorbs at all: some band of some ray has a peak above zero.
+    /// `false` for the handful of built-ins with zero absorption (Diamond, Synthetic
     /// Moissanite, Cubic Zirconia) and for any custom material saved with a fully
-    /// transparent (black) absorption color.
+    /// transparent (black) absorption color, whose three bands have a peak of zero.
     pub has_absorption: bool,
 }
 
@@ -91,7 +91,7 @@ impl MaterialCatalogue {
     /// first match wins).
     #[must_use]
     pub fn build_with_sg(custom: &[GemMaterial], custom_sg: &[(String, f64)]) -> Self {
-        let mut entries: Vec<MaterialEntry> = GemMaterial::all_materials()
+        let mut entries: Vec<MaterialEntry> = GemMaterial::built_in()
             .iter()
             .map(|gem| {
                 let sg = built_in_specific_gravity(&gem.name).map(|sg| sg.representative);
@@ -127,8 +127,8 @@ impl MaterialCatalogue {
         self.entries.iter().map(|e| e.name.clone()).collect()
     }
 
-    /// Finds an entry by name, case-insensitively -- the same matching convention
-    /// [`super::BuiltinMaterials::lookup`]/`EditorMaterialLookup::lookup` already use.
+    /// Finds an entry by name: the whole name, ASCII case ignored -- the same matching
+    /// convention [`super::BuiltinMaterials::lookup`] uses.
     #[must_use]
     pub fn find(&self, name: &str) -> Option<&MaterialEntry> {
         self.entries
@@ -142,9 +142,8 @@ impl MaterialCatalogue {
         self.entries.len()
     }
 
-    /// Whether this catalogue has no entries at all -- only possible for a
-    /// hypothetical empty `GemMaterial::all_materials()`, since [`Self::build`]
-    /// always includes every built-in.
+    /// Whether this catalogue has no entries at all -- only the catalogue of
+    /// [`Self::default`] is empty, since [`Self::build`] always includes every built-in.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -154,13 +153,12 @@ impl MaterialCatalogue {
 /// Builds one [`MaterialEntry`] from a resolved `gem`, shared by [`MaterialCatalogue::
 /// build_with_sg`]'s built-in and custom passes.
 fn material_entry(gem: &GemMaterial, kind: MaterialKind, sg: Option<f64>) -> MaterialEntry {
-    let has_absorption = !gem.absorption.o_ray.is_empty()
-        || !gem.absorption.e_ray.is_empty()
-        || gem
-            .absorption
-            .beta_ray
-            .as_ref()
-            .is_some_and(|bands| !bands.is_empty());
+    let absorbs = |bands: &[pleochroma::optics::absorption::AbsorptionBand]| {
+        bands.iter().any(|band| band.peak > 0.0)
+    };
+    let has_absorption = absorbs(&gem.absorption.o_ray)
+        || absorbs(&gem.absorption.e_ray)
+        || gem.absorption.beta_ray.as_deref().is_some_and(absorbs);
     MaterialEntry {
         name: gem.name.clone(),
         kind,

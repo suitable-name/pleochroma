@@ -206,14 +206,16 @@ pub struct Welcome {
     /// (`super::encoding::negotiate`): its default, not a cap. Each FRAME/PREVIEW header
     /// names its own encoding, which may be `Raw` for an incompressible payload, and a
     /// sender that adapts to the link speed (`super::adaptive`) may use any encoding the
-    /// receiver announced in its `HELLO`.
+    /// receiver announced in its `HELLO`. The side that sent the `HELLO` gets no accept list
+    /// back, so a frame it sends uses `Raw` or this encoding's family (see
+    /// `super::adaptive::encodings_after_welcome`).
     pub payload_encoding: PayloadEncoding,
     /// `render` builds only: whether this worker accepts [`super::ZoningPayload`] messages.
     /// NOT part of the postcard layout (`serde(skip)`): it travels as a trailing marker
     /// ([`super::write_welcome_message`], [`super::split_welcome_tail`]) that a worker
     /// appends ONLY in reply to a `HELLO` that carried the marker itself, so a peer without
-    /// the extension never receives a byte it does not already expect. `false` for a coordinator
-    /// (zoned pictures through it render locally).
+    /// the extension never receives a byte it does not already expect. A coordinator
+    /// advertises it as well and forwards the zones to the worker that renders the request.
     #[cfg(feature = "render")]
     #[serde(skip)]
     pub zoning: bool,

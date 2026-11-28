@@ -11,6 +11,7 @@
 //! output: the best three per design of the uncapped pass would be spent on larger counts.
 
 use super::{
+    SAME_SET_CAP,
     pareto::sanitize,
     piece::{ASSIGNMENTS, Norm, stone_value, usable_rough},
     shaped::parallel::{even_chunks, run_lanes_dynamic},
@@ -18,8 +19,9 @@ use super::{
     types::{CandidateDesign, CutOrder, PlanProgress, PlanSettings, RoughBlock, RoughLayout},
 };
 
-/// Layouts kept per design.
-pub const PER_DESIGN: usize = 3;
+/// Layouts kept per design: the per-design-set limit of every ranked list
+/// ([`SAME_SET_CAP`]), so no design keeps layouts the ranking would drop.
+pub const PER_DESIGN: usize = SAME_SET_CAP;
 /// The most cells of a uniform grid, also the largest stone cap a `PlanSettings` can set.
 ///
 /// Larger grids would multiply the cost of the shaped pass (which classifies every cell of
@@ -76,6 +78,55 @@ fn best_orient(norm: &Norm, p: [f64; 3], min_width: f64) -> Option<(usize, f64)>
         }
     }
     best
+}
+
+/// The grids of the pass (at most [`UNIFORM_MAX_STONES`] cells, or the stone cap's) and the
+/// usable stone box of one cell of each.
+fn grids_and_boxes(
+    rough: &RoughBlock,
+    settings: &PlanSettings,
+) -> (Vec<[usize; 3]>, Vec<[f64; 3]>) {
+    let grids = enumerate_grids(
+        settings
+            .stone_cap()
+            .map_or(UNIFORM_MAX_STONES, |cap| cap.min(UNIFORM_MAX_STONES)),
+    );
+    let usable = usable_rough(rough, settings.skin_mm);
+    let a2 = 2.0 * settings.allowance_mm;
+    let boxes: Vec<[f64; 3]> = grids
+        .iter()
+        .map(|&c| cell_size(&usable, settings.kerf_mm, c).map(|s| s - a2))
+        .collect();
+    (grids, boxes)
+}
+
+/// The `count` designs of `designs` whose best equal-cell layout is worth the most, best first
+/// (the lower `entry_id` first on a tie). A design without a feasible equal-cell layout is not
+/// among them.
+///
+/// `designs` must be sanitised. The single-design DP of the design-cap-of-one case starts from
+/// these designs.
+pub fn best_uniform_designs(
+    rough: &RoughBlock,
+    settings: &PlanSettings,
+    designs: &[CandidateDesign],
+    count: usize,
+) -> Vec<CandidateDesign> {
+    let (grids, boxes) = grids_and_boxes(rough, settings);
+    let mut scored: Vec<(f64, CandidateDesign)> = designs
+        .iter()
+        .filter_map(|design| {
+            best_for_design(0, &Norm::of(design), &grids, &boxes, settings)
+                .first()
+                .map(|best| (best.total, *design))
+        })
+        .collect();
+    scored.sort_by(|(a, design_a), (b, design_b)| {
+        b.total_cmp(a)
+            .then(design_a.entry_id.cmp(&design_b.entry_id))
+    });
+    scored.truncate(count);
+    scored.into_iter().map(|(_, design)| design).collect()
 }
 
 /// The best layouts of one design: per stone count the best grid, then the top
@@ -146,9 +197,10 @@ fn build_layout(
 ///
 /// Considers EVERY valid candidate (not only the Pareto front) and every grid
 /// with `1 <= a*b*c <= UNIFORM_MAX_STONES`, or with at most `settings.max_stones` cells when
-/// that cap is set. The result is sorted by total volume descending,
-/// then fewer stones, then `entry_id`, and cut to the best 200 layouts (a pool
-/// for the refinement, well beyond the final top 10).
+/// that cap is set. The result is sorted by total value descending (a stone of a design with an
+/// orientation rule counts at its volume times the rule's factor), then fewer stones, then
+/// `entry_id`, and cut to the best 200 layouts (a pool for the refinement, well beyond the
+/// final top 10).
 ///
 /// Each design is scanned over about a thousand grids and six assignments, so the scan
 /// reports [`PlanProgress::Uniform`] (`done` of `total` designs) before every 256th design
@@ -180,17 +232,7 @@ pub fn uniform_layouts_lanes(
     on_progress: &mut dyn FnMut(PlanProgress) -> bool,
 ) -> Option<Vec<RoughLayout>> {
     let pool = sanitize(designs);
-    let grids = enumerate_grids(
-        settings
-            .stone_cap()
-            .map_or(UNIFORM_MAX_STONES, |cap| cap.min(UNIFORM_MAX_STONES)),
-    );
-    let usable = usable_rough(rough, settings.skin_mm);
-    let a2 = 2.0 * settings.allowance_mm;
-    let boxes: Vec<[f64; 3]> = grids
-        .iter()
-        .map(|&c| cell_size(&usable, settings.kerf_mm, c).map(|s| s - a2))
-        .collect();
+    let (grids, boxes) = grids_and_boxes(rough, settings);
     let total = pool.len();
     let chunks = even_chunks(
         total,

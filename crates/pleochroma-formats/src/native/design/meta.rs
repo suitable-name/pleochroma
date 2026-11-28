@@ -153,13 +153,12 @@ impl DesignMetadata {
         if source == Some(RI_SOURCE_ESTIMATE) {
             return RiRangeChoice::Estimate;
         }
-        match number(RI_MIN_KEY).filter(|low| low.is_finite()) {
-            Some(low) => RiRangeChoice::Designer {
+        number(RI_MIN_KEY)
+            .filter(|low| low.is_finite())
+            .map_or(RiRangeChoice::Off, |low| RiRangeChoice::Designer {
                 low,
                 high: number(RI_MAX_KEY).filter(|high| high.is_finite()),
-            },
-            None => RiRangeChoice::Off,
-        }
+            })
     }
 
     /// Stores `choice`: [`RiRangeChoice::Off`] removes the three keys, `Designer` writes both

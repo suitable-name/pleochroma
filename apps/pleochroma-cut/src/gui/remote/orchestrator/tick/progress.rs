@@ -99,7 +99,7 @@ pub(super) fn samples(
     );
 }
 
-/// The Live Render stage text while a remote computer builds its shader cache:
+/// The picture's render stage text while a remote computer builds its shader cache:
 /// "Preparing <name>'s graphics card… 12 of 40", without the counts when `total == 0`.
 #[must_use]
 pub(super) fn preparing_stage_text(remote_name: &str, done: u32, total: u32) -> String {
@@ -118,7 +118,7 @@ pub(super) fn preparing_stage_text(remote_name: &str, done: u32, total: u32) -> 
     }
 }
 
-/// Shows [`preparing_stage_text`] as the Live Render stage while the remote has traced
+/// Shows [`preparing_stage_text`] as the picture's render stage while the remote has traced
 /// nothing yet. The bar stays indeterminate (no samples). Stale or foreign epochs are ignored
 /// exactly as in [`samples`].
 pub(super) fn remote_preparing(
@@ -137,8 +137,7 @@ pub(super) fn remote_preparing(
             Arc::clone(lane.epoch()),
             s.remote_connection
                 .as_ref()
-                .map(|h| h.worker().name.clone())
-                .unwrap_or_default(),
+                .map_or_default(|h| h.worker().name.clone()),
         )
     };
     let valid = {

@@ -21,7 +21,6 @@ use glam::Vec3;
 use pleochroma::{
     geometry::{
         cuts::StandardGemCuts,
-        meet_solver::{Block, MeetConstraint, classify_blocks, meet_tier_inputs_from_asc},
         stone_metrics::{SolidStatus, build_solid_mesh},
     },
     optics::raytracer::Camera,
@@ -32,7 +31,7 @@ use pleochroma_cut::gui::solid_preview::{
     mesh_cache::MeshCache,
     raster::{SolidRasterizer, SolidStyle},
 };
-use pleochroma_cut_core::{ConstraintTier, Design, PreformSpec, ScheduleMeta};
+use pleochroma_cut_core::{Design, PreformSpec};
 
 /// FNV-1a over raw bytes, the same `mesh_cache::fnv1a_64` that `hash_planes` uses. Bit
 /// patterns are hashed, not `std::hash::Hash`, so the pins are as deterministic as the cache key.
@@ -132,53 +131,14 @@ fn box_planes() -> Vec<(Vec3, f32)> {
 /// `pleochroma-cut-core`'s "CrackOtto-Step" fixture (PC 05.115, 103 tiers), built as a real
 /// [`Design`]. The first tier of each crown, pavilion and girdle block without a scale
 /// reference is given one, so the design solves.
-const CRACKOTTO_STEP_ASC: &str =
-    include_str!("../../../crates/pleochroma-cut-core/src/optimize_cost_probe_crackotto_step.asc");
+const CRACKOTTO_STEP_ASC: &str = include_str!(
+    "../../../crates/pleochroma-cut-core/tests/data/optimize_cost_probe_crackotto_step.asc"
+);
 
 fn crackotto_step_design() -> Design {
     let schedule =
         pleochroma_formats::asc::parse_asc(CRACKOTTO_STEP_ASC).expect("fixture must parse");
-    let mut inputs = meet_tier_inputs_from_asc(&schedule);
-    let blocks = classify_blocks(&inputs);
-    for block in [Block::Crown, Block::Pavilion, Block::Girdle] {
-        let anchored = inputs
-            .iter()
-            .zip(&blocks)
-            .any(|(t, &b)| b == block && matches!(t.constraint, MeetConstraint::ScaleReference(_)));
-        if anchored {
-            continue;
-        }
-        if let Some(i) = (0..inputs.len()).find(|&i| blocks[i] == block) {
-            inputs[i].constraint = MeetConstraint::ScaleReference(schedule.tiers[i].mast);
-        }
-    }
-    let tiers = inputs
-        .into_iter()
-        .zip(&schedule.tiers)
-        .map(|(input, original)| ConstraintTier {
-            angle_deg: input.angle_deg,
-            name: original.name.clone(),
-            indices: input.indices,
-            constraint: input.constraint,
-            imported_meet: None,
-            original_notes: None,
-            detached: Vec::new(),
-        })
-        .collect();
-    Design::new(
-        PreformSpec::block(2.0, 1.0, 2.0),
-        ScheduleMeta {
-            gemcad_version: schedule.gemcad_version.clone(),
-            gear_teeth: schedule.gear_teeth,
-            gear_reference_angle: schedule.gear_reference_angle,
-            symmetry_order: schedule.symmetry_order,
-            mirror: schedule.mirror,
-            refractive_index: schedule.refractive_index,
-            headers: schedule.headers.clone(),
-            footnotes: schedule.footnotes,
-        },
-        tiers,
-    )
+    Design::from_asc_schedule_with_meets(PreformSpec::block(2.0, 1.0, 2.0), &schedule)
 }
 
 fn pin_camera() -> Camera {
@@ -258,22 +218,48 @@ fn solid_identity_pin_crackotto_step_full_pipeline() {
     }
     let facet_map_hash = fnv1a(&facet_map_bytes);
 
-    let combined = combine(&[
+    // One pin per part, so a failure names the part that moved: the two rasterizer frames, the
+    // two diagrams and the facet map. The values depend on glam's DMat3 determinant and inverse
+    // bits (glam is pinned to `=0.34.1`), and `facet_map` hashes the canonical labels of
+    // `design/labelling.rs`: codes are numbered per letter in cutting order and the table is `T`.
+    let got = [
         plain_hash,
         prepared_hash,
         three_panel_hash,
         single_panel_hash,
         facet_map_hash,
-    ]);
-    // Each component is pinned on its own, so a failure names the one that moved. The values
-    // depend on glam's DMat3 determinant and inverse bits (glam is pinned to `=0.34.1`), and
-    // `facet_map` hashes the canonical labels of `design/labelling.rs`: codes are numbered per
-    // letter in cutting order and the table is `T`.
+    ];
+    let pinned = [
+        0x2c7d_2de3_9502_c667,
+        0x2c7d_2de3_9502_c667,
+        0xa308_7a86_f828_adb9,
+        0xf907_e8de_8873_2259,
+        0xb943_df0e_f230_df60,
+    ];
+    // The facet labels are the only text among the parts: a moved facet map prints them.
+    if facet_map_hash != pinned[4] {
+        let labels: Vec<String> = (0..facet_map.facet_count())
+            .map(|facet_id| {
+                format!(
+                    "{}:{}@{}",
+                    facet_map.tier_of(facet_id).map_or(u64::MAX, |t| t as u64),
+                    facet_map.facet_label(facet_id),
+                    facet_map.index_on_gear(facet_id)
+                )
+            })
+            .collect();
+        println!(
+            "PIN CrackOtto-Step facet map: {} facets, {} preform planes; tier:label@index of each: {}",
+            facet_map.facet_count(),
+            facet_map.preform_plane_count(),
+            labels.join(" ")
+        );
+    }
     assert_eq!(
-        combined, 0x1ff8_fcba_069a_a4e1,
-        "CrackOtto-Step solid/diagram/facet_map pipeline hash changed -- \
-         plain={plain_hash:#x} prepared={prepared_hash:#x} three_panel={three_panel_hash:#x} \
-         single_panel={single_panel_hash:#x} facet_map={facet_map_hash:#x}"
+        got.map(|hash| format!("{hash:#018x}")),
+        pinned.map(|hash: u64| format!("{hash:#018x}")),
+        "CrackOtto-Step pipeline hashes changed, in the order plain, prepared, three_panel, \
+         single_panel, facet_map"
     );
 }
 

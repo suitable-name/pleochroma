@@ -116,32 +116,40 @@ export component RiRangeBatchDialog inherits Rectangle {
                                     spacing: 10px;
                                     Text {
                                         text: root.design_count < 0
-                                            ? "Counting your designs..."
+                                            ? "Counting the designs..."
                                             : (root.design_count == 0
-                                                ? "There are no designs in Mine yet."
+                                                ? "There are no designs in the library yet."
                                                 : "Trace the RI range of "
-                                                    + (root.design_count == 1 ? "your design" : "your " + root.design_count + " designs")
-                                                    + "? "
+                                                    + (root.design_count == 1 ? "the design" : "the " + root.design_count + " designs")
+                                                    + " in the library? "
                                                     + (root.missing_count < 0
-                                                        ? ""
+                                                        ? "A range that is already up to date is skipped."
                                                         : (root.missing_count == 0
                                                             ? "Every range is already up to date."
                                                             : (root.missing_count == 1
                                                                 ? "1 has no current range yet."
-                                                                : root.missing_count + " have no current range yet.")))
-                                                    + " A range that is already up to date is skipped.");
+                                                                : root.missing_count + " have no current range yet.")
+                                                                + (root.missing_count < root.design_count
+                                                                    ? " The rest are up to date and skipped."
+                                                                    : ""))));
                                         font-size: 12px;
                                         color: Theme.text-secondary;
                                         wrap: word-wrap;
                                     }
                                     Text {
-                                        text: "The ranges are Pleochroma estimates, traced at each design's own angles. They fill the list \"Your designs that work here\" in the Material Reference.";
+                                        text: "The ranges are Pleochroma estimates, traced at each design's own angles. They fill the list \"Designs that work here\" in the Material Reference. Your own designs come first, then the catalog. A design that names no material is traced in the built-in material that fits its refractive index, and the batch keeps that choice as the design's preview material.";
                                         font-size: 11px;
                                         color: Theme.text-muted;
                                         wrap: word-wrap;
                                     }
                                     Text {
-                                        text: "It renders in the background, but the live 3D tracer pauses for the duration. Cancel at any time without losing what is already computed; the next run continues where this one stopped.";
+                                        text: "With thousands of designs this takes hours. If a remote worker is set up and Live Compute allows it, the worker traces designs too.";
+                                        font-size: 11px;
+                                        color: Theme.text-muted;
+                                        wrap: word-wrap;
+                                    }
+                                    Text {
+                                        text: "It runs in the background, but the live 3D tracer pauses for the duration. Cancel at any time without losing what is already computed; the next run continues where this one stopped.";
                                         font-size: 11px;
                                         color: Theme.text-muted;
                                         wrap: word-wrap;

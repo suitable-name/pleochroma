@@ -32,13 +32,14 @@ fn ew_scatter_oriented(
 
     var tag: u32 = TAG_SURFACE;
     if (bounce_scatter_applies(&s)) {
-        var alphas: array<f32, 8>;
+        var alphas: array<f32, 8> = array<f32, 8>();
         bounce_scatter_alphas(&s, rc, &alphas);
         let ev = bounce_scatter_sample(&s, &h, rc, ew.bounce, seed0, alphas);
         if (ev.scattered != 0u) {
-            // A Bragg reflection (`ev.bragg`) takes no scattering-point NEE and leaves no MIS
-            // carry, so it is never parked: it commits here, in this kernel.
-            if (SCATTER_NEE && params.env_mode == 2u && scatter_nee_zone_free() && ev.bragg == 0u) {
+            // No scatter in a stone with a play-of-color structure takes a scattering-point NEE or
+            // leaves a MIS carry (`ew_scatter_nee_allowed`; a Bragg reflection is one of its
+            // events), so none is parked: it commits here, in this kernel.
+            if (SCATTER_NEE && params.env_mode == 2u && ew_scatter_nee_allowed()) {
                 s.prev_plane_normal = ev.scatter_point;
                 s.pending_light_mis_dir = ev.new_dir;
                 tag = TAG_NEE_HG;
@@ -50,5 +51,5 @@ fn ew_scatter_oriented(
     }
     ew_store(i, s);
     ew_hit_store(i, h);
-    ray_core[i].ray_meta.z = tag;
+    ew_set_tag(i, tag);
 }

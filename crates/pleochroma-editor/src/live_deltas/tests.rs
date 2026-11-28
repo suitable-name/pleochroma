@@ -98,6 +98,9 @@ fn the_warning_count_is_always_reported_and_any_change_counts() {
     let rows = figure_deltas(&metrics(), &metrics());
     let same = row(&rows, DeltaFigure::Warnings).expect("warnings row");
     assert_eq!(same.tone, DeltaTone::Same);
+    assert_eq!(same.tooltip, "The same number of problem facets.");
+    assert_eq!(DeltaFigure::Warnings.label(), "Problem Facets");
+    assert_eq!(DeltaFigure::Warnings.short_label(), "Prob. Facets");
 
     let mut more = metrics();
     more.warning_count = 1;

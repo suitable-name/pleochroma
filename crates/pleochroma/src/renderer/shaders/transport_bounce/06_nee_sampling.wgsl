@@ -41,11 +41,7 @@ fn dist1d_sample_continuous(cdf_start: u32, func_start: u32, n: u32, func_int: f
     }
     let sample = clamp((f32(offset) + du) / f32(n), 0.0, 0.99999994);
     let pdf = dist1d_bucket_pdf(func_start, offset, func_int);
-    var res: Dist1dSample;
-    res.sample = sample;
-    res.pdf = pdf;
-    res.offset = offset;
-    return res;
+    return Dist1dSample(sample, pdf, offset);
 }
 
 fn dist1d_pdf(func_start: u32, n: u32, func_int: f32, x: f32) -> f32 {
@@ -77,11 +73,7 @@ fn dist2d_sample(u0: f32, u1: f32) -> Dist2dSample {
     let rgb = hdr_env_sample_bilinear(u, v);
     let pdf = pdf_uv_to_solid_angle(pdf_u * pdf_v, v);
 
-    var res: Dist2dSample;
-    res.dir = dir;
-    res.rgb = rgb;
-    res.pdf = pdf;
-    return res;
+    return Dist2dSample(dir, rgb, pdf);
 }
 
 fn dist2d_pdf_uv(u: f32, v: f32) -> f32 {
@@ -152,13 +144,7 @@ fn hg_exit_transmittance(n_inside: f32, cos_i: f32) -> vec2<f32> {
 // entry. Between exits the direction stays the interior one; only the last exit bends it
 // (see the CPU twin).
 fn hg_walk_exits(probe_origin: vec3<f32>, dir: vec3<f32>, first: HitInfo, n_inside: f32) -> HgExit {
-    var out: HgExit;
-    out.ok = false;
-    out.normal = vec3<f32>(0.0, 0.0, 0.0);
-    out.t_material = 0.0;
-    out.cos_i = 0.0;
-    out.cos_t = 0.0;
-    out.t_unpol = 0.0;
+    var out = HgExit(false, vec3<f32>(0.0, 0.0, 0.0), 0.0, 0.0, 0.0, 0.0);
     var origin = probe_origin;
     var hit = first;
     var crossings: u32 = 1u;
@@ -271,7 +257,7 @@ fn nee_contribution_hg_scatter(
     var t_unpol: f32 = 0.0;
     if (params.num_tools == 0u) {
         // A ground (frosted) exit has no specular Fresnel term for this ray.
-        // `nee_contribution_frosted_exterior` covers that surface point instead.
+        // `nee_contribution_ground` covers that surface point instead.
         if (hit.facet_idx < arrayLength(&facet_finishes) && surf_is_ground(facet_finishes[hit.facet_idx])) {
             return vec3<f32>(0.0, 0.0, 0.0);
         }
@@ -310,13 +296,14 @@ fn nee_contribution_hg_scatter(
     // Oriented inclusions give each channel its own mixture phase. `phase_ch` holds every
     // channel's value and `phase_val` the hero's, the density a phase-sampled continuation
     // uses. Plain haze gives one Henyey-Greenstein value for all channels.
-    var phase_ch: array<f32, 8>;
-    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
-        phase_ch[k] = phase_val;
-    }
+    var phase_ch = array<f32, 8>(
+        phase_val, phase_val, phase_val, phase_val, phase_val, phase_val, phase_val, phase_val,
+    );
     let oriented = material_oriented_active();
-    let medium = oriented_medium();
+    // Only an oriented stone reads the medium; plain haze does not build it.
+    var medium = OrientedMedium();
     if (oriented) {
+        medium = oriented_medium();
         phase_val = ori_channel_phases(medium, lambdas, scatter_dir_in, sample.dir, &phase_ch);
     }
     let mis_weight = balance_heuristic(sample.pdf, phase_val);
@@ -328,7 +315,7 @@ fn nee_contribution_hg_scatter(
     // form `eta*k_hat + (eta*cos_i - cos_t)*normal`. `sample.pdf` stays in the interior
     // measure that `dist2d_sample` drew from. Only the radiance lookup uses the refracted
     // direction.
-    let refracted_dir = normalize(n_inside_hero * sample.dir - fma(n_inside_hero, cos_i, -cos_t) * exit_normal);
+    let refracted_dir = normalize_or_zero(n_inside_hero * sample.dir - fma(n_inside_hero, cos_i, -cos_t) * exit_normal);
     let refracted_uv = hdr_direction_to_uv(hdr_world_to_map(refracted_dir, hdr_rot()));
     // At the map's exposure, as every HDR lookup (CPU twin: `hdr_rgb_at_exposure` in
     // `nee_contribution_scatter`).
@@ -343,7 +330,7 @@ fn nee_contribution_hg_scatter(
     // `scattering_sigma_s` is per model unit; convert to absorption-length units.
     let sigma_s_abs = material.scattering_sigma_s / material.absorption_path_scale;
 
-    var nee_deposit: array<f32, 8>;
+    var nee_deposit: array<f32, 8> = array<f32, 8>();
     for (var k: u32 = 0u; k < 8u; k = k + 1u) {
         // Shadow-ray extinction. Isotropic: the segment's `alphas[k]`. Anisotropic: the
         // assigned mode's coefficient at the shadow direction (`scatter_alpha_anisotropic`).
@@ -364,92 +351,22 @@ fn nee_contribution_hg_scatter(
     return integrate_channels_to_xyz_family(nee_deposit, lambdas, path_pdf, compat);
 }
 
-// Deposits into the shared `radiance`, weighted by the final post-loop `path_pdf` at
-// `transport_finalize_ray`, unlike `nee_contribution_hg_scatter` above. No separate `nee_xyz`
-// is needed: a deposit is made only for a direction in the outward half-space that the
-// concave-stone probe did not hit, so the next bounce escapes directly with no `path_pdf`
-// update in between. See the "Why the exterior NEE
-// deposit needs no separate `nee_xyz` accumulator" section of
-// `optics::raytracer::scattering::frosted`.
+// optics::raytracer::surface::ground::nee_contribution_ground: next-event estimation for the
+// two ground outcomes that land on the exterior side of the gem (a reflection while outside,
+// a transmission while inside).
 //
-// Two light-sampling techniques share this body, mirroring `sample_environment_for_nee`:
-// the HDR map's importance distribution (`env_mode == 2u`) and the analytic sun of
+// Two light-sampling techniques share this body, mirroring `sample_environment_for_nee`: the
+// HDR map's importance distribution (`env_mode == 2u`) and the analytic sun of
 // `LightingModel::DaylightSun` (`env_mode == 1u`, `studio_model == 5u`: a direction uniform
 // over the 0.27 degree disc about `key_dir`, `pdf = 1 / SUN_SOLID_ANGLE`, radiance
 // `daylight_sun_factor * (spd * exposure)`). `key_dir` is only read for the sun.
-fn nee_contribution_frosted_exterior(
-    lambdas: ptr<function, array<f32, 8>>,
-    // The surface point of this bounce, the origin of the concave-stone shadow probe.
-    origin: vec3<f32>,
-    ext_normal: vec3<f32>,
-    rng_seed: u32,
-    bounce: u32,
-    stokes: ptr<function, array<vec4<f32>, 8>>,
-    radiance: ptr<function, array<f32, 8>>,
-    key_dir: vec3<f32>,
-) {
-    let u0 = f32(hash_u32(rng_seed ^ hash_u32(bounce ^ FROSTED_NEE_ENV_DIR_U_STREAM))) / 4294967295.0;
-    let u1 = f32(hash_u32(rng_seed ^ hash_u32(bounce ^ FROSTED_NEE_ENV_DIR_V_STREAM))) / 4294967295.0;
-    let sun_mode = params.env_mode != 2u;
-    var light_dir = vec3<f32>(0.0, 0.0, 0.0);
-    var light_pdf: f32 = 0.0;
-    var hdr_rgb = vec3<f32>(0.0, 0.0, 0.0);
-    if (sun_mode) {
-        light_dir = daylight_sun_cone_direction(key_dir, u0, u1);
-        light_pdf = 1.0 / SUN_SOLID_ANGLE;
-    } else {
-        let sample = dist2d_sample(u0, u1);
-        light_dir = sample.dir;
-        light_pdf = sample.pdf;
-        // `sample_environment_for_nee`: the texel at the map's exposure.
-        hdr_rgb = hdr_rgb_at_exposure(sample.rgb);
-    }
-    if (light_pdf <= 0.0) {
-        return;
-    }
-
-    let cos_light = dot(light_dir, ext_normal);
-    if (cos_light <= 0.0) {
-        return;
-    }
-
-    // Concave stone: the sampled direction can run into the opposite wall of a cavity, so
-    // cast a shadow probe and deposit only on a miss. Any hit is an occluder, which keeps the
-    // two MIS techniques consistent. The probe runs after the RNG draws, so the stream use
-    // matches the convex case. See the "Concave stones" section of
-    // `optics::raytracer::scattering::frosted`.
-    if (params.num_tools != 0u) {
-        if (intersect_ray(origin + light_dir * 1e-4, light_dir).hit) {
-            return;
-        }
-    }
-
-    let brdf_pdf = cos_light / PI;
-    let mis_weight = balance_heuristic(light_pdf, brdf_pdf);
-    if (mis_weight <= 0.0) {
-        return;
-    }
-
-    let nee_common = brdf_pdf * mis_weight / light_pdf;
-    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
-        var env_k: f32;
-        if (sun_mode) {
-            env_k = daylight_sun_factor(key_dir) * (studio_spectral_power((*lambdas)[k]) * params.studio_exposure);
-        } else {
-            env_k = rgb_to_spectral_radiance(hdr_rgb.x, hdr_rgb.y, hdr_rgb.z, (*lambdas)[k]);
-        }
-        (*radiance)[k] = fma((*stokes)[k].x * nee_common * env_k, 1.0, (*radiance)[k]);
-    }
-}
-
-// optics::raytracer::surface::ground::nee_contribution_ground: next-event estimation for the
-// two ground outcomes that land on the exterior side of the gem (a reflection while outside,
-// a transmission while inside). It replaces `nee_contribution_frosted_exterior` at a ground
-// facet. The light direction is drawn as there (HDR distribution or sun cone). The ground
-// lobe is evaluated at it (`ground_eval`: throughput `w` and branch density `p`), and the
-// deposit is `intensity * w * p / p_light * MIS`, with the balance heuristic of the light
-// density against `p`. A concave stone casts a shadow probe. Deposits into the shared
-// `radiance`, as the frosted exterior NEE does.
+// The ground lobe is evaluated at the light direction (`ground_eval`: throughput `w` and branch
+// density `p`), and the deposit is `intensity * w * p / p_light * MIS`, with the balance
+// heuristic of the light density against `p`. A concave stone casts a shadow probe. It deposits
+// into the shared `radiance`, weighted by the final post-loop `path_pdf` at
+// `transport_finalize_ray`, unlike `nee_contribution_hg_scatter` above: no separate `nee_xyz`
+// is needed, because a deposit is made only for a direction that the concave-stone probe did
+// not hit.
 fn nee_contribution_ground(
     ground: GroundCtx,
     is_refl: bool,
@@ -487,8 +404,9 @@ fn nee_contribution_ground(
     if (!ev.ok) {
         return;
     }
-    // Concave stone: any hit of the shadow probe is an occluder (see
-    // `nee_contribution_frosted_exterior`).
+    // Concave stone: the sampled direction can run into the opposite wall of a cavity, so any hit
+    // of the shadow probe is an occluder. The probe runs after the RNG draws, so the stream use
+    // matches the convex case.
     if (params.num_tools != 0u) {
         if (intersect_ray(origin + light_dir * 1e-4, light_dir).hit) {
             return;
@@ -500,10 +418,15 @@ fn nee_contribution_ground(
     }
 
     let nee_common = ev.weight * ev.pdf * mis_weight / light_pdf;
+    // The sun's brightness depends on the key direction only.
+    var sun_factor: f32 = 0.0;
+    if (sun_mode) {
+        sun_factor = daylight_sun_factor(key_dir);
+    }
     for (var k: u32 = 0u; k < 8u; k = k + 1u) {
-        var env_k: f32;
+        var env_k: f32 = 0.0;
         if (sun_mode) {
-            env_k = daylight_sun_factor(key_dir) * (studio_spectral_power((*lambdas)[k]) * params.studio_exposure);
+            env_k = sun_factor * (studio_spectral_power((*lambdas)[k]) * params.studio_exposure);
         } else {
             env_k = rgb_to_spectral_radiance(hdr_rgb.x, hdr_rgb.y, hdr_rgb.z, (*lambdas)[k]);
         }
@@ -512,8 +435,8 @@ fn nee_contribution_ground(
 }
 
 // Whether the scene offers a light-sampling technique: an HDR map, or the analytic sun
-// (`environment_supports_nee` on the CPU). Gates the frosted-exterior NEE and the MIS weight
-// of a frosted continuation's escape. Henyey-Greenstein scattering NEE is HDR-only
+// (`environment_supports_nee` on the CPU). Gates the ground NEE and the MIS weight of a ground
+// continuation's escape. Henyey-Greenstein scattering NEE is HDR-only
 // (`params.env_mode == 2u`).
 fn nee_light_available() -> bool {
     return params.env_mode == 2u || (params.env_mode == 1u && params.studio_model == 5u);

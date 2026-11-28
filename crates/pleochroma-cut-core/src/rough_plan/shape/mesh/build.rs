@@ -9,14 +9,15 @@ use std::collections::BTreeMap;
 use glam::DVec3;
 
 use super::{
-    MIN_AREA_FRACTION, MeshError, RAY_DIRECTIONS, WELD_FRACTION,
-    geometry::{bounds_of, index_u32, ray_meets_triangle},
+    BvhNode, MIN_AREA_FRACTION, MeshError, RAY_DIRECTIONS, WELD_FRACTION,
+    geometry::{bounds_of, index_u32, ray_meets_box, ray_meets_triangle, walk},
 };
 
-/// The grid-cell coordinate of one point coordinate at the weld `quantum`.
+/// The grid-cell coordinate of one point coordinate, measured from the mesh's lowest corner, at
+/// the weld `quantum`.
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "the floored cell coordinate of a mesh point is far inside i64; `as` saturates"
+    reason = "a point is at most the mesh's size from its lowest corner, which is a bounded number of quanta for a mesh whose size is not astronomically larger than its weld distance; `as` saturates"
 )]
 fn cell_coordinate(coordinate: f64, quantum: f64) -> i64 {
     (coordinate / quantum).floor() as i64
@@ -49,6 +50,9 @@ pub(super) fn weld_within(
     let mut cells: BTreeMap<[i64; 3], Vec<u32>> = BTreeMap::new();
     let mut verts: Vec<DVec3> = Vec::new();
     let mut welded = Vec::with_capacity(tris.len());
+    // Cells are counted from the lowest corner, so a mesh far from the origin (or a hostile
+    // one with huge coordinates) does not saturate every point into one cell.
+    let (low, _) = bounds_of(tris.iter().flatten().map(|&v| points[v as usize]));
     for tri in tris {
         welded.push(tri.map(|v| {
             let p = points[v as usize];
@@ -56,7 +60,7 @@ pub(super) fn weld_within(
             if let Some(&id) = exact.get(&bits) {
                 return id;
             }
-            let cell = [p.x, p.y, p.z].map(|c| cell_coordinate(c, quantum));
+            let cell = (p - low).to_array().map(|c| cell_coordinate(c, quantum));
             let id = near_vertex(&cells, &verts, cell, p, quantum).unwrap_or_else(|| {
                 verts.push(p);
                 let id = index_u32(verts.len() - 1);
@@ -101,6 +105,89 @@ fn near_vertex(
         }
     }
     best
+}
+
+/// Most triangles [`split_flat_triangles`] looks at: each needs a scan for its neighbour, so a
+/// mesh made of such triangles (a hostile one) falls back to dropping them.
+const MAX_FLAT_ATTEMPTS: usize = 256;
+
+/// Whether `tri` has three distinct vertices and a doubled area at most `limit`.
+fn is_flat(verts: &[DVec3], tri: [u32; 3], limit: f64) -> bool {
+    let [a, b, c] = tri.map(|v| verts[v as usize]);
+    tri[0] != tri[1]
+        && tri[1] != tri[2]
+        && tri[0] != tri[2]
+        && (b - a).cross(c - a).length() <= limit
+}
+
+/// Removes the triangles with three distinct vertices but no area (a stitching triangle of a
+/// CAD tessellation: a vertex lying on the edge of a face) WITHOUT opening the surface.
+///
+/// A flat triangle `(a, b, m)` has `m` on its long edge `a b`. The one triangle across that
+/// edge, `(b, a, x)`, is split at `m` into `(b, m, x)` and `(m, a, x)`: the edges `b m` and
+/// `m a` then meet the neighbours of the flat triangle's two short edges, and the surface stays
+/// closed. A flat triangle that has no single neighbour across its long edge (or whose
+/// neighbour already holds `m`) is left for [`drop_degenerate`]. At most
+/// [`MAX_FLAT_ATTEMPTS`] triangles are tried.
+pub(super) fn split_flat_triangles(verts: &[DVec3], tris: &mut Vec<[u32; 3]>, scale: f64) {
+    let limit = MIN_AREA_FRACTION * scale * scale;
+    let mut from = 0;
+    for _ in 0..MAX_FLAT_ATTEMPTS {
+        let Some(flat) = tris[from..]
+            .iter()
+            .position(|&tri| is_flat(verts, tri, limit))
+            .map(|p| p + from)
+        else {
+            return;
+        };
+        if split_across_long_edge(verts, tris, flat) {
+            // The flat triangle was removed: the next one is at or after the same index.
+            from = flat;
+        } else {
+            from = flat + 1;
+        }
+    }
+}
+
+/// Splits the neighbour of the flat triangle `tris[flat]` across its long edge at the third
+/// vertex and removes the flat triangle; `false` (nothing changed) when that cannot be done.
+fn split_across_long_edge(verts: &[DVec3], tris: &mut Vec<[u32; 3]>, flat: usize) -> bool {
+    let tri = tris[flat];
+    // The long edge `edge_from -> edge_to` and the vertex `apex` opposite it.
+    let length =
+        |edge: usize| (verts[tri[(edge + 1) % 3] as usize] - verts[tri[edge] as usize]).length();
+    let long_edge = (0..3).fold(0, |best, edge| {
+        if length(edge) > length(best) {
+            edge
+        } else {
+            best
+        }
+    });
+    let (edge_from, edge_to, apex) = (
+        tri[long_edge],
+        tri[(long_edge + 1) % 3],
+        tri[(long_edge + 2) % 3],
+    );
+    let mut across = tris.iter().enumerate().filter(|&(t, other)| {
+        t != flat
+            && other[0] != other[1]
+            && other[1] != other[2]
+            && other[0] != other[2]
+            && (0..3).any(|j| other[j] == edge_to && other[(j + 1) % 3] == edge_from)
+    });
+    let (Some((neighbour, &other)), None) = (across.next(), across.next()) else {
+        return false;
+    };
+    let Some(far) = other.into_iter().find(|&v| v != edge_from && v != edge_to) else {
+        return false;
+    };
+    if far == apex {
+        return false;
+    }
+    tris[neighbour] = [edge_to, apex, far];
+    tris.push([apex, edge_from, far]);
+    tris.remove(flat);
+    true
 }
 
 /// Removes the triangles that name a vertex twice or whose doubled area is below
@@ -223,21 +310,51 @@ fn shells_of(tris: &[[u32; 3]]) -> Vec<Vec<usize>> {
     shells
 }
 
-/// Whether `p` is inside the closed surface made of the triangles of `shell`: the majority
-/// of three ray parities, like [`RoughMesh::contains_point`](super::RoughMesh::contains_point)
-/// but over one shell, without a BVH (the mesh builds its BVH after orientation).
-fn shell_contains(verts: &[DVec3], tris: &[[u32; 3]], shell: &[usize], p: DVec3) -> bool {
-    let odd = RAY_DIRECTIONS
-        .iter()
-        .filter(|&&dir| {
-            let crossings = shell
-                .iter()
-                .filter(|&&t| ray_meets_triangle(p, dir, tris[t].map(|v| verts[v as usize])))
-                .count();
-            crossings % 2 == 1
-        })
-        .count();
-    odd >= 2
+/// The number of shells, other than `own`, that enclose `p`: for each shell the majority of
+/// three ray parities, like [`RoughMesh::contains_point`](super::RoughMesh::contains_point)
+/// but per shell. The rays go through the BVH of all the triangles (`bvh`, `order`) and every
+/// hit is booked to its shell (`shell_of`), so the cost is that of three BVH traversals, not
+/// of a scan of every triangle per shell.
+fn enclosing_shells(
+    verts: &[DVec3],
+    tris: &[[u32; 3]],
+    (bvh, order): (&[BvhNode], &[u32]),
+    shell_of: &[usize],
+    own: usize,
+    p: DVec3,
+) -> usize {
+    // The shells a ray crosses an odd number of times, over the three rays.
+    let mut odd_votes: Vec<usize> = Vec::new();
+    let mut hits: Vec<usize> = Vec::new();
+    for dir in RAY_DIRECTIONS {
+        let inv = DVec3::ONE / dir;
+        hits.clear();
+        walk(
+            bvh,
+            order,
+            |node| ray_meets_box(p, inv, node.min, node.max),
+            |t| {
+                let shell = shell_of[t as usize];
+                if shell != own
+                    && ray_meets_triangle(p, dir, tris[t as usize].map(|v| verts[v as usize]))
+                {
+                    hits.push(shell);
+                }
+                true
+            },
+        );
+        hits.sort_unstable();
+        for run in hits.chunk_by(|a, b| a == b) {
+            if run.len() % 2 == 1 {
+                odd_votes.push(run[0]);
+            }
+        }
+    }
+    odd_votes.sort_unstable();
+    odd_votes
+        .chunk_by(|a, b| a == b)
+        .filter(|run| run.len() >= 2)
+        .count()
 }
 
 /// A point strictly inside a face of `shell`, to ask which other shells enclose it: the
@@ -275,10 +392,14 @@ fn probe_point(verts: &[DVec3], tris: &[[u32; 3]], shell: &[usize]) -> DVec3 {
 /// Shells that cross each other have no defined depth, but [`RoughMesh::new`] rejects such
 /// a mesh first. Shells that merely touch keep their own depth.
 ///
-/// The cost is the number of shells times the triangles of the shells whose bounding box
-/// holds the probe, three rays each; the triangle cap bounds it. No BVH is used, since the
-/// mesh needs its orientation first.
-pub(super) fn orient_shells(verts: &[DVec3], tris: &mut [[u32; 3]], origin: DVec3) {
+/// The cost is three BVH ray traversals per shell (`bvh` and `order` are the BVH of `tris`,
+/// which does not depend on the winding).
+pub(super) fn orient_shells(
+    verts: &[DVec3],
+    tris: &mut [[u32; 3]],
+    origin: DVec3,
+    bvh: (&[BvhNode], &[u32]),
+) {
     let shells = shells_of(tris);
     if let [only] = shells.as_slice() {
         if shell_volume(verts, tris, only, origin) < 0.0 {
@@ -286,28 +407,17 @@ pub(super) fn orient_shells(verts: &[DVec3], tris: &mut [[u32; 3]], origin: DVec
         }
         return;
     }
-    let boxes: Vec<(DVec3, DVec3)> = shells
-        .iter()
-        .map(|shell| {
-            let corners = shell.iter().flat_map(|&t| tris[t]);
-            bounds_of(corners.map(|v| verts[v as usize]))
-        })
-        .collect();
+    let mut shell_of = vec![0_usize; tris.len()];
+    for (index, shell) in shells.iter().enumerate() {
+        for &t in shell {
+            shell_of[t] = index;
+        }
+    }
     // Every depth comes from the winding-blind containment test, so the flips can wait.
     let mut flips = Vec::new();
     for (i, shell) in shells.iter().enumerate() {
         let probe = probe_point(verts, tris, shell);
-        let depth = shells
-            .iter()
-            .enumerate()
-            .filter(|&(j, other)| {
-                let (lo, hi) = boxes[j];
-                j != i
-                    && probe.cmpge(lo).all()
-                    && probe.cmple(hi).all()
-                    && shell_contains(verts, tris, other, probe)
-            })
-            .count();
+        let depth = enclosing_shells(verts, tris, bvh, &shell_of, i, probe);
         let body = depth.is_multiple_of(2);
         if (shell_volume(verts, tris, shell, origin) >= 0.0) != body {
             flips.push(i);

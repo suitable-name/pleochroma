@@ -8,7 +8,9 @@
 //! axes, phases and mesh shells are not refined.
 //!
 //! For a candidate geometry the forward tracer is run again (its disk cache makes a repeat of
-//! the same geometry free) and the colours of all zones are refitted ([`fit_records`]); the
+//! the same geometry free) and the colours of all zones are refitted (the fit of
+//! [`fit_records_with`] without the metamer search: the loop reads only the residuals), starting
+//! from the solution of the base geometry (see [`refine_zone_geometry`]); the
 //! residual vector is the whitened residual of the fit, pixel by pixel and channel by channel
 //! ("variable projection": the colours are always at their optimum for the geometry).
 //!
@@ -21,27 +23,36 @@
 //! three tries; when none is accepted the iteration stops. [`RefineOptions::max_iterations`]
 //! iterations run at most (default [`DEFAULT_REFINE_ITERATIONS`] = 3, configurable up to
 //! [`MAX_REFINE_ITERATIONS`]); the loop also stops early when a step brings less than `min_gain`.
-//! Each iteration costs at most `parameters` Jacobian evaluations plus three trial evaluations.
+//! Each iteration costs at most `parameters` Jacobian evaluations plus three trial evaluations,
+//! each of them a full trace and fit. A step whose every component is negligible is not tried: it
+//! would evaluate the unchanged geometry and the loop would stop on it anyway.
 //!
-//! The generic [`refine_with`] takes the evaluation as a closure (the unit tests drive it with an
-//! analytic residual); [`refine_zone_geometry`] is the production wrapper around the forward
+//! The generic [`refine_with`] takes the evaluation as a closure that gets the candidate zoning
+//! and the base evaluation the candidate is a trial of (`None` for the first evaluation); the unit
+//! tests drive it with an analytic residual that ignores the base. [`refine_zone_geometry`] is the production wrapper around the forward
 //! tracer and the solver.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    collections::BTreeSet,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use pleochroma::optics::zoning::{ZoneShape, ZonedAbsorption, ZoningError};
 
-use super::edit::{ZoneLocks, ZoneParameter, parameter_value, set_parameter_value};
+use super::{
+    edit::{ZoneLocks, ZoneParameter, parameter_value, set_parameter_value},
+    overlay::{OverlayOptions, surface_traces},
+};
 use crate::rough_plan::colour_fit::{
     forward::{ForwardInput, trace_rig},
-    solve::{ColourFit, FitConfig, FitError, FitInputs, fit_records},
+    solve::{ColourFit, FitConfig, FitError, FitInputs, FitStarts, fit_records_with},
 };
 
 /// The default number of refinement iterations.
 pub const DEFAULT_REFINE_ITERATIONS: usize = 3;
 
 /// The largest accepted [`RefineOptions::max_iterations`] (a sanity bound: every iteration costs
-/// `parameters + 1` full traces and fits).
+/// up to `parameters + 3` full traces and fits).
 pub const MAX_REFINE_ITERATIONS: usize = 25;
 
 /// Settings of the refinement.
@@ -134,10 +145,20 @@ pub struct Evaluation {
     pub valid: Vec<bool>,
     /// The fit behind it (absent for a synthetic evaluation).
     pub fit: Option<ColourFit>,
+    /// The solution of every model of that fit: the warm start of the fits of the trials that
+    /// have this evaluation as their base (absent for a synthetic evaluation).
+    pub starts: Option<FitStarts>,
 }
 
 impl Evaluation {
-    /// The residual vector of a fit.
+    /// This evaluation with the solutions `starts` of its fit kept for warm starts.
+    #[must_use]
+    pub fn with_starts(mut self, starts: FitStarts) -> Self {
+        self.starts = Some(starts);
+        self
+    }
+
+    /// The residual vector of a fit (without a warm start for later fits).
     #[must_use]
     pub fn from_fit(fit: ColourFit) -> Self {
         let mut residuals = Vec::new();
@@ -159,6 +180,7 @@ impl Evaluation {
             residuals,
             valid,
             fit: Some(fit),
+            starts: None,
         }
     }
 }
@@ -187,12 +209,22 @@ pub struct RefineResult {
     pub iterations: usize,
     /// The geometries evaluated (traces and fits).
     pub evaluations: usize,
+    /// How many of those evaluations were handed a base with a warm start (every one but the
+    /// first, when the evaluator keeps the solutions of its fits).
+    pub warm_fits: usize,
     /// How every free parameter moved.
     pub moves: Vec<ParameterMove>,
-    /// The summed squared whitened residual of the starting geometry.
+    /// The summed squared whitened residual of the starting geometry, over the entries valid in
+    /// that evaluation.
     pub chi2_before: f64,
-    /// And of the refined one.
+    /// And of the refined one, over the entries valid in its own evaluation. When the valid
+    /// entries differ between the two the two sums are not over the same pixels and are not
+    /// comparable; a step is accepted by the sums over the entries valid in both.
     pub chi2_after: f64,
+    /// The zones (1..) whose boundary no longer meets the mesh surface at the refined geometry:
+    /// the zone has moved off the stone or swallows it. Only [`refine_zone_geometry`], which
+    /// has the mesh, fills it.
+    pub detached_zones: Vec<usize>,
 }
 
 /// A progress report: the geometries evaluated so far.
@@ -290,23 +322,194 @@ const fn check_layout(base: &Evaluation, other: &Evaluation) -> Result<(), Refin
     }
 }
 
+/// An evaluation must flag every residual as valid or not.
+const fn check_flags(evaluation: &Evaluation) -> Result<(), RefineError> {
+    if evaluation.residuals.len() == evaluation.valid.len() {
+        Ok(())
+    } else {
+        Err(RefineError::Fit(FitError::Numerical(
+            "an evaluation has a different number of validity flags than residuals",
+        )))
+    }
+}
+
+/// Steps with every component below this (mm) leave the geometry as it is.
+const NEGLIGIBLE_STEP_MM: f64 = 1e-12;
+
+/// The evaluation closure and the progress callback of one run, with the evaluations counted.
+struct Run<'a> {
+    evaluate:
+        &'a mut dyn FnMut(&ZonedAbsorption, Option<&Evaluation>) -> Result<Evaluation, RefineError>,
+    on_progress: &'a mut dyn FnMut(RefineProgress),
+    evaluations: usize,
+    /// The evaluations that were handed a base with a warm start.
+    warm_fits: usize,
+}
+
+impl Run<'_> {
+    /// Evaluates `zoned` as a trial of `base` (the evaluation closure gets `base`, so that it can
+    /// start from its solution), reports the progress and checks the layout of the result
+    /// (against `base` when given).
+    fn evaluate(
+        &mut self,
+        zoned: &ZonedAbsorption,
+        iteration: usize,
+        base: Option<&Evaluation>,
+    ) -> Result<Evaluation, RefineError> {
+        let evaluation = (self.evaluate)(zoned, base)?;
+        self.evaluations += 1;
+        if base.is_some_and(|b| b.starts.is_some()) {
+            self.warm_fits += 1;
+        }
+        (self.on_progress)(RefineProgress {
+            iteration,
+            evaluations: self.evaluations,
+        });
+        check_flags(&evaluation)?;
+        if let Some(base) = base {
+            check_layout(base, &evaluation)?;
+        }
+        Ok(evaluation)
+    }
+}
+
+/// `J^T J` (`p x p`, row-major) and `J^T r` of the Jacobian at the current geometry.
+struct NormalEquations {
+    jtj: Vec<f64>,
+    jtr: Vec<f64>,
+}
+
+/// The Jacobian of the residuals at `current` by differences of `options.step_mm` (one
+/// evaluation per free parameter), as the normal equations over the entries valid in `base`.
+fn normal_equations(
+    run: &mut Run<'_>,
+    current: &ZonedAbsorption,
+    free: &[(usize, ZoneParameter)],
+    base: &Evaluation,
+    options: &RefineOptions,
+    iteration: usize,
+) -> Result<NormalEquations, RefineError> {
+    let p = free.len();
+    // Only the rows valid in `base` take part, so only they are stored.
+    let rows: Vec<usize> = (0..base.residuals.len())
+        .filter(|&i| base.valid[i])
+        .collect();
+    let mut jac = vec![0.0; rows.len() * p];
+    for j in 0..p {
+        let mut forward_step = vec![0.0; p];
+        forward_step[j] = options.step_mm;
+        let (trial, sign) = if let Some(t) = moved(current, free, &forward_step) {
+            (t, 1.0)
+        } else {
+            let mut backward = vec![0.0; p];
+            backward[j] = -options.step_mm;
+            match moved(current, free, &backward) {
+                Some(t) => (t, -1.0),
+                None => continue,
+            }
+        };
+        let ev = run.evaluate(&trial, iteration, Some(base))?;
+        for (k, &i) in rows.iter().enumerate() {
+            if ev.valid[i] {
+                jac[k * p + j] = (ev.residuals[i] - base.residuals[i]) / (sign * options.step_mm);
+            }
+        }
+    }
+    let mut jtj = vec![0.0; p * p];
+    let mut jtr = vec![0.0; p];
+    for (k, &i) in rows.iter().enumerate() {
+        let row = &jac[k * p..(k + 1) * p];
+        for a in 0..p {
+            jtr[a] += row[a] * base.residuals[i];
+            for b in 0..p {
+                jtj[a * p + b] += row[a] * row[b];
+            }
+        }
+    }
+    Ok(NormalEquations { jtj, jtr })
+}
+
+/// One damped step from `current`: up to three tries with a tenfold larger damping each. Returns
+/// the accepted geometry with its evaluation, or `None` when no try gained at least
+/// `options.min_gain` (or the step is negligible).
+fn damped_step(
+    run: &mut Run<'_>,
+    current: &ZonedAbsorption,
+    free: &[(usize, ZoneParameter)],
+    base: &Evaluation,
+    normal: &NormalEquations,
+    options: &RefineOptions,
+    iteration: usize,
+) -> Result<Option<(ZonedAbsorption, Evaluation)>, RefineError> {
+    let p = free.len();
+    let mut lambda = options.damping;
+    for _attempt in 0..3 {
+        let mut m = normal.jtj.clone();
+        for a in 0..p {
+            m[a * p + a] += lambda * normal.jtj[a * p + a].max(1e-12);
+        }
+        let mut delta: Vec<f64> = normal.jtr.iter().map(|v| -v).collect();
+        if !super::geometry::solve_linear(p, &mut m, &mut delta) {
+            lambda *= 10.0;
+            continue;
+        }
+        for d in &mut delta {
+            *d = d.clamp(-options.max_move_mm, options.max_move_mm);
+        }
+        if delta.iter().all(|d| d.abs() < NEGLIGIBLE_STEP_MM) {
+            // A boundary no pixel sees: every damping gives the same nothing.
+            return Ok(None);
+        }
+        // Halve the step until the zoning stays valid.
+        let mut trial = moved(current, free, &delta);
+        let mut halvings = 0;
+        while trial.is_none() && halvings < 4 {
+            for d in &mut delta {
+                *d *= 0.5;
+            }
+            trial = moved(current, free, &delta);
+            halvings += 1;
+        }
+        let Some(trial) = trial else {
+            lambda *= 10.0;
+            continue;
+        };
+        let ev = run.evaluate(&trial, iteration, Some(base))?;
+        let (before, after) = paired_chi2(base, &ev);
+        if after < before * (1.0 - options.min_gain) {
+            return Ok(Some((trial, ev)));
+        }
+        lambda *= 10.0;
+    }
+    Ok(None)
+}
+
 /// The refinement loop around an evaluation of a geometry (module docs).
 ///
 /// `evaluate` returns the residual vector for a candidate zoning; it is called once for the
 /// start, once per parameter per iteration for the Jacobian and up to three times per iteration
 /// for the trial steps. `on_progress` is called after every evaluation.
 ///
+/// `evaluate` also gets the base evaluation the candidate is a trial of: `None` for the first
+/// evaluation (the start), the current base for every Jacobian column and every damped trial of
+/// an iteration. When a trial is accepted it becomes the base, so the trials of the next
+/// iteration get ITS evaluation (and with it its fit's solution, [`Evaluation::starts`]).
+///
 /// # Errors
 ///
-/// [`RefineError`]: bad settings or zoning, no free parameter, cancellation, or a failure of
-/// `evaluate`.
+/// [`RefineError`]: bad settings or zoning, no free parameter, cancellation, an evaluation that
+/// holds a different number of validity flags than residuals or whose layout differs from the
+/// start's, or a failure of `evaluate`.
 pub fn refine_with(
     zoned: &ZonedAbsorption,
     locks: &ZoneLocks,
     options: &RefineOptions,
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(RefineProgress),
-    evaluate: &mut dyn FnMut(&ZonedAbsorption) -> Result<Evaluation, RefineError>,
+    evaluate: &mut dyn FnMut(
+        &ZonedAbsorption,
+        Option<&Evaluation>,
+    ) -> Result<Evaluation, RefineError>,
 ) -> Result<RefineResult, RefineError> {
     options.validate()?;
     zoned.validate().map_err(RefineError::BadZoning)?;
@@ -314,19 +517,18 @@ pub fn refine_with(
     if free.is_empty() {
         return Err(RefineError::NoFreeParameters);
     }
-    let p = free.len();
     let start_values: Vec<f64> = free
         .iter()
         .filter_map(|&(zone, parameter)| read(zoned, zone, parameter))
         .collect();
-    let mut evaluations = 0_usize;
+    let mut run = Run {
+        evaluate,
+        on_progress,
+        evaluations: 0,
+        warm_fits: 0,
+    };
     let mut current = zoned.clone();
-    let mut base = evaluate(&current)?;
-    evaluations += 1;
-    on_progress(RefineProgress {
-        iteration: 0,
-        evaluations,
-    });
+    let mut base = run.evaluate(&current, 0, None)?;
     let chi2_before = chi2(&base);
     let mut accepted_steps = 0_usize;
 
@@ -334,97 +536,15 @@ pub fn refine_with(
         if cancel.load(Ordering::Relaxed) {
             return Err(RefineError::Cancelled);
         }
-        let n = base.residuals.len();
-        let mut jac = vec![0.0; n * p];
-        for j in 0..p {
-            let mut forward_step = vec![0.0; p];
-            forward_step[j] = options.step_mm;
-            let (trial, sign) = if let Some(t) = moved(&current, &free, &forward_step) {
-                (t, 1.0)
-            } else {
-                let mut backward = vec![0.0; p];
-                backward[j] = -options.step_mm;
-                match moved(&current, &free, &backward) {
-                    Some(t) => (t, -1.0),
-                    None => continue,
-                }
-            };
-            let ev = evaluate(&trial)?;
-            evaluations += 1;
-            on_progress(RefineProgress {
-                iteration,
-                evaluations,
-            });
-            check_layout(&base, &ev)?;
-            for i in 0..n {
-                if base.valid[i] && ev.valid[i] {
-                    jac[i * p + j] =
-                        (ev.residuals[i] - base.residuals[i]) / (sign * options.step_mm);
-                }
-            }
-        }
-        let mut jtj = vec![0.0; p * p];
-        let mut jtr = vec![0.0; p];
-        for i in 0..n {
-            if !base.valid[i] {
-                continue;
-            }
-            let row = &jac[i * p..(i + 1) * p];
-            for a in 0..p {
-                jtr[a] += row[a] * base.residuals[i];
-                for b in 0..p {
-                    jtj[a * p + b] += row[a] * row[b];
-                }
-            }
-        }
-        let mut accepted = false;
-        let mut lambda = options.damping;
-        for _attempt in 0..3 {
-            let mut m = jtj.clone();
-            for a in 0..p {
-                m[a * p + a] += lambda * jtj[a * p + a].max(1e-12);
-            }
-            let mut delta: Vec<f64> = jtr.iter().map(|v| -v).collect();
-            if !super::geometry::solve_linear(p, &mut m, &mut delta) {
-                lambda *= 10.0;
-                continue;
-            }
-            for d in &mut delta {
-                *d = d.clamp(-options.max_move_mm, options.max_move_mm);
-            }
-            // Halve the step until the zoning stays valid.
-            let mut trial = moved(&current, &free, &delta);
-            let mut halvings = 0;
-            while trial.is_none() && halvings < 4 {
-                for d in &mut delta {
-                    *d *= 0.5;
-                }
-                trial = moved(&current, &free, &delta);
-                halvings += 1;
-            }
-            let Some(trial) = trial else {
-                lambda *= 10.0;
-                continue;
-            };
-            let ev = evaluate(&trial)?;
-            evaluations += 1;
-            on_progress(RefineProgress {
-                iteration,
-                evaluations,
-            });
-            check_layout(&base, &ev)?;
-            let (before, after) = paired_chi2(&base, &ev);
-            if after < before * (1.0 - options.min_gain) {
-                current = trial;
-                base = ev;
-                accepted = true;
-                break;
-            }
-            lambda *= 10.0;
-        }
-        if !accepted {
+        let normal = normal_equations(&mut run, &current, &free, &base, options, iteration)?;
+        let Some((trial, evaluation)) = damped_step(
+            &mut run, &current, &free, &base, &normal, options, iteration,
+        )?
+        else {
             break;
-        }
+        };
+        current = trial;
+        base = evaluation;
         accepted_steps += 1;
     }
 
@@ -443,11 +563,27 @@ pub fn refine_with(
         zoned: current,
         fit: base.fit.take(),
         iterations: accepted_steps,
-        evaluations,
+        evaluations: run.evaluations,
+        warm_fits: run.warm_fits,
         moves,
         chi2_before,
         chi2_after,
+        detached_zones: Vec::new(),
     })
+}
+
+/// The zones (1..) of `zoned` whose boundary does not meet the surface of `mesh`.
+pub(super) fn detached_zones(
+    zoned: &ZonedAbsorption,
+    mesh: &crate::rough_plan::shape::RoughMesh,
+) -> Vec<usize> {
+    let met: BTreeSet<usize> = surface_traces(zoned, mesh, &OverlayOptions::default())
+        .iter()
+        .map(|trace| trace.zone)
+        .collect();
+    (1..=zoned.zones.len())
+        .filter(|zone| !met.contains(zone))
+        .collect()
 }
 
 /// Refines the zone boundaries against the photos with the real forward tracer and solver.
@@ -455,11 +591,21 @@ pub fn refine_with(
 /// `inputs.forward.zones` is ignored (each candidate geometry is traced). The fit settings of
 /// `inputs.config` are used with the cross-validation, the roughness search and the alignment
 /// refinement switched off (they are not part of the inner loop); pass an
-/// `inputs.forward.cache_dir` to reuse traces of geometries that were seen before.
+/// `inputs.forward.cache_dir` to reuse traces of geometries that were seen before. The zones
+/// whose boundary has left the mesh are listed in [`RefineResult::detached_zones`].
+///
+/// Every trial geometry is fitted from the solution of the fit of its base (the evaluation the
+/// loop of [`refine_with`] hands the closure: the current geometry, which is the accepted trial
+/// after an accepted step); the first evaluation, which has no base, is fitted cold. A warm fit
+/// is taken as it is, converged or not: the loop compares the residuals of neighboring
+/// geometries, and a cold multi-start per evaluation is the cost this removes. Measured at 32
+/// pixels (`tests_timing_refine`): the inner fit is 99.9 % of an evaluation, about 34 s; a warm
+/// fit takes 10.5 s against 45.8 s cold and gives the same color within 0.09 CIEDE2000.
 ///
 /// # Errors
 ///
-/// [`RefineError`] as [`refine_with`].
+/// [`RefineError`]: bad settings or zoning, no free parameter, cancellation, or a failure of the
+/// trace or the fit.
 pub fn refine_zone_geometry(
     inputs: &FitInputs<'_>,
     zoned: &ZonedAbsorption,
@@ -474,15 +620,35 @@ pub fn refine_zone_geometry(
         alignment: None,
         ..inputs.config.clone()
     };
-    let mut evaluate = |candidate: &ZonedAbsorption| -> Result<Evaluation, RefineError> {
+    let mut evaluate = |candidate: &ZonedAbsorption,
+                        base: Option<&Evaluation>|
+     -> Result<Evaluation, RefineError> {
         let forward = ForwardInput {
             zones: Some(candidate),
             ..inputs.forward
         };
         let records = trace_rig(&forward, cancel, &mut |_| {})
             .map_err(|e| RefineError::from(FitError::from(e)))?;
-        let fit = fit_records(&records, inputs.observed, &config, cancel, &mut |_| {})?;
-        Ok(Evaluation::from_fit(fit))
+        // The trial's fit starts from the base's solution, taken as it is (`trusted`); the first
+        // evaluation has no base and is fitted cold.
+        let warm = base
+            .and_then(|b| b.starts.as_ref())
+            .map(|starts| FitStarts {
+                trusted: true,
+                ..starts.clone()
+            });
+        let (fit, starts) = fit_records_with(
+            &records,
+            inputs.observed,
+            &config,
+            cancel,
+            &mut |_| {},
+            false,
+            warm.as_ref(),
+        )?;
+        Ok(Evaluation::from_fit(fit).with_starts(starts))
     };
-    refine_with(zoned, locks, options, cancel, on_progress, &mut evaluate)
+    let mut result = refine_with(zoned, locks, options, cancel, on_progress, &mut evaluate)?;
+    result.detached_zones = detached_zones(&result.zoned, inputs.forward.mesh);
+    Ok(result)
 }

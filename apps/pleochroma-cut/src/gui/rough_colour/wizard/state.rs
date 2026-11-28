@@ -22,7 +22,7 @@ use pleochroma_cut_core::rough_plan::{
         },
     },
     locate::{RigProfile, ViewPolyline},
-    photometry::{PixelMask, ResampledImage},
+    photometry::{CameraColour, PixelMask, ResampledImage},
 };
 use std::{
     collections::BTreeSet,
@@ -475,6 +475,16 @@ impl State {
         Some([sum[0] / n, sum[1] / n, sum[2] / n])
     }
 
+    /// The camera's own colour data of the first prepared view that has some (a RAW stone
+    /// photo), for the camera calibration.
+    #[must_use]
+    pub fn raw_camera_colour(&self) -> Option<CameraColour> {
+        self.prepared
+            .iter()
+            .flatten()
+            .find_map(|view| view.camera_colour.clone())
+    }
+
     /// The setup for a fit, from the prepared views and the choices.
     ///
     /// # Errors
@@ -518,6 +528,11 @@ impl State {
                 "Prepare at least two views first.".to_owned()
             });
         }
+        let c_axis = self
+            .context
+            .as_ref()
+            .and_then(|context| context.axis)
+            .map(|axis| axis.direction);
         Ok(FitSetup {
             data: (*data).clone(),
             views,
@@ -529,6 +544,7 @@ impl State {
             cache_dir,
             host_id,
             planned_mm,
+            c_axis,
         })
     }
 

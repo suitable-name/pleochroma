@@ -13,7 +13,7 @@ use crate::{
     gui::render_jobs::{
         capture_video::{VideoFacts, video_summary},
         controller::{is_running, job_changed, unix_now},
-        convert,
+        convert::{self, vault_state},
     },
     settings::SettingsPersister,
 };
@@ -244,7 +244,10 @@ pub(super) fn write_edit(
     requeue: Requeue,
     running: bool,
 ) -> SaveOutcome {
-    if meta.state != seeded.state || i64::from(meta.frames_done) != seeded.frames_done {
+    if meta.state != seeded.state
+        || meta.frames_done != seeded.frames_done
+        || meta.revision != seeded.revision
+    {
         return SaveOutcome::RowChanged;
     }
     let Some(state) = JobState::parse(&meta.state) else {
@@ -278,13 +281,13 @@ pub(super) fn write_edit(
         label: new.label.clone(),
         summary: summary_for(&new),
         output_path: new.output.clone(),
-        frames_total: i64::from(new.frames_total()),
-        snapshot_version: i64::from(new.format),
+        frames_total: new.frames_total(),
+        snapshot_version: new.format,
         snapshot: text,
-        new_state: plan.new_state.map(|state| state.as_str().to_string()),
+        new_state: plan.new_state.map(vault_state),
         reset_progress: plan.reset_progress,
     };
-    match db.update_render_job(meta.job_id, seeded, &updated) {
+    match db.update_render_job_at(meta.job_id, seeded, &updated, unix_now()) {
         Ok(true) => {
             // The zones now live in the job file itself.
             let dropped = crate::gui::rough_colour::store::delete_job_zoning(db, meta.job_id);

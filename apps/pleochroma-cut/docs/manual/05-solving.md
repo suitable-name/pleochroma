@@ -64,7 +64,7 @@ This setting is remembered across sessions.
 
 ## Reading the Status Strip After Solve
 
-One **status strip** runs the width of the Edit tab: always a single colored
+One **status strip** runs the width of the Design place: always a single colored
 dot plus one line, and a **Details** link at the right that opens every current
 message in full. The solver's own state always leads there — see "The
 Status Strip's Priority Order" below — so a running or failed solve can
@@ -101,7 +101,7 @@ happened to be flagged:
 5. **Closed solid**, once the design genuinely solves and nothing above
    applies.
 6. Deep Solve's own in-progress or verdict message (Chapter 8).
-7. The catalogue material-suggestion banner (Chapter 6), last of all.
+7. The catalog material-suggestion banner (Chapter 6), last of all.
 
 Click **Details** at the right of the strip to see every one of these — the
 validation message, Deep Solve's status, every manufacturability warning
@@ -152,8 +152,8 @@ always run:
 
 | Check | Fires when | Exact message |
 |---|---|---|
-| Vanishing facet | A later tier's cut removes this facet's plane from the solid entirely — it contributed nothing to the final shape. | `tier N (name): X/Y facet(s) cut away entirely by a later tier` |
-| Undersized facet | The surviving facet's area is below about 1% of the stone's width (linear). | `tier N (name): facet spans only X.XX% of the stone's width, below the Y.YY% minimum` |
+| Vanishing facet | The facet's plane never reaches the solid's surface: usually a later tier's cut removed it entirely, so it contributed nothing to the final shape. | `tier N (name): X/Y facet(s) do not reach the stone's surface` |
+| Undersized facet | The surviving facet is smaller than a square about 1% of the stone's width across. The figure is the side of the square that has the facet's area. | `tier N (name): facet is only the size of a square X.XX% of the stone's width across, below the Y.YY% minimum` |
 | Index off the gear | The tier's authored index does not land on a real gear tooth. | `tier N (name): index X does not land on a gear tooth; nearest achievable is Y (+Z.ZZZZ deg azimuth error)` |
 | Meets a later tier | A **Named Facet(s)** reference points at a tier that is not cut until later in the schedule (or at itself). | `tier N (name): meets tier M (target name), which is not cut until later in the schedule` |
 | Meet name not export-safe | A **Named Facet(s)** target's own name contains characters (spaces, commas, semicolons, leading/trailing punctuation) that would not survive a plain `.asc` export/re-import round trip. | `tier N (name): meet target name(s) "..." would not survive a plain .asc export/re-import -- rename without spaces, commas or semicolons, and without leading/trailing punctuation` |
@@ -189,7 +189,7 @@ cut it away (Ctrl+Z does the same), and a cross that dismisses it. It also
 goes away on the next edit and while the "Not Solved" banner shows. It
 appears once at the end of a handle drag, not on every step of the drag, and
 a design you have just opened or switched to starts with no notice. The
-manufacturability warning "cut away entirely by a later tier" (above)
+manufacturability warning "do not reach the stone's surface" (above)
 describes the same facets after the fact; the notice tells you at the moment
 it happens.
 
@@ -230,7 +230,7 @@ only where a safe tool exists:
 | Reason | Fix | What it does |
 |---|---|---|
 | An index position sits between gear teeth. | **Snap to teeth** | Rounds each such position to the nearest tooth (positions that become the same tooth merge). |
-| Facets of a tier are cut away entirely by later tiers. | **Remove** | After a confirmation: removes only the cut-away facets from the tier, or the whole tier when all of them are gone. It first checks that the finished stone is unchanged. |
+| Facets of a tier do not reach the stone's surface. | **Remove** | After a confirmation: removes only those facets from the tier, or the whole tier when all of them are gone. It first checks that the finished stone is unchanged. |
 | A tier meets a tier that is cut later. | **Move later** | Moves the tier to just after the last tier it meets, so the schedule is cut in a workable order. |
 | A pavilion facet is below the critical angle (windowing). | **Steepen** | Turns the facet about its girdle corners to the critical angle plus 2 degrees, so the girdle outline stays where it is. It is checked with the same gate Retarget uses and refused when the result would not be a valid stone. |
 | The crown has no table. | **Add a table** | Adds a flat top at 0 degrees, using the quick-add height when that keeps every crown facet, otherwise the nearest height that does. |
@@ -424,7 +424,7 @@ Bril. 21.0 % +1.8   Wind. 58.0 % -3.0   Ext. 19.0 % +0.3   Fire 4.1 +0.2   Yield
   now. Before any Baseline exists the label reads "No Baseline yet". The Baseline
   lives only in this session (Chapter 14).
 - **The figures** are Brilliance, Windowing, Extinction, Fire, Scintillation, Contrast, Yield
-  and the number of manufacturability warnings. **Contrast** (0 to 100) is Pleochroma's
+  and Problem Facets, the number of facets that vanish or come out very small. **Contrast** (0 to 100) is Pleochroma's
   own measure of how finely the viewer's shadow is broken up across the face; a higher
   one counts as better. Chapter 2 ("How the Face-Up Figures Are Measured") defines it, and
   the zone shares behind it. The strip shows Contrast but not the zone shares. They are measured **face-up** (looking
@@ -433,14 +433,16 @@ Bril. 21.0 % +1.8   Wind. 58.0 % -3.0   Ext. 19.0 % +0.3   Fire 4.1 +0.2   Yield
   whatever lighting the viewport shows. Hover a figure for the Baseline and current
   values.
 - **The colors.** A change is **green** when it is better by more than the figure's
-  noise threshold, **red** when it is worse by more than that, and **grey** when it is
+  noise threshold, **red** when it is worse by more than that, and **gray** when it is
   within the threshold, which the hover note calls "within the noise threshold, about
   the same". The thresholds are the ones listed in Chapter 14: 2 points for
   Brilliance, Windowing and Extinction, 3 for Scintillation, 4 for Contrast, 5 % (at least half an
-  index point) for Fire. **Most small nudges therefore show grey; that is intended**,
+  index point) for Fire. **Most small nudges therefore show gray; that is intended**,
   because a figure that moves less than the measurement itself can resolve is not a
-  real change. A manufacturability warning that appears or disappears is always
-  reported.
+  real change. A problem facet that appears or disappears is always reported. The status
+  strip's "manufacturability warnings" count is a different number: it counts every
+  finding of the manufacturability check, and adds the number of problem facets in
+  brackets once the design is solved.
 - **Out of Date.** The figures use the masts the last Solve produced. If the design
   is not solved (auto-solve is off, or the design is over its budget), the strip dims
   its figures and shows **Out of Date: Press Solve** until the next Solve.
@@ -454,8 +456,8 @@ Bril. 21.0 % +1.8   Wind. 58.0 % -3.0   Ext. 19.0 % +0.3   Fire 4.1 +0.2   Yield
   Baseline (Chapter 14). **Keep as Trial** puts the design into the Trials list
   (Chapter 18).
 
-**This is not the number in the Live Render corner.** The figures in the Live Render
-view's metrics readout describe *this view under this light*: they follow the camera
+**This is not the number on the picture's figures card.** The figures on the card at
+the left of the picture describe *this view under this light*: they follow the camera
 pose and the lighting you chose, and they change when you turn the stone or change
 the light. The strip describes the *stone itself*, face-up under a fixed lighting,
 so that two designs can be compared fairly. Expect the two Brilliance numbers to

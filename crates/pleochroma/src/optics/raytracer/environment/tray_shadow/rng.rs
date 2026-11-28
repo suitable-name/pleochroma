@@ -3,7 +3,8 @@
 const MAP_SEED: u64 = 0x8e72_5b19_6a4d_c3f1;
 const STRIDE: u64 = 0x9e37_79b9_7f4a_7c15;
 
-/// Independent deterministic stream for one texel or photon chunk.
+/// Deterministic stream for one texel or photon chunk. The streams of different indices are
+/// independent; texel `i` and chunk `i` are the same stream.
 pub(super) struct SplitMix64(u64);
 
 impl SplitMix64 {
@@ -11,7 +12,8 @@ impl SplitMix64 {
     pub(super) const fn for_chunk(index: u64) -> Self {
         Self(MAP_SEED ^ index.wrapping_mul(STRIDE))
     }
-    /// Seeds a gather stream by the texel's row-major index.
+    /// Seeds a gather stream by the texel's row-major index (the same seed as the chunk of that
+    /// index).
     pub(super) const fn for_texel(index: u64) -> Self {
         Self::for_chunk(index)
     }

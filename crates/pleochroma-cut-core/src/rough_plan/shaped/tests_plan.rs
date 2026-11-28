@@ -5,10 +5,11 @@ use super::{
     clip::{BuildClipParams, CLASS_INTERIOR, ClippedTable, build_clipped_table},
     ctx::ShapedCtx,
     dp::{ShapedAltParams, alternative_table, plan_shaped_alternatives, plan_shaped_for_order},
-    grid::{ShapedGrid, choose_shaped_grid, choose_shaped_grid_at},
+    grid::{ShapedGrid, choose_shaped_grid_at},
     tests::{
         all_ranges, assert_carats, assert_pose_right_handed, assert_stone_inside, piece_total,
     },
+    tests_common::TEST_PIECE_CAP,
     tests_dp::grid_with_cells,
     tree::{StoneFitter, layout_from_tree_shaped},
     uniform::shaped_uniform_layouts,
@@ -19,8 +20,8 @@ use crate::{
         PlanSettings, RoughBase, RoughBlock, RoughCut, RoughLayout, RoughModel, SingleFit,
         StonePose, layout_from_single_fit, pareto_front,
         piece::{ASSIGNMENTS, Norm, stone_value},
-        plan, plan_rough,
-        rank::{best_layout, most_used_design},
+        plan, plan_rough, plan_with_piece_cap,
+        rank::{best_layout_valued, most_used_design},
         tests::{Lcg, box_design, random_designs, settings_with},
         tree::{Bar, Leaf, Slab, Tree, assignment_axes, orient_of_pose},
         uniform::UNIFORM_MAX_STONES,
@@ -28,7 +29,8 @@ use crate::{
     yield_metrics::carat_weight,
 };
 
-/// The clipped table of `ctx`'s model over `grid` for `front`.
+/// The clipped table of `ctx`'s model over `grid` for `front`, with the model's mesh when it
+/// has one.
 pub(super) fn clipped_for(
     ctx: &ShapedCtx,
     grid: &ShapedGrid,
@@ -42,7 +44,7 @@ pub(super) fn clipped_for(
         grid,
         front,
         non_box_planes: &ctx.non_box,
-        mesh: None,
+        mesh: ctx.mesh.as_deref(),
         size_table: &size_table,
         settings,
         slice: 0..grid.cells[0],
@@ -148,12 +150,12 @@ fn alternative_rounds_are_scored_with_their_own_pool() {
                 .expect("order dp"),
         );
     }
-    let best = best_layout(&mixed).expect("a layout").clone();
+    let best = best_layout_valued(&mixed, &[]).expect("a layout").clone();
     let dropped = most_used_design(&best).expect("a stone");
 
     let params = ShapedAltParams {
         grid: &grid,
-        table: &table,
+        classes: &table.classes,
         ctx: &ctx,
         all_designs: &designs,
         best: &best,
@@ -304,7 +306,6 @@ fn shaped_uniform_layouts_keep_the_extent_and_match_stones_to_pieces() {
 }
 
 #[test]
-#[ignore = "slow rough-planner test (over 60 s); run with --ignored"]
 fn shaped_plans_keep_stones_and_pieces_in_step_and_poses_right_handed() {
     let designs = random_designs(&mut Lcg(11), 5);
     let cases = [
@@ -343,7 +344,9 @@ fn shaped_plans_keep_stones_and_pieces_in_step_and_poses_right_handed() {
             designs: &designs,
             hulls: &hulls,
         };
-        let results = plan(&input, &mut |_| true).expect("plan");
+        // Stones in step with pieces, poses and ordering do not depend on the resolution: a
+        // small table plans a cut block and a cylinder in a fraction of the default's time.
+        let results = plan_with_piece_cap(&input, TEST_PIECE_CAP, &mut |_| true).expect("plan");
         assert_ne!(results.len(), 0);
         assert!(results.len() <= 10);
         let region = model
@@ -392,7 +395,7 @@ fn the_grid_and_the_pieces_follow_the_bounding_box_of_the_cut_solid() {
     assert!((grid.usable_mm[0] - 18.0).abs() < 1e-9);
     // Sized on the solid, the grid resolves the remaining 18 mm more finely
     // than a grid over the 30 mm base box does.
-    let base = choose_shaped_grid([30.0, 10.0, 10.0], &settings);
+    let base = choose_shaped_grid_at([0.0; 3], [30.0, 10.0, 10.0], &settings);
     assert!(grid.unit[0] < base.unit[0]);
 
     let designs = random_designs(&mut Lcg(8), 4);
@@ -403,7 +406,8 @@ fn the_grid_and_the_pieces_follow_the_bounding_box_of_the_cut_solid() {
         designs: &designs,
         hulls: &hulls,
     };
-    let results = plan(&input, &mut |_| true).expect("plan");
+    // The pieces' positions do not depend on the resolution: a small table plans it quickly.
+    let results = plan_with_piece_cap(&input, TEST_PIECE_CAP, &mut |_| true).expect("plan");
     assert_ne!(results.len(), 0);
     for layout in &results {
         assert_eq!(layout.stones.len(), piece_total(layout));
@@ -750,7 +754,7 @@ fn the_pose_maps_the_design_box_onto_the_stone_size_for_every_assignment() {
             );
             assert!(
                 (hi[k].midpoint(lo[k]) - stone.pose.center_mm[k]).abs() < 1e-9,
-                "assignment {orient}, axis {k}: posed box is off its centre"
+                "assignment {orient}, axis {k}: posed box is off its center"
             );
         }
         sizes.push(stone.stone_size_mm);

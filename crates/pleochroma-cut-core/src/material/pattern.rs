@@ -36,6 +36,8 @@ mod typical;
 mod variant;
 
 #[cfg(test)]
+mod test_support;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod typical_tests;
@@ -43,7 +45,10 @@ mod typical_tests;
 mod variant_tests;
 
 pub use apply::apply_color_pattern;
-pub use codec::{MAX_PATTERN_TEXT_BYTES, PatternCodecError, decode_pattern, encode_pattern};
+pub use codec::{
+    MAX_PATTERN_TEXT_BYTES, PatternCodecError, PatternInvalid, decode_pattern, encode_pattern,
+};
+pub(crate) use convert::usable_row;
 pub use convert::{
     EXACT_COLOR_KEY, EXACT_COLOR_LABEL, bands_from_rows, pattern_holds_tensor, rows_carry_bands,
     rows_carry_tensor, rows_from_bands,
@@ -616,7 +621,8 @@ impl ColorPattern {
     }
 
     /// The same pattern with every length (zone geometry and softness) multiplied by `factor`
-    /// and the "relative to stone" flag set to `relative`. Colors and the axis are unchanged.
+    /// and the "relative to stone" flag set to `relative`, including the translation of an
+    /// imported [`PatternAxis::Frame`]. Colors and the axis rotation are unchanged.
     fn rescaled(&self, factor: f64, relative: bool) -> Self {
         let clear = ZoneAbsorption::per_mm(AbsorptionTensor::isotropic(Vec::new()));
         let mut probe = ZonedAbsorption::new(clear.clone());
@@ -636,6 +642,12 @@ impl ColorPattern {
         out.relative_to_stone = relative;
         for (zone, scaled_zone) in out.zones.iter_mut().zip(scaled.zones) {
             zone.shape = scaled_zone.shape;
+        }
+        // An imported frame's translation is a length like the zone geometry; its rotation is not.
+        if let PatternAxis::Frame { translation, .. } = &mut out.axis {
+            for component in translation {
+                *component *= factor;
+            }
         }
         out
     }

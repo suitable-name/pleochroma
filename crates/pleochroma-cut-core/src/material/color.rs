@@ -3,19 +3,23 @@
 //! [`ColorMode`] is the one typed payload every store keeps for a custom material's color
 //! (spec 5/6): the vault row's `color_recipe_json` and the native file's
 //! [`pleochroma_formats::native::ColorRecipeDto::recipe_json`] both hold its JSON
-//! ([`ColorMode::to_json`]), so switching modes never loses the inactive payload.
+//! ([`ColorMode::try_to_json`]), so switching modes keeps the inactive payload. The one exception
+//! is a fantasy color that was never chosen and is still all zero: switching to Fantasy seeds it
+//! from the recipe ([`ColorMode::switch_to_fantasy`]). A zero triple that was chosen on purpose
+//! (a colorless fantasy color, [`ColorMode::fantasy_chosen`]) is kept.
 
 use serde::{Deserialize, Serialize};
 
 use pleochroma::{
     color::body_color::{Illuminant, body_colors},
     optics::{
-        absorption::{AbsorptionTensor, legacy_rgb_bands},
+        absorption::{AbsorptionBand, AbsorptionTensor, legacy_rgb_bands},
         chromophore::{
-            Cancelled, ChromophoreCatalogue, ColorRecipe, SolveRequest, SolveResult,
-            resolve_fluorescence, solve_fantasy_lab, solve_physics_with,
+            Cancelled, ChromophoreCatalogue, ColorRecipe, FermiInput, ResolvedBands, SolveRequest,
+            SolveResult, resolve_fluorescence, solve_fantasy_lab, solve_physics_with,
         },
         fluorescence::Fluorescence,
+        materials::variants::MAX_VARIANT_BANDS,
     },
 };
 use std::sync::atomic::AtomicBool;
@@ -41,6 +45,11 @@ pub struct ColorMode {
     pub active: ActiveColor,
     /// Legacy fantasy [R, G, B] absorption triple.
     pub fantasy_rgb: [f32; 3],
+    /// Whether `fantasy_rgb` was chosen, so an all-zero triple means "colorless" and not "never
+    /// set". Stored only when true; a payload without it reads as not chosen.
+    // `Not::not` of the reference is true for a flag that is false, which skips it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fantasy_chosen: bool,
     /// Last authored or solved physical color recipe (kept while fantasy is active).
     pub last_recipe: Option<ColorRecipe>,
 }
@@ -50,6 +59,7 @@ impl Default for ColorMode {
         Self {
             active: ActiveColor::Fantasy,
             fantasy_rgb: [0.0, 0.0, 0.0],
+            fantasy_chosen: false,
             last_recipe: None,
         }
     }
@@ -68,11 +78,7 @@ pub fn swatch_path_units(stone_width_mm: f32) -> f64 {
     // The constant is cancelled here, in f64, so 7 mm and unset give exactly
     // FANTASY_PATH_UNITS. The test `swatch_path_equals_face_up_path_times_render_scale` pins
     // this to the render's scale.
-    let width_mm = pleochroma::render_setup::effective_stone_width_mm(if stone_width_mm.is_nan() {
-        0.0
-    } else {
-        stone_width_mm
-    });
+    let width_mm = pleochroma::render_setup::effective_stone_width_mm(stone_width_mm);
     FANTASY_PATH_UNITS * f64::from(width_mm)
         / f64::from(pleochroma::render_setup::PHYSICS_DEFAULT_STONE_WIDTH_MM)
 }
@@ -96,11 +102,14 @@ pub fn fantasy_lab(rgb: [f32; 3]) -> [f64; 3] {
 #[must_use]
 pub fn nearest_legacy_rgb(target_lab: [f64; 3]) -> [f32; 3] {
     let never = AtomicBool::new(false);
-    solve_fantasy_lab(target_lab, &never)
-        .map_or_else(|Cancelled| [0.0; 3], |solution| solution.peaks)
+    solve_fantasy_lab(target_lab, &never).map_or([0.0; 3], |solution| solution.peaks)
 }
 
 /// Solves `host_id` for `target_lab` (D65) on the calling thread.
+///
+/// `fermi` is the growth chemistry of the recipe being solved (a host with a Fermi model); the
+/// solver then settles the amounts and the Fermi level together. `None` keeps the fixed valence
+/// split.
 ///
 /// Returns `None` (never a truncated result) when `cancel` is set.
 #[must_use]
@@ -111,9 +120,11 @@ pub fn solve_cancellable(
     reference_path_mm: f32,
     locked: &[(String, f64)],
     cancel: &AtomicBool,
+    fermi: Option<FermiInput>,
 ) -> Option<SolveResult> {
     let request = SolveRequest {
         locked,
+        fermi,
         ..SolveRequest::new(host_id, target_lab, reference_path_mm)
     };
     solve_physics_with(catalogue, &request, cancel).ok()
@@ -137,15 +148,54 @@ pub fn solve_blocking(
         .unwrap_or_else(|Cancelled| unreachable!("a flag nobody sets cannot cancel"))
 }
 
+/// The bands of `bands` the tracer can use: every number finite, a centre and a width above
+/// zero and a peak of zero or more (the rule of a variant's rows), and at most
+/// [`MAX_VARIANT_BANDS`] of them (the GPU limit). A stored recipe holds budgeted bands that
+/// pass; a damaged file does not.
+fn usable_bands(bands: &[AbsorptionBand]) -> Vec<AbsorptionBand> {
+    bands
+        .iter()
+        .filter(|band| {
+            [band.center_nm, band.width_nm, band.peak]
+                .iter()
+                .all(|v| v.is_finite())
+                && band.center_nm > 0.0
+                && band.width_nm > 0.0
+                && band.peak >= 0.0
+        })
+        .take(MAX_VARIANT_BANDS)
+        .copied()
+        .collect()
+}
+
+/// The tensor of a recipe's stored `resolved_bands`, without the bands [`usable_bands`] refuses.
+fn recipe_tensor(bands: &ResolvedBands) -> AbsorptionTensor {
+    let o_ray = usable_bands(&bands.o_ray);
+    let e_ray = usable_bands(&bands.e_ray);
+    match &bands.beta_ray {
+        Some(beta) => AbsorptionTensor::biaxial(o_ray, usable_bands(beta), e_ray),
+        None if bands.is_pleochroic => AbsorptionTensor::uniaxial(o_ray, e_ray),
+        None => AbsorptionTensor::isotropic(o_ray),
+    }
+}
+
 impl ColorMode {
-    /// Creates a fantasy color mode from an RGB triple.
+    /// Creates a fantasy color mode from an RGB triple (a chosen color, also when all zero).
     #[must_use]
     pub const fn fantasy(rgb: [f32; 3]) -> Self {
         Self {
             active: ActiveColor::Fantasy,
             fantasy_rgb: rgb,
+            fantasy_chosen: true,
             last_recipe: None,
         }
+    }
+
+    /// Sets the fantasy triple as a chosen color: an all-zero `rgb` stays colorless when the
+    /// mode switches to Fantasy.
+    pub const fn set_fantasy_rgb(&mut self, rgb: [f32; 3]) {
+        self.fantasy_rgb = rgb;
+        self.fantasy_chosen = true;
     }
 
     /// Creates a physics color mode from a recipe and a fallback legacy RGB triple.
@@ -154,6 +204,7 @@ impl ColorMode {
         Self {
             active: ActiveColor::Physics,
             fantasy_rgb: fallback_rgb,
+            fantasy_chosen: false,
             last_recipe: Some(recipe),
         }
     }
@@ -175,7 +226,7 @@ impl ColorMode {
     #[must_use]
     pub fn recipe_lab(&self) -> Option<[f64; 3]> {
         let recipe = self.last_recipe.as_ref()?;
-        let tensor = recipe.resolved_bands.to_tensor();
+        let tensor = recipe_tensor(&recipe.resolved_bands);
         Some(
             body_colors(
                 &tensor,
@@ -201,37 +252,20 @@ impl ColorMode {
 
     /// Switches mode to Fantasy without discarding the physics recipe.
     ///
-    /// A fantasy payload still at its all-zero default is seeded from the physics color
-    /// through the legacy solver (spec 5). Any other fantasy color is kept. The recipe is
-    /// always kept.
+    /// A fantasy payload that was never chosen and is still all zero is seeded from the physics
+    /// color through the legacy solver (spec 5). Any other fantasy color, a chosen all-zero one
+    /// included, is kept. The recipe is always kept.
     #[expect(
         clippy::float_cmp,
         reason = "exact comparison with the all-zero default marks a never-set fantasy color"
     )]
     pub fn switch_to_fantasy(&mut self) {
         self.active = ActiveColor::Fantasy;
-        if self.fantasy_rgb == [0.0; 3]
+        if !self.fantasy_chosen
+            && self.fantasy_rgb == [0.0; 3]
             && let Some(lab) = self.recipe_lab()
         {
             self.fantasy_rgb = nearest_legacy_rgb(lab);
-        }
-    }
-
-    /// Whether switching to Physics still needs a recipe solved from the fantasy color.
-    #[must_use]
-    pub const fn needs_initial_solve(&self) -> bool {
-        self.last_recipe.is_none()
-    }
-
-    /// Switches mode to Physics without discarding the fantasy RGB triple. With no
-    /// `last_recipe`, the current fantasy color is solved into `host_id` (closest reachable)
-    /// on the calling thread. A caller that must not block checks
-    /// [`Self::needs_initial_solve`] and solves on a worker instead.
-    pub fn switch_to_physics(&mut self, host_id: &str, catalogue: &ChromophoreCatalogue) {
-        self.active = ActiveColor::Physics;
-        if self.last_recipe.is_none() {
-            let res = solve_blocking(catalogue, host_id, self.fantasy_target_lab(), 5.0, &[]);
-            self.last_recipe = Some(res.recipe);
         }
     }
 
@@ -246,7 +280,7 @@ impl ColorMode {
     #[must_use]
     pub fn resolve_tensor(&self) -> AbsorptionTensor {
         match (self.active, self.last_recipe.as_ref()) {
-            (ActiveColor::Physics, Some(recipe)) => recipe.resolved_bands.to_tensor(),
+            (ActiveColor::Physics, Some(recipe)) => recipe_tensor(&recipe.resolved_bands),
             _ => AbsorptionTensor::isotropic(legacy_rgb_bands(self.fantasy_rgb)),
         }
     }
@@ -272,10 +306,11 @@ impl ColorMode {
             .is_some_and(|r| r.data_version < catalogue.data_version)
     }
 
-    /// The JSON kept by the vault row and the native file.
+    /// The JSON kept by the vault row and the native file, or `None` when the payload cannot be
+    /// serialized (an empty text would read back as "no color mode").
     #[must_use]
-    pub fn to_json(&self) -> String {
-        serde_json::to_string(self).unwrap_or_default()
+    pub fn try_to_json(&self) -> Option<String> {
+        serde_json::to_string(self).ok()
     }
 
     /// Parses stored JSON: a [`ColorMode`], or a bare [`ColorRecipe`] (read as active physics).
@@ -356,17 +391,8 @@ impl RecipeHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::material::test_fixtures::ruby;
     use pleochroma::{color::body_color::delta_e_2000, optics::chromophore::resolve};
-
-    fn ruby() -> ColorRecipe {
-        let cat = ChromophoreCatalogue::global();
-        let mut recipe = ColorRecipe::new("corundum", cat.data_version);
-        recipe.set_amount("Cr", 0.3);
-        let (tensor, _) = resolve(&recipe, cat).expect("ruby resolves");
-        recipe.resolved_bands =
-            pleochroma::optics::chromophore::ResolvedBands::from_tensor(&tensor);
-        recipe
-    }
 
     /// The swatch path is the face-up path times the render's scale for the same size: exactly
     /// the 1-unit reference at 7 mm or unset, `width / 7` otherwise.
@@ -396,8 +422,7 @@ mod tests {
         assert_eq!(mode.active, ActiveColor::Fantasy);
         assert_eq!(mode.fantasy_rgb, [0.1, 0.2, 0.3]);
 
-        let cat = ChromophoreCatalogue::global();
-        mode.switch_to_physics("corundum", cat);
+        mode.install_recipe(ruby());
         assert_eq!(mode.active, ActiveColor::Physics);
         assert!(mode.last_recipe.is_some());
         assert_eq!(mode.fantasy_rgb, [0.1, 0.2, 0.3]);
@@ -411,24 +436,12 @@ mod tests {
         );
     }
 
-    /// The first switch to physics solves the *current fantasy color*, not a constant:
-    /// two different fantasy colors must give different recipes.
-    #[test]
-    fn first_switch_to_physics_solves_the_fantasy_color() {
-        let cat = ChromophoreCatalogue::global();
-        let mut red = ColorMode::fantasy([0.2, 2.8, 2.4]);
-        let mut blue = ColorMode::fantasy([2.8, 1.2, 0.1]);
-        red.switch_to_physics("corundum", cat);
-        blue.switch_to_physics("corundum", cat);
-        assert_ne!(red.last_recipe, blue.last_recipe);
-    }
-
     /// Saving while fantasy is active keeps the recipe in the JSON both stores hold.
     #[test]
     fn json_round_trip_keeps_both_payloads_in_fantasy_mode() {
         let mut mode = ColorMode::physics(ruby(), [0.4, 0.9, 1.8]);
         mode.switch_to_fantasy();
-        let back = ColorMode::from_json(&mode.to_json()).expect("parses");
+        let back = ColorMode::from_json(&mode.try_to_json().expect("serialises")).expect("parses");
         assert_eq!(back, mode);
         assert_eq!(back.active, ActiveColor::Fantasy);
         assert!(back.last_recipe.is_some());
@@ -522,5 +535,81 @@ mod tests {
 
         let redone = history.redo(undone).expect("redo available");
         assert_eq!(redone.strength, 100.0); // original current passed into undo
+
+        // The cap itself: of the 60 pushed recipes only the newest 50 can be undone, so 59
+        // pushes back down to the 10th recipe (strength 10).
+        let mut history = RecipeHistory::new();
+        for i in 0..60 {
+            let mut r = ColorRecipe::new("corundum", 1);
+            r.strength = f64::from(i);
+            history.push(r);
+        }
+        let mut count = 0;
+        let mut last = None;
+        let mut current = ColorRecipe::new("corundum", 1);
+        while let Some(previous) = history.undo(current.clone()) {
+            count += 1;
+            current = previous.clone();
+            last = Some(previous);
+        }
+        assert_eq!(count, RecipeHistory::CAPACITY);
+        assert_eq!(last.expect("undone").strength, 10.0);
+    }
+
+    /// A damaged recipe renders only the bands the tracer can use: a width of zero, a negative
+    /// peak and a ninth band are dropped, and the usable ones stay.
+    #[test]
+    fn a_recipe_with_unusable_bands_renders_only_the_usable_ones() {
+        let band = |center_nm, width_nm, peak| AbsorptionBand::new(center_nm, width_nm, peak);
+        let mut recipe = ColorRecipe::new("corundum", 1);
+        let mut bands = vec![
+            band(450.0, 0.0, 0.1),
+            band(500.0, 30.0, -0.1),
+            band(f32::NAN, 30.0, 0.1),
+        ];
+        // Twelve usable bands, more than the limit.
+        bands.extend((0..12_u8).map(|i| band(f32::from(i).mul_add(10.0, 400.0), 30.0, 0.1)));
+        recipe.resolved_bands = ResolvedBands {
+            o_ray: bands,
+            e_ray: Vec::new(),
+            beta_ray: None,
+            is_pleochroic: false,
+        };
+        let tensor = ColorMode::physics(recipe, [0.0; 3]).resolve_tensor();
+        assert_eq!(tensor.o_ray.len(), MAX_VARIANT_BANDS);
+        assert!(
+            tensor
+                .o_ray
+                .iter()
+                .all(|b| b.width_nm > 0.0 && b.peak >= 0.0 && b.center_nm.is_finite())
+        );
+    }
+
+    /// A colorless fantasy color that was chosen stays colorless over a switch; it survives
+    /// the JSON round trip, and a stored payload without the flag reads as not chosen.
+    #[test]
+    fn a_chosen_zero_fantasy_color_is_never_seeded() {
+        let mut mode = ColorMode::physics(ruby(), [0.5, 0.5, 0.5]);
+        mode.set_fantasy_rgb([0.0; 3]);
+        mode.switch_to_fantasy();
+        assert_eq!(mode.fantasy_rgb, [0.0; 3]);
+
+        let json = mode.try_to_json().expect("serialises");
+        let back = ColorMode::from_json(&json).expect("parses");
+        assert!(back.fantasy_chosen);
+        let mut back = back;
+        back.switch_to_fantasy();
+        assert_eq!(back.fantasy_rgb, [0.0; 3]);
+
+        let unset = ColorMode::physics(ruby(), [0.0; 3]);
+        let json = unset.try_to_json().expect("serialises");
+        assert!(
+            !json.contains("fantasy_chosen"),
+            "an unset flag is not stored"
+        );
+        let mut read = ColorMode::from_json(&json).expect("parses");
+        assert!(!read.fantasy_chosen);
+        read.switch_to_fantasy();
+        assert_ne!(read.fantasy_rgb, [0.0; 3]);
     }
 }

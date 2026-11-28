@@ -368,7 +368,7 @@ export component RoughColourWindow inherits Window {
                                     spacing: 6px;
                                     RoughField {
                                         label: "Panel Behind Stone (mm)";
-                                        hint: "How far behind the stone's centre the diffuse backlight panel is.";
+                                        hint: "How far behind the stone's center the diffuse backlight panel is.";
                                         editable: !root.busy;
                                         value <=> root.panel_setback_text;
                                     }
@@ -595,7 +595,7 @@ export component RoughColourWindow inherits Window {
                                 HorizontalLayout {
                                     spacing: 6px;
                                     alignment: start;
-                                    RoughPill { text: "Suggest from the Photos"; hint: "Look for color boundaries in the photos (or in the residual of the last fit). A suggestion is only a starting point; nothing is added until you accept it."; enabled: !root.busy; clicked => { root.suggest_zones(); } }
+                                    RoughPill { text: "Suggest from the Photos"; hint: "Look for color boundaries in what the last fit left unexplained. Run Start Fit first. A suggestion is only a starting point; nothing is added until you accept it."; enabled: !root.busy; clicked => { root.suggest_zones(); } }
                                 }
                                 for sg[i] in root.suggestions: HorizontalLayout {
                                     spacing: 6px;
@@ -708,8 +708,8 @@ export component RoughColourWindow inherits Window {
                             clicked => { root.select_view(i); }
                         }
                         RoughPill { text: "1x"; hint: "Show the whole picture."; active: root.compare_zoom == 1; clicked => { root.compare_zoom = 1; root.compare_zoom_changed(); } }
-                        RoughPill { text: "2x"; hint: "Zoom all three pictures twice. Click the photo to centre."; active: root.compare_zoom == 2; clicked => { root.compare_zoom = 2; root.compare_zoom_changed(); } }
-                        RoughPill { text: "4x"; hint: "Zoom all three pictures four times. Click the photo to centre."; active: root.compare_zoom == 4; clicked => { root.compare_zoom = 4; root.compare_zoom_changed(); } }
+                        RoughPill { text: "2x"; hint: "Zoom all three pictures twice. Click the photo to center."; active: root.compare_zoom == 2; clicked => { root.compare_zoom = 2; root.compare_zoom_changed(); } }
+                        RoughPill { text: "4x"; hint: "Zoom all three pictures four times. Click the photo to center."; active: root.compare_zoom == 4; clicked => { root.compare_zoom = 4; root.compare_zoom_changed(); } }
                     }
 
                     if root.step == 6: ComparePanes {

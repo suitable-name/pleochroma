@@ -366,6 +366,16 @@ fn another_material_adapts_or_keeps_the_angles_never_half_way() {
                     assert_eq!(material, spec.default_material, "{label}");
                     assert!(!angles_moved, "{label}");
                 }
+                AngleAdaptation::SafeAsAuthored { n_from, n_to } => {
+                    assert!((n_from - spec.design_ri).abs() < f64::EPSILON, "{label}");
+                    assert!(
+                        !angles_moved,
+                        "{label}: safe as authored, but an angle changed"
+                    );
+                    // The Shift's rule asks for no part of the change of this design.
+                    let part = crate::retarget::plan::shift_part(design, spec.design_ri, *n_to);
+                    assert!(part <= 0.0, "{label}: part {part}");
+                }
                 AngleAdaptation::Adapted {
                     n_from, headline, ..
                 } => {

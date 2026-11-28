@@ -176,7 +176,9 @@ fn nonfinite_comparison_cannot_look_like_a_zero_difference() {
 #[test]
 fn cached_gate_refusal_retains_its_kind_and_bounded_reason() {
     let error = pleochroma_cut_core::meet_preservation::PreservationViolation::AtSurfaces {
-        detail: "Original junction #3 would separate.".into(),
+        inner: Box::new(
+            pleochroma_cut_core::meet_preservation::PreservationViolation::DetachedJunction(2),
+        ),
         surfaces: vec!["private authored surface name".into()],
     };
     let fresh = ProjectionRefusal::Gate(error);

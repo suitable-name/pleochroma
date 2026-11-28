@@ -26,7 +26,7 @@ use pleochroma_cut_core::{Design, GirdleLevel};
 pub enum GirdleReading {
     /// At the girdle line ([`GirdleLevel`]).
     Line {
-        /// The thinnest line thickness ([`GirdleLevel::thickness_range`]), in design units,
+        /// The thinnest line thickness ([`GirdleLevel::thickness`]), in design units,
         /// never below zero.
         thinnest: f64,
         /// The thickest line thickness, in design units.
@@ -63,7 +63,7 @@ impl GirdleReading {
     #[must_use]
     pub fn from_level(level: Option<&GirdleLevel>, proportions: &StoneProportions) -> Option<Self> {
         if let Some(level) = level.filter(|level| level.width.is_finite() && level.width > 0.0) {
-            let (thinnest, thickest) = level.thickness_range();
+            let (thinnest, thickest) = level.thickness;
             return Some(Self::Line {
                 thinnest: thinnest.max(0.0),
                 thickest: thickest.max(0.0),
@@ -118,7 +118,10 @@ impl GirdleReading {
         if self.is_level() {
             format!("{thinnest:.1}%")
         } else {
-            format!("{thinnest:.1}\u{2013}{thickest:.1}%")
+            format!(
+                "{}%",
+                span_text(&format!("{thinnest:.1}"), &format!("{thickest:.1}"))
+            )
         }
     }
 
@@ -145,13 +148,26 @@ impl GirdleReading {
                 level: false,
                 ..
             } => format!(
-                "{:.3}\u{2013}{:.3}{unit} (not level)",
-                thinnest * scale,
-                thickest * scale
+                "{}{unit} (not level)",
+                span_text(
+                    &format!("{:.3}", thinnest * scale),
+                    &format!("{:.3}", thickest * scale)
+                )
             ),
             Self::Line { thinnest, .. } => format!("{:.3}{unit}", thinnest * scale),
             Self::Band { thickness, .. } => format!("{:.3}{unit}", thickness * scale),
         }
+    }
+}
+
+/// The two ends of an unlevel line as printed, or the one figure when both ends print the same.
+///
+/// The line can be uneven while the band is as thick at every place it is measured.
+fn span_text(thinnest: &str, thickest: &str) -> String {
+    if thinnest == thickest {
+        thinnest.to_owned()
+    } else {
+        format!("{thinnest}\u{2013}{thickest}")
     }
 }
 

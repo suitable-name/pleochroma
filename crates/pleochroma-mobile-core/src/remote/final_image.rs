@@ -10,7 +10,7 @@ use super::{
     DeadlineStream,
     rendering::{
         HdrAsset, Purpose, REQUEST_ID, RunError, Session, check_sample_target, client_error,
-        net_error, open_session, read_payload,
+        net_error, open_session, read_payload, refusal,
     },
 };
 use crate::{
@@ -23,7 +23,7 @@ use pleochroma::{
 };
 use pleochroma_net::{
     client::{self, Accumulator, ApplyOutcome},
-    display::decode_rgba8,
+    display::decode_rgba8_cow,
     messages::{self, Backend, FinalImageRequest, FinalOutput, StreamEvent},
 };
 use pleochroma_web_core::scene::CustomMaterialSpec;
@@ -71,6 +71,7 @@ pub fn run(
         capability,
         scene,
         asset,
+        zoning,
         ..
     } = open_session(
         platform,
@@ -100,7 +101,7 @@ pub fn run(
     };
     let mut accumulator = Accumulator::new(width, height);
     accumulator.begin_request(REQUEST_ID);
-    client::send_final_image_request(&mut stream, &request)
+    client::send_final_image_request_for_peer(&mut stream, &request, zoning)
         .map_err(|error| client_error(&error))?;
     let outcome = receive(
         &mut stream,
@@ -121,7 +122,7 @@ pub fn run(
     if picture.width != width || picture.height != height || picture.samples_done != samples {
         return Err("The finished picture does not match the request.".into());
     }
-    let rgba = decode_rgba8(
+    let rgba = decode_rgba8_cow(
         picture.encoding,
         picture.width,
         picture.height,
@@ -193,7 +194,7 @@ fn receive(
             }
             ApplyOutcome::WorkerError => {
                 if let StreamEvent::Error(error) = event {
-                    return Err(error.message.into());
+                    return Err(refusal(&error));
                 }
             }
             ApplyOutcome::NeedAsset { content_hash } => {

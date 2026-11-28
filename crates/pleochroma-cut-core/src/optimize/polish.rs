@@ -5,7 +5,7 @@
 //! section explains why this stage exists: an axis-aligned move cannot climb a ridge of paired
 //! angles, but a simplex over all free angles can follow it.
 //!
-//! [`super::search::run_search`] wires in the real, [`crate::design::Design`]-backed scoring
+//! `search::stages::run_polish_stage` wires in the real, [`crate::design::Design`]-backed scoring
 //! closure, built from [`super::candidate::build_free_angle_candidate`] and
 //! [`super::candidate::evaluate_in_context`]. This module never imports `Design` or
 //! `GemMaterial`, which keeps [`run_polish`] testable against a plain function.

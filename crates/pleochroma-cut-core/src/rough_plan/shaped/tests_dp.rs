@@ -9,14 +9,13 @@ use super::{
     clip::{
         BuildClipParams, CLASS_EXTERIOR, CLASS_INTERIOR, CLASS_PARTIAL, ClippedTable, PLANE_EPS_MM,
         a_range_entry_range, a_range_jobs, build_clipped_a_range, build_clipped_table,
-        build_clipped_table_jobs, build_clipped_table_lanes, classify_box, grid_poll_events,
-        slice_entry_range,
+        build_clipped_table_jobs, classify_box_into, grid_poll_events, slice_entry_range,
     },
     ctx::ShapedCtx,
     dp::{ShapedAltParams, plan_shaped_alternatives, plan_shaped_for_order, solve_order},
     grid::{ShapedGrid, choose_shaped_grid_at},
-    parallel::balanced_slices,
     tests::corner_cut_model,
+    tests_common::{Brute, two_designs},
     tests_plan::{clipped_for, four_front_designs},
     tree::layout_from_tree_shaped,
     uniform::shaped_uniform_layouts,
@@ -24,8 +23,9 @@ use super::{
 use crate::rough_plan::{
     Axis, CandidateDesign, CutOrder, NEG, PieceTable, PlanProgress, PlanSettings, RoughBase,
     RoughCut, RoughModel, pareto_front,
-    rank::best_layout,
-    tests::{Lcg, box_design, close, random_designs, settings_with},
+    rank::best_layout_valued,
+    tests::{Lcg, close, random_designs, settings_with},
+    tests_brute::at_most,
     tree::Tree,
 };
 
@@ -37,7 +37,11 @@ fn a_box_touching_a_plane_is_interior_and_the_epsilon_decides_beyond_it() {
     assert!((PLANE_EPS_MM - 1e-9).abs() < 1e-20);
     let root2 = 2.0_f64.sqrt();
     let planes = [(DVec3::new(1.0, 1.0, 0.0) / root2, 8.0 / root2)];
-    let classify = |lo: [f64; 3], hi: [f64; 3]| classify_box(lo, hi, &planes);
+    let mut buffer = Vec::new();
+    let mut classify = |lo: [f64; 3], hi: [f64; 3]| {
+        let class = classify_box_into(lo, hi, &planes, &mut buffer);
+        (class, buffer.clone())
+    };
 
     let (class, violated) = classify([0.0; 3], [4.0, 4.0, 1.0]);
     assert_eq!(class, CLASS_INTERIOR);
@@ -67,20 +71,35 @@ fn a_box_touching_a_plane_is_interior_and_the_epsilon_decides_beyond_it() {
 }
 
 /// The table inputs of one model.
-struct ClipFixture {
-    ctx: ShapedCtx,
-    grid: ShapedGrid,
-    front: Vec<CandidateDesign>,
-    size_table: PieceTable,
-    settings: PlanSettings,
+pub(super) struct ClipFixture {
+    pub(super) ctx: ShapedCtx,
+    pub(super) grid: ShapedGrid,
+    pub(super) front: Vec<CandidateDesign>,
+    pub(super) size_table: PieceTable,
+    pub(super) settings: PlanSettings,
 }
 
 impl ClipFixture {
     /// The fixture over a deliberately coarse grid of `cells` (the chosen resolution is far
-    /// too fine for a test that builds the whole clipped table many times).
-    fn new(model: &RoughModel, settings: PlanSettings, seed: u64, cells: [usize; 3]) -> Self {
-        let designs = random_designs(&mut Lcg(seed), 4);
-        let front = pareto_front(&designs);
+    /// too fine for a test that builds the whole clipped table many times), with the Pareto
+    /// front of four designs drawn from `seed`.
+    pub(super) fn new(
+        model: &RoughModel,
+        settings: PlanSettings,
+        seed: u64,
+        cells: [usize; 3],
+    ) -> Self {
+        Self::with_designs(model, settings, &random_designs(&mut Lcg(seed), 4), cells)
+    }
+
+    /// [`Self::new`] over the Pareto front of `designs`.
+    pub(super) fn with_designs(
+        model: &RoughModel,
+        settings: PlanSettings,
+        designs: &[CandidateDesign],
+        cells: [usize; 3],
+    ) -> Self {
+        let front = pareto_front(designs);
         let ctx = ShapedCtx::new(model, &settings).expect("ctx");
         let grid = grid_with_cells(&ctx, &settings, cells);
         let size_table = grid
@@ -95,7 +114,8 @@ impl ClipFixture {
         }
     }
 
-    fn params<'a>(
+    /// The build parameters over `slice`, with the cached classes of an earlier table.
+    pub(super) fn params<'a>(
         &'a self,
         slice: Range<usize>,
         cached_classes: Option<&'a [u8]>,
@@ -111,10 +131,25 @@ impl ClipFixture {
             cached_classes,
         }
     }
+
+    /// The table of `slice` built serially.
+    pub(super) fn slice_table(
+        &self,
+        slice: Range<usize>,
+        cached_classes: Option<&[u8]>,
+    ) -> ClippedTable {
+        build_clipped_table(&self.params(slice, cached_classes), &mut |_| true).expect("slice")
+    }
+
+    /// The whole table built serially.
+    pub(super) fn table(&self) -> ClippedTable {
+        self.slice_table(0..self.grid.cells[0], None)
+    }
 }
 
-/// A cylinder fixture with an 8 x 8 x 8 grid: 46,656 table entries, 46 poll intervals.
-fn cylinder_fixture() -> ClipFixture {
+/// A cylinder fixture over a grid of `cells`: a 15 mm cylinder 25 mm long, whose corner
+/// pieces are exterior or partial.
+pub(super) fn cylinder_fixture(cells: [usize; 3]) -> ClipFixture {
     let model = RoughModel::new(
         RoughBase::Cylinder {
             diameter_mm: 15.0,
@@ -123,12 +158,12 @@ fn cylinder_fixture() -> ClipFixture {
         },
         vec![],
     );
-    ClipFixture::new(&model, settings_with(1, 0.3, 0.2, 0.5), 99, [8, 8, 8])
+    ClipFixture::new(&model, settings_with(1, 0.3, 0.2, 0.5), 99, cells)
 }
 
 #[test]
 fn the_size_table_on_lanes_is_the_serial_table_with_one_event_per_plane() {
-    let fx = cylinder_fixture();
+    let fx = cylinder_fixture([8, 8, 8]);
     let serial = fx
         .grid
         .size_table(&fx.settings, &fx.front, &mut |_| true)
@@ -178,9 +213,10 @@ fn the_size_table_on_lanes_is_the_serial_table_with_one_event_per_plane() {
 }
 
 #[test]
-#[ignore = "slow rough-planner test (over 60 s); run with --ignored"]
 fn the_clipped_build_reports_one_event_per_1024_pieces_and_cancels_on_any_of_them() {
-    let fx = cylinder_fixture();
+    // A 5 x 5 x 5 grid is 15^3 = 3,375 table entries (four poll intervals), so the four builds
+    // of this test (one whole, three cancelled, one slice) cost a few thousand entries each.
+    let fx = cylinder_fixture([5, 5, 5]);
     let ga = fx.grid.cells[0];
     let entries = slice_entry_range(&fx.grid, &(0..ga)).len();
     let expected = grid_poll_events(entries);
@@ -223,39 +259,6 @@ fn the_clipped_build_reports_one_event_per_1024_pieces_and_cancels_on_any_of_the
     })
     .expect("slice");
     assert_eq!(count, own);
-}
-
-#[test]
-#[ignore = "over 60 s in the workspace run (2026-11-08); run on request: scripts/run_tests_on_request.sh"]
-fn the_lane_build_reports_the_events_of_its_slices_and_cancels_across_lanes() {
-    let fx = cylinder_fixture();
-    let ga = fx.grid.cells[0];
-    for lanes in [2, 3] {
-        let expected: usize = balanced_slices(ga, lanes)
-            .iter()
-            .map(|slice| grid_poll_events(slice_entry_range(&fx.grid, slice).len()))
-            .sum();
-        let mut count = 0;
-        let table = build_clipped_table_lanes(&fx.params(0..ga, None), lanes, &mut |event| {
-            assert!(matches!(event, PlanProgress::Grid { .. }));
-            count += 1;
-            true
-        })
-        .expect("lanes");
-        assert_eq!(count, expected, "lanes {lanes}");
-        assert_eq!(
-            table.values.len(),
-            slice_entry_range(&fx.grid, &(0..ga)).len()
-        );
-
-        let mut seen = 0;
-        let cancelled = build_clipped_table_lanes(&fx.params(0..ga, None), lanes, &mut |_| {
-            seen += 1;
-            seen < 2
-        });
-        assert!(cancelled.is_none(), "lanes {lanes}");
-        assert_eq!(seen, 2, "lanes {lanes}");
-    }
 }
 
 /// A small clipped-table fixture: the corner-cut block with a coarse grid.
@@ -336,18 +339,7 @@ fn the_job_build_of_a_mesh_rough_is_the_serial_table() {
     use crate::rough_plan::shape::mesh_fixture::{C_SHAPE_OBJ, import_obj};
 
     let settings = settings_with(3, 0.3, 0.2, 1.0);
-    let designs = vec![
-        box_design(1),
-        CandidateDesign {
-            entry_id: 2,
-            width: 1.0,
-            length: 1.6,
-            height: 0.6,
-            volume: 0.5,
-            orientation: None,
-        },
-    ];
-    let front = pareto_front(&designs);
+    let front = pareto_front(&two_designs());
     let model = RoughModel::new(import_obj(C_SHAPE_OBJ), Vec::new());
     let ctx = ShapedCtx::new(&model, &settings).expect("ctx");
     assert!(ctx.mesh.is_some(), "the C-shape imports with its mesh");
@@ -406,10 +398,10 @@ fn alternatives_are_the_same_on_any_lane_count_and_report_their_own_progress() {
                 .expect("order dp"),
         );
     }
-    let best = best_layout(&mixed).expect("a layout").clone();
+    let best = best_layout_valued(&mixed, &[]).expect("a layout").clone();
     let params = |lanes: usize| ShapedAltParams {
         grid: &grid,
-        table: &table,
+        classes: &table.classes,
         ctx: &ctx,
         all_designs: &designs,
         best: &best,
@@ -584,14 +576,6 @@ fn table_sum(grid: &ShapedGrid, table: &ClippedTable, order: CutOrder, tree: &Tr
     total
 }
 
-fn leaf_count(tree: &Tree) -> usize {
-    tree.slabs
-        .iter()
-        .flat_map(|slab| &slab.bars)
-        .map(|bar| bar.leaves.len())
-        .sum()
-}
-
 #[test]
 fn the_dp_value_is_the_table_sum_of_its_tree_and_the_volume_of_the_layout_built_from_it() {
     let settings = settings_with(4, 0.3, 0.2, 0.5);
@@ -616,7 +600,7 @@ fn the_dp_value_is_the_table_sum_of_its_tree_and_the_volume_of_the_layout_built_
                 finite += 1;
                 let what = format!("{name}, {cells:?}, {order:?}");
                 let tree = dp.reconstruct(&grid, &table);
-                let n = leaf_count(&tree);
+                let n = tree.leaf_count();
                 assert_ne!(n, 0, "{what}");
                 let sum = table_sum(&grid, &table, order, &tree);
                 assert!(
@@ -639,92 +623,6 @@ fn the_dp_value_is_the_table_sum_of_its_tree_and_the_volume_of_the_layout_built_
     }
 }
 
-/// The compositions of `total`: the ordered ways to write it as a sum of positive parts.
-fn compositions(total: usize) -> Vec<Vec<usize>> {
-    if total == 0 {
-        return vec![Vec::new()];
-    }
-    let mut all = Vec::new();
-    for first in 1..=total {
-        for rest in compositions(total - first) {
-            let mut composition = vec![first];
-            composition.extend(rest);
-            all.push(composition);
-        }
-    }
-    all
-}
-
-/// The three-stage guillotine cuts of a grid, enumerated without any dynamic
-/// programming: every composition of every axis, every piece read from the table. The number
-/// of stones is free, so the result is the one best total.
-struct Brute<'a> {
-    grid: &'a ShapedGrid,
-    table: &'a ClippedTable,
-    ord: [usize; 3],
-}
-
-impl Brute<'_> {
-    /// The table value of the piece over the ranges `a`, `b`, `c` of the three stages.
-    fn piece(&self, a: (usize, usize), b: (usize, usize), c: (usize, usize)) -> f64 {
-        let ord = self.ord;
-        let mut range = [0; 3];
-        range[ord[0]] = self.grid.range_index(ord[0], a.0, a.1);
-        range[ord[1]] = self.grid.range_index(ord[1], b.0, b.1);
-        range[ord[2]] = self.grid.range_index(ord[2], c.0, c.1);
-        self.table.value(range[0], range[1], range[2])
-    }
-
-    /// The best way to cut the bar `(a, b)` into pieces that all hold a stone (`-inf` when
-    /// every way has an empty piece).
-    fn bar(&self, a: (usize, usize), b: (usize, usize)) -> f64 {
-        compositions(self.grid.cells[self.ord[2]])
-            .iter()
-            .map(|composition| {
-                let mut start = 0;
-                let mut total = 0.0;
-                for len in composition {
-                    total += self.piece(a, b, (start, start + len));
-                    start += len;
-                }
-                total
-            })
-            .fold(NEG, f64::max)
-    }
-
-    /// The best way to cut the slab `a` into bars and the bars into pieces.
-    fn slab(&self, a: (usize, usize)) -> f64 {
-        compositions(self.grid.cells[self.ord[1]])
-            .iter()
-            .map(|composition| {
-                let mut start = 0;
-                let mut total = 0.0;
-                for len in composition {
-                    total += self.bar(a, (start, start + len));
-                    start += len;
-                }
-                total
-            })
-            .fold(NEG, f64::max)
-    }
-
-    /// The best total over every cut of the grid (`-inf` when none holds a stone).
-    fn best(&self) -> f64 {
-        compositions(self.grid.cells[self.ord[0]])
-            .iter()
-            .map(|composition| {
-                let mut start = 0;
-                let mut total = 0.0;
-                for len in composition {
-                    total += self.slab((start, start + len));
-                    start += len;
-                }
-                total
-            })
-            .fold(NEG, f64::max)
-    }
-}
-
 #[test]
 fn the_positional_dp_matches_a_brute_force_enumeration_on_a_3x3x3_grid() {
     let settings = settings_with(3, 0.3, 0.2, 0.5);
@@ -740,12 +638,14 @@ fn the_positional_dp_matches_a_brute_force_enumeration_on_a_3x3x3_grid() {
         let table = clipped_for(&ctx, &grid, &front, &settings);
         for order in CutOrder::ALL {
             let what = format!("{name}, {order:?}");
-            let best_value = Brute {
+            // The number of stones is free: the best total of any piece count.
+            let by_count = Brute {
                 grid: &grid,
                 table: &table,
                 ord: order.axes(),
             }
-            .best();
+            .root();
+            let best_value = at_most(&by_count, usize::MAX);
             let dp = solve_order(&grid, &table, order, &mut || true).expect("dp");
             let value = dp.root_value();
             if best_value == NEG {

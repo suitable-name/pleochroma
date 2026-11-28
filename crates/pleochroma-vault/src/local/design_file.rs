@@ -1,10 +1,12 @@
 //! Which attachment of a catalogue design carries its cutting instructions, and
 //! reading it as `.asc` text.
 //!
-//! One rule for every reader of a stored design (the desktop editor's record
-//! loader, the library detail view, the worker's `FetchDesignSource`): the first
+//! One rule for every reader of a stored design's cutting instructions (the desktop editor's
+//! record loader, the library detail view, the worker's `FetchDesignSource`): the first
 //! `.asc` attachment, else the first `.gem` (`GemCAD`'s binary save file), else the
-//! first `.gcs` (Gem Cut Studio). A `.gem`/`.gcs` is parsed and converted with
+//! first `.gcs` (Gem Cut Studio). A self-contained `.psdd` design file ranks before all of
+//! them as the attachment a design opens from (`primary_design_attachment`). A `.gem`/`.gcs`
+//! is parsed and converted with
 //! `pleochroma_formats::gem`/`gcs` and written as `.asc` text with
 //! `pleochroma_formats::asc::to_asc_string`, so everything downstream keeps
 //! consuming `.asc` cutting instructions.

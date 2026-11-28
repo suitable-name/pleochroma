@@ -6,10 +6,10 @@ use crate::{
     MainWindow, RiBatchModel,
     bridge::{preview_render, render_thread::RenderContext},
     gui::batch::{
-        batch_queue::{WorkQueue, local_lane_count},
+        batch_queue::{LanePlan, WorkQueue, local_lane_count, remote_lane_count},
         catalogue_material::load_custom_materials,
     },
-    settings::SettingsPersister,
+    settings::{LiveComputeTarget, SettingsPersister, WorkerSettings},
 };
 use pleochroma_editor::ri_range::THRESHOLD_VERSION;
 use pleochroma_vault::db::sqlite::Database;
@@ -17,6 +17,7 @@ use slint::{ComponentHandle as _, Weak};
 use std::{
     cell::RefCell,
     collections::BTreeSet,
+    fmt::Write as _,
     rc::Rc,
     sync::{
         Arc, Mutex, PoisonError,
@@ -63,10 +64,10 @@ fn designs_text(count: u32) -> String {
 fn summary_text(outcome: BatchOutcome) -> String {
     let mut text = format!("Computed RI ranges for {}", designs_text(outcome.computed));
     if outcome.up_to_date > 0 {
-        text.push_str(&format!(", {} already up to date", outcome.up_to_date));
+        let _ = write!(text, ", {} already up to date", outcome.up_to_date);
     }
     if outcome.failed > 0 {
-        text.push_str(&format!(", {} failed", outcome.failed));
+        let _ = write!(text, ", {} failed", outcome.failed);
     }
     text.push_str(&super::super::angle_table_summary(outcome.angle_table));
     if outcome.cancelled {
@@ -77,7 +78,8 @@ fn summary_text(outcome: BatchOutcome) -> String {
 }
 
 /// The designs of a batch: those with no current stored range first, then the rest. A design
-/// listed twice is kept once.
+/// listed twice is kept once. Each list arrives "Mine" first, then catalog, so a batch cancelled
+/// early has done the user's own designs.
 fn queue_order(missing: Vec<i64>, current: impl IntoIterator<Item = i64>) -> Vec<i64> {
     let mut seen: BTreeSet<i64> = BTreeSet::new();
     missing
@@ -87,8 +89,9 @@ fn queue_order(missing: Vec<i64>, current: impl IntoIterator<Item = i64>) -> Vec
         .collect()
 }
 
-/// The designs a batch goes through, and how many of them have no current range: every "Mine"
-/// design that is not ignored. `None` when the vault cannot be read.
+/// The designs a batch goes through, and how many of them have no current range: every
+/// design of the library, "Mine" and catalog, that is not ignored. `None` when the vault cannot
+/// be read.
 fn collect_designs(db: &Mutex<Database>) -> Option<(Vec<i64>, usize)> {
     let version = i64::from(THRESHOLD_VERSION);
     let guard = db.lock().unwrap_or_else(PoisonError::into_inner);
@@ -97,7 +100,7 @@ fn collect_designs(db: &Mutex<Database>) -> Option<(Vec<i64>, usize)> {
         .inspect_err(|error| warn!("Could not list the designs without an RI range: {error}"))
         .ok()?;
     let current = guard
-        .mine_ri_ranges(version)
+        .library_ri_ranges(version)
         .inspect_err(|error| warn!("Could not list the stored RI ranges: {error}"))
         .ok()?;
     drop(guard);
@@ -134,6 +137,43 @@ fn push_summary(ui_weak: &Weak<MainWindow>, outcome: BatchOutcome) {
     });
 }
 
+/// The remote and compute-target settings of [`spawn_batch`], read from the settings snapshot when
+/// a batch starts (so a change takes effect on the next batch and never touches a running one),
+/// bundled as the tilt batch's `TiltBatchSettings` is.
+struct RiBatchSettings {
+    /// The remote endpoint's connection (`AppSettings::remote`), if one is configured.
+    worker: Option<WorkerSettings>,
+    /// Where the batch computes (`AppSettings::live_compute_target`, the "Live Compute" setting).
+    live_compute_target: LiveComputeTarget,
+    /// How many designs the batch keeps in flight on the remote at once
+    /// (`AppSettings::remote_batch_lanes`); read through [`remote_lane_count`].
+    remote_batch_lanes: u32,
+}
+
+/// How many local lanes and how many remote dispatchers a batch of `design_total` designs runs: a
+/// lane count never exceeds the designs (so a one-design batch shows one lane), a side `plan` does
+/// not run has none.
+fn lane_totals(
+    plan: LanePlan,
+    design_total: u32,
+    local_lanes: usize,
+    remote_lanes: usize,
+) -> (u32, u32) {
+    let cap = |lanes: usize| {
+        u32::try_from(lanes)
+            .unwrap_or(u32::MAX)
+            .min(design_total.max(1))
+    };
+    (
+        if plan.run_local { cap(local_lanes) } else { 0 },
+        if plan.run_remote {
+            cap(remote_lanes)
+        } else {
+            0
+        },
+    )
+}
+
 /// Starts a batch on a background thread and returns a handle that cancels it.
 ///
 /// The thread lists the designs itself, so the vault is read off the UI thread. The final summary
@@ -142,9 +182,15 @@ fn spawn_batch(
     ui_weak: Weak<MainWindow>,
     db: Arc<Mutex<Database>>,
     render_ctx: Arc<Mutex<RenderContext>>,
+    settings: RiBatchSettings,
     batch_id: u64,
     current_batch_id: Arc<AtomicU64>,
 ) -> BatchHandle {
+    let RiBatchSettings {
+        worker,
+        live_compute_target,
+        remote_batch_lanes,
+    } = settings;
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_thread = Arc::clone(&cancel);
     thread::spawn(move || {
@@ -155,9 +201,18 @@ fn spawn_batch(
         };
         let ids = collect_designs(&db).map_or_else(Vec::new, |(ids, _)| ids);
         let design_total = u32::try_from(ids.len()).unwrap_or(u32::MAX);
-        let lane_total = u32::try_from(local_lane_count())
-            .unwrap_or(u32::MAX)
-            .min(design_total.max(1));
+        // See `gui::batch::batch_queue::LanePlan` for what each `LiveComputeTarget` runs.
+        let plan = LanePlan::for_target(live_compute_target, worker.is_some());
+        let (local_lane_total, remote_lane_total) = lane_totals(
+            plan,
+            design_total,
+            local_lane_count(),
+            remote_lane_count(remote_batch_lanes),
+        );
+        // Set `true` up front when no remote lane runs, so the local lanes can stop as soon as the
+        // queue is empty (see `gui::batch::batch_queue`).
+        let remote_lane_done = AtomicBool::new(!plan.run_remote);
+        let sit_out_toasted = AtomicBool::new(false);
         let material_candidates = preview_render::ri_candidates();
         // Read once for the whole batch, so every design resolves a material name against the
         // same custom-material list.
@@ -178,11 +233,15 @@ fn spawn_batch(
             tally: &tally,
             progress: &progress,
             cancel: &cancel_thread,
+            sit_out_toasted: &sit_out_toasted,
             design_total,
-            lane_total,
+            local_lane_total,
+            remote_lane_total,
         };
         push_progress(&ui_weak, &shared);
-        run_lanes(&shared, &ui_weak);
+        // Lanes borrow `shared`, the queue and the flags by reference: `run_lanes` joins every
+        // lane before it returns.
+        run_lanes(&shared, plan, worker.as_ref(), &ui_weak, &remote_lane_done);
 
         let outcome = BatchOutcome {
             computed: tally.computed.load(Ordering::Relaxed),
@@ -233,10 +292,14 @@ fn open_dialog(ui: &MainWindow, db: &Arc<Mutex<Database>>) {
 }
 
 /// Starts a batch from the confirm step.
+///
+/// The remote endpoint, the compute target and the remote lane count come from `settings_store`'s
+/// current snapshot, as the tilt batch's start reads them.
 fn start_batch(
     ui: &MainWindow,
     db: &Arc<Mutex<Database>>,
     render_ctx: &Arc<Mutex<RenderContext>>,
+    settings_store: &Arc<SettingsPersister>,
     handle_slot: &Rc<RefCell<Option<BatchHandle>>>,
     current_batch_id: &Arc<AtomicU64>,
 ) {
@@ -244,6 +307,7 @@ fn start_batch(
     if model.get_running() {
         return;
     }
+    let snapshot = settings_store.snapshot();
     let total = model.get_design_count().max(0);
     model.set_confirming(false);
     model.set_done(false);
@@ -259,6 +323,11 @@ fn start_batch(
         ui.as_weak(),
         Arc::clone(db),
         Arc::clone(render_ctx),
+        RiBatchSettings {
+            worker: snapshot.settings.remote_worker(),
+            live_compute_target: snapshot.settings.live_compute_target,
+            remote_batch_lanes: snapshot.settings.remote_batch_lanes,
+        },
         batch_id,
         Arc::clone(current_batch_id),
     );
@@ -267,14 +336,15 @@ fn start_batch(
 
 /// Wires every `RiBatchModel` callback: `open_batch`, `start`, `cancel` and `close`.
 ///
-/// `cancel` stops a running batch (what is finished stays stored) and otherwise declines the
-/// confirm step. Called once at window setup. The batch computes locally; the settings store is
-/// not needed.
+/// `cancel` stops a running batch, its local lanes and its remote dispatchers alike (what is
+/// finished stays stored), and otherwise declines the confirm step. Called once at window setup.
+/// `settings_store` supplies the remote endpoint, the compute target and the remote lane count
+/// each time a batch starts.
 pub(in crate::gui) fn setup(
     ui: &MainWindow,
     db: &Arc<Mutex<Database>>,
     render_ctx: &Arc<Mutex<RenderContext>>,
-    _settings_store: &Arc<SettingsPersister>,
+    settings_store: &Arc<SettingsPersister>,
 ) {
     let handle: Rc<RefCell<Option<BatchHandle>>> = Rc::new(RefCell::new(None));
     // The completion push compares against it, so a finished older batch never overwrites the
@@ -295,6 +365,7 @@ pub(in crate::gui) fn setup(
     let ui_weak_start = ui.as_weak();
     let db_start = Arc::clone(db);
     let render_ctx_start = Arc::clone(render_ctx);
+    let settings_store_start = Arc::clone(settings_store);
     let handle_start = Rc::clone(&handle);
     let current_batch_id_start = Arc::clone(&current_batch_id);
     model.on_start(move || {
@@ -303,6 +374,7 @@ pub(in crate::gui) fn setup(
                 &ui,
                 &db_start,
                 &render_ctx_start,
+                &settings_store_start,
                 &handle_start,
                 &current_batch_id_start,
             );
@@ -376,12 +448,44 @@ mod tests {
         );
     }
 
+    /// A batch runs the lanes its compute target asks for, never more than it has designs, and a
+    /// side the plan does not run has none; the lanes display counts both sides.
+    #[test]
+    fn lane_totals_follow_the_plan_and_never_exceed_the_designs() {
+        let both = LanePlan::for_target(LiveComputeTarget::Both, true);
+        assert_eq!(lane_totals(both, 3_000, 7, 4), (7, 4));
+        assert_eq!(
+            lane_totals(both, 2, 7, 4),
+            (2, 2),
+            "one lane per design at most"
+        );
+        assert_eq!(
+            lane_totals(both, 0, 7, 4),
+            (1, 1),
+            "an empty batch still shows its lanes"
+        );
+        let local = LanePlan::for_target(LiveComputeTarget::LocalOnly, true);
+        assert_eq!(
+            lane_totals(local, 3_000, 7, 4),
+            (7, 0),
+            "no remote dispatcher"
+        );
+        let remote = LanePlan::for_target(LiveComputeTarget::RemoteOnly, true);
+        assert_eq!(lane_totals(remote, 3_000, 7, 4), (0, 4), "no local lane");
+        let both_without_worker = LanePlan::for_target(LiveComputeTarget::Both, false);
+        assert_eq!(
+            lane_totals(both_without_worker, 3_000, 7, 4),
+            (7, 0),
+            "no worker configured: local only"
+        );
+    }
+
     /// An empty vault lists no design.
     #[test]
     fn collect_designs_reads_the_vault_lists() {
         let db = Mutex::new(Database::new(Some(":memory:")).expect("in-memory database opens"));
         let (ids, missing) = collect_designs(&db).expect("an empty vault lists");
-        assert!(ids.is_empty());
+        assert_eq!(ids, [] as [i64; 0]);
         assert_eq!(missing, 0);
     }
 }

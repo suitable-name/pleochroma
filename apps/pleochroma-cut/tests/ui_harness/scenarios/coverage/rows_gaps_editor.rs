@@ -2,8 +2,7 @@
 //!
 //! The Baseline strip's three buttons, the Frosted tick box and the facet chips' frost button,
 //! the Optical Diagnostics overlay's `invalidate`, `refresh` and `hover`, Stop After This Job,
-//! the Thumbnail Backdrop pills, the Live Render tab's resize and the Performance graph's
-//! `cancel_hover`.
+//! the Thumbnail Backdrop pills and the Performance graph's `cancel_hover`.
 //!
 //! Every row is a CHECKED row (`rows_checked.rs` style): it calls the callback in a state where it
 //! does something and asserts what the handler leaves behind. Where the state cannot make the
@@ -96,8 +95,7 @@ fn tier0_frosting(ui: &MainWindow) -> String {
     ui.global::<EditorModel>()
         .get_tiers()
         .row_data(0)
-        .map(|row| row.frosting_text.to_string())
-        .unwrap_or_default()
+        .map_or_default(|row| row.frosting_text.to_string())
 }
 
 /// The inspector's Frosted tick box: tier 0 frosted as a whole, then polished again.
@@ -231,12 +229,6 @@ const GAPS_EDITOR_CHECKED: &[Row] = checked_rows!(Editor, false;
     TiltModel.cancel_hover => tilt_cancel_hover;
 );
 
-/// The Live Render tab's size changed: the 50 ms debounce re-plans the frame (the row's own pump
-/// outlasts it). Nothing observable beyond "no panic" in the harness, so a plain row.
-const GAPS_EDITOR_PLAIN: &[Row] = rows!(MainWindow, Main, Editor, false;
-    SolidPreviewModel.invoke_live_viewport_resized();
-);
-
 // ---------------------------------------------------------------------------------------------
 // Startup group
 // ---------------------------------------------------------------------------------------------
@@ -283,7 +275,7 @@ const GAPS_STARTUP_CHECKED: &[Row] = checked_rows!(Startup, false;
 
 /// Every row of this file, in run order.
 pub fn rows() -> Vec<&'static Row> {
-    [GAPS_EDITOR_CHECKED, GAPS_EDITOR_PLAIN, GAPS_STARTUP_CHECKED]
+    [GAPS_EDITOR_CHECKED, GAPS_STARTUP_CHECKED]
         .into_iter()
         .flatten()
         .collect()

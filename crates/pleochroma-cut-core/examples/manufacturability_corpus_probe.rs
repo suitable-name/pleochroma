@@ -24,11 +24,14 @@
 //!
 //! Run from `private/`:
 //! ```text
-//! cargo run -p pleochroma-cut-core --release --example manufacturability_corpus_probe
+//! cargo run -p pleochroma-cut-core --release --example manufacturability_corpus_probe -- [path]
 //! ```
+//!
+//! The catalogue is `path`, else the `FACET_DIAGRAMS_DB` environment variable, else
+//! `facet_diagrams.sqlite` in the working directory or one of its two parents.
 
 use pleochroma_cut_core::{
-    Design, PreformSpec,
+    Design, DesignSolveError, PreformSpec,
     manufacturability::{
         DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2, ManufacturabilityWarning, check_cut_order,
         check_gear_quantization, check_manufacturability,
@@ -41,17 +44,24 @@ use std::time::Instant;
 /// probe itself, not a per-design cost limit (see the module docs).
 const SOLVED_SAMPLE_SIZE: usize = 300;
 
-fn find_db_path() -> String {
-    for candidate in [
+/// The catalogue to read: the first command-line argument, else the `FACET_DIAGRAMS_DB`
+/// environment variable, else `facet_diagrams.sqlite` in the working directory or one of its
+/// two parents. `None` when none of them names an existing file.
+fn find_db_path() -> Option<String> {
+    let given = std::env::args()
+        .nth(1)
+        .or_else(|| std::env::var("FACET_DIAGRAMS_DB").ok());
+    if let Some(path) = given {
+        return std::path::Path::new(&path).exists().then_some(path);
+    }
+    [
         "facet_diagrams.sqlite",
         "../facet_diagrams.sqlite",
         "../../facet_diagrams.sqlite",
-    ] {
-        if std::path::Path::new(candidate).exists() {
-            return candidate.to_string();
-        }
-    }
-    "facet_diagrams.sqlite".to_string()
+    ]
+    .into_iter()
+    .find(|candidate| std::path::Path::new(candidate).exists())
+    .map(str::to_owned)
 }
 
 struct AscRow {
@@ -94,10 +104,21 @@ fn load_asc_rows(conn: &Connection) -> Vec<AscRow> {
 }
 
 fn main() {
-    let db_path = find_db_path();
+    let Some(db_path) = find_db_path() else {
+        eprintln!(
+            "No facet_diagrams.sqlite found. Pass its path as the first argument, set \
+             FACET_DIAGRAMS_DB, or run from a directory that holds it (or whose parent does)."
+        );
+        std::process::exit(1);
+    };
     println!("Using database (read-only): {db_path}");
-    let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .expect("open facet_diagrams.sqlite read-only");
+    let conn = match Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        Ok(conn) => conn,
+        Err(error) => {
+            eprintln!("Cannot open {db_path} read-only: {error}");
+            std::process::exit(1);
+        }
+    };
 
     let rows = load_asc_rows(&conn);
     println!("{} unique designs with an attached .asc file\n", rows.len());
@@ -147,7 +168,8 @@ fn run_solve_free_checks(rows: &[AscRow]) {
         // `ScaleReference` from the real `G`-field text), not the pinned import of
         // `from_asc_schedule`, which can never trip this check (see that method's doc).
         // `check_cut_order` reads only `design.tiers` and `design.meta`, so no solve runs.
-        let genuine = genuine_meet_design(&schedule);
+        let genuine =
+            Design::from_asc_schedule_with_meets(PreformSpec::block(2.0, 1.0, 2.0), &schedule);
         let has_named = genuine.tiers.iter().any(|t| {
             matches!(
                 t.constraint,
@@ -180,10 +202,10 @@ fn run_solve_free_checks(rows: &[AscRow]) {
     println!(
         "Check 4 (cut order): {with_any_meet_named}/{parsed} designs ({:.2}%) have >=1 real \
          MeetNamed tier once genuine meet structure is reconstructed; of those, \
-         {with_out_of_order_meet}/{parsed} designs ({:.2}%) have >=1 forward/self reference \
-         ({out_of_order_meet_tiers} tier(s) total)",
+         {with_out_of_order_meet}/{with_any_meet_named} designs ({:.2}%) have >=1 forward/self \
+         reference ({out_of_order_meet_tiers} tier(s) total)",
         pct(with_any_meet_named, parsed),
-        pct(with_out_of_order_meet, parsed)
+        pct(with_out_of_order_meet, with_any_meet_named)
     );
     if let Some((detail_id, w)) = gear_example {
         println!("  example (detail_id={detail_id}): {w}");
@@ -194,13 +216,32 @@ fn run_solve_free_checks(rows: &[AscRow]) {
     println!();
 }
 
+/// The schedule as a pinned design in a generous cylinder of rough.
+///
+/// A CYLINDER preform, not a block: most real designs are round or near-round, and a block's
+/// flat sides and sharp corners can swallow a girdle-tier facet that a round rough keeps. That
+/// is a preform artifact, not a schedule problem. `cylinder_for_schedule` sides the prism to
+/// the schedule's gear-tooth count. It is sized from the schedule's largest mast, so the rough
+/// itself never fails to close.
+fn design_in_generous_cylinder(schedule: &pleochroma_formats::asc::AscSchedule) -> Design {
+    let max_mast = schedule
+        .tiers
+        .iter()
+        .map(|t| t.mast.abs())
+        .fold(1.0_f64, f64::max);
+    let preform = PreformSpec::cylinder_for_schedule(schedule, max_mast * 2.0, 1.0, max_mast * 4.0);
+    Design::from_asc_schedule(preform, schedule)
+}
+
 /// Checks 1 and 2 over a bounded sample of designs imported with `Design::from_asc_schedule`.
 fn run_solve_dependent_checks(rows: &[AscRow]) {
     let sample: Vec<&AscRow> = rows.iter().take(SOLVED_SAMPLE_SIZE).collect();
     let start = Instant::now();
 
+    let mut attempted = 0usize;
     let mut solved_ok = 0usize;
     let mut missing_anchor = 0usize;
+    let mut other_solve_error = 0usize;
     let mut not_closed = 0usize;
     let mut with_vanishing = 0usize;
     let mut with_undersized = 0usize;
@@ -213,23 +254,19 @@ fn run_solve_dependent_checks(rows: &[AscRow]) {
         let Ok(schedule) = pleochroma_formats::asc::parse_asc(&row.content) else {
             continue;
         };
-        // A generous CYLINDER preform, not a block: most real designs are round or near-round,
-        // and a block's flat sides and sharp corners can swallow a girdle-tier facet that a
-        // round rough keeps. That is a preform artifact, not a schedule problem.
-        // `cylinder_for_schedule` sides the prism to the schedule's gear-tooth count. Sized from
-        // the schedule's largest mast so the rough itself never fails to close.
-        let max_mast = schedule
-            .tiers
-            .iter()
-            .map(|t| t.mast.abs())
-            .fold(1.0_f64, f64::max);
-        let preform =
-            PreformSpec::cylinder_for_schedule(&schedule, max_mast * 2.0, 1.0, max_mast * 4.0);
-        let design = Design::from_asc_schedule(preform, &schedule);
+        attempted += 1;
+        let design = design_in_generous_cylinder(&schedule);
 
-        let Ok(solved) = design.solve() else {
-            missing_anchor += 1;
-            continue;
+        let solved = match design.solve() {
+            Ok(solved) => solved,
+            Err(DesignSolveError::MissingAnchor(_)) => {
+                missing_anchor += 1;
+                continue;
+            }
+            Err(_) => {
+                other_solve_error += 1;
+                continue;
+            }
         };
         solved_ok += 1;
 
@@ -275,14 +312,16 @@ fn run_solve_dependent_checks(rows: &[AscRow]) {
     }
 
     let elapsed = start.elapsed();
-    let per_design = elapsed.as_secs_f64() / sample.len().max(1) as f64;
+    // Only a design whose file parsed was solved, so only those divide the time.
+    let per_design = elapsed.as_secs_f64() / attempted.max(1) as f64;
     println!(
-        "=== Checks 1+2 (need a solve) -- sample of {} designs ===",
+        "=== Checks 1+2 (need a solve) -- sample of {} designs, {attempted} parsed ===",
         sample.len()
     );
     println!(
         "{elapsed:?} total, {per_design:.4}s/design average; {solved_ok} solved, \
-         {missing_anchor} MissingAnchor, {not_closed} solved-but-not-closed"
+         {missing_anchor} MissingAnchor, {other_solve_error} other solve errors, \
+         {not_closed} solved-but-not-closed"
     );
     println!(
         "Check 1 (vanishing facets): {with_vanishing}/{solved_ok} closed designs ({:.2}%) \
@@ -301,62 +340,6 @@ fn run_solve_dependent_checks(rows: &[AscRow]) {
     if let Some((detail_id, w)) = undersized_example {
         println!("  example (detail_id={detail_id}): {w}");
     }
-}
-
-/// Rebuilds a [`Design`] with the schedule's own meet classification (`MeetNamed`,
-/// `MeetExisting`, `ScaleReference` as `meet_tier_inputs_from_asc` reads them), not the
-/// pinned import of `Design::from_asc_schedule`. Each crown, pavilion and girdle block
-/// without a scale anchor gets one, at its first tier's recorded mast. This is the technique
-/// of the `design_with_real_meet_structure` helper in `src/design/tests/fixtures.rs`, which is
-/// private to that test tree, so it is repeated here against the public `meet_solver` API.
-///
-/// Never calls `solve()`: `check_cut_order` reads only `design.tiers` and `design.meta`.
-fn genuine_meet_design(schedule: &pleochroma_formats::asc::AscSchedule) -> Design {
-    use pleochroma::geometry::meet_solver::{
-        Block, MeetConstraint, classify_blocks, meet_tier_inputs_from_asc,
-    };
-
-    let mut inputs = meet_tier_inputs_from_asc(schedule);
-    let blocks = classify_blocks(&inputs);
-    for block in [Block::Crown, Block::Pavilion, Block::Girdle] {
-        let anchored = inputs
-            .iter()
-            .zip(&blocks)
-            .any(|(t, &b)| b == block && matches!(t.constraint, MeetConstraint::ScaleReference(_)));
-        if anchored {
-            continue;
-        }
-        if let Some(i) = (0..inputs.len()).find(|&i| blocks[i] == block) {
-            inputs[i].constraint = MeetConstraint::ScaleReference(schedule.tiers[i].mast);
-        }
-    }
-    let tiers = inputs
-        .into_iter()
-        .zip(&schedule.tiers)
-        .map(|(input, original)| pleochroma_cut_core::ConstraintTier {
-            angle_deg: input.angle_deg,
-            name: original.name.clone(),
-            indices: input.indices,
-            constraint: input.constraint,
-            imported_meet: None,
-            original_notes: None,
-            detached: Vec::new(),
-        })
-        .collect();
-    Design::new(
-        PreformSpec::block(2.0, 1.0, 2.0),
-        pleochroma_cut_core::ScheduleMeta {
-            gemcad_version: schedule.gemcad_version.clone(),
-            gear_teeth: schedule.gear_teeth,
-            gear_reference_angle: schedule.gear_reference_angle,
-            symmetry_order: schedule.symmetry_order,
-            mirror: schedule.mirror,
-            refractive_index: schedule.refractive_index,
-            headers: schedule.headers.clone(),
-            footnotes: schedule.footnotes.clone(),
-        },
-        tiers,
-    )
 }
 
 fn pct(n: usize, total: usize) -> f64 {

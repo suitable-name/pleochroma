@@ -15,7 +15,10 @@
 //! row whose pose is `0` stays when it carries a free pose, a lock or a Reason (`pose = 0` is the
 //! canonical pose), and is removed when it carries nothing.
 
-use super::Database;
+use super::{
+    Database,
+    preview_axis::{tolerate_missing_table, u32_col},
+};
 use crate::model::zoning::StoneChoiceRow;
 use anyhow::{Context, Result};
 use rusqlite::params;
@@ -46,7 +49,7 @@ impl Database {
     /// Returns an error if an `ALTER TABLE` fails.
     pub(in crate::db::sqlite) fn migrate_stone_choice_columns(&self) -> Result<()> {
         for (column, sql) in CHOICE_COLUMNS {
-            if !self.zoning_column_exists("stone_pose_choice", column)? {
+            if !Self::column_exists(&self.conn, "stone_pose_choice", column)? {
                 self.conn
                     .execute(sql, [])
                     .with_context(|| format!("Failed to add the {column} column"))?;
@@ -140,43 +143,38 @@ impl Database {
     ///
     /// Returns an error if the query fails or a stored value is out of range.
     pub fn stone_choices(&self, plan_id: i64) -> Result<Vec<StoneChoiceRow>> {
-        if !self.zoning_table_exists("stone_pose_choice")? {
-            return Ok(Vec::new());
-        }
-        let extended = self.zoning_column_exists("stone_pose_choice", "reason")?;
-        let sql = if extended {
-            "SELECT layout_index, stone_index, pose, free_pose_json, locked, reason
-             FROM stone_pose_choice WHERE plan_id = ?1 ORDER BY layout_index, stone_index"
-        } else {
-            "SELECT layout_index, stone_index, pose, NULL, NULL, NULL
-             FROM stone_pose_choice WHERE plan_id = ?1 ORDER BY layout_index, stone_index"
-        };
-        let mut stmt = self
-            .conn
-            .prepare(sql)
-            .context("Failed to prepare the stone choice listing")?;
-        let rows = stmt
-            .query_map(params![plan_id], |row| {
-                let index = |column: usize| -> rusqlite::Result<u32> {
-                    let value: i64 = row.get(column)?;
-                    u32::try_from(value)
-                        .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column, value))
-                };
+        let list = |sql: &str| -> rusqlite::Result<Vec<StoneChoiceRow>> {
+            let mut stmt = self.conn.prepare_cached(sql)?;
+            stmt.query_map(params![plan_id], |row| {
                 let pose: i64 = row.get(2)?;
                 let locked: Option<i64> = row.get(4)?;
                 let reason: Option<String> = row.get(5)?;
                 Ok(StoneChoiceRow {
-                    layout_index: index(0)?,
-                    stone_index: index(1)?,
+                    layout_index: u32_col(row, 0)?,
+                    stone_index: u32_col(row, 1)?,
                     pose: u8::try_from(pose)
                         .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(2, pose))?,
                     free_pose_json: row.get(3)?,
                     locked: locked.is_some_and(|value| value != 0),
                     reason: reason.unwrap_or_default(),
                 })
-            })
-            .context("Failed to run the stone choice listing")?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .context("Failed to read the stone choice listing")
+            })?
+            .collect()
+        };
+        // The query runs as it is, with no look at `sqlite_master` first: a table or a column an
+        // older build did not have answers with an error that names it.
+        let extended = list(
+            "SELECT layout_index, stone_index, pose, free_pose_json, locked, reason
+             FROM stone_pose_choice WHERE plan_id = ?1 ORDER BY layout_index, stone_index",
+        );
+        let rows = match extended {
+            Err(error) if error.to_string().contains("no such column") => list(
+                "SELECT layout_index, stone_index, pose, NULL, NULL, NULL
+                 FROM stone_pose_choice WHERE plan_id = ?1 ORDER BY layout_index, stone_index",
+            ),
+            other => other,
+        };
+        tolerate_missing_table(rows, Vec::new())
+            .with_context(|| format!("Failed to read the stone choices of plan {plan_id}"))
     }
 }

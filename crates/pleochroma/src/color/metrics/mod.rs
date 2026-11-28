@@ -70,7 +70,7 @@
 //! path; the pose is meant to be table-up. The colorimetry runs under the lighting preset's
 //! own spectrum and white point ([`ToneIlluminant`]): Lab is relative to that white, so a
 //! colourless stone is neutral under every preset, and the sRGB swatch is adapted to the
-//! screen's D65 the way the Live Render white-balances that preset. UV lamps and HDR maps
+//! screen's D65 the way the live render white-balances that preset. UV lamps and HDR maps
 //! have no usable white point and fall back to D65. The stone's size enters only through
 //! `GemMaterial::absorption_path_scale` in the exponent. The head-shadow cone enters only the
 //! Returned classification, never the tone's colorimetry.
@@ -137,6 +137,11 @@
 //! [`evaluate_gem_optical_metrics`]), [`profile`] (the angular-profile sweeps built on top
 //! of it), [`sweep`] (the four-axis tilt sweep) and [`cache`] (reuse of the results while
 //! their inputs, lighting included, do not change).
+
+#![expect(
+    clippy::suboptimal_flops,
+    reason = "the metrics tracer has no GPU twin to match bit for bit, and a fused multiply-add is a library call without hardware FMA: expressions are written as `a * b + c`"
+)]
 
 mod accumulate;
 mod aset;
@@ -216,7 +221,7 @@ pub use profile::{
     evaluate_full_axis_profile_at_azimuth_stepped,
     evaluate_full_axis_profile_at_azimuth_stepped_finished_threaded,
     evaluate_full_axis_profile_at_azimuth_stepped_geom,
-    evaluate_full_axis_profile_at_azimuth_stepped_geom_threaded,
+    evaluate_full_axis_profile_at_azimuth_stepped_geom_threaded, profile_is_measured,
 };
 pub use sweep::{
     AxisProfile, SweepProgress, evaluate_all_axes_profiles,

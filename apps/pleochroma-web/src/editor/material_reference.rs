@@ -55,12 +55,12 @@ fn model_of<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
 }
 
 /// The Slint color of an sRGB triple.
-fn color_of(rgb: [u8; 3]) -> Color {
+const fn color_of(rgb: [u8; 3]) -> Color {
     Color::from_rgb_u8(rgb[0], rgb[1], rgb[2])
 }
 
 /// The Slint color of a swatch.
-fn swatch_color(swatch: Swatch) -> Color {
+const fn swatch_color(swatch: Swatch) -> Color {
     color_of(swatch.srgb)
 }
 
@@ -471,7 +471,7 @@ fn query_edited(ctx: &Ctx, text: &str) {
     let Some(ui) = ctx.ui.upgrade() else {
         return;
     };
-    RUNTIME.with(|rt| rt.borrow_mut().table.query = text.to_owned());
+    RUNTIME.with(|rt| text.clone_into(&mut rt.borrow_mut().table.query));
     push_table(&ui);
 }
 

@@ -2,7 +2,7 @@
 //!
 //! The scene names an HDR map
 //! by content hash and the server does not have it yet, so the connection thread that
-//! owns the stream sends the exact bytes (`pleochroma_net::client::send_asset`) before
+//! owns the stream sends the exact bytes (`write_asset_message_with_hash`) before
 //! reading on. Both connection lifecycles (one-shot and persistent) answer through
 //! [`send_requested_asset`].
 
@@ -34,7 +34,8 @@ pub(super) fn send_requested_asset<W: Write>(
         hash_hex(hash),
         bytes.len()
     );
-    pleochroma_net::client::send_asset(stream, &bytes)
+    // The map is cached under its hash, so the bytes are not hashed a second time.
+    pleochroma_net::messages::write_asset_message_with_hash(stream, &bytes, hash)
         .map_err(|e| format!("uploading the HDR map failed: {e}"))
 }
 

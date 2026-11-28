@@ -1,6 +1,8 @@
+#[cfg(target_arch = "wasm32")]
+use super::web_dispatch::WebSlot;
 use super::{WhittedGpuError, WhittedGpuRenderer, WhittedGpuScene};
 #[cfg(target_arch = "wasm32")]
-use crate::renderer::gpu::{compute, event_wavefront::readback};
+use crate::renderer::gpu::event_wavefront::readback;
 use glam::Vec3;
 
 impl WhittedGpuRenderer {
@@ -29,7 +31,8 @@ impl WhittedGpuRenderer {
     /// Returns [`WhittedGpuError::Declined`] when the scene belongs to a replaced
     /// device or the pixel/tap range lies outside it, and
     /// [`WhittedGpuError::DeviceLost`] when the device is unhealthy, the readback
-    /// fails, or the result is incomplete or non-finite.
+    /// fails, or the result is incomplete, and [`WhittedGpuError::NonFinite`] when a value is
+    /// NaN or infinite.
     #[cfg_attr(
         target_arch = "wasm32",
         allow(
@@ -73,57 +76,27 @@ impl WhittedGpuRenderer {
                     "Ray-Traced pixel/tap range is outside the prepared scene".into(),
                 ));
             }
-            let mut params = scene.params;
-            params.range = [first_pixel, pixels, sample_offset, spp];
-            let uniform = compute::upload(
-                &self.ctx.device,
-                "Ray chunk params",
-                &[params],
-                wgpu::BufferUsages::UNIFORM,
-            );
-            let bytes = u64::from(pixels) * 12;
-            let output = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Ray XYZ output"),
-                size: bytes,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            let binding = compute::bind_buffers(
-                &self.ctx.device,
-                "Ray bindings",
-                &self.pipeline,
-                &[
-                    (0, &scene.camera),
-                    (1, &uniform),
-                    (2, &scene.planes),
-                    (3, &scene.environment),
-                    (4, &scene.dimensions),
-                    (5, &scene.frost),
-                    (6, &output),
-                ],
-            );
-            let _submission = compute::dispatch(
-                &self.ctx.device,
-                &self.ctx.queue,
-                &self.pipeline,
-                &binding,
-                (pixels.div_ceil(64), 1, 1),
-            );
-            let (staging, _copy) = compute::copy_to_staging::<f32>(
-                &self.ctx.device,
-                &self.ctx.queue,
-                &output,
-                pixels as usize * 3,
-                "Ray readback",
-            );
+            let mut slot = self
+                .web_slot
+                .take()
+                .unwrap_or_else(|| WebSlot::new(&self.ctx.device));
+            slot.bind(self, scene);
+            {
+                // In a block of its own: the 2480-byte params must not live across the awaited
+                // map below, where they would be part of this future's state.
+                let mut params = scene.params;
+                params.range = [first_pixel, pixels, sample_offset, spp];
+                slot.submit(self, &params, pixels);
+            }
             let floats = readback::map_read(
                 &self.ctx.device,
                 &self.ctx.queue,
-                &staging,
+                slot.staging(),
                 pixels as usize * 3,
             )
             .await
             .map_err(|error| WhittedGpuError::DeviceLost(error.to_string()))?;
+            self.web_slot = Some(slot);
             self.healthy()?;
             let result: Vec<Vec3> = floats
                 .as_chunks::<3>()
@@ -131,9 +104,14 @@ impl WhittedGpuRenderer {
                 .iter()
                 .map(|p| Vec3::new(p[0], p[1], p[2]))
                 .collect();
-            if result.len() != pixels as usize || result.iter().any(|p| !p.is_finite()) {
+            if result.len() != pixels as usize {
                 return Err(WhittedGpuError::DeviceLost(
-                    "Ray-Traced GPU returned a non-finite or incomplete frame".into(),
+                    "Ray-Traced GPU returned an incomplete frame".into(),
+                ));
+            }
+            if result.iter().any(|p| !p.is_finite()) {
+                return Err(WhittedGpuError::NonFinite(
+                    "Ray-Traced GPU returned non-finite output".into(),
                 ));
             }
             Ok(result)

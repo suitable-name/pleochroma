@@ -275,8 +275,7 @@ mod tests {
         let lines = Arc::new(Mutex::new(Vec::new()));
         let subscriber = tracing_subscriber::registry().with(Capture(Arc::clone(&lines)));
         tracing::subscriber::with_default(subscriber, run);
-        let out = lines.lock().expect("lock").clone();
-        out
+        lines.lock().expect("lock").clone()
     }
 
     #[test]

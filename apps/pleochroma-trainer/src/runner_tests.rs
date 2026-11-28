@@ -115,7 +115,15 @@ fn the_worker_count_is_limited_to_the_documented_range() {
 
 #[test]
 fn the_step_limit_must_be_a_positive_number_of_degrees() {
-    for bad in [0.0, -0.5, f64::NAN, f64::INFINITY, f64::MAX, f64::MIN_POSITIVE, f64::from(f32::from_bits(45))] {
+    for bad in [
+        0.0,
+        -0.5,
+        f64::NAN,
+        f64::INFINITY,
+        f64::MAX,
+        f64::MIN_POSITIVE,
+        f64::from(f32::from_bits(45)),
+    ] {
         assert!(
             refused(|c| c.max_step_deg = Some(bad)),
             "{bad} must be refused"
@@ -164,7 +172,15 @@ fn the_label_period_is_limited_and_imitation_needs_labels() {
 
 #[test]
 fn the_probe_size_must_be_a_positive_number_of_degrees_when_set() {
-    for bad in [0.0, -0.25, f64::NAN, f64::INFINITY, f64::MAX, f64::MIN_POSITIVE, f64::from(f32::from_bits(45))] {
+    for bad in [
+        0.0,
+        -0.25,
+        f64::NAN,
+        f64::INFINITY,
+        f64::MAX,
+        f64::MIN_POSITIVE,
+        f64::from(f32::from_bits(45)),
+    ] {
         assert!(
             refused(|c| c.label_h_deg = Some(bad)),
             "{bad} must be refused"

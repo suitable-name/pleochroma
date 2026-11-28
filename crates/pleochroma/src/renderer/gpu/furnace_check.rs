@@ -66,7 +66,7 @@ struct FurnaceExtra {
 
 /// The analytically true XYZ this furnace's per-sample estimator converges to.
 ///
-/// `L0 * integral / 106.856`, where `integral` is the CMF fit ([`cie_1931_cmf`])
+/// `L0 * integral / CIE_1931_Y_INTEGRAL_5NM`, where `integral` is the CMF fit ([`cie_1931_cmf`])
 /// integrated over 380..=780nm -- using the SAME 401-point (1nm step) quadrature
 /// convention `optics::raytracer::compute_illuminant_white_balance` uses for its own
 /// von-Kries integration (calling the real, single-source-of-truth fit function
@@ -74,12 +74,12 @@ struct FurnaceExtra {
 ///
 /// # Derivation
 ///
-/// `integrate_channels_to_xyz`'s `norm_factor` is `(400/8) / 106.856`. Its 8-channel
+/// `integrate_channels_to_xyz`'s `norm_factor` is `(400/8) / CIE_1931_Y_INTEGRAL_5NM`. Its 8-channel
 /// comb is systematic sampling (fixed 50nm spacing) with one shared random offset
 /// (`hero_rand`) -- a standard unbiased-in-expectation quadrature for ANY integrand,
 /// smooth or not: `E[sum_k f(lambda_k)] = (N / period) * integral_period f`. With
 /// `N = 8`, `period = 400`: `E[xyz_sample] = norm_factor * L0 * (8/400) * I = L0 * I /
-/// 106.856`, where `I` is the true integral this function approximates by quadrature.
+/// CIE_1931_Y_INTEGRAL_5NM`, where `I` is the true integral this function approximates by quadrature.
 #[must_use]
 fn analytic_target(l0: f32) -> Vec3 {
     let mut sum = Vec3::ZERO;
@@ -92,7 +92,12 @@ fn analytic_target(l0: f32) -> Vec3 {
 
 /// The exact CPU reference for one `(pixel, sample)` tuple's furnace XYZ estimate.
 /// Calls the real `hash_u32`, `wrapped_hero_wavelengths`, and
-/// `integrate_channels_to_xyz` directly -- never a reimplementation. Does not call
+/// `integrate_channels_to_xyz` directly -- never a reimplementation. The per-tuple seed and the
+/// hero draw (`hash_u32(seed) / u32::MAX`, which can be exactly `1.0`; the comb wraps modulo
+/// the spectrum span, so `1.0` and `0.0` give the same wavelengths) are this check's own
+/// derivation, shared with `shaders/furnace.wgsl` and not the production stream salts; the
+/// per-tuple comparison pins that pair, and the production streams are covered by `rng_check`
+/// and the Tier 3 comparisons. Does not call
 /// `Camera::generate_ray`/`intersect_polyhedron` at all: this furnace's environment is
 /// direction-independent by construction, so (per this module's own doc comment on why
 /// `intersect_polyhedron(ray, &[])` is not a miss) there is nothing for those to
@@ -135,8 +140,8 @@ pub struct FurnaceCheckResult {
 
     /// Mean over every tuple of the CPU reference estimator, vs [`analytic_target`].
     pub cpu_mean: Vec3,
-    /// Mean over every pixel of the GPU accumulate-kernel's per-pixel average, vs
-    /// [`analytic_target`].
+    /// Mean over every sample of the GPU accumulate kernel (its per-pixel sums, divided by the
+    /// total sample count), vs [`analytic_target`].
     pub gpu_mean: Vec3,
     /// Relative error (`|mean - target| / |target|`, componentwise max) each side's
     /// mean has from the analytic target.
@@ -182,7 +187,7 @@ pub const FURNACE_ULP_BUDGET: u32 = 256;
 /// See [`crate::renderer::gpu::ulp::within_tolerance`]'s general rationale. Each channel's
 /// contribution is `cie_1931_cmf(lambda) * L0 * norm_factor`; with `L0 = 3.25` this
 /// stays comfortably above `1e-4` for any wavelength `wrapped_hero_wavelengths` can
-/// actually produce (always within `[380, 780]`, never the deep Gaussian tail
+/// actually produce (always within `[380, 780]`, never the near-zero ends of the CMF table
 /// `environment_check::CMF_ABS_FLOOR` exists for), so this floor exists only to absorb
 /// the same kind of near-zero rounding-direction noise `camera_check` measured, not to
 /// mask a real divergence.
@@ -199,8 +204,8 @@ pub const CONVERGENCE_RELATIVE_TOLERANCE: f32 = 0.01;
 ///
 /// # Panics
 ///
-/// Panics on `wgpu` API misuse (see [`crate::renderer::gpu::layout_check::run`]'s doc
-/// comment for the same rationale).
+/// Panics if the context recorded a GPU failure, and on `wgpu` API misuse (see
+/// [`crate::renderer::gpu::layout_check::run`]'s doc comment for the same rationale).
 #[must_use]
 pub fn run(ctx: &crate::renderer::gpu::GpuContext) -> FurnaceCheckResult {
     let camera = Camera::new(0.4, 0.3, 5.0, 40.0);
@@ -241,6 +246,7 @@ pub fn run(ctx: &crate::renderer::gpu::GpuContext) -> FurnaceCheckResult {
         compare_per_tuple(&gpu_persample, total_tuples);
 
     let (run1, run2) = dispatch_furnace_accumulate_twice(ctx, &camera_buf, &extra_buf);
+    ctx.assert_no_failure("furnace_check::run");
     let determinism_mismatches = run1
         .iter()
         .zip(run2.iter())
@@ -377,53 +383,45 @@ fn dispatch_furnace_accumulate_twice(
     camera_buf: &wgpu::Buffer,
     extra_buf: &wgpu::Buffer,
 ) -> (Vec<f32>, Vec<f32>) {
-    let pixel_sum_buf = compute::zeroed_buffer::<f32>(
-        &ctx.device,
-        "furnace pixel sum",
-        (NUM_PIXELS as usize) * 3,
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-    );
     let accumulate_pipeline = compute::create_compute_pipeline(
         &ctx.device,
         "furnace_accumulate",
         SHADER_SRC,
         "furnace_accumulate_main",
     );
-    let accumulate_bind_group = compute::bind_buffers(
-        &ctx.device,
-        "furnace accumulate bind group",
-        &accumulate_pipeline,
-        &[(0, camera_buf), (1, extra_buf), (3, &pixel_sum_buf)],
-    );
     let pixel_workgroups = NUM_PIXELS.div_ceil(64);
 
-    compute::dispatch_and_wait(
-        &ctx.device,
-        &ctx.queue,
-        &accumulate_pipeline,
-        &accumulate_bind_group,
-        (pixel_workgroups, 1, 1),
-    );
-    let run1: Vec<f32> = compute::readback(
-        &ctx.device,
-        &ctx.queue,
-        &pixel_sum_buf,
-        (NUM_PIXELS as usize) * 3,
-    );
-
-    compute::dispatch_and_wait(
-        &ctx.device,
-        &ctx.queue,
-        &accumulate_pipeline,
-        &accumulate_bind_group,
-        (pixel_workgroups, 1, 1),
-    );
-    let run2: Vec<f32> = compute::readback(
-        &ctx.device,
-        &ctx.queue,
-        &pixel_sum_buf,
-        (NUM_PIXELS as usize) * 3,
-    );
+    // Each run writes its own zero-initialised buffer: a second dispatch that never ran must not
+    // read back the first run's sums as its own.
+    let run = || -> Vec<f32> {
+        let pixel_sum_buf = compute::zeroed_buffer::<f32>(
+            &ctx.device,
+            "furnace pixel sum",
+            (NUM_PIXELS as usize) * 3,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        );
+        let accumulate_bind_group = compute::bind_buffers(
+            &ctx.device,
+            "furnace accumulate bind group",
+            &accumulate_pipeline,
+            &[(0, camera_buf), (1, extra_buf), (3, &pixel_sum_buf)],
+        );
+        compute::dispatch_and_wait(
+            &ctx.device,
+            &ctx.queue,
+            &accumulate_pipeline,
+            &accumulate_bind_group,
+            (pixel_workgroups, 1, 1),
+        );
+        compute::readback(
+            &ctx.device,
+            &ctx.queue,
+            &pixel_sum_buf,
+            (NUM_PIXELS as usize) * 3,
+        )
+    };
+    let run1 = run();
+    let run2 = run();
 
     (run1, run2)
 }

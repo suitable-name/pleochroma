@@ -12,8 +12,9 @@
 //!
 //! The model is single-scattering: the energy a microfacet surface loses to shadowing and masking
 //! is not returned by further microfacet bounces. For the roughness of a ground rough
-//! (`alpha` up to about 0.3) this is a few percent at oblique angles and below one percent near
-//! the normal; it is part of the model, not a bias of the estimator.
+//! (`alpha` up to about 0.3) a single interface loses a few percent near the normal and more at
+//! oblique angles; light that passes through both faces of a plate at 37 degrees loses about a
+//! fifth at `alpha` 0.3. It is part of the model, not a bias of the estimator.
 
 use std::f64::consts::TAU;
 

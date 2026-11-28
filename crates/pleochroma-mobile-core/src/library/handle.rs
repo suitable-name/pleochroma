@@ -10,7 +10,7 @@ use std::{
     },
 };
 
-use pleochroma_vault::db::sqlite::Database;
+use pleochroma_vault::db::sqlite::{Database, LibraryTooNew};
 
 use crate::platform::AppDirs;
 
@@ -50,8 +50,15 @@ impl LibraryHandle {
         let path_text = path
             .to_str()
             .ok_or_else(|| "The library's path is not valid text.".to_owned())?;
-        let database = Database::new(Some(path_text))
-            .map_err(|error| format!("The library could not be opened: {error:#}."))?;
+        // A library written by a newer build (`LibraryTooNew`) is answered with that error's own
+        // message, which tells the user to update the app; the phone never falls back to an
+        // empty library without saying why.
+        let database = Database::new(Some(path_text)).map_err(|error| {
+            error.downcast_ref::<LibraryTooNew>().map_or_else(
+                || format!("The library could not be opened: {error:#}."),
+                ToString::to_string,
+            )
+        })?;
         Ok(Self {
             db: Arc::new(Mutex::new(database)),
             revision,

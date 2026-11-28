@@ -1196,7 +1196,7 @@ fn durability_detail(material: &GemMaterial, built_in: bool, facts: GemFacts) ->
         TIP_NOT_ENTERED
     };
     let field_note = |field: GemField| -> String {
-        data.map(|d| {
+        data.map_or_default(|d| {
             d.notes
                 .iter()
                 .filter(|n| n.field == field)
@@ -1204,7 +1204,6 @@ fn durability_detail(material: &GemMaterial, built_in: bool, facts: GemFacts) ->
                 .collect::<Vec<_>>()
                 .join(" ")
         })
-        .unwrap_or_default()
     };
     let with_note = |mut row: DetailRow, field: GemField| {
         row.note = field_note(field);
@@ -1253,9 +1252,7 @@ fn durability_detail(material: &GemMaterial, built_in: bool, facts: GemFacts) ->
         GemField::Fracture,
     ));
 
-    let row_notes: Vec<&str> = data
-        .map(|d| d.notes.iter().map(|n| n.text).collect())
-        .unwrap_or_default();
+    let row_notes: Vec<&str> = data.map_or_default(|d| d.notes.iter().map(|n| n.text).collect());
     let notes: Vec<String> = facts
         .notes
         .iter()
@@ -1448,15 +1445,13 @@ fn source_groups(
         });
     }
     let color_lines: Vec<String> = match &variant.provenance {
-        VariantProvenance::MaterialDefault => provenance
-            .map(|p| {
-                let mut line = format!("Absorption: {}", p.absorption);
-                if p.absorption_estimated {
-                    line.push_str(" (partly estimated)");
-                }
-                vec![line]
-            })
-            .unwrap_or_default(),
+        VariantProvenance::MaterialDefault => provenance.map_or_default(|p| {
+            let mut line = format!("Absorption: {}", p.absorption);
+            if p.absorption_estimated {
+                line.push_str(" (partly estimated)");
+            }
+            vec![line]
+        }),
         VariantProvenance::BuiltIn {
             sources, estimated, ..
         } => {

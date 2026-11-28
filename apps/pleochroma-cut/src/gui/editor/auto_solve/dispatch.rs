@@ -9,9 +9,9 @@ use crate::{
     EditorModel, EditorTierItem, MainWindow,
     bridge::render_thread::RenderContext,
     gui::editor::state::{
-        apply_multi_selection, design_to_gpu_planes, manufacturability_warnings_tagged,
-        status_text_and_is_problem, status_text_and_is_problem_from_solved, tier_items,
-        tier_items_from_solved, yield_report_texts, yield_report_texts_from_solved,
+        apply_multi_selection, design_to_gpu_planes, status_text_and_is_problem,
+        status_text_and_is_problem_from_solved, tier_items, tier_items_from_solved,
+        yield_report_texts, yield_report_texts_from_solved,
     },
 };
 use pleochroma::{
@@ -22,7 +22,10 @@ use pleochroma::{
     optics::materials::GemMaterial,
 };
 use pleochroma_cut_core::{Design, DesignSolveError};
-use pleochroma_editor::solve_policy::SOLVING_TICK_INTERVAL as TICK_INTERVAL;
+use pleochroma_editor::{
+    solve_policy::SOLVING_TICK_INTERVAL as TICK_INTERVAL,
+    view_model::rows::{WarningCounts, manufacturability_warnings_counted},
+};
 use slint::{ComponentHandle, Weak};
 use std::{
     collections::BTreeSet,
@@ -69,6 +72,20 @@ pub(in crate::gui::editor) fn cancel_in_flight_solve() {
     });
 }
 
+/// Drops the solve that is only QUEUED: the [`PendingDispatch`] that waits for the in-flight worker
+/// and the debounced auto-solve timer. Unlike [`cancel_in_flight_solve`] it leaves the running
+/// worker and `current_seq` alone.
+///
+/// A finish-only edit that keeps the solve calls it: the kept masts already describe the design,
+/// so a queued re-solve would only put the strip back on "Solving..." for nothing.
+pub(in crate::gui::editor) fn clear_queued_solve() {
+    RUNTIME.with(|cell| {
+        let mut rt = cell.borrow_mut();
+        rt.debounce = None;
+        rt.pending_dispatch = None;
+    });
+}
+
 /// [`cancel_in_flight_solve`] plus the `EditorModel` reset that "Abandon Solve" applies.
 /// This is the cancel closure of the background-solve activity, so cancelling from the
 /// status strip behaves the same as the command bar button.
@@ -97,8 +114,11 @@ struct PanelInputs {
     tiers: Vec<EditorTierItem>,
     status_text: String,
     status_is_problem: bool,
-    /// `(tier index, warning text)` pairs, so each warning can be tied to its tier row.
+    /// Every finding as `(table row, warning text)` pairs, so each warning can be tied to its tier
+    /// row (`rows::NO_ROW` for one about the whole design).
     warnings: Vec<(usize, String)>,
+    /// The counts of the same pass, for the status strip.
+    warning_counts: WarningCounts,
     yield_texts: (String, String, String, String),
     planes: Vec<GpuFacetPlane>,
     /// The frosted planes among `planes` (`Design::frosted_planes_from_solved`); empty for
@@ -146,11 +166,13 @@ fn panel_inputs(
         super::replan::design_to_gpu_tools_from_solved(design, solved.map(Vec::as_slice));
     let Some(solved) = solved else {
         let (status_text, status_is_problem) = status_text_and_is_problem(design);
+        let (warnings, warning_counts) = manufacturability_warnings_counted(design, None);
         return PanelInputs {
             tiers: tier_items(design, n_d),
             status_text,
             status_is_problem,
-            warnings: manufacturability_warnings_tagged(design, None),
+            warnings,
+            warning_counts,
             yield_texts: yield_report_texts(design, custom_sg),
             planes: design_to_gpu_planes(design),
             frosted: Vec::new(),
@@ -160,11 +182,13 @@ fn panel_inputs(
         };
     };
     let (status_text, status_is_problem) = status_text_and_is_problem_from_solved(design, solved);
+    let (warnings, warning_counts) = manufacturability_warnings_counted(design, Some(solved));
     PanelInputs {
         tiers: tier_items_from_solved(design, solved, n_d),
         status_text,
         status_is_problem,
-        warnings: manufacturability_warnings_tagged(design, Some(solved)),
+        warnings,
+        warning_counts,
         yield_texts: yield_report_texts_from_solved(design, solved, custom_sg),
         planes: super::replan::design_to_gpu_planes_from_solved(design, solved),
         frosted: design.frosted_planes_from_solved(solved),
@@ -294,6 +318,7 @@ fn solve_and_build_result(
         status_text,
         status_is_problem,
         warnings,
+        warning_counts,
         yield_texts,
         planes,
         frosted,
@@ -322,6 +347,7 @@ fn solve_and_build_result(
         status_text,
         status_is_problem,
         warnings,
+        warning_counts,
         yield_texts,
         planes,
         frosted,

@@ -145,7 +145,7 @@ fn resetting_the_pose_keeps_a_lock_and_a_reason_and_drops_an_empty_row() {
 }
 
 #[test]
-fn deleting_a_plan_clears_its_stone_choices() {
+fn removing_a_plans_stored_data_clears_its_stone_choices() {
     let db = in_memory_db();
     let full = StoneChoiceRow {
         locked: true,
@@ -156,4 +156,67 @@ fn deleting_a_plan_clears_its_stone_choices() {
     db.delete_rough_colour(3).unwrap();
     assert_eq!(db.stone_choices(3).unwrap(), Vec::new());
     assert_eq!(db.stone_choices(4).unwrap(), [full]);
+}
+
+/// Deleting a saved plan removes its stone choices in the same transaction; another plan's stay,
+/// and the plain delete leaves the choices where they are.
+#[test]
+fn deleting_a_saved_plan_with_its_children_clears_its_stone_choices() {
+    let db = in_memory_db();
+    let full = StoneChoiceRow {
+        locked: true,
+        ..choice(0, 0, 0)
+    };
+    let kept = db.save_rough_plan("Kept", 1, "{}", "kept", 10).unwrap();
+    let gone = db.save_rough_plan("Gone", 1, "{}", "gone", 10).unwrap();
+    let plain = db.save_rough_plan("Plain", 1, "{}", "plain", 10).unwrap();
+    for plan in [kept, gone, plain] {
+        db.set_stone_choice(plan, &full).unwrap();
+    }
+
+    assert_eq!(db.delete_saved_rough_plan(plain).unwrap(), 1);
+    assert_eq!(
+        db.stone_choices(plain).unwrap(),
+        std::slice::from_ref(&full),
+        "the plain delete leaves the choices"
+    );
+
+    assert_eq!(db.delete_saved_rough_plan_with_children(gone).unwrap(), 1);
+    assert_eq!(db.stone_choices(gone).unwrap(), Vec::new());
+    assert_eq!(db.stone_choices(kept).unwrap(), [full]);
+}
+
+/// A stored index outside the `u32` range or a pose above 255 is an error, not a wrapped value.
+#[test]
+fn a_stored_value_out_of_range_is_an_error() {
+    let db = in_memory_db();
+    db.set_stone_choice(
+        7,
+        &StoneChoiceRow {
+            locked: true,
+            ..choice(0, 1, 2)
+        },
+    )
+    .unwrap();
+    db.conn
+        .execute("UPDATE stone_pose_choice SET pose = 256", [])
+        .unwrap();
+    assert!(db.stone_choices(7).is_err());
+    db.conn
+        .execute(
+            "UPDATE stone_pose_choice SET pose = 2, stone_index = -1",
+            [],
+        )
+        .unwrap();
+    assert!(db.stone_choices(7).is_err());
+}
+
+/// A file without the table reads as "no choices", as a read-only open of an older file does.
+#[test]
+fn a_database_without_the_table_has_no_choices() {
+    let db = in_memory_db();
+    db.conn
+        .execute_batch("DROP TABLE stone_pose_choice;")
+        .unwrap();
+    assert_eq!(db.stone_choices(1).unwrap(), Vec::new());
 }

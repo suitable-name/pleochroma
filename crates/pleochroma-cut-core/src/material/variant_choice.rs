@@ -1,7 +1,5 @@
 //! [`VariantChoice`]: the snapshot of a color variant a design carries.
 //!
-//! The snapshot of a color variant that a design carries.
-//!
 //! A design that picks a named color variant ("Sapphire / Padparadscha") copies the variant's
 //! whole per-axis absorption tensor into its [`super::MaterialSelection`]. The design then
 //! renders the same without the variant library, on another machine and in the browser, and

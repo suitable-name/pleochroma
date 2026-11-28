@@ -6,7 +6,7 @@ use pleochroma::{
     geometry::cuts::StandardGemCuts,
     optics::chromophore::{ChromophoreCatalogue, ColorRecipe, ResolvedBands, resolve},
 };
-use pleochroma_cut_core::{material::ColorMode, native::color_recipe_dto};
+use pleochroma_cut_core::{material::ColorMode, native::try_color_recipe_dto};
 
 fn spec_with(mode: Option<&ColorMode>, rgb: [f32; 3]) -> CustomMaterialSpec {
     CustomMaterialSpec {
@@ -15,7 +15,7 @@ fn spec_with(mode: Option<&ColorMode>, rgb: [f32; 3]) -> CustomMaterialSpec {
         dispersion_delta: 0.018,
         birefringence_delta: -0.008,
         absorption_rgb: Some(rgb.map(f64::from)),
-        color_recipe: mode.map(color_recipe_dto),
+        color_recipe: mode.and_then(try_color_recipe_dto),
         absorption_bands: Vec::new(),
         crystal_system: String::new(),
         optical_character: String::new(),
@@ -58,7 +58,7 @@ fn a_pure_host_physics_material_takes_the_default_stone_width() {
     let spec = spec_with(Some(&mode), mode.fallback_rgb());
     assert!(spec.is_physics_color());
     let material_spec = MaterialSpec {
-        custom_materials: vec![spec.to_gem_material()],
+        custom_materials: vec![spec.try_to_gem_material().expect("a usable snapshot")],
         ..MaterialSpec::catalogue("Ruby X")
     };
     let physics = resolve_scene_material(&material_spec, &planes).expect("resolves");
@@ -70,7 +70,11 @@ fn a_pure_host_physics_material_takes_the_default_stone_width() {
         physics.absorption_path_scale
     );
     let fantasy = MaterialSpec {
-        custom_materials: vec![spec_with(None, [0.2, 0.6, 0.3]).to_gem_material()],
+        custom_materials: vec![
+            spec_with(None, [0.2, 0.6, 0.3])
+                .try_to_gem_material()
+                .expect("a usable snapshot"),
+        ],
         ..MaterialSpec::catalogue("Ruby X")
     };
     let plain = resolve_scene_material(&fantasy, &planes).expect("resolves");
@@ -119,7 +123,7 @@ fn a_physics_recipe_fills_the_scenes_fluorescence() {
         hdr_id: None,
     };
     let ruby = scene_spec(MaterialSpec {
-        custom_materials: vec![custom.to_gem_material()],
+        custom_materials: vec![custom.try_to_gem_material().expect("a usable snapshot")],
         ..MaterialSpec::catalogue("Ruby X")
     });
     let customs = [custom];

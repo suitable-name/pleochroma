@@ -87,7 +87,8 @@ const fn preferred(kind: OrientationRuleKind, tolerance_deg: f64) -> Orientation
 /// | Emerald | Table Across, 20 degrees |
 /// | Aquamarine, Benitoite | In Table Plane, 15 degrees |
 /// | Tourmaline | In Table Plane, 10 degrees (the open or closed c-axis note is the cutter's) |
-/// | Zircon, Synthetic Moissanite, Peridot | Table Across, 15 degrees (doubling) |
+/// | Zircon, Synthetic Moissanite | Table Across, 15 degrees (doubling) |
+/// | Peridot | Table Across, 15 degrees (reduces doubling, see below) |
 /// | Rutile | Table Across, 10 degrees |
 /// | Tanzanite | Best Blue Face-Up, 15 degrees |
 /// | Alexandrite | Strongest Color Change, 15 degrees |
@@ -95,6 +96,12 @@ const fn preferred(kind: OrientationRuleKind, tolerance_deg: f64) -> Orientation
 /// | an isotropic material | none |
 /// | a custom pleochroic uniaxial material | Table Across, 15 degrees |
 /// | a custom pleochroic biaxial material | none |
+///
+/// Peridot is biaxial and the rule puts its Crystal Axis (gamma) through the table. The face-up
+/// birefringence is then beta minus alpha, about half the largest one of the stone, so the rule
+/// reduces doubling. It does not remove it, as it does for the uniaxial Zircon and Moissanite,
+/// where the axis through the table is the direction of no doubling at all; for a biaxial stone
+/// only an optic axis has none, and the optic axes lie in the alpha-gamma plane.
 #[must_use]
 pub fn default_rule(material: &GemMaterial) -> Option<OrientationRule> {
     use OrientationRuleKind::{FaceUp, InTablePlane, TableAcross};
@@ -102,6 +109,8 @@ pub fn default_rule(material: &GemMaterial) -> Option<OrientationRule> {
         return None;
     }
     let rule = match material.name.as_str() {
+        // Peridot is biaxial: gamma through the table lowers the face-up doubling to beta minus
+        // alpha, it does not remove it as it does for the uniaxial stones (see the table above).
         "Sapphire" | "Ruby" | "Zircon" | "Synthetic Moissanite" | "Peridot" => {
             preferred(TableAcross, DEFAULT_TOLERANCE_DEG)
         }
@@ -122,13 +131,13 @@ pub fn default_rule(material: &GemMaterial) -> Option<OrientationRule> {
         | "Topaz"
         | "Chrysoberyl (Yellow)"
         | "Morganite" => return None,
-        // A custom material (not a built-in): the doubling rule when its absorption is
-        // pleochroic and its recipe uniaxial, none otherwise. A biaxial recipe has no single
+        // A custom material (not a built-in): the Table Across color rule when its absorption
+        // is pleochroic and its recipe uniaxial, none otherwise. A biaxial recipe has no single
         // axis to put through the table (gamma through the table is only one of its three
         // face-up colors), so it proposes nothing.
         // (`by_name` would also match a built-in name inside a longer custom one, so compare
         // the names exactly.)
-        name if !GemMaterial::all_materials()
+        name if !GemMaterial::built_in()
             .iter()
             .any(|built_in| built_in.name.eq_ignore_ascii_case(name))
             && material.absorption.is_pleochroic

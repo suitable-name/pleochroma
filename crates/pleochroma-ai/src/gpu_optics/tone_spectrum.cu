@@ -28,7 +28,7 @@ extern "C" __global__ void tone_exponentials(
     const double* a = alpha + (m[0] * wavelengths + wavelength) * 3;
     double depth;
     if (m[1]) {
-        depth = p[4] * fma(a[2], p[3], fma(a[1], p[2], a[0] * p[1]));
+        depth = p[4] * (a[2] * p[3] + (a[1] * p[2] + a[0] * p[1]));
     } else {
         // Histogram p[1] is already multiplied by the absorption scale on the host,
         // exactly where the CPU reference rounds that multiplication.
@@ -44,7 +44,7 @@ extern "C" __global__ void tone_resident_exponentials(const double* paths,const 
  unsigned row=row_start+job/wavelengths,wave=job%wavelengths,lo=0,hi=group_count;
  while(lo+1<hi){unsigned mid=(lo+hi)/2;if(groups[6*mid]<=row)lo=mid;else hi=mid;}
  const unsigned* g=groups+6*lo;const double* p=paths+5*(g[2]*4096+row-g[0]);const double* a=alpha+(g[2]*wavelengths+wave)*3;
- double depth=g[5]?p[4]*fma(a[2],p[3],fma(a[1],p[2],a[0]*p[1])):a[g[4]]*p[1];
+ double depth=g[5]?p[4]*(a[2]*p[3]+(a[1]*p[2]+a[0]*p[1])):a[g[4]]*p[1];
  output[job]=exp(-depth);
 }
 extern "C" __global__ void tone_resident_reduce(const double* paths,const double* exponentials,
@@ -53,7 +53,7 @@ extern "C" __global__ void tone_resident_reduce(const double* paths,const double
  unsigned wave=job%wavelengths;const unsigned* g=groups+6*(job/wavelengths);
  unsigned begin=g[0]>row_start?g[0]:row_start,end=g[1]<row_start+rows?g[1]:row_start+rows;if(begin>=end)return;
  unsigned target=(g[2]*3+g[3])*wavelengths+wave;double sum=sums[target];
- for(unsigned row=begin;row<end;row++)sum=fma(paths[5*(g[2]*4096+row-g[0])],exponentials[(row-row_start)*wavelengths+wave],sum);
+ for(unsigned row=begin;row<end;row++)sum=sum+paths[5*(g[2]*4096+row-g[0])]*exponentials[(row-row_start)*wavelengths+wave];
  sums[target]=sum;
 }
 
@@ -71,7 +71,7 @@ extern "C" __global__ void tone_ordered_reduce(
     unsigned target = g[2] * wavelengths + wavelength;
     double sum = sums[target];
     for (unsigned row = g[0]; row < g[0] + g[1]; ++row) {
-        sum = fma(paths[5 * row], exponentials[row * wavelengths + wavelength], sum);
+        sum = sum + paths[5 * row] * exponentials[row * wavelengths + wavelength];
     }
     sums[target] = sum;
 }

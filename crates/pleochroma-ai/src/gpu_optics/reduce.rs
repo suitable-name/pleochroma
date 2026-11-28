@@ -70,7 +70,7 @@ pub(super) fn reduce(
                 let ed = Vec3::from_slice(&e[6..9]);
                 let separation = od.cross(ed).length().atan2(od.dot(ed)).to_degrees() * 60.0;
                 let weight = o[1] * e[1] * o[10].max(0.0) * e[10].max(0.0);
-                doubling_angle = separation.mul_add(weight, doubling_angle);
+                doubling_angle += separation * weight;
                 doubling_weight += weight;
             }
         }
@@ -88,6 +88,10 @@ pub(super) fn reduce(
             0.0
         },
         aset: None,
+        // A pass that returned no ray record at all measured nothing; the Fire-less pass never
+        // computes fire or scintillation, so those two figures stay the neutral defaults.
+        measured: total > 0,
+        fire_and_scintillation_measured: false,
     };
     Ok(PoseResult {
         metrics,

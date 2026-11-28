@@ -46,10 +46,8 @@ use pleochroma::geometry::{
     stone_metrics::{SolidMesh, SolidStatus, build_solid_mesh},
 };
 use pleochroma_cut_core::{
-    ConstraintTier, Design, Edit, critical_angle_deg,
-    design::hinge::FacetSide,
-    manufacturability::check_cut_order,
-    optics_hints::{MAX_RETARGET_ANGLE_DEG, is_horizontal_angle_deg},
+    ConstraintTier, Design, Edit, critical_angle_deg, design::hinge::FacetSide,
+    is_horizontal_angle, manufacturability::check_cut_order, optics_hints::MAX_RETARGET_ANGLE_DEG,
 };
 use std::{collections::BTreeSet, ops::Range};
 
@@ -407,7 +405,7 @@ fn steepen_pavilion(design: &Design, tier: usize, n_d: f64) -> Result<FixPlan, S
              instead."
         ));
     }
-    if is_horizontal_angle_deg(source.angle_deg) {
+    if is_horizontal_angle(source.angle_deg) {
         return Err(format!(
             "{label} is a flat facet and has no angle to steepen."
         ));
@@ -470,7 +468,7 @@ fn steepen_pavilion(design: &Design, tier: usize, n_d: f64) -> Result<FixPlan, S
 /// Whether the design has a table: a flat facet on the crown side.
 pub(super) fn has_table(design: &Design) -> bool {
     design.tiers.iter().any(|tier| {
-        is_horizontal_angle_deg(tier.angle_deg)
+        is_horizontal_angle(tier.angle_deg)
             && FacetSide::of_angle_deg(tier.angle_deg) == FacetSide::Crown
     })
 }

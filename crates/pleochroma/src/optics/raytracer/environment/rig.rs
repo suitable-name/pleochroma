@@ -18,6 +18,28 @@ use super::{
 };
 use crate::optics::studio_rig::RING_LIGHT_COUNT;
 use glam::Vec3;
+use std::cell::Cell;
+
+thread_local! {
+    /// The last head-shadow size this thread asked [`head_shadow_cosines_cached`] for, as bits,
+    /// with its cosine pair.
+    static LAST_HEAD_SHADOW: Cell<Option<(u32, [f32; 2])>> = const { Cell::new(None) };
+}
+
+/// [`head_shadow_cosines`], remembered per thread for the size of the last call: a frame looks
+/// up every escape with one size, so the two `cos` calls of a non-default size run once, and the
+/// pair is the same bits.
+fn head_shadow_cosines_cached(deg: f32) -> [f32; 2] {
+    let bits = deg.to_bits();
+    LAST_HEAD_SHADOW.with(|last| match last.get() {
+        Some((cached, pair)) if cached == bits => pair,
+        _ => {
+            let pair = head_shadow_cosines(deg);
+            last.set(Some((bits, pair)));
+            pair
+        }
+    })
+}
 
 /// Spectral radiance of channel `lambda_nm` for a missed ray in direction `dir`.
 ///
@@ -57,7 +79,7 @@ pub fn sample_environment_channel(
                 exposure,
                 rig,
                 observer,
-                head_shadow_cosines(head_shadow_deg),
+                head_shadow_cosines_cached(head_shadow_deg),
                 backdrop,
             )
         }
@@ -117,7 +139,7 @@ pub fn horizon_blend(d: Vec3) -> f32 {
 /// Only the illuminant's spectral power differs between the channels that look at the
 /// same direction, so the geometry (normalisation, dot products, `powi`s, smoothsteps) is
 /// built once per direction and [`Self::radiance`] finishes each channel with the same
-/// multiplies and fused multiply-adds, in the same order, the one-shot evaluation used.
+/// multiplies and fused multiply-adds, in the same order, as the WGSL twin.
 #[derive(Clone, Copy)]
 enum DirectionLighting {
     /// The analytic studio rig: the backdrop term plus the key, fill and ring intensities
@@ -246,20 +268,146 @@ fn lit_ground(horizon: f32, vis: f32, tray: f32, own_ground: f32) -> f32 {
     }
 }
 
-fn iso_hemisphere_lighting(
-    d: Vec3,
-    observer: Vec3,
-    shadow: [f32; 2],
-    tray: f32,
-) -> DirectionLighting {
+/// One direction's lighting before the tray enters: every value of a model that does not
+/// depend on the tray.
+///
+/// The tray reaches each model only in its ending, so [`Self::finish`] completes the same
+/// direction for any number of tray values (a landing on the paper reads one per channel)
+/// while the rest is evaluated once.
+#[derive(Clone, Copy)]
+enum LightingBase {
+    /// The analytic studio rig, as [`DirectionLighting::Rig`] without its ground.
+    Rig {
+        /// Backdrop intensity.
+        bg_val: f32,
+        /// Key softbox intensity.
+        softbox: Option<f32>,
+        /// Fill softbox intensity.
+        fill: Option<f32>,
+        /// Intensities of the ring emitters that passed their threshold, in ring order.
+        ring: [f32; RING_LIGHT_COUNT],
+        /// How many leading entries of `ring` are live.
+        ring_len: usize,
+        /// The horizon blend, evaluated only when a tray was asked for.
+        horizon: Option<f32>,
+    },
+    /// The iso hemisphere: horizon blend and observer visibility.
+    Iso {
+        /// Horizon blend.
+        horizon: f32,
+        /// Observer visibility.
+        vis: f32,
+    },
+    /// A lit model with its own ground (light tent, daylight dome).
+    Lit {
+        /// The sky or walls, already scaled by `horizon * vis`.
+        above: f32,
+        /// Horizon blend.
+        horizon: f32,
+        /// Observer visibility.
+        vis: f32,
+        /// The model's ground when there is no tray.
+        own_ground: f32,
+    },
+    /// The daylight dome plus the sun disc, added after the ground.
+    LitSun {
+        /// The sky, already scaled by `horizon * vis`.
+        above: f32,
+        /// Horizon blend.
+        horizon: f32,
+        /// Observer visibility.
+        vis: f32,
+        /// The model's ground when there is no tray.
+        own_ground: f32,
+        /// The sun disc's radiance factor.
+        sun: f32,
+    },
+    /// The ASET zones: the three zone amplitudes and the share below the horizon.
+    Aset {
+        /// Red zone amplitude.
+        red: f32,
+        /// Green zone amplitude.
+        green: f32,
+        /// Blue zone amplitude.
+        blue: f32,
+        /// `1 - horizon_blend`.
+        below: f32,
+    },
+}
+
+impl LightingBase {
+    /// Completes the direction's lighting under `tray` (`0.0` is As Lit).
+    fn finish(&self, tray: f32, exposure: f32) -> DirectionLighting {
+        match *self {
+            Self::Rig {
+                bg_val,
+                softbox,
+                fill,
+                ring,
+                ring_len,
+                horizon,
+            } => {
+                // The tray replaces everything below the horizon:
+                // `fma(h, rig, ((g * tray) * exposure) * S)`.
+                // The rig ignores the observer, so the tray does too.
+                let ground = horizon
+                    .filter(|_| tray > 0.0)
+                    .map(|horizon| (horizon, ((1.0 - horizon) * tray) * exposure));
+                DirectionLighting::Rig {
+                    bg_val,
+                    softbox,
+                    fill,
+                    ring,
+                    ring_len,
+                    ground,
+                }
+            }
+            Self::Iso { horizon, vis } => {
+                if tray > 0.0 {
+                    // fma((1 - horizon) * vis, tray, horizon * vis)
+                    DirectionLighting::Scaled(((1.0 - horizon) * vis).mul_add(tray, horizon * vis))
+                } else {
+                    DirectionLighting::Scaled(horizon * vis)
+                }
+            }
+            Self::Lit {
+                above,
+                horizon,
+                vis,
+                own_ground,
+            } => {
+                let ground = lit_ground(horizon, vis, tray, own_ground);
+                DirectionLighting::Scaled(above + ground)
+            }
+            Self::LitSun {
+                above,
+                horizon,
+                vis,
+                own_ground,
+                sun,
+            } => {
+                let ground = lit_ground(horizon, vis, tray, own_ground);
+                DirectionLighting::Scaled((above + ground) + sun)
+            }
+            Self::Aset {
+                red,
+                green,
+                blue,
+                below,
+            } => DirectionLighting::Banded {
+                red,
+                green,
+                blue,
+                tray_ground: if tray > 0.0 { below * tray } else { 0.0 },
+            },
+        }
+    }
+}
+
+fn iso_hemisphere_lighting(d: Vec3, observer: Vec3, shadow: [f32; 2]) -> LightingBase {
     let horizon = horizon_blend(d);
     let vis = observer_visibility(d, observer, shadow);
-    if tray > 0.0 {
-        // fma((1 - horizon) * vis, tray, horizon * vis)
-        DirectionLighting::Scaled(((1.0 - horizon) * vis).mul_add(tray, horizon * vis))
-    } else {
-        DirectionLighting::Scaled(horizon * vis)
-    }
+    LightingBase::Iso { horizon, vis }
 }
 
 fn light_tent_lighting(
@@ -269,8 +417,7 @@ fn light_tent_lighting(
     rig: &crate::optics::studio_rig::StudioRig,
     observer: Vec3,
     shadow: [f32; 2],
-    tray: f32,
-) -> DirectionLighting {
+) -> LightingBase {
     let horizon = horizon_blend(d);
     // Tent walls: 0.14 at the girdle plane rising to 0.22 at the zenith -- middle grey
     // after the ACES curve, so a facet that sees nothing but the tent is grey, not
@@ -300,8 +447,12 @@ fn light_tent_lighting(
         * tent.spark;
     let vis = observer_visibility(d, observer, shadow);
     let above = ((walls + key) + spark) * (horizon * vis);
-    let ground = lit_ground(horizon, vis, tray, tent.ground);
-    DirectionLighting::Scaled(above + ground)
+    LightingBase::Lit {
+        above,
+        horizon,
+        vis,
+        own_ground: tent.ground,
+    }
 }
 
 fn daylight_dome_lighting(
@@ -309,8 +460,7 @@ fn daylight_dome_lighting(
     rig: &crate::optics::studio_rig::StudioRig,
     observer: Vec3,
     shadow: [f32; 2],
-    tray: f32,
-) -> DirectionLighting {
+) -> LightingBase {
     let horizon = horizon_blend(d);
     let sun_dot = d.dot(rig.key_dir);
     // A clear sky is brightest at the horizon and around the sun, darkest at the zenith.
@@ -323,8 +473,12 @@ fn daylight_dome_lighting(
     // Sky only: the sun disc belongs to `DaylightSun`, not to the dome.
     let vis = observer_visibility(d, observer, shadow);
     let above = (sky + aureole) * (horizon * vis);
-    let ground = lit_ground(horizon, vis, tray, 0.04);
-    DirectionLighting::Scaled(above + ground)
+    LightingBase::Lit {
+        above,
+        horizon,
+        vis,
+        own_ground: 0.04,
+    }
 }
 
 fn studio_rig_lighting(
@@ -333,8 +487,8 @@ fn studio_rig_lighting(
     exposure: f32,
     rig: &crate::optics::studio_rig::StudioRig,
     ambient_fill: bool,
-    tray: f32,
-) -> DirectionLighting {
+    ground_wanted: bool,
+) -> LightingBase {
     // 1. Ambient backdrop (neutral dark charcoal); absent for the UV lamps (dark room).
     let bg_val = if ambient_fill {
         0.012f32.mul_add(d.y.mul_add(0.5, 0.5), 0.015).max(0.005) * exposure
@@ -362,20 +516,50 @@ fn studio_rig_lighting(
         }
     }
 
-    // The tray replaces everything below the horizon: `fma(h, rig, ((g * tray) * exposure) * S)`.
-    // The rig ignores the observer, so the tray does too.
-    let ground = (tray > 0.0).then(|| {
-        let horizon = horizon_blend(d);
-        (horizon, ((1.0 - horizon) * tray) * exposure)
-    });
+    // Only a tray puts the horizon blend into the result.
+    let horizon = ground_wanted.then(|| horizon_blend(d));
 
-    DirectionLighting::Rig {
+    LightingBase::Rig {
         bg_val,
         softbox,
         fill,
         ring: sparks,
         ring_len,
-        ground,
+        horizon,
+    }
+}
+
+/// Evaluates `lighting_preset`'s tray-independent lighting of `dir` once.
+///
+/// `ground_wanted` is whether any tray value will be applied (`tray > 0.0`); the studio rig
+/// then also evaluates the horizon blend its ground needs.
+fn direction_lighting_base(
+    dir: Vec3,
+    lighting_preset: LightingPreset,
+    exposure: f32,
+    rig: &crate::optics::studio_rig::StudioRig,
+    observer: Vec3,
+    shadow: [f32; 2],
+    ground_wanted: bool,
+) -> LightingBase {
+    let d = dir.normalize();
+    let LightingRigParams {
+        spot_mult, tent, ..
+    } = lighting_preset.params();
+    match lighting_preset.model() {
+        LightingModel::Studio => studio_rig_lighting(
+            d,
+            spot_mult,
+            exposure,
+            rig,
+            lighting_preset.has_ambient_fill(),
+            ground_wanted,
+        ),
+        LightingModel::IsoHemisphere => iso_hemisphere_lighting(d, observer, shadow),
+        LightingModel::LightTent => light_tent_lighting(d, spot_mult, tent, rig, observer, shadow),
+        LightingModel::DaylightDome => daylight_dome_lighting(d, rig, observer, shadow),
+        LightingModel::Aset => aset_radiance(d, rig, observer, shadow),
+        LightingModel::DaylightSun => daylight_sun_radiance(d, rig, observer, shadow),
     }
 }
 
@@ -392,27 +576,16 @@ fn direction_lighting(
     shadow: [f32; 2],
     tray: f32,
 ) -> DirectionLighting {
-    let d = dir.normalize();
-    let LightingRigParams {
-        spot_mult, tent, ..
-    } = lighting_preset.params();
-    match lighting_preset.model() {
-        LightingModel::Studio => studio_rig_lighting(
-            d,
-            spot_mult,
-            exposure,
-            rig,
-            lighting_preset.has_ambient_fill(),
-            tray,
-        ),
-        LightingModel::IsoHemisphere => iso_hemisphere_lighting(d, observer, shadow, tray),
-        LightingModel::LightTent => {
-            light_tent_lighting(d, spot_mult, tent, rig, observer, shadow, tray)
-        }
-        LightingModel::DaylightDome => daylight_dome_lighting(d, rig, observer, shadow, tray),
-        LightingModel::Aset => aset_radiance(d, rig, observer, shadow, tray),
-        LightingModel::DaylightSun => daylight_sun_radiance(d, rig, observer, shadow, tray),
-    }
+    direction_lighting_base(
+        dir,
+        lighting_preset,
+        exposure,
+        rig,
+        observer,
+        shadow,
+        tray > 0.0,
+    )
+    .finish(tray, exposure)
 }
 
 /// The wavelength-independent geometry of `lighting_preset` along `dir` at exposure 1 with no
@@ -446,14 +619,13 @@ fn aset_radiance(
     _rig: &crate::optics::studio_rig::StudioRig,
     _observer: Vec3,
     _shadow: [f32; 2],
-    tray: f32,
-) -> DirectionLighting {
+) -> LightingBase {
     let [red, green, blue, below] = aset_zone_amplitudes(d);
-    DirectionLighting::Banded {
+    LightingBase::Aset {
         red,
         green,
         blue,
-        tray_ground: if tray > 0.0 { below * tray } else { 0.0 },
+        below,
     }
 }
 
@@ -488,8 +660,7 @@ fn daylight_sun_radiance(
     rig: &crate::optics::studio_rig::StudioRig,
     observer: Vec3,
     shadow: [f32; 2],
-    tray: f32,
-) -> DirectionLighting {
+) -> LightingBase {
     let horizon = horizon_blend(d);
     let sun_dot = d.dot(rig.key_dir);
     let sky = 0.08f32.mul_add(1.0 - d.y.max(0.0), 0.10);
@@ -499,13 +670,18 @@ fn daylight_sun_radiance(
     let aureole = (glow4 * glow4) * 0.30;
     let vis = observer_visibility(d, observer, shadow);
     let above = (sky + aureole) * (horizon * vis);
-    let ground = lit_ground(horizon, vis, tray, 0.04);
     let sun = if sun_dot >= SUN_DISC_COS {
         sun_radiance_factor(rig.key_dir)
     } else {
         0.0
     };
-    DirectionLighting::Scaled((above + ground) + sun)
+    LightingBase::LitSun {
+        above,
+        horizon,
+        vis,
+        own_ground: 0.04,
+        sun,
+    }
 }
 
 /// Radiance along `dir` for a pre-built [`StudioRig`](crate::optics::studio_rig::StudioRig).
@@ -736,6 +912,43 @@ fn sample_studio_environment_channels<const N: usize>(
     })
 }
 
+/// Samples the studio rig at every wavelength in `lambdas` along the same `dir`, channel `k`
+/// over its own tray `trays[k]`.
+///
+/// The direction's tray-independent lighting is evaluated once; each channel then finishes it
+/// with its tray and its [`studio_spec_power`]. Element `k` equals
+/// [`sample_studio_environment_with_rig_shadow_tray`] at `lambdas[k]` and `trays[k]` bit for bit.
+#[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the single-wavelength entry's parameters plus the lambda and tray arrays"
+)]
+pub(super) fn sample_studio_environment_channels_with_trays<const N: usize>(
+    dir: Vec3,
+    lambdas: &[f32; N],
+    lighting_preset: LightingPreset,
+    exposure: f32,
+    rig: &crate::optics::studio_rig::StudioRig,
+    observer: Vec3,
+    shadow: [f32; 2],
+    trays: &[f32; N],
+) -> [f32; N] {
+    let ground_wanted = trays.iter().any(|&tray| tray > 0.0);
+    let base = direction_lighting_base(
+        dir,
+        lighting_preset,
+        exposure,
+        rig,
+        observer,
+        shadow,
+        ground_wanted,
+    );
+    std::array::from_fn(|k| {
+        base.finish(trays[k], exposure)
+            .radiance(studio_spec_power(lighting_preset, lambdas[k]), exposure)
+    })
+}
+
 /// Samples the escaped ray's environment at every wavelength in `lambdas`.
 ///
 /// All channels share the exit direction `dir`. Element
@@ -766,7 +979,7 @@ pub fn sample_environment_channels<const N: usize>(
                 exposure,
                 rig,
                 observer,
-                head_shadow_cosines(head_shadow_deg),
+                head_shadow_cosines_cached(head_shadow_deg),
                 backdrop,
             )
         }
@@ -795,7 +1008,8 @@ pub fn sample_environment_channels<const N: usize>(
 /// [`sample_environment_channels`] bit for bit. Inside the map the tray radiance is
 /// `backdrop * factor`, floored at `f32::MIN_POSITIVE`: a tray of exactly `0.0` would select
 /// As Lit's own ground, so a fully shadowed spot must stay positive. That branch evaluates the
-/// channels one by one and may differ from the hoisted function by Planck rounding.
+/// direction once and each channel's spectral power on its own, so it may differ from the hoisted
+/// function by Planck rounding.
 #[must_use]
 pub fn sample_environment_channels_at<const N: usize>(
     environment: EnvironmentSource<'_>,
@@ -805,20 +1019,31 @@ pub fn sample_environment_channels_at<const N: usize>(
     studio_rig: Option<&crate::optics::studio_rig::StudioRig>,
     observer: Vec3,
 ) -> [f32; N] {
-    if let EnvironmentSource::Studio { backdrop, .. } = environment
+    if let EnvironmentSource::Studio {
+        preset,
+        exposure,
+        head_shadow_deg,
+        backdrop,
+        ..
+    } = environment
         && let Some(factors) = environment
             .tray_shadow()
             .and_then(|map| map.factors_for(origin, dir, lambdas))
     {
-        return std::array::from_fn(|k| {
-            sample_environment_channel(
-                environment.with_backdrop((backdrop * factors[k]).max(f32::MIN_POSITIVE)),
-                dir,
-                lambdas[k],
-                studio_rig,
-                observer,
-            )
-        });
+        let rig = studio_rig
+            .expect("sample_environment_channels_at: Studio environment needs a pre-built rig");
+        let trays: [f32; N] =
+            std::array::from_fn(|k| (backdrop * factors[k]).max(f32::MIN_POSITIVE));
+        return sample_studio_environment_channels_with_trays(
+            dir,
+            lambdas,
+            preset,
+            exposure,
+            rig,
+            observer,
+            head_shadow_cosines_cached(head_shadow_deg),
+            &trays,
+        );
     }
     sample_environment_channels(environment, dir, lambdas, studio_rig, observer)
 }

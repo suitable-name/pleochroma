@@ -3,6 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(doc)]
+use super::limits::{MAX_PERFORMANCE_FILTERS, MAX_REQUEST_TEXT_BYTES};
 use super::{
     filter::{AttributeRangesWire, RangeFilterWire, SortOrderWire},
     record::{DesignRecord, DesignSummary, FrostedTierWire},
@@ -11,6 +13,9 @@ use crate::messages::ErrorMsg;
 
 /// One request in the read-only library-sync protocol. Request/response, not streamed like
 /// `RENDER`.
+///
+/// The serving side calls [`Self::validate`] before it uses a request: texts and filter
+/// lists have size limits (see [`MAX_REQUEST_TEXT_BYTES`] and [`MAX_PERFORMANCE_FILTERS`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum LibraryRequest {
     /// List/search designs -- mirrors
@@ -57,18 +62,24 @@ pub enum LibraryRequest {
     /// section.
     FetchAttachment { attachment_id: i64 },
     /// Keyset-paginated counterpart of [`Self::Search`], for a caller that needs the
-    /// WHOLE matching result set (mirrors `Database::search_diagrams_page`: same
-    /// filters, plus `cursor`).
+    /// WHOLE matching result set (mirrors `Database::search_diagrams_page`: the same
+    /// filters as [`Self::Search`] except the sort order, which is by entry id, plus
+    /// `cursor`).
     ///
     /// `cursor` is `None` for the first page, or `Some(entry_id)` of the last
     /// [`DesignSummary`] the previous page returned, to continue strictly after it. See
-    /// [`LibraryResponse::SearchResultsPage::next_cursor`] for the stop condition.
+    /// [`LibraryResponse::SearchResultsPage`] for the stop condition and the rules a caller
+    /// checks on every page.
     SearchPage {
         query: String,
         shape_filter: String,
         gear_filter: String,
         range: RangeFilterWire,
         cursor: Option<i64>,
+        /// Restricts results to designs carrying this tag, by name, exactly as the
+        /// `tag_filter` of [`Self::Search`] does. Appended last so every earlier field keeps
+        /// its postcard position.
+        tag_filter: Option<String>,
     },
     /// Fetch one design's original `.asc` cutting-instructions TEXT (its actual file
     /// bytes, decoded as UTF-8 -- see [`LibraryResponse::DesignSource`]), so a remote
@@ -132,6 +143,19 @@ pub enum LibraryResponse {
     /// of `results`' last element when `results` came back a full page (re-request with
     /// `cursor: next_cursor`), or `None` on the final page (`results` may be empty). A
     /// caller loops until `None`.
+    ///
+    /// # What a caller checks on every page
+    ///
+    /// The server is not trusted to end the walk, so a caller that pages through a catalogue
+    /// checks, and fails the walk when any of these does not hold:
+    ///
+    /// - every `entry_id` of `results` is above the request's `cursor` (every id, for the
+    ///   first page) and the ids ascend strictly;
+    /// - `next_cursor`, when `Some`, equals the last row's `entry_id`, so it is above the
+    ///   cursor that was sent and the walk moves forward on every round trip (a page with a
+    ///   `next_cursor` and no rows breaks this);
+    /// - the rows collected so far stay within a cap the caller sets from what it can hold
+    ///   (a second line of defence for a server that keeps every rule above and never ends).
     ///
     /// `excluded_for_missing_curves` has the same meaning as on [`Self::SearchResults`]. It is
     /// always `0` today because no caller pages through a performance-filtered search; the

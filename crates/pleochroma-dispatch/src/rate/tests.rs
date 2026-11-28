@@ -17,6 +17,14 @@ fn export_policy_matches_the_desktop_exports_numbers() {
 }
 
 #[test]
+fn the_chunk_ceiling_is_the_beam_tile_sample_ceiling() {
+    assert_eq!(
+        DEFAULT_MAX_CHUNK_SAMPLES,
+        pleochroma_net::messages::beam_tiles::MAX_BEAM_TILE_SPP
+    );
+}
+
+#[test]
 fn samples_for_rate_clamps_and_survives_non_finite_rates() {
     let policy = ChunkPolicy::EXPORT;
     for rate in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -100.0, 0.0] {

@@ -53,7 +53,7 @@ pub fn dismiss_batch_offers(ui: &MainWindow) -> Result<(), String> {
             )
         } else {
             if batch.get_preview_batch_running() || batch.get_tilt_batch_running() {
-                return Err("a catalogue batch is running during tutorial setup".into());
+                return Err("a catalog batch is running during tutorial setup".into());
             }
             return Ok(());
         };

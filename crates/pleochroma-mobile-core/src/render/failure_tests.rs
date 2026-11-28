@@ -215,7 +215,7 @@ fn a_hung_render_thread_is_replaced_and_returns_its_permit() {
         1,
         "a new thread owns index 0"
     );
-    assert!(state.shared.gpu_workers().is_empty());
+    assert_eq!(state.shared.gpu_workers(), [] as [usize; 0]);
     assert_eq!(state.threads.len(), workers, "the pool keeps its size");
     drop(policy.acquire(&|| false).expect("the returned permit"));
 

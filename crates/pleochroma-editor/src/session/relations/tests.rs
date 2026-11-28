@@ -206,6 +206,41 @@ fn an_edit_of_a_followed_angle_is_refused_and_changes_nothing() {
 }
 
 #[test]
+fn the_plain_error_of_a_followed_tier_says_the_relation_sentence() {
+    let mut session = crown_session();
+    session.set_tier_relation(1, "C1 - 5").unwrap();
+
+    let error = session.set_tier_angle(1, 30.0, ms(0)).unwrap_err();
+    assert_eq!(error.reason, EditRefusal::FollowsRelation);
+    assert_eq!(error.index, 1);
+    assert_eq!(error.to_string(), FOLLOWS_MESSAGE);
+    assert!(!error.to_string().contains("out of range"), "{error}");
+    // The typed reason is still there for `take_refusal`.
+    assert!(matches!(
+        session.take_refusal(),
+        Some(SessionEditError::Driven(_))
+    ));
+}
+
+#[test]
+fn the_plain_error_of_an_unsatisfiable_relation_says_the_relation_sentence() {
+    let mut session = crown_session();
+    session.set_tier_relation(1, "C1 + 50").unwrap();
+
+    let error = session.nudge_angles(&[0], 1.0, ms(0)).unwrap_err();
+    assert_eq!(error.reason, EditRefusal::RelationUnsatisfied);
+    assert!(
+        error.to_string().starts_with("C2 would come out at 91.00"),
+        "{error}"
+    );
+    assert!(!error.to_string().contains("out of range"), "{error}");
+    assert!(matches!(
+        session.take_refusal(),
+        Some(SessionEditError::Relation(RelationError::OutOfRange { .. }))
+    ));
+}
+
+#[test]
 fn a_followed_tier_can_still_be_renamed_and_is_free_once_cleared() {
     let mut session = crown_session();
     session.set_tier_relation(1, "C1 - 5").unwrap();

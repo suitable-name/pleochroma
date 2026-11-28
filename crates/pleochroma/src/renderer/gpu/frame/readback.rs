@@ -19,6 +19,10 @@ use super::{
     scene_buffers::TransportOutputs,
 };
 
+/// The longer bound of the one extra wait a chunk gets after it outran
+/// [`compute::GPU_WAIT_TIMEOUT`].
+const SLOW_CHUNK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// `reduce_xyz.wgsl`'s uniform param struct (binding 0 there).
 ///
 /// `_pad0`/`_pad1` reproduce WGSL's implicit padding of a two-`u32` uniform struct up to a 16-byte
@@ -97,8 +101,8 @@ impl StagingSlot {
     }
 }
 
-/// Whether a persistent [`StagingSlot`] currently sized for `current_capacity` tuples
-/// must be reallocated to serve a chunk needing `required` tuples.
+/// Whether a persistent [`StagingSlot`] currently sized for `current_capacity` pixels
+/// must be reallocated to serve a chunk needing `required` pixels.
 ///
 /// A pure predicate (no GPU access) so the "grow, never shrink" growth policy is directly
 /// unit-testable. A slot already big enough (even strictly larger than `required`) is
@@ -207,7 +211,7 @@ impl GpuFrameRenderer {
     /// reports a timed-out or failed wait.
     pub(super) fn drain_pending_chunk(
         &mut self,
-        chunk: super::PendingChunk,
+        chunk: &super::PendingChunk,
         spp: u32,
         accum: Option<&mut [glam::Vec3]>,
     ) -> Result<(), super::GpuFrameError> {
@@ -220,15 +224,41 @@ impl GpuFrameRenderer {
         // Reads into self.xyz_scratch (reused across chunks, see its field doc). The staging
         // buffer, xyz_scratch and ctx.device are disjoint fields, so these borrows coexist
         // under `&mut self`. Only the chunk's live prefix is copied, not the staging capacity.
-        compute::finish_map_read_into(
+        let live_floats = chunk.pixels_this_chunk * FLOATS_PER_TUPLE;
+        let mut read = compute::finish_map_read_into(
             &self.ctx.device,
             staging_buffer,
-            chunk.copy_index,
+            chunk.copy_index.clone(),
             &chunk.rx,
             &mut self.xyz_scratch,
-            chunk.pixels_this_chunk * FLOATS_PER_TUPLE,
-        )
-        .map_err(|e| {
+            live_floats,
+        );
+        if matches!(
+            read,
+            Err(compute::ComputeWaitError::Poll(wgpu::PollError::Timeout)
+                | compute::ComputeWaitError::MapTimeout)
+        ) {
+            // A chunk that outran the bound is not yet a lost device: another process may hold
+            // the GPU, or a cheap view may have been followed by a stone-filling one. Forget the
+            // timing that sized it and wait once more with a longer bound before giving up.
+            self.ns_per_tuple_ema = None;
+            self.measured_chunk_tuples = None;
+            let waited = self.ctx.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(chunk.copy_index.clone()),
+                timeout: Some(SLOW_CHUNK_WAIT),
+            });
+            if waited.is_ok() {
+                read = compute::finish_map_read_into(
+                    &self.ctx.device,
+                    staging_buffer,
+                    chunk.copy_index.clone(),
+                    &chunk.rx,
+                    &mut self.xyz_scratch,
+                    live_floats,
+                );
+            }
+        }
+        read.map_err(|e| {
             super::GpuFrameError::DeviceLost(self.ctx.failure_with_symptom(&e.to_string()))
         })?;
 

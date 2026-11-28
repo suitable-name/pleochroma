@@ -6,7 +6,8 @@
 
 use super::{
     super::Database,
-    predicate::build_search_predicate,
+    predicate::{build_search_predicate, build_search_predicate_for},
+    query::DamagedRow,
     types::{DisplayFilters, DisplayPage, SEARCH_RESULT_CAP, SortOrder},
 };
 use crate::model::filter::{PerformanceSearchResult, RangeFilter};
@@ -50,8 +51,8 @@ impl Database {
     pub fn search_diagrams_with_performance_exclusions(
         &self,
         query: &str,
-        shape_filter: &str,
-        gear_filter: &str,
+        shape_filter: Option<&str>,
+        gear_filter: Option<&str>,
         range: &RangeFilter,
     ) -> Result<PerformanceSearchResult> {
         let items = self.search_diagrams(query, shape_filter, gear_filter, range)?;
@@ -86,7 +87,7 @@ impl Database {
     /// Unlike [`Self::search_diagrams_page`], this does not expose a keyset cursor: it
     /// exists for a single foreground fetch of "the current view," not an exhaustive
     /// background walk -- see [`Self::search_diagrams_page_raw_ordered`]'s doc comment
-    /// for why offset pagination is fine here but would not be for that other use.
+    /// for why it has no cursor.
     ///
     /// # Errors
     ///
@@ -95,8 +96,8 @@ impl Database {
     pub fn search_diagrams_display(
         &self,
         query: &str,
-        shape_filter: &str,
-        gear_filter: &str,
+        shape_filter: Option<&str>,
+        gear_filter: Option<&str>,
         range: &RangeFilter,
         filters: DisplayFilters<'_>,
     ) -> Result<PerformanceSearchResult> {
@@ -111,7 +112,6 @@ impl Database {
                     local_only: filters.local_only,
                     tag_filter: filters.tag_filter,
                     id_filter: filters.id_filter,
-                    offset: 0,
                     limit: SEARCH_RESULT_CAP,
                 },
             )?;
@@ -152,8 +152,7 @@ impl Database {
     /// into one candidate walk.
     ///
     /// Calling those two separately decodes every active-performance-filter candidate's
-    /// tilt-curve BLOB twice: once in each method's own walk over
-    /// [`Self::search_diagrams_page_raw_ordered`]. This method walks the SQL-narrowed
+    /// tilt-curve BLOB twice: once in each method's own walk. This method walks the SQL-narrowed
     /// candidate set exactly once via [`Self::walk_matching_candidates`], decoding each
     /// candidate's curve at most once, and returns both the capped display page (in
     /// `filters.order`, same shape as [`Self::search_diagrams_display`]'s result) and
@@ -173,8 +172,8 @@ impl Database {
     pub fn search_diagrams_display_with_count(
         &self,
         query: &str,
-        shape_filter: &str,
-        gear_filter: &str,
+        shape_filter: Option<&str>,
+        gear_filter: Option<&str>,
         range: &RangeFilter,
         filters: DisplayFilters<'_>,
     ) -> Result<(PerformanceSearchResult, usize)> {
@@ -242,47 +241,30 @@ impl Database {
     fn walk_matching_candidates(
         &self,
         query: &str,
-        shape_filter: &str,
-        gear_filter: &str,
+        shape_filter: Option<&str>,
+        gear_filter: Option<&str>,
         range: &RangeFilter,
         filters: DisplayFilters<'_>,
         options: CandidateWalkOptions,
     ) -> Result<(Vec<crate::model::entry::DiagramListItem>, usize)> {
-        let limit_usize = usize::try_from(SEARCH_RESULT_CAP).unwrap_or(0);
+        // One statement, streamed: every candidate is read from the same snapshot, so a
+        // write between two rows cannot make the walk skip or repeat a design, and a
+        // walk over N candidates costs N row evaluations.
+        let (mut sql, params) =
+            build_search_predicate(query, shape_filter, gear_filter, range, true, filters);
+        sql.push_str(options.order.order_by_sql());
+
         let mut matched = Vec::new();
         let mut total = 0usize;
-        let mut offset = 0i64;
-        loop {
-            let raw_page = self.search_diagrams_page_raw_ordered(
-                query,
-                shape_filter,
-                gear_filter,
-                range,
-                DisplayPage {
-                    order: options.order,
-                    local_only: filters.local_only,
-                    tag_filter: filters.tag_filter,
-                    id_filter: filters.id_filter,
-                    offset,
-                    limit: SEARCH_RESULT_CAP,
-                },
-            )?;
-            let raw_page_was_full = raw_page.len() == limit_usize;
-            offset = offset.saturating_add(i64::try_from(raw_page.len()).unwrap_or(i64::MAX));
-
-            for item in raw_page {
-                if self.item_satisfies_performance_filters(item.id, &range.performance) {
-                    total += 1;
-                    if matched.len() < options.display_cap {
-                        matched.push(item);
-                    }
+        self.visit_diagram_list_items(&sql, &params, DamagedRow::Skip, |item| {
+            if self.item_satisfies_performance_filters(item.id, &range.performance) {
+                total += 1;
+                if matched.len() < options.display_cap {
+                    matched.push(item);
                 }
             }
-
-            if !raw_page_was_full || (!options.exhaustive && matched.len() >= options.display_cap) {
-                break;
-            }
-        }
+            Ok(options.exhaustive || matched.len() < options.display_cap)
+        })?;
         Ok((matched, total))
     }
 
@@ -298,8 +280,8 @@ impl Database {
     fn count_missing_curve_exclusions(
         &self,
         query: &str,
-        shape_filter: &str,
-        gear_filter: &str,
+        shape_filter: Option<&str>,
+        gear_filter: Option<&str>,
         range: &RangeFilter,
         filters: DisplayFilters<'_>,
     ) -> Result<usize> {
@@ -342,8 +324,8 @@ impl Database {
     pub fn count_matching_diagrams(
         &self,
         query: &str,
-        shape_filter: &str,
-        gear_filter: &str,
+        shape_filter: Option<&str>,
+        gear_filter: Option<&str>,
         range: &RangeFilter,
         filters: DisplayFilters<'_>,
     ) -> Result<usize> {
@@ -383,56 +365,48 @@ impl Database {
     /// the REAL match set, not the capped page a display query shows
     /// (`Self::search_diagrams_display`) or a bare count (`Self::count_matching_diagrams`).
     ///
-    /// Walks the whole match set via the same offset-paginated
-    /// [`Self::search_diagrams_page_raw_ordered`]/exact-performance-filter-recheck
-    /// shape [`Self::count_matching_diagrams`] already uses for its own uncapped walk,
-    /// just collecting ids instead of tallying a count -- so the two can never
-    /// disagree on what "matching" means. `SortOrder::CatalogueOrder` throughout: the
-    /// caller is about to batch-process this set, not display it in the panel's
-    /// currently-chosen order, so `filters.order` is deliberately not threaded in
-    /// here.
+    /// Streams the whole match set in one statement that selects only `de.id`, with the
+    /// same predicate and exact-performance-filter recheck [`Self::count_matching_diagrams`]
+    /// uses for its own uncapped walk, just collecting ids instead of tallying a count --
+    /// so the two can never disagree on what "matching" means. One statement is one
+    /// snapshot: a write between two rows cannot make the set skip or repeat a design.
+    /// `SortOrder::CatalogueOrder` throughout: the caller is about to batch-process this
+    /// set, not display it in the panel's currently-chosen order, so `filters.order` is
+    /// deliberately not used here.
     ///
     /// # Errors
     ///
-    /// Returns an error if preparing or running the underlying query fails, or if a
-    /// row fails to decode into a `DiagramListItem`.
+    /// Returns an error if preparing or running the underlying query fails.
     pub fn matching_entry_ids(
         &self,
         query: &str,
-        shape_filter: &str,
-        gear_filter: &str,
+        shape_filter: Option<&str>,
+        gear_filter: Option<&str>,
         range: &RangeFilter,
         filters: DisplayFilters<'_>,
     ) -> Result<Vec<i64>> {
-        let limit_usize = usize::try_from(SEARCH_RESULT_CAP).unwrap_or(0);
+        let (mut sql, params) = build_search_predicate_for(
+            "de.id",
+            query,
+            shape_filter,
+            gear_filter,
+            range,
+            true,
+            filters,
+        );
+        sql.push_str(SortOrder::CatalogueOrder.order_by_sql());
+
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let bound: Vec<&dyn rusqlite::ToSql> =
+            params.iter().map(std::convert::AsRef::as_ref).collect();
+        let mut rows = stmt.query(bound.as_slice())?;
         let mut ids = Vec::new();
-        let mut offset = 0i64;
-        loop {
-            let raw_page = self.search_diagrams_page_raw_ordered(
-                query,
-                shape_filter,
-                gear_filter,
-                range,
-                DisplayPage {
-                    order: SortOrder::CatalogueOrder,
-                    local_only: filters.local_only,
-                    tag_filter: filters.tag_filter,
-                    id_filter: filters.id_filter,
-                    offset,
-                    limit: SEARCH_RESULT_CAP,
-                },
-            )?;
-            let raw_page_was_full = raw_page.len() == limit_usize;
-            offset = offset.saturating_add(i64::try_from(raw_page.len()).unwrap_or(i64::MAX));
-            for item in raw_page {
-                if range.performance.is_empty()
-                    || self.item_satisfies_performance_filters(item.id, &range.performance)
-                {
-                    ids.push(item.id);
-                }
-            }
-            if !raw_page_was_full {
-                break;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            if range.performance.is_empty()
+                || self.item_satisfies_performance_filters(id, &range.performance)
+            {
+                ids.push(id);
             }
         }
         Ok(ids)

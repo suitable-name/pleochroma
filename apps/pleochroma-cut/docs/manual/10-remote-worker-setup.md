@@ -7,7 +7,7 @@ This chapter covers connecting the app to its one remote: a **coordinator**
 and that renders on its own hardware too when started with `--render`). You
 will get certificates, set up the remote, test the connection, choose how
 results travel home (full data or final picture), choose how many pictures a
-catalogue batch keeps in flight on it, browse its design library, and
+catalog batch keeps in flight on it, browse its design library, and
 troubleshoot a connection that has gone quiet.
 
 The coordinator's operator sets it up with the worker software's own README
@@ -37,7 +37,7 @@ whether beam tracing is on or not. After you update the app, update every worker
 coordinator that workers join) to the same release and restart them, then use **Test
 Connection** to check each one.
 
-Every worker must be on protocol 45 (version 0.12.1). The app sends the estimator with the scene
+Every worker must be on protocol 45 (version 0.12.2). The app sends the estimator with the scene
 (Chapter 9, "Exit Collection"), and a worker renders with the estimator the app sends, never
 with one of its own, so a picture shared between this computer and the workers is drawn with
 one estimator.
@@ -58,7 +58,7 @@ protocol of every build, so an adaptive build and a standard build of one versio
 
 ## Why Use a Remote Worker
 
-Both Path-Traced and Ray-Traced images can be sent to protocol-44 peers. Ray-Traced
+Both Path-Traced and Ray-Traced images can be sent to protocol-45 peers. Ray-Traced
 work carries its engine, AA count and Fire option with the resolved scene; tap ranges
 travel as sample ranges and are never merged with Path-Traced samples. Display-only
 Ray-Traced pictures are tone-mapped without the spectral denoiser. Older peers are
@@ -175,7 +175,7 @@ How the remote's result travels back to you is a separate choice from
   this app uses — and sends finished pictures: far less data over a slow home
   link. For a still export or tilt video (not the live view), your own CPU/GPU
   can still pitch in: **Final-Picture Exports: This Machine Renders a Share
-  Too**, in the Render & Output tab's Compute section next to Live Compute (on by default, greyed
+  Too**, in the Render & Output tab's Compute section next to Live Compute (on by default, grayed
   out without a remote configured), has your computer trace a reserved tail
   of the sample budget alongside the remote — but only when that export's
   Compute choice is Local + Remote — and upload its share for the coordinator
@@ -237,17 +237,18 @@ with Local + Remote it finishes on your own computer.
 
 The panel's **Library** row switches between **Local** and **Remote**:
 
-- **Remote** switches the catalogue panel (Chapter 2) to show the remote's
+- **Remote** switches the catalog panel (Chapter 2) to show the remote's
   design library instead of your own local one. A badge next to the status
   line always shows which library you're currently browsing.
 - **Mirror Library to Local** pulls the remote's entire design library
   down into your own local database, with its own progress bar and a
   **Cancel Mirror** button while it runs.
 
-While browsing a remote library, **Load Selected** (Chapter 3) fetches
+While browsing a remote library, clicking a design (or **Load Selected**,
+Chapter 3) fetches
 that design's original `.asc` cutting-instructions file straight from the
-worker and loads it into the editor, the same as a local design — you no
-longer need to mirror it locally first just to open it for editing. This
+worker and opens it in the editor, the same as a local design — you do not
+need to mirror it locally first just to open it for editing. This
 only works for a design that actually has a `.asc` file attached on the
 worker's side; one that doesn't (nothing was ever uploaded for it) shows
 an error explaining there is nothing to load rather than silently loading
@@ -255,13 +256,14 @@ a placeholder. Mirroring to local first is still worthwhile if you want an
 offline copy or plan to edit the same design repeatedly without a network
 round trip each time.
 
-## Catalogue Batches on the Remote
+## Catalog Batches on the Remote
 
-The catalogue's batch tools — **Generate Previews** (one design, a filtered
-set or the whole library) and **Compute Tilt Curves** (Chapters 2 and 14) —
-send their work to the remote too, whenever Live Compute is **Remote Only** or
-**Local + Remote**. A preview is one small picture per view and a tilt sweep
-is one request per design, and a remote renders one of them in a fraction of
+The catalog's batch tools — **Generate Previews** (one design, a filtered
+set or the whole library), **Compute Tilt Curves** (Chapters 2 and 14) and
+**Compute RI Ranges** (the Library menu) — send their work to the remote too,
+whenever Live Compute is **Remote Only** or **Local + Remote**. A preview is
+one small picture per view, and a tilt sweep or an RI range is one request per
+design. A remote renders one of them in a fraction of
 the time the request needs to travel there and back. So the app does not send
 one and wait for the answer before the next: it keeps **several pictures in
 flight on the remote at once**, each rendered whole by one of the
@@ -275,7 +277,9 @@ one with a single machine; beyond roughly one lane per worker slot a higher
 number only queues pictures on the coordinator. If the remote fails pictures
 repeatedly, each lane backs off on its own (and with **Local + Remote** your
 own computer renders the pictures the remote could not, exactly as before).
-With **Local Only**, no lane is used.
+A request the coordinator merely cannot place, because every joined worker is busy
+just now, goes to your own computer without counting as a failure. With
+**Local Only**, no lane is used.
 
 **Batched previews.** Against a single worker (not a coordinator), Generate
 Previews does not send one picture per request. Each lane keeps one connection
@@ -289,7 +293,7 @@ arrives. **Pictures per Preview Request** in the same panel sets the request siz
 a worker with a graphics card uses **2 lanes** unless you have set the lane count
 yourself; a CPU worker or a coordinator keeps the default of 4. A coordinator
 does not take batches: against one, previews are sent one picture at a time as
-before. Tilt-curve batches are not batched.
+before. Tilt-curve and RI range batches are not batched.
 
 ## Denoise and Sample Budget
 

@@ -28,9 +28,22 @@ impl ColourRig {
     /// # Errors
     ///
     /// [`ForwardError::BadRig`] for an unusable profile, [`ForwardError::BadLighting`] for a
-    /// panel with a zero normal or size, or a white frame of the wrong shape.
+    /// panel with a zero normal or size.
     pub fn validate(&self) -> Result<(), ForwardError> {
         self.rig.validate().map_err(ForwardError::BadRig)?;
         self.lighting.validate()
+    }
+
+    /// [`validate`](Self::validate), and checks that the white frame of each of the views
+    /// `views` (indices into the profile) describes a photo of the size of that view's camera
+    /// image.
+    ///
+    /// # Errors
+    ///
+    /// As [`validate`](Self::validate), and [`ForwardError::BadLighting`] for a white frame of
+    /// another photo size than its view's image.
+    pub fn validate_for_views(&self, views: &[usize]) -> Result<(), ForwardError> {
+        self.validate()?;
+        self.lighting.validate_white_frames(&self.rig, views)
     }
 }

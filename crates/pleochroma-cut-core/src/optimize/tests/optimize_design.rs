@@ -1,17 +1,18 @@
 //! Acceptance-gate tests for [`super::super::optimize_design`] itself, and for
-//! [`super::super::apply_optimize_outcome`] turning an [`OptimizeOutcome`] into
+//! [`super::super::apply_optimize_outcome`] turning an [`super::super::OptimizeOutcome`] into
 //! real, undoable `History` edits.
 
 use super::{
     super::{
-        AngleChange, ObjectiveComponents, OptimizeConfig, OptimizeOutcome, SearchHooks,
-        SearchStage, apply_optimize_outcome, free_tier_indices, optimize_design, search,
+        AngleChange, OptimizeConfig, SearchHooks, SearchStage, apply_optimize_outcome,
+        free_tier_indices, optimize_design, search,
     },
-    fixtures::{RBC_445, rbc_445},
+    fixtures::{RBC_445, rbc_445, uncertified_outcome},
 };
 use crate::{
     design::Design,
     edit::{Edit, History},
+    optimize::objective::full_sweep_runs,
     preform::PreformSpec,
 };
 use pleochroma::{geometry::meet_solver::MeetConstraint, optics::materials::GemMaterial};
@@ -64,6 +65,45 @@ fn optimize_design_reports_baseline_full_even_with_nothing_free_to_search() {
     assert_eq!(*reports.borrow(), vec![(0, SearchStage::BaselineFull)]);
 }
 
+/// A run that tries nothing ends on the start itself, which is never a candidate: its one
+/// `Full` sweep is the baseline's, and nothing is scored at the end. The run has free tiers
+/// (RBC-445 is meet-derived), so this is the whole search path with a budget of zero.
+#[test]
+fn a_run_that_tries_nothing_pays_for_one_full_sweep_and_scores_no_end_point() {
+    let design = rbc_445();
+    assert!(
+        !free_tier_indices(&design).is_empty(),
+        "the run must take the search path, not the nothing-free shortcut"
+    );
+    let config = OptimizeConfig {
+        max_evaluations: 0,
+        polish_start_step_deg: None,
+        ..OptimizeConfig::default()
+    };
+    let final_reports = std::cell::Cell::new(0_usize);
+    let on_progress = |_: usize, stage: SearchStage| {
+        if stage == SearchStage::FinalFull {
+            final_reports.set(final_reports.get() + 1);
+        }
+    };
+    let hooks = SearchHooks {
+        cancel: None,
+        on_progress: Some(&on_progress),
+        on_start: None,
+    };
+    let sweeps = full_sweep_runs::count();
+    let outcome = optimize_design(&design, &GemMaterial::diamond(), &config, &hooks)
+        .expect("RBC-445 must solve");
+    assert_eq!(
+        full_sweep_runs::count() - sweeps,
+        1,
+        "the baseline's sweep alone: an unchanged end point is not scored again"
+    );
+    assert_eq!(final_reports.get(), 0, "no end point was scored");
+    assert_eq!(outcome.evaluations, 0);
+    assert!(outcome.changes.is_empty(), "nothing changed");
+}
+
 /// The core acceptance gate: starting from a deliberately PERTURBED (seeded, so
 /// deterministic) copy of a real meet-derived design, the optimizer must not make
 /// the objective worse, must stay within a small evaluation budget, must never
@@ -71,7 +111,7 @@ fn optimize_design_reports_baseline_full_even_with_nothing_free_to_search() {
 ///
 /// `#[ignore]`d: each call pays two [`ObjectiveFidelity::Full`] scorings (raytraced sweeps)
 /// plus up to `max_evaluations` [`Design::solve`] calls, too slow for the default debug test
-/// run. Run with `cargo test -p pleochroma-cut-core --release --ignored --nocapture
+/// run. Run with `cargo test -p pleochroma-cut-core --release -- --ignored --nocapture
 /// optimize_design_never_worsens_the_score_and_never_touches_a_pinned_tier`.
 #[test]
 #[ignore = "real-fixture timing cost, see doc comment -- run with --release --ignored"]
@@ -251,32 +291,14 @@ fn optimize_design_never_worsens_the_score_and_never_touches_a_pinned_tier_on_a_
 #[test]
 fn an_uncertified_single_tier_outcome_cannot_enter_history() {
     let design = rbc_445();
-    let outcome = OptimizeOutcome {
-        provenance: None,
-        before: ObjectiveComponents {
-            windowing_pct: 10.0,
-            extinction_pct: 10.0,
-            tilt_brilliance_pct: 80.0,
-        },
-        before_score: 10.0,
-        before_yield_loss_pct: 0.0,
-        after: ObjectiveComponents {
-            windowing_pct: 5.0,
-            extinction_pct: 10.0,
-            tilt_brilliance_pct: 80.0,
-        },
-        after_score: 5.0,
-        after_yield_loss_pct: 0.0,
-        evaluations: 4,
-        changes: vec![AngleChange {
+    let outcome = uncertified_outcome(
+        4,
+        vec![AngleChange {
             index: 7, // tier "A", MeetExisting, free
             from_deg: design.tiers[7].angle_deg,
             to_deg: design.tiers[7].angle_deg + 1.0,
         }],
-        cancelled: false,
-        polish_evaluations: 0,
-        polish_improvement: 0.0,
-    };
+    );
     let mut history = History::new();
     let mut design = design;
     let before = design.clone();
@@ -294,24 +316,9 @@ fn an_uncertified_multi_tier_outcome_is_rejected_atomically() {
     let design = rbc_445();
     let original_a = design.tiers[7].angle_deg; // tier "A"
     let original_b = design.tiers[8].angle_deg; // tier "B"
-    let outcome = OptimizeOutcome {
-        provenance: None,
-        before: ObjectiveComponents {
-            windowing_pct: 10.0,
-            extinction_pct: 10.0,
-            tilt_brilliance_pct: 80.0,
-        },
-        before_score: 10.0,
-        before_yield_loss_pct: 0.0,
-        after: ObjectiveComponents {
-            windowing_pct: 5.0,
-            extinction_pct: 10.0,
-            tilt_brilliance_pct: 80.0,
-        },
-        after_score: 5.0,
-        after_yield_loss_pct: 0.0,
-        evaluations: 8,
-        changes: vec![
+    let outcome = uncertified_outcome(
+        8,
+        vec![
             AngleChange {
                 index: 7,
                 from_deg: original_a,
@@ -323,10 +330,7 @@ fn an_uncertified_multi_tier_outcome_is_rejected_atomically() {
                 to_deg: original_b - 0.5,
             },
         ],
-        cancelled: false,
-        polish_evaluations: 0,
-        polish_improvement: 0.0,
-    };
+    );
     let mut history = History::new();
     let mut design = design;
     let before = design.clone();
@@ -342,24 +346,9 @@ fn apply_optimize_outcome_rejects_out_of_range_index_without_mutating_design() {
     let design = rbc_445();
     let original_a = design.tiers[7].angle_deg;
     let tier_count = design.tiers.len();
-    let outcome = OptimizeOutcome {
-        provenance: None,
-        before: ObjectiveComponents {
-            windowing_pct: 10.0,
-            extinction_pct: 10.0,
-            tilt_brilliance_pct: 80.0,
-        },
-        before_score: 10.0,
-        before_yield_loss_pct: 0.0,
-        after: ObjectiveComponents {
-            windowing_pct: 5.0,
-            extinction_pct: 10.0,
-            tilt_brilliance_pct: 80.0,
-        },
-        after_score: 5.0,
-        after_yield_loss_pct: 0.0,
-        evaluations: 8,
-        changes: vec![
+    let outcome = uncertified_outcome(
+        8,
+        vec![
             AngleChange {
                 index: 7,
                 from_deg: original_a,
@@ -371,10 +360,7 @@ fn apply_optimize_outcome_rejects_out_of_range_index_without_mutating_design() {
                 to_deg: 1.0,
             },
         ],
-        cancelled: false,
-        polish_evaluations: 0,
-        polish_improvement: 0.0,
-    };
+    );
     let mut history = History::new();
     let mut design = design;
     let err = apply_optimize_outcome(&mut history, &mut design, &outcome)
@@ -404,32 +390,14 @@ fn apply_optimize_outcome_rejects_a_stale_change_after_move_tier_without_mutatin
         "the move must actually change which tier sits at index 7, or this test proves nothing"
     );
 
-    let outcome = OptimizeOutcome {
-        provenance: None,
-        before: ObjectiveComponents {
-            windowing_pct: 10.0,
-            extinction_pct: 10.0,
-            tilt_brilliance_pct: 80.0,
-        },
-        before_score: 10.0,
-        before_yield_loss_pct: 0.0,
-        after: ObjectiveComponents {
-            windowing_pct: 5.0,
-            extinction_pct: 10.0,
-            tilt_brilliance_pct: 80.0,
-        },
-        after_score: 5.0,
-        after_yield_loss_pct: 0.0,
-        evaluations: 4,
-        changes: vec![AngleChange {
+    let outcome = uncertified_outcome(
+        4,
+        vec![AngleChange {
             index: 7,
             from_deg: stale_from_deg,
             to_deg: stale_from_deg + 2.0,
         }],
-        cancelled: false,
-        polish_evaluations: 0,
-        polish_improvement: 0.0,
-    };
+    );
 
     let before_apply = design.clone();
     let err = apply_optimize_outcome(&mut history, &mut design, &outcome)
@@ -439,4 +407,86 @@ fn apply_optimize_outcome_rejects_a_stale_change_after_move_tier_without_mutatin
         design, before_apply,
         "a rejected outcome must leave the design completely untouched"
     );
+}
+
+// --- requests that would break a run ---
+
+/// A request for any number of alternatives is read as a bounded one: no size arithmetic
+/// overflows and the pool never asks for more than the cap.
+#[test]
+fn a_huge_candidate_request_is_capped() {
+    let options = super::super::OptimizeOptions {
+        keep_candidates: usize::MAX,
+        ..super::super::OptimizeOptions::default()
+    };
+    assert_eq!(
+        options.candidate_capacity(),
+        super::super::options::MAX_KEPT_CANDIDATES
+    );
+    assert_eq!(
+        options.pool_capacity(),
+        super::super::options::MAX_KEPT_CANDIDATES + super::super::options::FULL_GATE_RESERVE
+    );
+    assert!(
+        options.separation_deg(f64::NAN) > 0.0,
+        "a NaN step is raised"
+    );
+    let options = super::super::OptimizeOptions {
+        candidate_separation_deg: Some(f64::NAN),
+        ..options
+    };
+    assert!(
+        options.separation_deg(0.125) > 0.0,
+        "a NaN separation is raised"
+    );
+}
+
+/// A step that is zero or not a number would end the descent on the budget alone or skip it;
+/// it takes its default, and a valid configuration is untouched.
+#[test]
+fn unusable_steps_take_their_defaults_and_a_valid_config_is_untouched() {
+    let valid = OptimizeConfig::default();
+    assert_eq!(valid.sanitised(), valid);
+    let broken = OptimizeConfig {
+        initial_step_deg: f64::NAN,
+        min_step_deg: 0.0,
+        polish_start_step_deg: Some(f64::NAN),
+        ..valid
+    };
+    let fixed = broken.sanitised();
+    assert_eq!(fixed.initial_step_deg, valid.initial_step_deg);
+    assert_eq!(fixed.min_step_deg, valid.min_step_deg);
+    assert_eq!(fixed.polish_start_step_deg, None);
+}
+
+/// A tier whose angle lies outside its own range gets the range widened to hold it, and a
+/// look guard with a NaN tolerance reads the default's.
+#[test]
+fn a_request_is_made_usable_for_its_design() {
+    let design = rbc_445();
+    let start = design.tiers[7].angle_deg;
+    let mut options = super::super::OptimizeOptions::default();
+    options.angle_bounds.insert(7, (start + 1.0, start + 2.0));
+    options.angle_bounds.insert(8, (f64::NAN, 3.0));
+    options.look_guard = Some(super::super::LookGuard {
+        share_tolerance: f64::NAN,
+        share_floor: -1.0,
+        ..super::super::LookGuard::DEFAULT
+    });
+    options.row_search = Some(super::super::RowSearch { budget_share: 7.0 });
+
+    let fixed = options.sanitised_for(&design);
+    assert_eq!(fixed.angle_bounds[&7], (start, start + 2.0));
+    assert!(
+        fixed.angle_bounds[&8].0.is_nan(),
+        "a non-finite pair is left to be ignored"
+    );
+    assert_eq!(fixed.look_guard, Some(super::super::LookGuard::DEFAULT));
+    assert_eq!(
+        fixed.row_search,
+        Some(super::super::RowSearch { budget_share: 1.0 })
+    );
+
+    let valid = super::super::OptimizeOptions::default();
+    assert_eq!(valid.sanitised_for(&design), valid);
 }

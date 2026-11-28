@@ -135,8 +135,7 @@ fn size_text(extents: [f64; 3]) -> String {
 /// The file name of `path`, as the card shows it.
 fn file_name(path: &Path) -> String {
     path.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default()
+        .map_or_default(|name| name.to_string_lossy().into_owned())
 }
 
 /// Registers the callbacks of the scan card.
@@ -278,7 +277,7 @@ pub(in crate::gui::rough_plan) fn scan_push(host: &Host) {
                 )
             };
             (
-                scan.path.as_deref().map(file_name).unwrap_or_default(),
+                scan.path.as_deref().map_or_default(file_name),
                 stats,
                 size,
                 report.verdict.index(),

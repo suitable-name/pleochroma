@@ -12,8 +12,8 @@ use crate::types::{ConstraintKind, TierResult};
 /// Prints every aggregate table of the validation report.
 #[expect(
     clippy::too_many_lines,
-    reason = "straight-line report printing in a temporary probe; splitting it up would \
-              scatter the report's structure across helper functions for no clarity gain"
+    reason = "straight-line report printing; splitting it up would scatter the report's \
+              structure across helper functions for no clarity gain"
 )]
 pub fn print_report(
     parse_ok: usize,
@@ -82,9 +82,9 @@ pub fn print_report(
 
     println!("\n=== Overall (all meet-derived tiers, blended) ===");
     let mut all_errs: Vec<f64> = tier_results.iter().map(|t| t.rel_err).collect();
-    all_errs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    all_errs.sort_by(f64::total_cmp);
     println!(
-        "  exact-match rate (DependencyOrder+JointGroup): {:.1}%",
+        "  share of tiers solved by DependencyOrder or JointGroup (a strategy share, not accuracy): {:.1}%",
         pct(exact, tier_results.len())
     );
     println!("  median relative error: {:.4}", median(&all_errs));
@@ -185,7 +185,7 @@ pub fn print_report(
 
     println!("\n=== Per-tier relative error distribution (meet-derived tiers only) ===");
     let mut errs: Vec<f64> = tier_results.iter().map(|t| t.rel_err).collect();
-    errs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    errs.sort_by(f64::total_cmp);
     print_percentiles(&errs);
 
     println!(
@@ -201,14 +201,16 @@ pub fn print_report(
         })
         .map(|t| t.rel_err)
         .collect();
-    exact_errs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    exact_errs.sort_by(f64::total_cmp);
     print_percentiles(&exact_errs);
 
     println!("\n=== Per-design success (worst meet-derived tier's relative error) ===");
     let scored: Vec<f64> = design_worst_err.iter().filter_map(|w| *w).collect();
     let no_meet_tiers = design_worst_err.iter().filter(|w| w.is_none()).count();
     println!("  designs with >=1 meet-derived tier: {}", scored.len());
-    println!("  designs with zero meet-derived tiers (all scale-reference): {no_meet_tiers}");
+    println!(
+        "  designs with no scored tier (all scale-reference or given, or an empty schedule): {no_meet_tiers}"
+    );
     for threshold in [0.01, 0.10] {
         let within = scored.iter().filter(|&&e| e <= threshold).count();
         println!(
@@ -218,7 +220,7 @@ pub fn print_report(
         );
     }
     let mut sorted_scored = scored;
-    sorted_scored.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    sorted_scored.sort_by(f64::total_cmp);
     println!("  worst-tier-per-design distribution:");
     print_percentiles(&sorted_scored);
 }
@@ -234,7 +236,8 @@ fn print_percentiles(sorted: &[f64]) {
         clippy::cast_sign_loss,
         reason = "p is a quantile in 0..=1, so the index is non-negative and capped at n - 1"
     )]
-    let at = |p: f64| sorted[((n as f64 * p) as usize).min(n - 1)];
+    // Nearest rank: the smallest value with at least a share `p` of the values at or below it.
+    let at = |p: f64| sorted[(((n as f64 * p).ceil() as usize).saturating_sub(1)).min(n - 1)];
     println!(
         "  p10={:.4} p25={:.4} median={:.4} p75={:.4} p90={:.4} p99={:.4} max={:.4}",
         at(0.10),
@@ -247,11 +250,15 @@ fn print_percentiles(sorted: &[f64]) {
     );
 }
 
-/// Upper median of the values, zero when empty.
+/// Median of the values (the mean of the two middle values for an even count), zero when empty.
 pub fn median(vals: &[f64]) -> f64 {
     let mut v = vals.to_vec();
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    if v.is_empty() { 0.0 } else { v[v.len() / 2] }
+    v.sort_by(f64::total_cmp);
+    match v.len() {
+        0 => 0.0,
+        n if n % 2 == 1 => v[n / 2],
+        n => f64::midpoint(v[n / 2 - 1], v[n / 2]),
+    }
 }
 
 /// Percentage of `n` in `total`, zero when `total` is zero.

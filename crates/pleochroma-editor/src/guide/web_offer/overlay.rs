@@ -16,8 +16,14 @@ use std::sync::OnceLock;
 ///
 /// `schedule_cutting_sheet` and `schedule_diagram` are the Cutting Sheet (HTML) and Diagram (PNG)
 /// buttons of the Schedule tab: the nearest controls that can be outlined, since the File menu
-/// items they stand in for are native menu entries that cannot be.
-pub const WEB_ONLY_TARGETS: &[&str] = &["schedule_cutting_sheet", "schedule_diagram"];
+/// items they stand in for are native menu entries that cannot be. `live_render_tab` is the
+/// browser's Render tab and `lighting_combo` its Lighting list; the desktop has neither.
+pub const WEB_ONLY_TARGETS: &[&str] = &[
+    "schedule_cutting_sheet",
+    "schedule_diagram",
+    "live_render_tab",
+    "lighting_combo",
+];
 
 /// Highlight targets of offered lessons that name a native menu item of the web build.
 ///
@@ -294,14 +300,14 @@ impl GuideOverlay {
 
 /// The text changes that turn the desktop's "pick a material" lines into the web's.
 ///
-/// The desktop opens the Stone tab of the Parameters dock and sets the material at once; the web
+/// The desktop opens the Stone tab of the side panel and sets the material at once; the web
 /// sets it in Design Settings and applies it with a button. The three changes are guide-wide, so a
 /// lesson adds them once for every step that names the material.
 #[must_use]
 pub fn material_edits(material: &str) -> Vec<TextEdit> {
     vec![
         TextEdit::line(
-            "Open the Stone tab of the Parameters dock (View > Stone Properties, or Ctrl+Alt+1).",
+            "Open the Stone tab of the side panel (View > Stone Properties, or Ctrl+Alt+1).",
             "Open Design Settings: click Design Settings in the dock, or choose Design > Design Settings...",
         ),
         TextEdit::sub(
@@ -547,7 +553,7 @@ mod tests {
     fn sample() -> Guide {
         Guide::new("sample", "Sample", "A sample.", GuideCategory::Tiers)
             .step(
-                GuideStep::new("First", "Click the Edit tab.")
+                GuideStep::new("First", "Click the Solid tab.")
                     .actions(["Click A.", "Click B.", "Click C."])
                     .check("A shows.")
                     .why("Because A."),
@@ -581,7 +587,7 @@ mod tests {
         assert_eq!(step.actions, ["Click Z.", "Click B.", "Click C."]);
         assert_eq!(step.check, "Z shows.");
         assert_eq!(step.why, "Because Z.");
-        assert_eq!(step.intro, "Click the Edit tab.");
+        assert_eq!(step.intro, "Click the Solid tab.");
         assert_eq!(unmatched, [] as [String; 0]);
         assert_eq!(guide.steps[1].actions, ["Click D."]);
     }
@@ -594,7 +600,7 @@ mod tests {
         let (guide, unmatched) = adapt_with(&overlay);
         assert_eq!(unmatched, [] as [String; 0]);
         assert_eq!(guide.steps.len(), 1);
-        assert_eq!(guide.steps[0].intro, "Press the Edit tab.");
+        assert_eq!(guide.steps[0].intro, "Press the Solid tab.");
         assert_eq!(guide.steps[0].actions, ["Press A.", "Press B.", "Press C."]);
     }
 

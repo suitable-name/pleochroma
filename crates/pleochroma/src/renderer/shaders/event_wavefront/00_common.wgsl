@@ -72,8 +72,17 @@ struct EwHit {               // 240 bytes
 @group(0) @binding(42) var<storage, read_write> ray_chan: array<EwRayChan>;
 @group(0) @binding(43) var<storage, read_write> ray_hit: array<EwHit>;
 
+// Hands ray `i` to the kernel of `tag` and marks that kernel as having work in this round or the
+// next: the host dispatches a kernel with the count of its flag record, so a kernel no ray waits
+// for runs over nothing (`chunk.rs`, `dispatch_chunk_rounds`). Every invocation that sets a flag
+// stores the same value.
+fn ew_set_tag(i: u32, tag: u32) {
+    ray_core[i].ray_meta.z = tag;
+    ray_core[ew.chunk_rays + tag].ray_meta.x = (ew.chunk_rays + 63u) / 64u;
+}
+
 fn ew_load(i: u32) -> BounceRay {
-    var s: BounceRay;
+    var s: BounceRay = BounceRay();
     let core = ray_core[i];
     // The estimator of this ray (exit collection when bit 2 of `params.write_debug_buffers` is
     // set).
@@ -175,6 +184,15 @@ fn ew_hit_store(i: u32, h: BounceHit) {
     for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
         ray_hit[i].split_dir[k] = h.split_dir[k];
     }
+}
+
+// Whether an interior scatter event may be parked for the scattering-point NEE of `ew_nee_hg`.
+// The megakernel's `scatter_nee_structure_free`: off in a zoned host with oriented inclusions and
+// in a stone with a play-of-color structure (`material.inclusions.header.y`): the shadow ray's
+// transmittance has no structure term, while the phase-sampled partner of the light sample is
+// delta-tracked through the structure on its next segment.
+fn ew_scatter_nee_allowed() -> bool {
+    return scatter_nee_structure_free();
 }
 
 fn ew_fill_planes_shared(local_index: u32) {

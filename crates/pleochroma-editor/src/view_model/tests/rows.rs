@@ -442,6 +442,26 @@ fn unnamed_flat_cutting_rows_are_labelled_by_cutting_position() {
     }
 }
 
+/// Index 0 of the wheel is written as the tooth count, the way the printed sheet writes it.
+#[test]
+fn cutting_rows_write_index_zero_as_the_tooth_count() {
+    use crate::view_model::yield_report::cutting_instructions_rows;
+
+    let mut design = Design::new(
+        pleochroma_cut_core::PreformSpec::block(2.0, 1.0, 2.0),
+        pleochroma_cut_core::ScheduleMeta::standard_round_brilliant(),
+        ConstraintTier::standard_round_brilliant(),
+    );
+    for tier in &mut design.tiers {
+        tier.indices = vec![0.0];
+    }
+    let solved = design.solve().expect("every tier is pinned");
+    let rows = cutting_instructions_rows(&design, &solved);
+    let teeth = design.meta.gear_teeth_abs().to_string();
+    assert!(rows.iter().any(|row| row.index_val == teeth), "{rows:?}");
+    assert!(rows.iter().all(|row| row.index_val != "00"), "{rows:?}");
+}
+
 /// A planar design's schedule is in cutting order, not stored order: the fixture
 /// is stored top-down (table first), the rows open with the girdle and the pavilion and close
 /// with the table, each row's side the solver's classification of the tier it shows.

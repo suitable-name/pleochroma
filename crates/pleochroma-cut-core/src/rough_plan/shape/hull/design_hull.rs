@@ -10,7 +10,7 @@
 //!
 //! The carved mesh's vertices are not exact: the clipping snaps every polygon it touched to a
 //! grid of about `1e-9` of the stone's width, while untouched polygons keep their exact
-//! corners. The noise is below [`HULL_EPS`], but the hull's triangles through two points a
+//! corners. The noise is below the hull's tolerance, but the hull's triangles through two points a
 //! short distance apart are tilted by far more than the noise. [`carved_hull_faces`] and
 //! [`is_corner`] are written for that input.
 //!
@@ -22,16 +22,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use glam::DVec3;
 use pleochroma::geometry::stone_metrics::caliper_frame;
 
-use super::{Face, first_tetrahedron};
+use super::{
+    Face, exact, first_tetrahedron,
+    grow::{self, FaceStore},
+    tolerance_of,
+};
 
-/// The relative tolerance of the hull, as in [`import_hull`](super::import_hull).
-const HULL_EPS: f64 = 1e-9;
 /// Hull triangles whose unit normals are within this angle (radians) bound the same plane,
 /// and three planes are independent when `|(a x b) . c|` of their normals exceeds it.
 ///
-/// A triangle through two vertices `delta` apart, which the clipping's rounding (about
-/// [`HULL_EPS`] of the stone's width, `w`) puts at different heights, is tilted by about
-/// `HULL_EPS * w / delta`: `1e-6` for vertices a thousandth of the stone apart. This angle
+/// A triangle through two vertices `delta` apart, which the clipping's rounding (about `1e-9`
+/// of the stone's width, `w`, the hull's tolerance) puts at different heights, is tilted by
+/// about `1e-9 * w / delta`: `1e-6` for vertices a thousandth of the stone apart. This angle
 /// absorbs vertices down to `1e-5 w` apart, while no two facets of a design or a tool's
 /// tessellation meet at less than `0.006` degrees.
 const COPLANAR_ANGLE: f64 = 1e-4;
@@ -78,13 +80,7 @@ pub fn convex_corners(points: &[DVec3]) -> Option<Vec<DVec3>> {
             .then(a.y.total_cmp(&b.y))
             .then(a.z.total_cmp(&b.z))
     });
-    let lo = pts
-        .iter()
-        .fold(DVec3::splat(f64::INFINITY), |m, &p| m.min(p));
-    let hi = pts
-        .iter()
-        .fold(DVec3::splat(f64::NEG_INFINITY), |m, &p| m.max(p));
-    let eps = HULL_EPS * (hi - lo).max_element().max(1e-12);
+    let eps = tolerance_of(&pts);
     pts.dedup_by(|a, b| (*a - *b).abs().max_element() <= eps);
     let faces = carved_hull_faces(&pts, eps)?;
     // The hull keeps a vertex that a later point made coplanar with a face (or collinear
@@ -117,47 +113,66 @@ pub fn convex_corners(points: &[DVec3]) -> Option<Vec<DVec3>> {
 /// Replacing only the former leaves a horizon that is not one loop, and the faces built on
 /// it point into the hull and are never replaced; they would hand [`is_corner`] planes that
 /// bound nothing, and every vertex on a hull edge would count as a corner.
+///
+/// A triangulated hull of `n` points has at most `2n - 4` faces, and its faces are a closed
+/// surface. A list longer than `2n`, or one that is not closed, is the sign of a float
+/// visibility test that contradicted itself (the edge between two faces then has two owners and
+/// the list grows at every later point): the hull is then built again with exact visibility.
+/// The faces of a carved mesh are tilted by the noise of its vertices, so the check that no
+/// point lies above a face, which [`hull_faces`](super::hull_faces) adds, does not apply here.
 fn carved_hull_faces(pts: &[DVec3], eps: f64) -> Option<Vec<Face>> {
-    let (seed, mut faces) = first_tetrahedron(pts, eps)?;
+    let (seed, seed_faces) = first_tetrahedron(pts, eps)?;
+    let mut store = FaceStore::new(seed_faces);
+    let most_faces = 2 * pts.len();
     for (index, &p) in pts.iter().enumerate() {
+        if store.len() > most_faces {
+            return exact::exact_hull_faces(pts, eps);
+        }
         if seed.contains(&index) {
             continue;
         }
-        let height: Vec<f64> = faces.iter().map(|f| f.n.dot(p) - f.d).collect();
-        let mut visible: Vec<bool> = height.iter().map(|&h| h > eps).collect();
-        if !visible.contains(&true) {
+        let height = |face: &Face| face.n.dot(p) - face.d;
+        let lit: Vec<usize> = store
+            .faces()
+            .filter(|&(_, face)| height(face) > eps)
+            .map(|(number, _)| number)
+            .collect();
+        if lit.is_empty() {
             continue;
         }
-        // Each directed edge belongs to one face; the face across it owns the reverse edge.
-        let owner: BTreeMap<(usize, usize), usize> = faces
-            .iter()
-            .enumerate()
-            .flat_map(|(i, f)| f.edges().into_iter().map(move |edge| (edge, i)))
-            .collect();
-        let mut queue: Vec<usize> = (0..faces.len()).filter(|&i| visible[i]).collect();
-        while let Some(i) = queue.pop() {
-            for (a, b) in faces[i].edges() {
-                if let Some(&j) = owner.get(&(b, a))
-                    && !visible[j]
-                    && height[j] > -eps
+        // The patch grows from the faces the point is above over each edge to the face across
+        // it, when that one is within `eps` of the point; the order it grows in does not matter.
+        let mut patch: BTreeSet<usize> = lit.iter().copied().collect();
+        let mut queue = lit;
+        while let Some(number) = queue.pop() {
+            let Some(face) = store.face(number) else {
+                continue;
+            };
+            for (a, b) in face.edges() {
+                if let Some(next) = store.owner((b, a))
+                    && !patch.contains(&next)
+                    && store.face(next).is_some_and(|f| height(f) > -eps)
                 {
-                    visible[j] = true;
-                    queue.push(j);
+                    patch.insert(next);
+                    queue.push(next);
                 }
             }
         }
-        let (gone, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut faces)
+        // The patch is in creation order: the faces that stay keep theirs, and the cone over
+        // the patch's edge follows them.
+        let gone: Vec<Face> = patch
             .into_iter()
-            .zip(visible)
-            .partition(|&(_, s)| s);
-        let lit: BTreeSet<(usize, usize)> = gone.iter().flat_map(|(f, _)| f.edges()).collect();
-        faces = rest.into_iter().map(|(f, _)| f).collect();
-        faces.extend(
-            gone.iter()
-                .flat_map(|(f, _)| f.edges())
-                .filter(|&(a, b)| !lit.contains(&(b, a)))
-                .map(|(a, b)| Face::new(pts, a, b, index)),
-        );
+            .filter_map(|number| store.remove(number))
+            .collect();
+        for face in grow::cone_over(pts, &gone, index) {
+            store.push(face);
+        }
+        store.compact_if_sparse();
+    }
+    let live = store.len();
+    let faces = store.into_faces();
+    if live > most_faces || !exact::is_closed_surface(&faces) {
+        return exact::exact_hull_faces(pts, eps);
     }
     Some(faces)
 }
@@ -247,6 +262,82 @@ mod tests {
         out
     }
 
+    /// The carved hull as it was built with a map of every face's edges made again for each
+    /// point that changes the hull. It is the oracle for the face store: the same faces, in the
+    /// same order, with the same bits.
+    fn rebuilt_map_hull_faces(pts: &[DVec3], eps: f64) -> Option<Vec<Face>> {
+        let (seed, mut faces) = first_tetrahedron(pts, eps)?;
+        let most_faces = 2 * pts.len();
+        for (index, &p) in pts.iter().enumerate() {
+            if faces.len() > most_faces {
+                return exact::exact_hull_faces(pts, eps);
+            }
+            if seed.contains(&index) {
+                continue;
+            }
+            let height: Vec<f64> = faces.iter().map(|f| f.n.dot(p) - f.d).collect();
+            let mut visible: Vec<bool> = height.iter().map(|&h| h > eps).collect();
+            if !visible.contains(&true) {
+                continue;
+            }
+            let owner: BTreeMap<(usize, usize), usize> = faces
+                .iter()
+                .enumerate()
+                .flat_map(|(i, f)| f.edges().into_iter().map(move |edge| (edge, i)))
+                .collect();
+            let mut queue: Vec<usize> = (0..faces.len()).filter(|&i| visible[i]).collect();
+            while let Some(i) = queue.pop() {
+                for (a, b) in faces[i].edges() {
+                    if let Some(&j) = owner.get(&(b, a))
+                        && !visible[j]
+                        && height[j] > -eps
+                    {
+                        visible[j] = true;
+                        queue.push(j);
+                    }
+                }
+            }
+            let (gone, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut faces)
+                .into_iter()
+                .zip(visible)
+                .partition(|&(_, s)| s);
+            let gone: Vec<Face> = gone.into_iter().map(|(f, _)| f).collect();
+            faces = rest.into_iter().map(|(f, _)| f).collect();
+            faces.extend(grow::cone_over(pts, &gone, index));
+        }
+        if faces.len() > most_faces || !exact::is_closed_surface(&faces) {
+            return exact::exact_hull_faces(pts, eps);
+        }
+        Some(faces)
+    }
+
+    /// What identifies a face list bit for bit: the corner indices, the normal and the offset.
+    fn key(faces: &[Face]) -> Vec<([usize; 3], [u64; 3], u64)> {
+        faces
+            .iter()
+            .map(|f| {
+                (
+                    f.v,
+                    [f.n.x.to_bits(), f.n.y.to_bits(), f.n.z.to_bits()],
+                    f.d.to_bits(),
+                )
+            })
+            .collect()
+    }
+
+    /// `points` sorted and de-duplicated as `convex_corners` does, and the tolerance.
+    fn prepared(points: &[DVec3]) -> (Vec<DVec3>, f64) {
+        let mut pts = points.to_vec();
+        pts.sort_by(|a, b| {
+            a.x.total_cmp(&b.x)
+                .then(a.y.total_cmp(&b.y))
+                .then(a.z.total_cmp(&b.z))
+        });
+        let eps = tolerance_of(&pts);
+        pts.dedup_by(|a, b| (*a - *b).abs().max_element() <= eps);
+        (pts, eps)
+    }
+
     fn bits(points: &[DVec3]) -> BTreeSet<[u64; 3]> {
         points
             .iter()
@@ -286,6 +377,82 @@ mod tests {
         let backward = convex_corners(&cloud).expect("hull");
         assert_eq!(forward, backward);
         assert_eq!(forward, convex_corners(&cloud).expect("hull"));
+    }
+
+    /// The corners of a design outline whose float hull used to double its faces without end:
+    /// every carved hull of its sorted prefixes stays under `2n` faces and is a closed surface,
+    /// and the corners of the whole come out.
+    #[test]
+    fn the_carved_hull_of_a_stuck_outline_stays_small_and_closed() {
+        let mut pts: Vec<DVec3> = include_str!("testdata/stuck_design_outline.txt")
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                let xyz: Vec<f64> = line
+                    .split_whitespace()
+                    .map(|word| word.parse().expect("a number"))
+                    .collect();
+                DVec3::new(xyz[0], xyz[1], xyz[2])
+            })
+            .collect();
+        let corners = convex_corners(&pts).expect("the outline has volume");
+        assert!(!corners.is_empty() && corners.len() <= pts.len());
+        pts.sort_by(|a, b| {
+            a.x.total_cmp(&b.x)
+                .then(a.y.total_cmp(&b.y))
+                .then(a.z.total_cmp(&b.z))
+        });
+        let eps = tolerance_of(&pts);
+        pts.dedup_by(|a, b| (*a - *b).abs().max_element() <= eps);
+        for k in 4..=pts.len().min(314) {
+            let Some(faces) = carved_hull_faces(&pts[..k], eps) else {
+                continue;
+            };
+            assert!(faces.len() <= 2 * k, "{k} points, {} faces", faces.len());
+            let edges: BTreeSet<(usize, usize)> = faces.iter().flat_map(Face::edges).collect();
+            assert_eq!(edges.len(), 3 * faces.len(), "{k} points: a repeated edge");
+            for &(a, b) in &edges {
+                assert!(edges.contains(&(b, a)), "{k} points: edge {a}-{b} is open");
+            }
+            assert_eq!(
+                key(&faces),
+                key(&rebuilt_map_hull_faces(&pts[..k], eps).expect("the same volume")),
+                "{k} points: the face store gives other faces than the rebuilt map"
+            );
+        }
+    }
+
+    /// A box with points a rounding step below its top edges and a dimple: the faces the store
+    /// builds are those of the rebuilt-map form, bit for bit, for every prefix of the sorted
+    /// points.
+    #[test]
+    fn the_face_store_builds_the_faces_of_the_rebuilt_map_on_a_noisy_box() {
+        let mut cloud = box_corners();
+        let y = 2.0 - 2e-9;
+        for x in [0.5, 1.0, 2.0, 3.0, 3.9, 3.99, 3.999] {
+            cloud.push(DVec3::new(x, y, 0.0));
+            cloud.push(DVec3::new(x, y, 6.0));
+        }
+        for z in [1.0, 3.0, 5.0] {
+            cloud.push(DVec3::new(0.0, y, z));
+            cloud.push(DVec3::new(4.0, y, z));
+        }
+        cloud.extend([
+            DVec3::new(1.8, 2.0, 2.8),
+            DVec3::new(2.2, 2.0, 2.8),
+            DVec3::new(2.0, 1.7, 3.0),
+        ]);
+        let (pts, eps) = prepared(&cloud);
+        // Small by construction: about 40 points, so each prefix is a hull of a few dozen faces.
+        for k in 4..=pts.len() {
+            let stored = carved_hull_faces(&pts[..k], eps);
+            let rebuilt = rebuilt_map_hull_faces(&pts[..k], eps);
+            assert_eq!(
+                stored.as_deref().map(key),
+                rebuilt.as_deref().map(key),
+                "{k} points"
+            );
+        }
     }
 
     #[test]

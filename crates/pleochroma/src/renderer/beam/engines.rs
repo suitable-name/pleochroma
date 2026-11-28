@@ -61,10 +61,7 @@ impl Batch<'_> {
     /// The number of pixels of the batch (all tiles).
     #[must_use]
     pub fn pixel_count(&self) -> usize {
-        self.tiles
-            .iter()
-            .map(|t| (t.x1 - t.x0) as usize * (t.y1 - t.y0) as usize)
-            .sum()
+        self.tiles.iter().map(|t| t.pixel_count()).sum()
     }
 }
 
@@ -123,7 +120,8 @@ pub trait BeamEngine: Send + Sync {
         cancel: &AtomicBool,
     ) -> EngineOutcome<BatchResidual>;
 
-    /// The counters (fragments, pieces, sun-disc fragments, fragment-cap drops) of the most recent
+    /// The counters (the fragments shaded; `fragment_pieces`, `sun_disc_fragments` and the
+    /// fragment-cap drops are reserved and stay zero) of the most recent
     /// [`BeamEngine::fragments`] call, for the per-batch log and the render's `BeamStats`. An
     /// engine that does not count them reports all zero.
     ///
@@ -236,18 +234,18 @@ impl<'e> EngineSet<'e> {
     }
 }
 
-/// The engine of `tile` (sticky assignment, §14.5).
+/// The engine of the batch with the ordinal `batch` (sticky assignment, §14.5).
 ///
-/// Tiles are dealt round-robin over the live engines in tile order, so the assignment is a pure
-/// function of the tile index and of which engines have failed. `failed[e]` marks engine `e`
+/// Batches are dealt round-robin over the live engines in batch order, so the assignment is a pure
+/// function of the batch ordinal and of which engines have failed. `failed[e]` marks engine `e`
 /// out; `None` when every engine failed.
 #[must_use]
-pub fn assign(tile: u32, failed: &[bool]) -> Option<usize> {
+pub fn assign(batch: u32, failed: &[bool]) -> Option<usize> {
     let live: Vec<usize> = (0..failed.len()).filter(|&e| !failed[e]).collect();
     if live.is_empty() {
         return None;
     }
-    Some(live[tile as usize % live.len()])
+    Some(live[batch as usize % live.len()])
 }
 
 /// The CPU engine: fragments by `raster::shade_tile` over the batch's leaves, the residual by
@@ -353,7 +351,7 @@ impl BeamEngine for CpuBeamEngine<'_> {
             let index = (rect.y0 / tile) * columns + rect.x0 / tile;
             let leaves = Self::leaves_of(batch, position, index);
             let mut stats = BeamStats::default();
-            // Polled per leaf: a cancel inside a tile of many leaves ends the batch at once.
+            // Polled per fragment: a cancel inside a tile of many leaves ends the batch at once.
             let buffer = shade_tile_cancellable(leaves, rect, &self.lighting, &mut stats, cancel)?;
             let xyz: Vec<Vec3> = buffer
                 .xyz

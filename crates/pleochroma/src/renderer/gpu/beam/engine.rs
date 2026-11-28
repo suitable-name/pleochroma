@@ -29,8 +29,11 @@
 //! caller hands the batch to the next engine, which redoes the whole request deterministically;
 //! a declined residual leaves no partial result behind. The reasons: no adapter (the
 //! backend entries decline), a lost device (checked before the request and between passes), a
-//! retired engine ([`GpuBeamEngine::retire`]), the storage buffer count or a binding cap (the
-//! backend entries halve or decline), and a batch that is not laid out on the adaptive tile grid.
+//! retired engine ([`GpuBeamEngine::retire`]), the storage buffer count, a binding cap (the
+//! fragment entries halve a batch by tiles and decline when one tile still does not fit; a kept
+//! set over the binding limit and an out-of-memory error decline that batch only, see
+//! [`BeamEngine::decline_is_per_batch`]), and a batch that is not laid out on the adaptive tile
+//! grid.
 //!
 //! # Limits
 //!
@@ -41,6 +44,16 @@
 //! host-convergence pass of the batch; the packed entry is the fallback when that upload
 //! declines.
 //!
+//! # The renderer lock
+//!
+//! The fragment path holds the backend's renderer lock across the chunk waits of a piece: it
+//! records and submits the fragment and refine chunks and waits for each one before it releases the
+//! lock; only the readback of the final per-pixel reduction runs without it. The lock stays held
+//! because the error scopes of two concurrent submissions on one device could capture each other's
+//! errors, so a validation or out-of-memory error would be attributed to the wrong request. The
+//! cost is that another request on the same backend (a viewport pass) waits for the fragment phase
+//! of a piece.
+//!
 //! # Lifetimes
 //!
 //! The engine borrows the frame (through [`ResidualScene`]) and the backend, so it is
@@ -49,7 +62,7 @@
 
 use std::sync::{
     Mutex, PoisonError,
-    atomic::{AtomicBool, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 
 use glam::Vec3;
@@ -64,9 +77,13 @@ use crate::renderer::{
         engines::{Batch, BatchFragments, BatchResidual, BeamEngine, EngineOutcome},
         pipeline::PACKED_KEPT_OVER_CAP,
         primary::TileRect,
+        stats::BeamStats,
         tile_residual::{ResidualScene, residual_share},
     },
-    gpu::beam::kept::KeptBufferSet,
+    gpu::beam::{
+        buffers::FragmentPlan,
+        kept::{KeptBufferSet, max_kept_buffer_bytes},
+    },
     gpu_backend::{
         BeamFragmentParams, GpuAccumulate, GpuBackend, GpuBeamFragments, GpuResidentRun,
         GpuSceneRef,
@@ -86,6 +103,12 @@ pub const DECLINE_TILE_OVER_LIMIT: &str = "a tile exceeds the storage binding li
 /// The reason when a piece's reduction does not fit the storage binding limit (see
 /// [`DECLINE_TILE_OVER_LIMIT`] for where it is defined).
 pub const DECLINE_REDUCTION_OVER_LIMIT: &str = "reduction exceeds the storage binding limit";
+
+/// The reason when a beam allocation ran out of device memory (the next batch may fit).
+pub const DECLINE_OUT_OF_MEMORY: &str = "GPU out of memory in a beam allocation";
+
+/// The reason when a batch's kept regions do not fit one storage binding (the next batch may).
+pub const DECLINE_KEPT_OVER_LIMIT: &str = "the kept regions exceed the storage binding limit";
 
 /// The reason when the device is lost or the engine is retired.
 const DECLINE_LOST: &str = "GPU device lost";
@@ -282,6 +305,7 @@ pub struct SlotSums<'a> {
 
 /// The pixels of the whole-image `image` (`width` pixels per row) in the batch layout: `tiles` in
 /// order, each tile row-major. `None` when a tile does not lie inside `image`.
+#[cfg(test)]
 #[must_use]
 pub fn batch_order(image: &[Vec3], width: u32, tiles: &[TileRect]) -> Option<Vec<Vec3>> {
     let width = width as usize;
@@ -299,13 +323,16 @@ pub fn batch_order(image: &[Vec3], width: u32, tiles: &[TileRect]) -> Option<Vec
 }
 
 /// Sets the pixels inside each `[x0, y0, x1, y1]` rectangle (end-exclusive) of the whole-image
-/// `image` to zero; parts outside the image are skipped.
+/// `image` to zero; parts outside the image (past its width or its last row) are skipped.
+#[cfg(test)]
 pub fn clear_rects(image: &mut [Vec3], width: u32, rects: impl IntoIterator<Item = [u32; 4]>) {
     let width = width as usize;
     for [x0, y0, x1, y1] in rects {
+        let x1 = (x1 as usize).min(width);
+        let x0 = (x0 as usize).min(x1);
         for y in y0..y1 {
             let row = y as usize * width;
-            if let Some(span) = image.get_mut(row + x0 as usize..row + x1 as usize) {
+            if let Some(span) = image.get_mut(row + x0..row + x1) {
                 span.fill(Vec3::ZERO);
             }
         }
@@ -322,6 +349,7 @@ pub fn clear_rects(image: &mut [Vec3], width: u32, rects: impl IntoIterator<Item
 /// not in `layout`, or that `offset` does not cover, reads as unmeasured (infinite), so it never
 /// converges by accident. The per-tile measure is `tile_measure_with_offset`, the function the CPU
 /// batch residual uses, so the two engines judge a tile alike.
+#[cfg(test)]
 #[must_use]
 pub fn batch_tile_noises(
     check: &PendingCheck,
@@ -349,8 +377,9 @@ pub fn batch_tile_noises(
     )
 }
 
-/// [`batch_tile_noises`] for sums in compact slots: `sums` is `(sum, half_b)` with a tile's pixels
-/// at [`BatchTile::start`] onward, tile-local row-major.
+/// The noise of every live tile of `check` for sums in compact slots (see `tile_noises_with`):
+/// `sums` is `(sum, half_b)` with a tile's pixels at [`BatchTile::start`] onward, tile-local
+/// row-major.
 ///
 /// Slots past the end of a short slice read as zero, as pixels past a whole-frame slice do.
 #[must_use]
@@ -377,7 +406,7 @@ pub fn compact_tile_noises(
 }
 
 /// The noise of every live tile of `check`, with `gather` filling a tile's local sums (row-major
-/// over the tile's rectangle); the rest is [`batch_tile_noises`].
+/// over the tile's rectangle); `display` is the display multiplier and the metric.
 fn tile_noises_with(
     check: &PendingCheck,
     layout: &[BatchTile],
@@ -463,6 +492,8 @@ pub struct GpuBeamEngine<'a> {
     declined_batches: AtomicU32,
     /// The reason of the most recent decline.
     last_decline: Mutex<Option<&'static str>>,
+    /// The fragments (leaf, pixel pairs) of the most recent batch the GPU shaded.
+    shaded_fragments: AtomicU64,
     fragment_image: Pool,
     residual_sum: Pool,
     residual_half: Pool,
@@ -500,6 +531,7 @@ impl<'a> GpuBeamEngine<'a> {
             batches_seen: AtomicU32::new(0),
             declined_batches: AtomicU32::new(0),
             last_decline: Mutex::new(None),
+            shaded_fragments: AtomicU64::new(0),
             fragment_image: Mutex::new(Vec::new()),
             residual_sum: Mutex::new(Vec::new()),
             residual_half: Mutex::new(Vec::new()),
@@ -631,6 +663,13 @@ impl<'a> GpuBeamEngine<'a> {
         let Some(slots) = slots else {
             return EngineOutcome::Declined(DECLINE_FRAME);
         };
+        // The residual needs the batch's kept regions in one storage binding; decide that before
+        // the fragments are shaded, and for this batch only.
+        if let Some(limit) = self.backend.beam_binding_limit()
+            && max_kept_buffer_bytes(batch.packed_kept) > limit
+        {
+            return EngineOutcome::Declined(DECLINE_KEPT_OVER_LIMIT);
+        }
         let mut image = take_zeroed(&self.fragment_image, slots.len());
         let outcome = self.backend.try_beam_fragments_compact(
             &scene,
@@ -640,11 +679,19 @@ impl<'a> GpuBeamEngine<'a> {
             cancel,
         );
         let result = match outcome {
-            GpuBeamFragments::Done => EngineOutcome::Done(BatchFragments { xyz: image.clone() }),
+            GpuBeamFragments::Done => {
+                let plan = FragmentPlan::from_leaves(batch.packed_leaves, (width, height));
+                self.shaded_fragments
+                    .store(u64::from(plan.total), Ordering::Relaxed);
+                // The result takes the buffer; the pool refills on the next batch.
+                EngineOutcome::Done(BatchFragments {
+                    xyz: std::mem::take(&mut image),
+                })
+            }
             GpuBeamFragments::Declined(reason) => EngineOutcome::Declined(reason),
             GpuBeamFragments::Cancelled => EngineOutcome::Cancelled,
         };
-        // Whatever the outcome, the buffer goes back to zero.
+        // A buffer that was not handed over goes back to zero.
         image.fill(Vec3::ZERO);
         give_back(&self.fragment_image, image);
         result
@@ -677,6 +724,7 @@ impl<'a> GpuBeamEngine<'a> {
                 self.backend
                     .upload_reference_kept(job.batch.packed_kept, self.scene.n_lambda)
             });
+            let kept_missing = uploaded.is_none();
             let compact = SlotSums {
                 slots,
                 sum: &mut *sum,
@@ -713,7 +761,17 @@ impl<'a> GpuBeamEngine<'a> {
             };
             match outcome {
                 GpuAccumulate::Done => {}
-                GpuAccumulate::Declined => return EngineOutcome::Declined(DECLINE_PASS),
+                GpuAccumulate::Declined => {
+                    let over_limit = kept_missing
+                        && self.backend.beam_binding_limit().is_some_and(|limit| {
+                            max_kept_buffer_bytes(job.batch.packed_kept) > limit
+                        });
+                    return EngineOutcome::Declined(if over_limit {
+                        DECLINE_KEPT_OVER_LIMIT
+                    } else {
+                        DECLINE_PASS
+                    });
+                }
                 GpuAccumulate::Cancelled => return EngineOutcome::Cancelled,
             }
             match run.pending_check() {
@@ -939,11 +997,20 @@ impl BeamEngine for GpuBeamEngine<'_> {
         self.counted(outcome)
     }
 
+    fn fragment_stats(&self) -> BeamStats {
+        BeamStats {
+            fragments: self.shaded_fragments.load(Ordering::Relaxed),
+            ..BeamStats::default()
+        }
+    }
+
     fn decline_is_per_batch(&self, reason: &'static str) -> bool {
-        // The size caps: the next batch may fit. A lost device, a missing adapter or a failed pass
-        // retire the engine.
+        // The size caps and an out-of-memory error: the next batch may fit. A lost device, a
+        // missing adapter or a failed pass retire the engine.
         reason == DECLINE_TILE_OVER_LIMIT
             || reason == DECLINE_REDUCTION_OVER_LIMIT
+            || reason == DECLINE_KEPT_OVER_LIMIT
+            || reason == DECLINE_OUT_OF_MEMORY
             || reason == PACKED_KEPT_OVER_CAP
     }
 }
@@ -955,6 +1022,7 @@ impl GpuBeamEngine<'_> {
         batch: &Batch<'_>,
         cancel: &AtomicBool,
     ) -> EngineOutcome<BatchFragments> {
+        self.shaded_fragments.store(0, Ordering::Relaxed);
         if cancel.load(Ordering::Relaxed) {
             return EngineOutcome::Cancelled;
         }
@@ -1014,8 +1082,16 @@ impl GpuBeamEngine<'_> {
         let Some(first_run) = new_run() else {
             return EngineOutcome::Declined(DECLINE_SETTINGS);
         };
+        // Reported progress never decreases, also when the host path restarts after a resident
+        // run died part way.
+        let mut highest = 0.0_f32;
+        let mut monotone = |share: f32| {
+            highest = highest.max(share);
+            progress(highest);
+        };
         let run = if self.gpu_convergence {
-            match self.resident_residual(&job, first_run, (settings.pass_spp, &mut *progress)) {
+            let report: &mut dyn FnMut(f32) = &mut monotone;
+            match self.resident_residual(&job, first_run, (settings.pass_spp, report)) {
                 ResidentOutcome::Done(result) => {
                     self.resident_completions.fetch_add(1, Ordering::Relaxed);
                     return EngineOutcome::Done(result);
@@ -1037,7 +1113,7 @@ impl GpuBeamEngine<'_> {
         let Some(run) = run else {
             return EngineOutcome::Declined(DECLINE_SETTINGS);
         };
-        self.host_residual(&job, run, progress)
+        self.host_residual(&job, run, &mut monotone)
     }
 }
 

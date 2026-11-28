@@ -72,6 +72,38 @@ fn generate_guide_buffers_cancellable_matches_the_non_cancellable_version_when_n
     assert_eq!(actual.facet_id, expected.facet_id);
 }
 
+/// Every output buffer of the cancellable path, normal and path signature included, equals the
+/// non-cancellable one when the flag is never set.
+#[test]
+fn cancellable_matches_the_plain_pass_in_every_buffer() {
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let camera = Camera::new(0.60, 0.45, 2.4, 42.0);
+    let cancel = AtomicBool::new(false);
+
+    let expected = generate_guide_buffers_with_index(16, 12, &camera, &planes, 2.42);
+    let actual =
+        generate_guide_buffers_cancellable_with_index(16, 12, &camera, &planes, 2.42, &cancel)
+            .expect("an AtomicBool that's never set true must never yield a cancelled result");
+
+    assert_eq!(actual.depth, expected.depth);
+    assert_eq!(actual.normal, expected.normal);
+    assert_eq!(actual.facet_id, expected.facet_id);
+    assert_eq!(actual.path_sig, expected.path_sig);
+    assert!(actual.path_sig.iter().any(|&sig| sig != 0));
+}
+
+/// With no planes there is no stone: every pixel carries the miss values.
+#[test]
+fn an_empty_plane_list_is_all_miss() {
+    let camera = Camera::new(0.60, 0.45, 2.4, 42.0);
+    let guides = generate_guide_buffers_with_index(8, 6, &camera, &[], 2.42);
+    let expected = GuideBuffers::miss(8, 6);
+    assert_eq!(guides.depth, expected.depth);
+    assert_eq!(guides.normal, expected.normal);
+    assert_eq!(guides.facet_id, expected.facet_id);
+    assert_eq!(guides.path_sig, expected.path_sig);
+}
+
 /// The single-thread path (the only one `wasm32` ever takes) must produce exactly
 /// the buffers the threaded native path does, for thread counts that split the rows
 /// unevenly and for one larger than the row count.

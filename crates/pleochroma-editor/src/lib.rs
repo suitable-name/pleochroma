@@ -19,6 +19,8 @@
 //! - [`optimize_view`]: Optimize's hint, result tables, preview design and weight
 //!   parser.
 //! - [`retarget`]: "Retarget for material" proposals and their view model.
+//! - [`adoption`]: how far each tier's meet lands from the depth it was pinned to when Adopt
+//!   switches it to the meet its file stated.
 //! - [`cut_sheet`]: the printable cutting-sheet HTML and diagram PNG bytes.
 //! - [`guide`]: the guided walkthrough's steps and completion predicates.
 //! - [`solve_policy`]: when to solve synchronously, auto-solve eligibility, banner
@@ -64,6 +66,7 @@
 //! `wasm32-unknown-unknown` build, so it links unchanged into that build. Each UI maps the
 //! plain structs to its own row types, and supplies its own clock and threads (or Workers).
 
+pub mod adoption;
 pub mod cut_sheet;
 pub mod cutting_mode;
 pub mod deep_solve;

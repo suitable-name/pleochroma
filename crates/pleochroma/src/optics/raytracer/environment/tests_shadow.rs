@@ -47,6 +47,64 @@ fn without_a_map_the_lookup_is_unchanged() {
     }
 }
 
+/// A hashed value in `[0, 1]` for `seed`.
+fn hashed_unit(seed: u32) -> f32 {
+    (hash_u32(seed) >> 8) as f32 / 16_777_215.0
+}
+
+/// A tray landing evaluates the direction once and finishes each channel with its own tray:
+/// every element equals the single-wavelength path with that channel's tray, bit for bit, for
+/// every lighting model. The single-wavelength path runs through the same split of the lighting,
+/// so this checks the helper against that path; the pins and the tray tests hold the split.
+#[test]
+fn the_tray_landing_matches_the_per_channel_path() {
+    let rig = StudioRig::new(0.84, 1.2);
+    let observer = Vec3::new(0.3, 0.8, 0.5).normalize();
+    let lambdas: [f32; 8] = std::array::from_fn(|k| 380.0 + 400.0 * k as f32 / 7.0);
+    for (p, preset) in (0u32..).zip(LightingPreset::ALL) {
+        let env = preset.studio(1.2, 0.84, 1.2);
+        let super::EnvironmentSource::Studio {
+            exposure,
+            head_shadow_deg,
+            ..
+        } = env
+        else {
+            panic!("a studio preset builds a studio environment");
+        };
+        let shadow = super::head_shadow_cosines(head_shadow_deg);
+        for i in 0..300u32 {
+            let seed = p * 100_000 + i * 16;
+            let y = hashed_unit(seed).mul_add(2.0, -1.0);
+            let phi = hashed_unit(seed + 1) * std::f32::consts::TAU;
+            let r = y.mul_add(-y, 1.0).sqrt();
+            let dir = Vec3::new(r * phi.cos(), y, r * phi.sin());
+            let mut tray_seed = seed + 2;
+            let trays: [f32; 8] = std::array::from_fn(|_| {
+                let tray = (hashed_unit(tray_seed) * 1.5).max(1.0e-6);
+                tray_seed += 1;
+                tray
+            });
+            let got = super::rig::sample_studio_environment_channels_with_trays(
+                dir, &lambdas, preset, exposure, &rig, observer, shadow, &trays,
+            );
+            for k in 0..8 {
+                let want = sample_environment_channel(
+                    env.with_backdrop(trays[k]),
+                    dir,
+                    lambdas[k],
+                    Some(&rig),
+                    observer,
+                );
+                assert_eq!(
+                    got[k].to_bits(),
+                    want.to_bits(),
+                    "{preset:?} dir {i} ch {k}"
+                );
+            }
+        }
+    }
+}
+
 /// Every direction on a spiral over the sphere, `y` running from -1 to 1.
 pub(super) fn sphere_dirs() -> impl Iterator<Item = Vec3> {
     (0..48).map(|i| {

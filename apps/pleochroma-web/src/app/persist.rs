@@ -65,7 +65,7 @@ pub const PERSIST_DEBOUNCE: Duration = Duration::from_millis(500);
 pub const IDB_DEBOUNCE: Duration = Duration::from_secs(2);
 
 thread_local! {
-    /// Debounces the IndexedDB write (restarting the same timer is the debounce).
+    /// Debounces the `IndexedDB` write (restarting the same timer is the debounce).
     static IDB_TIMER: Timer = Timer::default();
 }
 

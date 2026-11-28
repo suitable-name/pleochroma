@@ -212,7 +212,7 @@ impl Port {
                 zoning.set_stone_pattern_hint(if target.design.is_some() {
                     "Color zones for this stone. Saved with the design; Undo restores the previous pattern."
                 } else {
-                    "Preview only. Open the design in Edit before editing zones to save them with the design."
+                    "Preview only. Open the design for editing before editing zones to save them with the design."
                 }.into());
                 typical::push(&zoning, &typical::state_of(&target));
                 // The Stone tab compares the axis tilt itself, so the hint follows the axis
@@ -271,8 +271,36 @@ impl Port {
         Ok(own_color(&own_material, choice, variants, seed_lch, width))
     }
 
+    /// The design of the stone the viewport shows, for the Color Pattern window's Stone view: the
+    /// editor's own design while it owns the viewport (also when the pattern is only a view tint,
+    /// as for a guessed material), or a Library row's design when the row has a design file. A
+    /// row with only an angle table has placeholder depths, and a render job or the built-in
+    /// placeholder cut is not a design, so those give `None` and the window shows the Slice.
+    fn shown_design(&self, owner: PlanesOwner) -> Option<pleochroma_cut_core::Design> {
+        match owner {
+            PlanesOwner::Editor { .. } => {
+                let st = self.state.try_borrow().ok()?;
+                st.has_design.then(|| st.design.clone())
+            }
+            PlanesOwner::Catalogue { entry_id } => {
+                let vault = registered_vault()?;
+                // One row and one parse, once when the window opens.
+                let full = pleochroma_vault::db::sqlite::Database::with_read_connection_for(
+                    crate::gui::db_path().as_deref(),
+                    &vault,
+                    |database| database.get_diagram_full(entry_id),
+                )
+                .ok()??;
+                let loaded = super::loading::design_from_full_record(&full).ok()?;
+                (!loaded.used_placeholder).then_some(loaded.design)
+            }
+            PlanesOwner::Builtin | PlanesOwner::Job { .. } => None,
+        }
+    }
+
     fn open(&self, ui: &MainWindow) -> Result<(), String> {
         let target = self.capture()?;
+        let shown_design = self.shown_design(target.owner);
         let width = effective_width(target.width);
         let pattern = if let Some(pattern) = &target.pattern {
             pattern.clone()
@@ -307,6 +335,7 @@ impl Port {
                 own,
                 base_material: target.material,
                 targets_design: target.design.is_some(),
+                shown_design,
                 apply: Rc::new(move |pattern| {
                     port.apply(&expected, Some(pattern.clone()))?;
                     if let Some(ui) = weak.upgrade() {

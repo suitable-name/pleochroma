@@ -546,6 +546,22 @@ fn a_saved_design_loads_back_byte_for_byte_and_overwrites_in_place() {
     let fx = Fixture::new();
     let (native, _) = template_files(1);
     let (other, _) = template_files(2);
+    // A save overwrites the entry only with a file of the same design, and a design is told by
+    // its `[meta].id`: the second template's file carries the first one's id.
+    let design_id = |bytes: &[u8]| {
+        let text = std::str::from_utf8(bytes).expect("a design file is UTF-8");
+        pleochroma_formats::native::design::parse(text)
+            .expect("parses")
+            .meta
+            .id
+    };
+    let other = picked(
+        &other.display_name,
+        String::from_utf8(other.bytes.clone())
+            .expect("a design file is UTF-8")
+            .replace(&design_id(&other.bytes), &design_id(&native.bytes))
+            .as_bytes(),
+    );
     let id = fx
         .h()
         .save(None, &native.display_name, &native.bytes)
@@ -632,12 +648,67 @@ fn export_gives_a_native_file_for_every_entry() {
     assert!(local::import_native_design(&converted.suggested_name, &converted.bytes).is_ok());
 }
 
+/// The native file of template `index` saved twice from one open design, the second time after an
+/// edit of its header: both files name the same design (one `[meta]` id) and differ in their
+/// bytes, and both carry the same file name.
+fn edited_pair(index: usize) -> (PickedFile, PickedFile) {
+    let mock = Arc::new(MockPlatform::default());
+    let platform: Arc<dyn Platform> = mock;
+    let mut state = AppState::new(platform);
+    new_from_template(&mut state, index).expect("the template exists");
+    let first = save_bytes(&mut state).expect("saves").file;
+    state
+        .session
+        .design
+        .meta
+        .headers
+        .push("Edited after the first save".to_owned());
+    let second = save_bytes(&mut state).expect("saves again").file;
+    (
+        picked(&first.suggested_name, &first.bytes),
+        picked(&first.suggested_name, &second.bytes),
+    )
+}
+
 #[test]
-fn a_replaced_file_keeps_hand_entered_metadata() {
+fn another_design_under_a_taken_name_is_stored_beside_the_first() {
     let fx = Fixture::new();
     let (native, _) = template_files(1);
     let (other, _) = template_files(2);
     assert_eq!(fx.h().import(vec![native.clone()]).added, 1);
+    let first = fx.all()[0].id;
+
+    let report = fx
+        .h()
+        .import(vec![picked(&native.display_name, &other.bytes)]);
+    assert_eq!(
+        (report.added, report.renamed, report.duplicates),
+        (1, 1, 0),
+        "{report:?}"
+    );
+    assert!(report.failed.is_empty(), "{report:?}");
+    assert_eq!(fx.all().len(), 2, "the first design was not replaced");
+    assert_eq!(
+        fx.h().load(first).expect("loads").bytes,
+        native.bytes,
+        "the first design is untouched"
+    );
+    let free = local::numbered_name(&native.display_name, 2);
+    assert!(
+        fx.h()
+            .lock()
+            .local_entry_id_for_file_name(&free)
+            .expect("reads")
+            .is_some(),
+        "the second design went in under {free}"
+    );
+}
+
+#[test]
+fn a_replaced_file_keeps_hand_entered_metadata() {
+    let fx = Fixture::new();
+    let (native, replacing) = edited_pair(1);
+    assert_eq!(fx.h().import(vec![native]).added, 1);
     let id = fx.all()[0].id;
     {
         let database = fx.h().lock();
@@ -655,14 +726,14 @@ fn a_replaced_file_keeps_hand_entered_metadata() {
                     refractive_index: record.refractive_index.clone(),
                     index_gear: record.index_gear.clone(),
                     facets_count: record.facets_count,
-                    ..Default::default()
+                    ..pleochroma_vault::model::metadata_update::MetadataUpdate::clear_all()
                 },
             )
             .expect("updates");
     }
-    // Same name, different bytes: the entry is replaced.
-    let replacing = picked(&native.display_name, &other.bytes);
-    assert_eq!(fx.h().import(vec![replacing]).added, 1);
+    // Same name, same design, different bytes: the entry is replaced, not duplicated.
+    let report = fx.h().import(vec![replacing]);
+    assert_eq!((report.added, report.renamed), (1, 0), "{report:?}");
     assert_eq!(fx.all().len(), 1);
     assert_eq!(fx.all()[0].designer, "Hand, Typed");
 }

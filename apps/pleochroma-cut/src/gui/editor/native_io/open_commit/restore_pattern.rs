@@ -21,7 +21,7 @@ use pleochroma_cut_core::{
     },
     native::{
         CustomMaterialSnapshot, dispersion_model_from_dto, dispersion_model_to_json,
-        gem_material_from_custom_snapshot,
+        try_gem_material_from_custom_snapshot,
     },
 };
 use pleochroma_vault::db::sqlite::{CustomMaterialParams, Database};
@@ -136,11 +136,7 @@ pub(super) fn restore_pattern(
         .unwrap_or_else(|| f64::from(render_width_mm));
 
     let guard = vault.lock().unwrap_or_else(PoisonError::into_inner);
-    let exists = guard
-        .get_custom_materials()
-        .ok()?
-        .iter()
-        .any(|row| row.name.eq_ignore_ascii_case(name));
+    let exists = guard.get_custom_material(name).ok()?.is_some();
     let mut sentence = None;
     match decode_pattern(text) {
         Err(_) => sentence = Some(UNREADABLE),
@@ -159,19 +155,17 @@ pub(super) fn restore_pattern(
             if let Err(error) = stored {
                 tracing::warn!("The pattern of '{name}' was not restored: {error:#}");
                 // The row was only created for the pattern: leave no half-restored material.
-                let _ = guard.delete_custom_material(name);
+                let _ = guard.delete_custom_material_with_zoning(name);
                 sentence = Some(NOT_STORED);
             }
         }
     }
     // The session's copy of the material gets the library's zones (none when nothing was stored).
-    let gem = with_stored_zoning(
-        &guard,
-        gem_material_from_custom_snapshot(name, snapshot),
-        f64::from(render_width_mm),
-    );
+    let gem = try_gem_material_from_custom_snapshot(name, snapshot)
+        .ok()
+        .map(|plain| with_stored_zoning(&guard, plain, f64::from(render_width_mm)));
     drop(guard);
-    if gem.zoning.is_some() {
+    if let Some(gem) = gem.filter(|gem| gem.zoning.is_some()) {
         let mut ctx = RenderContext::lock(render_ctx);
         let materials = Arc::make_mut(&mut ctx.custom_materials);
         if let Some(entry) = materials

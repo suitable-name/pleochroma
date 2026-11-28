@@ -1,6 +1,7 @@
 //! Shared visible UI gestures used by the scripted tutorial routes.
 #[path = "history_routes.rs"]
 mod history_routes;
+use super::viewport_overlays;
 use crate::{
     debug_log::{self, debug_check},
     director::Film,
@@ -349,19 +350,33 @@ impl Film<'_> {
         }
         let before = editor.get_tiers().row_count();
         let viewport = self.viewport()?;
-        self.gesture(
-            (
-                viewport.w.mul_add(0.28, viewport.x),
-                viewport.h.mul_add(0.40, viewport.y),
-            ),
-            (
-                viewport.w.mul_add(0.72, viewport.x),
-                viewport.h.mul_add(0.40, viewport.y),
-            ),
-            None,
-            false,
-            false,
-        )?;
+        // The line crosses the upper part of the stone, in a row where nothing lies over the
+        // picture along its whole length (the figures card, the toolbar rows, the hint bar, the
+        // chips, the Cut To strip).
+        let overlays = viewport_overlays::overlay_spots(&self.view(), &viewport);
+        let wanted = (
+            viewport.w.mul_add(0.28, viewport.x),
+            viewport.w.mul_add(0.72, viewport.x),
+        );
+        let (start, end) = viewport_overlays::clear_horizontal_line(
+            &overlays,
+            &viewport,
+            wanted,
+            &[0.40, 0.44, 0.48, 0.36, 0.52],
+        )
+        .ok_or_else(|| {
+            format!(
+                "no row of the picture is clear of the {} overlays along x {:.0} to {:.0} in the upper part of the stone (viewport at ({:.0}, {:.0}), {:.0} x {:.0})",
+                overlays.len(),
+                wanted.0,
+                wanted.1,
+                viewport.x,
+                viewport.y,
+                viewport.w,
+                viewport.h
+            )
+        })?;
+        self.gesture(start, end, None, false, false)?;
         if !pacing::wait_real(pacing::START_TIMEOUT, || {
             model.get_provisional_active()
                 && model.get_handles_visible()

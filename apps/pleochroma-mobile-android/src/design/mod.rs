@@ -162,7 +162,12 @@ pub fn refresh(window: &AppWindow, state: &Shared) {
 /// Call after any change to `state.session` (an edit, undo/redo, a new or opened
 /// design): schedules the auto-solve (if the budget allows) and re-pushes everything.
 pub fn after_edit(window: &AppWindow, state: &Shared) {
-    state.borrow_mut().operations.invalidate();
+    {
+        let mut app = state.borrow_mut();
+        // A Deep Solve result that a finish-only edit re-stamped to this generation stays.
+        let generation = app.session.current_generation();
+        app.operations.invalidate_after_edit(generation);
+    }
     solve::schedule_auto(window, state);
     refresh(window, state);
 }

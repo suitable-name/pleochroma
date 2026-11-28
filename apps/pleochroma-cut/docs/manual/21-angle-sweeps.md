@@ -139,7 +139,7 @@ to 79.60 %") for the real numbers behind the top and the bottom of each line. A 
 a line is an angle that is not valid.
 
 - The buttons above the chart, one per figure, switch its line on and off; **Contrast**
-  has its own button and a **dashed** line in a neutral light grey (the dashes keep it apart
+  has its own button and a **dashed** line in a neutral light gray (the dashes keep it apart
   from Yield's solid light line, and from Fire's purple, also for readers who do not see
   colors well; its legend chip shows two dashes). The chart
   starts with brilliance, windowing and extinction.
@@ -226,7 +226,7 @@ the table of One Tier mode does.
 **Reading a pair.** Move the pointer over the map, or click a pair to select it. The
 readout under the map names the two angles ("Selected: Crown Main 35.00°, Pavilion Main
 41.00°") with the figures of that pair and their change from the design's own pair,
-colored as in the Baseline strip (green better, red worse, grey within the noise
+colored as in the Baseline strip (green better, red worse, gray within the noise
 threshold; Chapter 5), and any notes. With the keyboard, **Tab** to the map, then the
 **arrow keys** choose the neighboring pair and **Enter** uses it.
 
@@ -254,7 +254,7 @@ buttons are dim until a sweep has rows.
 The first line holds the column names: `tier`, `angle_deg`, `current`, `valid`, then
 one column per figure (`brilliance_pct`, `windowing_pct`, `extinction_pct`,
 `fire_index`, `scintillation_pct`, `yield_pct`, and the three `tilt_` columns when you
-asked for them), then `facet_warnings` (how many facets vanish or come out very small
+asked for them), then `problem_facets` (how many facets vanish or come out very small
 at that angle) and `notes`, and after the notes `contrast` and the six zone columns
 `aset_red_pct`, `aset_green_pct`, `aset_blue_pct`, `aset_dark_pct`, `aset_leak_pct` and
 `aset_lost_pct` (the Zones (ASET-style) shares of Chapter 2; they are in the CSV only,

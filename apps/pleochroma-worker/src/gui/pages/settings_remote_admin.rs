@@ -41,7 +41,7 @@ use std::{
     cell::RefCell,
     rc::Rc,
     sync::Arc,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
 
@@ -390,9 +390,8 @@ fn show_code(
         expires_at,
         ..
     } = issued;
-    let remaining = expires_at
-        .duration_since(SystemTime::now())
-        .unwrap_or(Duration::ZERO);
+    let remaining =
+        Duration::from_secs(expires_at.saturating_sub(crate::control::status::unix_now()));
     release_live();
     state.set_code_for(name.into());
     state.set_code_access(access_text(role).into());

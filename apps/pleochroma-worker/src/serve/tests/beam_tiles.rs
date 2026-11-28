@@ -15,7 +15,7 @@ use pleochroma_net::{
     SceneState, handshake,
     messages::{
         BeamTileRequest, ClientMessage, ErrorMsg, LiveTileSet, MAX_BEAM_TILE_PIXELS, StreamEvent,
-        decode_beam_tiles_reply, error_codes, write_hello_message, write_message,
+        decode_beam_tile_pixels, error_codes, write_hello_message, write_message,
     },
 };
 use std::io::Cursor;
@@ -118,7 +118,10 @@ fn a_beam_tile_reply_equals_the_local_render_of_the_same_tiles() {
     let request = request(11, scene(24, 16), vec![1, 4]);
     let mut out = run(|input| send(input, &request));
     let (event, payload) = reply(&mut out);
-    let (header, pixels) = decode_beam_tiles_reply(&event, &payload.unwrap()).unwrap();
+    let StreamEvent::BeamTiles(header) = &event else {
+        panic!("expected a BeamTiles event, got {event:?}")
+    };
+    let pixels = decode_beam_tile_pixels(&payload.unwrap(), header.pixels as usize).unwrap();
     assert_eq!(header.request_id, 11);
     assert_eq!(header.sample_offset, 0);
     assert_eq!(header.pixels, 128);

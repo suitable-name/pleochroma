@@ -5,7 +5,7 @@
 This chapter explains the two file formats the editor writes — the
 `.psdd` design file (Pleochroma design file), which is this app's own native
 format, and the plain `.asc` schedule — when to use each, and how the app
-handles a catalogue design's original file versus a locally edited one. It
+handles a catalog design's original file versus a locally edited one. It
 also covers opening a file by double-clicking it or giving it on the command
 line, the experimental Gem Cut
 Studio `.gcs` export, and opening `.gem`/`.gcs` files directly in the editor.
@@ -27,11 +27,11 @@ you choose to save it. If some tier can't currently be solved, you'll see
 "Cannot export: &lt;reason&gt;." — fix that first (Chapter 5). On success,
 you'll see "Exported edited schedule to &lt;path&gt;."
 
-### Export .asc, from the Catalogue Detail View
+### Export .asc, from the Catalog Detail View
 
-Selecting a design in the catalogue and clicking **Export .asc** there
+Selecting a design in the catalog and clicking **Export .asc** there
 works differently — hovering the button spells this out ("the original
-file stored in the catalogue, not your edits"):
+file stored in the catalog, not your edits"):
 
 - If the design has an original `.asc` file attached, that exact file is
   exported byte-for-byte.
@@ -126,7 +126,7 @@ exactly as you left it.
 **Export Edited .asc** would write, as a Gem Cut Studio `.gcs` file. In the
 editor it sits in the command bar's **File** menu and in the File menu at the top of the window;
 it re-solves the design first and asks the same "not a closed solid"
-question as the `.asc` export. In the catalogue, the small **gcs** button next
+question as the `.asc` export. In the catalog, the small **gcs** button next
 to Export .asc exports a design's original `.gcs` file unchanged when it was
 imported from one, and otherwise writes one from its attached `.asc` (a design
 with no attached `.asc` has no mast distances, so the app asks you to solve it
@@ -159,11 +159,11 @@ overwrites the `.gem` or `.gcs`. Anything the
 converter noted (a preform that is not converted, a hidden tier, a missing
 refractive index) is listed in the toast.
 
-The same conversion applies to catalogue designs. When a design's attachments
+The same conversion applies to catalog designs. When a design's attachments
 include no `.asc` but do include a `.gem` (or, failing that, a `.gcs`), **Load
 Selected**, the detail view's 3D preview and a remote worker's library all
 build the design from that file's real facet geometry instead of the
-placeholder angle-table reconstruction, and the catalogue's **Export .asc**
+placeholder angle-table reconstruction, and the catalog's **Export .asc**
 writes the converted cutting instructions. A file that cannot be read falls
 back to the angle table exactly as an unreadable `.asc` does.
 
@@ -172,7 +172,7 @@ back to the angle table exactly as an unreadable `.asc` does.
 `.asc` has no place to record everything this editor tracks: the rough's
 shape and size, exactly how each tier's meet is stated (not just a
 free-text instruction), which tiers are deliberately detached from their
-symmetric family, the real-world girdle diameter in millimetres, and your
+symmetric family, the real-world girdle diameter in millimeters, and your
 chosen material/specific-gravity settings.
 
 The **`.psdd` design file** keeps all of that, and it is **one
@@ -259,49 +259,49 @@ The File menu's **Open Recent** submenu lists the design files you have saved
 or opened, newest first, so you do not have to hunt for a file picker to get
 back to one.
 
-## What Save Does to Your Catalogue
+## What Save Does to Your Catalog
 
-**Export Edited .asc** genuinely never touches the catalogue at all — file
+**Export Edited .asc** genuinely never touches the catalog at all — file
 only, no database write of any kind. But **Save itself does register the
-design in your catalogue**, every time it succeeds (the button's hover hint
+design in your catalog**, every time it succeeds (the button's hover hint
 says so too). The row is given the
 design's cutting instructions as an `.asc` — preserved byte-for-byte when
 the schedule has not changed since it was loaded, regenerated when it has — and
 the `.psdd` file beside it; the editor opens the `.psdd` file
 whenever a row has one:
 
-- If this design already has a catalogue row (you loaded it from there, or
+- If this design already has a catalog row (you loaded it from there, or
   a previous Save already created one), that row's schedule,
   attached files, and every geometry-derived column are updated in place.
-- If that row has since been deleted from the catalogue by some other
+- If that row has since been deleted from the catalog by some other
   means, a new row is inserted instead, and you get a toast saying so:
-  "This design's catalogue row no longer exists (it may have been
-  deleted) -- saved as a new catalogue entry instead of updating it."
-- If this design has never been saved to the catalogue before (including a
+  "This design's catalog row no longer exists (it may have been
+  deleted) -- saved as a new catalog entry instead of updating it."
+- If this design has never been saved to the catalog before (including a
   design loaded from a **remote** library — see below), a brand-new local
   row is inserted, and every later Save updates that same row.
 
-The catalogue write happens only *after* the `.psdd` file is
+The catalog write happens only *after* the `.psdd` file is
 safely written to disk, and only ever adds to your success — a
-failure to update the catalogue is reported as its own toast ("Catalogue
+failure to update the catalog is reported as its own toast ("Catalog
 not updated: ...") without undoing or invalidating the file save you just
 made, since the file on disk is already the design of record either
-way. This holds even for an unexpected internal error while the catalogue
+way. This holds even for an unexpected internal error while the catalog
 write-back re-measures the design's geometry: that step is guarded so it
 cannot bring down the save in progress, and instead reports "...updating
-the catalogue failed unexpectedly... the file itself is safe; try Save
-again to retry the catalogue update." The ordinary success toast itself
-only mentions the file ("Saved '...'."), not the catalogue
+the catalog failed unexpectedly... the file itself is safe; try Save
+again to retry the catalog update." The ordinary success toast itself
+only mentions the file ("Saved '...'."), not the catalog
 update, since the update is the normal case.
 
 ### What a Save Update Deletes
 
-When Save updates an **existing** catalogue row (not when it
+When Save updates an **existing** catalog row (not when it
 inserts a brand-new one), it also deletes that row's cached preview
 images and tilt-performance curves. This is deliberate, not a bug: both
 describe the geometry as it was *before* this save, and would otherwise
 silently show stale data next to the design's new angles. They are not
-regenerated immediately — the catalogue card shows placeholder thumbnails
+regenerated immediately — the catalog card shows placeholder thumbnails
 again, and any Tilt Performance filter (Chapter 2) recomputes on demand —
 right-click the card and choose Generate Previews / Compute Tilt Curves
 when you want them back.
@@ -405,15 +405,15 @@ in the file's `[meta]` table. Every design has an id from the moment it opens:
   snapshot get a new id each time they open. The next **Save** (or autosave) writes it
   into the `.psdd` file. If you never save such a design, the id is gone when you
   close it and anything kept under it can no longer be found.
-- A design you load from your catalogue whose attached file has no id is given one worked
-  out from its catalogue entry, so loading the same entry again finds the same variants,
+- A design you load from your catalog whose attached file has no id is given one worked
+  out from its catalog entry, so loading the same entry again finds the same variants,
   progress and lighting. Once you save it to a file, that id is written into the file.
 - **Save As** keeps the id. The copy is the same design, so it shows the same variants,
   progress and lighting as the original.
 
 All of this stays on this computer. Copying a `.psdd` file to another computer
 takes the design, but not its variants, progress or lighting. Deleting a design from the
-catalogue does not delete them either, because the design may still exist as a file.
+catalog does not delete them either, because the design may still exist as a file.
 
 ## Confirming a Save When the Design Is Not a Closed Solid
 
@@ -433,7 +433,7 @@ path).
   stamped into it: `NOT A CLOSED SOLID -- <the same problem text>`. This
   stamp is idempotent (saving an already-stamped file again does not add
   a second copy) and is a separate marker from the `RECONSTRUCTED` header
-  a catalogue export without an original file gets (above) — the two
+  a catalog export without an original file gets (above) — the two
   never both apply to the same export.
 
 ## Autosave and Recovery
@@ -473,11 +473,11 @@ notes, so recovery never asks for an `.asc`.
 ## What a Design Loaded from a Remote Worker Does on First Save
 
 Loading a design from a remote worker's library (Chapter 10) never
-attaches it to any catalogue row — a remote entry's own ID and a local
-catalogue row's ID are unrelated numbers, so there is nothing to update
+attaches it to any catalog row — a remote entry's own ID and a local
+catalog row's ID are unrelated numbers, so there is nothing to update
 even if a matching number happened to exist locally. The **first** Save
 of a remotely-loaded design therefore always inserts a **new,
-local** catalogue row, tagged as belonging to your local library, exactly
+local** catalog row, tagged as belonging to your local library, exactly
 like saving a brand-new design. Every Save after that updates that
 same new local row — the original remote entry is never touched.
 
@@ -563,7 +563,7 @@ value with nothing to print reads "-" rather than a guess.
   example "1.540 (Quartz?)" — a question mark means the material is a guess from
   the index, not a name you set. Whoever stated the range decides how it prints,
   and the material always stays on the row (see "The RI Range Row" below). "Size range" gives
-  the size range in millimetres when one is given, else the girdle diameter
+  the size range in millimeters when one is given, else the girdle diameter
   you set, else "-". Then the symmetry ("8-fold, mirror" or "8-fold"), the
   index gear ("96 Index") and the shape.
 - **Views.** Four line drawings in a two-by-two grid: crisp facet outlines
@@ -577,10 +577,10 @@ value with nothing to print reads "-" rather than a guess.
   crowded view some of those outside labels are left out, but never a
   tier's last one: every tier keeps at least one label in each view it can
   be seen in, so even the smallest tier can be found on the drawing.
-- **Comments.** Your comment lines, centred across the page: the design's
+- **Comments.** Your comment lines, centered across the page: the design's
   notes and its `.asc` footnotes. The block is left out when there are none.
 - **Pavilion and Crown.** One line per tier in cutting order, on alternating
-  grey bands: the tier's code, its angle ("40.00°"), its index list and its
+  gray bands: the tier's code, its angle ("40.00°"), its index list and its
   instruction ("Meet P1, P2, G1"; see "Meet Points on the Sheet" below for
   what it promises). The girdle lines are in the Pavilion
   section, and the Crown section ends with the table ("T", "Table"). A
@@ -593,9 +593,9 @@ Index lists print index 0 as the gear's tooth count, as the template does:
 "96-24-48-72" on a 96-tooth gear. Other positions keep two digits ("08").
 
 The HTML page's "Additional information" part lists each tier's code, name
-and mast (in millimetres too when a girdle diameter is set, with the
+and mast (in millimeters too when a girdle diameter is set, with the
 cheater offset when a tier has one, and a concave tier's tool in
-millimetres), then the girdle diameter and the carat estimate.
+millimeters), then the girdle diameter and the carat estimate.
 
 The plain-text version of the sheet has the same blocks in the same order
 under plain headings, without the four drawings.
@@ -836,7 +836,7 @@ location and the recovery dialog's exact wording.
 |---|---|
 | Hand a plain schedule to another cutter or another program | **Export Edited .asc** (editor) |
 | Keep working on this design later in this app, with everything preserved | **Save** (a `.psdd` file) |
-| Get the design's original file back out unchanged | **Export .asc** from the catalogue (when an original is attached) |
+| Get the design's original file back out unchanged | **Export .asc** from the catalog (when an original is attached) |
 | Hand the design to a Gem Cut Studio user | **Export as Gem Cut Studio (.gcs)...** (experimental) |
 
 Save is the safer everyday choice while you are actively working on a

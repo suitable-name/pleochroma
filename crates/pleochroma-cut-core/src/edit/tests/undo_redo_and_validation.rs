@@ -57,13 +57,7 @@ fn out_of_range_index_is_rejected_without_mutating_the_design() {
     let err = design
         .apply_edit(Edit::RemoveTier { index: 5 })
         .expect_err("must reject an out-of-range index");
-    assert_eq!(
-        err,
-        EditError {
-            index: 5,
-            tier_count: 0
-        }
-    );
+    assert_eq!(err, EditError::at(5, 0));
     assert_eq!(design, before);
 }
 
@@ -155,4 +149,94 @@ fn validation_status_tracks_edits_through_undo() {
 
     assert!(history.undo(&mut design).unwrap());
     assert!(design.is_closed(), "undo must restore closure");
+}
+
+/// An edit that carries a number that is not finite is refused, and the design is untouched.
+#[test]
+fn edits_with_non_finite_numbers_are_refused() {
+    let mut design = fresh_design();
+    design.tiers.push(tier(
+        "P1",
+        -41.0,
+        MeetConstraint::ScaleReference(0.5),
+        &[0.0],
+    ));
+    let before = design.clone();
+    for edit in [
+        Edit::AddTier {
+            index: 0,
+            tier: tier("X", f64::NAN, MeetConstraint::ScaleReference(0.5), &[0.0]),
+        },
+        Edit::ModifyTier {
+            index: 0,
+            tier: tier(
+                "P1",
+                -41.0,
+                MeetConstraint::ScaleReference(0.5),
+                &[f64::NAN],
+            ),
+        },
+        Edit::SetIndices {
+            index: 0,
+            indices: vec![f64::INFINITY],
+            detached: vec![],
+        },
+        Edit::RetargetAngles {
+            changes: vec![(0, -41.0, f64::NAN)],
+        },
+        Edit::SetPreformYOffset { y_offset: f64::NAN },
+        Edit::SetGirdleDiameterMm {
+            girdle_diameter_mm: Some(f64::INFINITY),
+        },
+        Edit::SetCheaterOffset {
+            index: 0,
+            offset_deg: Some(f64::NAN),
+        },
+    ] {
+        assert!(design.apply_edit(edit.clone()).is_err(), "{edit:?}");
+        assert_eq!(design, before);
+    }
+}
+
+/// Undoing and redoing one removal over and over keeps the recorded step the same size: each
+/// pair used to nest it one batch deeper.
+#[test]
+fn repeated_undo_and_redo_of_a_removal_keeps_the_step_flat() {
+    fn size(edit: &Edit) -> usize {
+        match edit {
+            Edit::Batch(steps) => 1 + steps.iter().map(size).sum::<usize>(),
+            _ => 1,
+        }
+    }
+    let mut design = fresh_design();
+    let mut history = History::new();
+    for (index, name) in ["P1", "P2"].into_iter().enumerate() {
+        history
+            .apply(
+                &mut design,
+                Edit::AddTier {
+                    index,
+                    tier: tier(name, -41.0, MeetConstraint::ScaleReference(0.5), &[0.0]),
+                },
+            )
+            .expect("add must apply");
+    }
+    history
+        .apply(&mut design, Edit::RemoveTier { index: 0 })
+        .expect("remove must apply");
+    let counter = design.next_tier_id;
+    let mut first = None;
+    for _ in 0..6 {
+        assert!(history.undo(&mut design).unwrap());
+        let undone = history.peek_redo().map(size).expect("a redo step");
+        assert!(history.redo(&mut design).unwrap());
+        let redone = history.peek_undo().map(size).expect("an undo step");
+        let bound = *first.get_or_insert_with(|| undone.max(redone));
+        assert!(
+            undone <= bound && redone <= bound,
+            "{undone} {redone} {bound}"
+        );
+    }
+    // The restored tier keeps its own id, so no replay hands out another one.
+    assert_eq!(design.next_tier_id, counter, "no replay allocates an id");
 }

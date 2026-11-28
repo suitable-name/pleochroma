@@ -626,7 +626,7 @@ impl AxisEditor {
             .zip(rows)
             .find(|(solve, _)| !solve.reachable)
             .or_else(|| solves.get(self.active).zip(rows.get(self.active)))
-            .map(|(solve, row)| {
+            .map_or_default(|(solve, row)| {
                 if solves.len() > 1 {
                     format!(
                         "{}: {}",
@@ -636,13 +636,11 @@ impl AxisEditor {
                 } else {
                     badge_text(solve.delta_e, solve.reachable)
                 }
-            })
-            .unwrap_or_default();
+            });
         let (swatches, labels) = if self.rank == TensorRank::Isotropic {
             solves
                 .first()
-                .map(|solve| (solve.swatches.clone(), swatch_labels(self.path_mm)))
-                .unwrap_or_default()
+                .map_or_default(|solve| (solve.swatches.clone(), swatch_labels(self.path_mm)))
         } else {
             tensor_from_solves(self.rank, &solves).map_or_else(
                 || (Vec::new(), Vec::new()),

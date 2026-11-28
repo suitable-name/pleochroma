@@ -57,6 +57,23 @@ fn preset(name: &str, tag: &str) -> ColorPatternPresetRow {
     }
 }
 
+/// A stored format version outside the `u32` range is an error on the read of a pattern and of
+/// the presets, not a wrapped number.
+#[test]
+fn a_version_out_of_range_is_an_error() {
+    let db = in_memory_db();
+    db.save_material_pattern(&pattern_of("Melon", "a")).unwrap();
+    db.save_color_pattern_preset(&preset("Warm", "a")).unwrap();
+    db.conn
+        .execute_batch(
+            "UPDATE material_pattern SET version = -1;
+             UPDATE color_pattern_presets SET version = 4294967296;",
+        )
+        .unwrap();
+    assert!(db.load_material_pattern("Melon").is_err());
+    assert!(db.load_color_pattern_presets().is_err());
+}
+
 #[test]
 fn the_transaction_writes_the_material_the_pattern_and_the_zones() {
     let db = in_memory_db();
@@ -159,7 +176,7 @@ fn a_refused_write_rolls_the_material_back() {
 }
 
 #[test]
-fn the_pattern_alone_can_be_saved_loaded_and_deleted() {
+fn the_pattern_alone_can_be_saved_and_loaded() {
     let db = in_memory_db();
     assert_eq!(db.load_material_pattern("x").unwrap(), None);
     db.save_material_pattern(&pattern_of("X", "a")).unwrap();
@@ -169,8 +186,6 @@ fn the_pattern_alone_can_be_saved_loaded_and_deleted() {
         Some(pattern_of("X", "b")),
         "an upsert ignoring ASCII case keeps one row"
     );
-    assert_eq!(db.delete_material_pattern("x").unwrap(), 1);
-    assert_eq!(db.delete_material_pattern("x").unwrap(), 0);
 }
 
 #[test]
@@ -188,6 +203,29 @@ fn deleting_removes_the_pattern_and_the_zones_but_not_the_material() {
     assert_eq!(db.get_custom_materials().unwrap().len(), 1);
     // Nothing stored is a no-op.
     db.delete_material_pattern_and_zoning("Melon").unwrap();
+}
+
+/// The pattern and the zones go in one transaction: when the second delete fails, the first is
+/// undone and both rows are still there.
+#[test]
+fn a_refused_delete_of_the_zones_keeps_the_pattern() {
+    let db = in_memory_db();
+    db.save_material_pattern_with_zoning(
+        &plain_material("Melon", None),
+        &pattern_of("Melon", "a"),
+        Some(&zoning_of("Melon")),
+    )
+    .unwrap();
+    db.conn
+        .execute_batch(
+            "CREATE TRIGGER refuse_zoning_delete BEFORE DELETE ON material_zoning
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+
+    assert!(db.delete_material_pattern_and_zoning("Melon").is_err());
+    assert!(db.load_material_pattern("Melon").unwrap().is_some());
+    assert!(db.load_material_zoning("Melon").unwrap().is_some());
 }
 
 #[test]
@@ -208,7 +246,7 @@ fn pruning_removes_the_patterns_of_deleted_materials() {
 }
 
 #[test]
-fn presets_round_trip_sorted_and_rename() {
+fn presets_round_trip_sorted_and_delete() {
     let db = in_memory_db();
     assert_eq!(
         db.load_color_pattern_presets().unwrap(),
@@ -222,18 +260,12 @@ fn presets_round_trip_sorted_and_rename() {
         vec![preset("Alpha", "2"), preset("beta", "3")]
     );
 
-    assert_eq!(db.rename_color_pattern_preset("alpha", "Gamma").unwrap(), 1);
-    assert_eq!(db.rename_color_pattern_preset("missing", "Zed").unwrap(), 0);
-    // Renaming onto another preset is refused and changes nothing.
-    assert!(db.rename_color_pattern_preset("Gamma", "BETA").is_err());
+    assert_eq!(db.delete_color_pattern_preset("ALPHA").unwrap(), 1);
+    assert_eq!(db.delete_color_pattern_preset("ALPHA").unwrap(), 0);
     assert_eq!(
         db.load_color_pattern_presets().unwrap(),
-        vec![preset("beta", "3"), preset("Gamma", "2")]
+        vec![preset("beta", "3")]
     );
-
-    assert_eq!(db.delete_color_pattern_preset("GAMMA").unwrap(), 1);
-    assert_eq!(db.delete_color_pattern_preset("GAMMA").unwrap(), 0);
-    assert_eq!(db.load_color_pattern_presets().unwrap().len(), 1);
 }
 
 #[test]
@@ -259,9 +291,7 @@ fn a_read_only_connection_reads_nothing_and_refuses_writes() {
         ro.load_color_pattern_presets().unwrap(),
         [] as [ColorPatternPresetRow; 0]
     );
-    assert_eq!(ro.delete_material_pattern("Ro").unwrap(), 0);
     assert_eq!(ro.delete_color_pattern_preset("Ro").unwrap(), 0);
-    assert_eq!(ro.rename_color_pattern_preset("Ro", "No").unwrap(), 0);
     ro.delete_material_pattern_and_zoning("Ro").unwrap();
     assert_eq!(ro.prune_zoning_orphans().unwrap(), 0);
     assert!(ro.save_material_pattern(&pattern_of("No", "x")).is_err());

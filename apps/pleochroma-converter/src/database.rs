@@ -67,7 +67,7 @@ impl Library {
             .prepare(&sql)?
             .query_map([], entry_from_row)?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .context("cannot enumerate catalogue entries")
+            .context("cannot enumerate catalog entries")
     }
 
     pub fn sources(&self, entry_id: i64) -> Result<Vec<Source>> {

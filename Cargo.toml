@@ -52,9 +52,9 @@ exclude = ["vendor"]
 # `crates/pleochroma-mobile-core`, its UI-free core (app state, compute threads, platform trait).
 
 [workspace.package]
-version = "0.12.1"
+version = "0.12.2"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.100"
 authors = ["Suitable-Name"]
 license = "MIT"
 repository = "https://github.com/suitable-name/pleochroma"
@@ -62,7 +62,7 @@ homepage = "https://pleochroma.com"
 publish = true
 
 [workspace.dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 # Benchmark harness for the `benches/` directories (`harness = false` targets); lighter than
 # criterion (no plotting stack). Dev-dependency only.
 divan = "0.1.21"
@@ -82,7 +82,7 @@ glam = "=0.34.1"
 # (older Cargo only warned -- which is why this built on Windows but not Linux).
 # Each member declares the one image format it actually uses.
 image = { version = "0.25", default-features = false }
-pollster = { version = "1.0.1" }
+pollster = { version = "1.0.3" }
 # The cutting sheet's PDF export (`pleochroma-editor`'s `cut_sheet::pdf`): a low-level PDF
 # writer (MIT/Apache-2.0, no font or image stack). The sheet uses the standard 14 fonts
 # (Helvetica, Helvetica-Bold) and vector paths only, so nothing is embedded.
@@ -91,7 +91,7 @@ pdf-writer = "0.15.0"
 # a few KB, serialisation cost irrelevant, compactness is what matters). NOT used for
 # the per-sample radiance buffer, which goes over the wire as raw `bytemuck` POD bytes
 # instead -- see crates/pleochroma-net's crate docs.
-postcard = { version = "1.1.3", features = ["alloc"] }
+postcard = { version = "1.2.0", features = ["alloc"] }
 # CA/leaf certificate generation for `pleochroma-worker`'s `cert init`/`issue-server`/
 # `issue-client` subcommands (see apps/pleochroma-worker's `pki` module). Same `ring`
 # provider pin as `rustls` above -- `rcgen`'s "ring" feature implies its "crypto"
@@ -109,7 +109,7 @@ rfd = "0.18.0"
 # transitive dependency, no Cargo.lock change) is needed by pleochroma-vault's
 # `fold()` SQL scalar function (case-/typography-insensitive title/designer search,
 # see `crates/pleochroma-vault/src/db/sqlite/search/predicate.rs::register_fold_function`).
-rusqlite = { version = "0.41.1", features = ["bundled", "functions"] }
+rusqlite = { version = "0.43.0", features = ["bundled", "functions"] }
 # Mutual-TLS stack for pleochroma-net/pleochroma-worker (see crates/pleochroma-net's `tls` module
 # and apps/pleochroma-worker's `pki` module). `ring` is pinned explicitly as the crypto
 # provider across rustls/rcgen -- it's already resolved in this workspace's dependency
@@ -129,8 +129,8 @@ serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 semver = "1.0.28"
 # The new-version check's one HTTPS GET. `rustls` = rustls on `ring` (the provider pinned
 # above) with the bundled webpki roots: no system TLS library, no cmake/NASM.
-ureq = { version = "3.5.1", default-features = false, features = ["rustls"] }
-sha2 = "0.11.1"
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
+sha2 = "0.11.2"
 # `SockRef::set_tcp_keepalive`/`TcpStream::set_nodelay` tuning for `apps/pleochroma-worker`'s
 # accepted connections (see that crate's `serve` module) -- `std::net::TcpStream` has no
 # keepalive API of its own, and `socket2::SockRef::from` borrows an existing standard-library
@@ -142,10 +142,10 @@ socket2 = { version = "0.6.5", features = ["all"] }
 # see that comment. Each member re-declares the feature set it actually wants:
 # `apps/pleochroma-cut` names slint's own defaults verbatim (unchanged behaviour),
 # `apps/pleochroma-web` names the trimmed wasm set.
-slint = { version = "1.18.1", default-features = false }
-slint-build = "1.18.1"
+slint = { version = "1.19.0", default-features = false }
+slint-build = "1.19.0"
 # The UI harness (formerly slint-harness), crates.io, own repository github.com/suitable-name/uiprobe
-uiprobe = "=0.18.8"
+uiprobe = "0.19.0"
 uiprobe-hooks = "0.1"
 # `rcgen::CertificateParams::not_before`/`not_after` are `time::OffsetDateTime` --
 # needed directly (not re-exported by `rcgen`) to set certificate validity windows,
@@ -154,13 +154,13 @@ time = { version = "0.3", default-features = false, features = ["std"] }
 # The native design-file format in `pleochroma_cut_core::native` (TOML on-disk encoding) and
 # `apps/pleochroma-cut`'s settings persistence -- see each crate's own comment on its
 # `toml` dependency for why TOML was chosen there.
-toml = "1.1.8"
+toml = "1.2.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-# `default-features = false` lives here for the same reason `image`'s does above --
+# `default-features = false` lives here for the same reason `image`'s does above -- 
 # see that comment. `crates/pleochroma`'s native target arm re-enables wgpu 30.0.1's
 # own default set verbatim; its wasm32 arm names only the browser backend.
-wgpu = { version = "30.0.1", default-features = false }
+wgpu = { version = "30.0.2", default-features = false }
 # Embeds the Windows .ico resource into each app binary -- see either app's
 # `build.rs`. Build-dependency only; declared unconditionally (the build script
 # gates on the TARGET OS at run time, so Windows binaries cross-built from Linux
@@ -177,25 +177,25 @@ log-panics = { version = "2", features = ["with-backtrace"] }
 # in-memory zip with deflate and nothing else. `default-features = false` lives here for the same
 # reason `image`'s does above. Deflate goes through `flate2`'s pure-Rust backend (`miniz_oxide`),
 # so there is no C library, no zopfli, bzip2, zstd or lzma, no AES and no `time`.
-zip = { version = "9.7", default-features = false }
+zip = { version = "9.8", default-features = false }
 flate2 = { version = "1.1", default-features = false }
 
 # Workspace members
-pleochroma-vault = { path = "crates/pleochroma-vault", version = "0.12.1" }
-pleochroma = { path = "crates/pleochroma", version = "0.12.1" }
-pleochroma-net = { path = "crates/pleochroma-net", version = "0.12.1" }
-pleochroma-ui-kit = { path = "crates/pleochroma-ui-kit", version = "0.12.1" }
-pleochroma-dispatch = { path = "crates/pleochroma-dispatch", version = "0.12.1" }
-pleochroma-formats = { path = "crates/pleochroma-formats", version = "0.12.1" }
-pleochroma-library-mirror = { path = "crates/pleochroma-library-mirror", version = "0.12.1" }
-pleochroma-cut-core = { path = "crates/pleochroma-cut-core", version = "0.12.1" }
-pleochroma-solid = { path = "crates/pleochroma-solid", version = "0.12.1" }
-pleochroma-editor = { path = "crates/pleochroma-editor", version = "0.12.1" }
-pleochroma-web-core = { path = "crates/pleochroma-web-core", version = "0.12.1" }
-pleochroma-update = { path = "crates/pleochroma-update", version = "0.12.1" }
-pleochroma-render-jobs = { path = "crates/pleochroma-render-jobs", version = "0.12.1" }
-pleochroma-cut = { path = "apps/pleochroma-cut", version = "0.12.1" }
-pleochroma-mobile-core = { path = "crates/pleochroma-mobile-core", version = "0.12.1" }
+pleochroma-vault = { path = "crates/pleochroma-vault", version = "0.12.2" }
+pleochroma = { path = "crates/pleochroma", version = "0.12.2" }
+pleochroma-net = { path = "crates/pleochroma-net", version = "0.12.2" }
+pleochroma-ui-kit = { path = "crates/pleochroma-ui-kit", version = "0.12.2" }
+pleochroma-dispatch = { path = "crates/pleochroma-dispatch", version = "0.12.2" }
+pleochroma-formats = { path = "crates/pleochroma-formats", version = "0.12.2" }
+pleochroma-library-mirror = { path = "crates/pleochroma-library-mirror", version = "0.12.2" }
+pleochroma-cut-core = { path = "crates/pleochroma-cut-core", version = "0.12.2" }
+pleochroma-solid = { path = "crates/pleochroma-solid", version = "0.12.2" }
+pleochroma-editor = { path = "crates/pleochroma-editor", version = "0.12.2" }
+pleochroma-web-core = { path = "crates/pleochroma-web-core", version = "0.12.2" }
+pleochroma-update = { path = "crates/pleochroma-update", version = "0.12.2" }
+pleochroma-render-jobs = { path = "crates/pleochroma-render-jobs", version = "0.12.2" }
+pleochroma-cut = { path = "apps/pleochroma-cut", version = "0.12.2" }
+pleochroma-mobile-core = { path = "crates/pleochroma-mobile-core", version = "0.12.2" }
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
@@ -375,4 +375,4 @@ opt-level = 3
 
 # Pinned Slint Android Back ownership switch; see package PATCH.md.
 [patch.crates-io]
-i-slint-backend-android-activity = { path = "vendor/slint-android-activity-1.18.1" }
+i-slint-backend-android-activity = { path = "vendor/slint-android-activity-1.19.0" }

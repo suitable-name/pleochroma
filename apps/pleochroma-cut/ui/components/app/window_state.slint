@@ -30,9 +30,9 @@ import { ParametersDockMetrics } from "../parameters_panel/parameters_dock.slint
 
 // The main window's derived state -- split out of `app.slint` to keep that file under its line
 // budget. Nothing here draws: `MainWindow` mounts one zero-sized instance (`win_state`) fed with
-// the window width, the two tab indices and the close question, and reads its results:
+// the window width, the tab index and the close question, and reads its results:
 //
-//  * where the Parameters dock and the guide sit and how wide the dialogs' area is (the layout
+//  * where the side panel and the guide sit and how wide the dialogs' area is (the layout
 //    metrics, with the arithmetic and the reasons for every constant);
 //  * the library column's width-driven auto-collapse;
 //  * which dialogs are up, and the hand-back of the keyboard to the main window when they close
@@ -40,62 +40,45 @@ import { ParametersDockMetrics } from "../parameters_panel/parameters_dock.slint
 export component WindowState {
     in property <length> window_width: 0px;
     in property <int> active_tab: 0;
-    in property <int> render_view_tab: 0;
     // `MainWindow`'s window-close question (it owns the dialog and its callbacks).
     in property <bool> close_confirm_open: false;
     // Hands the keyboard back to the main window's shortcut scope (`app.slint`).
     callback focus_main();
 
-    // Where the Parameters dock sits. It docks only where the viewport keeps its guaranteed
-    // width WITH the dock open; narrower, the open panel floats over the window instead of
-    // squeezing the viewport. The decision reads the REAL space: the window less its 12px body
-    // padding, the library column (340px open, 40px rail, plus the 12px gap after it) and, in the
-    // Edit view, the guide column. It uses the OPEN dock width even while the dock is folded to
-    // its rail, so folding and opening never flips docked and floating.
-    //
-    // Live Render row: 24 (padding) + library column + viewport + 8 (gap) + 360 (dock).
-    //   viewport >= 700px (the toolbar's two-row layout needs about 570px, `gem_viewport.slint`)
-    //   => docked from width 1144px with the library on its rail, 1444px with it open.
-    //   `library_wants_auto_collapse` (below) folds the library to the rail between the two while
-    //   the panel is open, so 1144px is the practical breakpoint.
-    // Edit row: 24 + library column + viewport + 12 + [guide 260 + 12] + 6 (handle) + 12 + inspector
-    //   dock (min 600) + 12 + 360 (dock).
-    //   viewport >= 380px => the row needs 380 + 6 + 24 + 600 + 372 = 1382px (+272px with the
-    //   guide), so docked from width 1458px (+272px) with the library on its rail, 1758px
-    //   (+272px) with it open.
+    // The Design place's row: 24 (padding) + library column + picture + 12 (gap) + [guide 260 + 12]
+    // + 6 (handle) + 12 + the side panel's Tiers tab (min 600).
+    //   picture >= 380px => the row needs 380 + 6 + 24 + 600 = 1010px (+272px with the guide) beside
+    //   the library column: wide from width 1086px (+272px) with the library on its rail, 1386px
+    //   (+272px) with it open. Narrower, the picture stacks above the panel.
+    // `edit_wide` is worked out for the Tiers width whatever tab is open and whether the panel is
+    // folded, so a tab change or a fold never flips the layout.
     out property <length> library_column: (LibraryModel.panel_collapsed ? 40px : 340px) + 12px;
     out property <length> guide_column: GuideModel.open ? 272px : 0px;
-    out property <bool> params_docked_live: root.window_width - 24px - root.library_column - 8px - ParametersDockMetrics.open_width >= 700px;
-    out property <bool> params_docked_edit: root.window_width - 24px - root.library_column - 380px - 6px - 24px - 600px
-        - (ParametersDockMetrics.open_width + 12px) - root.guide_column >= 0px;
-    out property <bool> params_in_edit_row: root.render_view_tab == 1 && EditorModel.enabled;
-    out property <bool> params_docked: root.params_in_edit_row ? root.params_docked_edit : root.params_docked_live;
-    // The open panel has no room beside the viewport: it floats over the window instead.
-    out property <bool> params_floating: ParametersModel.open && root.active_tab == 0 && !root.params_docked;
-    // What the docked dock takes of the Edit row's width, with the 12px gap before it: the
-    // inspector dock's clamp (above, and the `SplitHandle`'s) and the guide's left edge (below)
-    // keep the viewport at least 380px wide with it there.
-    out property <length> params_edit_extent: root.params_in_edit_row
-        ? (ParametersModel.open && root.params_docked_edit ? ParametersDockMetrics.open_width : ParametersDockMetrics.rail_width) + 12px
-        : 0px;
-    // Decide from the real row budget, including the sidebar rail even when its
-    // full panel floats. Opening the library must not clip the camera controls.
     out property <bool> edit_wide: root.window_width - 24px - root.library_column
-        >= 380px + 600px + 6px + 24px + root.guide_column + root.params_edit_extent;
+        >= 380px + 600px + 6px + 24px + root.guide_column;
+    // The side panel's current width in the wide row: the dock's dragged width on the Tiers tab,
+    // 360px on a look tab, the rail while folded.
+    out property <length> panel_width: ParametersModel.open
+        ? (ParametersModel.tiers_shown ? EditorModel.dock_width : ParametersDockMetrics.open_width)
+        : ParametersDockMetrics.rail_width;
+    // What lies between the guide column and the panel: a 12px gap, and while the panel is open on
+    // the Tiers tab the 6px `SplitHandle` and its second 12px gap.
+    property <length> panel_gap: ParametersModel.open && ParametersModel.tiers_shown ? 30px : 12px;
 
-    // Whether the guide panel is the wide Edit layout's own docked column (else it floats).
-    // Docked, the panel sits between the viewport and the dock, so its left edge
-    // (`guide_left_edge`) is the window width less the 12px body padding, the dock, the 6px
-    // handle, two 12px gaps and the panel's own 260px -- keep that in lock-step with
-    // `edit_row` in `tab_3d_content.slint`. Floating, it is the panel's own x.
-    out property <bool> guide_docked: root.active_tab == 0 && root.params_in_edit_row && root.edit_wide;
-    // The floating guide's default spot keeps clear of the Parameters dock at the window's
-    // right edge (the open panel, or its rail). The catalogue tabs have no dock.
-    out property <length> guide_float_reserve: root.active_tab != 0
+    // Whether the guide panel is the wide layout's own docked column (else it floats).
+    // Docked, the guide sits between the picture and the panel, so its left edge
+    // (`guide_left_edge`) is the window width less the 12px body padding, the panel, the gap before
+    // it (`panel_gap`) and the guide's own 260px -- keep that in lock-step with
+    // `edit_row` in `tab_3d_content.slint`. Floating, it is the guide's own x.
+    out property <bool> guide_docked: root.active_tab == 0 && EditorModel.enabled && root.edit_wide;
+    // The floating guide's default spot keeps clear of the side panel at the window's right edge
+    // (the open panel, or its rail) where the panel stands beside the picture. The catalogue tabs
+    // and the narrow stack have no panel there.
+    out property <length> guide_float_reserve: root.active_tab != 0 || !root.edit_wide
         ? 0px
-        : (ParametersModel.open ? min(ParametersDockMetrics.open_width, root.window_width - 24px) : ParametersDockMetrics.rail_width);
+        : min(root.panel_width, root.window_width - 24px);
     out property <length> guide_left_edge: root.guide_docked
-        ? root.window_width - 12px - root.params_edit_extent - EditorModel.dock_width - 6px - 24px - 260px
+        ? root.window_width - 12px - root.panel_width - root.panel_gap - 260px
         : (GuideModel.float_placed
             ? clamp(GuideModel.float_x, 0px, max(0px, root.window_width - 260px))
             : max(0px, root.window_width - 260px - 20px - root.guide_float_reserve));
@@ -128,22 +111,17 @@ export component WindowState {
     // Toasts sit over the VIEWPORT (the picture), not the window, so they are centred on
     // what the cutter is looking at: the library column and the docks are left out. The
     // numbers mirror `Tab3dContent`: 12px body padding, the library column (+ its 12px gap),
-    // and on the right the Parameters dock (+ gap) and, in the Edit row, the inspector dock,
-    // the 6px handle, two 12px gaps and the docked guide column.
+    // and on the right, in the wide row, the side panel, the gap before it (`panel_gap`) and the
+    // docked guide column. In the narrow stack the picture takes the whole width.
     property <length> viewport_left: 12px + root.library_column;
-    property <length> live_dock_extent: (ParametersModel.open && root.params_docked_live
-        ? ParametersDockMetrics.open_width
-        : ParametersDockMetrics.rail_width) + 8px;
-    property <length> edit_viewport_right: root.edit_wide
-        ? root.window_width - 12px - root.params_edit_extent - EditorModel.dock_width - 6px - 24px
+    property <length> design_viewport_right: root.edit_wide
+        ? root.window_width - 12px - root.panel_width - root.panel_gap
             - (GuideModel.open ? (GuideModel.collapsed ? 176px : 260px) + 12px : 0px)
-        : root.window_width - 12px - ParametersDockMetrics.rail_width - 8px;
+        : root.window_width - 12px;
     property <length> viewport_right: root.active_tab != 0
         ? root.window_width - 12px
-        : (root.params_in_edit_row
-            ? root.edit_viewport_right
-            : root.window_width - 12px - root.live_dock_extent);
-    // A floating guide card (anywhere but the docked Edit column) is cleared as well.
+        : root.design_viewport_right;
+    // A floating guide card (anywhere but the docked guide column) is cleared as well.
     property <bool> guide_floating_open: GuideModel.open && !GuideModel.collapsed && !root.guide_docked;
     property <length> toast_right: root.guide_floating_open
         ? min(root.viewport_right, root.guide_left_edge - 12px)
@@ -165,15 +143,13 @@ export component WindowState {
         : (root.toast_at_top
             ? root.dialog_area_width
             : (root.toast_over_viewport ? root.toast_right - root.viewport_left : root.window_width));
-    // The toast's distance from the window's bottom edge (unused at the top). Edit: above the
-    // viewport's hover readout chip (its top edge is ~185px up from the window bottom), the
-    // "Preview cannot be solved" status line and the Cut To slider; Live Render: above the hint
-    // pills; the catalogue tabs have neither. Cutting mode: above its navigation row.
+    // The toast's distance from the window's bottom edge (unused at the top). Design place: above
+    // the viewport's hover readout chip (its top edge is ~185px up from the window bottom), the
+    // "Preview cannot be solved" status line and the Cut To slider; the catalogue tabs have
+    // neither. Cutting mode: above its navigation row.
     out property <length> toast_bottom: root.toast_cutting
         ? 104px
-        : (root.active_tab == 0 && root.params_in_edit_row
-            ? 196px
-            : (root.active_tab == 0 && root.render_view_tab == 0 ? 76px : 24px));
+        : (root.active_tab == 0 ? 196px : 24px);
 
     // Whether `LibraryModel.panel_collapsed` is currently `true`
     // because THIS reaction collapsed it for lack of width, as opposed to the user
@@ -184,26 +160,15 @@ export component WindowState {
     // collapse is transient and must not overwrite the saved preference on every resize.
     property <bool> library_auto_collapsed_by_width: false;
     //
-    // When the library is folded for lack of width:
-    //  * Edit view: the library folds when the window cannot hold it open beside the 380px
-    //    viewport, the inspector dock (min 600px), the guide column and, where the Parameters
-    //    dock could dock, its open width. Below 1200px it always folds (the narrow stack).
-    //  * Live Render: in the band where the Parameters dock could dock only with the library
-    //    on its rail, the library folds (see `params_docked_live`).
-    // Both rules read the window width and the OPEN dock width only -- never `ParametersModel.open`
-    // and never the library's own state -- so folding the dock (it leaves its rail mounted) or the
-    // library never feeds back into them. Cost: in those bands the library is on its rail as soon
-    // as the dock could dock, even before the panel is first opened.
-    property <bool> edit_could_dock_with_rail: root.window_width - 24px - 52px - 1010px - (ParametersDockMetrics.open_width + 12px) - root.guide_column >= 0px;
+    // When the library is folded for lack of width: the library folds when the window cannot hold
+    // it open beside the 380px picture, the Tiers tab of the side panel (min 600px, 6px handle,
+    // gaps) and the guide column -- the same budget as `edit_wide`, counted with the library open.
+    // The rule reads the window width and the guide only -- never `ParametersModel.open`, the open
+    // tab or the library's own state -- so folding the panel, changing its tab or folding the
+    // library never feeds back into it.
     property <bool> library_wants_auto_collapse: root.active_tab != 0
         ? false
-        : (root.params_in_edit_row
-            ? (root.window_width < 1200px
-                || root.window_width - 24px - 352px < 1010px + root.guide_column
-                    + (root.edit_could_dock_with_rail ? ParametersDockMetrics.open_width : ParametersDockMetrics.rail_width) + 12px)
-            : (root.render_view_tab == 0
-                && root.window_width - 24px - 52px - 8px - ParametersDockMetrics.open_width >= 700px
-                && root.window_width - 24px - 352px - 8px - ParametersDockMetrics.open_width < 700px));
+        : root.window_width - 24px - 352px < 1010px + root.guide_column;
     // The rule's value the last time `sync_library_auto_collapse` acted on it. The library folds
     // only when the rule STARTS applying (and reopens only when it stops), never on every resize
     // inside the band: a user who opens the library from its rail there keeps it open until the
@@ -230,27 +195,39 @@ export component WindowState {
     }
     changed library_wants_auto_collapse => { root.sync_library_auto_collapse(); }
     // Re-evaluated on every trigger that can make the rule above start/stop
-    // applying, not only an actual resize -- switching INTO the Edit sub-tab while
-    // already narrower than 1200px needs the same collapse `changed window_width` alone
+    // applying, not only an actual resize -- switching INTO the Design place while
+    // already narrower than the wide layout needs the same collapse `changed window_width` alone
     // would miss (nothing there changes the width itself).
     changed window_width => { root.sync_library_auto_collapse(); }
-    changed render_view_tab => { root.sync_library_auto_collapse(); }
     changed active_tab => { root.sync_library_auto_collapse(); }
 
-    // A tutorial step that points at a tab of the Parameters dock ("stone_tab", "lighting_tab",
-    // "render_output_tab") opens that tab (`ParametersModel.show_tab`, the same opener the
-    // toolbar, the View menu and the palette use). The tab's pill draws the outline
-    // (`parameters_panel.slint`). The learner can still fold the panel afterwards. The shared
-    // worked example names "design_settings" for its material step; on the desktop that
-    // material lives in the Stone tab, so that target opens the Stone tab too (the DESIGN
-    // panel keeps its own outline).
+    // The controls that live in the Tiers tab (the command bar, the design settings, the tier
+    // table and the inspector) -- the targets of a tutorial step that must have it on screen.
+    // "design_settings" is not one of them: its material step lives in the Stone tab.
+    pure function in_tiers_tab(target: string) -> bool {
+        return target == "tiers_tab" || target == "tier_table" || target == "inspector_tier"
+            || target == "preform_tab" || target == "optimize_tab" || target == "history_tab"
+            || target == "solve_button" || target == "auto_solve" || target == "deep_solve_button"
+            || target == "save_button" || target == "open_button" || target == "load_button"
+            || target == "export_asc_button" || target == "export_menu" || target == "retarget_button"
+            || target == "cutting_mode_button" || target == "snapshot_button" || target == "compare_button"
+            || target == "tune_accept_button";
+    }
+    // A tutorial step that points at a tab of the side panel ("tiers_tab", "stone_tab",
+    // "lighting_tab", "render_output_tab") opens that tab (`ParametersModel.show_panel`, the same
+    // opener the rail, the keys and the palette use). The tab bar draws the outline
+    // (`design_panel.slint`). A step that points at a control of the Tiers tab opens it too. The
+    // learner can still fold the panel afterwards. The shared worked example names
+    // "design_settings" for its material step; on the desktop that material lives in the Stone
+    // tab, so that target opens the Stone tab (the DESIGN panel keeps its own outline).
     property <string> guide_parameters_target: GuideModel.highlight_target;
     changed guide_parameters_target => {
+        if root.in_tiers_tab(root.guide_parameters_target) { ParametersModel.show_panel(0); }
         if root.guide_parameters_target == "stone_tab" || root.guide_parameters_target == "design_settings" {
-            ParametersModel.show_tab(0);
+            ParametersModel.show_panel(1);
         }
-        if root.guide_parameters_target == "lighting_tab" { ParametersModel.show_tab(1); }
-        if root.guide_parameters_target == "render_output_tab" { ParametersModel.show_tab(2); }
+        if root.guide_parameters_target == "lighting_tab" { ParametersModel.show_panel(2); }
+        if root.guide_parameters_target == "render_output_tab" { ParametersModel.show_panel(3); }
     }
 
     // The command palette bumps `restore_focus_pulse` whenever it closes. Its search field
@@ -378,7 +355,7 @@ export component WindowState {
         }
     }
     property <bool> inline_compare_hidden: CompareModel.optimizer_inline_open
-        && (root.active_tab != 0 || root.render_view_tab != 1 || !EditorModel.enabled);
+        && (root.active_tab != 0 || !EditorModel.enabled);
     changed inline_compare_hidden => {
         if root.inline_compare_hidden { CompareModel.close_embedded(); }
     }

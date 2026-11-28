@@ -17,6 +17,9 @@ use std::fmt::Write as _;
 ///
 /// - `angle_settings (detail_id)`: the notes match `EXISTS (... a.detail_id = dd.id AND
 ///   a.notes LIKE ?)`. That table holds one row per cutting-instruction line of every design.
+/// - `angle_settings (detail_id) WHERE notes <> ''`: the same notes match, which says
+///   `a.notes <> ''` so the planner can use this partial index. Only the few lines that carry a
+///   note are in it, so the notes search walks those instead of every line of the design.
 /// - `diagram_tag_links (tag_id)`: the tag-chip filter's `WHERE tag_id = ?`. `tag_id` is the
 ///   second column of the composite primary key, so its automatic index cannot serve it.
 /// - `attached_files (detail_id)`: every "load this design's attachments" fetch
@@ -26,12 +29,40 @@ pub(in crate::db::sqlite) const SEARCH_INDEXES_SQL: &str = "
     CREATE INDEX IF NOT EXISTS idx_angle_settings_detail_id
         ON angle_settings (detail_id);
 
+    CREATE INDEX IF NOT EXISTS idx_angle_settings_detail_notes
+        ON angle_settings (detail_id) WHERE notes <> '';
+
     CREATE INDEX IF NOT EXISTS idx_diagram_tag_links_tag_id
         ON diagram_tag_links (tag_id);
 
     CREATE INDEX IF NOT EXISTS idx_attached_files_detail_id
         ON attached_files (detail_id);
 ";
+
+/// The `CREATE TABLE` text of `diagram_previews` under the table head `$head` (the name, with
+/// `IF NOT EXISTS` before it where wanted): the one place its column list is written, for
+/// [`DIAGRAM_PREVIEWS_TABLE_SQL`] and [`DIAGRAM_PREVIEWS_REORDERED_TABLE_SQL`].
+macro_rules! diagram_previews_table_sql {
+    ($head:literal) => {
+        concat!(
+            "
+    CREATE TABLE ",
+            $head,
+            " (
+        entry_id INTEGER PRIMARY KEY,
+        preview_material TEXT,
+        preview_generated_at INTEGER,
+        params_fingerprint TEXT,
+        preview_girdle_mm REAL,
+        preview_material_source TEXT,
+        preview_front BLOB,
+        preview_top BLOB,
+        FOREIGN KEY (entry_id) REFERENCES diagram_entries (id) ON DELETE CASCADE
+    );
+"
+        )
+    };
+}
 
 /// `diagram_previews`' full `CREATE TABLE IF NOT EXISTS` text, shared verbatim between
 /// [`crate::db::sqlite::Database::migrate_diagram_previews_table`] and
@@ -54,39 +85,17 @@ pub(in crate::db::sqlite) const SEARCH_INDEXES_SQL: &str = "
 /// own file (`'design'`) or from the refractive-index pick (`'ri'`, and `NULL` on a row
 /// written before the column existed). They sit before the PNG blobs for the same reason
 /// `params_fingerprint` does, since the staleness scans read them for every design.
-pub(in crate::db::sqlite) const DIAGRAM_PREVIEWS_TABLE_SQL: &str = "
-    CREATE TABLE IF NOT EXISTS diagram_previews (
-        entry_id INTEGER PRIMARY KEY,
-        preview_material TEXT,
-        preview_generated_at INTEGER,
-        params_fingerprint TEXT,
-        preview_girdle_mm REAL,
-        preview_material_source TEXT,
-        preview_front BLOB,
-        preview_top BLOB,
-        FOREIGN KEY (entry_id) REFERENCES diagram_entries (id) ON DELETE CASCADE
-    );
-";
+pub(in crate::db::sqlite) const DIAGRAM_PREVIEWS_TABLE_SQL: &str =
+    diagram_previews_table_sql!("IF NOT EXISTS diagram_previews");
 
 /// [`DIAGRAM_PREVIEWS_TABLE_SQL`], but naming a `__reordered` staging table (no
-/// `IF NOT EXISTS`, since the staging table must never already exist) --
-/// [`crate::db::sqlite::Database::migrate_blob_columns_last`]'s rebuild target for an
-/// existing `diagram_previews` still in its pre-fix, blob-first column order, and
-/// [`crate::db::sqlite::Database::migrate_diagram_previews_table`]'s rebuild target for a
-/// table that predates `params_fingerprint`.
-pub(in crate::db::sqlite) const DIAGRAM_PREVIEWS_REORDERED_TABLE_SQL: &str = "
-    CREATE TABLE diagram_previews__reordered (
-        entry_id INTEGER PRIMARY KEY,
-        preview_material TEXT,
-        preview_generated_at INTEGER,
-        params_fingerprint TEXT,
-        preview_girdle_mm REAL,
-        preview_material_source TEXT,
-        preview_front BLOB,
-        preview_top BLOB,
-        FOREIGN KEY (entry_id) REFERENCES diagram_entries (id) ON DELETE CASCADE
-    );
-";
+/// `IF NOT EXISTS`, since the staging table must never already exist) -- the rebuild target of
+/// [`crate::db::sqlite::Database::migrate_diagram_previews_table`] for a table that predates
+/// `params_fingerprint` and of
+/// [`crate::db::sqlite::Database::migrate_preview_material_provenance`] for one that predates
+/// the material provenance pair.
+pub(in crate::db::sqlite) const DIAGRAM_PREVIEWS_REORDERED_TABLE_SQL: &str =
+    diagram_previews_table_sql!("diagram_previews__reordered");
 
 /// `diagram_solid_extents`' full `CREATE TABLE IF NOT EXISTS` text, shared verbatim
 /// between [`crate::db::sqlite::Database::migrate_diagram_solid_extents_table`] and
@@ -160,9 +169,16 @@ pub(in crate::db::sqlite) const SAVED_ROUGH_PLANS_SUMMARY_COLUMN: &str = "summar
 /// `create_tables_if_not_exist`.
 ///
 /// `summary` is the one-line list description written when a job is added, so a list
-/// never reads a snapshot. `snapshot` (the job file as opaque JSON text) is declared
-/// LAST because it is the large column. There is no foreign key: a job outlives its
+/// never reads a snapshot. `snapshot` (the job file as opaque JSON text) is the large column,
+/// declared after every column a list reads. There is no foreign key: a job outlives its
 /// design.
+///
+/// `revision` counts the edits of a job: it starts at 0 and every edit raises it by one, so a
+/// writer that read a row can tell that another edit landed in between. It is declared after
+/// `snapshot` because `ALTER TABLE ... ADD COLUMN` puts it there in a table that predates it
+/// ([`crate::db::sqlite::Database::add_render_job_revision`]), and a fresh table must have the
+/// columns of a migrated one, in the same order. A statement that reads it reads past the
+/// snapshot's overflow pages, so it costs more per row than the columns before `snapshot`.
 pub(in crate::db::sqlite) const RENDER_JOBS_TABLE_SQL: &str = "
     CREATE TABLE IF NOT EXISTS render_jobs (
         job_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -182,19 +198,24 @@ pub(in crate::db::sqlite) const RENDER_JOBS_TABLE_SQL: &str = "
         started_at INTEGER,
         finished_at INTEGER,
         snapshot_version INTEGER NOT NULL,
-        snapshot TEXT NOT NULL
+        snapshot TEXT NOT NULL,
+        revision INTEGER NOT NULL DEFAULT 0
     );
 
     CREATE INDEX IF NOT EXISTS idx_render_jobs_position ON render_jobs (position, job_id);
 ";
-
 /// `ri_ranges`' full `CREATE TABLE IF NOT EXISTS` text, shared verbatim between
 /// [`crate::db::sqlite::Database::migrate_ri_ranges_table`] and `create_tables_if_not_exist`.
 ///
 /// One row per design: the traced refractive-index range, with the `threshold_version` it was
 /// computed with and a hash of the design's facet planes. A side table cascading off
 /// `diagram_entries`, like [`DIAGRAM_PLANNER_EXCLUSIONS_TABLE_SQL`]; no BLOB column. `n_low`
-/// and `n_high` are `NULL` when that end is not bounded.
+/// and `n_high` are `NULL` when that end is not bounded. `n0_e4` is the design's own refractive
+/// index the range was traced at, in ten-thousandths (the range depends on it, so a design shown
+/// in another material is traced again); `NULL` in a row stored before the column existed, which
+/// matches no index and is therefore traced again once. The column is declared in this text for a
+/// fresh database and added by [`crate::db::sqlite::Database::migrate_ri_ranges_table`] to an
+/// older one.
 pub(in crate::db::sqlite) const RI_RANGES_TABLE_SQL: &str = "
     CREATE TABLE IF NOT EXISTS ri_ranges (
         entry_id INTEGER PRIMARY KEY,
@@ -202,6 +223,7 @@ pub(in crate::db::sqlite) const RI_RANGES_TABLE_SQL: &str = "
         threshold_version INTEGER NOT NULL,
         n_low REAL,
         n_high REAL,
+        n0_e4 INTEGER,
         FOREIGN KEY (entry_id) REFERENCES diagram_entries (id) ON DELETE CASCADE
     );
 ";

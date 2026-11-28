@@ -413,6 +413,15 @@ fn malformed_csr_tables_are_refused() {
         ..PackedKept::default()
     };
     assert_eq!(kept_params(&lopsided, N_LAMBDA), None);
+    // Offsets that end past the indices, or fall, would make the shader's cell loop run over
+    // data that is not there.
+    let mut past = scenario(12);
+    let end = past.pixel_offsets.len() - 1;
+    past.pixel_offsets[end] = u32::try_from(past.indices.len() + 1).expect("small scenario");
+    assert_eq!(kept_params(&past, N_LAMBDA), None);
+    let mut falling = scenario(12);
+    falling.pixel_offsets[1] = falling.pixel_offsets[2] + 1;
+    assert_eq!(kept_params(&falling, N_LAMBDA), None);
 }
 
 #[test]
@@ -502,8 +511,8 @@ fn the_gpu_kept_test_equals_the_cpu_twin_away_from_edges() {
         Ok(ctx) => ctx,
         Err(error) => {
             assert!(
-                std::env::var(REQUIRE_GPU_ENV).is_err(),
-                "{REQUIRE_GPU_ENV} is set but no adapter is available: {error:?}"
+                !std::env::var(REQUIRE_GPU_ENV).is_ok_and(|value| value == "1"),
+                "{REQUIRE_GPU_ENV}=1 but no adapter is available: {error:?}"
             );
             eprintln!("skipping the GPU kept test: no adapter ({error:?})");
             return;
@@ -625,8 +634,8 @@ fn an_empty_batch_keeps_nothing_on_the_gpu() {
         Ok(ctx) => ctx,
         Err(error) => {
             assert!(
-                std::env::var(REQUIRE_GPU_ENV).is_err(),
-                "{REQUIRE_GPU_ENV} is set but no adapter is available: {error:?}"
+                !std::env::var(REQUIRE_GPU_ENV).is_ok_and(|value| value == "1"),
+                "{REQUIRE_GPU_ENV}=1 but no adapter is available: {error:?}"
             );
             eprintln!("skipping the empty GPU kept test: no adapter ({error:?})");
             return;
@@ -642,17 +651,27 @@ fn an_empty_batch_keeps_nothing_on_the_gpu() {
 
 /// A leaf whose image polygon is the square `[lo, hi]^2`, kept for every node of `sig`.
 fn square_leaf(lo: f64, hi: f64, sig: [u32; 2]) -> crate::renderer::beam::beam::Leaf {
+    square_leaf_at((lo, lo), hi - lo, sig)
+}
+
+/// A square leaf with its lowest corner at `corner` (image pixels) and edge `size`.
+fn square_leaf_at(
+    corner: (f64, f64),
+    size: f64,
+    sig: [u32; 2],
+) -> crate::renderer::beam::beam::Leaf {
     use glam::{DVec2, Vec3};
 
     use crate::renderer::beam::{
         beam::{BranchPrefix, Leaf, SpectralInterval},
         geom::polygon::ConvexPolygon,
     };
+    let (x, y) = corner;
     let points = [
-        DVec2::new(lo, lo),
-        DVec2::new(hi, lo),
-        DVec2::new(hi, hi),
-        DVec2::new(lo, hi),
+        DVec2::new(x, y),
+        DVec2::new(x + size, y),
+        DVec2::new(x + size, y + size),
+        DVec2::new(x, y + size),
     ];
     let spectrum = SpectralInterval { first: 0, last: 47 };
     let count = points.len() * spectrum.len();
@@ -819,8 +838,8 @@ fn the_gpu_tile_slot_kept_test_equals_the_dense_one_inside_the_tiles() {
         Ok(ctx) => ctx,
         Err(error) => {
             assert!(
-                std::env::var(REQUIRE_GPU_ENV).is_err(),
-                "{REQUIRE_GPU_ENV} is set but no adapter is available: {error:?}"
+                !std::env::var(REQUIRE_GPU_ENV).is_ok_and(|value| value == "1"),
+                "{REQUIRE_GPU_ENV}=1 but no adapter is available: {error:?}"
             );
             eprintln!("skipping the tile-slot GPU kept test: no adapter ({error:?})");
             return;
@@ -875,7 +894,7 @@ fn two_tiles_with_regions_at_opposite_8k_corners_pack_a_table_of_tile_pixels() {
         ),
         (
             second,
-            KeptIndex::from_leaves(second, &[square_leaf(7620.0, 7630.0, [3, 4])]),
+            KeptIndex::from_leaves(second, &[square_leaf_at((7620.0, 4260.0), 10.0, [3, 4])]),
         ),
     ];
     let footprint = kept_footprint(&tiles);

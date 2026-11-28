@@ -1,4 +1,6 @@
 //! Portable operation identity: worker messages retain source, score inputs and full depths.
+#[cfg(test)]
+use super::tests::trace;
 use super::{
     MastChange, OptimizeConfig, OptimizeOptions, OptimizeOutcome, materialize::MaterializeError,
 };
@@ -7,17 +9,41 @@ use crate::{
     meet_preservation::{PreservationPolicy, PreservationViolation, SearchDiagnostics},
 };
 use pleochroma::optics::materials::GemMaterial;
+use std::sync::Arc;
+
+/// An `Arc<str>` that is a plain JSON string on the wire, without serde's `rc` feature.
+mod shared_text {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::sync::Arc;
+
+    pub(super) fn serialize<S: Serializer>(
+        text: &Arc<str>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(text)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Arc<str>, D::Error> {
+        String::deserialize(deserializer).map(Arc::from)
+    }
+}
 
 /// Exact native authoring snapshots, not a lossy hash of the design.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct OptimizationProvenance {
-    /// Canonical native source state and stable identities.
-    pub source: String,
+    /// Canonical native source state and stable identities. Shared by every candidate of one
+    /// result, so it is one allocation.
+    #[serde(with = "shared_text")]
+    pub source: Arc<str>,
     /// Exact accepted authored state; detects mutation or truncation of proposed changes.
     pub candidate: String,
     /// Material, objective, lighting, search settings, locks and bounds used to score,
     /// without the execution knobs (`starts`, `max_lanes`) and an inactive shape target.
-    pub scoring: String,
+    /// Shared by every candidate of one result, so it is one allocation.
+    #[serde(with = "shared_text")]
+    pub scoring: Arc<str>,
     /// Hard shape policy used during the operation.
     pub policy: PreservationPolicy,
     /// Full depth changes, which the plain outcome interface carries too.
@@ -67,35 +93,48 @@ pub(super) fn scoring_identity(
         max_lanes: 0,
         ..*config
     };
-    format!(
-        "{material:?}|{config:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}",
+    // Every request field that changes what a run accepts or returns is named here: the
+    // girdle floors, the number of candidates kept and their separation as well.
+    let mut identity = format!(
+        "{material:?}|{config:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|girdle:{:?}/{:?}|keep:{}/{:?}",
         options.only_tiers,
         options.angle_bounds,
         options.anchor_hinges,
         options.active_shape_target(),
         options.preservation_policy,
-        options.vary_anchored
-    )
+        options.vary_anchored,
+        options.min_girdle_fraction,
+        options.min_girdle_thinnest_fraction,
+        options.candidate_capacity(),
+        options.candidate_separation_deg,
+    );
+    if options.look_guard.is_some() {
+        identity = format!(
+            "{identity}|look:{:?}|rows:{:?}",
+            options.look_guard, options.row_search
+        );
+        // A look the request brought itself gives other results than the start's own.
+        if let Some(given) = &options.look_baseline {
+            identity = format!("{identity}|lookbase:{given:?}");
+        }
+    }
+    identity
 }
 impl OptimizationProvenance {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal constructor whose inputs are the operation's independent identity parts; its two callers each hold them as separate values"
-    )]
+    /// The stamp of `candidate` under the shared `source` and `scoring` texts of one result.
     pub(super) fn capture(
-        original: &Design,
+        source: &Arc<str>,
+        scoring: &Arc<str>,
         candidate: &Design,
-        material: &GemMaterial,
-        config: &OptimizeConfig,
         options: &OptimizeOptions,
         masts: &[MastChange],
         diagnostics: SearchDiagnostics,
         preservation: crate::meet_preservation::PreservationFacts,
     ) -> Result<Self, PreservationViolation> {
         Ok(Self {
-            source: authoring_identity(original)?,
+            source: Arc::clone(source),
             candidate: authoring_identity(candidate)?,
-            scoring: scoring_identity(material, config, options),
+            scoring: Arc::clone(scoring),
             policy: options.preservation_policy,
             masts: masts
                 .iter()
@@ -105,28 +144,13 @@ impl OptimizationProvenance {
             preservation,
         })
     }
-    /// Front ends can reject a score after changing its material, lighting or objective.
-    ///
-    /// The execution knobs are not part of the key: a result matches a `config` that differs
-    /// only in `starts` or `max_lanes` (see `scoring_identity`). A caller that wants a
-    /// multi-start result invalidated when the start count changes compares
-    /// [`super::OptimizeResult::starts_run`] with [`super::effective_starts`] itself.
-    #[must_use]
-    pub fn matches_scoring(
-        &self,
-        material: &GemMaterial,
-        config: &OptimizeConfig,
-        options: &OptimizeOptions,
-    ) -> bool {
-        self.scoring == scoring_identity(material, config, options)
-    }
     /// No original input, including an untouched tier or material, may silently drift.
     ///
     /// # Errors
     /// [`PreservationViolation::StaleCandidate`] when `design` no longer matches the
     /// captured source, or an invalid-baseline violation when it cannot be serialised.
     pub fn check_source(&self, design: &Design) -> Result<(), PreservationViolation> {
-        if authoring_identity(design)? != self.source {
+        if authoring_identity(design)?.as_str() != &*self.source {
             return Err(PreservationViolation::StaleCandidate);
         }
         Ok(())
@@ -177,23 +201,52 @@ pub fn materialize_outcome(
     Ok(result)
 }
 
+/// What a run already knows when its result is stamped.
+pub(super) struct StampBasis {
+    /// The baseline's counters when the run began: each stamp's diagnostics are what the
+    /// baseline measured since, so a baseline shared with earlier operations does not report
+    /// their work as this run's.
+    pub(super) diagnostics_start: SearchDiagnostics,
+    /// The facts of the unchanged original under the run's policy, as the baseline's gate
+    /// measured them when the run began.
+    pub(super) original_facts: crate::meet_preservation::PreservationFacts,
+    /// For each candidate of the result in rank order, the state the final scoring validated
+    /// and the facts of that validation. Empty when nothing is known: every candidate is then
+    /// validated here.
+    pub(super) scored: Vec<(Design, crate::meet_preservation::PreservationFacts)>,
+}
+
 /// Stamp only after final scoring; preserve the source the public changes are relative to.
 ///
 /// Every candidate already passed the gate once (`score_state`); the rebuild from its
-/// `changes` and `mast_changes` here must reproduce that state. A candidate that no
-/// longer validates is dropped on its own, and the result's best entry (`outcome`,
-/// `mast_changes`) is rebuilt from the first survivor, so one failing rival never
-/// discards a valid winner or turns a finished search into a solver error.
-pub(super) fn stamp_result(
+/// `changes` and `mast_changes` here must reproduce that state. When the rebuilt state is
+/// the state that was scored (`basis.scored`), the facts of that validation stand: the same
+/// design under the same baseline and policy validates to the same facts. A rebuilt state that
+/// differs is validated here, and a candidate that no longer validates is dropped on its own;
+/// the result's best entry (`outcome`, `mast_changes`) is rebuilt from the first survivor, so
+/// one failing rival never discards a valid winner or turns a finished search into a solver
+/// error.
+///
+/// The diagnostics of each stamp are what the baseline measured since
+/// `basis.diagnostics_start`.
+pub(super) fn stamp_result_since(
     original: &Design,
     material: &GemMaterial,
     config: &OptimizeConfig,
     options: &OptimizeOptions,
     baseline: &crate::meet_preservation::MeetPreservationBaseline,
+    basis: &StampBasis,
     result: &mut super::OptimizeResult,
 ) -> Result<(), crate::DesignSolveError> {
+    let diagnostics_start = &basis.diagnostics_start;
+    // The source and the scoring identity are the same for every candidate: built once and
+    // shared.
+    let source: Arc<str> = authoring_identity(original)
+        .map_err(crate::DesignSolveError::Preservation)?
+        .into();
+    let scoring: Arc<str> = scoring_identity(material, config, options).into();
     let mut stamped = Vec::with_capacity(result.candidates.len());
-    for candidate in &result.candidates {
+    for (position, candidate) in result.candidates.iter().enumerate() {
         // Changes refer to the search start; preservation refers to the immutable
         // operation original, which can precede a Retarget Shift seed.
         let mut state = original.clone();
@@ -205,28 +258,55 @@ pub(super) fn stamp_result(
                 pleochroma::geometry::meet_solver::MeetConstraint::ScaleReference(change.to_mast);
         }
         if !super::space::settle_relations(&mut state) {
+            #[cfg(test)]
+            trace::note(&format!(
+                "stamp: candidate {position} dropped: its tier relations do not settle"
+            ));
             stamped.push(None);
             continue;
         }
-        let Ok(facts) = baseline.validate(&state, options.preservation_policy) else {
-            stamped.push(None);
-            continue;
+        let known = basis
+            .scored
+            .get(position)
+            .filter(|(scored, _)| *scored == state && scored.tier_ids_eq(&state));
+        let facts = if let Some(&(_, facts)) = known {
+            facts
+        } else {
+            let validated = baseline.validate(&state, options.preservation_policy);
+            #[cfg(test)]
+            if let Err(error) = &validated {
+                trace::note(&format!(
+                    "stamp: candidate {position} dropped: the rebuilt state no longer validates \
+                     under {:?}: {error} / {error:?}",
+                    options.preservation_policy
+                ));
+            }
+            let Ok(facts) = validated else {
+                stamped.push(None);
+                continue;
+            };
+            facts
         };
         stamped.push(Some(
             OptimizationProvenance::capture(
-                original,
+                &source,
+                &scoring,
                 &state,
-                material,
-                config,
                 options,
                 &candidate.mast_changes,
-                baseline.diagnostics(),
+                baseline.diagnostics().since(diagnostics_start),
                 facts,
             )
             .map_err(crate::DesignSolveError::Preservation)?,
         ));
     }
     let dropped = stamped.iter().any(Option::is_none);
+    #[cfg(test)]
+    trace::note(&format!(
+        "stamp: {} candidate(s) came in, {} were stamped, dropped any: {dropped}",
+        result.candidates.len(),
+        stamped.iter().flatten().count()
+    ));
     let mut stamped = stamped.into_iter();
     result
         .candidates
@@ -244,16 +324,13 @@ pub(super) fn stamp_result(
         Some(candidate) => candidate.provenance.clone(),
         None => Some(
             OptimizationProvenance::capture(
+                &source,
+                &scoring,
                 original,
-                original,
-                material,
-                config,
                 options,
                 &[],
-                baseline.diagnostics(),
-                baseline
-                    .validate(original, options.preservation_policy)
-                    .map_err(crate::DesignSolveError::Preservation)?,
+                baseline.diagnostics().since(diagnostics_start),
+                basis.original_facts,
             )
             .map_err(crate::DesignSolveError::Preservation)?,
         ),
@@ -269,6 +346,7 @@ fn rebuild_best(result: &mut super::OptimizeResult) {
         result.outcome.after_score = best.score;
         result.outcome.after_yield_loss_pct = best.yield_loss_pct;
         result.outcome.changes.clone_from(&best.changes);
+        result.outcome.polish_improvement = 0.0;
         result.mast_changes.clone_from(&best.mast_changes);
     } else {
         result.outcome.after = result.outcome.before;
@@ -297,7 +375,8 @@ pub fn materialize_candidate(
         ))?;
     p.check_source(design)
         .map_err(MaterializeError::Preservation)?;
-    let result = super::materialize::materialize_from_source(
+    // `preflight` above already judged these changes against `design`.
+    let result = super::materialize::materialize_preflighted(
         design,
         &candidate.changes,
         &candidate.mast_changes,

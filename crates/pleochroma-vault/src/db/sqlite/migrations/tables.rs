@@ -45,7 +45,7 @@ impl Database {
     /// Creates `diagram_previews` for a database created before cached preview
     /// rendering existed -- see [`Self::save_preview_images`](Database::save_preview_images)/
     /// [`Self::get_preview_images`](Database::get_preview_images)/
-    /// [`Self::ensure_preview_material`](Database::ensure_preview_material) -- and adds
+    /// [`Self::ensure_preview_material_by`](Database::ensure_preview_material_by) -- and adds
     /// its `params_fingerprint` column to one that predates fingerprints.
     ///
     /// Keyed by `entry_id`, cascading off `diagram_entries` (not `diagram_details`,
@@ -107,10 +107,11 @@ impl Database {
     /// for the `NULL`-means-outdated reading of an old row).
     ///
     /// A table in the older wide shape (no `perf_*_global_*` columns yet) gets a plain
-    /// `ADD COLUMN` here, because the rebuild below names the current columns. The prune
+    /// `ADD COLUMN` here, because the rebuild below names the current columns; the column
+    /// lands behind the BLOBs. The prune
     /// ([`Self::migrate_prune_tilt_curve_aggregate_columns`]) and
     /// [`Self::migrate_blob_columns_last`] run after this and rebuild that table into its final
-    /// shape.
+    /// shape (the latter whenever a BLOB column is not behind every other column).
     ///
     /// # Errors
     ///
@@ -183,8 +184,9 @@ impl Database {
 
     /// The rebuild behind [`Self::add_params_fingerprint_column`]: gives `table` the
     /// column `new_column` when it lacks it, by rebuilding it from `reordered_sql` and
-    /// copying `carried_columns` across unchanged. `Ok(true)` when the rebuild ran,
-    /// `Ok(false)` when the table already had the column and was left alone.
+    /// copying `carried_columns` across unchanged, for every row whose `entry_id` still names a
+    /// `diagram_entries` row (the others are dropped and counted in a warning). `Ok(true)` when
+    /// the rebuild ran, `Ok(false)` when the table already had the column and was left alone.
     ///
     /// # Errors
     ///
@@ -222,8 +224,25 @@ impl Database {
             .with_context(|| format!("Failed to clear a stale {staging}"))?;
         tx.execute_batch(reordered_sql)
             .with_context(|| format!("Failed to create {staging}"))?;
+        // A row whose design is gone (only a tool that ran with foreign keys off can leave
+        // one) is a cached result nothing can show, and copying it would fail on its foreign
+        // key and stop the migration on every open.
+        let orphans: i64 = tx
+            .query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM {table}
+                     WHERE entry_id NOT IN (SELECT id FROM diagram_entries)"
+                ),
+                [],
+                |row| row.get(0),
+            )
+            .with_context(|| format!("Failed to count the orphan rows of {table}"))?;
+        if orphans > 0 {
+            warn!("Dropping {orphans} {table} row(s) whose design no longer exists.");
+        }
         tx.execute_batch(&format!(
-            "INSERT INTO {staging} ({columns}) SELECT {columns} FROM {table};
+            "INSERT INTO {staging} ({columns}) SELECT {columns} FROM {table}
+                 WHERE entry_id IN (SELECT id FROM diagram_entries);
              DROP TABLE {table};
              ALTER TABLE {staging} RENAME TO {table};"
         ))
@@ -312,7 +331,7 @@ impl Database {
 
     /// Creates `diagram_solid_extents` for a database created before the Rough Planner
     /// cached each design's finished-solid extents -- see
-    /// [`Self::save_solid_extents`](Database::save_solid_extents)/
+    /// [`Self::save_solid_extents_and_hull`](Database::save_solid_extents_and_hull)/
     /// [`Self::solid_extents_for`](Database::solid_extents_for).
     ///
     /// Keyed by `entry_id`, cascading off `diagram_entries`, for the same reason as
@@ -338,7 +357,7 @@ impl Database {
 
     /// Creates `diagram_solid_hull` for a database created before the Rough Planner
     /// cached each design's convex hull vertices -- see
-    /// [`Self::save_solid_hull`](Database::save_solid_hull)/
+    /// [`Self::save_solid_extents_and_hull`](Database::save_solid_extents_and_hull)/
     /// [`Self::solid_hulls_for`](Database::solid_hulls_for).
     ///
     /// Keyed by `entry_id`, cascading off `diagram_entries`, for the same reason as
@@ -501,19 +520,20 @@ impl Database {
     /// and is declared last, because it is the large column and a list must not walk its
     /// overflow pages.
     ///
-    /// Idempotent via `CREATE ... IF NOT EXISTS`. A future column is added behind a
+    /// Idempotent via `CREATE ... IF NOT EXISTS`. A column is added behind a
     /// [`Self::column_exists`] gate, the way `saved_rough_plans.summary` is in
-    /// [`Self::migrate_saved_rough_plans_table`]. Never touches `PRAGMA user_version`,
+    /// [`Self::migrate_saved_rough_plans_table`]; the `revision` column is added by
+    /// [`Self::add_render_job_revision`]. Never touches `PRAGMA user_version`,
     /// which is the library identity stamp, not a schema version.
     ///
     /// # Errors
     ///
-    /// Returns an error if creating the table or its index fails.
+    /// Returns an error if creating the table or its index fails, or adding the column does.
     pub(in crate::db::sqlite) fn migrate_render_jobs_table(&self) -> Result<()> {
         self.conn
             .execute_batch(RENDER_JOBS_TABLE_SQL)
             .context("Failed to create render_jobs table")?;
-        Ok(())
+        self.add_render_job_revision()
     }
 
     /// Creates `ri_ranges` for a database created before a design's traced refractive-index
@@ -525,13 +545,23 @@ impl Database {
     /// row, which readers treat as "not computed yet". Additive and naturally idempotent via
     /// `CREATE TABLE IF NOT EXISTS`.
     ///
+    /// The `n0_e4` column (the design's own index the range was traced at) is added behind a
+    /// [`Self::column_exists`] gate to a table created without it, the way
+    /// `saved_rough_plans.summary` is. A row that predates it keeps `NULL`, which matches no
+    /// index, so its design is traced again once and stored with its index.
+    ///
     /// # Errors
     ///
-    /// Returns an error if creating the table fails.
+    /// Returns an error if creating the table or adding the column fails.
     pub(in crate::db::sqlite) fn migrate_ri_ranges_table(&self) -> Result<()> {
         self.conn
             .execute_batch(RI_RANGES_TABLE_SQL)
             .context("Failed to create ri_ranges table")?;
+        if !Self::column_exists(&self.conn, "ri_ranges", "n0_e4")? {
+            self.conn
+                .execute_batch("ALTER TABLE ri_ranges ADD COLUMN n0_e4 INTEGER;")
+                .context("Failed to add ri_ranges.n0_e4 column")?;
+        }
         Ok(())
     }
 
@@ -617,178 +647,5 @@ impl Database {
             .context("Failed to commit tilt-curve aggregate pruning transaction")?;
         info!("Tilt-curve aggregate column pruning complete.");
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::model::entry::FacetingDiagramEntry;
-
-    /// A database file whose `diagram_previews`/`diagram_tilt_curves` are in the shape
-    /// they had before `params_fingerprint` existed (BLOBs already last), holding one
-    /// row each for entry 1, then closed so the next `Database::new` runs the migration.
-    fn seed_pre_fingerprint_db(label: &str) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "pleochroma-vault-fingerprint-migration-{}-{label}.sqlite",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
-        let db = Database::new(Some(path.to_str().unwrap())).unwrap();
-        let entry_id = db
-            .save_diagram_entry(
-                &FacetingDiagramEntry {
-                    title: "Legacy".to_string(),
-                    url: "local://legacy.asc".to_string(),
-                    design_id: String::new(),
-                },
-                "local-import",
-            )
-            .unwrap();
-        assert_eq!(entry_id, 1);
-        db.conn
-            .execute_batch(
-                "DROP TABLE diagram_previews;
-                 CREATE TABLE diagram_previews (
-                     entry_id INTEGER PRIMARY KEY,
-                     preview_material TEXT,
-                     preview_generated_at INTEGER,
-                     preview_front BLOB,
-                     preview_top BLOB,
-                     FOREIGN KEY (entry_id) REFERENCES diagram_entries (id) ON DELETE CASCADE
-                 );
-                 INSERT INTO diagram_previews
-                     (entry_id, preview_material, preview_generated_at, preview_front, preview_top)
-                 VALUES (1, 'Quartz', 1700000000, X'0102', X'0304');
-                 DROP TABLE diagram_tilt_curves;
-                 CREATE TABLE diagram_tilt_curves (
-                     entry_id INTEGER PRIMARY KEY,
-                     generated_at INTEGER,
-                     perf_brilliance_global_min REAL,
-                     perf_brilliance_global_max REAL,
-                     perf_extinction_global_min REAL,
-                     perf_extinction_global_max REAL,
-                     perf_windowing_global_min REAL,
-                     perf_windowing_global_max REAL,
-                     curves BLOB,
-                     curve_image BLOB,
-                     FOREIGN KEY (entry_id) REFERENCES diagram_entries (id) ON DELETE CASCADE
-                 );
-                 INSERT INTO diagram_tilt_curves
-                     (entry_id, generated_at, perf_brilliance_global_min,
-                      perf_brilliance_global_max, perf_extinction_global_min,
-                      perf_extinction_global_max, perf_windowing_global_min,
-                      perf_windowing_global_max, curves, curve_image)
-                 VALUES (1, 1700000001, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, X'0506', X'0708');",
-            )
-            .unwrap();
-        drop(db);
-        path
-    }
-
-    fn position(db: &Database, table: &str, column: &str) -> i64 {
-        Database::column_position(&db.conn, table, column)
-            .unwrap()
-            .unwrap_or_else(|| panic!("{table}.{column} must exist"))
-    }
-
-    #[test]
-    fn a_pre_fingerprint_database_gains_the_column_ahead_of_the_blobs_and_keeps_every_row() {
-        let path = seed_pre_fingerprint_db("gains_column");
-        let db = Database::new(Some(path.to_str().unwrap())).expect("open + migrate");
-
-        assert!(
-            position(&db, "diagram_previews", "params_fingerprint")
-                < position(&db, "diagram_previews", "preview_front")
-        );
-        assert!(
-            position(&db, "diagram_tilt_curves", "params_fingerprint")
-                < position(&db, "diagram_tilt_curves", "curves")
-        );
-
-        // Every byte of the old rows survived, with no fingerprint.
-        let preview = db.get_preview_images(1).unwrap();
-        assert_eq!(preview.front, Some(vec![1, 2]));
-        assert_eq!(preview.top, Some(vec![3, 4]));
-        assert_eq!(preview.material.as_deref(), Some("Quartz"));
-        assert_eq!(preview.generated_at, Some(1_700_000_000));
-        let (curves, image, global_min): (Vec<u8>, Vec<u8>, f64) = db
-            .conn
-            .query_row(
-                "SELECT curves, curve_image, perf_brilliance_global_min
-                 FROM diagram_tilt_curves WHERE entry_id = 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .unwrap();
-        assert_eq!(curves, vec![5, 6]);
-        assert_eq!(image, vec![7, 8]);
-        assert!((global_min - 1.0).abs() < 1e-12);
-        for table in ["diagram_previews", "diagram_tilt_curves"] {
-            let fingerprint: Option<String> = db
-                .conn
-                .query_row(
-                    &format!("SELECT params_fingerprint FROM {table} WHERE entry_id = 1"),
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert_eq!(fingerprint, None, "{table}");
-        }
-
-        // A row with no fingerprint is outdated, so it is listed for regeneration.
-        assert_eq!(
-            db.entry_ids_missing_previews(|_| "current".to_string())
-                .unwrap(),
-            vec![1]
-        );
-        assert_eq!(
-            db.entry_ids_missing_tilt_curves(|_| "current".to_string())
-                .unwrap(),
-            vec![1]
-        );
-
-        drop(db);
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn adding_the_fingerprint_column_is_idempotent() {
-        let path = seed_pre_fingerprint_db("idempotent");
-        drop(Database::new(Some(path.to_str().unwrap())).expect("first open migrates"));
-        let db = Database::new(Some(path.to_str().unwrap())).expect("second open is a no-op");
-
-        for table in ["diagram_previews", "diagram_tilt_curves"] {
-            assert!(
-                Database::column_exists(&db.conn, table, "params_fingerprint").unwrap(),
-                "{table}"
-            );
-        }
-        assert_eq!(db.get_preview_images(1).unwrap().front, Some(vec![1, 2]));
-
-        drop(db);
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn a_fresh_database_has_the_column_before_the_blobs() {
-        let path = std::env::temp_dir().join(format!(
-            "pleochroma-vault-fingerprint-fresh-{}.sqlite",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
-        let db = Database::new(Some(path.to_str().unwrap())).unwrap();
-
-        assert!(
-            position(&db, "diagram_previews", "params_fingerprint")
-                < position(&db, "diagram_previews", "preview_front")
-        );
-        assert!(
-            position(&db, "diagram_tilt_curves", "params_fingerprint")
-                < position(&db, "diagram_tilt_curves", "curves")
-        );
-
-        drop(db);
-        std::fs::remove_file(&path).ok();
     }
 }

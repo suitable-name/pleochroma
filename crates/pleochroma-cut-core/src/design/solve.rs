@@ -1,7 +1,7 @@
 //! [`Design::solve`] and [`Design::resolve_dirty`] -- deriving every tier's
-//! mast from its authored [`MeetConstraint`], whole-design or subgraph. See
-//! the parent module's doc comment ("Scale anchoring") for the missing-anchor
-//! failure mode both gate on via [`missing_anchor_blocks`].
+//! mast from its authored [`MeetConstraint`]. See the parent module's doc
+//! comment ("Scale anchoring") for the missing-anchor failure mode both gate
+//! on via [`missing_anchor_blocks`].
 
 use super::{Design, DesignSolveError, MissingAnchor, SolveMismatch};
 use pleochroma::geometry::meet_solver::{
@@ -37,29 +37,41 @@ impl Design {
     /// by a caller that has started authoring [`crate::design::TierTarget`]s.
     /// See [`DesignSolveError`]'s own [`std::fmt::Display`] impl for the
     /// status-strip sentence each case renders as.
+    ///
+    /// # More planes than the solver takes
+    ///
+    /// The solver counts six blank planes against its cap of 400, so a design with more
+    /// than 394 facet planes cannot be solved. [`Self::solve`] then returns `Ok` with a
+    /// result whose every meet-derived tier has the strategy
+    /// [`pleochroma::geometry::meet_solver::SolveStrategy::Failed`] and a placeholder mast;
+    /// a caller that must not show such a stone checks each tier's `strategy`.
+    /// [`Self::solve_with`] reports the same case as
+    /// [`DesignSolveError::Solve`] holding [`SolveError::TooManyPlanes`] instead, with or
+    /// without authored targets.
     pub fn solve(&self) -> Result<Vec<SolvedTier>, DesignSolveError> {
-        match self.solve_with(&SolveControl::default()) {
+        let control = SolveControl::default();
+        let gear_teeth = self.meta.gear_teeth_abs();
+        let inputs = match self.anchored_inputs(&control) {
+            Ok(inputs) => inputs,
+            // A trial of a target resolution hit the cap: same answer as a design without
+            // targets above the cap.
+            Err(DesignSolveError::Solve(SolveError::TooManyPlanes { .. })) => {
+                return Ok(solve_meet_points(gear_teeth, &self.meet_tier_inputs()));
+            }
+            Err(e) => return Err(e),
+        };
+        match solve_meet_points_with(gear_teeth, &inputs, &control) {
             Ok(solved) => Ok(solved),
             // Above the solver's plane cap, `solve_meet_points` (unlike
             // `solve_meet_points_with`) returns an all-`Failed` result instead of an
             // error. Reproduce that here rather than surface the `_with`-only error.
-            Err(DesignSolveError::Solve(SolveError::TooManyPlanes { .. })) => Ok(
-                solve_meet_points(self.meta.gear_teeth_abs(), &self.meet_tier_inputs()),
-            ),
-            Err(DesignSolveError::Solve(SolveError::Cancelled)) => {
+            Err(SolveError::TooManyPlanes { .. }) => Ok(solve_meet_points(gear_teeth, &inputs)),
+            Err(SolveError::Cancelled) => {
                 unreachable!("SolveControl::default() never sets cancel")
-            }
-            Err(DesignSolveError::Mismatch(_)) => {
-                unreachable!("solve_with takes no previous/solved list, so never mismatches")
             }
             // A non-finite angle/index/mast anywhere in the design -- surfaced
             // as a real error here too, never silently solved through.
-            Err(
-                e @ (DesignSolveError::Preservation(_)
-                | DesignSolveError::MissingAnchor(_)
-                | DesignSolveError::Target(_)
-                | DesignSolveError::Solve(SolveError::NonFiniteInput { .. })),
-            ) => Err(e),
+            Err(e @ SolveError::NonFiniteInput { .. }) => Err(DesignSolveError::Solve(e)),
         }
     }
 
@@ -74,24 +86,19 @@ impl Design {
     /// # Errors
     ///
     /// [`DesignSolveError::MissingAnchor`] under the same condition as
-    /// [`Self::solve`] (checked first, before any solving starts);
-    /// [`DesignSolveError::Solve`] when the underlying solve is cancelled or
+    /// [`Self::solve`] (checked after the targets are resolved, before the final solve
+    /// starts), also when the design authors targets;
+    /// [`DesignSolveError::Solve`] when the underlying solve, or the resolution of
+    /// [`Self::tier_targets`] between two of its trial solves, is cancelled or
     /// exceeds `pleochroma::geometry::meet_solver`'s plane cap -- unlike
     /// [`Self::solve`], this surfaces the plane-cap case as a real error
     /// instead of silently falling back to an all-`Failed` result.
+    /// [`DesignSolveError::Target`] for a target that cannot be resolved.
     pub fn solve_with(
         &self,
         control: &SolveControl<'_>,
     ) -> Result<Vec<SolvedTier>, DesignSolveError> {
-        #[cfg(test)]
-        SOLVE_CALLS.with(|calls| calls.set(calls.get() + 1));
-        let inputs = self.resolved_meet_tier_inputs()?;
-        let missing = missing_anchor_blocks(&inputs);
-        if !missing.is_empty() {
-            return Err(DesignSolveError::MissingAnchor(MissingAnchor {
-                blocks: missing,
-            }));
-        }
+        let inputs = self.anchored_inputs(control)?;
         Ok(solve_meet_points_with(
             self.meta.gear_teeth_abs(),
             &inputs,
@@ -99,32 +106,35 @@ impl Design {
         )?)
     }
 
-    /// Re-solves only the tiers that could actually change as a result of an edit
-    /// touching `dirty` (see [`crate::resolve`]'s module docs for what "could
-    /// actually change" means here -- wider than a naive dependency graph would
-    /// suggest), reusing `previous`'s mast for every other tier.
+    /// The tiers as solver inputs with every target resolved
+    /// ([`Self::resolved_meet_tier_inputs_with`], which checks `control` between its trial
+    /// solves), after the missing-anchor check on the resolved constraints.
+    fn anchored_inputs(
+        &self,
+        control: &SolveControl<'_>,
+    ) -> Result<Vec<MeetTierInput>, DesignSolveError> {
+        #[cfg(test)]
+        SOLVE_CALLS.with(|calls| calls.set(calls.get() + 1));
+        let inputs = self.resolved_meet_tier_inputs_with(control)?;
+        let missing = missing_anchor_blocks(&inputs);
+        if missing.is_empty() {
+            Ok(inputs)
+        } else {
+            Err(DesignSolveError::MissingAnchor(MissingAnchor {
+                blocks: missing,
+            }))
+        }
+    }
+
+    /// Solves the design after an edit that touched the tiers in `dirty`, given the masts
+    /// `previous` of the design before it.
     ///
-    /// # The substitution
-    ///
-    /// [`solve_meet_points`] takes every tier and returns every tier -- there is no
-    /// separate "solve a subgraph" entry point, and this crate deliberately does not
-    /// add one (see [`crate::resolve`]'s module docs). Instead, every tier index
-    /// [`crate::resolve::affected_tiers`] did *not* mark gets its [`MeetConstraint`]
-    /// temporarily replaced with [`MeetConstraint::ScaleReference`] at `previous`'s
-    /// mast, and the ordinary [`solve_meet_points`] runs over the whole (partially
-    /// substituted) list -- a substituted tier's own returned mast is trivially
-    /// `previous`'s value back unchanged, so the single returned `Vec` already has
-    /// both kept and re-solved masts, index-for-index.
-    ///
-    /// # Why the missing-anchor check runs on the REAL constraints first
-    ///
-    /// Substituting every unaffected tier with a `ScaleReference` would, on its own,
-    /// make [`missing_anchor_blocks`] spuriously report every block as anchored,
-    /// hiding a real [`MissingAnchor`] a full [`Self::solve`] on the same edited
-    /// design *would* report. So this method checks [`missing_anchor_blocks`]
-    /// against `self`'s real, unsubstituted [`Self::meet_tier_inputs`] first (the
-    /// same predicate [`Self::solve`] runs, factored out so the two can never drift
-    /// apart) and only substitutes afterward.
+    /// This is [`Self::solve`] after a check that `previous` is aligned with
+    /// [`Self::tiers`]. It re-solves every tier and neither `previous` nor `dirty` changes
+    /// the result: the solver has no entry point that solves a subgraph, and a mast kept
+    /// from `previous` would only be right for a tier the edit could not move, which the
+    /// solver cannot tell apart from one it could (see [`crate::resolve`]'s module docs).
+    /// The cost is that of [`Self::solve`].
     ///
     /// # Panics
     ///
@@ -134,147 +144,57 @@ impl Design {
     /// ([`Edit::ModifyTier`](crate::edit::Edit::ModifyTier),
     /// [`Edit::SetConstraint`](crate::edit::Edit::SetConstraint)), not for
     /// [`Edit::AddTier`](crate::edit::Edit::AddTier) or
-    /// [`Edit::RemoveTier`](crate::edit::Edit::RemoveTier), which is why
-    /// [`crate::resolve::resolve_after_edit`] calls [`Self::solve`] for those.
+    /// [`Edit::RemoveTier`](crate::edit::Edit::RemoveTier).
     /// [`Self::resolve_dirty_with`] returns [`DesignSolveError::Mismatch`] instead.
     ///
     /// # Errors
     ///
-    /// [`DesignSolveError::MissingAnchor`] -- see "Why the missing-anchor
-    /// check..." above. [`DesignSolveError::Target`] under the same condition
-    /// [`Self::solve`]'s own `# Errors` section documents.
+    /// As [`Self::solve`].
     pub fn resolve_dirty(
         &self,
         previous: &[SolvedTier],
-        dirty: &std::collections::BTreeSet<usize>,
+        _dirty: &std::collections::BTreeSet<usize>,
     ) -> Result<Vec<SolvedTier>, DesignSolveError> {
-        match self.resolve_dirty_with(previous, dirty, &SolveControl::default()) {
-            Ok(solved) => Ok(solved),
-            Err(DesignSolveError::Mismatch(m)) => panic!(
+        if let Err(m) = self.check_aligned(previous) {
+            panic!(
                 "resolve_dirty: `previous` ({} masts) is not aligned with this design's current \
                  {} tier(s) -- only valid after an index-preserving edit (ModifyTier/\
                  SetConstraint); AddTier/RemoveTier must use Self::solve instead",
                 m.got_tiers, m.expected_tiers
-            ),
-            // Above the plane cap: see the matching arm on `Self::solve`.
-            Err(DesignSolveError::Solve(SolveError::TooManyPlanes { .. })) => {
-                let substituted = self.substituted_inputs(previous, dirty);
-                Ok(solve_meet_points(self.meta.gear_teeth_abs(), &substituted))
-            }
-            Err(DesignSolveError::Solve(SolveError::Cancelled)) => {
-                unreachable!("SolveControl::default() never sets cancel")
-            }
-            // See the matching arm on `Self::solve`.
-            Err(
-                e @ (DesignSolveError::Preservation(_)
-                | DesignSolveError::MissingAnchor(_)
-                | DesignSolveError::Target(_)
-                | DesignSolveError::Solve(SolveError::NonFiniteInput { .. })),
-            ) => Err(e),
+            );
         }
+        self.solve()
     }
 
-    /// Cancellable, progress-reporting sibling of [`Self::resolve_dirty`] --
-    /// same substitution and same determinism guarantee, but returns
-    /// [`DesignSolveError::Mismatch`] instead of panicking when `previous` is
-    /// not aligned with [`Self::tiers`], and checks `control` at every cancel
-    /// point the underlying solve exposes -- see [`Self::solve_with`]'s doc
-    /// comment.
+    /// Cancellable, progress-reporting sibling of [`Self::resolve_dirty`]: returns
+    /// [`DesignSolveError::Mismatch`] instead of panicking when `previous` is not aligned
+    /// with [`Self::tiers`], and is otherwise [`Self::solve_with`] -- `previous` and
+    /// `dirty` change nothing about the result, see [`Self::resolve_dirty`].
     ///
     /// # Errors
     ///
     /// [`DesignSolveError::Mismatch`] when `previous.len() != self.tiers.len()`
-    /// (checked first, before anything else -- same order [`Self::resolve_dirty`]'s
-    /// `panic!` runs in directly); [`DesignSolveError::MissingAnchor`] under the
-    /// same condition as [`Self::solve`]; [`DesignSolveError::Solve`] when the
-    /// underlying solve is cancelled or exceeds the plane cap (surfaced as a
-    /// real error here, unlike [`Self::resolve_dirty`] -- see
-    /// [`Self::solve_with`]'s doc comment on the same distinction).
+    /// (checked first, before anything else); otherwise as [`Self::solve_with`].
     pub fn resolve_dirty_with(
         &self,
         previous: &[SolvedTier],
-        dirty: &std::collections::BTreeSet<usize>,
+        _dirty: &std::collections::BTreeSet<usize>,
         control: &SolveControl<'_>,
     ) -> Result<Vec<SolvedTier>, DesignSolveError> {
-        if previous.len() != self.tiers.len() {
-            return Err(DesignSolveError::Mismatch(SolveMismatch {
+        self.check_aligned(previous)?;
+        self.solve_with(control)
+    }
+
+    /// `Ok` when `previous` has one entry per tier.
+    const fn check_aligned(&self, previous: &[SolvedTier]) -> Result<(), SolveMismatch> {
+        if previous.len() == self.tiers.len() {
+            Ok(())
+        } else {
+            Err(SolveMismatch {
                 expected_tiers: self.tiers.len(),
                 got_tiers: previous.len(),
-            }));
-        }
-        // Resolved (not raw) inputs: a tier target -- like a real authored
-        // `ScaleReference` -- still needs converting to a mast before the
-        // missing-anchor check and the dirty-substitution below can reason about
-        // it. A no-op, byte-identical to `self.meet_tier_inputs()`, whenever
-        // `self.tier_targets` is empty -- see `crate::design::targets`'s module
-        // docs.
-        let inputs = self.resolved_meet_tier_inputs()?;
-        let missing = missing_anchor_blocks(&inputs);
-        if !missing.is_empty() {
-            return Err(DesignSolveError::MissingAnchor(MissingAnchor {
-                blocks: missing,
-            }));
-        }
-
-        let substituted = self.substitute_inputs(inputs, previous, dirty);
-        Ok(solve_meet_points_with(
-            self.meta.gear_teeth_abs(),
-            &substituted,
-            control,
-        )?)
-    }
-
-    /// The plane-cap fallback of [`Self::resolve_dirty`]: builds `inputs` from `self`'s
-    /// RAW (not target-resolved) constraints. See [`Self::substitute_inputs`] for why
-    /// `resolve_dirty_with` does not use this helper.
-    fn substituted_inputs(
-        &self,
-        previous: &[SolvedTier],
-        dirty: &std::collections::BTreeSet<usize>,
-    ) -> Vec<MeetTierInput> {
-        self.substitute_inputs(self.meet_tier_inputs(), previous, dirty)
-    }
-
-    /// Shared by [`Self::resolve_dirty_with`] and [`Self::substituted_inputs`]:
-    /// every tier [`crate::resolve::affected_tiers`] did NOT mark gets its
-    /// [`MeetConstraint`] temporarily replaced with [`MeetConstraint::ScaleReference`]
-    /// at `previous`'s mast -- see [`Self::resolve_dirty`]'s doc comment, "The
-    /// substitution". Takes `inputs` already built (rather than deriving them
-    /// itself) so [`Self::resolve_dirty_with`] can pass its own
-    /// [`Self::resolved_meet_tier_inputs`] result through without resolving
-    /// targets twice.
-    ///
-    /// Every tier index carrying a [`crate::design::TierTarget`] is
-    /// unioned into `dirty` before calling [`crate::resolve::affected_tiers`],
-    /// unconditionally: `inputs` (built from [`Self::resolved_meet_tier_inputs`])
-    /// has already turned such a tier's target into a real, freshly-resolved
-    /// [`MeetConstraint::ScaleReference`] -- indistinguishable, to
-    /// `affected_tiers`, from an ordinary authored anchor -- so without this, a
-    /// target tier `affected_tiers` marks "unaffected" would get its
-    /// just-resolved constraint silently overwritten below with `previous`'s
-    /// STALE mast, instead of the one this call just derived for the design's
-    /// CURRENT state.
-    fn substitute_inputs(
-        &self,
-        inputs: Vec<MeetTierInput>,
-        previous: &[SolvedTier],
-        dirty: &std::collections::BTreeSet<usize>,
-    ) -> Vec<MeetTierInput> {
-        let mut dirty_with_targets = dirty.clone();
-        dirty_with_targets.extend((0..inputs.len()).filter(|&i| self.tier_target(i).is_some()));
-        let affected = crate::resolve::affected_tiers(&inputs, &dirty_with_targets);
-        inputs
-            .into_iter()
-            .enumerate()
-            .map(|(i, mut input)| {
-                if !affected.contains(&i) {
-                    input.constraint = MeetConstraint::ScaleReference(previous[i].mast);
-                    // A pinned tier is an anchor: it has no corner to follow.
-                    input.pick = None;
-                }
-                input
             })
-            .collect()
+        }
     }
 
     /// This design's tiers as [`MeetTierInput`]s, for [`Self::solve`] and for a
@@ -290,7 +210,11 @@ impl Design {
             .enumerate()
             .map(|(index, t)| MeetTierInput {
                 angle_deg: t.angle_deg,
-                indices: t.indices.clone(),
+                indices: t
+                    .indices
+                    .iter()
+                    .map(|&position| self.solver_index(index, position))
+                    .collect(),
                 constraint: t.constraint.clone(),
                 names: t.names().into_iter().map(str::to_string).collect(),
                 pick: self.solver_pick(index),

@@ -68,11 +68,11 @@ traced with exactly that curve, on the graphics card and on the processor
 alike.
 
 **Model.** Pick the equation your source uses. The wavelength λ is always in
-micrometres (µm), so 589 nm is 0.589.
+micrometers (µm), so 589 nm is 0.589.
 
 - **Sellmeier, 3 Terms:** n² = 1 + B1·λ²/(λ² − C1) + B2·λ²/(λ² − C2) +
   B3·λ²/(λ² − C3). Fields B1, B2, B3, C1, C2, C3. This is the form glass
-  catalogues print, and what the built-in Diamond, Sapphire and glass entries
+  catalogs print, and what the built-in Diamond, Sapphire and glass entries
   use.
 - **Sellmeier, 1 Term:** n² = 1 + B1·λ²/(λ² − C1). Fields B1 and C1. If your
   source gives two terms, use the 3-term model and enter 0 for the unused B
@@ -140,10 +140,10 @@ usually a typing slip:
 - the index is the same at the blue and red lines, so the stone shows no fire.
 
 **What is stored, and what else uses it.** The coefficients are stored with the
-material in your catalogue and, when a design uses that material, in the
+material in your catalog and, when a design uses that material, in the
 design's `.psdd` file next to the plain nd and ΔnF−C numbers. Those two
 numbers are always the curve's own, so the Effective RI chip and the
-cutting-sheet export agree with the readout on nd. Live Render traces with the
+cutting-sheet export agree with the readout on nd. The traced views trace with the
 full curve, on the graphics card and on the processor alike. So does a remote
 worker: every render request carries the whole material, including its Sellmeier
 or Cauchy coefficients, so a high-resolution export, the share of a live picture
@@ -180,7 +180,7 @@ What changes for the stones with a curve:
 - The doubled images of a birefringent stone separate a little by color, and the direction in which the extraordinary ray is displaced follows the index at each wavelength. This also applies to Quartz, Amethyst, Citrine, Ametrine and Rutile.
 - A material without a curve keeps the constant birefringence.
 
-**In the Material Editor.** A material that is not isotropic has a **Per-Axis Curves** row with **Simple** and **Curves**. **Simple** keeps the one main curve plus the constant birefringence. **Curves** shows a **Curve For** choice: **Extraordinary Ray** for a one-axis material, or the alpha and the gamma ray for a two-axis one (the main curve is the beta ray). Each curve has the same fields as the main curve (Sellmeier or Cauchy, with **Copy From**, a live readout and the same checks). Switching to **Curves** the first time starts from a Cauchy fit of the main curve and the birefringence, so you edit from the stone you had. A two-axis material needs both curves, and **Save** stays disabled while a needed curve is unusable. A two-axis pair is used only if the alpha curve stays below the beta (main) curve and the gamma curve above it at every wavelength from 380 to 780 nm; otherwise the pair is ignored and the fixed spreads apply. The curves are stored with the material in your catalogue and as `dispersion_model_e`, `dispersion_model_alpha` and `dispersion_model_gamma` tables of `[material.custom]` in a design; they are written only when used.
+**In the Material Editor.** A material that is not isotropic has a **Per-Axis Curves** row with **Simple** and **Curves**. **Simple** keeps the one main curve plus the constant birefringence. **Curves** shows a **Curve For** choice: **Extraordinary Ray** for a one-axis material, or the alpha and the gamma ray for a two-axis one (the main curve is the beta ray). Each curve has the same fields as the main curve (Sellmeier or Cauchy, with **Copy From**, a live readout and the same checks). Switching to **Curves** the first time starts from a Cauchy fit of the main curve and the birefringence, so you edit from the stone you had. A two-axis material needs both curves, and **Save** stays disabled while a needed curve is unusable. A two-axis pair is used only if the alpha curve stays below the beta (main) curve and the gamma curve above it at every wavelength from 380 to 780 nm; otherwise the pair is ignored and the fixed spreads apply. The curves are stored with the material in your catalog and as `dispersion_model_e`, `dispersion_model_alpha` and `dispersion_model_gamma` tables of `[material.custom]` in a design; they are written only when used.
 
 ### Physics Color Mode
 
@@ -233,7 +233,7 @@ In **Physics** mode the body color comes from absorption spectroscopy:
 - **Host Crystal.** The list is the color data's own host list (corundum,
   beryl, chrysoberyl, spinel, quartz, topaz, tourmaline, zircon, garnets,
   peridot, diamond, and so on). Choosing a host fixes the crystal system and
-  optical character (those combos are greyed out) and prefills refractive
+  optical character (those combos are grayed out) and prefills refractive
   index, dispersion, birefringence and specific gravity from the host's
   built-in material. For a garnet the RI and SG are interpolated over the
   end-member mix and re-prefilled as you change it. Picking a built-in
@@ -241,22 +241,65 @@ In **Physics** mode the body color comes from absorption spectroscopy:
 - **Data-confidence banner.** One banner per host, shown only when some of its
   coefficients are not verified measurements ("Strengths uncalibrated --
   approximate").
+- **Growth Chemistry.** For a host with a charge-state model (corundum: ruby
+  and sapphire) a **Growth Chemistry** section sits above the elements. The
+  **Use Growth Chemistry** switch is on for a new recipe; on, the charge state
+  of every dopant (Fe2+ or Fe3+, Ni2+ or Ni3+, and so on) is worked out from
+  how the crystal is grown, instead of the fixed split of the five classic
+  dopants (Cr, Fe, Mg, Ti, V). Off keeps that fixed split and offers only
+  those five elements; switching it off drops any other element from the
+  recipe, and switching it on or off is one undo step. The section has:
+  - **Growth**: **Melt** (Czochralski, Verneuil) or **Flux**. The charge states
+    freeze in at the growth temperature, so a flux crystal differs from a melt
+    one.
+  - **Atmosphere**: **Reducing**, **Neutral**, **Oxidizing** or **Strongly
+    Oxidizing**. A treatment of the kind below replaces the growth conditions
+    with its own.
+  - **Charge States**: **From the Dopants** (the Fermi level follows from the
+    dopants, the native defects of the crystal and the atmosphere) or **Fixed
+    Fermi Level**, which shows a slider from 0 eV to the host's band gap in
+    steps of 0.01 eV. A readout says "Fermi level 3.12 eV (the dopants alone:
+    3.80 eV)". When a fixed level lies away from the one the dopants give, a
+    second line says how much of which co-dopant reaches it ("Add Mg 45.2 ppm
+    to reach it", in the element's own unit).
+  - **The Fermi energy chart**: an energy axis from the valence band at the
+    bottom to the conduction band at the top, one column per element in the
+    recipe with its charge-state levels as short ticks named by the two
+    species ("Ni3+/Ni2+"), a line across every column at the Fermi level, and
+    under each column the main charge state and its share ("Ni3+ 92 %").
+    Levels that are only estimates are dashed.
+  - **The crystal check**: "Crystal: Passes", "At Risk" or "Fails", with the
+    reasons as a short list (a limit that is passed, such as a dopant above its
+    solubility, or a native vacancy count that is too high). Hover a reason to
+    see where its limit comes from. The check judges whether the crystal would
+    grow cleanly; it never blocks an edit.
+  The co-dopants Mg, Be, Si and Ge appear in **+ Add** as "(co-dopant)" after
+  the dopants. The shares of the *Strength + Fractions* view are then shares of
+  the dopant atoms (ppma of all atoms), with a **Total** slider under the view
+  toggle: the shares stay and the total amount moves.
 - **Elements.** Each recipe row has a log-scale amount slider bounded by the
-  host's maximum for that item, the amount with its unit (ppm, wt% oxide,
+  host's maximum for that item, the amount with its unit (ppm, ppma, wt% oxide,
   mole fraction), a **Lock** toggle (the solver keeps locked amounts), a
-  remove button, an "estimated data" note when the data behind the item are an
-  estimate, and a **Sources** popover (confidence, source citations, skipped
-  bands). **+ Add** lists only the items the data offer for the host; ones
+  remove button, a tier note under the label, and a **Sources** popover
+  (confidence, source citations, skipped bands). The tier note reads
+  **Measured** (measured spectra), **Estimated** (derived from a model or
+  transferred from another host; treat the strength as approximate) or **From a
+  grower's description**; older data keep their "estimated data" note.
+  **+ Add** lists only the items the data offer for the host; ones
   that cannot be added right now (no room in a garnet's end-member budget, a
-  required or excluding chromophore, a centre that only a treatment creates)
-  are greyed with the reason. Garnet and olivine items are mole fractions that
+  required or excluding chromophore, a center that only a treatment creates)
+  are grayed with the reason. Garnet and olivine items are mole fractions that
   add up to at most 100 % with a colorless remainder.
 - **Two views.** *Strength + Fractions* shows each item's share and one
   **Strength** slider (a multiplier on every item's absorption, so the hue
   does not change); *Absolute Amounts* shows the amounts themselves.
 - **Treatments.** Only the treatments the data define for the host, and only
-  when their required elements are present.
-- **Equivalent path.** The reference light path in millimetres. It defaults to
+  when their required elements are present. With growth chemistry every
+  treatment that sets growth conditions is offered (the reducing and oxidizing
+  anneals and the beryllium diffusion), whatever the elements, and a treatment
+  re-settles the charge states instead of applying fixed effects. Its hint says
+  how ("Re-sets the charge states at 1750 °C in O2.").
+- **Equivalent path.** The reference light path in millimeters. It defaults to
   1.5 x the open design's girdle diameter (a rough proxy for the table-to-culet
   path plus return) and to 5 mm when no design with a size is open.
 - **Swatches.** The computed body color under D65 daylight and under 3200 K
@@ -280,7 +323,7 @@ from the selected material (nothing carries over from a previous open).
 **What is saved, and older versions.** The material stores both colors and the
 recipe together with its *resolved bands* and the color-data version. Rendering
 always uses the stored resolved bands: if a later release recalibrates the
-color data, the material keeps its color, the Live Render toolbar shows a
+color data, the material keeps its color, the picture shows a
 "Color Data Updated" badge for it, and the editor offers **Update to Current Data**
 (undoable, never automatic). The top-level color written next to a recipe is the
 nearest legacy color, so an older version of Pleochroma Cut that does not know
@@ -291,11 +334,11 @@ the edited color. A physics material also takes a 7 mm default stone width when
 the design has no size, so its color depth is not rendered at model scale.
 
 **Per-design body color.** The design settings' *color* override replaces the
-whole absorption, i.e. the physical color, so it is greyed out for a physics
+whole absorption, i.e. the physical color, so it is grayed out for a physics
 material ("replaces the physical color"); if an override was already set when
 the material was selected, a warning says it still wins until set back to
 "Material Default". In a build without the `physical-color` feature the same
-notes avoid the word "physical": the combo is greyed out with "This material
+notes avoid the word "physical": the combo is grayed out with "This material
 defines its own color.", and an already-set override is reported as replacing
 "this material's own color".
 
@@ -307,11 +350,11 @@ the stone is rendered as a 7 mm one. Setting the **Stone Width (mm)** in the Sto
 scales the color physically from there: a bigger stone is darker and
 more saturated (a 10.87 mm green cubic zirconia stays green, only deeper), a
 smaller one paler. Colors made with the L*C*h editor, the library band rows
-and Physics recipes are per millimetre and follow the stone width the same way,
+and Physics recipes are per millimeter and follow the stone width the same way,
 with 7 mm assumed when none is set. There is only this one width: it is saved in the
 design, it is undoable.
 
-**Where a custom material lives.** Saving writes it to your catalogue's own
+**Where a custom material lives.** Saving writes it to your catalog's own
 database -- this is the copy every material picker across the app actually
 reads from, and it is what makes the material available the next time you
 open the app or select a different design. Separately, if a design's own
@@ -321,7 +364,7 @@ also writes a small snapshot of that material's numbers
 if set, crystal system, optical character, and the Sellmeier or Cauchy
 coefficients if you typed them) into the design's own `.psdd` file. This snapshot exists purely so the design
 still opens with its real optics if it is ever loaded on a machine whose
-catalogue database has no row for that material name -- without it, a design
+catalog database has no row for that material name -- without it, a design
 would silently reload as plain Diamond. You never edit this snapshot directly;
 it is written and read automatically alongside Save and Open
 (Chapter 11).
@@ -331,7 +374,7 @@ it is written and read automatically alongside Save and Open
 The Material Editor has a **Color Variants** section that shows and manages the
 named colors of a material (Chapter 6, "Color Variants and Pleochroism"). Its
 **Material** box lists your custom materials, then the built-in materials, and
-starts on the material of the open Live Render. Below it each variant is a row
+starts on the material of the picture. Below it each variant is a row
 with a swatch, its name and a detail line: the first source line for a built-in
 variant, "The material's own color" for the first row, or "Saved by you". An
 **Estimated** tag marks a built-in variant whose spectrum is not a measured one of
@@ -543,8 +586,8 @@ of colors a zone can have is fixed by its material. The tiles show it:
 Looking along the crystal axis shows only the Along color; looking across it shows a
 blend of both. The colors follow the *stone's* Crystal Axis: the design's own setting
 from the Stone tab if it has one, else the material's default from the Material
-Editor's Crystal Axis row, else the table normal (Chapter 25). Live Render, exports,
-remote renders and catalogue thumbnails all use it. This is not the same as the pattern
+Editor's Crystal Axis row, else the table normal (Chapter 25). The traced views, exports,
+remote renders and catalog thumbnails all use it. This is not the same as the pattern
 axis above. A new zone starts in the material's own form. A material that is not
 birefringent (a crystal system other than Cubic and a birefringence other than 0 are
 needed for more than one color) has one tile only; set a birefringence and a crystal
@@ -681,17 +724,17 @@ box is disabled with the note "Edit this color in the pattern editor."
 
 | Where | What you see |
 | --- | --- |
-| Live Render with the Path-Traced engine, and Path-Traced or Solid + Path-Traced in the Render panel | The pattern. |
+| The Path-Traced and Solid + Path-Traced views | The pattern. |
 | Local render jobs (Chapter 23) | The pattern. |
 | A remote worker that has the zoning capability (Chapter 10) | The pattern. |
-| The Ray-Traced view and the Ray-Traced option of Live Render | The **base color** only. Ray-Traced has no zones, and its note says so. |
-| The Solid view | Flat grey, as always. |
-| Catalogue thumbnails | The pattern. Editing the pattern refreshes the thumbnails of the designs on that material; designs on other materials keep theirs. |
-| Material chip in the toolbar | A strip of the zone colors. |
+| The Ray-Traced and Solid + Ray-Traced views | The **base color** only. Ray-Traced has no zones, and its note says so. |
+| The Solid view | Flat gray, as always. |
+| Catalog thumbnails | The pattern. Editing the pattern refreshes the thumbnails of the designs on that material; designs on other materials keep theirs. |
+| Material chip in the side panel | A strip of the zone colors. |
 | Tilt curves and the optimizer | They score light, not color; tilt curves score the base color. |
 
 A patterned material follows the rule zoned materials always had: the design's color
-override and the Live Render view color are off for it, and the pattern editor is the
+override and the preview color are off for it, and the pattern editor is the
 one place its colors change.
 
 

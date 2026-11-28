@@ -207,7 +207,7 @@ fn a_scaled_model_scales_every_length_and_its_volume_by_the_cube() {
             },
         ],
     );
-    let scaled = model.scaled(1.5);
+    let scaled = model.try_scaled(1.5).expect("scales");
     assert_eq!(scaled.base, base(15.0, 12.0, 9.0));
     assert_eq!(
         scaled.cuts,

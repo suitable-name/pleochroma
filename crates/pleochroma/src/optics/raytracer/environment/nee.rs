@@ -5,6 +5,7 @@ use super::{
     sun::{SUN_SOLID_ANGLE, sun_cone_direction, sun_nee_pdf, sun_radiance_factor},
 };
 use glam::Vec3;
+use std::cell::Cell;
 
 /// One next-event-estimation draw toward the environment: the sampled
 /// direction, its solid-angle-measure pdf under [`EnvironmentMap::sample`]'s own
@@ -93,7 +94,7 @@ pub(in super::super) fn sample_environment_for_nee(
             light_pitch,
             ..
         } if preset.model() == LightingModel::DaylightSun => {
-            let key_dir = key_dir_only(light_yaw, light_pitch);
+            let key_dir = key_dir_cached(light_yaw, light_pitch);
             Some(EnvNeeSample {
                 dir: sun_cone_direction(key_dir, u0, u1),
                 pdf: 1.0 / SUN_SOLID_ANGLE,
@@ -135,6 +136,27 @@ fn key_dir_only(light_yaw: f32, light_pitch: f32) -> Vec3 {
     Vec3::new(cos_pitch * sin_yaw, sin_pitch, cos_pitch * cos_yaw).normalize()
 }
 
+thread_local! {
+    /// The last light pose this thread asked [`key_dir_cached`] for, as `[yaw, pitch]` bits, and
+    /// its key direction.
+    static LAST_KEY_DIR: Cell<Option<([u32; 2], Vec3)>> = const { Cell::new(None) };
+}
+
+/// [`key_dir_only`], remembered per thread for the pose of the last call: every NEE draw and
+/// every pdf query of a frame asks for the same pose, so the four trig calls run once, and the
+/// result is the same bits.
+fn key_dir_cached(light_yaw: f32, light_pitch: f32) -> Vec3 {
+    let pose = [light_yaw.to_bits(), light_pitch.to_bits()];
+    LAST_KEY_DIR.with(|last| match last.get() {
+        Some((cached, key_dir)) if cached == pose => key_dir,
+        _ => {
+            let key_dir = key_dir_only(light_yaw, light_pitch);
+            last.set(Some((pose, key_dir)));
+            key_dir
+        }
+    })
+}
+
 /// Test hook: [`key_dir_only`] for the bit-identity test against `StudioRig`.
 #[cfg(test)]
 pub(super) fn key_dir_only_for_test(light_yaw: f32, light_pitch: f32) -> Vec3 {
@@ -157,7 +179,7 @@ pub(in super::super) fn environment_nee_pdf(environment: EnvironmentSource<'_>, 
             light_pitch,
             ..
         } if preset.model() == LightingModel::DaylightSun => {
-            sun_nee_pdf(key_dir_only(light_yaw, light_pitch), dir)
+            sun_nee_pdf(key_dir_cached(light_yaw, light_pitch), dir)
         }
         EnvironmentSource::Studio { .. } => 0.0,
         EnvironmentSource::HdrMap { map, rotation, .. } => map.pdf_rotated(dir, rotation),

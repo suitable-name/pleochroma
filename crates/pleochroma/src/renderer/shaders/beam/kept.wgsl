@@ -152,7 +152,7 @@ fn beam_kept_test(pixel: vec2<u32>, image_point: vec2<f32>, sig: vec2<u32>, lamb
         return false;
     }
     let first = kept_pixel_offsets[cell];
-    let last = kept_pixel_offsets[cell + 1u];
+    let last = min(kept_pixel_offsets[cell + 1u], arrayLength(&kept_indices));
     let node = kept_node_of(lambda, kept_params.n_lambda);
     for (var k: u32 = first; k < last; k = k + 1u) {
         let r = kept_indices[k];

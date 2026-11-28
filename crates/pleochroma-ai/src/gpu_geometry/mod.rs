@@ -5,10 +5,12 @@
 //! authoring (including angular relations) uses the exact production plane path;
 //! named meets and dimensional targets keep the exact authored CPU solve before
 //! CUDA incidence evaluation. Concave tiers use the counted CPU fallback.
-use std::collections::BTreeMap;
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 mod certificate;
@@ -28,11 +30,10 @@ mod request_cache;
 mod tests;
 pub(crate) use certificate::same_state as same_design_state;
 pub(crate) use projection::Projection;
-pub use projection_diagnostics::ProjectionFallbackDiagnostics;
-pub use projection_diagnostics::ProjectionGateDiagnostics;
-pub(crate) use projection_diagnostics::ProjectionMissReason;
-pub(crate) use projection_diagnostics::cacheable_violation;
-pub(crate) use projection_diagnostics::{GatePhase, diagnostic_reason};
+pub(crate) use projection_diagnostics::{
+    GatePhase, ProjectionMissReason, cacheable_violation, diagnostic_reason,
+};
+pub use projection_diagnostics::{ProjectionFallbackDiagnostics, ProjectionGateDiagnostics};
 pub(crate) use request_cache::RequestCache;
 
 /// Per-run geometry counters. CPU validation is required even for CUDA projections.

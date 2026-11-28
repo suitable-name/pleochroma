@@ -1,6 +1,6 @@
 //! Per-chunk GPU dispatch of the frame renderer.
 //!
-//! It holds [`encode_and_dispatch`] (the blocking self-test path shared with
+//! It holds `encode_and_dispatch` (the blocking self-test path shared with
 //! `estimator_check::dispatch_transport`), [`GpuFrameRenderer::dispatch_chunk`]'s pipelined
 //! production dispatch through either kernel shape (the megakernel, or the wavefront for
 //! [`super::GpuPipelineKind::Wavefront`]), and the pure chunk-sizing arithmetic
@@ -19,14 +19,15 @@ use crate::{
     },
 };
 
+#[cfg(any(test, feature = "gpu-self-test"))]
+use super::bind_groups::{TransportDispatchArgs, build_bind_group};
 use super::{
     ChunkFrameState, ChunkSlotResources, FIRST_DISPATCH_MAX_TUPLES, FLOATS_PER_TUPLE,
     GpuPipelineKind, MAX_WORKGROUPS_PER_DIMENSION, MIN_CHUNK_BYTES, PendingChunk, TARGET_CHUNK_MS,
     WORKGROUP_SIZE,
     bind_groups::{
-        TransportDispatchArgs, WavefrontPipelines, WavefrontRoundBindGroups, build_bind_group,
-        build_chunk_bind_group, build_wavefront_round_bind_groups, exclusive_prefix_sum,
-        wavefront_generate_bindings,
+        WavefrontPipelines, WavefrontRoundBindGroups, build_chunk_bind_group,
+        build_wavefront_round_bind_groups, exclusive_prefix_sum, wavefront_generate_bindings,
     },
     readback::copy_to_existing_staging,
     renderer::GpuFrameRenderer,
@@ -56,7 +57,9 @@ pub(super) fn workgroups_for(count: usize) -> u32 {
 /// The blocking megakernel dispatch used by `estimator_check::dispatch_transport` and the
 /// other self-tests in `renderer::gpu`, so their equivalence checks run the exact binding code
 /// the renderer ships. [`GpuFrameRenderer::dispatch_chunk`]'s pipelined path uses
-/// [`build_chunk_bind_group`] instead.
+/// [`build_chunk_bind_group`] instead. Present in the unit tests and with the `gpu-self-test`
+/// feature.
+#[cfg(any(test, feature = "gpu-self-test"))]
 pub fn encode_and_dispatch(args: &TransportDispatchArgs<'_>, total_tuples: usize) {
     assert!(
         total_tuples <= args.outputs.capacity,
@@ -64,7 +67,7 @@ pub fn encode_and_dispatch(args: &TransportDispatchArgs<'_>, total_tuples: usize
         args.outputs.capacity
     );
     let bind_group = build_bind_group(args);
-    let workgroups = count_u32(total_tuples).div_ceil(64);
+    let workgroups = workgroups_for(total_tuples);
     compute::dispatch_and_wait_for(
         &args.ctx.device,
         &args.ctx.queue,
@@ -142,6 +145,9 @@ impl GpuFrameRenderer {
         chunk_index: usize,
     ) -> Result<PendingChunk, super::GpuFrameError> {
         self.check_device_error()?;
+        #[cfg(any(test, feature = "gpu-self-test"))]
+        self.chunks_dispatched
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         timing::reset_chunk();
         let mut total_mark = timing::Mark::now();
         let tuples = pixels_this_chunk * state.spp as usize;
@@ -263,7 +269,7 @@ impl GpuFrameRenderer {
                 state.packed_len,
                 outputs,
                 tuples,
-            ),
+            )?,
         }
         self.check_device_error()
     }
@@ -283,6 +289,11 @@ impl GpuFrameRenderer {
     /// stall. An order-preserving compaction was kept anyway (see `wavefront_compact_scan` in
     /// `wavefront_transport.wgsl`). This stall, and the lack of overlap with `dispatch_chunk`'s
     /// pipeline, are why the wavefront stays opt-in.
+    ///
+    /// # Errors
+    ///
+    /// [`super::GpuFrameError::DeviceLost`] when a round's wait or readback fails or times out;
+    /// [`super::GpuFrameError::Declined`] when the device rejected a submission.
     fn dispatch_chunk_wavefront(
         &self,
         state: &ChunkFrameState<'_>,
@@ -291,7 +302,7 @@ impl GpuFrameRenderer {
         planes_len: usize,
         outputs: &TransportOutputs,
         tuples: usize,
-    ) {
+    ) -> Result<(), super::GpuFrameError> {
         let pipelines = self
             .wavefront_pipelines
             .get(&state.pipeline_class)
@@ -350,7 +361,7 @@ impl GpuFrameRenderer {
             &rays,
             &wf_params_buf,
             &bind_groups,
-        );
+        )?;
 
         // 5. wavefront_finalize_survivors -- see `wavefront_transport.wgsl`'s header
         // comment, kernel sequence step 5. Only reached when the bounce budget ran out
@@ -376,12 +387,49 @@ impl GpuFrameRenderer {
                 (finalize_workgroups, 1, 1),
             );
         }
+        self.check_device_error()
+    }
+
+    /// Submits one kernel of a bounce round and waits, bounded by
+    /// [`compute::GPU_WAIT_TIMEOUT`], until it has finished.
+    ///
+    /// # Errors
+    ///
+    /// [`super::GpuFrameError::DeviceLost`] when the wait fails or times out;
+    /// [`super::GpuFrameError::Declined`] when the device rejected the submission.
+    fn dispatch_round_and_wait(
+        &self,
+        pipeline: &wgpu::ComputePipeline,
+        bind_group: &wgpu::BindGroup,
+        workgroups: u32,
+    ) -> Result<(), super::GpuFrameError> {
+        let index = compute::dispatch(
+            &self.ctx.device,
+            &self.ctx.queue,
+            pipeline,
+            bind_group,
+            (workgroups, 1, 1),
+        );
+        self.ctx
+            .device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(index),
+                timeout: Some(compute::GPU_WAIT_TIMEOUT),
+            })
+            .map_err(|e| {
+                super::GpuFrameError::DeviceLost(self.ctx.failure_with_symptom(&e.to_string()))
+            })?;
+        self.check_device_error()
     }
 
     /// Runs the bounce and compaction loop (steps 2-4 of `wavefront_transport.wgsl`'s kernel
     /// sequence) until no ray is alive or `max_bounces` rounds have run. Returns the final
     /// `(active_count, bounce)` for step 5 in [`Self::dispatch_chunk_wavefront`]. Split out to
     /// keep that function under clippy's function-length limit.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::dispatch_chunk_wavefront`]; every round checks the device failure flag.
     fn run_wavefront_bounce_rounds(
         &self,
         pipelines: &WavefrontPipelines,
@@ -390,7 +438,7 @@ impl GpuFrameRenderer {
         rays: &WavefrontRayBuffers,
         wf_params_buf: &wgpu::Buffer,
         bind_groups: &WavefrontRoundBindGroups,
-    ) -> (u32, u32) {
+    ) -> Result<(u32, u32), super::GpuFrameError> {
         let device = &self.ctx.device;
         let queue = &self.ctx.queue;
         let mut active_count = chunk_rays;
@@ -412,41 +460,40 @@ impl GpuFrameRenderer {
                 }),
             );
 
-            compute::dispatch_and_wait(
-                device,
-                queue,
-                &pipelines.bounce,
-                &bind_groups.bounce,
-                (workgroup_count, 1, 1),
-            );
-            compute::dispatch_and_wait(
-                device,
-                queue,
+            self.dispatch_round_and_wait(&pipelines.bounce, &bind_groups.bounce, workgroup_count)?;
+            self.dispatch_round_and_wait(
                 &pipelines.compact_scan,
                 &bind_groups.compact_scan,
-                (workgroup_count, 1, 1),
-            );
+                workgroup_count,
+            )?;
 
             // Deterministic CPU-side exclusive prefix sum over this round's per-workgroup
             // alive counts -- see `wavefront_compact_scan`'s own doc comment
             // (`wavefront_transport.wgsl`) for why this stays a synchronous host
             // round-trip rather than a GPU-side atomic counter.
-            let block_counts: Vec<u32> = compute::readback(
+            let (staging, copy_index) = compute::copy_to_staging::<u32>(
                 device,
                 queue,
                 &rays.block_alive_count,
                 workgroup_count as usize,
+                "wavefront block counts staging",
             );
+            let counts_rx = compute::begin_map_read(&staging);
+            let block_counts = compute::finish_map_read::<u32>(
+                device, &staging, copy_index, &counts_rx,
+            )
+            .map_err(|e| {
+                super::GpuFrameError::DeviceLost(self.ctx.failure_with_symptom(&e.to_string()))
+            })?;
+            self.check_device_error()?;
             let (block_offsets, new_active_count) = exclusive_prefix_sum(&block_counts);
             queue.write_buffer(&rays.block_offset, 0, bytemuck::cast_slice(&block_offsets));
 
-            compute::dispatch_and_wait(
-                device,
-                queue,
+            self.dispatch_round_and_wait(
                 &pipelines.compact_scatter,
                 &bind_groups.compact_scatter,
-                (workgroup_count, 1, 1),
-            );
+                workgroup_count,
+            )?;
 
             // `active_ray_indices_next` becomes the next round's `active_ray_indices` --
             // a plain buffer-to-buffer copy rather than swapping which buffer each bind
@@ -479,7 +526,7 @@ impl GpuFrameRenderer {
                  alive_after_round={alive_after_round:?}"
             );
         }
-        (active_count, bounce)
+        Ok((active_count, bounce))
     }
 
     /// Picks how many pixels the NEXT chunk covers.

@@ -13,7 +13,7 @@
 //! platform (`Platform::update_back_target`). On Android 13 and later the activity owns
 //! the dispatcher callback and answers with `nativeBackCommitted` / `nativeBackProgress`
 //! (`platform_android/back.rs`, `crate::navigation::back`); the pinned Slint backend
-//! (`vendor/slint-android-activity-1.18.1/PATCH.md`) leaves Back to the app. Older
+//! (`vendor/slint-android-activity-1.19.0/PATCH.md`) leaves Back to the app. Older
 //! versions keep the legacy key route: `ui/app.slint` handles `Key.Back` (and Escape) in
 //! a root `FocusScope`, and a key nothing consumed is rejected so the activity's default
 //! Back action runs. At the root Back is left to Android.

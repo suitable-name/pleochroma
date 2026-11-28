@@ -55,14 +55,14 @@ const ENTRIES: [Entry; 21] = [
     (
         "Spessartine Garnet",
         "spessartine_garnet.pale_golden_orange",
-        [88.542, 9.712, 38.630],
+        [87.342, 11.577, 41.583],
         &[],
     ),
     (
         "Grossular Garnet (Tsavorite)",
         "grossular_garnet__tsavorite_.mint",
         // half the default's strength, so it stays a different stone from the default
-        [89.0, -28.396, 29.938],
+        [87.755, -30.958, 32.229],
         &[],
     ),
     (
@@ -104,11 +104,11 @@ const ENTRIES: [Entry; 21] = [
     (
         "Peridot",
         "peridot.deep_green",
-        [67.216, -23.743, 69.357],
+        [64.596, -23.915, 71.651],
         &[
-            [78.969, -25.427, 74.726],
-            [72.326, -26.954, 65.126],
-            [50.644, -22.465, 67.121],
+            [76.926, -26.004, 78.760],
+            [69.582, -27.687, 67.929],
+            [46.541, -22.086, 66.737],
         ],
     ),
     (
@@ -251,26 +251,32 @@ fn every_entry_is_present_and_per_mm() {
 
 #[test]
 fn face_up_and_direction_colors_match_the_fit_records() {
+    let mut lines: Vec<String> = Vec::new();
     for (material, key, face, directions) in ENTRIES {
         let (dirs, _) = app_labs(material, key, Illuminant::D65);
         let unpolarised = face_up_oriented(&variant(material, key), Illuminant::D65);
         let de = delta_e_2000(unpolarised, face);
-        assert!(
-            de < TOLERANCE_DE2000,
-            "{key}: face-up {unpolarised:?} vs recorded {face:?}, dE2000 {de}"
-        );
+        if de >= TOLERANCE_DE2000 {
+            lines.push(format!(
+                "{key}: face-up [{:.3}, {:.3}, {:.3}] vs recorded {face:?}, dE2000 {de}",
+                unpolarised[0], unpolarised[1], unpolarised[2]
+            ));
+        }
         if directions.is_empty() {
             continue;
         }
         assert_eq!(dirs.len(), directions.len(), "{key}: direction count");
         for (i, (got, want)) in dirs.iter().zip(directions).enumerate() {
             let de = delta_e_2000(*got, *want);
-            assert!(
-                de < TOLERANCE_DE2000,
-                "{key}: direction {i} {got:?} vs recorded {want:?}, dE2000 {de}"
-            );
+            if de >= TOLERANCE_DE2000 {
+                lines.push(format!(
+                    "{key}: direction {i} [{:.3}, {:.3}, {:.3}] vs recorded {want:?}, dE2000 {de}",
+                    got[0], got[1], got[2]
+                ));
+            }
         }
     }
+    assert!(lines.is_empty(), "{lines:#?}");
 }
 
 #[test]

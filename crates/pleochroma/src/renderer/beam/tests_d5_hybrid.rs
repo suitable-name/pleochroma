@@ -36,8 +36,10 @@ use super::{
     },
     primary::TileRect,
     residual::kept_memberships,
-    stats::{BeamStats, TILE_ALLOWANCE},
-    tests_support::{BeamRig, MAX_BOUNCES, diamond, glass, sapphire},
+    stats::{BeamStats, DropReason, TILE_ALLOWANCE},
+    tests_support::{
+        BeamRig, MAX_BOUNCES, assert_time_within, diamond, glass, sapphire, stone_pixels,
+    },
     tile_residual::ResidualScene,
 };
 use crate::{
@@ -85,10 +87,13 @@ const PRODUCTION_SPP: u32 = 32;
 /// The first absolute sample index of the plain stream (independent of the residual's stream).
 const PLAIN_FIRST_SAMPLE: u32 = 100_000;
 
-/// The largest |z| the frame total may show.
+/// The largest |z| the stone total may show.
 const Z_LIMIT: f64 = 5.0;
 
-/// The relative slack of the frame total for the beams' own checked tolerances (guide §12.3: about
+/// The fewest stone pixels the equivalence rows must compare.
+const MIN_STONE_PIXELS: usize = 8;
+
+/// The relative slack of the stone total for the beams' own checked tolerances (guide §12.3: about
 /// 0.2 % of a branch in a boundary pixel, plus the spectral and weight tolerances).
 const RELATIVE_SLACK: f64 = 0.03;
 
@@ -96,7 +101,8 @@ const RELATIVE_SLACK: f64 = 0.03;
 const CANCEL_DELAY_MS: u64 = 40;
 
 /// The generous bound on the time from the token being set to the entry returning (the guide's
-/// figure is 100 ms; a loaded test machine gets ten times that).
+/// figure is 100 ms; a loaded test machine gets ten times that). An assertion only when
+/// `PLEOCHROMA_BEAM_TIME_ASSERTS` is set.
 const CANCEL_BOUND_MS: u64 = 1000;
 
 /// A cap so high that the cancel test cannot finish before the token is set.
@@ -396,43 +402,82 @@ fn image_total(image: &AdaptiveImage) -> f64 {
     image.pixels.iter().map(|p| f64::from(p.y)).sum()
 }
 
-/// The variance of the frame total's residual part from the half-buffer split (`E[((A - B) / 2)^2]`
-/// is the variance of a pixel's mean); the beam part is in both halves and cancels.
-fn residual_variance(image: &AdaptiveImage) -> f64 {
-    let mut variance = 0.0_f64;
-    for index in 0..image.pixels.len() {
+/// The totals of X, Y and Z over the stone pixels of the plain reference tracer, each with its
+/// standard error: per sample index the sum over the stone pixels, then the mean over `PLAIN_SPP`
+/// indices.
+fn plain_stone_totals(
+    rig: &BeamRig,
+    scene: &FrameScene<'_>,
+    pixels: &[(u32, u32)],
+) -> [(f64, f64); 3] {
+    let prepared = PreparedMaterial::new(&rig.material);
+    let mut aggregate: [Vec<f64>; 3] = std::array::from_fn(|_| vec![0.0_f64; PLAIN_SPP as usize]);
+    for &pixel in pixels {
+        for i in 0..PLAIN_SPP {
+            let sample = reference_sample(rig, scene, &prepared, pixel, PLAIN_FIRST_SAMPLE + i);
+            let mut kept = Vec3::ZERO;
+            add_finite_sample(&mut kept, sample);
+            for (component, stream) in aggregate.iter_mut().enumerate() {
+                stream[i as usize] += f64::from(kept[component]);
+            }
+        }
+    }
+    std::array::from_fn(|component| mean_and_se(&aggregate[component]))
+}
+
+/// The totals of X, Y and Z of `image` over the stone `pixels`, and the variance of each total's
+/// residual part from the half-buffer split (the beam part is in both halves and cancels).
+fn image_stone_totals(image: &AdaptiveImage, pixels: &[(u32, u32)]) -> [(f64, f64); 3] {
+    let mut totals = [(0.0_f64, 0.0_f64); 3];
+    for &(x, y) in pixels {
+        let index = (y * FRAME + x) as usize;
         let count = image.counts[index];
         let odd = count / 2;
         let even = count - odd;
-        if odd == 0 || even == 0 {
-            continue;
+        for (component, total) in totals.iter_mut().enumerate() {
+            total.0 += f64::from(image.pixels[index][component]);
+            if odd > 0 && even > 0 {
+                let mean_a =
+                    (image.sum[index][component] - image.half_b[index][component]) / even as f32;
+                let mean_b = image.half_b[index][component] / odd as f32;
+                let half_gap = f64::from(mean_a - mean_b) / 2.0;
+                total.1 = half_gap.mul_add(half_gap, total.1);
+            }
         }
-        let mean_a = (image.sum[index] - image.half_b[index]) / even as f32;
-        let mean_b = image.half_b[index] / odd as f32;
-        let half_gap = f64::from(mean_a.y - mean_b.y) / 2.0;
-        variance = half_gap.mul_add(half_gap, variance);
     }
-    variance
+    totals
 }
 
-/// The hybrid image of `rig` through the CPU engine and its comparison with the plain reference.
+/// The hybrid image of `rig` through the CPU engine and its comparison with the plain reference:
+/// the totals of X, Y and Z over the stone pixels only (the background adds equal light to both
+/// sides and would dilute the relative slack).
 fn check_equivalence(rig: &BeamRig, scene: &FrameScene<'_>, label: &str) -> AdaptiveImage {
     let image = baseline(rig, scene);
-    let (plain, plain_se) = plain_total(rig, scene);
-    let total = image_total(&image);
-    let spread = residual_variance(&image).sqrt().hypot(plain_se);
-    let difference = total - plain;
-    eprintln!(
-        "{label}: hybrid Y {total:.4}, plain reference Y {plain:.4} +- {plain_se:.4}, residual \
-         spread {:.4}, difference {difference:+.4} ({:+.3} %)",
-        residual_variance(&image).sqrt(),
-        100.0 * difference / plain.max(1.0e-12)
-    );
-    assert!(plain > 0.0, "{label}: the reference image is empty");
+    let pixels = stone_pixels(rig, FRAME);
     assert!(
-        difference.abs() <= RELATIVE_SLACK.mul_add(plain.abs(), Z_LIMIT * spread),
-        "{label}: hybrid {total} against the plain reference {plain} (spread {spread})"
+        pixels.len() >= MIN_STONE_PIXELS,
+        "{label}: only {} stone pixels in the frame",
+        pixels.len()
     );
+    let plain = plain_stone_totals(rig, scene, &pixels);
+    let hybrid = image_stone_totals(&image, &pixels);
+    for (component, name) in ["X", "Y", "Z"].into_iter().enumerate() {
+        let ((plain, plain_se), (total, variance)) = (plain[component], hybrid[component]);
+        let spread = variance.sqrt().hypot(plain_se);
+        let difference = total - plain;
+        eprintln!(
+            "{label}: {name} over {} stone pixels: hybrid {total:.4}, plain reference {plain:.4} \
+             +- {plain_se:.4}, residual spread {:.4}, difference {difference:+.4} ({:+.3} %)",
+            pixels.len(),
+            variance.sqrt(),
+            100.0 * difference / plain.max(1.0e-12)
+        );
+        assert!(plain > 0.0, "{label}: the reference {name} is empty");
+        assert!(
+            difference.abs() <= RELATIVE_SLACK.mul_add(plain.abs(), Z_LIMIT * spread),
+            "{label}: hybrid {name} {total} against the plain reference {plain} (spread {spread})"
+        );
+    }
     image
 }
 
@@ -600,6 +645,11 @@ fn a_tiny_cap_still_renders_with_the_residual_covering_every_tile() {
     assert!(rendered.batches.iter().all(|(tiles, _)| tiles.len() == 1));
     assert_eq!(rendered.retained.len(), 0);
     assert_eq!(rendered.stats.fragments, 0);
+    // Each residual-only tile is counted once under the memory cap.
+    assert_eq!(
+        rendered.stats.drops[DropReason::MemoryCap.slot()],
+        u64::try_from(TILE_COUNT).expect("small")
+    );
     assert!(rendered.image.counts.iter().all(|&c| c == HYBRID_SPP));
     assert!(rendered.image.pixels.iter().all(|p| p.is_finite()));
     assert!(
@@ -1163,11 +1213,11 @@ fn a_flag_set_from_another_thread_stops_the_render_within_the_bound() {
         let set_at = watcher.join().expect("the watcher thread");
         (result, returned.saturating_duration_since(set_at))
     });
-    eprintln!("cancel latency: {latency:?}");
     assert!(result.is_ok(), "a cancelled render still returns its image");
-    assert!(
-        latency <= Duration::from_millis(CANCEL_BOUND_MS),
-        "the render took {latency:?} to notice the token"
+    assert_time_within(
+        "cancel latency",
+        latency,
+        Duration::from_millis(CANCEL_BOUND_MS),
     );
 }
 

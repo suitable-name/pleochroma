@@ -258,7 +258,7 @@ export component PatternStage inherits Rectangle {
                     enabled: ColorPatternModel.design_preview_available;
                     hint: ColorPatternModel.design_preview_available
                         ? "The open design with this pattern, rendered with the Path-Traced renderer. It refreshes a moment after each edit."
-                        : "Open a design to see the stone. A library material has no stone to render.";
+                        : "No design is on view to render: a library material, a render job view or a Library design with only an angle table has none. Open or select a design to see the stone.";
                     picked => { ColorPatternModel.view_changed(0); }
                 }
                 PatternSegment {

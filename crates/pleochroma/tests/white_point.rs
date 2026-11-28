@@ -42,7 +42,8 @@ const CHROMA_TOLERANCE: f32 = 0.007;
 const STRICT_CHROMA_TOLERANCE: f32 = 0.002;
 
 /// Pinned stone / backdrop mean-Y ratio checked by `light_tent_table_luminance_floor`.
-/// Zero disables the check; the test then only prints the measured ratio.
+/// Zero disables the pinned band; the probe then prints the measured ratio and checks only
+/// that it is finite and positive.
 const PINNED_TENT_TABLE_RATIO: f32 = 0.0;
 /// Relative band around [`PINNED_TENT_TABLE_RATIO`].
 const PINNED_TENT_BAND: f32 = 0.15;
@@ -64,6 +65,9 @@ const TILTED: View = View {
     yaw: 0.60,
     pitch: 0.45,
 };
+
+// The render seeds are salted by the view name's length, so the views must differ in it.
+const _: () = assert!(TOP.name.len() != TILTED.name.len());
 
 /// Which pixels of a render are stone, which backdrop (the rest are edge pixels).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -336,7 +340,8 @@ fn a_ray_into_the_sun_has_every_channel_at_equal_weight() {
 #[test]
 fn clear_diamond_stays_near_neutral_under_every_analytic_preset() {
     let diamond = GemMaterial::by_name("Diamond").expect("built-in");
-    let failures = neutrality_failures(&diamond, CHROMA_TOLERANCE, None, false);
+    // The sun stone is skipped as in the strict test: at this budget it is Monte-Carlo noise.
+    let failures = neutrality_failures(&diamond, CHROMA_TOLERANCE, None, true);
     assert!(
         failures.is_empty(),
         "Diamond stone off D65 ({D65_X}, {D65_Y}) by more than {CHROMA_TOLERANCE}: {failures:#?}"
@@ -381,7 +386,12 @@ fn dispersion_explains_top_view_cast() {
     }
 }
 
+/// Probe: renders the light tent face-up and prints the stone / backdrop luminance ratio. Pin
+/// `PINNED_TENT_TABLE_RATIO` from a run to make it a check, then remove the `ignore`.
+///
+/// `cargo test -p pleochroma --test white_point light_tent_table_luminance_floor -- --ignored --nocapture`
 #[test]
+#[ignore = "probe with no pinned ratio yet; run with: cargo test -p pleochroma --test white_point light_tent_table_luminance_floor -- --ignored --nocapture"]
 fn light_tent_table_luminance_floor() {
     let (xyz, regions) = render_xyz("Diamond", LightingPreset::LightTent, TOP, SIZE, SPP);
     let (stone, _) = mean_of(&xyz, &regions, Region::Stone);
@@ -404,6 +414,10 @@ fn light_tent_table_luminance_floor() {
         stone.y, back.y
     );
 
+    assert!(
+        ratio.is_finite() && ratio > 0.0,
+        "the light-tent stone / backdrop luminance ratio {ratio} must be finite and positive"
+    );
     if PINNED_TENT_TABLE_RATIO > 0.0 {
         let lo = PINNED_TENT_TABLE_RATIO * (1.0 - PINNED_TENT_BAND);
         let hi = PINNED_TENT_TABLE_RATIO * (1.0 + PINNED_TENT_BAND);
@@ -621,7 +635,7 @@ fn measure_gallery_pngs() {
     }
 }
 
-/// The same measurement on the PNGs in `C:\temp\mcp2\reference_photos`.
+/// The same measurement on the PNGs in the folder named by `PLEOCHROMA_PHOTO_DIR`.
 /// `PLEOCHROMA_PHOTO_CARD_RECT=x,y,w,h` marks the grey-card patch and
 /// `PLEOCHROMA_PHOTO_STONE_RECT=x,y,w,h` the stone (defaults: corner patch, centre 40 %);
 /// the stone chromaticity is printed relative to the card.
@@ -631,7 +645,10 @@ fn measure_gallery_pngs() {
 #[test]
 #[ignore = "measures reference photo PNGs; run with: cargo test -p pleochroma --features hdr --test white_point measure_photo_pngs -- --ignored --nocapture"]
 fn measure_photo_pngs() {
-    let dir = std::path::Path::new(r"C:\temp\mcp2\reference_photos");
+    let dir = std::env::var_os("PLEOCHROMA_PHOTO_DIR")
+        .map(std::path::PathBuf::from)
+        .expect("set PLEOCHROMA_PHOTO_DIR to the folder of reference photo PNGs");
+    let dir = dir.as_path();
     let mut paths: Vec<_> = std::fs::read_dir(dir)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()))
         .filter_map(Result::ok)

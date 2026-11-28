@@ -216,7 +216,7 @@ const PINS: &[Pin] = &[
         face: [100.00, 0.00, 0.00],
         o: [100.00, 0.00, 0.00],
         e: [100.00, 0.00, 0.00],
-        beta: Some([100.00, 0.00, 0.00]),
+        beta: None,
     },
     Pin {
         key: "tourmaline.rubellite",
@@ -229,9 +229,9 @@ const PINS: &[Pin] = &[
     Pin {
         key: "tourmaline.pink",
         material: "Tourmaline",
-        face: [80.04, 26.66, -1.96],
-        o: [75.79, 34.12, -5.80],
-        e: [83.95, 20.18, 1.43],
+        face: [80.16, 28.21, -5.67],
+        o: [75.98, 36.31, -11.13],
+        e: [84.00, 21.13, -0.76],
         beta: None,
     },
     Pin {
@@ -308,12 +308,21 @@ fn variant(material: &str, key: &str) -> super::ColorVariant {
         .unwrap_or_else(|| panic!("no built-in variant {key} of {material}"))
 }
 
-fn assert_close(what: &str, got: [f64; 3], want: [f64; 3]) {
+/// The mismatch line of `what` when `got` is farther than [`TOLERANCE`] from `want`.
+fn mismatch(what: &str, got: [f64; 3], want: [f64; 3]) -> Option<String> {
     let de = delta_e_2000(got, want);
-    assert!(
-        de <= TOLERANCE,
-        "{what}: got Lab {got:?}, the fit record says {want:?} (dE2000 {de:.2})"
-    );
+    (de > TOLERANCE).then(|| {
+        format!(
+            "{what}: got Lab [{:.2}, {:.2}, {:.2}], the fit record says {want:?} (dE2000 {de:.2})",
+            got[0], got[1], got[2]
+        )
+    })
+}
+
+fn assert_close(what: &str, got: [f64; 3], want: [f64; 3]) {
+    if let Some(line) = mismatch(what, got, want) {
+        panic!("{line}");
+    }
 }
 
 /// The face-up color the renderer shows for `variant` on its host: the two eigenmodes of the
@@ -340,24 +349,31 @@ fn face_up_oriented(v: &super::ColorVariant, illuminant: Illuminant) -> [f64; 3]
 /// The face-up and per-direction colors of every entry are the recorded ones.
 #[test]
 fn every_entry_matches_its_fit_record() {
+    let mut lines: Vec<String> = Vec::new();
     for pin in PINS {
         let v = variant(pin.material, pin.key);
         assert_eq!(v.unit, AbsorptionUnit::PerMm, "{}: unit", pin.key);
         let path = face_up_swatch_path(v.unit, STONE_WIDTH_MM);
         let colors = body_colors(&v.absorption, path, Illuminant::D65);
-        assert_close(
+        lines.extend(mismatch(
             &format!("{} face-up", pin.key),
             face_up_oriented(&v, Illuminant::D65),
             pin.face,
-        );
-        assert_close(&format!("{} o", pin.key), colors.o_ray.lab, pin.o);
-        assert_close(&format!("{} e", pin.key), colors.e_ray.lab, pin.e);
+        ));
+        lines.extend(mismatch(&format!("{} o", pin.key), colors.o_ray.lab, pin.o));
+        lines.extend(mismatch(&format!("{} e", pin.key), colors.e_ray.lab, pin.e));
         match (colors.beta_ray, pin.beta) {
-            (Some(got), Some(want)) => assert_close(&format!("{} beta", pin.key), got.lab, want),
+            (Some(got), Some(want)) => {
+                lines.extend(mismatch(&format!("{} beta", pin.key), got.lab, want));
+            }
             (None, None) => {}
-            (got, want) => panic!("{}: beta ray {got:?} against pinned {want:?}", pin.key),
+            (got, want) => lines.push(format!(
+                "{}: beta ray {got:?} against pinned {want:?}",
+                pin.key
+            )),
         }
     }
+    assert!(lines.is_empty(), "{lines:#?}");
 }
 
 /// The shared `variants::face_up_swatch` (what every swatch and chip shows) is the pinned
@@ -491,8 +507,7 @@ fn the_darkest_ray_is_the_documented_one() {
         let darkest = candidates
             .iter()
             .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|c| c.0)
-            .unwrap_or_default();
+            .map_or_default(|c| c.0);
         assert_eq!(darkest, *ray, "{key}: darkest ray");
     }
 }

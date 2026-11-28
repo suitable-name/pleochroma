@@ -7,17 +7,19 @@
 //! touched (a field is set to the value it holds, a slider is stepped up and back, which fires
 //! the real change callbacks). None of it may panic, open an unexpected file dialog or raise an
 //! error toast. `coverage_export_menu` presses the File menu's four export items with a queued
-//! picker answer and looks for the file each one writes.
+//! picker answer and looks for the file each one writes; `coverage_export_toolbar_menu` presses the
+//! rows of the picture toolbar's Export menu and checks the window, panel or file each one
+//! reaches.
 //!
 //! The engine is [`smoke::run`] with a host limited to the overlay's component: a restore
 //! relaunches the app, rebuilds the base (library, template design, edited design) and reopens the
 //! overlay, so a press that closes it costs one relaunch.
 
 use super::{
-    super::{Piece, dialogs, existing_install, first_run, main_window},
+    super::{Piece, dialogs, existing_install, first_run},
     overlay_states::{
-        Base, OVERLAY_DENY, State, design_dialog_states, design_panel_states, library_states,
-        startup_states, welcome_states,
+        Base, OVERLAY_DENY, State, design_dialog_states, design_panel_states, edit_tab,
+        library_states, press, startup_states, welcome_states,
     },
     state_pieces,
 };
@@ -30,7 +32,8 @@ use crate::support::{
     sweep_options,
 };
 use pleochroma_cut::{
-    BodyColorEditorModel, HelpModel, LibraryModel, RetargetModel, RoughPlanModel, harness_support,
+    BodyColorEditorModel, ExportModel, HelpModel, LibraryModel, RenderJobsModel, RetargetModel,
+    RoughPlanModel, TiltModel, ViewportModel, harness_support,
 };
 use slint::{ComponentHandle, Model};
 use std::{
@@ -69,6 +72,11 @@ pub fn pieces() -> Vec<Piece> {
         "coverage_export_menu",
         existing_install,
         export_menu,
+    ));
+    all.push(Piece::new(
+        "coverage_export_toolbar_menu",
+        existing_install,
+        export_toolbar_menu,
     ));
     // One piece per secondary-window pass.
     let passes: [super::Pass; 6] = [
@@ -203,11 +211,12 @@ pub(super) fn launch_base(
         if base == Base::Edited && !dialogs::nudge_first_tier(&ui) {
             return Err("tier 0 could not be edited".to_owned());
         }
-        // A design that lands in the editor brings up the Edit view (one event-loop turn after
-        // Create). The states are written against the page the app starts on, so the base goes
-        // back to Live Render; a state that wants the Edit view asks for it itself.
+        // A design that lands in the editor shows the Design place on its Tiers tab (one
+        // event-loop turn after Create). The states are written against that page, so the base
+        // settles there whatever the app showed before; a state that wants another tab asks for
+        // it itself.
         pump(100);
-        super::overlay_states::live_tab(app);
+        edit_tab(app);
     }
     Ok(())
 }
@@ -275,6 +284,8 @@ fn launch_library_inner(
     if let Some(row) = list().row_data(0) {
         ui.global::<LibraryModel>().invoke_select_diagram(row.id);
         pump(300);
+        // A selection that rests opens its design for editing: the state settles after it landed.
+        super::setups::wait_click_open(&ui);
     }
     Ok(())
 }
@@ -481,12 +492,13 @@ fn press_typed(app: &HarnessApp, label: &str, kind: &str) -> bool {
 /// queued answer for the file dialog (a path in the profile's scratch folder). Proves the menu
 /// opens and each item reaches its writer; a missing file is a note (the item may write beside
 /// the chosen name).
+///
+/// The picture toolbar's Export menu is `coverage_export_toolbar_menu`, below.
 fn export_menu(ctx: &mut Ctx<'_>) {
     if !dialogs::create_template_design(ctx) {
         return;
     }
-    main_window::select_top_tab_model(ctx.app, 0);
-    main_window::select_render_view(ctx.app, 1);
+    edit_tab(ctx.app);
     let items = [
         ("Export Cutting Sheet (HTML)...", "html"),
         ("Export Cutting Sheet (PDF)...", "pdf"),
@@ -501,7 +513,7 @@ fn export_menu(ctx: &mut Ctx<'_>) {
         ctx.expect(
             opened,
             "export-menu-opens",
-            "the File menu button was not found on the Edit view",
+            "the File menu button was not found on the Tiers tab",
         );
         if !opened {
             break;
@@ -519,6 +531,105 @@ fn export_menu(ctx: &mut Ctx<'_>) {
                 path.display()
             ));
         }
+        harness_support::clear_picker_answers();
+        ctx.check_health(label);
+    }
+}
+
+/// Opens the picture toolbar's Export menu with the Export button; `true` once the menu shows.
+fn open_toolbar_export_menu(app: &HarnessApp) -> bool {
+    let _ = press(app, "Export", Some("ExportButton")) || press(app, "Export", None);
+    app.main_view().has("Export Menu")
+}
+
+/// The picture toolbar's Export menu: the Export button opens it, and each of its four rows
+/// ("Picture...", "Tilt Video...", "Cutting Sheet (PDF)...", "Render Jobs...") reaches what the
+/// Files & Downloads buttons and the File menu reach. The Cutting Sheet row gets a queued answer
+/// for the file dialog like the File menu's items in [`export_menu`]; the others open a window or
+/// a panel, which the piece closes again.
+fn export_toolbar_menu(ctx: &mut Ctx<'_>) {
+    if !dialogs::create_template_design(ctx) {
+        return;
+    }
+    edit_tab(ctx.app);
+    let ui = ctx.app.ui().clone_strong();
+    // The cutting sheet row is enabled only while the editor's own design is on the picture.
+    let owned = wait_until(Duration::from_secs(30), || {
+        ui.global::<ViewportModel>().get_view_owner() == 1
+    });
+    ctx.expect(
+        owned,
+        "export-toolbar-menu-owner",
+        "the template design did not become the picture's owner (ViewportModel.view_owner 1)",
+    );
+    let export = ui.global::<ExportModel>();
+    let tilt = ui.global::<TiltModel>();
+    let jobs = ui.global::<RenderJobsModel>();
+    let rows = [
+        "Picture\u{2026}",
+        "Tilt Video\u{2026}",
+        "Cutting Sheet (PDF)\u{2026}",
+        "Render Jobs\u{2026}",
+    ];
+    for label in rows {
+        let shown = open_toolbar_export_menu(ctx.app);
+        ctx.expect(
+            shown,
+            "export-toolbar-menu-opens",
+            "the Export button opened no Export Menu on the Design place",
+        );
+        if !shown {
+            break;
+        }
+        let path = ctx.scratch_file("harness_toolbar_cutting_sheet.pdf");
+        if label.starts_with("Cutting Sheet") {
+            let _ = std::fs::remove_file(&path);
+            harness_support::queue_picker_path(path.clone());
+        }
+        let pressed = press(ctx.app, label, None);
+        ctx.expect(
+            pressed,
+            "export-toolbar-menu-row",
+            format!("the Export Menu shows no row {label:?}"),
+        );
+        if !pressed {
+            continue;
+        }
+        let reached = match label {
+            "Picture\u{2026}" => {
+                let on = wait_until(Duration::from_secs(5), || export.get_is_open());
+                export.set_is_open(false);
+                on
+            }
+            "Tilt Video\u{2026}" => {
+                let on = wait_until(Duration::from_secs(5), || tilt.get_dialog_open());
+                if tilt.get_dialog_open() {
+                    tilt.invoke_toggle_dialog();
+                }
+                on
+            }
+            "Render Jobs\u{2026}" => {
+                let on = wait_until(Duration::from_secs(5), || jobs.get_panel_open());
+                jobs.set_panel_open(false);
+                on
+            }
+            _ => {
+                // The sheet is written beside the chosen name when the item names its own file.
+                if !wait_until(Duration::from_secs(10), || path.exists()) {
+                    ctx.report.note(format!(
+                        "coverage_export_toolbar_menu: {label} wrote no file at {} (it may name its own file beside it)",
+                        path.display()
+                    ));
+                }
+                true
+            }
+        };
+        ctx.expect(
+            reached,
+            "export-toolbar-menu-effect",
+            format!("the Export Menu row {label:?} did not reach its window or panel"),
+        );
+        pump(100);
         harness_support::clear_picker_answers();
         ctx.check_health(label);
     }
@@ -666,8 +777,12 @@ fn compare_pass(ctx: &mut Ctx<'_>) {
             return;
         }
         let ui = app.ui().clone_strong();
-        ui.global::<pleochroma_cut::EditorModel>()
-            .invoke_load_selected();
+        // The base's click opened the selected design for editing; Load Selected stands in when
+        // the click held back.
+        if !ui.global::<pleochroma_cut::EditorModel>().get_has_design() {
+            ui.global::<pleochroma_cut::EditorModel>()
+                .invoke_load_selected();
+        }
         if !wait_until(Duration::from_secs(10), || {
             ui.global::<pleochroma_cut::EditorModel>().get_has_design()
         }) {

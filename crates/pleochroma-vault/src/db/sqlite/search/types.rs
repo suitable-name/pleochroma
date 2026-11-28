@@ -6,23 +6,18 @@
 /// library panel's sort selector (the tag/collection half is deliberately out of scope
 /// here).
 ///
-/// `#[default]` is [`Self::CatalogueOrder`], the `de.id ASC` order every other search in
-/// this module uses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SortOrder {
-    /// `de.id ASC` -- insertion order, this module's long-standing default.
-    #[default]
-    CatalogueOrder,
-    /// Case-insensitive title, A-Z.
-    Title,
-    /// Most recently created first (`diagram_entries.created_at`).
-    /// A row that predates that column (`NULL`) sorts last -- SQLite already orders
-    /// `NULL` after every non-null value in `DESC`, so no extra `CASE` is needed.
-    Newest,
-    /// Most recently edited first (`diagram_entries.updated_at`).
-    /// Same `NULL`-sorts-last behaviour as [`Self::Newest`].
-    RecentlyEdited,
-}
+/// The one definition of the orders is [`crate::local::search::SortOrder`], which the in-memory
+/// search sorts by too; this module only says how each is written in SQL. `#[default]` is
+/// [`SortOrder::CatalogueOrder`], the `de.id ASC` order every other search in this module uses.
+///
+/// - `CatalogueOrder`: `de.id ASC`, insertion order.
+/// - `Title`: A-Z by `sort_key(title)`, ignoring case (Unicode-aware) and the accents of Latin
+///   letters.
+/// - `Newest`: `diagram_entries.created_at` descending. A row that predates that column
+///   (`NULL`) sorts last -- SQLite already orders `NULL` after every non-null value in `DESC`,
+///   so no extra `CASE` is needed.
+/// - `RecentlyEdited`: `diagram_entries.updated_at` descending, `NULL` last as well.
+pub use crate::local::search::SortOrder;
 
 impl SortOrder {
     /// The `ORDER BY` clause text for this order, appended directly after
@@ -31,7 +26,7 @@ impl SortOrder {
     pub(super) const fn order_by_sql(self) -> &'static str {
         match self {
             Self::CatalogueOrder => " ORDER BY de.id ASC ",
-            Self::Title => " ORDER BY de.title COLLATE NOCASE ASC, de.id ASC ",
+            Self::Title => " ORDER BY sort_key(de.title) ASC, de.id ASC ",
             Self::Newest => " ORDER BY de.created_at DESC, de.id DESC ",
             Self::RecentlyEdited => " ORDER BY de.updated_at DESC, de.id DESC ",
         }
@@ -56,8 +51,19 @@ pub struct DisplayFilters<'a> {
     pub id_filter: Option<&'a [i64]>,
 }
 
+/// Maps a shape or gear choice as a front end holds it to the filter the search takes.
+///
+/// The empty text and the literal `"All"` mean "no filter" in a front end and give `None`; any
+/// other text restricts and gives `Some(text)`. Inside the vault `None` is the only way to say
+/// "no filter", so a shape that is itself named "All" is reachable only through a caller that does
+/// not use this function.
+#[must_use]
+pub fn filter_text(text: &str) -> Option<&str> {
+    (!text.is_empty() && text != "All").then_some(text)
+}
+
 /// Bundles [`crate::db::sqlite::Database::search_diagrams_page_raw_ordered`]'s order,
-/// restriction and paging parameters, to keep that function under clippy's
+/// restriction and size parameters, to keep that function under clippy's
 /// `too_many_arguments` lint.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct DisplayPage<'a> {
@@ -74,7 +80,6 @@ pub(super) struct DisplayPage<'a> {
     /// cloning it into every `DisplayPage` a multi-page performance-filter walk
     /// builds would be pure waste.
     pub(super) id_filter: Option<&'a [i64]>,
-    pub(super) offset: i64,
     pub(super) limit: i64,
 }
 
@@ -84,4 +89,11 @@ pub(super) struct DisplayPage<'a> {
 /// Also the default page size a mirror walking
 /// [`crate::db::sqlite::Database::search_diagrams_page`] is sized around
 /// (`apps/pleochroma-worker`'s `SearchPage` handler uses the same value).
-pub const SEARCH_RESULT_CAP: i64 = 1000;
+///
+/// [`crate::local::search::SEARCH_RESULT_CAP`] as the `i64` SQL's `LIMIT` takes: one value for
+/// both searches.
+#[expect(
+    clippy::cast_possible_wrap,
+    reason = "the cap is 1000, far inside the i64 range, and a const cannot use try_from"
+)]
+pub const SEARCH_RESULT_CAP: i64 = crate::local::search::SEARCH_RESULT_CAP as i64;

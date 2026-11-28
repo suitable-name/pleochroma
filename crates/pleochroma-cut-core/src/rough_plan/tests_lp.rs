@@ -1,44 +1,22 @@
 use super::{
-    lp::{LpScratch, ScaleRow, max_scale, max_scale_with_scratch, solve},
+    lp::{
+        LpFailure, LpScratch, ScaleRow, max_scale, max_scale_dual_with_scratch,
+        max_scale_with_scratch, solve,
+    },
     piece::{ASSIGNMENTS, Norm, stone_scale},
 };
+
+/// [`max_scale_dual_with_scratch`] with a fresh workspace.
+pub(super) fn max_scale_dual(rows: &[ScaleRow]) -> Option<(f64, [f64; 3])> {
+    let mut scratch = LpScratch::new();
+    max_scale_dual_with_scratch(rows, &mut scratch)
+}
 
 #[test]
 fn test_lp_unit_cube_region_unit_cube_stone() {
     // Unit cube [0, 1]^3: six bounding planes
     // Cube stone: centered at origin, width 1.0 (extents [-0.5, 0.5]), support 0.5 along all axes
-    let rows = [
-        ScaleRow {
-            normal: [1.0, 0.0, 0.0],
-            support: 0.5,
-            offset: 1.0,
-        },
-        ScaleRow {
-            normal: [-1.0, 0.0, 0.0],
-            support: 0.5,
-            offset: 0.0,
-        },
-        ScaleRow {
-            normal: [0.0, 1.0, 0.0],
-            support: 0.5,
-            offset: 1.0,
-        },
-        ScaleRow {
-            normal: [0.0, -1.0, 0.0],
-            support: 0.5,
-            offset: 0.0,
-        },
-        ScaleRow {
-            normal: [0.0, 0.0, 1.0],
-            support: 0.5,
-            offset: 1.0,
-        },
-        ScaleRow {
-            normal: [0.0, 0.0, -1.0],
-            support: 0.5,
-            offset: 0.0,
-        },
-    ];
+    let rows = box_rows([1.0; 3], [0.5; 3], 0.0);
 
     let (k, t) = max_scale(&rows).expect("must find feasible scale");
     assert!((k - 1.0).abs() < 1e-12, "expected k = 1.0, got {k}");
@@ -61,7 +39,7 @@ fn test_lp_unit_cube_region_unit_cube_stone() {
 
 /// The six box planes of `[inset, extents - inset]` for a stone with the given per-axis
 /// supports. With `inset > 0` every low-side offset is negative.
-fn box_rows(extents: [f64; 3], supports: [f64; 3], inset: f64) -> [ScaleRow; 6] {
+pub(super) fn box_rows(extents: [f64; 3], supports: [f64; 3], inset: f64) -> [ScaleRow; 6] {
     [
         ScaleRow {
             normal: [1.0, 0.0, 0.0],
@@ -99,13 +77,7 @@ fn box_rows(extents: [f64; 3], supports: [f64; 3], inset: f64) -> [ScaleRow; 6] 
 #[test]
 fn test_lp_box_stone_in_box_region_matches_stone_scale() {
     let mut state: u64 = 0x9876_5432_1ABC_DEF0;
-    let mut next_f64 = |min: f64, max: f64| {
-        state = state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        let norm = (state >> 11) as f64 / (1u64 << 53) as f64;
-        norm.mul_add(max - min, min)
-    };
+    let mut next_f64 = |min: f64, max: f64| lcg_unit(&mut state).mul_add(max - min, min);
 
     for _ in 0..20 {
         let extents_p = [
@@ -145,13 +117,7 @@ fn test_lp_inset_box_region_with_negative_offsets_matches_stone_scale() {
     // artificial-variable row) and leaves a box 0.4 smaller per axis.
     let inset = 0.2;
     let mut state: u64 = 0x1357_9BDF_2468_ACE0;
-    let mut next_f64 = |min: f64, max: f64| {
-        state = state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        let norm = (state >> 11) as f64 / (1u64 << 53) as f64;
-        norm.mul_add(max - min, min)
-    };
+    let mut next_f64 = |min: f64, max: f64| lcg_unit(&mut state).mul_add(max - min, min);
 
     for _ in 0..20 {
         let extents_p = [
@@ -197,7 +163,7 @@ fn test_lp_inset_box_region_with_negative_offsets_matches_stone_scale() {
 /// A `[0.2, 9.8]^3` box (low offsets negative) with the corner cut `x + y + z >= 12`, for a
 /// cube stone of half-width `0.5 k`. The stone must sit in the far corner: `t_i + 0.5 k <= 9.8`
 /// on every axis and `sum(t) - 1.5 k >= 12`, which gives `k = 5.8` at `t = (6.9, 6.9, 6.9)`.
-fn corner_cut_rows() -> Vec<ScaleRow> {
+pub(super) fn corner_cut_rows() -> Vec<ScaleRow> {
     let inv_sqrt3 = 1.0 / 3.0_f64.sqrt();
     let mut rows = box_rows([10.0; 3], [0.5; 3], 0.2).to_vec();
     rows.push(ScaleRow {
@@ -471,38 +437,7 @@ fn test_lp_empty_region_returns_none() {
 #[test]
 fn test_lp_degenerate_duplicate_rows() {
     let mut rows = Vec::new();
-    let base_rows = [
-        ScaleRow {
-            normal: [1.0, 0.0, 0.0],
-            support: 0.5,
-            offset: 1.0,
-        },
-        ScaleRow {
-            normal: [-1.0, 0.0, 0.0],
-            support: 0.5,
-            offset: 0.0,
-        },
-        ScaleRow {
-            normal: [0.0, 1.0, 0.0],
-            support: 0.5,
-            offset: 1.0,
-        },
-        ScaleRow {
-            normal: [0.0, -1.0, 0.0],
-            support: 0.5,
-            offset: 0.0,
-        },
-        ScaleRow {
-            normal: [0.0, 0.0, 1.0],
-            support: 0.5,
-            offset: 1.0,
-        },
-        ScaleRow {
-            normal: [0.0, 0.0, -1.0],
-            support: 0.5,
-            offset: 0.0,
-        },
-    ];
+    let base_rows = box_rows([1.0; 3], [0.5; 3], 0.0);
 
     for row in &base_rows {
         rows.push(*row);
@@ -519,38 +454,7 @@ fn test_lp_degenerate_duplicate_rows() {
 
 #[test]
 fn test_lp_determinism() {
-    let rows = [
-        ScaleRow {
-            normal: [1.0, 0.0, 0.0],
-            support: 0.5,
-            offset: 1.0,
-        },
-        ScaleRow {
-            normal: [-1.0, 0.0, 0.0],
-            support: 0.5,
-            offset: 0.0,
-        },
-        ScaleRow {
-            normal: [0.0, 1.0, 0.0],
-            support: 0.5,
-            offset: 1.0,
-        },
-        ScaleRow {
-            normal: [0.0, -1.0, 0.0],
-            support: 0.5,
-            offset: 0.0,
-        },
-        ScaleRow {
-            normal: [0.0, 0.0, 1.0],
-            support: 0.5,
-            offset: 1.0,
-        },
-        ScaleRow {
-            normal: [0.0, 0.0, -1.0],
-            support: 0.5,
-            offset: 0.0,
-        },
-    ];
+    let rows = box_rows([1.0; 3], [0.5; 3], 0.0);
 
     let res1 = max_scale(&rows).expect("res1");
     let res2 = max_scale(&rows).expect("res2");
@@ -563,38 +467,7 @@ fn test_lp_determinism() {
 
 #[test]
 fn test_lp_no_allocation_growth() {
-    let rows = [
-        ScaleRow {
-            normal: [1.0, 0.0, 0.0],
-            support: 0.5,
-            offset: 1.0,
-        },
-        ScaleRow {
-            normal: [-1.0, 0.0, 0.0],
-            support: 0.5,
-            offset: 0.0,
-        },
-        ScaleRow {
-            normal: [0.0, 1.0, 0.0],
-            support: 0.5,
-            offset: 1.0,
-        },
-        ScaleRow {
-            normal: [0.0, -1.0, 0.0],
-            support: 0.5,
-            offset: 0.0,
-        },
-        ScaleRow {
-            normal: [0.0, 0.0, 1.0],
-            support: 0.5,
-            offset: 1.0,
-        },
-        ScaleRow {
-            normal: [0.0, 0.0, -1.0],
-            support: 0.5,
-            offset: 0.0,
-        },
-    ];
+    let rows = box_rows([1.0; 3], [0.5; 3], 0.0);
 
     let mut scratch = LpScratch::new();
     let _ = max_scale_with_scratch(&rows, &mut scratch).expect("first call");
@@ -643,8 +516,8 @@ fn test_lp_iteration_cap_returns_none() {
     // the production cap `50 * (rows + 8)` does.
     let rows = box_rows([1.0; 3], [0.5; 3], 0.0);
     let mut scratch = LpScratch::new();
-    assert_eq!(solve(&rows, &mut scratch, 0), None);
-    assert_eq!(solve(&rows, &mut scratch, 1), None);
+    assert_eq!(solve(&rows, &mut scratch, 0), Err(LpFailure::GaveUp));
+    assert_eq!(solve(&rows, &mut scratch, 1), Err(LpFailure::GaveUp));
     let cap = 50 * (rows.len() + 8);
     let (k, t) = solve(&rows, &mut scratch, cap).expect("the production cap suffices");
     assert!((k - 1.0).abs() < 1e-12, "expected k = 1.0, got {k}");
@@ -674,7 +547,7 @@ fn test_lp_non_finite_rows_are_rejected() {
 /// left out), normalised, with the cube support `h = 0.5 (|a| + |b| + |c|) / |(a, b, c)|`.
 /// The centre can be at most `5 sqrt 3` from the origin and the support term at most
 /// `0.87 * 9.6`, so every extra row stays far below 100 and only the box binds.
-fn many_row_problem() -> Vec<ScaleRow> {
+pub(super) fn many_row_problem() -> Vec<ScaleRow> {
     let mut rows = box_rows([10.0; 3], [0.5; 3], 0.2).to_vec();
     let mut extra = 0;
     for a in -3_i32..=3 {
@@ -707,4 +580,212 @@ fn test_lp_one_hundred_fifty_rows_with_inset_matches_the_box() {
     for (axis, c) in t.iter().enumerate() {
         assert!((c - 5.0).abs() < 1e-9, "axis {axis}: expected 5, got {c}");
     }
+}
+
+/// The next value in `[0, 1)` of a fixed-seed linear congruential generator.
+fn lcg_unit(state: &mut u64) -> f64 {
+    *state = state
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    (*state >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// A random unit vector.
+fn random_normal(state: &mut u64) -> [f64; 3] {
+    loop {
+        let v = [
+            lcg_unit(state).mul_add(2.0, -1.0),
+            lcg_unit(state).mul_add(2.0, -1.0),
+            lcg_unit(state).mul_add(2.0, -1.0),
+        ];
+        let len2 = v[2].mul_add(v[2], v[1].mul_add(v[1], v[0] * v[0]));
+        if (0.05..=1.0).contains(&len2) {
+            let len = len2.sqrt();
+            return v.map(|c| c / len);
+        }
+    }
+}
+
+/// The row of the plane `normal . p <= offset` for a stone of caliper `extents`.
+fn plane_row(normal: [f64; 3], offset: f64, extents: [f64; 3]) -> ScaleRow {
+    let support = normal
+        .iter()
+        .zip(&extents)
+        .map(|(n, e)| n.abs() * 0.5 * e)
+        .sum();
+    ScaleRow {
+        normal,
+        support,
+        offset,
+    }
+}
+
+/// A box region `[0, 10]^3` (inset by 0.2 for about half of the problems, which makes its
+/// low offsets negative) clipped by `plane_count` planes, for a random cuboid stone.
+///
+/// With `pebble` the planes are tangent to an ellipsoid inside the box, so the region
+/// is a pebble-like polytope. Otherwise each plane passes a random point of the box at a
+/// random margin (negative for some, so a region can be empty).
+pub(super) fn random_problem(state: &mut u64, plane_count: usize, pebble: bool) -> Vec<ScaleRow> {
+    let stone = [
+        lcg_unit(state).mul_add(2.5, 0.5),
+        lcg_unit(state).mul_add(2.5, 0.5),
+        lcg_unit(state).mul_add(2.5, 0.5),
+    ];
+    let inset = if lcg_unit(state) > 0.5 { 0.2 } else { 0.0 };
+    let mut rows = box_rows([10.0; 3], stone.map(|e| 0.5 * e), inset).to_vec();
+    let semi = [
+        lcg_unit(state).mul_add(3.0, 1.5),
+        lcg_unit(state).mul_add(3.0, 1.5),
+        lcg_unit(state).mul_add(3.0, 1.5),
+    ];
+    for _ in 0..plane_count {
+        let normal = random_normal(state);
+        let offset = if pebble {
+            let reach = (normal[2] * semi[2])
+                .mul_add(
+                    normal[2] * semi[2],
+                    (normal[1] * semi[1]).mul_add(
+                        normal[1] * semi[1],
+                        (normal[0] * semi[0]) * (normal[0] * semi[0]),
+                    ),
+                )
+                .sqrt();
+            5.0_f64.mul_add(normal[0] + normal[1] + normal[2], reach)
+        } else {
+            let span = 2.0_f64.mul_add(-inset, 9.4);
+            let point = [
+                lcg_unit(state).mul_add(span, inset + 0.3),
+                lcg_unit(state).mul_add(span, inset + 0.3),
+                lcg_unit(state).mul_add(span, inset + 0.3),
+            ];
+            let margin = lcg_unit(state).mul_add(6.0, -0.5);
+            normal[2].mul_add(
+                point[2],
+                normal[1].mul_add(point[1], normal[0].mul_add(point[0], margin)),
+            )
+        };
+        rows.push(plane_row(normal, offset, stone));
+    }
+    rows
+}
+
+#[test]
+fn test_lp_dual_agrees_with_the_tableau_solver() {
+    let mut state: u64 = 0x2468_ACE0_1357_9BDF;
+    let mut compared = 0;
+    for case in 0..900_usize {
+        let pebble = case % 3 == 0;
+        let plane_count = if pebble {
+            4 + (case * 29) % 159
+        } else {
+            (case * 13) % 165
+        };
+        let rows = random_problem(&mut state, plane_count, pebble);
+        assert!((6..=170).contains(&rows.len()), "case {case}");
+
+        let tableau = max_scale(&rows);
+        let dual = max_scale_dual(&rows);
+        match tableau {
+            Some((k, _)) if k > 1e-6 => {
+                let (k_dual, _) = dual.unwrap_or_else(|| panic!("case {case}: dual gave None"));
+                assert!(
+                    (k_dual - k).abs() <= 1e-7 * (1.0 + k),
+                    "case {case}: dual scale {k_dual}, tableau scale {k}"
+                );
+                compared += 1;
+            }
+            None => {
+                if let Some((k_dual, _)) = dual {
+                    assert!(
+                        k_dual <= 1e-6,
+                        "case {case}: dual scale {k_dual}, tableau found none"
+                    );
+                }
+            }
+            Some((k, _)) => assert!(
+                dual.is_none_or(|(k_dual, _)| k_dual <= 1e-6),
+                "case {case}: dual scale {dual:?}, tableau scale {k}"
+            ),
+        }
+        if let Some((k_dual, t_dual)) = dual {
+            for (idx, row) in rows.iter().enumerate() {
+                let dot = row.normal[2].mul_add(
+                    t_dual[2],
+                    row.normal[1].mul_add(t_dual[1], row.normal[0] * t_dual[0]),
+                );
+                let lhs = k_dual.mul_add(row.support, dot);
+                assert!(
+                    lhs <= 1e-7_f64.mul_add(1.0 + row.offset.abs(), row.offset),
+                    "case {case}: row {idx} violated by the dual solution: {lhs} > {}",
+                    row.offset
+                );
+            }
+        }
+    }
+    // About two fifths of the problems have a tableau scale above 1e-6; the others are empty
+    // regions or stones of no size, where the match above checks that the dual scale is also
+    // at most 1e-6 without counting them.
+    assert!(compared >= 200, "only {compared} problems compared");
+}
+
+#[test]
+fn test_lp_dual_contract_cases_give_none() {
+    let mut scratch = LpScratch::new();
+    assert_eq!(max_scale_dual_with_scratch(&[], &mut scratch), None);
+
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for component in 0..3 {
+            let mut rows = box_rows([10.0; 3], [0.5; 3], 0.2);
+            rows[2].normal[component] = bad;
+            assert_eq!(max_scale_dual(&rows), None, "normal[{component}] = {bad}");
+        }
+        let mut support = box_rows([10.0; 3], [0.5; 3], 0.2);
+        support[1].support = bad;
+        assert_eq!(max_scale_dual(&support), None, "support = {bad}");
+        let mut offset = box_rows([10.0; 3], [0.5; 3], 0.2);
+        offset[3].offset = bad;
+        assert_eq!(max_scale_dual(&offset), None, "offset = {bad}");
+    }
+
+    let mut negative = box_rows([10.0; 3], [0.5; 3], 0.2);
+    negative[4].support = -0.5;
+    assert_eq!(max_scale_dual(&negative), None, "negative support");
+
+    // x <= 0 and x >= 1: empty even for a zero-size stone, with or without support.
+    for support in [0.0, 0.5] {
+        let empty = [
+            ScaleRow {
+                normal: [1.0, 0.0, 0.0],
+                support,
+                offset: 0.0,
+            },
+            ScaleRow {
+                normal: [-1.0, 0.0, 0.0],
+                support,
+                offset: -1.0,
+            },
+        ];
+        assert_eq!(
+            max_scale_dual(&empty),
+            None,
+            "empty region, support {support}"
+        );
+    }
+    let mut hidden = box_rows([10.0; 3], [0.5; 3], 0.2).to_vec();
+    hidden.push(ScaleRow {
+        normal: [1.0, 1.0, 0.0],
+        support: 1.0,
+        offset: -3.0,
+    });
+    assert_eq!(max_scale_dual(&hidden), None, "empty region among box rows");
+
+    // Nothing limits the scale: no row has a support.
+    let open = [ScaleRow {
+        normal: [1.0, 0.0, 0.0],
+        support: 0.0,
+        offset: 1.0,
+    }];
+    assert_eq!(max_scale_dual(&open), None);
+    assert_eq!(max_scale_dual(&box_rows([10.0; 3], [0.0; 3], 0.0)), None);
 }

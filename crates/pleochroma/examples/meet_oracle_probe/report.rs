@@ -1,11 +1,11 @@
 //! Console-report formatting helpers used by `main`: a distribution summary
-//! (mean/median/p90/max), a rank histogram, and small percentage helpers.
+//! (nearest-rank p10/p25/median/p75/p90), a rank histogram, and small percentage helpers.
 
 /// Prints a percentile summary of the finite values.
 pub fn print_dist(label: &str, vals: &[f64]) {
     let mut v: Vec<f64> = vals.iter().copied().filter(|x| x.is_finite()).collect();
     let inf = vals.len() - v.len();
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v.sort_by(f64::total_cmp);
     if v.is_empty() {
         println!("{label}: no data");
         return;
@@ -15,7 +15,9 @@ pub fn print_dist(label: &str, vals: &[f64]) {
         clippy::cast_sign_loss,
         reason = "p is a percentile in 0..=1 and the index is clamped to the last element"
     )]
-    let at = |p: f64| v[((v.len() as f64 * p) as usize).min(v.len() - 1)];
+    // Nearest rank: the smallest value with at least a share `p` of the values at or below it.
+    let at =
+        |p: f64| v[(((v.len() as f64 * p).ceil() as usize).saturating_sub(1)).min(v.len() - 1)];
     println!(
         "{label}: n={} (+{inf} non-finite) p10={:.4} p25={:.4} med={:.4} p75={:.4} p90={:.4}",
         v.len(),

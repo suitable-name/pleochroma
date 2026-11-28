@@ -168,8 +168,15 @@ impl ResolvedFamily {
 /// The resolved families of a stone, in the stone frame (at most [`MAX_FAMILIES`]).
 ///
 /// `Copy` and fixed size so it travels with the material and mirrors a fixed GPU block.
+///
+/// A set read through serde passes the limits [`Self::new`] applies: more than [`MAX_FAMILIES`]
+/// families or a family that sanitising would change is an error, never repaired.
 #[derive(Debug, Clone, Copy)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(try_from = "InclusionSetRaw")
+)]
 pub struct InclusionSet {
     families: [ResolvedFamily; MAX_FAMILIES],
     len: u8,
@@ -179,6 +186,66 @@ pub struct InclusionSet {
     /// Neither serialised nor part of the comparison: it is bookkeeping about how the set was made.
     #[cfg_attr(feature = "serde", serde(skip))]
     frame: Option<CrystalFrame>,
+}
+
+/// The stored fields of an [`InclusionSet`], in the same order, before the limits are checked.
+#[cfg(feature = "serde")]
+#[derive(serde::Deserialize)]
+struct InclusionSetRaw {
+    families: [ResolvedFamily; MAX_FAMILIES],
+    len: u8,
+    structure: Option<BraggStructure>,
+}
+
+#[cfg(feature = "serde")]
+impl ResolvedFamily {
+    /// Whether `sanitised` would leave the family as it is (a stored unit direction may differ
+    /// from its own normalisation by rounding, so the direction is compared by length).
+    fn is_sanitised(&self) -> bool {
+        if !self.sigma.is_finite() || self.sigma <= 0.0 {
+            return false;
+        }
+        if self.kind == FamilyKind::RandomNeedle {
+            if self.dir != Vec3::ZERO {
+                return false;
+            }
+        } else {
+            let unit = (self.dir.length_squared() - 1.0).abs() < 1e-3;
+            if !unit {
+                return false;
+            }
+        }
+        let lobe_range = match self.kind {
+            FamilyKind::Platelet => 0.02..=0.6,
+            _ => NEEDLE_LOBE_FLOOR..=1.0,
+        };
+        lobe_range.contains(&self.lobe)
+            && (0.0..=needle::MAX_RHO).contains(&self.rho)
+            && spectral::snap_exponent(self.p) == self.p
+    }
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<InclusionSetRaw> for InclusionSet {
+    type Error = &'static str;
+
+    fn try_from(raw: InclusionSetRaw) -> Result<Self, Self::Error> {
+        let len = usize::from(raw.len);
+        if len > MAX_FAMILIES {
+            return Err("inclusion set: more than 4 families");
+        }
+        if !raw.families[..len].iter().all(ResolvedFamily::is_sanitised) {
+            return Err("inclusion set: a family is outside the limits of the estimator");
+        }
+        let mut families = [ResolvedFamily::EMPTY; MAX_FAMILIES];
+        families[..len].copy_from_slice(&raw.families[..len]);
+        Ok(Self {
+            families,
+            len: raw.len,
+            structure: raw.structure,
+            frame: None,
+        })
+    }
 }
 
 impl PartialEq for InclusionSet {

@@ -64,14 +64,14 @@ pleochroma-net = { workspace = true, features = ["pairing"] }
 # (Argon2id key derivation, AES-256-GCM).
 serde = { workspace = true }
 toml = { workspace = true }
-argon2 = "0.5.3"
-aes-gcm = "0.10.3"
+argon2 = "0.6.0"
+aes-gcm = "0.11.1"
 # Headless `serve`: Ctrl-C and SIGTERM shut the coordinator down cleanly (exit 0).
-ctrlc = { version = "3.4", features = ["termination"] }
+ctrlc = { version = "3.5.3", features = ["termination"] }
 # The pairing QR code (the window's pairing dialog and `cert issue-token` in a terminal), and
 # for the coordinator window (`gui` feature) its clipboard copy
 # (kept out of clipboard history and monitoring), and the wizard's folder pickers.
-qrcode = { version = "0.14", default-features = false }
+qrcode = { version = "0.15.0", default-features = false }
 arboard = { version = "3.7.0", default-features = false, optional = true }
 rfd = { workspace = true, optional = true }
 # The coordinator window (`gui` feature). The same features as Pleochroma Cut's window.
@@ -82,6 +82,10 @@ pleochroma-render-jobs = { workspace = true, optional = true }
 # Coordinator job execution (`worker` feature): the lane pool, sample cursor, rate
 # models and deterministic merge a coordinator fans a viewer's request out with.
 pleochroma-dispatch = { workspace = true, optional = true }
+# `RI_RANGE` (`worker` feature, `crate::serve::ri_range`): the worker traces a design's
+# refractive-index range with `pleochroma_editor::ri_range::compute`, the function the desktop
+# batch runs locally, so a range is the same wherever it is traced.
+pleochroma-editor = { workspace = true, optional = true }
 glam = { workspace = true, features = ["bytemuck"], optional = true }
 image = { workspace = true, features = ["png"], optional = true }
 # Decodes a `ClientMessage` (CANCEL or RenderRequest) raw postcard bytes directly in
@@ -122,17 +126,17 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 # `enroll`/`enroll_client` modules: key-material zeroization on drop (already a direct
 # dependency of `rustls`).
-zeroize = "1.9.1"
+zeroize = "1.9.2"
 
 # Payload codec measurement only (`examples/payload_codec_bench.rs`). The production
 # codecs now live in `pleochroma-net` (`radiance::payload`, behind its default-on
 # `compression` feature); the bench keeps its own direct dependency because it also
 # measures variants production never sends (unshuffled LZ4/zstd, zstd level 3).
 [dev-dependencies]
-lz4_flex = "0.14.0"
+lz4_flex = "0.14.2"
 # `tests/gui_screens.rs`: the coordinator window's screenshots (software renderer).
 uiprobe = { workspace = true, features = ["screenshots"] }
-zstd = "0.14.3"
+zstd = "0.14.5"
 
 # The coordinator window's screenshots (`tests/gui_screens.rs`, written in wave 8).
 [[test]]
@@ -170,7 +174,7 @@ default = ["gui", "gpu"]
 # (`crate::assets`) with the exact decoder the viewer uses.
 # A worker build also accepts zoned scenes (it advertises the zoning capability bit and
 # handles the separate `ZoningPayload` message).
-worker = ["dep:pleochroma", "dep:pleochroma-dispatch", "dep:pleochroma-render-jobs", "dep:glam", "dep:bytemuck", "dep:postcard", "dep:serde_json", "dep:image", "pleochroma/hdr", "pleochroma-net/render"]
+worker = ["dep:pleochroma", "dep:pleochroma-dispatch", "dep:pleochroma-editor", "dep:pleochroma-render-jobs", "dep:glam", "dep:bytemuck", "dep:postcard", "dep:serde_json", "dep:image", "pleochroma/hdr", "pleochroma-net/render"]
 # GPU with no render capacity is meaningless, so this implies `worker`. Routes tracing
 # through pleochroma's verified GPU megakernel (`pleochroma::renderer::gpu::frame::GpuFrameRenderer`,
 # wrapped by this crate's own `gpu_backend::GpuBackend`) for both `render` and `serve`,

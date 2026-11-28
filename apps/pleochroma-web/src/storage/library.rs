@@ -93,7 +93,6 @@ fn js_err(error: JsValue) -> String {
 }
 
 /// Opens the database, runs `work`, closes the database.
-#[expect(clippy::future_not_send, reason = "wasm is single-threaded")]
 async fn with_store<T, F, Fut>(work: F) -> StoreResult<T>
 where
     F: FnOnce(IdbDatabase) -> Fut,
@@ -512,8 +511,8 @@ pub async fn get_design(design_id: &str) -> StoreResult<Option<StoredDesignRecor
 ///
 /// An entry whose `item.id` is `0` gets the id of the entry it replaces, else the next
 /// number of the store's counter. The record version is set; `updated_ms` is kept as the
-/// caller set it. Returns the entry as stored. Deduping by url is the caller's job (use
-/// [`find_by_url`] and `library_record::plan_import`).
+/// caller set it. Returns the entry as stored. Settling a file against the entry that holds its
+/// design is the caller's job (`library_record::plan_import` with `library_record::LocalNames`).
 ///
 /// # Errors
 ///
@@ -570,7 +569,6 @@ pub async fn put_design(
 ///
 /// The id is not a UUID, `IndexedDB` is unavailable, the record is unreadable, or the write
 /// failed.
-#[expect(clippy::future_not_send, reason = "wasm is single-threaded")]
 pub async fn update_entry<F>(design_id: &str, edit: F) -> StoreResult<Option<LibraryEntry>>
 where
     F: FnOnce(&mut LibraryEntry),
@@ -898,7 +896,6 @@ pub async fn variant_thumbnail(design_id: &str, variant_id: i64) -> StoreResult<
 }
 
 /// Edits one stored variant record; `false` when there is none.
-#[expect(clippy::future_not_send, reason = "wasm is single-threaded")]
 async fn edit_variant<F>(design_id: &str, variant_id: i64, edit: F) -> StoreResult<bool>
 where
     F: FnOnce(&mut VariantRecord) -> StoreResult<()>,
@@ -1054,7 +1051,6 @@ pub async fn clear_cut_progress(design_id: &str) -> StoreResult<()> {
 }
 
 /// Read-modify-write of a design's mark list; `edit` returns whether to write it back.
-#[expect(clippy::future_not_send, reason = "wasm is single-threaded")]
 async fn edit_marks<F>(id: String, edit: F) -> StoreResult<()>
 where
     F: FnOnce(&mut Vec<super::library_record::MarkRecord>) -> StoreResult<bool>,

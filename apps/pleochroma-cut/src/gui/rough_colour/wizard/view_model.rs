@@ -163,7 +163,7 @@ pub fn push_slots(host: &Host) {
                 };
                 ImportSlot {
                     name: state.view_name(v).into(),
-                    stone: files.stone.as_deref().map(file).unwrap_or_default().into(),
+                    stone: files.stone.as_deref().map_or_default(file).into(),
                     white: match files.white.len() {
                         0 => String::new(),
                         1 => file(&files.white[0]),
@@ -176,7 +176,7 @@ pub fn push_slots(host: &Host) {
                         n => format!("{n} frames"),
                     }
                     .into(),
-                    second: files.second.as_deref().map(file).unwrap_or_default().into(),
+                    second: files.second.as_deref().map_or_default(file).into(),
                     status: status.into(),
                     active: v == state.active_view,
                 }
@@ -218,8 +218,7 @@ pub fn push_calibration(host: &Host) {
         let notes = state
             .calibration
             .as_ref()
-            .map(|c| plain(c.notes.clone()))
-            .unwrap_or_default();
+            .map_or_default(|c| plain(c.notes.clone()));
         (ci, cf, bi, bf, led, notes)
     };
     let w = &host.window;
@@ -281,7 +280,7 @@ pub fn push_canvas(host: &Host) {
                     .marks
                     .views
                     .get(state.active_view)
-                    .map(|points| {
+                    .map_or_default(|points| {
                         points
                             .iter()
                             .enumerate()
@@ -303,7 +302,6 @@ pub fn push_canvas(host: &Host) {
                             })
                             .collect()
                     })
-                    .unwrap_or_default()
             }
             _ => Vec::new(),
         };
@@ -397,24 +395,20 @@ pub fn push_zones(host: &Host) {
             Some(_) => format!("First boundary kept. {}", state.marks.summary()),
             None => state.marks.summary(),
         };
-        let fit_rows = state
-            .fit
-            .as_ref()
-            .map(|f| {
-                let mut r = vec![TextRow {
-                    text: format!(
-                        "Fitted {} {}; residual rms {:.2} sigma; {}.",
-                        f.fit.n_zones,
-                        if f.fit.n_zones == 1 { "zone" } else { "zones" },
-                        f.fit.residual_rms,
-                        super::compare::model_name(f.fit.chosen_fit().kind)
-                    ),
-                    warn: false,
-                }];
-                r.extend(warning_rows(&f.fit));
-                r
-            })
-            .unwrap_or_default();
+        let fit_rows = state.fit.as_ref().map_or_default(|f| {
+            let mut r = vec![TextRow {
+                text: format!(
+                    "Fitted {} {}; residual rms {:.2} sigma; {}.",
+                    f.fit.n_zones,
+                    if f.fit.n_zones == 1 { "zone" } else { "zones" },
+                    f.fit.residual_rms,
+                    super::compare::model_name(f.fit.chosen_fit().kind)
+                ),
+                warn: false,
+            }];
+            r.extend(warning_rows(&f.fit));
+            r
+        });
         (list, params, suggestions, mark_text, fit_rows)
     };
     let w = &host.window;

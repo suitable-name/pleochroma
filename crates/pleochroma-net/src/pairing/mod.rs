@@ -60,6 +60,7 @@ const TOKEN_TAG: &str = "GW1-";
 /// Why a pairing link could not be built or read. Every message is a plain sentence and
 /// none of them contains any text of the link, so they are safe to show and to log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PairingLinkError {
     /// The text is not a `pleochroma://pair?...` link at all.
     NotAPairingLink,
@@ -451,10 +452,5 @@ fn percent_decode(text: &str) -> Result<String, PairingLinkError> {
 
 /// The value of one hex digit.
 const fn hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
+    crate::hex::nibble(byte)
 }

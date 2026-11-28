@@ -96,7 +96,7 @@ pub enum LiveTransfer {
 }
 
 impl LiveTransfer {
-    /// Index of the Parameters panel's "Live transfer" pill (0 = Full data, 1 = Final
+    /// Index of the Render tab's "Live transfer" pill (0 = Full data, 1 = Final
     /// picture).
     #[cfg(test)]
     #[must_use]
@@ -130,7 +130,7 @@ pub struct RemoteEndpoint {
     pub connection: WorkerSettings,
     /// The default "Transfer" choice of the export dialog and the tilt-video section.
     pub export_transfer: ExportTransfer,
-    /// The live view's transfer choice (Parameters panel, next to "Live Compute").
+    /// The live view's transfer choice (Render tab, next to "Live Compute").
     pub live_transfer: LiveTransfer,
     /// Rendering addresses (`host:port`) tried in order, written by a pairing link and by
     /// rediscovery. Empty for an endpoint saved by 0.11.1 or entered by hand: read it through

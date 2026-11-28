@@ -7,20 +7,21 @@
 //! that design instead (see `design_attachment_position` for the cutting-instructions
 //! file the other readers use).
 
-use super::{ImportedAsc, ImportedExtras, catalogue_rows, inclusion_effects_of, surface_finish_of};
+use super::{
+    ExtrasStated, ImportedAsc, ImportedExtras, catalogue_rows, inclusion_effects_of,
+    surface_finish_of,
+};
 #[cfg(feature = "sqlite")]
 use crate::db::sqlite::Database;
 use crate::model::{
     file::AttachedFile,
     frosting::{StoredTierFrosting, normalised},
     preview::PreviewAxis,
-    surface_finish::StoredSurfaceFinish,
 };
 use pleochroma_formats::{
     asc::{AscLineEnding, AscSchedule, AscTier},
     native::design::{
         self, AttachmentBlob, AttachmentRole, DESIGN_READ_EXTENSIONS, DesignFile, DesignMetadata,
-        attachment_blobs,
     },
 };
 use std::path::Path;
@@ -45,7 +46,7 @@ pub fn native_design_attachment_position<'a>(
 /// columns (title, gear, symmetry, facet count, angle table).
 ///
 /// Mast distances are not part of that view and stay `0.0`; nothing here is solved.
-fn schedule_of(file: &DesignFile) -> AscSchedule {
+pub(super) fn schedule_of(file: &DesignFile) -> AscSchedule {
     let schedule = &file.schedule;
     let tiers = file
         .tiers
@@ -91,13 +92,13 @@ fn set_text(slot: &mut Option<String>, value: &str) {
     }
 }
 
-/// Copies the `[meta]` fields that have a counterpart in the library row into
-/// `imported`, and the row-side state (tags, marks) into [`ImportedAsc::extras`].
+/// Copies the `[meta]` fields that have a counterpart in the library row into `imported`.
 ///
 /// Only the stored fields: the derived ones (ratios, volume, facet count, the angle
 /// table) stay what [`catalogue_rows`] computed from the tiers. `id`, `notes`,
 /// `license`, `copyright` and the timestamps have no column here; they stay in the
-/// design file, which the row keeps as an attachment.
+/// design file, which the row keeps as an attachment. The row-side state (tags, marks) is
+/// [`extras_of`].
 fn apply_meta(imported: &mut ImportedAsc, meta: &DesignMetadata) {
     if let Some(title) = text(&meta.title) {
         imported.entry.title = title;
@@ -121,22 +122,50 @@ fn apply_meta(imported: &mut ImportedAsc, meta: &DesignMetadata) {
     {
         detail.shape_category = Some(category);
     }
-    let mut tags: Vec<String> = meta.tags.iter().filter_map(|t| text(t)).collect();
+}
+
+/// The row-side state `file` states: its tags and marks from `[meta]`, and the frosting, crystal
+/// axis, surface finish and inclusion choice from its tiers and render effects. A design file
+/// states all four render-state fields, so [`ImportedExtras::stated`] is
+/// [`ExtrasStated::Design`].
+fn extras_of(file: &DesignFile) -> ImportedExtras {
+    let mut tags: Vec<String> = file.meta.tags.iter().filter_map(|t| text(t)).collect();
     tags.sort();
     tags.dedup();
-    imported.extras = ImportedExtras {
+    ImportedExtras {
         tags,
-        ignored: meta.ignored,
-        planner_excluded: meta.planner_excluded,
-        // Set from the tiers, not the metadata: see `apply_design_file_meta`.
-        frosting: Vec::new(),
-        // Set from the render effects, not the metadata: see `apply_design_file_meta`.
-        preview_axis: None,
-        // Set from the tiers and the render effects: see `apply_design_file_meta`.
-        surface_finish: StoredSurfaceFinish::default(),
-        // Set from the render effects: see `apply_design_file_meta`.
-        inclusion_effects: None,
-    };
+        ignored: file.meta.ignored,
+        planner_excluded: file.meta.planner_excluded,
+        stated: ExtrasStated::Design,
+        frosting: frosting_of(file),
+        preview_axis: preview_axis_of(file),
+        surface_finish: surface_finish_of(file),
+        inclusion_effects: inclusion_effects_of(file),
+    }
+}
+
+/// The design file in `bytes` (`.psdd` text) with its document read and checked but its
+/// attachments left undecoded; `None` for bytes that are not a readable design file.
+///
+/// For a reader of the document's own tables (`[meta]`, the schedule, the tiers, the render
+/// effects). Decoding and hashing every attachment, as `design::parse` does, would cost the size
+/// of the attached PDFs and images for nothing; a damaged attachment does not make the tables
+/// unreadable.
+pub(super) fn parse_document(bytes: &[u8]) -> Option<DesignFile> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    design::parse_structure(text).ok()
+}
+
+/// The row-side state a stored design file (`.psdd` bytes) states, as [`extras_of`] reads it;
+/// `None` for bytes that are not a readable design file.
+///
+/// One parse of the file serves all four render-state fields, where the single-field helpers
+/// ([`surface_finish_of_bytes`](super::surface_finish_of_bytes),
+/// [`inclusion_effects_of_bytes`](super::inclusion_effects_of_bytes), [`preview_axis_of_bytes`])
+/// parse it once each. None of them decodes the file's attachments.
+#[must_use]
+pub fn extras_of_bytes(bytes: &[u8]) -> Option<ImportedExtras> {
+    Some(extras_of(&parse_document(bytes)?))
 }
 
 /// Adds the design file's attachments to `imported`: the diagram image goes to the
@@ -167,32 +196,48 @@ fn apply_attachments(imported: &mut ImportedAsc, blobs: Vec<AttachmentBlob>) {
     }
 }
 
-/// Fills `imported`'s library row from the design file `file`.
+/// Fills `imported`'s library row from the design file `file`, whose attachments are decoded and
+/// verified (`blobs`, as [`design::parse_verified`] returns them).
 ///
 /// The stored `[meta]` fields (title, designer, source, shape, competition, PDF/`.gem`
 /// names, ...) go to the row, the row-side marks to [`ImportedAsc::extras`], and every
-/// `[[attachments]]` file becomes an attachment.
+/// `[[attachments]]` file becomes an attachment. The caller's parse decoded and hashed the
+/// attachments once; nothing here decodes them again.
 ///
 /// Everything the file does NOT store is left as the schedule import produced it, so
 /// the derived columns are recomputed exactly as for any other import.
-///
-/// # Errors
-///
-/// A message when an attachment does not decode or verify.
-pub fn apply_design_file_meta(imported: &mut ImportedAsc, file: &DesignFile) -> Result<(), String> {
-    let blobs = attachment_blobs(&file.attachments).map_err(|e| e.to_string())?;
+pub fn apply_verified_design_file_meta(
+    imported: &mut ImportedAsc,
+    file: &DesignFile,
+    blobs: Vec<AttachmentBlob>,
+) {
     apply_meta(imported, &file.meta);
-    imported.extras.frosting = frosting_of(file);
-    imported.extras.preview_axis = preview_axis_of(file);
-    imported.extras.surface_finish = surface_finish_of(file);
-    imported.extras.inclusion_effects = inclusion_effects_of(file);
+    imported.extras = extras_of(file);
     apply_attachments(imported, blobs);
-    Ok(())
+}
+
+/// Reads the design file `bytes` found beside a schedule and applies it to `imported` as
+/// [`apply_verified_design_file_meta`] does, so the row of a schedule imported with its design
+/// file states what that file states: the `[meta]` fields, the tags and marks, the frosting, the
+/// crystal axis, the surface finish and the inclusion choice.
+///
+/// Returns `false`, leaving `imported` as it was, for bytes that are not a readable design file
+/// (not UTF-8, another format, a newer version, a failed attachment check): such a file stays
+/// attached to the row and sets nothing.
+pub(super) fn apply_beside_design_file(imported: &mut ImportedAsc, bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let Ok((file, blobs)) = design::parse_verified(text) else {
+        return false;
+    };
+    apply_verified_design_file_meta(imported, &file, blobs);
+    true
 }
 
 /// Two index-wheel positions this close are the same facet (the editor's own tolerance for
-/// naming a frosted facet).
-const SAME_INDEX_EPSILON: f64 = 1e-6;
+/// naming a frosted facet; the surface-finish reader uses it too).
+pub(super) const SAME_INDEX_EPSILON: f64 = 1e-6;
 
 /// The frosting `file`'s tiers state (`frosted` for a whole tier, `frosted_facets` for single
 /// facets), by tier position and by facet slot in the tier's `indices`: the form the library
@@ -229,7 +274,11 @@ fn frosting_of(file: &DesignFile) -> Vec<StoredTierFrosting> {
 
 /// The crystal axis `file`'s `[render_effects]` table sets for the stone, as the cached-render
 /// fingerprints name it: `None` unless the table turns the override on.
-fn preview_axis_of(file: &DesignFile) -> Option<PreviewAxis> {
+///
+/// For a caller that has parsed the file already (the side-table backfill), so the file is not
+/// parsed again by [`preview_axis_of_bytes`].
+#[must_use]
+pub fn preview_axis_of(file: &DesignFile) -> Option<PreviewAxis> {
     let effects = file.render_effects.as_ref()?;
     PreviewAxis::from_effects(
         effects.c_axis_override_enabled,
@@ -242,21 +291,26 @@ fn preview_axis_of(file: &DesignFile) -> Option<PreviewAxis> {
 /// The crystal axis a stored design file (`.psdd` bytes) sets, as [`preview_axis_of`] reads it;
 /// `None` for bytes that are not a readable design file.
 ///
-/// Used to backfill `diagram_preview_axes` for existing rows.
-#[cfg(feature = "sqlite")]
+/// Used to backfill `diagram_preview_axes` for existing rows, and by a mirror of a library's
+/// files, which needs no database for it.
+#[must_use]
 pub fn preview_axis_of_bytes(bytes: &[u8]) -> Option<PreviewAxis> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    let file = design::parse(text).ok()?;
-    preview_axis_of(&file)
+    preview_axis_of(&parse_document(bytes)?)
 }
 
 /// Writes the row state in `extras` onto the saved row `entry_id`.
 ///
 /// That is the tags, the ignored mark, the Rough Planner exclusion, the frosting, the design's
-/// own crystal axis and its surface finish. The marks only set: an unset mark never clears one
-/// the row already has, and a tag the row already carries is a no-op. The frosting, the axis and
-/// the surface finish REPLACE the row's (an import that states none clears them),
-/// since they describe the design the import just wrote.
+/// own crystal axis, its surface finish and its inclusion choice. The marks only set: an unset
+/// mark never clears one the row already has, and a tag the row already carries is a no-op. The
+/// frosting, the axis, the surface finish and the inclusion choice REPLACE the row's when the
+/// source states them ([`ImportedExtras::stated`]: an import whose file states none clears them),
+/// since they describe the design the import just wrote. A source that cannot state a field (a
+/// plain `.asc`) leaves the row's value alone.
+///
+/// Each write is its own transaction, so a failure in the middle leaves the earlier ones in
+/// place. `Database::save_design_with_extras` writes the entry, the detail and these extras in
+/// one transaction; this function stays for a caller that has only the extras to write.
 ///
 /// # Errors
 ///
@@ -267,10 +321,14 @@ pub fn apply_imported_extras(
     entry_id: i64,
     extras: &ImportedExtras,
 ) -> anyhow::Result<()> {
-    db.set_diagram_frosting(entry_id, &extras.frosting)?;
-    db.set_preview_axis(entry_id, extras.preview_axis)?;
-    db.set_diagram_surface_finish(entry_id, &extras.surface_finish)?;
-    db.set_diagram_inclusion_effects(entry_id, extras.inclusion_effects.as_deref())?;
+    if extras.stated >= ExtrasStated::Frosting {
+        db.set_diagram_frosting(entry_id, &extras.frosting)?;
+    }
+    if extras.stated >= ExtrasStated::Design {
+        db.set_preview_axis(entry_id, extras.preview_axis)?;
+        db.set_diagram_surface_finish(entry_id, &extras.surface_finish)?;
+        db.set_diagram_inclusion_effects(entry_id, extras.inclusion_effects.as_deref())?;
+    }
     for tag in &extras.tags {
         db.add_tag_to_entry(entry_id, tag)?;
     }
@@ -285,7 +343,7 @@ pub fn apply_imported_extras(
 
 /// `file_name` without its design extension (`.psdd`, compared case-insensitively); the
 /// whole name when it does not end in one.
-fn design_file_stem(file_name: &str) -> &str {
+pub(super) fn design_file_stem(file_name: &str) -> &str {
     DESIGN_READ_EXTENSIONS
         .iter()
         .find_map(|extension| {
@@ -304,7 +362,7 @@ fn design_file_stem(file_name: &str) -> &str {
 /// the local library, with the file itself as its first attachment.
 ///
 /// The `[meta]` table and the `[[attachments]]` fill the row through
-/// [`apply_design_file_meta`]; the ratios, volume, facet count and angle table come
+/// [`apply_verified_design_file_meta`]; the ratios, volume, facet count and angle table come
 /// from the tiers and schedule, never from the file's metadata.
 ///
 /// `file_name` gives the title fallback (its stem) and the synthetic
@@ -319,7 +377,7 @@ fn design_file_stem(file_name: &str) -> &str {
 pub fn import_native_design(file_name: &str, bytes: &[u8]) -> Result<ImportedAsc, String> {
     let text = std::str::from_utf8(bytes)
         .map_err(|e| format!("the design file is not UTF-8 text: {e}"))?;
-    let file = design::parse(text).map_err(|e| e.to_string())?;
+    let (file, blobs) = design::parse_verified(text).map_err(|e| e.to_string())?;
     let schedule = schedule_of(&file);
     let stem = design_file_stem(file_name);
     let mut imported = catalogue_rows(
@@ -332,356 +390,17 @@ pub fn import_native_design(file_name: &str, bytes: &[u8]) -> Result<ImportedAsc
             content: bytes.to_vec(),
         }],
     );
-    apply_design_file_meta(&mut imported, &file)?;
+    apply_verified_design_file_meta(&mut imported, &file, blobs);
+    // The angle table holds the flat tiers only; the file's concave tiers are counted here so
+    // the "concave only" filter finds the design wherever it was imported.
+    imported.detail.concave_tiers = u32::try_from(file.concave_tiers.len()).unwrap_or(u32::MAX);
+    imported.detail.concave_facets = file
+        .concave_tiers
+        .iter()
+        .map(|tier| u32::try_from(tier.indices.len()).unwrap_or(u32::MAX))
+        .fold(0_u32, u32::saturating_add);
     Ok(imported)
 }
 
 #[cfg(test)]
-pub mod tests {
-    use super::*;
-    use pleochroma_formats::native::{
-        MaterialTable, NativeMeetConstraint, NativePreformShape, PreformTable, TierTable,
-        design::ScheduleTable,
-    };
-    #[cfg(feature = "sqlite")]
-    use std::collections::BTreeSet;
-
-    fn sample_design_file() -> DesignFile {
-        design_file_of(vec![sample_tier("P1", -41.0)])
-    }
-
-    fn sample_tier(name: &str, angle_deg: f64) -> TierTable {
-        let mut tier = TierTable::new(
-            name,
-            NativeMeetConstraint::ScaleReference { mast: 0.5 },
-            Vec::new(),
-        );
-        tier.angle_deg = Some(angle_deg);
-        tier.indices = Some(vec![0.0, 24.0, 48.0, 72.0]);
-        tier
-    }
-
-    fn design_file_of(tiers: Vec<TierTable>) -> DesignFile {
-        let schedule = ScheduleTable {
-            gemcad_version: "5.0".to_string(),
-            gear_teeth: 96,
-            gear_reference_angle: 0.0,
-            symmetry_order: 4,
-            mirror: true,
-            refractive_index: 1.54,
-            headers: vec!["Stand-alone Brilliant".to_string()],
-            footnotes: Vec::new(),
-            unknown: std::iter::empty().collect(),
-        };
-        DesignFile::new(
-            PreformTable::new(NativePreformShape::Block, 1.0, 1.0, 2.0),
-            MaterialTable::new(None, None, None),
-            schedule,
-            None,
-            tiers,
-        )
-    }
-
-    fn sample_file_text() -> String {
-        design::to_string(&sample_design_file()).expect("serializes")
-    }
-
-    fn described_file() -> DesignFile {
-        let meta = DesignMetadata {
-            title: "Capps Brilliant".to_string(),
-            designer: "Capps, Jerry".to_string(),
-            designer_info: "Capps, Jerry; Lapidary Journal, May 1994".to_string(),
-            source_citation: "Lapidary Journal, May 1994".to_string(),
-            source_url: "https://example.org/capps".to_string(),
-            source_design_id: "cb-17".to_string(),
-            shape: "Round".to_string(),
-            shape_category: "5".to_string(),
-            competition: "Masters".to_string(),
-            pdf_file: "capps.pdf".to_string(),
-            gem_file: "capps.gem".to_string(),
-            notes: "Cut in quartz first".to_string(),
-            tags: vec![
-                "b-tag".to_string(),
-                "a-tag".to_string(),
-                "a-tag".to_string(),
-            ],
-            planner_excluded: true,
-            ignored: true,
-            ..DesignMetadata::default()
-        };
-        sample_design_file().with_meta(meta).with_attachments(&[
-            AttachmentBlob::new("capps.pdf", AttachmentRole::Pdf, b"%PDF".to_vec()),
-            AttachmentBlob::new("capps.png", AttachmentRole::DiagramImage, vec![1, 2, 3]),
-            AttachmentBlob::new("capps.asc", AttachmentRole::Asc, b"GemCad".to_vec()),
-        ])
-    }
-
-    #[test]
-    fn names_are_recognised_by_their_last_extension() {
-        assert!(is_native_design_name("a.psdd"));
-        assert!(is_native_design_name("A.PSDD"));
-        assert!(!is_native_design_name("a.asc"));
-        assert_eq!(
-            native_design_attachment_position(["a.asc", "a.psdd"]),
-            Some(1)
-        );
-        assert_eq!(native_design_attachment_position(["a.asc"]), None);
-    }
-
-    #[test]
-    fn the_design_file_stem_drops_only_the_design_extension() {
-        assert_eq!(design_file_stem("Legacy.Psdd"), "Legacy");
-        assert_eq!(design_file_stem("Legacy.asc"), "Legacy.asc");
-    }
-
-    #[test]
-    fn a_standalone_design_file_becomes_a_catalogue_row_with_itself_attached() {
-        let text = sample_file_text();
-        let imported = import_native_design("brilliant.psdd", text.as_bytes()).expect("imports");
-        assert_eq!(imported.entry.title, "Stand-alone Brilliant");
-        assert_eq!(imported.entry.url, "local://brilliant.psdd");
-        assert_eq!(imported.detail.angle_settings_table.len(), 1);
-        assert_eq!(imported.detail.angle_settings_table[0].facet, "P1");
-        assert_eq!(imported.detail.index_gear.as_deref(), Some("96"));
-        assert_eq!(imported.detail.attached_files.len(), 1);
-        assert_eq!(imported.detail.attached_files[0].name, "brilliant.psdd");
-        assert_eq!(imported.detail.attached_files[0].content, text.as_bytes());
-    }
-
-    #[test]
-    fn the_title_falls_back_to_the_file_stem() {
-        let text = sample_file_text().replace("Stand-alone Brilliant", "");
-        let imported = import_native_design("Nameless.psdd", text.as_bytes()).expect("ok");
-        assert_eq!(imported.entry.title, "Nameless");
-    }
-
-    #[test]
-    fn something_that_is_not_a_design_file_is_refused() {
-        assert!(import_native_design("x.psdd", b"not a design").is_err());
-        assert!(import_native_design("x.psdd", &[0xFF, 0xFE]).is_err());
-    }
-    #[test]
-    fn meta_fills_the_row_and_the_derived_columns_still_come_from_the_tiers() {
-        let text = design::to_string(&described_file()).expect("serializes");
-        let imported = import_native_design("capps.psdd", text.as_bytes()).expect("imports");
-        assert_eq!(imported.entry.title, "Capps Brilliant");
-        assert_eq!(imported.entry.design_id, "cb-17");
-        let detail = &imported.detail;
-        assert_eq!(detail.designer.as_deref(), Some("Capps, Jerry"));
-        assert_eq!(
-            detail.designer_info.as_deref(),
-            Some("Capps, Jerry; Lapidary Journal, May 1994")
-        );
-        assert_eq!(detail.page_url, "https://example.org/capps");
-        assert_eq!(detail.shape.as_deref(), Some("Round"));
-        assert_eq!(detail.shape_category.as_deref(), Some("5"));
-        assert_eq!(detail.competition_diagram.as_deref(), Some("Masters"));
-        assert_eq!(detail.pdf_file.as_deref(), Some("capps.pdf"));
-        assert_eq!(detail.gem_file.as_deref(), Some("capps.gem"));
-        // Derived, not read from `[meta]`.
-        assert_eq!(detail.index_gear.as_deref(), Some("96"));
-        assert_eq!(detail.symmetry_order.as_deref(), Some("4"));
-        assert_eq!(detail.angle_settings_table.len(), 1);
-        assert!(detail.lw_ratio.is_none() && detail.volume.is_none());
-    }
-
-    #[test]
-    fn every_attachment_is_kept_and_the_diagram_image_goes_to_the_image_fields() {
-        let text = design::to_string(&described_file()).expect("serializes");
-        let imported = import_native_design("capps.psdd", text.as_bytes()).expect("imports");
-        let names: Vec<&str> = imported
-            .detail
-            .attached_files
-            .iter()
-            .map(|f| f.name.as_str())
-            .collect();
-        assert_eq!(names, ["capps.psdd", "capps.pdf", "capps.asc"]);
-        assert_eq!(imported.detail.attached_files[1].content, b"%PDF");
-        assert_eq!(
-            imported.detail.diagram_image_name.as_deref(),
-            Some("capps.png")
-        );
-        assert_eq!(
-            imported.detail.diagram_image_data.as_deref(),
-            Some(&[1u8, 2, 3][..])
-        );
-    }
-
-    #[test]
-    fn tags_are_sorted_and_deduplicated_in_the_extras() {
-        let text = design::to_string(&described_file()).expect("serializes");
-        let imported = import_native_design("capps.psdd", text.as_bytes()).expect("imports");
-        assert_eq!(imported.extras.tags, ["a-tag", "b-tag"]);
-        assert!(imported.extras.ignored && imported.extras.planner_excluded);
-    }
-
-    #[cfg(feature = "sqlite")]
-    #[test]
-    fn the_planner_exclusion_tags_and_ignored_mark_are_restored_on_the_saved_row() {
-        let text = design::to_string(&described_file()).expect("serializes");
-        let imported = import_native_design("capps.psdd", text.as_bytes()).expect("imports");
-        let db = Database::new(Some(":memory:")).expect("in-memory db");
-        let id = db
-            .save_design(
-                &imported.entry,
-                &imported.detail,
-                super::super::LOCAL_SOURCE_ID,
-            )
-            .expect("saves");
-        apply_imported_extras(&db, id, &imported.extras).expect("applies");
-        assert_eq!(
-            db.planner_excluded_ids().expect("ids"),
-            BTreeSet::from([id])
-        );
-        assert!(db.is_diagram_ignored(id).expect("flag"));
-        let tags: Vec<String> = db
-            .tags_for_entry(id)
-            .expect("tags")
-            .into_iter()
-            .map(|t| t.name)
-            .collect();
-        assert_eq!(tags, ["a-tag", "b-tag"]);
-    }
-
-    /// Three tiers: the first frosted as a whole, the second at two of its four facets
-    /// (and at a position the tier does not have), the third polished.
-    fn frosted_design_file() -> DesignFile {
-        design_file_of(vec![
-            sample_tier("C1", 35.0).with_frosting(true, Vec::new()),
-            sample_tier("C2", 41.0).with_frosting(false, vec![24.0, 72.0, 13.0]),
-            sample_tier("C3", 45.0),
-        ])
-    }
-
-    #[test]
-    fn a_design_files_frosted_tiers_and_facets_are_read_by_tier_position_and_slot() {
-        let text = design::to_string(&frosted_design_file()).expect("serializes");
-        let imported = import_native_design("frosted.psdd", text.as_bytes()).expect("imports");
-        assert_eq!(
-            imported.extras.frosting,
-            vec![
-                StoredTierFrosting::whole(0),
-                StoredTierFrosting {
-                    tier: 1,
-                    facets: vec![1, 3]
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn a_gcs_import_records_its_frosting_through_with_frosting() {
-        use pleochroma_formats::gcs::GcsTierFrosting;
-        let text = sample_file_text();
-        let imported = import_native_design("plain.psdd", text.as_bytes())
-            .expect("imports")
-            .with_frosting(&[
-                (2, GcsTierFrosting::Facets(vec![0, 2])),
-                (0, GcsTierFrosting::Whole),
-            ]);
-        assert_eq!(
-            imported.extras.frosting,
-            vec![
-                StoredTierFrosting::whole(0),
-                StoredTierFrosting {
-                    tier: 2,
-                    facets: vec![0, 2]
-                },
-            ]
-        );
-    }
-
-    #[cfg(feature = "sqlite")]
-    #[test]
-    fn the_frosting_is_stored_with_the_row_and_a_reimport_without_it_clears_it() {
-        let text = design::to_string(&frosted_design_file()).expect("serializes");
-        let imported = import_native_design("frosted.psdd", text.as_bytes()).expect("imports");
-        let db = Database::new(Some(":memory:")).expect("in-memory db");
-        let id = db
-            .save_design(
-                &imported.entry,
-                &imported.detail,
-                super::super::LOCAL_SOURCE_ID,
-            )
-            .expect("saves");
-        apply_imported_extras(&db, id, &imported.extras).expect("applies");
-        assert_eq!(
-            db.diagram_frosting(id).expect("reads"),
-            imported.extras.frosting
-        );
-        assert_eq!(
-            db.get_diagram_full(id)
-                .expect("reads")
-                .expect("a row")
-                .frosting,
-            imported.extras.frosting
-        );
-
-        // The same design re-imported from a file that states no frosting: the row's
-        // frosting is replaced, not kept.
-        apply_imported_extras(&db, id, &ImportedExtras::default()).expect("applies");
-        assert_eq!(db.diagram_frosting(id).expect("reads").len(), 0);
-    }
-
-    /// A design file whose render effects set the crystal axis (`enabled` or not).
-    fn oriented_design_file(enabled: bool) -> DesignFile {
-        design_file_of(vec![sample_tier("C1", 35.0)]).with_render_effects(
-            design::RenderEffectsTable {
-                inclusion_sigma_s: 0.0,
-                c_axis_override_enabled: enabled,
-                c_axis_tilt_deg: 30.0,
-                c_axis_azimuth_deg: 120.0,
-                c_axis_second_azimuth_deg: Some(20.0),
-                girdle_frosted: false,
-                edge_rounding_radius: 0.0,
-                ..design::RenderEffectsTable::default()
-            },
-        )
-    }
-
-    /// The text of a design file whose render effects set the crystal axis to tilt 30,
-    /// azimuth 120, second 20 (`enabled` or not), for the vault's migration tests.
-    pub fn oriented_design_text(enabled: bool) -> String {
-        design::to_string(&oriented_design_file(enabled)).expect("serializes")
-    }
-
-    #[cfg(feature = "sqlite")]
-    #[test]
-    fn a_design_files_own_crystal_axis_is_stored_with_the_row_and_follows_the_file() {
-        let text = design::to_string(&oriented_design_file(true)).expect("serializes");
-        let imported = import_native_design("axis.psdd", text.as_bytes()).expect("imports");
-        let axis = PreviewAxis {
-            tilt_deg: 30.0,
-            azimuth_deg: 120.0,
-            second_deg: Some(20.0),
-        };
-        assert_eq!(imported.extras.preview_axis, Some(axis));
-        let db = Database::new(Some(":memory:")).expect("in-memory db");
-        let id = db
-            .save_design(
-                &imported.entry,
-                &imported.detail,
-                super::super::LOCAL_SOURCE_ID,
-            )
-            .expect("saves");
-        apply_imported_extras(&db, id, &imported.extras).expect("applies");
-        assert_eq!(db.preview_axis(id).expect("reads"), Some(axis));
-
-        // The same design saved with the override switched off: the stored axis goes.
-        let text = design::to_string(&oriented_design_file(false)).expect("serializes");
-        let imported = import_native_design("axis.psdd", text.as_bytes()).expect("imports");
-        assert_eq!(imported.extras.preview_axis, None);
-        apply_imported_extras(&db, id, &imported.extras).expect("applies");
-        assert_eq!(db.preview_axis(id).expect("reads"), None);
-    }
-
-    #[test]
-    fn a_file_without_meta_imports_exactly_as_before() {
-        let text = sample_file_text();
-        let imported = import_native_design("plain.psdd", text.as_bytes()).expect("imports");
-        assert_eq!(imported.extras, ImportedExtras::default());
-        assert!(imported.detail.designer.is_none());
-        assert!(imported.detail.diagram_image_data.is_none());
-        assert_eq!(imported.detail.attached_files.len(), 1);
-    }
-}
+pub mod tests;

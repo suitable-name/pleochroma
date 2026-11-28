@@ -23,7 +23,7 @@ use crate::{
 };
 use std::sync::atomic::AtomicBool;
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::{PoisonError, atomic::Ordering};
+use std::sync::atomic::Ordering;
 
 impl GpuBackend {
     /// Compiles the scene's selected pipeline and uploads its geometry, surfaces and
@@ -111,8 +111,15 @@ impl GpuBackend {
             estimator: None,
         };
         let result = renderer.warm_pipelines(&request, families);
-        // Beam kernels are not compiled here: they compile on the first beam batch
-        // (`gpu::beam::fragments`).
+        // The beam fragment kernels compile here too (once per device, through the pipeline
+        // cache), so the first beam batch does not.
+        #[cfg(feature = "beam")]
+        {
+            if result.is_ok() {
+                let _ =
+                    crate::renderer::gpu::beam::fragments::precompile_pipelines(renderer.context());
+            }
+        }
         drop(renderer);
         if let Err(error) = result {
             self.note_error(error);
@@ -128,19 +135,22 @@ impl GpuBackend {
     /// Whether this backend's device keeps compiled pipelines between runs: wgpu's pipeline
     /// cache (Vulkan) with the application's cache folder set
     /// (`gpu::pipeline_cache::set_pipeline_cache_dir`). Without it every start compiles again.
-    /// `false` for a disabled or lost backend.
+    /// `false` for a disabled or lost backend. Never waits for a render: while the renderer is
+    /// busy, the answer is the one last read from it.
     #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn persists_pipelines(&self) -> bool {
         if self.lost.load(Ordering::Acquire) {
             return false;
         }
-        self.renderer.as_ref().is_some_and(|mutex| {
-            mutex
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .persists_pipelines()
-        })
+        let Some(mutex) = &self.renderer else {
+            return false;
+        };
+        if let Some(renderer) = self.peek_renderer(mutex) {
+            self.pipelines_persist
+                .store(renderer.persists_pipelines(), Ordering::Relaxed);
+        }
+        !self.lost.load(Ordering::Acquire) && self.pipelines_persist.load(Ordering::Relaxed)
     }
 
     /// How many pipelines this process compiled from source instead of loading them from the

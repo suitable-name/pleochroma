@@ -1,16 +1,14 @@
 //! Checks on the values of an administration request, so a remote administrator gets a plain
 //! refusal before the coordinator touches its settings.
 //!
-//! The limits are copies of the ones the worker's settings model enforces
-//! (`apps/pleochroma-worker/src/settings/model.rs`, `Settings::validate` and its
-//! `MAX_NAME_CHARS`). Keep the two in step: the coordinator validates the patched settings
-//! again with the model, so a limit here that is wider than the model's only costs a later,
-//! equally plain refusal, and one that is narrower would wrongly refuse a legal value.
+//! This module owns the limits: the ranges below and the text rule of [`text`]. The worker's
+//! settings model (`apps/pleochroma-worker/src/settings/model.rs`) takes them from here
+//! instead of keeping copies, so the coordinator's own check and the remote administrator's
+//! check can never disagree about what a legal value is.
 
 use super::{protocol::AdminRequest, status::SettingsPatch};
 
 /// Most characters of a name (a device, the display name, a pinned render computer).
-/// The settings model's `MAX_NAME_CHARS`.
 pub const MAX_NAME_CHARS: usize = 64;
 
 /// Job memory in MiB: the settings model's `max_job_memory_mib` range.
@@ -47,11 +45,14 @@ fn range<T: PartialOrd + Copy + std::fmt::Display>(
     }
 }
 
-/// A short single-line name: at most [`MAX_NAME_CHARS`] characters (after trimming), no
-/// control characters, and not empty unless `may_be_empty`.
-fn text(what: &str, value: &str, may_be_empty: bool) -> Result<(), String> {
-    let value = value.trim();
-    if value.is_empty() && !may_be_empty {
+/// A short single-line text: at most [`MAX_NAME_CHARS`] characters as given (not trimmed
+/// first), no control characters, and not blank unless `may_be_empty`.
+///
+/// # Errors
+///
+/// A sentence naming `what` and the rule it breaks.
+pub fn text(what: &str, value: &str, may_be_empty: bool) -> Result<(), String> {
+    if !may_be_empty && value.trim().is_empty() {
         return Err(format!("{what} cannot be empty."));
     }
     if value.chars().count() > MAX_NAME_CHARS {
@@ -114,20 +115,41 @@ pub fn patch(patch: &SettingsPatch) -> Result<(), String> {
     Ok(())
 }
 
-/// Checks the values inside a request: device names and the settings patch. Requests with
-/// nothing to check pass.
+/// Checks a certificate fingerprint (for `Revoke` and `Rename`): exactly 64 hex digits.
+///
+/// # Errors
+///
+/// A sentence in plain words.
+pub fn fingerprint(value: &str) -> Result<(), String> {
+    crate::tls::fingerprint_from_hex(value)
+        .map(|_| ())
+        .ok_or_else(|| "The fingerprint must be 64 hexadecimal characters.".to_string())
+}
+
+/// Checks the values inside a request: device names, fingerprints and the settings patch.
+/// Requests with nothing to check pass.
 ///
 /// # Errors
 ///
 /// The first problem, as a sentence.
 pub fn request(req: &AdminRequest) -> Result<(), String> {
     match req {
-        AdminRequest::IssueToken { name: n, .. } | AdminRequest::Rename { name: n, .. } => name(n),
+        AdminRequest::IssueToken { name: n, .. } => name(n),
+        AdminRequest::Rename {
+            name: n,
+            fingerprint: fp,
+            ..
+        } => {
+            fingerprint(fp)?;
+            name(n)
+        }
+        AdminRequest::Revoke {
+            fingerprint: fp, ..
+        } => fingerprint(fp),
         AdminRequest::ApplySettings { patch: p, .. } => patch(p),
         AdminRequest::Subscribe { .. }
         | AdminRequest::Status { .. }
         | AdminRequest::CancelToken { .. }
-        | AdminRequest::Revoke { .. }
         | AdminRequest::CancelJob { .. }
         | AdminRequest::DeleteJob { .. }
         | AdminRequest::DisconnectWorker { .. }
@@ -219,6 +241,36 @@ mod tests {
         assert!(patch(&with(|p| p.pinned_worker = Some("garage-rig".to_string()))).is_ok());
         assert!(patch(&with(|p| p.pinned_worker = Some("a".repeat(65)))).is_err());
         assert!(patch(&with(|p| p.pinned_worker = Some("a\tb".to_string()))).is_err());
+    }
+
+    /// The text rule counts the value as given: the settings model counts it that way too,
+    /// so a value this check passes is never refused by the model afterwards.
+    #[test]
+    fn the_text_rule_does_not_trim_before_it_counts_or_looks_for_control_characters() {
+        assert!(text("The name", &format!(" {}", "a".repeat(64)), false).is_err());
+        assert!(text("The name", &format!("{}\n", "a".repeat(63)), false).is_err());
+        assert!(text("The name", &"a".repeat(64), false).is_ok());
+        assert!(text("The name", "  ", false).is_err());
+        assert!(text("The pin", "  ", true).is_ok());
+    }
+
+    #[test]
+    fn revoke_and_rename_need_a_real_fingerprint() {
+        let revoke = |fp: String| AdminRequest::Revoke {
+            req_id: 1,
+            fingerprint: fp,
+        };
+        assert!(request(&revoke("ab".repeat(32))).is_ok());
+        assert!(request(&revoke("AB".repeat(32))).is_ok());
+        assert!(request(&revoke("+a".repeat(32))).is_err());
+        assert!(request(&revoke("ab".repeat(31))).is_err());
+        assert!(request(&revoke(String::new())).is_err());
+        let rename = AdminRequest::Rename {
+            req_id: 2,
+            fingerprint: "+a".repeat(32),
+            name: "Phone".to_string(),
+        };
+        assert!(request(&rename).is_err());
     }
 
     #[test]

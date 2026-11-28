@@ -1671,7 +1671,7 @@ mod bridge {
     }
 
     /// Reads the `String?` a Kotlin service method returned.
-    fn read_string(env: &mut Env<'_>, value: JValueOwned<'_>) -> JniResult<Option<String>> {
+    fn read_string(env: &Env<'_>, value: JValueOwned<'_>) -> JniResult<Option<String>> {
         let object = value.l()?;
         if object.is_null() {
             return Ok(None);

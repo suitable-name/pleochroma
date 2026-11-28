@@ -163,7 +163,7 @@ fn daylight_sun_radiance(
 }
 
 // `rig::sun_cone_direction`: a direction uniform over the sun disc about `key_dir`
-// (equal-area cone sampling) from two uniform [0, 1) randoms. Self-contained (no other
+// (equal-area cone sampling) from two uniform [0, 1] randoms. Self-contained (no other
 // piece's basis helper) so the copy in `environment.wgsl` is textually identical.
 fn daylight_sun_cone_direction(key_dir: vec3<f32>, u0: f32, u1: f32) -> vec3<f32> {
     let one_minus_cos = u0 * SUN_ONE_MINUS_COS;

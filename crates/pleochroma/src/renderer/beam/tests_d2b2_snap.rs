@@ -222,9 +222,14 @@ fn siblings_sharing_an_edge_get_bit_identical_endpoints() {
     assert_eq!(end.x.to_bits(), start.x.to_bits());
     assert_eq!(end.y.to_bits(), start.y.to_bits());
     assert!((end.y - 4.5).abs() < 1e-8, "{end}");
-    // The shared crossing was not computed a second time: the right side computed its far end only
-    // (plus chord values).
-    assert!(stats.snapped_vertices - before < before + 4);
+    // The shared crossing was not computed a second time: against a store that holds no crossing,
+    // the right side computes exactly one value more.
+    let (mut alone_stats, mut alone_seams) = (BeamStats::default(), SeamStore::default());
+    snap_boundary(&right, &TOL, &mut alone_seams, &mut alone_stats).expect("right alone");
+    assert_eq!(
+        stats.snapped_vertices - before + 1,
+        alone_stats.snapped_vertices
+    );
 }
 
 #[test]
@@ -329,6 +334,205 @@ fn bisect(c: &dyn Classifier, mut a: DVec2, mut b: DVec2) -> DVec2 {
     (a + b) * 0.5
 }
 
+/// The fraction by which the outline samples are pulled toward the centroid, so no sample sits on
+/// the polygon's own boundary.
+const OUTLINE_SHRINK: f64 = 1.0e-6;
+
+/// The class changes along the closed `ring`, each as the bisected crossing and its class pair. A
+/// sample without an exact ray has no class and starts no change.
+fn ring_crossings(classifier: &dyn Classifier, ring: &[DVec2]) -> Vec<(DVec2, (u32, u32))> {
+    let mut crossings = Vec::new();
+    for (index, &a) in ring.iter().enumerate() {
+        let b = ring[(index + 1) % ring.len()];
+        for step in 0..64u32 {
+            let (t0, t1) = (f64::from(step) / 64.0, f64::from(step + 1) / 64.0);
+            let (p0, p1) = (a.lerp(b, t0), a.lerp(b, t1));
+            let (Some(c0), Some(c1)) = (classifier.classify(p0), classifier.classify(p1)) else {
+                continue;
+            };
+            if c0 != c1 {
+                crossings.push((bisect(classifier, p0, p1), (c0.min(c1), c0.max(c1))));
+            }
+        }
+    }
+    crossings
+}
+
+/// The two ends of the single class boundary that crosses `image`, found on a copy of the outline
+/// shrunk toward the centroid and mapped back onto the outline; or a description of what the
+/// outline offers instead.
+fn single_chord(classifier: &dyn Classifier, image: &ConvexPolygon) -> Result<[DVec2; 2], String> {
+    let (pts, pt_count) = image.points_2d();
+    let centre = image.centroid().truncate();
+    let ring: Vec<DVec2> = pts[..pt_count]
+        .iter()
+        .map(|&p| centre + (p - centre) * (1.0 - OUTLINE_SHRINK))
+        .collect();
+    let crossings = ring_crossings(classifier, &ring);
+    if crossings.len() == 2 && crossings[0].1 == crossings[1].1 {
+        let on_outline = |p: DVec2| centre + (p - centre) / (1.0 - OUTLINE_SHRINK);
+        return Ok([on_outline(crossings[0].0), on_outline(crossings[1].0)]);
+    }
+    let mut pairs: Vec<(u32, u32)> = crossings.iter().map(|c| c.1).collect();
+    pairs.sort_unstable();
+    pairs.dedup();
+    Err(format!(
+        "{} changes, class pairs {pairs:?}",
+        crossings.len()
+    ))
+}
+
+/// The relative amount by which the margin samples are pulled toward the centroid, so no sample
+/// grazes the entry facet's edge.
+const MARGIN_PULL: f64 = 1.0e-6;
+
+/// The vertices and edge midpoints of the real outline of `image`, in order (vertex, midpoint,
+/// vertex, ...), each pulled toward the centroid by `MARGIN_PULL`.
+fn pulled_outline_points(image: &ConvexPolygon) -> Vec<DVec2> {
+    let (pts, pt_count) = image.points_2d();
+    let centre = image.centroid().truncate();
+    let pull = |p: DVec2| centre + (p - centre) * (1.0 - MARGIN_PULL);
+    let mut points = Vec::with_capacity(2 * pt_count);
+    for (index, &a) in pts[..pt_count].iter().enumerate() {
+        let b = pts[(index + 1) % pt_count];
+        points.push(pull(a));
+        points.push(pull((a + b) * 0.5));
+    }
+    points
+}
+
+/// The sorted, deduplicated classes of the pulled-in vertices and edge midpoints of the real
+/// outline of `image`; or a description of the first point that has no class.
+fn margin_classes(classifier: &dyn Classifier, image: &ConvexPolygon) -> Result<Vec<u32>, String> {
+    let mut classes = Vec::new();
+    for (index, point) in pulled_outline_points(image).into_iter().enumerate() {
+        let Some(class) = classifier.classify(point) else {
+            return Err(format!("outline point {index} at {point} has no class"));
+        };
+        classes.push(class);
+    }
+    classes.sort_unstable();
+    classes.dedup();
+    Ok(classes)
+}
+
+/// The least distance in pixels a chord end keeps from every vertex of the outline.
+///
+/// The snap brackets a boundary's end by bisection along one edge of the parent. An end at a
+/// vertex lies on two edges at once and has no bracket along either, so the snap declines such a
+/// partition (the tracer then sends the region to the residual). An example is a sliver whose
+/// 0.18 px chord ends on a vertex within 2e-6 px.
+const CHORD_CLEARANCE_PX: f64 = 0.5;
+
+/// The least length in pixels of a chord the fixture accepts.
+const CHORD_MIN_PX: f64 = 1.0;
+
+/// `Ok` when `chord` is at least `CHORD_MIN_PX` long and both its ends keep `CHORD_CLEARANCE_PX`
+/// from every vertex of `image`; otherwise the two figures.
+fn well_placed(image: &ConvexPolygon, chord: &[DVec2; 2]) -> Result<(), String> {
+    let (pts, pt_count) = image.points_2d();
+    let nearest = chord
+        .iter()
+        .flat_map(|end| pts[..pt_count].iter().map(move |p| (*end - *p).length()))
+        .fold(f64::INFINITY, f64::min);
+    let length = (chord[1] - chord[0]).length();
+    if length >= CHORD_MIN_PX && nearest >= CHORD_CLEARANCE_PX {
+        Ok(())
+    } else {
+        Err(format!(
+            "chord {length:.3} px long, {nearest:.3} px from a vertex"
+        ))
+    }
+}
+
+/// The chord of `image` when its shrunk outline has a single class boundary, its real outline
+/// carries exactly two classes and the chord is well placed; otherwise the reason, and whether a
+/// chord existed.
+fn clean_chord(
+    classifier: &dyn Classifier,
+    image: &ConvexPolygon,
+) -> Result<[DVec2; 2], (String, bool)> {
+    let chord = single_chord(classifier, image).map_err(|why| (why, false))?;
+    match margin_classes(classifier, image) {
+        Ok(classes) if classes.len() == 2 => well_placed(image, &chord)
+            .map(|()| chord)
+            .map_err(|why| (why, true)),
+        Ok(classes) => Err((format!("margin classes {classes:?}"), true)),
+        Err(why) => Err((why, true)),
+    }
+}
+
+/// How many times a footprint is quadrisected when the whole footprint has no single boundary.
+const PIECE_LEVELS: usize = 3;
+
+/// The first primary beam, with one refraction step pushed onto its prefix, whose shrunk outline
+/// has exactly one class boundary across it and whose real outline, pulled in by `MARGIN_PULL`,
+/// carries exactly two classes, with a chord that is well placed (`well_placed`); panics with one
+/// line per beam when none has.
+///
+/// A beam whose whole footprint has no such boundary is tried by parts: its polygon is
+/// quadrisected, then each piece again, down to three levels (4 + 16 + 64 pieces), breadth first in
+/// the order `quadrisect` returns them. The first piece with a clean boundary wins; the result is
+/// the beam with its polygon set to that piece, the classifier, the piece's image and the chord.
+/// A candidate with a chord but a failed margin test is counted in the beam's report line. The
+/// beam's vertex states are left as they are: `snap_partition_with` reads from the beam only its
+/// plane mapping, polygon and frame, apex, facet, spectrum and prefix.
+fn beam_with_one_boundary<'k>(
+    stone: &BeamStone,
+    kit: RetraceKit<'k>,
+    beams: Vec<super::beam::Beam>,
+) -> (
+    super::beam::Beam,
+    FacetClassifier<'k>,
+    ConvexPolygon,
+    [DVec2; 2],
+) {
+    let mut report = Vec::new();
+    for (index, mut beam) in beams.into_iter().enumerate() {
+        let word = (stone.original_facet(beam.facet) << 8) | (3 << 1);
+        beam.prefix = BranchPrefix::EMPTY.push(word).expect("a short prefix");
+        let lambda = SpectralNode(beam.spectrum.centre()).centre_nm(N_LAMBDA);
+        let classifier = FacetClassifier::new(kit, beam.prefix, lambda);
+        let Some(image) = image_polygon(&beam) else {
+            report.push(format!("beam {index}: no image polygon"));
+            continue;
+        };
+        let (why, whole_had_chord) = match clean_chord(&classifier, &image) {
+            Ok(chord) => return (beam, classifier, image, chord),
+            Err(failure) => failure,
+        };
+        let mut tried = 0usize;
+        let mut margin_failures = usize::from(whole_had_chord);
+        let back = inverse(beam.image_to_plane);
+        let mut level = vec![beam.polygon];
+        for _ in 0..PIECE_LEVELS {
+            level = level.iter().flat_map(ConvexPolygon::quadrisect).collect();
+            for piece in &level {
+                tried += 1;
+                let Some(piece_image) = back.and_then(|back| piece.to_image(back)) else {
+                    continue;
+                };
+                match clean_chord(&classifier, &piece_image) {
+                    Ok(chord) => {
+                        beam.polygon = *piece;
+                        return (beam, classifier, piece_image, chord);
+                    }
+                    Err((_, had_chord)) => margin_failures += usize::from(had_chord),
+                }
+            }
+        }
+        report.push(format!(
+            "beam {index} facet {}: {why}; {tried} pieces tried, \
+             {margin_failures} with a chord but an unclean margin or a badly placed chord",
+            beam.facet
+        ));
+    }
+    panic!(
+        "no primary beam of the cube pose has a single class boundary:\n{}",
+        report.join("\n")
+    );
+}
+
 #[test]
 fn a_refracted_cube_beam_classifies_correctly_on_both_sides() {
     let rig = cube_rig();
@@ -347,54 +551,18 @@ fn a_refracted_cube_beam_classifies_correctly_on_both_sides() {
         TILE,
         SpectralInterval::all(N_LAMBDA),
     );
-    let Some(mut beam) = beams.into_iter().max_by(|a, b| {
-        let area = |x: &super::beam::Beam| image_polygon(x).map_or(0.0, |p| p.area());
-        area(a).total_cmp(&area(b))
-    }) else {
-        panic!("the cube has a front facet");
-    };
-    let word = (stone.original_facet(beam.facet) << 8) | (3 << 1);
-    beam.prefix = BranchPrefix::EMPTY.push(word).expect("a short prefix");
-    let lambda = SpectralNode(beam.spectrum.centre()).centre_nm(N_LAMBDA);
-    let classifier = FacetClassifier::new(kit, beam.prefix, lambda);
-    let image = image_polygon(&beam).expect("an image polygon");
+    let (beam, classifier, image, chord) = beam_with_one_boundary(&stone, kit, beams);
     let (pts, pt_count) = image.points_2d();
-    // The exact crossings on the polygon's edges.
-    let mut crossings = Vec::new();
-    for edge_index in 0..pt_count {
-        let (a, b) = (pts[edge_index], pts[(edge_index + 1) % pt_count]);
-        for step in 0..64u32 {
-            let (t0, t1) = (f64::from(step) / 64.0, f64::from(step + 1) / 64.0);
-            let (p0, p1) = (a.lerp(b, t0), a.lerp(b, t1));
-            let (Some(c0), Some(c1)) = (classifier.classify(p0), classifier.classify(p1)) else {
-                eprintln!("skipped: an edge sample has no exact ray");
-                return;
-            };
-            if c0 != c1 {
-                crossings.push((bisect(&classifier, p0, p1), (c0.min(c1), c0.max(c1))));
-            }
-        }
-    }
-    if crossings.len() != 2 || crossings[0].1 != crossings[1].1 {
-        eprintln!(
-            "skipped: {} edge crossings, no single boundary",
-            crossings.len()
-        );
-        return;
-    }
-    let chord = [crossings[0].0, crossings[1].0];
     let (left, right) = image
         .split_by_polyline(&chord, 1e-9)
         .expect("a model split");
     let (Some(left_piece), Some(right_piece)) = (left.first(), right.first()) else {
-        eprintln!("skipped: the model chord does not split the polygon");
-        return;
+        panic!("the model chord does not split the polygon");
     };
     let carrier = |p: &ConvexPolygon| p.to_plane(beam.image_to_plane, *beam.polygon.frame());
     let class_of = |p: &ConvexPolygon| classifier.classify(p.centroid().truncate());
     let (Some(cl), Some(cr)) = (class_of(left_piece), class_of(right_piece)) else {
-        eprintln!("skipped: a piece centroid has no exact ray");
-        return;
+        panic!("a piece centroid has no exact ray");
     };
     assert_ne!(cl, cr);
     let partition = Partition {
@@ -412,8 +580,22 @@ fn a_refracted_cube_beam_classifies_correctly_on_both_sides() {
         conserved: true,
     };
     let (mut beam_stats, mut seams) = (BeamStats::default(), SeamStore::default());
-    let pieces = snap_partition_with(&beam, &partition, &kit, TILE, &mut seams, &mut beam_stats)
-        .expect("the partition snaps");
+    let Some(pieces) =
+        snap_partition_with(&beam, &partition, &kit, TILE, &mut seams, &mut beam_stats)
+    else {
+        let outline_classes: Vec<Option<u32>> = pulled_outline_points(&image)
+            .into_iter()
+            .map(|p| classifier.classify(p))
+            .collect();
+        panic!(
+            "the partition does not snap: bracket_failures {}, snapped_vertices {}, classes \
+             {cl} and {cr}, chord {chord:?}, image ring {:?}, pulled-in outline classes \
+             (vertex, midpoint, ...) {outline_classes:?}",
+            beam_stats.bracket_failures,
+            beam_stats.snapped_vertices,
+            &pts[..pt_count],
+        );
+    };
     assert_eq!(beam_stats.bracket_failures, 0);
     let back = inverse(beam.image_to_plane).expect("invertible");
     let images: Vec<(u32, ConvexPolygon)> = pieces
@@ -428,8 +610,18 @@ fn a_refracted_cube_beam_classifies_correctly_on_both_sides() {
     assert_points_classify_as_pieces(&classifier, &pts[..pt_count], &images);
 }
 
-/// Checks 1000 deterministic points over the polygon's box against the pieces; those near a piece
-/// edge are skipped.
+/// The most points [`assert_points_classify_as_pieces`] draws over the polygon's box.
+const CLASSIFY_DRAWS: u32 = 20_000;
+
+/// The number of checked points at which [`assert_points_classify_as_pieces`] stops drawing.
+const CLASSIFY_CHECKS: u32 = 300;
+
+/// Checks deterministic points over the polygon's box against the pieces; those outside every
+/// piece or near a piece edge are skipped.
+///
+/// A piece of a quadrisected footprint covers a small part of its box (about 2 % of the drawn
+/// points fall inside), so the draws go on until [`CLASSIFY_CHECKS`] points are checked or
+/// [`CLASSIFY_DRAWS`] are spent.
 fn assert_points_classify_as_pieces(
     classifier: &dyn Classifier,
     corners: &[DVec2],
@@ -446,7 +638,10 @@ fn assert_points_classify_as_pieces(
             .wrapping_add(1_442_695_040_888_963_407);
         f64::from(u32::try_from(state >> 40).unwrap_or(0)) / f64::from(1u32 << 24)
     };
-    for _ in 0..1000 {
+    for _ in 0..CLASSIFY_DRAWS {
+        if checked >= CLASSIFY_CHECKS {
+            break;
+        }
         let p = lo + (hi - lo) * DVec2::new(next(), next());
         let Some((to, poly)) = images.iter().find(|(_, poly)| poly.contains_2d(p, 0.0)) else {
             continue;

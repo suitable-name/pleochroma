@@ -111,6 +111,36 @@ mod tests {
     }
 
     #[test]
+    fn the_shadow_header_words_are_the_indices_the_wgsl_reads() {
+        // (word, the literal that reads it, the value packed there).
+        let map = map();
+        let words = pack_gpu_words(&map);
+        for (word, literal, value) in [
+            (0, "return tray_shadow[0];", 1.0_f32),
+            (2, "u32(tray_shadow[2])", 1.0),
+            (4, "let plane_y = tray_shadow[4];", -0.9),
+            (5, "(x - tray_shadow[5])", 0.1),
+            (6, "(z - tray_shadow[6])", 0.2),
+            (7, "/ tray_shadow[7];", 3.0),
+            (
+                8,
+                "(lambda_nm - tray_shadow[8])",
+                TRAY_SHADOW_FIRST_CENTER_NM,
+            ),
+            (9, "/ tray_shadow[9]", TRAY_SHADOW_BAND_WIDTH_NM),
+        ] {
+            assert!(
+                TRAY_SHADOW_WGSL.contains(literal),
+                "`{literal}` is missing from tray_shadow.wgsl"
+            );
+            assert_eq!(words[word].to_bits(), value.to_bits(), "header word {word}");
+        }
+        assert_eq!(words[3].to_bits(), (TRAY_SHADOW_BANDS as f32).to_bits());
+        assert!(TRAY_SHADOW_WGSL.contains("const TS_BANDS: u32 = 20u;"));
+        assert!(TRAY_SHADOW_WGSL.contains("const TS_HEADER_WORDS: u32 = 16u;"));
+    }
+
+    #[test]
     fn without_a_mirror_the_words_are_the_shadow_only_words() {
         let map = map();
         assert_eq!(

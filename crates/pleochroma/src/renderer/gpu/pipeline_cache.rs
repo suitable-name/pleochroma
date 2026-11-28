@@ -63,6 +63,15 @@ const fn compiled_fresh(stored: Option<u64>, now: usize) -> bool {
     }
 }
 
+/// Whether the driver data of `now` bytes outgrew the blob `loaded` that `load_blob` handed it.
+///
+/// `None` is never counted here: a shard without a loadable blob is counted by
+/// [`note_missing_blob`] when it loads.
+#[cfg(not(target_arch = "wasm32"))]
+fn outgrown_blob(loaded: Option<&[u8]>, now: usize) -> bool {
+    loaded.is_some_and(|blob| compiled_fresh(Some(blob.len() as u64), now))
+}
+
 /// Enables best-effort native pipeline persistence. Call before acquiring devices.
 /// Returns false if a directory was already configured (the first one wins).
 pub fn set_pipeline_cache_dir(dir: PathBuf) -> bool {
@@ -158,8 +167,37 @@ pub(crate) const fn load_blob(_info: &wgpu::AdapterInfo, _shard: &str) -> Option
     None
 }
 
+/// How old a `*.tmp` file of a killed writer must be before [`sweep_stale_temporaries`] removes it.
+#[cfg(not(target_arch = "wasm32"))]
+const STALE_TEMPORARY_AGE: std::time::Duration = std::time::Duration::from_hours(24);
+
+/// Removes the temporary files in `dir` that a writer killed between create and rename left
+/// behind. A file younger than [`STALE_TEMPORARY_AGE`] may belong to a live writer and stays.
+#[cfg(not(target_arch = "wasm32"))]
+fn sweep_stale_temporaries(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|extension| extension != "tmp") {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > STALE_TEMPORARY_AGE);
+        if stale {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 /// Unique create-new temporary files and an atomic replacement retain the previous
-/// complete shard on failure. There is no cross-process lock or unbounded retry.
+/// complete shard on failure. There is no cross-process lock or unbounded retry. Stale temporary
+/// files of killed writers in the same folder are removed first.
 #[cfg(not(target_arch = "wasm32"))]
 fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     use std::{
@@ -171,6 +209,7 @@ fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
         .parent()
         .ok_or_else(|| std::io::Error::other("cache needs parent"))?;
     std::fs::create_dir_all(parent)?;
+    sweep_stale_temporaries(parent);
     let mut temporary = None;
     // PID, timestamp and sequence keep parallel writers off the same temporary file.
     // Collisions are retried a bounded number of times.
@@ -247,11 +286,10 @@ pub(crate) fn persist(
     let Some(data) = cache.get_data() else {
         return;
     };
-    // The file on disk is what `load_blob` handed the driver; read its size before replacing it.
-    let stored = std::fs::metadata(&path).ok().map(|meta| meta.len());
-    // A shard with no stored blob was counted when it loaded (`note_missing_blob`), before the
-    // compile; only a stored blob that the driver outgrew is counted here.
-    if stored.is_some() && compiled_fresh(stored, data.len()) {
+    // A shard `load_blob` returned nothing for (no file, or an empty or oversized one) was counted
+    // when it loaded (`note_missing_blob`), before the compile; only a blob the driver was handed
+    // and then outgrew is counted here.
+    if outgrown_blob(loaded, data.len()) {
         count_fresh_compile();
     }
     match write_if_changed(&path, loaded, &data) {
@@ -300,7 +338,16 @@ pub(crate) const fn persist(
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod fresh_tests {
-    use super::{compiled_fresh, needs_write};
+    use super::{compiled_fresh, needs_write, outgrown_blob};
+
+    /// A stored file that `load_blob` rejected (empty or oversized) is counted once, when it
+    /// loads, so the save does not count it again however large the new data is.
+    #[test]
+    fn a_shard_without_a_loaded_blob_is_not_counted_again_on_save() {
+        assert!(!outgrown_blob(None, 4096));
+        assert!(!outgrown_blob(Some(&[7u8; 4096]), 4096));
+        assert!(outgrown_blob(Some(&[7u8; 4096]), 4097));
+    }
 
     #[test]
     fn a_missing_blob_is_a_fresh_compile() {

@@ -1,4 +1,4 @@
-//! Scenarios: the Edit tab -- New Design from a template, tier edits with undo and redo, Solve,
+//! Scenarios: the Design place's Tiers tab -- New Design from a template, tier edits with undo and redo, Solve,
 //! Edit as Text, the unsaved-changes guard and click-everything over the editor.
 //!
 //! The design-creation helpers here (`create_template`, `start_template`, `tier_signature`) are
@@ -29,7 +29,7 @@ pub(super) enum Card {
     Last,
 }
 
-/// Shows the 3D tab's Edit sub-view.
+/// Shows the Design place with the editor's design on the picture and the Tiers tab open.
 pub(super) fn show_edit_tab(app: &HarnessApp) {
     select_render_view(app, 1);
 }
@@ -44,8 +44,7 @@ pub(super) fn tier_angle(ui: &MainWindow, index: usize) -> String {
     ui.global::<EditorModel>()
         .get_tiers()
         .row_data(index)
-        .map(|row| row.angle_full.to_string())
-        .unwrap_or_default()
+        .map_or_default(|row| row.angle_full.to_string())
 }
 
 /// Name, angle and indices of every tier row, joined: two designs with the same signature have
@@ -281,7 +280,7 @@ fn new_design_from_template(ctx: &mut Ctx<'_>) {
         "a design just created from a template is not marked as unsaved",
     );
     ctx.check_health("design created from a template");
-    ctx.sweep_main_at_sizes("Edit tab with a template design");
+    ctx.sweep_main_at_sizes("Design place with a template design");
 }
 
 /// Adds a tier, nudges an angle, then undoes twice and redoes once, watching the History tab.
@@ -436,7 +435,7 @@ fn solve_and_verdict(ctx: &mut Ctx<'_>) {
         format!("facet_count is {} after Solve", editor.get_facet_count()),
     );
     ctx.check_health("Solve");
-    ctx.sweep_main_at_sizes("Edit tab after Solve");
+    ctx.sweep_main_at_sizes("Design place after Solve");
 }
 
 /// An edit that cuts facets away shows the notice in the problem banner's slot; Undo hides it, and
@@ -528,7 +527,7 @@ fn vanished_facet_notice(ctx: &mut Ctx<'_>) {
     );
     pump(200);
     ctx.check_health("vanished-facet notice");
-    ctx.sweep_main_at_sizes("Edit tab with the vanished-facet notice");
+    ctx.sweep_main_at_sizes("Design place with the vanished-facet notice");
 
     // Undo takes the edit back and hides the notice at once.
     undo(ctx.app);
@@ -741,13 +740,13 @@ fn unsaved_changes_guard(ctx: &mut Ctx<'_>) {
         "Discard did not replace the edited design with the new template",
     );
     ctx.check_health("guard discarded");
-    ctx.sweep_main_at_sizes("Edit tab after Discard");
+    ctx.sweep_main_at_sizes("Design place after Discard");
 }
 
-/// The click-everything pass over the Edit tab holding a template design.
+/// The click-everything pass over the Design place holding a template design.
 fn editor_click_everything(ctx: &mut Ctx<'_>) {
     let _stats = ctx.smoke_main(
-        "Edit tab with a template design",
+        "Design place with a template design",
         &mut |app: &mut HarnessApp| {
             show_edit_tab(app);
             let _ = create_template(app, Card::First);

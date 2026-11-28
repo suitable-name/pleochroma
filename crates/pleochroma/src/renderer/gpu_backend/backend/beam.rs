@@ -4,7 +4,7 @@
 //! fragments per pixel in fixed order and reads the sums back.
 
 use std::sync::{
-    Mutex,
+    Arc, Mutex, PoisonError,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -14,14 +14,17 @@ use super::GpuBackend;
 use crate::renderer::{
     beam::{beam::PackedLeaves, primary::TileRect},
     gpu::{
-        GpuContext, GpuFrameRenderer,
+        GpuContext, GpuFrameError, GpuFrameRenderer,
         beam::{
             buffers::{
-                FragmentPlan, LeafBufferSet, PendingReduction, PixelCsr, ReduceScratch,
+                FragmentPlan, LeafBufferSet, PendingReduction, PixelCsr, ReduceScratch, ScopeFault,
                 busy_reason, leaf_binding_limit, reduction_fits, split_into_batches, sub_batch,
-                submit_reduction,
+                submit_reduction, with_error_scopes,
             },
-            engine::{DECLINE_REDUCTION_OVER_LIMIT, DECLINE_TILE_OVER_LIMIT, PixelSlots},
+            engine::{
+                DECLINE_OUT_OF_MEMORY, DECLINE_REDUCTION_OVER_LIMIT, DECLINE_TILE_OVER_LIMIT,
+                PixelSlots,
+            },
             fragments::{FragmentOptions, FragmentStop, dispatch_fragments_cancellable},
         },
     },
@@ -64,8 +67,18 @@ fn finish_piece(
     Ok(pairs)
 }
 
+/// The decline for an error an error scope caught around a beam allocation or submission.
+const fn scope_stop(fault: ScopeFault) -> FragmentStop {
+    match fault {
+        ScopeFault::OutOfMemory => FragmentStop::Declined(DECLINE_OUT_OF_MEMORY),
+        ScopeFault::Validation => FragmentStop::Declined("beam GPU call failed validation"),
+    }
+}
+
 /// Shades one sub-batch and submits its reduction under the renderer lock, which the caller
-/// holds. The error is the decline reason.
+/// holds. The error is the decline reason. Allocation and validation errors of the leaf upload
+/// and the reduction are captured in error scopes and decline the piece (the fragment dispatch
+/// has its own scopes).
 fn submit_piece(
     ctx: &GpuContext,
     scene: &GpuSceneRef<'_>,
@@ -79,8 +92,12 @@ fn submit_piece(
     if !reduction_fits(&plan, leaf_binding_limit(ctx)) {
         return Err(FragmentStop::Declined(DECLINE_REDUCTION_OVER_LIMIT));
     }
-    let set =
-        LeafBufferSet::upload(ctx, piece).ok_or(FragmentStop::Declined("leaf upload declined"))?;
+    let csr = PixelCsr::try_from_plan(&plan).ok_or(FragmentStop::Declined(
+        "fragment plan does not fit 32-bit slot indices",
+    ))?;
+    let set = with_error_scopes(ctx, || LeafBufferSet::upload(ctx, piece))
+        .map_err(scope_stop)?
+        .ok_or(FragmentStop::Declined("leaf upload declined"))?;
     let options = FragmentOptions {
         max_levels: params.max_levels,
         n_lambda: params.n_lambda,
@@ -92,8 +109,8 @@ fn submit_piece(
             "fragment slot count differs from the plan",
         ));
     }
-    let csr = PixelCsr::from_plan(&plan);
-    let reduction = submit_reduction(ctx, scratch, &slots.slots, &csr)
+    let reduction = with_error_scopes(ctx, || submit_reduction(ctx, scratch, &slots.slots, &csr))
+        .map_err(scope_stop)?
         .ok_or(FragmentStop::Declined("reduction declined"))?;
     Ok(SubmittedPiece { csr, reduction })
 }
@@ -107,6 +124,18 @@ struct PieceStep<'a, 'b> {
 }
 
 impl GpuBackend {
+    /// The largest storage binding the beam device accepts, in bytes; `None` without a usable
+    /// renderer. Takes the renderer lock for the read only.
+    #[must_use]
+    pub fn beam_binding_limit(&self) -> Option<u64> {
+        let mutex = self.renderer.as_ref()?;
+        if self.lost.load(Ordering::Acquire) && !self.try_recover() {
+            return None;
+        }
+        let renderer = self.lock_renderer(mutex)?;
+        Some(leaf_binding_limit(renderer.context()))
+    }
+
     /// Shades and reduces one piece: records and submits under the renderer lock, releases it,
     /// then waits for the readback on a cloned context.
     ///
@@ -127,7 +156,11 @@ impl GpuBackend {
             return Err(FragmentStop::Declined("GPU renderer unavailable"));
         };
         let ctx = renderer.context();
-        if self.lost.load(Ordering::Acquire) || ctx.failure().is_some() {
+        if self.lost.load(Ordering::Acquire) {
+            return Err(FragmentStop::Declined("beam device failed"));
+        }
+        if let Some(detail) = ctx.failure() {
+            self.note_error(GpuFrameError::DeviceLost(detail));
             return Err(FragmentStop::Declined("beam device failed"));
         }
         if let Some(reason) = busy_reason(ctx) {
@@ -225,7 +258,7 @@ impl GpuBackend {
         let Some(mutex) = &self.renderer else {
             return GpuBeamFragments::Declined("no GPU adapter");
         };
-        if self.lost.load(Ordering::Acquire) {
+        if self.lost.load(Ordering::Acquire) && !self.try_recover() {
             return GpuBeamFragments::Declined("GPU device lost");
         }
         if out.len() != slots.len() {
@@ -233,22 +266,29 @@ impl GpuBackend {
         }
         // The beam kernels run on the renderer's own device; recording and submitting happen
         // under its lock like every pass, the readback wait does not (see `run_piece`).
-        let limit = {
+        let (limit, caches) = {
             let Some(renderer) = self.lock_renderer(mutex) else {
                 return GpuBeamFragments::Declined("GPU renderer unavailable");
             };
             let ctx = renderer.context();
-            if ctx.failure().is_some() {
+            if let Some(detail) = ctx.failure() {
+                self.note_error(GpuFrameError::DeviceLost(detail));
                 return GpuBeamFragments::Declined("beam device failed");
             }
-            leaf_binding_limit(ctx)
+            (leaf_binding_limit(ctx), Arc::clone(&ctx.beam_caches))
         };
         let whole = FragmentPlan::from_leaves(packed, (scene.width, scene.height));
         let Some(ranges) = split_into_batches(packed, &whole, limit) else {
             return GpuBeamFragments::Declined(DECLINE_TILE_OVER_LIMIT);
         };
-        // One grow-only reduction buffer set serves every piece of the batch.
-        let mut scratch = ReduceScratch::default();
+        // One grow-only reduction buffer set serves every piece of the batch and, kept with the
+        // device's beam caches, the next batch (a failed or cancelled batch drops it).
+        let mut scratch = caches
+            .reduce_scratch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .unwrap_or_default();
         let mut pending: Vec<(usize, Vec3)> = Vec::new();
         for range in &ranges {
             if cancel.load(Ordering::Relaxed) {
@@ -263,6 +303,10 @@ impl GpuBackend {
             } else {
                 return GpuBeamFragments::Declined("malformed tile tables");
             };
+            // A tile range without a leaf has nothing to shade (and no leaf buffer to upload).
+            if piece.headers.is_empty() {
+                continue;
+            }
             let step = PieceStep {
                 scene,
                 piece,
@@ -275,6 +319,10 @@ impl GpuBackend {
                 Err(FragmentStop::Declined(reason)) => return GpuBeamFragments::Declined(reason),
             }
         }
+        *caches
+            .reduce_scratch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(scratch);
         if cancel.load(Ordering::Relaxed) {
             return GpuBeamFragments::Cancelled;
         }

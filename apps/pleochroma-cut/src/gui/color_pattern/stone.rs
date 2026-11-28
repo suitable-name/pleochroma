@@ -39,6 +39,9 @@ pub struct StonePatternOpening {
     pub own: Option<OwnColor>,
     /// True for a saved/undoable design edit, false for a view-only preview.
     pub targets_design: bool,
+    /// The design of the stone on view, which the Stone view renders: the editor's design, or a
+    /// Library row's when the row has a design file. `None` turns the Stone view off.
+    pub shown_design: Option<pleochroma_cut_core::Design>,
     /// Must refuse an application when the captured stone or material is no longer current.
     pub apply: Rc<StonePatternApply>,
 }
@@ -61,6 +64,7 @@ pub fn open_stone_pattern(ui: &MainWindow, opening: StonePatternOpening) {
             material_name: opening.label,
             stone_apply: Some(opening.apply),
             targets_design: opening.targets_design,
+            shown_design: opening.shown_design,
             pattern: opening.pattern,
             import_note: Some(note.to_owned()),
             stone_width_mm: opening.stone_width_mm,

@@ -26,24 +26,28 @@
 //!
 //! Every `FrameHeader`/`PreviewHeader`/`DisplayFrameHeader` already names its own
 //! encoding and the decoders ([`crate::radiance::PayloadDecoder`],
-//! [`crate::display::decode_rgba8`], the client accumulator) dispatch on that header field
+//! [`crate::display::decode_rgba8_cow`], the client accumulator) dispatch on that header field
 //! alone; nothing on the decode side compares it with the `WELCOME`'s negotiated
 //! encoding. So consecutive frames may use different encodings and one decoder instance
 //! decodes them all. The only constraint is on the sender: use only encodings the peer
 //! listed in its `HELLO` `accept_encodings` (families; the level is the sender's choice),
-//! which [`AdaptiveEncoderPolicy`] guarantees.
+//! which [`AdaptiveEncoderPolicy`] guarantees. A sender that sent the `HELLO` itself (a joined
+//! worker streaming `FRAME`s, a viewer uploading a `CONTRIBUTION`) does not know the other
+//! side's list: `WELCOME` names one encoding. It passes [`encodings_after_welcome`] of
+//! `Welcome::payload_encoding` instead, which is `Raw` and that encoding's family.
 //!
 //! # Sender wiring
 //!
 //! One [`PeerLink`] per peer connection; the closure is the blocking socket write and the
 //! only thing timed:
 //!
-//! ```ignore
+//! ```text
 //! let policy = PayloadChoice::Auto.policy(&hello.accept_encodings, loopback);
 //! let link = PeerLink::new(&peer_key, policy);
 //! // per frame:
 //! link.send_payload(raw_bytes, |encoded| {
-//!     let header = FrameHeader::for_encoded(request_id, first_sample, samples, encoded);
+//!     let header =
+//!         FrameHeader::for_encoded_sized(request_id, first_sample, samples, (w, h), encoded);
 //!     write_stream_event(&mut socket, &StreamEvent::Frame(header), Some(encoded.bytes))
 //! })?;
 //! ```
@@ -71,8 +75,11 @@ mod policy_tests;
 mod tier_tests;
 
 pub use aggregate::{WriteAggregator, WriteSample};
-pub use bandwidth::{BandwidthConfig, BandwidthEstimator, MAX_PLAUSIBLE_MBPS, MIN_SAMPLE_BYTES};
-pub use choice::{MAX_ZSTD_LEVEL, PayloadChoice};
+pub use bandwidth::{
+    BandwidthConfig, BandwidthEstimator, MAX_PLAUSIBLE_MBPS, MAX_SAMPLE_OVER_ESTIMATE,
+    MIN_SAMPLE_BYTES,
+};
+pub use choice::{MAX_ZSTD_LEVEL, PayloadChoice, encodings_after_welcome};
 pub use link::{FRAME_OVERHEAD_BYTES, PeerLink};
 pub use matrix::{
     DisplayRow, EncodingMatrix, MEDIUM_LIMIT_BYTES, PayloadRow, SIZE_CLASS_COUNT,

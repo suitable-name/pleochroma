@@ -11,6 +11,16 @@ use crate::{
 
 use super::{GpuPipelineKind, TurnRequest, renderer::GpuFrameRenderer};
 
+/// How many scenes' chunk timings the renderer remembers besides the current one.
+const TIMING_MEMORY_SLOTS: usize = 3;
+
+/// The chunk timing of a scene the renderer served before its current one.
+pub(super) struct TimingMemory {
+    key: u64,
+    ns_per_tuple_ema: Option<f64>,
+    measured_chunk_tuples: Option<usize>,
+}
+
 /// Includes the data that changes transport cost, even with identical geometry.
 ///
 /// Camera motion and sample offset deliberately reuse measurements; the bounded
@@ -39,7 +49,7 @@ pub(super) fn workload_key(
         EnvironmentSource::HdrMap { map, .. } => {
             0u8.hash(&mut hash);
             // Immutable maps are shared between frames; no per-frame scan of their pixels.
-            std::ptr::from_ref(map).hash(&mut hash);
+            (map.id(), map.width(), map.height()).hash(&mut hash);
         }
         EnvironmentSource::Studio {
             preset,
@@ -95,8 +105,20 @@ impl GpuFrameRenderer {
         let scene_key =
             workload_key(request, self.pipeline_kind, packed, material, finishes) ^ collect;
         if self.last_scene_key != Some(scene_key) {
-            self.ns_per_tuple_ema = None;
-            self.measured_chunk_tuples = None;
+            if let Some(previous) = self.last_scene_key {
+                remember_timing(
+                    &mut self.timing_memory,
+                    TimingMemory {
+                        key: previous,
+                        ns_per_tuple_ema: self.ns_per_tuple_ema,
+                        measured_chunk_tuples: self.measured_chunk_tuples,
+                    },
+                );
+            }
+            // A scene seen a moment ago continues from its own estimate; a new one starts cold.
+            let recalled = recall_timing(&mut self.timing_memory, scene_key);
+            self.ns_per_tuple_ema = recalled.as_ref().and_then(|entry| entry.ns_per_tuple_ema);
+            self.measured_chunk_tuples = recalled.and_then(|entry| entry.measured_chunk_tuples);
             self.last_scene_key = Some(scene_key);
         }
     }
@@ -108,6 +130,22 @@ impl GpuFrameRenderer {
     }
 }
 
+/// Stores `entry` as the most recent memory, replacing an older one of the same scene and
+/// dropping the oldest beyond [`TIMING_MEMORY_SLOTS`].
+fn remember_timing(memory: &mut Vec<TimingMemory>, entry: TimingMemory) {
+    memory.retain(|older| older.key != entry.key);
+    memory.push(entry);
+    if memory.len() > TIMING_MEMORY_SLOTS {
+        memory.remove(0);
+    }
+}
+
+/// Takes the memory of the scene `key` out of `memory`, if it holds one.
+fn recall_timing(memory: &mut Vec<TimingMemory>, key: u64) -> Option<TimingMemory> {
+    let index = memory.iter().position(|entry| entry.key == key)?;
+    Some(memory.remove(index))
+}
+
 fn growth_limited_pixels(measured: Option<usize>, spp: u32, budget: usize) -> usize {
     measured.map_or(budget, |tuples| {
         budget.min((tuples.saturating_mul(2) / (spp as usize).max(1)).max(1))
@@ -116,14 +154,18 @@ fn growth_limited_pixels(measured: Option<usize>, spp: u32, budget: usize) -> us
 
 #[cfg(test)]
 mod tests {
-    use super::{growth_limited_pixels, workload_key};
+    use super::{
+        TIMING_MEMORY_SLOTS, TimingMemory, growth_limited_pixels, recall_timing, remember_timing,
+        workload_key,
+    };
     use crate::{
         optics::{
             materials::GemMaterial,
-            raytracer::{Camera, LightingPreset},
+            raytracer::{Camera, EnvironmentSource, LightingPreset},
         },
         renderer::{
             buffers::GpuGemMaterial,
+            env_map::{EnvRotation, EnvironmentMap},
             gpu::frame::{GpuFrameScene, GpuPipelineKind, TurnRequest},
         },
     };
@@ -189,6 +231,73 @@ mod tests {
             baseline,
             key(&scene, &encoded, &[0], GpuPipelineKind::Megakernel)
         );
+    }
+
+    #[test]
+    fn distinct_maps_get_distinct_keys_even_with_equal_content() {
+        fn scene_with<'a>(
+            camera: &'a Camera,
+            gem: &'a GemMaterial,
+            map: &'a EnvironmentMap,
+        ) -> GpuFrameScene<'a> {
+            GpuFrameScene {
+                camera,
+                width: 64,
+                height: 64,
+                planes: &[],
+                facet_finishes: &[],
+                material: gem,
+                max_bounces: 8,
+                environment: EnvironmentSource::HdrMap {
+                    map,
+                    exposure: 1.0,
+                    rotation: EnvRotation::IDENTITY,
+                },
+            }
+        }
+        let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+        let gem = GemMaterial::diamond();
+        let encoded = GpuGemMaterial::encode(&gem);
+        let first = EnvironmentMap::uniform(4, 2, [1.0, 1.0, 1.0]);
+        let second = EnvironmentMap::uniform(4, 2, [1.0, 1.0, 1.0]);
+        assert_ne!(first.id(), second.id());
+        let scene_with = |map| scene_with(&camera, &gem, map);
+        assert_ne!(
+            key(
+                &scene_with(&first),
+                &encoded,
+                &[0],
+                GpuPipelineKind::Megakernel
+            ),
+            key(
+                &scene_with(&second),
+                &encoded,
+                &[0],
+                GpuPipelineKind::Megakernel
+            )
+        );
+    }
+
+    #[test]
+    fn scenes_that_take_turns_keep_their_own_timing() {
+        let entry = |key: u64, tuples: usize| TimingMemory {
+            key,
+            ns_per_tuple_ema: Some(key as f64),
+            measured_chunk_tuples: Some(tuples),
+        };
+        let mut memory = Vec::new();
+        remember_timing(&mut memory, entry(1, 100));
+        remember_timing(&mut memory, entry(2, 200));
+        let recalled = recall_timing(&mut memory, 1).expect("scene 1 was remembered");
+        assert_eq!(recalled.measured_chunk_tuples, Some(100));
+        assert!(recall_timing(&mut memory, 1).is_none(), "taken out once");
+        assert!(recall_timing(&mut memory, 9).is_none());
+        // The oldest memory is dropped beyond the slots.
+        for key in 10..=(10 + TIMING_MEMORY_SLOTS as u64) {
+            remember_timing(&mut memory, entry(key, 1));
+        }
+        assert_eq!(memory.len(), TIMING_MEMORY_SLOTS);
+        assert!(recall_timing(&mut memory, 2).is_none());
     }
 
     #[test]

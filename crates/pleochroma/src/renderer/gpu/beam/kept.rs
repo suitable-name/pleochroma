@@ -7,16 +7,16 @@
 //! The WGSL side is `shaders/beam/kept.wgsl` ([`kept_wgsl`]). Its function `beam_kept_test` is
 //! called by the reference patch's `beam_kept` once the buffers are bound.
 
+#[cfg(test)]
 use std::cell::Cell;
 
 use bytemuck::{Pod, Zeroable};
 
-use super::buffers::leaf_binding_limit;
+use super::buffers::{leaf_binding_limit, with_error_scopes};
+#[cfg(test)]
+use crate::renderer::beam::residual::KeptFootprint;
 use crate::renderer::{
-    beam::{
-        beam::{GpuKeptRegion, PackedKept},
-        residual::KeptFootprint,
-    },
+    beam::beam::{GpuKeptRegion, PackedKept},
     gpu::{compute, context::GpuContext},
 };
 
@@ -68,9 +68,21 @@ pub struct KeptParams {
 /// The `KeptParams` of `packed` for `n_lambda` nodes, `None` when the CSR tables are malformed.
 ///
 /// Malformed are offsets not one longer than the dense pixel count, a row table that does not fit
-/// the indices or points past the offsets, and a count not representable in 32 bits.
+/// the indices or points past the offsets, offsets that fall or end past the indices, and a count
+/// not representable in 32 bits.
 #[must_use]
 pub fn kept_params(packed: &PackedKept, n_lambda: u32) -> Option<KeptParams> {
+    let offsets_in_range = packed
+        .pixel_offsets
+        .windows(2)
+        .all(|pair| pair[0] <= pair[1])
+        && packed
+            .pixel_offsets
+            .last()
+            .is_none_or(|&end| end as usize <= packed.indices.len());
+    if !offsets_in_range {
+        return None;
+    }
     let (width, height) = packed.size;
     let pixels = u64::from(width) * u64::from(height);
     let offsets = packed.pixel_offsets.len() as u64;
@@ -133,6 +145,7 @@ pub fn max_kept_buffer_bytes(packed: &PackedKept) -> u64 {
 /// element of each buffer, as on upload. A sparse batch is sized by its own pixels (the tile-slot
 /// CSR: one offset per batch pixel, the row table after the region lists), a compact one by its
 /// bounding rectangle.
+#[cfg(test)]
 #[must_use]
 pub fn planned_kept_buffer_bytes(footprint: &KeptFootprint) -> u64 {
     let (regions, offsets, indices) = if footprint.is_empty() {
@@ -159,6 +172,7 @@ pub fn planned_kept_buffer_bytes(footprint: &KeptFootprint) -> u64 {
 
 /// `true` when a batch of footprint `footprint` will fit one storage binding of `limit` bytes, so
 /// the device check can decline before the batch is packed.
+#[cfg(test)]
 #[must_use]
 pub fn kept_footprint_fits(footprint: &KeptFootprint, limit: u64) -> bool {
     planned_kept_buffer_bytes(footprint) <= limit
@@ -175,6 +189,7 @@ fn upload_storage<T: Pod>(device: &wgpu::Device, label: &str, data: &[T]) -> wgp
     }
 }
 
+#[cfg(test)]
 thread_local! {
     /// The real uploads this thread made ([`upload_count`]).
     static UPLOADS: Cell<u64> = const { Cell::new(0) };
@@ -182,6 +197,7 @@ thread_local! {
 
 /// The number of real kept uploads ([`KeptBufferSet::upload`] that created buffers) the calling
 /// thread has made: a counter for tests of "uploaded once per batch".
+#[cfg(test)]
 #[must_use]
 pub fn upload_count() -> u64 {
     UPLOADS.with(Cell::get)
@@ -211,9 +227,10 @@ impl KeptBufferSet {
     /// Uploads `packed` for a render with `n_lambda` nodes; `None` when a buffer would exceed
     /// the storage-binding limit. An empty batch uploads one zero region so the bindings exist.
     ///
-    /// `None` too when the CSR tables are malformed (see [`kept_params`]). The buffers are bound
-    /// at [`KEPT_BINDING_REGIONS`], [`KEPT_BINDING_PIXEL_OFFSETS`], [`KEPT_BINDING_INDICES`] and
-    /// [`KEPT_BINDING_PARAMS`].
+    /// `None` too when the CSR tables are malformed (see [`kept_params`]) or an allocation or
+    /// validation error came up while the buffers were created (captured in error scopes, so the
+    /// device is not marked failed). The buffers are bound at [`KEPT_BINDING_REGIONS`],
+    /// [`KEPT_BINDING_PIXEL_OFFSETS`], [`KEPT_BINDING_INDICES`] and [`KEPT_BINDING_PARAMS`].
     #[must_use]
     pub fn upload(ctx: &GpuContext, packed: &PackedKept, n_lambda: u32) -> Option<Self> {
         if max_kept_buffer_bytes(packed) > leaf_binding_limit(ctx) {
@@ -221,8 +238,9 @@ impl KeptBufferSet {
         }
         let params = kept_params(packed, n_lambda)?;
         let device = &ctx.device;
+        #[cfg(test)]
         UPLOADS.with(|count| count.set(count.get() + 1));
-        Some(Self {
+        with_error_scopes(ctx, || Self {
             regions: upload_storage(device, "beam kept regions", &packed.regions),
             pixel_offsets: upload_storage(device, "beam kept pixel offsets", &packed.pixel_offsets),
             indices: upload_storage(device, "beam kept indices", &packed.indices),
@@ -235,6 +253,7 @@ impl KeptBufferSet {
             region_count: params.region_count,
             n_lambda,
         })
+        .ok()
     }
 
     /// The `(binding, buffer)` pairs of the four kept bindings, for `compute::bind_buffers`.

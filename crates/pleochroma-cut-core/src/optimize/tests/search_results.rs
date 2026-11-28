@@ -9,13 +9,13 @@
 
 use super::{
     super::{
-        AngleChange, MastChange, ObjectiveComponents, ObjectiveWeights, OptimizeCandidate,
-        OptimizeConfig, OptimizeOptions, OptimizeOutcome, OptimizeResult, SearchHooks, SearchStage,
-        apply_optimize_candidate, apply_optimize_outcome, apply_optimize_result, candidate,
-        free_tier_indices_with, guard, optimize_design, optimize_design_with,
+        AngleChange, MastChange, OptimizeCandidate, OptimizeConfig, OptimizeOptions,
+        OptimizeResult, SearchHooks, SearchStage, apply_optimize_candidate, apply_optimize_outcome,
+        apply_optimize_result, candidate, free_tier_indices_with, guard, optimize_design,
+        optimize_design_with,
     },
     anchored::{anchored_options, hinge_points},
-    fixtures::{imported_rbc, rbc_445},
+    fixtures::{imported_rbc, pinned_mast, rbc_445, uncertified_outcome, yield_only_weights},
 };
 use crate::{
     design::{Design, tier_plane_ranges},
@@ -28,24 +28,17 @@ use pleochroma::{
     },
     optics::materials::GemMaterial,
 };
-use std::sync::{OnceLock, atomic::AtomicBool};
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 /// How far from its starting angle a bounded tier may go, in degrees.
 const BOUND_DEG: f64 = 1.0;
 
-fn yield_only() -> ObjectiveWeights {
-    ObjectiveWeights {
-        windowing: 0.0,
-        extinction: 0.0,
-        tilt_brilliance: 0.0,
-        yield_weight: 1.0,
-        ..ObjectiveWeights::default()
-    }
-}
-
 fn small_config(max_evaluations: usize) -> OptimizeConfig {
     OptimizeConfig {
-        weights: yield_only(),
+        weights: yield_only_weights(),
         seed: 7,
         max_evaluations,
         polish_start_step_deg: None,
@@ -66,13 +59,6 @@ fn bounded_anchored_options(design: &Design, keep: usize) -> OptimizeOptions {
             .insert(index, (angle - BOUND_DEG, angle + BOUND_DEG));
     }
     options
-}
-
-fn pinned_mast(design: &Design, index: usize) -> f64 {
-    let MeetConstraint::ScaleReference(mast) = design.tiers[index].constraint else {
-        panic!("tier {index} must be a ScaleReference tier");
-    };
-    mast
 }
 
 /// Every free tier's angle in the state `candidate` describes, in free-tier order.
@@ -282,9 +268,12 @@ fn every_scoring_of_the_result_reports_the_final_stage() {
         run.final_full_reports,
         run.result.candidates.len()
     );
+    // Yield is pure geometry, so the `Full` gate passes every state this run scores: one scoring
+    // per kept candidate, and no fallback. A run whose gate refuses states (an optical run)
+    // scores up to `FULL_GATE_RESERVE` more, which this fixture cannot show.
     assert!(
         run.final_full_reports <= 3,
-        "no more than one per kept candidate"
+        "this yield-only run scores one state per kept candidate and no fallback"
     );
 }
 
@@ -366,18 +355,38 @@ fn applied_candidates_keep_the_original_meets_within_the_policy() {
         let mut history = History::new();
         apply_optimize_candidate(&mut history, &mut design, candidate)
             .expect("a candidate applies to the design it was computed from");
+        let (trial, _, _) = crate::optimize::materialize_candidate(&run.design, candidate)
+            .expect("a candidate materializes against the design it was computed from");
+        assert_eq!(
+            design, trial,
+            "applying a candidate gives the materialized trial"
+        );
         let facts = baseline
             .validate(&design, policy)
             .expect("an applied candidate keeps every original meet");
+        // The stamp reuses the facts of the final scoring's validation instead of validating
+        // the rebuilt state again: they are what validating the applied design gives.
+        assert_eq!(
+            candidate
+                .provenance
+                .as_ref()
+                .map(|stamp| stamp.preservation),
+            Some(facts),
+            "the stamped facts are those of the applied design"
+        );
         assert!(
             facts.shape_distance <= policy.max_junction_displacement,
             "junctions travelled {} of the stone, limit {}",
             facts.shape_distance,
             policy.max_junction_displacement
         );
+        // A meet the design itself leaves open (corners closer together than the
+        // identification radius are one meet) stays as open as it was: the residual may be
+        // the design's own miss plus the reproduction bar, and no more.
+        let own = baseline.max_slack();
         assert!(
-            facts.max_normalized_residual <= 2e-6,
-            "meet residual {}",
+            facts.max_normalized_residual <= own + 2e-6,
+            "meet residual {}, the design's own miss {own}",
             facts.max_normalized_residual
         );
         assert!(design.is_closed(), "an applied candidate closes");
@@ -457,12 +466,21 @@ fn a_candidate_that_no_longer_validates_is_dropped_not_fatal() {
         ..crate::meet_preservation::PreservationPolicy::OPTIMIZE
     };
     let mut result = run.result.clone();
-    crate::optimize::provenance::stamp_result(
+    // Nothing is known about the candidates (an empty `scored`), so each is validated here.
+    let basis = crate::optimize::provenance::StampBasis {
+        diagnostics_start: crate::meet_preservation::SearchDiagnostics::default(),
+        original_facts: baseline
+            .validate(&run.design, options.preservation_policy)
+            .expect("the unchanged design validates under the strict policy"),
+        scored: Vec::new(),
+    };
+    crate::optimize::provenance::stamp_result_since(
         &run.design,
         &GemMaterial::diamond(),
         &run.config,
         &options,
         &baseline,
+        &basis,
         &mut result,
     )
     .expect("a failing rival must not become a solver error");
@@ -541,232 +559,46 @@ fn cancellation_before_baseline_capture_returns_an_explicit_cancelled_error() {
     ));
 }
 
-// --- applying results and candidates (no search) ---
-
-fn dummy_outcome(changes: Vec<AngleChange>) -> OptimizeOutcome {
-    let components = ObjectiveComponents {
-        windowing_pct: 10.0,
-        extinction_pct: 10.0,
-        tilt_brilliance_pct: 80.0,
+/// A cancel raised from a progress report in the middle of the coordinate stage ends the run
+/// at the next tier decision: two axial tries and the first pair that reaches three
+/// evaluations are all that were spent. The partial result is still a stamped result that
+/// reads no worse than the start.
+#[test]
+fn a_cancel_during_the_coordinate_stage_stops_within_one_pair_and_keeps_a_stamped_result() {
+    let design = imported_rbc();
+    let options = bounded_anchored_options(&design, 1);
+    let cancel = AtomicBool::new(false);
+    let on_progress = |evaluations: usize, stage: SearchStage| {
+        if stage == SearchStage::Coordinate && evaluations >= 3 {
+            cancel.store(true, Ordering::Relaxed);
+        }
     };
-    OptimizeOutcome {
-        provenance: None,
-        before: components,
-        before_score: 10.0,
-        before_yield_loss_pct: 0.0,
-        after: components,
-        after_score: 5.0,
-        after_yield_loss_pct: 0.0,
-        evaluations: 4,
-        changes,
-        cancelled: false,
-        polish_evaluations: 0,
-        polish_improvement: 0.0,
-    }
-}
-
-fn result_for(design: &Design, index: usize, delta_deg: f64, mast_delta: f64) -> OptimizeResult {
-    let from_deg = design.tiers[index].angle_deg;
-    let from_mast = pinned_mast(design, index);
-    OptimizeResult {
-        outcome: dummy_outcome(vec![AngleChange {
-            index,
-            from_deg,
-            to_deg: from_deg + delta_deg,
-        }]),
-        mast_changes: vec![MastChange {
-            index,
-            from_mast,
-            to_mast: from_mast + mast_delta,
-        }],
-        candidates: Vec::new(),
-        tone_before: None,
-        tone_goal: None,
-        lighting: crate::optimize::CANONICAL_LIGHTING_PRESET,
-        starts_run: 1,
-        best_start: 0,
-    }
-}
-
-#[test]
-fn an_uncertified_angle_and_depth_result_is_rejected() {
-    let original = imported_rbc();
-    let result = result_for(&original, 0, 1.25, 0.015);
-    let mut design = original.clone();
-    let mut history = History::new();
-    assert!(apply_optimize_result(&mut history, &mut design, &result).is_err());
-    assert_eq!(design, original);
-    assert!(!history.can_undo());
-}
-
-#[test]
-fn an_uncertified_ranked_alternative_is_rejected() {
-    let original = imported_rbc();
-    let result = result_for(&original, 8, -0.75, -0.01);
-    let candidate = OptimizeCandidate {
-        provenance: None,
-        preservation_baseline: None,
-        changes: result.outcome.changes.clone(),
-        mast_changes: result.mast_changes.clone(),
-        after: result.outcome.after,
-        score: result.outcome.after_score,
-        yield_loss_pct: 0.0,
-        tone: None,
+    let hooks = SearchHooks {
+        cancel: Some(&cancel),
+        on_progress: Some(&on_progress),
+        on_start: None,
     };
-    let mut design = original.clone();
-    let mut history = History::new();
-    assert!(apply_optimize_candidate(&mut history, &mut design, &candidate).is_err());
-    assert_eq!(design, original);
-    assert!(!history.can_undo());
-}
-
-#[test]
-fn an_uncertified_mast_only_result_is_rejected() {
-    let original = imported_rbc();
-    let mut result = result_for(&original, 0, 0.0, 0.02);
-    result.outcome.changes.clear();
-    let mut design = original.clone();
-    let mut history = History::new();
-    assert!(apply_optimize_result(&mut history, &mut design, &result).is_err());
-    assert_eq!(design, original);
-    assert!(!history.can_undo());
-}
-
-#[test]
-fn a_stale_mast_is_rejected_without_touching_the_design() {
-    let original = imported_rbc();
-    let mut result = result_for(&original, 0, 1.0, 0.01);
-    result.mast_changes[0].from_mast += 1e-9;
-    let mut design = original.clone();
-    let mut history = History::new();
-    let error = apply_optimize_result(&mut history, &mut design, &result)
-        .expect_err("a mast that no longer matches is stale");
-    assert_eq!(error.index, 0);
-    assert_eq!(design, original, "all or nothing");
-    assert!(!history.undo(&mut design).expect("undo"));
-}
-
-#[test]
-fn a_mast_change_on_a_tier_that_is_not_anchored_is_rejected() {
-    // Tier 1 of the meet-structure fixture is derived from a meet, not a ScaleReference.
-    let original = rbc_445();
-    assert!(!matches!(
-        original.tiers[1].constraint,
-        MeetConstraint::ScaleReference(_)
-    ));
-    let result = OptimizeResult {
-        outcome: dummy_outcome(Vec::new()),
-        mast_changes: vec![MastChange {
-            index: 1,
-            from_mast: 0.5,
-            to_mast: 0.6,
-        }],
-        candidates: Vec::new(),
-        tone_before: None,
-        tone_goal: None,
-        lighting: crate::optimize::CANONICAL_LIGHTING_PRESET,
-        starts_run: 1,
-        best_start: 0,
-    };
-    let mut design = original.clone();
-    let mut history = History::new();
-    assert!(apply_optimize_result(&mut history, &mut design, &result).is_err());
-    assert_eq!(design, original);
-}
-
-#[test]
-fn a_mast_change_past_the_last_tier_is_rejected() {
-    let original = imported_rbc();
-    let tier_count = original.tiers.len();
-    let result = OptimizeResult {
-        outcome: dummy_outcome(Vec::new()),
-        mast_changes: vec![MastChange {
-            index: tier_count + 2,
-            from_mast: 0.5,
-            to_mast: 0.6,
-        }],
-        candidates: Vec::new(),
-        tone_before: None,
-        tone_goal: None,
-        lighting: crate::optimize::CANONICAL_LIGHTING_PRESET,
-        starts_run: 1,
-        best_start: 0,
-    };
-    let mut design = original;
-    let mut history = History::new();
-    let error =
-        apply_optimize_result(&mut history, &mut design, &result).expect_err("no such tier");
-    assert_eq!(error.index, tier_count + 2);
-    assert_eq!(error.tier_count, tier_count);
-}
-
-#[test]
-fn an_empty_result_applies_nothing_and_records_no_edit() {
-    let mut design = imported_rbc();
-    let original = design.clone();
     let result = optimize_design_with(
         &design,
         &GemMaterial::diamond(),
-        &small_config(0),
-        &OptimizeOptions::default(),
-        &SearchHooks::default(),
+        &small_config(30),
+        &options,
+        &hooks,
     )
-    .expect("a fully pinned source returns a certified unchanged result");
-    assert_eq!(result.outcome.changes.len(), 0);
-    assert_eq!(result.mast_changes.len(), 0);
-    let mut history = History::new();
-    assert_eq!(
-        apply_optimize_result(&mut history, &mut design, &result).expect("applies"),
-        0
-    );
-    assert_eq!(design, original);
-    assert!(!history.undo(&mut design).expect("undo"));
-}
-
-#[test]
-fn an_uncertified_outcome_cannot_apply_only_the_angles() {
-    let original = imported_rbc();
-    let result = result_for(&original, 0, 1.0, 0.05);
-    let mut design = original.clone();
-    let mut history = History::new();
-    assert!(apply_optimize_outcome(&mut history, &mut design, &result.outcome).is_err());
-    assert_eq!(design, original);
-    assert!(!history.can_undo());
-}
-
-#[test]
-fn a_certified_outcome_applies_the_same_masts_as_the_rich_result() {
-    let run = anchored_run();
+    .expect("the imported design must solve");
+    assert!(result.outcome.cancelled, "the run says it was cancelled");
+    // Two axial tries make two evaluations and a pair adds at most two: the first report at
+    // or above three is three or four, and the cancel is read before the next decision.
     assert!(
-        !run.result.mast_changes.is_empty(),
-        "the regression must exercise depth changes"
+        (3..=4).contains(&result.outcome.evaluations),
+        "{} evaluations",
+        result.outcome.evaluations
     );
-    let mut rich = run.design.clone();
-    let mut legacy = run.design.clone();
-    let mut rich_history = History::new();
-    let mut legacy_history = History::new();
-    let rich_count = apply_optimize_result(&mut rich_history, &mut rich, &run.result)
-        .expect("certified rich result");
-    let legacy_count =
-        apply_optimize_outcome(&mut legacy_history, &mut legacy, &run.result.outcome)
-            .expect("certified portable outcome");
-    assert_eq!(legacy_count, rich_count);
-    assert_eq!(legacy, rich);
-    assert!(legacy_count > 0);
-    assert!(legacy_history.undo(&mut legacy).unwrap());
-    assert_eq!(legacy, run.design);
-    assert!(!legacy_history.can_undo());
-}
-
-// --- the hinge helper agrees with the search space about what is free ---
-
-#[test]
-fn the_run_options_hold_a_hinge_for_every_tier_the_run_may_change() {
-    let run = anchored_run();
-    let hinges = hinge_points(&run.design);
-    assert_eq!(run.options.anchor_hinges, hinges);
-    assert_eq!(
-        free_tier_indices_with(&run.design, &run.options),
-        hinges.keys().copied().collect::<Vec<_>>()
+    assert!(result.outcome.after_score <= result.outcome.before_score);
+    assert!(
+        result.outcome.provenance.is_some(),
+        "a cancelled result is still stamped"
     );
 }
+
+mod apply;

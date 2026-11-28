@@ -7,7 +7,7 @@
 //! narrowing the filters reaches the rest.
 
 use pleochroma_vault::{
-    db::sqlite::{Database, DisplayFilters, SortOrder},
+    db::sqlite::{Database, DisplayFilters, SortOrder, filter_text},
     model::{entry::DiagramListItem, facets::parse_facets_count, filter::RangeFilter},
 };
 
@@ -70,10 +70,16 @@ impl LibraryHandle {
             tag_filter,
             id_filter: None,
         };
-        let shape = query.shape.as_deref().unwrap_or_default();
-        let gear = query.gear.map(|gear| gear.to_string()).unwrap_or_default();
+        let shape = query.shape.as_deref().and_then(filter_text);
+        let gear = query.gear.map(|gear| gear.to_string());
         let (found, total) = database
-            .search_diagrams_display_with_count(&query.text, shape, &gear, &range, filters)
+            .search_diagrams_display_with_count(
+                &query.text,
+                shape,
+                gear.as_deref(),
+                &range,
+                filters,
+            )
             .map_err(db_error("The library could not be searched"))?;
         let page: Vec<DiagramListItem> = found.items.into_iter().skip(offset).take(limit).collect();
         let ids: Vec<i64> = page.iter().map(|item| item.id).collect();
@@ -117,7 +123,13 @@ impl LibraryHandle {
             };
             shapes.retain(|shape| {
                 database
-                    .count_matching_diagrams("", shape, "", &everything, DisplayFilters::default())
+                    .count_matching_diagrams(
+                        "",
+                        filter_text(shape),
+                        None,
+                        &everything,
+                        DisplayFilters::default(),
+                    )
                     .map_or(true, |count| count > 0)
             });
         }
@@ -165,8 +177,7 @@ fn card_of(
         .designer_info
         .as_deref()
         .and_then(|line| line.split(';').next())
-        .map(str::trim)
-        .unwrap_or_default()
+        .map_or_default(str::trim)
         .to_owned();
     LibraryCard {
         id: item.id,

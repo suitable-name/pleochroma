@@ -14,17 +14,26 @@
 //! Per channel the fit is `min ||A s - b||^2 + lambda ||D s||^2 + eps ||s||^2` with `s >= 0`,
 //! `D` the second difference, solved by an active-set NNLS on the normal equations. `lambda` is
 //! shared by the three channels (they have the same `A`) and chosen by generalised
-//! cross-validation of the unconstrained fit over [`LAMBDA_GRID_LEN`] fixed values.
+//! cross-validation of the unconstrained fit over [`LAMBDA_GRID_LEN`] fixed values. The white
+//! row is one least-squares row, so the solution is rescaled afterwards to meet it exactly
+//! (the ratios `fitted_k / fitted_white` that every use of the response forms do not change),
+//! and the reported residuals are those of the ratios.
 
 use super::{
     GRID_LEN, SpectralError,
-    csv::read_curve,
+    csv::{Outside, read_curve_with},
     linalg::{cholesky, cholesky_solve, condition_estimate, nnls_normal},
     response::{CameraResponse, ResponseTier, trapezoid_weight},
 };
 
 /// Smallest number of reference filters the calibration accepts.
 pub const MIN_REFERENCE_FILTERS: usize = 6;
+/// Smallest effective degrees of freedom the calibration accepts.
+///
+/// The degrees of freedom are the trace of the hat matrix at the chosen weight. Below it the filters constrain too few independent directions of the
+/// response (for example six copies of one filter, which span two directions with the white row,
+/// so their hat trace stays below 2) and the result would be the smoothness prior.
+pub const MIN_EFFECTIVE_DOF: f64 = 2.5;
 /// Number of candidate smoothness weights tried by generalised cross-validation.
 pub const LAMBDA_GRID_LEN: usize = 12;
 /// Exponent (base 10, relative to the mean diagonal of `A^T A`) of the first candidate weight;
@@ -79,14 +88,20 @@ impl ReferenceFilter {
 
     /// Build from a `wavelength_nm, transmission` CSV (any spacing, fractions in `[0, 1]`).
     ///
+    /// Also reports the file's wavelength range `[first, last]` in nm when it does not cover
+    /// the whole 380 to 780 nm grid (`None` when it does). Outside the wavelength range of the
+    /// file the transmission holds its end values; that is an assumption the calibration
+    /// cannot test.
+    ///
     /// # Errors
     /// See [`SpectralError`].
-    pub fn from_csv(
+    pub fn from_csv_checked(
         name: &str,
         transmission_csv: &str,
         measured_rgb: [f64; 3],
-    ) -> Result<Self, SpectralError> {
-        Self::new(name, read_curve(transmission_csv)?, measured_rgb)
+    ) -> Result<(Self, Option<[f64; 2]>), SpectralError> {
+        let (curve, partial_range) = read_curve_with(transmission_csv, Outside::Hold)?;
+        Ok((Self::new(name, curve, measured_rgb)?, partial_range))
     }
 }
 
@@ -154,8 +169,9 @@ pub fn backlight_weights(backlight: &[f64; GRID_LEN]) -> Result<[f64; GRID_LEN],
 /// (module docs). The result is a pure function of the inputs.
 ///
 /// # Errors
-/// Fewer than [`MIN_REFERENCE_FILTERS`] filters, an invalid backlight, or a numerically
-/// singular system.
+/// Fewer than [`MIN_REFERENCE_FILTERS`] filters, an invalid backlight, a numerically
+/// singular system, or filters that are too alike to constrain the response (effective degrees
+/// of freedom below [`MIN_EFFECTIVE_DOF`]).
 ///
 /// # Panics
 /// Panics if the lambda grid index does not fit `i32`, which the fixed grid length never
@@ -302,21 +318,37 @@ pub fn calibrate_from_filters(
     if cholesky(&h, n).is_none() {
         return Err(SpectralError::Singular);
     }
+    // Copies of one filter satisfy the filter count and leave the prior to decide the answer:
+    // the fit must be able to use at least this many independent combinations of the data.
+    if traces[lambda_index] < MIN_EFFECTIVE_DOF {
+        return Err(SpectralError::DegenerateFilters {
+            effective_dof: traces[lambda_index],
+            required: MIN_EFFECTIVE_DOF,
+        });
+    }
 
-    // Final non-negative fit per channel.
+    // Final non-negative fit per channel. The white row (`sum omega s = 1`) is one least-squares
+    // row among the others, so the fit does not meet it exactly; the model's ratios are
+    // `fitted_k / fitted_white`. The response is rescaled to meet the white row, which leaves
+    // those ratios as they are, and the residuals are those of the ratios.
     let mut sensitivity = [[0.0; GRID_LEN]; 3];
     let mut channel_rms = [0.0; 3];
     let mut square_sum = 0.0;
     for (c, column) in b.iter().enumerate() {
-        let s = nnls_normal(&h, &at_times(column), n);
+        let mut s = nnls_normal(&h, &at_times(column), n);
         let fitted = apply_design_matrix(&s);
+        let white_fit = fitted[filters.len()];
+        let norm = if white_fit > 0.0 { white_fit } else { 1.0 };
         let mut channel_sum = 0.0;
         for k in 0..filters.len() {
-            let r = column[k] - fitted[k];
+            let r = column[k] - fitted[k] / norm;
             channel_sum = f64::mul_add(r, r, channel_sum);
         }
         square_sum += channel_sum;
         channel_rms[c] = (channel_sum / filters.len() as f64).sqrt();
+        for value in &mut s {
+            *value /= norm;
+        }
         sensitivity[c].copy_from_slice(&s);
     }
     let report = CalibrationReport {

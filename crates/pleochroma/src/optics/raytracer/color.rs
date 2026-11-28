@@ -68,7 +68,8 @@ pub(crate) fn spectral_mis_weight(path_pdf: &[f32; 8], hero_idx: usize) -> f32 {
     (path_pdf.len() as f32) * path_pdf[hero_idx] / sum_pdf
 }
 
-/// Spectral radiance to CIE XYZ, normalized by the integral of `y_bar` (106.856).
+/// Spectral radiance to CIE XYZ, normalized by the integral of `y_bar`
+/// ([`crate::color::cie1931::CIE_1931_Y_INTEGRAL_5NM`]).
 ///
 /// Each `radiance[k]` is already unbiased on its own. The shared [`spectral_mis_weight`],
 /// computed from the accumulated `path_pdf`, multiplies all channels.
@@ -83,7 +84,8 @@ pub(crate) fn integrate_channels_to_xyz(
     let mis_weight = spectral_mis_weight(path_pdf, hero_idx);
 
     let mut xyz = Vec3::ZERO;
-    let norm_factor = (400.0 / NUM_CHANNELS as f32) / 106.856;
+    let norm_factor =
+        (400.0 / NUM_CHANNELS as f32) / crate::color::cie1931::CIE_1931_Y_INTEGRAL_5NM;
     let cmfs = cie_1931_cmf_x8(lambdas);
     for k in 0..NUM_CHANNELS {
         let cmf = cmfs[k];
@@ -98,13 +100,14 @@ pub(crate) fn integrate_channels_to_xyz(
 /// `collected[k]` is channel `k`'s leaf radiance with its spectral-MIS weight already applied
 /// where the leaf was deposited (`refraction::exit_split::leaf_mis_weight`), so no weight is
 /// formed here: this is [`integrate_channels_to_xyz`] with a weight of one, the same
-/// `(400 / N) / 106.856` normalisation and the same CIE tables.
+/// `(400 / N) / CIE_1931_Y_INTEGRAL_5NM` normalisation and the same CIE tables.
 pub(crate) fn integrate_collected_to_xyz(
     collected: &[f32; NUM_CHANNELS],
     lambdas: &[f32; NUM_CHANNELS],
 ) -> Vec3 {
     let mut xyz = Vec3::ZERO;
-    let norm_factor = (400.0 / NUM_CHANNELS as f32) / 106.856;
+    let norm_factor =
+        (400.0 / NUM_CHANNELS as f32) / crate::color::cie1931::CIE_1931_Y_INTEGRAL_5NM;
     let cmfs = cie_1931_cmf_x8(lambdas);
     for k in 0..NUM_CHANNELS {
         xyz += cmfs[k] * (collected[k] * norm_factor);
@@ -115,7 +118,7 @@ pub(crate) fn integrate_collected_to_xyz(
 /// The beam tracer's spectral integration (beam guide §9.1, §14.4).
 ///
 /// The midpoint rule over the fixed node set, `Σ_k w · v_k · c̄(λ_k)` with
-/// `w = (400 / n_lambda) / 106.856` and the same CIE tables as
+/// `w = (400 / n_lambda) / CIE_1931_Y_INTEGRAL_5NM` and the same CIE tables as
 /// [`integrate_channels_to_xyz`]. `node_values[i]` belongs to node `first_node + i` of
 /// `n_lambda`, at its centre `380 + (node + ½) · 400 / n_lambda`.
 #[cfg(feature = "beam")]
@@ -127,7 +130,7 @@ pub fn integrate_nodes_to_xyz(node_values: &[f32], first_node: u32, n_lambda: u3
         reason = "node counts and indices are far below 2^24, exactly representable"
     )]
     let (delta, n_first) = (400.0_f32 / n_lambda.max(1) as f32, first_node as f32);
-    let norm_factor = delta / 106.856;
+    let norm_factor = delta / crate::color::cie1931::CIE_1931_Y_INTEGRAL_5NM;
     let mut xyz = Vec3::ZERO;
     for (i, &value) in node_values.iter().enumerate() {
         #[expect(
@@ -162,7 +165,8 @@ pub(crate) fn integrate_channels_to_xyz_families(
     compat: [u8; NUM_CHANNELS],
 ) -> Vec3 {
     let mut xyz = Vec3::ZERO;
-    let norm_factor = (400.0 / NUM_CHANNELS as f32) / 106.856;
+    let norm_factor =
+        (400.0 / NUM_CHANNELS as f32) / crate::color::cie1931::CIE_1931_Y_INTEGRAL_5NM;
     let cmfs = cie_1931_cmf_x8(lambdas);
     for k in 0..NUM_CHANNELS {
         let family_pdf: f32 = path_pdf

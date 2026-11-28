@@ -7,7 +7,8 @@
 
 use glam::{DMat2, DMat3, DVec2, DVec3};
 
-/// The largest vertex count [`inscribed_polygon`] produces.
+/// The largest vertex count `inscribed_polygon` produces.
+#[cfg(any(test, beam_tests))]
 pub const MAX_INSCRIBED_VERTICES: u32 = 4096;
 
 /// The signed area of the triangle `(0, a, b)` intersected with the disc of squared radius `r2`
@@ -75,11 +76,14 @@ pub fn circle_polygon_area(centre: DVec2, r: f64, poly: &[DVec2]) -> f64 {
 /// polygon `poly`.
 ///
 /// The plane is mapped affinely to the unit circle, [`circle_polygon_area`] is evaluated there and
-/// the result is scaled by `|det axes|`. A singular or non-finite `axes` gives `0`.
+/// the result is scaled by `|det axes|`. A singular or non-finite `axes` gives `0`: singular means
+/// `|det axes|` is at most `f64::EPSILON` times the square of the largest entry, whatever the size
+/// of the ellipse.
 #[must_use]
 pub fn ellipse_polygon_area(centre: DVec2, axes: DMat2, poly: &[DVec2]) -> f64 {
     let det = axes.determinant();
-    if !det.is_finite() || det.abs() <= f64::MIN_POSITIVE {
+    let scale = axes.x_axis.abs().max(axes.y_axis.abs()).max_element();
+    if !det.is_finite() || !scale.is_finite() || det.abs() <= f64::EPSILON * scale * scale {
         return 0.0;
     }
     let inv = axes.inverse();
@@ -94,6 +98,7 @@ pub fn ellipse_polygon_area(centre: DVec2, axes: DMat2, poly: &[DVec2]) -> f64 {
 /// [`MAX_INSCRIBED_VERTICES`] (also the count for a sagitta that is not positive). The polygon is
 /// inside the circle, so it under-covers the disc by at most the sagitta along every edge.
 /// A radius that is not positive and finite, or a `NaN` sagitta, gives an empty polygon.
+#[cfg(any(test, beam_tests))]
 #[must_use]
 pub fn inscribed_polygon(centre: DVec2, r: f64, max_sagitta: f64) -> Vec<DVec2> {
     if !r.is_finite() || r <= 0.0 || max_sagitta.is_nan() {

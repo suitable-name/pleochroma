@@ -17,8 +17,10 @@ use super::{
     },
     values::{
         Cursor, parse_candidates, parse_count, parse_crown_fraction, parse_crown_mode,
-        parse_export_format, parse_ids, parse_lighting, parse_max_move_fraction, parse_max_move_mm,
-        parse_mode, parse_modes, parse_preset, parse_range, parse_ri, parse_targets, set_material,
+        parse_export_format, parse_identify_ppm, parse_ids, parse_lighting,
+        parse_max_move_fraction, parse_max_move_mm, parse_mode, parse_modes, parse_preset,
+        parse_range, parse_ri, parse_row_share, parse_share_floor, parse_share_tolerance,
+        parse_share_view, parse_shift_part, parse_targets, set_material,
     },
 };
 #[cfg(feature = "beam")]
@@ -251,6 +253,14 @@ pub(super) fn parse_optimize(args: &[String]) -> Result<Command, String> {
     let mut seed = 0_u64;
     let mut vary_anchored = false;
     let mut candidates = DEFAULT_CANDIDATES;
+    let mut keep_look = false;
+    let mut share_tolerance = None;
+    let mut share_floor = None;
+    let mut share_view = None;
+    let mut row_search = false;
+    let mut row_share = None;
+    // The first tuning flag given, for the error when `--keep-look` is missing.
+    let mut tuning_flag: Option<&'static str> = None;
     let mut lighting = CANONICAL_LIGHTING_PRESET;
     let mut json = false;
     let (mut out, mut out_dir, mut db) = (None, None, None);
@@ -262,6 +272,27 @@ pub(super) fn parse_optimize(args: &[String]) -> Result<Command, String> {
             "--seed" => seed = parse_seed(cursor.value("--seed")?)?,
             "--vary-anchored" => vary_anchored = true,
             "--candidates" => candidates = parse_candidates(cursor.value("--candidates")?)?,
+            "--keep-look" => keep_look = true,
+            "--share-tolerance" => {
+                share_tolerance = Some(parse_share_tolerance(cursor.number("--share-tolerance")?)?);
+                tuning_flag.get_or_insert("--share-tolerance");
+            }
+            "--share-floor" => {
+                share_floor = Some(parse_share_floor(cursor.number("--share-floor")?)?);
+                tuning_flag.get_or_insert("--share-floor");
+            }
+            "--share-view" => {
+                share_view = Some(parse_share_view(cursor.value("--share-view")?)?);
+                tuning_flag.get_or_insert("--share-view");
+            }
+            "--row-search" => {
+                row_search = true;
+                tuning_flag.get_or_insert("--row-search");
+            }
+            "--row-share" => {
+                row_share = Some(parse_row_share(cursor.number("--row-share")?)?);
+                tuning_flag.get_or_insert("--row-share");
+            }
             "--lighting" => lighting = parse_lighting(cursor.value("--lighting")?)?,
             "--json" => json = true,
             "--out" => out = Some(("--out", cursor.path("--out")?)),
@@ -269,6 +300,9 @@ pub(super) fn parse_optimize(args: &[String]) -> Result<Command, String> {
             "--db" => db = Some(cursor.path("--db")?),
             other => cursor.design_word(other, &mut designs)?,
         }
+    }
+    if let (false, Some(flag)) = (keep_look, tuning_flag) {
+        return Err(format!("{flag} needs --keep-look."));
     }
     let fan = Fan {
         command: "optimize",
@@ -287,6 +321,12 @@ pub(super) fn parse_optimize(args: &[String]) -> Result<Command, String> {
             seed,
             vary_anchored,
             candidates,
+            keep_look,
+            share_tolerance,
+            share_floor,
+            share_view,
+            row_search,
+            row_share,
             lighting,
             json,
             out,
@@ -416,6 +456,8 @@ pub(super) fn parse_census(args: &[String]) -> Result<Command, String> {
     let mut modes = None;
     let mut crown = CrownShift::default();
     let mut budget = DEFAULT_CENSUS_BUDGET;
+    let mut identify_ppm = None;
+    let mut shift_part = None;
     while let Some(word) = cursor.token() {
         match word {
             "--templates" => builtins.templates = true,
@@ -431,6 +473,12 @@ pub(super) fn parse_census(args: &[String]) -> Result<Command, String> {
             "--modes" => modes = Some(parse_modes(cursor.value("--modes")?)?),
             "--crown" => crown = parse_crown_mode(cursor.value("--crown")?)?,
             "--budget" => budget = parse_budget(cursor.value("--budget")?)?,
+            "--identify-ppm" => {
+                identify_ppm = Some(parse_identify_ppm(cursor.number("--identify-ppm")?)?);
+            }
+            "--shift-part" => {
+                shift_part = Some(parse_shift_part(cursor.number("--shift-part")?)?);
+            }
             "--out" => out = Some(cursor.path("--out")?),
             "--out-dir" => out_dir = Some(cursor.path("--out-dir")?),
             other => cursor.design_word(other, &mut files)?,
@@ -452,6 +500,12 @@ pub(super) fn parse_census(args: &[String]) -> Result<Command, String> {
                 .to_string(),
         );
     }
+    let modes = modes.unwrap_or_else(|| vec![Mode::Shift]);
+    if identify_ppm.is_some() && modes != [Mode::Shift] {
+        return Err(
+            "--identify-ppm is an experiment of the shift mode: leave --modes at shift".to_string(),
+        );
+    }
     Ok(Command::Census(CensusArgs {
         files,
         builtins,
@@ -466,9 +520,11 @@ pub(super) fn parse_census(args: &[String]) -> Result<Command, String> {
                 .map(|name| MaterialArg::Named((*name).to_string()))
                 .collect()
         }),
-        modes: modes.unwrap_or_else(|| vec![Mode::Shift]),
+        modes,
         crown,
         budget,
+        identify_ppm,
+        shift_part,
         output,
         out,
         out_dir,

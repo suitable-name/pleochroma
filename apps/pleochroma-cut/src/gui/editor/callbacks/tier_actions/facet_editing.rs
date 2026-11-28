@@ -385,10 +385,7 @@ mod tests {
 
     #[test]
     fn a_missing_position_names_the_tier_and_the_position() {
-        let error = EditError {
-            index: 0,
-            tier_count: 8,
-        };
+        let error = EditError::at(0, 8);
         assert_eq!(
             facet_edit_error_text(&error, 24.0),
             "Tier #1 has no facet at index position 24."
@@ -397,10 +394,7 @@ mod tests {
 
     #[test]
     fn an_out_of_range_tier_keeps_the_errors_own_text() {
-        let error = EditError {
-            index: 9,
-            tier_count: 8,
-        };
+        let error = EditError::at(9, 8);
         assert_eq!(
             facet_edit_error_text(&error, 24.0),
             "tier index 9 out of range (schedule has 8 tier(s))"

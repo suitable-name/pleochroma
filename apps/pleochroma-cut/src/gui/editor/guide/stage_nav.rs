@@ -7,7 +7,13 @@
 //! expected stage.
 
 use super::runtime;
-use crate::{EditorModel, GuideModel, LibraryModel, MainWindow, ParametersModel, gui::commands};
+use crate::{
+    EditorModel, GuideModel, LibraryModel, MainWindow, ParametersModel, ViewportModel,
+    gui::{
+        commands,
+        parameters_dock::{PanelTab, show_panel},
+    },
+};
 use pleochroma_editor::guide::{LibraryPanel, StageView, stage_for};
 use slint::ComponentHandle;
 
@@ -23,7 +29,7 @@ const fn inspector_tab_name(tab: i32) -> &'static str {
     }
 }
 
-/// Human-readable label for parameters dock tab `tab`.
+/// Human-readable label for parameters tab `tab` of the side panel.
 fn parameters_tab_name(tab: &str) -> &'static str {
     match tab {
         "stone" => "Stone parameters",
@@ -31,6 +37,55 @@ fn parameters_tab_name(tab: &str) -> &'static str {
         "render_output" => "Render parameters",
         _ => "parameters",
     }
+}
+
+/// The side panel tab (`ParametersModel.panel_tab`) of the parameters tab named `tab`.
+fn look_tab_index(tab: &str) -> i32 {
+    match tab {
+        "lighting" => PanelTab::Lighting as i32,
+        "render_output" => PanelTab::Render as i32,
+        _ => PanelTab::Stone as i32,
+    }
+}
+
+/// The side panel tab `index` (`ParametersModel.panel_tab`) as the panel's own type.
+const fn panel_tab_of(index: i32) -> PanelTab {
+    match index {
+        0 => PanelTab::Tiers,
+        1 => PanelTab::Stone,
+        2 => PanelTab::Lighting,
+        _ => PanelTab::Render,
+    }
+}
+
+/// What a stage needs of the side panel.
+#[derive(Debug, PartialEq, Eq)]
+enum PanelNeed {
+    /// The stage does not care which tab is open.
+    Nothing,
+    /// This tab (`ParametersModel.panel_tab`), unfolded.
+    Exactly(i32),
+    /// Any of the three look tabs (Stone, Lighting, Render), unfolded.
+    AnyLookTab,
+}
+
+/// The side panel tab a stage needs. A stage that names a parameters tab wants it; otherwise a
+/// stage that asks for the Tiers view or has its controls in the tier editor wants the Tiers tab,
+/// and one that asks for the Look view wants a look tab.
+fn panel_need(
+    tiers_stage: bool,
+    look_stage: bool,
+    parameters_tab: Option<&str>,
+    tier_editor_stage: bool,
+) -> PanelNeed {
+    let fallback = if tiers_stage || tier_editor_stage {
+        PanelNeed::Exactly(PanelTab::Tiers as i32)
+    } else if look_stage {
+        PanelNeed::AnyLookTab
+    } else {
+        PanelNeed::Nothing
+    };
+    parameters_tab.map_or(fallback, |tab| PanelNeed::Exactly(look_tab_index(tab)))
 }
 
 /// Capitalizes the first character of string `s`.
@@ -84,9 +139,8 @@ pub(super) fn check_stage_alignment(ui: &MainWindow) {
     let wanted = stage_for(&guide, step_index);
 
     let active_tab = ui.get_active_tab();
-    let render_view_tab = ui.get_render_view_tab();
-    let is_edit = active_tab == 0 && render_view_tab == 1;
-    let is_live_render = active_tab == 0 && render_view_tab == 0;
+    let is_edit = active_tab == 0 && ui.global::<ViewportModel>().get_view_owner() == 1;
+    let in_design_place = active_tab == 0;
     let library_collapsed = ui.global::<LibraryModel>().get_panel_collapsed();
 
     let editor = ui.global::<EditorModel>();
@@ -97,20 +151,20 @@ pub(super) fn check_stage_alignment(ui: &MainWindow) {
 
     let params = ui.global::<ParametersModel>();
     let params_open = params.get_open();
-    let params_tab = params.get_active_tab();
+    let params_tab = params.get_panel_tab();
 
     let mut actions = Vec::new();
 
     // 1. View alignment
     match wanted.view {
-        StageView::Edit => {
+        StageView::Tiers => {
             if !is_edit {
-                actions.push("switch to Edit view".to_string());
+                actions.push("show your own design".to_string());
             }
         }
-        StageView::LiveRender => {
-            if !is_live_render {
-                actions.push("switch to Live Render view".to_string());
+        StageView::Look => {
+            if !in_design_place {
+                actions.push("go to the Design place".to_string());
             }
         }
         StageView::Either => {}
@@ -147,16 +201,29 @@ pub(super) fn check_stage_alignment(ui: &MainWindow) {
         actions.push("open Design Settings".to_string());
     }
 
-    // 5. Parameters dock
-    if let Some(tab) = wanted.parameters_tab {
-        let expected_idx = match tab {
-            "lighting" => 1,
-            "render_output" => 2,
-            _ => 0,
-        };
-        if !params_open || params_tab != expected_idx {
-            actions.push(format!("open {}", parameters_tab_name(tab)));
+    // 5. Side panel
+    let tier_editor_stage =
+        wanted.inspector_tab.is_some() || wanted.expand_tier_table || wanted.expand_settings;
+    match panel_need(
+        matches!(wanted.view, StageView::Tiers),
+        matches!(wanted.view, StageView::Look),
+        wanted.parameters_tab,
+        tier_editor_stage,
+    ) {
+        PanelNeed::Exactly(index) => {
+            if !params_open || params_tab != index {
+                actions.push(wanted.parameters_tab.map_or_else(
+                    || "open the Tiers tab".to_string(),
+                    |tab| format!("open {}", parameters_tab_name(tab)),
+                ));
+            }
         }
+        PanelNeed::AnyLookTab => {
+            if !params_open || params_tab == PanelTab::Tiers as i32 {
+                actions.push(format!("open {}", parameters_tab_name("stone")));
+            }
+        }
+        PanelNeed::Nothing => {}
     }
 
     if actions.is_empty() {
@@ -168,9 +235,9 @@ pub(super) fn check_stage_alignment(ui: &MainWindow) {
     }
 }
 
-/// Whether a stage that pins no view still needs the 3D tab on screen: its controls are in
-/// the tier editor (inspector, tier table, design settings) or in the Parameters dock, and
-/// both live on that tab only.
+/// Whether a stage that pins no view still needs the Design place on screen: its controls are in
+/// the tier editor (inspector, tier table, design settings) or in the side panel, and both live
+/// on the Design place only.
 const fn needs_3d_tab(tier_editor_stage: bool, parameters_stage: bool) -> bool {
     tier_editor_stage || parameters_stage
 }
@@ -199,17 +266,17 @@ pub(super) fn apply_stage(ui: &MainWindow) {
     let wanted = stage_for(&guide, step_index);
 
     // 1. View transition, through the helpers the palette and the buttons use: they fire the
-    // tab and view callbacks only when something changes (a second "Show Me Where" must not
-    // re-raise "Live Render opened"), and showing Edit gives the viewport back to the design.
-    // A stage that names no view but has its controls in the inspector or the Parameters dock
-    // still needs the 3D tab, where both live; that tab is never locked by a guide.
+    // tab callback only when something changes (a second "Show Me Where" must not re-raise
+    // the "design picture opened" event), and showing the Tiers view gives the picture back to the design. A
+    // stage that names no view but has its controls in the inspector or the side panel still
+    // needs the Design place, where both live; that tab is never locked by a guide.
     let tier_editor_stage =
         wanted.inspector_tab.is_some() || wanted.expand_tier_table || wanted.expand_settings;
     match wanted.view {
-        StageView::Edit => commands::show_edit_view(ui),
-        StageView::LiveRender => {
-            if guide_model.invoke_allows_view_tabs() {
-                commands::show_live_render_view(ui);
+        StageView::Tiers => commands::show_edit_view(ui),
+        StageView::Look => {
+            if guide_model.invoke_allows_view_tabs() && !commands::edit_view_showing(ui) {
+                commands::show_design_picture(ui);
             }
         }
         StageView::Either => {
@@ -262,17 +329,26 @@ pub(super) fn apply_stage(ui: &MainWindow) {
         },
     );
 
-    // 4. Parameters dock
-    if let Some(tab) = wanted.parameters_tab {
-        let idx = match tab {
-            "lighting" => 1,
-            "render_output" => 2,
-            _ => 0,
-        };
-        let parameters = ui.global::<ParametersModel>();
-        if !parameters.get_open() || parameters.get_active_tab() != idx {
-            parameters.invoke_show_tab(idx);
+    // 4. Side panel, through the one helper that opens its tabs
+    let parameters = ui.global::<ParametersModel>();
+    let (panel_open, panel_tab) = (parameters.get_open(), parameters.get_panel_tab());
+    match panel_need(
+        matches!(wanted.view, StageView::Tiers),
+        matches!(wanted.view, StageView::Look),
+        wanted.parameters_tab,
+        tier_editor_stage,
+    ) {
+        PanelNeed::Exactly(index) => {
+            if !panel_open || panel_tab != index {
+                show_panel(ui, panel_tab_of(index));
+            }
         }
+        PanelNeed::AnyLookTab => {
+            if !panel_open || panel_tab == PanelTab::Tiers as i32 {
+                show_panel(ui, PanelTab::Stone);
+            }
+        }
+        PanelNeed::Nothing => {}
     }
 
     // 5. Camera reframe
@@ -301,7 +377,7 @@ mod tests {
     fn capitalize_handles_empty_and_casing() {
         assert_eq!(capitalize(""), "");
         assert_eq!(capitalize("open Tier inspector"), "Open Tier inspector");
-        assert_eq!(capitalize("Switch to Edit view"), "Switch to Edit view");
+        assert_eq!(capitalize("Show your own design"), "Show your own design");
     }
 
     #[test]
@@ -312,33 +388,53 @@ mod tests {
         let actions = vec!["expand Tier Table".to_string()];
         assert_eq!(format_hint(&actions), "Expand Tier Table");
 
-        let actions = vec!["switch to Live Render view".to_string()];
-        assert_eq!(format_hint(&actions), "Switch to Live Render view");
+        let actions = vec!["go to the Design place".to_string()];
+        assert_eq!(format_hint(&actions), "Go to the Design place");
     }
 
     #[test]
     fn format_hint_two_actions() {
         let actions = vec![
-            "switch to Edit view".to_string(),
+            "show your own design".to_string(),
             "open Tier inspector".to_string(),
         ];
         assert_eq!(
             format_hint(&actions),
-            "Switch to Edit view & open Tier inspector"
+            "Show your own design & open Tier inspector"
         );
     }
 
     #[test]
     fn format_hint_three_actions() {
         let actions = vec![
-            "switch to Edit view".to_string(),
+            "show your own design".to_string(),
             "hide Library panel".to_string(),
             "open Tier inspector".to_string(),
         ];
         assert_eq!(
             format_hint(&actions),
-            "Switch to Edit view, hide Library panel & open Tier inspector"
+            "Show your own design, hide Library panel & open Tier inspector"
         );
+    }
+
+    #[test]
+    fn a_stage_names_the_side_panel_tab_it_needs() {
+        // A named parameters tab wins over the view.
+        assert_eq!(
+            panel_need(true, false, Some("lighting"), true),
+            PanelNeed::Exactly(2)
+        );
+        assert_eq!(
+            panel_need(false, true, Some("render_output"), false),
+            PanelNeed::Exactly(3)
+        );
+        // The Tiers view and the tier editor's parts live on the Tiers tab.
+        assert_eq!(panel_need(true, false, None, false), PanelNeed::Exactly(0));
+        assert_eq!(panel_need(false, false, None, true), PanelNeed::Exactly(0));
+        // The Look view wants a look tab; a stage without a view wants nothing.
+        assert_eq!(panel_need(false, true, None, false), PanelNeed::AnyLookTab);
+        assert_eq!(panel_need(false, false, None, false), PanelNeed::Nothing);
+        assert_eq!(look_tab_index("stone"), 1);
     }
 
     #[test]

@@ -18,7 +18,7 @@ use crate::{
         materials::GemMaterial,
         polarization::StokesVector,
         raytracer::{
-            NUM_CHANNELS,
+            MAX_TRACER_BOUNCES, NUM_CHANNELS,
             absorption::{apply_absorption, rotate_stokes_to_plane_of_incidence},
             camera::{FacetFinish, HitRecord, Ray},
             color::{
@@ -41,16 +41,13 @@ use crate::{
             transport::{
                 PathTermination,
                 bounce::{apply_collect_roulette, apply_russian_roulette, dispatch_bounce},
-                path_events::PathEvents,
+                path_events::{PathEvents, event_kind},
                 reference::{KeptFn, ReferenceSample},
                 wrapped_hero_wavelengths,
             },
         },
     },
-    renderer::path_cache::{
-        bounce::EventKind,
-        signature::{BRANCH_SIG_SEED, branch_step, pack_sig},
-    },
+    renderer::path_cache::signature::{BRANCH_SIG_SEED, branch_step, pack_sig},
 };
 use glam::Vec3;
 
@@ -112,19 +109,13 @@ fn apply_surface_glare(stokes: &mut [StokesVector; NUM_CHANNELS], surface_glare:
 /// Emitters are `PerMm`-only: the pseudo-extinction is in 1/mm and the vertex sampling scales
 /// the segment by `absorption_path_scale`. A `ModelUnit` material's scale is
 /// `(W / 7) / MODEL_UNIT_FACE_UP_PATH`, which would make its emitters fluoresce about 2.5x
-/// (1 / K) too weakly. Only `PerMm` physics recipes carry emitters. A zoned medium is not
-/// homogeneous either: the vertex sampler (a single exponential clock at one rate) does not
-/// apply to it.
+/// (1 / K) too weakly. Only `PerMm` physics recipes carry emitters.
 fn debug_assert_fluorescence_supported(material: &GemMaterial, fluorescent: bool) {
     debug_assert!(
         !fluorescent
             || material.absorption_unit == crate::optics::materials::AbsorptionUnit::PerMm
             || material.absorption_path_scale.to_bits() == 1.0_f32.to_bits(),
         "fluorescent emitters need a PerMm material (or an unscaled bare one)"
-    );
-    debug_assert!(
-        !fluorescent || material.zoning.is_none(),
-        "fluorescent emitters are not supported on a zoned material"
     );
 }
 
@@ -270,7 +261,7 @@ pub(super) fn trace_spectral_ray_core(
         &mut split_radiance,
     );
     path.events = events;
-    for bounce in 0..path.scene.max_bounces {
+    for bounce in 0..path.bounce_limit() {
         let flow = path.run_bounce(bounce, &mut primary_hit_out, &mut termination_out);
         if matches!(flow, Flow::Stop) {
             break;
@@ -305,7 +296,7 @@ pub(super) fn trace_spectral_ray_core_reference(
         kept,
     });
     let mut termination_out = None;
-    for bounce in 0..path.scene.max_bounces {
+    for bounce in 0..path.bounce_limit() {
         let flow = path.run_bounce(bounce, &mut primary_hit_out, &mut termination_out);
         if matches!(flow, Flow::Stop) {
             break;
@@ -315,6 +306,13 @@ pub(super) fn trace_spectral_ray_core_reference(
 }
 
 impl<'a> PathState<'a> {
+    /// The number of iterations of the bounce loop: the scene's `max_bounces`, at most
+    /// [`MAX_TRACER_BOUNCES`].
+    #[inline]
+    fn bounce_limit(&self) -> u32 {
+        self.scene.max_bounces.min(MAX_TRACER_BOUNCES)
+    }
+
     /// The per-trace setup: camera spectrum (the hero comb, or the single fluorescence
     /// wavelength), the material/wavelength caches, and the exit-split and NEE contexts.
     ///
@@ -343,7 +341,9 @@ impl<'a> PathState<'a> {
         let material = scene.material;
         let fluorescence = scene.fluorescence;
         let environment = scene.environment;
-        let fluorescent = !fluorescence.is_empty();
+        // A zoned medium is not homogeneous: the vertex sampler (a single exponential clock at one
+        // rate) does not apply to it, so a zoned material traces without fluorescence.
+        let fluorescent = !fluorescence.is_empty() && material.zoning.is_none();
         let enable_exit_splitting = enable_exit_splitting && !fluorescent;
         // The collected leaves are weighted over the exit-splitting families, and their
         // throughput corrections (a rough polish) are not modelled: both must hold.
@@ -477,6 +477,9 @@ impl<'a> PathState<'a> {
         // A-Trous denoiser's guide buffers. Captured only at bounce 0, which is
         // unambiguously the hero channel's own first hit.
         capture_primary_hit(primary_hit_out, bounce, hit);
+        // A ray inside a convex stone that the intersection loses (its exit facet lies within
+        // the restart offset) leaves through the nearest facet it faces.
+        let hit = hit.or_else(|| self.interior_exit_hit());
         let Some(hit_rec) = hit else {
             let flow = self.handle_miss(bounce, phase_pdf_for_mis_this_check, termination_out);
             // A bounce off the glossy tray is not the end of the path: nothing is recorded.
@@ -767,7 +770,7 @@ impl<'a> PathState<'a> {
             };
         let mut collect = ExitCollect {
             active: self.collect_active,
-            credit: bounce + 1 < scene.max_bounces,
+            credit: bounce + 1 < self.bounce_limit(),
             entry_leaf_scale,
             collected: &mut self.collected,
         };
@@ -853,8 +856,8 @@ impl<'a> PathState<'a> {
     /// The white balance is skipped for `HdrMap`. The round trip is not exact in f32 (the two
     /// Bradford matrices are not exact inverses, `max|B*A - I| ~= 5.2e-7`), and the WGSL twin
     /// applies the transform only for the studio rig, so skipping it keeps hybrid CPU/GPU HDR
-    /// frames exact. The final `.max(Vec3::ZERO)` floors `xyz`, since the Bradford LMS matrices
-    /// have negative off-diagonal entries.
+    /// frames exact. The final floor at zero keeps `xyz` non-negative, since the Bradford LMS
+    /// matrices have negative off-diagonal entries; it leaves a NaN component as it is.
     #[inline]
     fn finish(self) -> Vec3 {
         self.finish_with_mask().0
@@ -925,11 +928,7 @@ impl<'a> PathState<'a> {
         let Some(reference) = self.reference.as_mut() else {
             return;
         };
-        let kind = if inside_before == inside_after {
-            EventKind::Reflect
-        } else {
-            EventKind::Transmit
-        };
+        let kind = event_kind(inside_before, inside_after);
         let facet = u32::try_from(facet).unwrap_or(u32::MAX);
         reference.sig = branch_step(reference.sig, facet, kind, is_ext);
         reference.events += 1;
@@ -1000,8 +999,10 @@ impl<'a> PathState<'a> {
                 apply_von_kries_white_balance(xyz, environment_white_balance(environment))
             }
             EnvironmentSource::HdrMap { .. } => xyz,
-        }
-        .max(Vec3::ZERO);
+        };
+        // The floor keeps a NaN component (`f32::max` would turn it into 0), so the sample is
+        // rejected downstream instead of becoming a silently dark component.
+        let xyz = Vec3::from_array(xyz.to_array().map(|c| if c <= 0.0 { 0.0 } else { c }));
         (xyz, live_mask)
     }
 }

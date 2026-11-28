@@ -320,7 +320,7 @@ export component PatternPicker inherits Rectangle {
             PatternNumField {
                 label: "C";
                 value: "" + Math.round(ColorPatternModel.picker_c);
-                hint: "Chroma, how colorful: 0 is grey, about 100 is the most vivid a screen shows.";
+                hint: "Chroma, how colorful: 0 is gray, about 100 is the most vivid a screen shows.";
                 field_width: 52px;
                 committed(text) => {
                     if text.is-float() {

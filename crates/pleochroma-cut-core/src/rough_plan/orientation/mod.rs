@@ -40,6 +40,10 @@ pub mod state;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_cone;
+#[cfg(test)]
+mod tests_lock;
+#[cfg(test)]
 mod tests_search;
 #[cfg(test)]
 mod tests_state;
@@ -47,12 +51,10 @@ mod tests_state;
 pub use alternatives::{
     AlternativeKind, OrientationAlternative, apply_alternative_rules, plan_orientation_alternatives,
 };
-pub use choices::{
-    StoneChoice, apply_suggested_poses, refit_block_piece, refit_shaped_piece, suggested_poses,
-};
+pub use choices::{StoneChoice, apply_suggested_poses, refit_block_piece, refit_shaped_piece};
 pub use lock::{
-    LOCKED_FIRST_NOTE, LockError, LockedLayout, LockedRough, locked_shell, restore_frame,
-    rough_with_locked_pieces,
+    LOCKED_FIRST_NOTE, LockError, LockedRough, RoughFault, ShellFault, locked_shell,
+    locked_shell_around, restore_frame, rough_with_locked_pieces, stone_corners_mm,
 };
 pub use report::{
     OrientationRow, RuleStatus, stone_orientation_in_stone_frame, stone_orientation_row,
@@ -60,7 +62,7 @@ pub use report::{
 pub use resolved::{ResolvedRule, RuleHold, RuleTarget};
 pub use rough::{
     CrystalLengthFit, align_to_edge, align_to_face, fit_to_crystal_length,
-    fit_to_crystal_length_of, orientation_from_color_zones,
+    fit_to_crystal_length_of, fit_to_crystal_length_of_surface, orientation_from_color_zones,
 };
 pub use state::{
     PlanSettingsOverrides, ResolveContext, RuleChoice, RuleLine, RuleSetting, RuleSource,

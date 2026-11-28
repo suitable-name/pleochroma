@@ -10,6 +10,7 @@ use crate::{
             state::EditorState,
             view::{deep_solve_tier_rows, format_deep_solve_report},
         },
+        render::render_hold::{self, HoldReason},
         show_toast,
         tutorial_events::raise,
     },
@@ -127,6 +128,33 @@ fn capture_deep_solve_run_prep(st: &EditorState, run_epoch: &Arc<AtomicU64>) -> 
     }
 }
 
+/// Lists the Deep Solve run in the activity registry and remembers its id for the cancel path.
+///
+/// `auto_solve::activity()` is `None` only if this fires before `auto_solve::init`, which cannot
+/// happen in practice; the run then simply has no activity entry. The cancel closure goes through
+/// `state`, so it always cancels the current `EditorState::deep_solve`.
+fn register_deep_solve_activity(state: &Rc<RefCell<EditorState>>) -> Option<u64> {
+    let activity = auto_solve::activity();
+    let activity_id = activity.as_ref().map(|a| {
+        a.start(
+            "deep_solve",
+            "Deep Solve",
+            Some({
+                let state = Rc::clone(state);
+                Box::new(move || {
+                    if let Some(handle) = state.borrow().deep_solve.as_ref() {
+                        handle.cancel();
+                    }
+                })
+            }),
+        )
+    });
+    if activity_id.is_some() {
+        DEEP_SOLVE_ACTIVITY_ID.with(|cell| *cell.borrow_mut() = activity_id);
+    }
+    activity_id
+}
+
 /// The `on_deep_solve` handler's body, split out of [`setup_deep_solve_callback`] to keep that
 /// function under clippy's function-length lint. See that function for `run_epoch`.
 fn begin_deep_solve_run(
@@ -168,6 +196,8 @@ fn begin_deep_solve_run(
     LAST_DEEP_SOLVE_DELTAS.with(|cell| cell.borrow_mut().clear());
 
     ui.global::<EditorModel>().set_deep_solve_running(true);
+    // The live render waits for the run; every way the run finishes lets go of it again.
+    render_hold::begin_installed(ui, HoldReason::DeepSolve);
     ui.global::<EditorModel>()
         .set_deep_solve_status("Deep solving... 0.0s elapsed".into());
     ui.global::<EditorModel>()
@@ -175,27 +205,7 @@ fn begin_deep_solve_run(
     raise(ui, DEEP_SOLVE_STARTED);
 
     // Registered before the worker spawns, so the status strip lists it from the first frame.
-    // `auto_solve::activity()` is `None` only if this fires before `auto_solve::init`, which
-    // cannot happen in practice; the run then simply has no activity entry. The cancel closure
-    // goes through `state`, so it always cancels the current `EditorState::deep_solve`.
-    let activity = auto_solve::activity();
-    let activity_id = activity.as_ref().map(|a| {
-        a.start(
-            "deep_solve",
-            "Deep Solve",
-            Some({
-                let state = Rc::clone(state);
-                Box::new(move || {
-                    if let Some(handle) = state.borrow().deep_solve.as_ref() {
-                        handle.cancel();
-                    }
-                })
-            }),
-        )
-    });
-    if activity_id.is_some() {
-        DEEP_SOLVE_ACTIVITY_ID.with(|cell| *cell.borrow_mut() = activity_id);
-    }
+    let activity_id = register_deep_solve_activity(state);
 
     let ui_weak = ui.as_weak();
     let handle = deep_solve::spawn_deep_solve(
@@ -234,6 +244,9 @@ fn begin_deep_solve_run(
             if run_epoch_done.load(AtomicOrdering::Relaxed) != this_run {
                 return;
             }
+            // Result, error, cancel or a replaced design: the run is over. A superseded run
+            // returned above, so a newer run keeps its hold.
+            render_hold::end_installed(ui, HoldReason::DeepSolve);
             // The design was replaced (New / Load Selected / Open) while this run was in flight.
             // Return before touching the busy flag or the panel: a fresh Deep Solve may already
             // be running on the new design, and this stale completion would overwrite its state.

@@ -108,10 +108,10 @@ export component AttachmentsView inherits Rectangle {
     callback copy_file_url(string);
     copy_file_url(url) => { LibraryModel.copy_text(url); }
 
-    // The exports of the design open in Edit need that design; the still and the tilt video are
+    // The exports of the open design need that design; the still and the tilt video are
     // rendered from the live view and ask for what they need in their own dialogs.
     property <bool> has_edit_design: EditorModel.enabled && EditorModel.has_design && GuideModel.allows_file_ops();
-    property <string> edit_reason: "Open the design in Edit first.";
+    property <string> edit_reason: "Open a design in the Design view first.";
 
     // Cards per row: at least 330 px a card.
     property <length> gap: 14px;
@@ -192,7 +192,7 @@ export component AttachmentsView inherits Rectangle {
                 Text { text: "Make:"; font-size: 13px; color: Theme.text-muted; vertical-alignment: center; }
                 KitButton {
                     text: "Picture…";
-                    hint: "Render a picture of the design in the Live Render view and save it.";
+                    hint: "Render a picture of the design and save it.";
                     clicked => { ExportModel.is_open = true; }
                 }
                 KitButton {
@@ -207,19 +207,19 @@ export component AttachmentsView inherits Rectangle {
                 KitButton {
                     text: "Cutting Sheet (PDF)…";
                     enabled: root.has_edit_design;
-                    hint: root.has_edit_design ? "The standard one-page cutting instructions of the design open in Edit, ready to print." : root.edit_reason;
+                    hint: root.has_edit_design ? "The standard one-page cutting instructions of the open design, ready to print." : root.edit_reason;
                     clicked => { EditorModel.export_cutting_sheet_pdf(); }
                 }
                 KitButton {
                     text: "Edited .asc…";
                     enabled: root.has_edit_design;
-                    hint: root.has_edit_design ? "Write the design as edited in Edit to an .asc file. Your library is not updated." : root.edit_reason;
+                    hint: root.has_edit_design ? "Write the design as edited to an .asc file. Your library is not updated." : root.edit_reason;
                     clicked => { EditorModel.export_asc(); }
                 }
                 if GuideModel.shows_advanced(): KitButton {
                     text: ".gcs…";
                     enabled: root.has_edit_design;
-                    hint: root.has_edit_design ? "Experimental: write the design open in Edit as a Gem Cut Studio file." : root.edit_reason;
+                    hint: root.has_edit_design ? "Experimental: write the open design as a Gem Cut Studio file." : root.edit_reason;
                     clicked => { EditorModel.export_gcs(); }
                 }
                 Rectangle { horizontal-stretch: 1; min-width: 0px; }

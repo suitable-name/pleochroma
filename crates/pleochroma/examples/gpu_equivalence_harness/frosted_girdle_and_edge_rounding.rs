@@ -1,12 +1,10 @@
 //! GPU port checks for the frosted (bruted) girdle finish and facet edge rounding
 //! (shading-normal perturbation).
 
-use pleochroma::renderer::gpu::{
-    GpuContext, estimator_check, shading_normal_check, transport_check,
-};
+use pleochroma::renderer::gpu::{GpuContext, estimator_check, shading_normal_check};
 
 use crate::{
-    common::{report_image_comparison_material, report_transport_ulp_check},
+    common::{furnace_has_samples, report_furnace_components, report_image_comparison_material},
     summary::{UlpComparison, UlpTier, record_ulp},
 };
 
@@ -27,7 +25,7 @@ fn report_furnace_frosted_girdle(ctx: &GpuContext) -> bool {
     // diffuse scattering makes the estimator heavier-tailed under Russian roulette, so it
     // converges more slowly. See `FurnaceResult::passed_frosted_girdle` and
     // `FROSTED_FURNACE_CONVERGENCE_TOLERANCE`. The z-score gate below stays tight.
-    let passed = result.passed_frosted_girdle();
+    let passed = result.passed_frosted_girdle() && furnace_has_samples(&result);
     println!("{}", if passed { "PASS" } else { "FAIL" });
     println!(
         "  analytic target XYZ = {:?}",
@@ -53,6 +51,7 @@ fn report_furnace_frosted_girdle(ctx: &GpuContext) -> bool {
         "  CPU-vs-GPU pooled z-score (X,Y,Z) = ({:.3}, {:.3}, {:.3})",
         result.cpu_gpu_z[0], result.cpu_gpu_z[1], result.cpu_gpu_z[2]
     );
+    report_furnace_components("frosted girdle", &result, passed);
     passed
 }
 
@@ -61,24 +60,13 @@ fn report_furnace_frosted_girdle(ctx: &GpuContext) -> bool {
 pub fn run_task2_frosted_girdle_checks(ctx: &GpuContext) -> bool {
     println!();
     println!("== GPU port: frosted (bruted) girdle finish ==");
-    let cosine_hemisphere_passed = report_transport_ulp_check(
-        "cosine_weighted_hemisphere",
-        &transport_check::run_cosine_hemisphere(ctx),
-    );
-    let frosted_bounce_passed = report_transport_ulp_check(
-        "apply_frosted_bounce",
-        &transport_check::run_frosted_bounce(ctx),
-    );
     let furnace_frosted_passed = report_furnace_frosted_girdle(ctx);
     let image_comparison_frosted_passed = report_image_comparison_material(
         "Diamond, frosted girdle",
         &estimator_check::run_image_comparison_frosted_girdle(ctx),
     );
 
-    cosine_hemisphere_passed
-        && frosted_bounce_passed
-        && furnace_frosted_passed
-        && image_comparison_frosted_passed
+    furnace_frosted_passed && image_comparison_frosted_passed
 }
 
 // ---------------------------------------------------------------------------------
@@ -93,7 +81,7 @@ fn report_furnace_edge_rounding(ctx: &GpuContext) -> bool {
          energy-conserving) ... "
     );
     let result = estimator_check::run_furnace_edge_rounding(ctx);
-    let passed = result.passed_edge_rounding();
+    let passed = result.passed_edge_rounding() && furnace_has_samples(&result);
     println!("{}", if passed { "PASS" } else { "FAIL" });
     println!(
         "  analytic target XYZ = {:?}",
@@ -119,6 +107,7 @@ fn report_furnace_edge_rounding(ctx: &GpuContext) -> bool {
         "  CPU-vs-GPU pooled z-score (X,Y,Z) = ({:.3}, {:.3}, {:.3})",
         result.cpu_gpu_z[0], result.cpu_gpu_z[1], result.cpu_gpu_z[2]
     );
+    report_furnace_components("edge rounding", &result, passed);
     passed
 }
 

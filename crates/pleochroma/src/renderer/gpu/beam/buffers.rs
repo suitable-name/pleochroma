@@ -3,10 +3,22 @@
 //! They hold the batch's packed leaves and per-tile
 //! offsets, uploaded once; the prefix-sum fragment plan; the caps rule that halves a batch;
 //! and the fixed-order per-pixel reduction of the fragment slots (§14.7 item 2).
+//!
+//! # Coordinates
+//!
+//! Leaf and kept-region vertices are stored as absolute `f32` image coordinates and made
+//! pixel-local only inside the fragment kernel. The spacing of `f32` is about 2.4e-4 px at
+//! x = 4000 and about 4.9e-4 px at x = 7680, so on an 8K frame a vertex has about 5e-4 px of
+//! resolution. The GPU beams and the kept test round alike and agree with each other; the CPU
+//! engine shades the `f64` polygon, so pixels along leaf edges can differ between a GPU-shaded and
+//! a CPU-shaded batch by up to about 5e-4 relative.
 
 use std::{
     ops::Range,
-    sync::{Arc, PoisonError, atomic::AtomicBool},
+    sync::{
+        Arc, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use bytemuck::{Pod, Zeroable};
@@ -48,8 +60,6 @@ pub struct LeafBufferSet {
     pub vertices: wgpu::Buffer,
     /// `GpuLeafNode` array.
     pub nodes: wgpu::Buffer,
-    /// The per-tile CSR offsets.
-    pub tile_offsets: wgpu::Buffer,
     /// The number of leaves.
     pub leaf_count: u32,
 }
@@ -64,15 +74,61 @@ pub fn leaf_binding_limit(ctx: &GpuContext) -> u64 {
         .min(limits.max_buffer_size)
 }
 
-/// The byte size of the largest of the four leaf buffers of `packed` (each is padded to one
+/// What an error scope caught while beam buffers were created or work was submitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScopeFault {
+    /// The device ran out of memory.
+    OutOfMemory,
+    /// wgpu reported a validation error.
+    Validation,
+}
+
+/// Runs `body` inside an out-of-memory and a validation error scope of `ctx`'s device.
+///
+/// An error raised by `body` is captured here instead of reaching the uncaptured-error handler,
+/// which would mark the whole context failed; the caller declines the piece or batch instead.
+/// Out of memory takes precedence over a validation error.
+///
+/// # Errors
+///
+/// [`ScopeFault`] when a scope caught an error; the value `body` made is dropped.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn with_error_scopes<T>(ctx: &GpuContext, body: impl FnOnce() -> T) -> Result<T, ScopeFault> {
+    let memory = ctx.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let validation = ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let value = body();
+    let invalid = pollster::block_on(validation.pop());
+    let exhausted = pollster::block_on(memory.pop());
+    if let Some(error) = exhausted {
+        tracing::warn!(%error, "a beam allocation ran out of device memory");
+        return Err(ScopeFault::OutOfMemory);
+    }
+    if let Some(error) = invalid {
+        tracing::warn!(%error, "a beam GPU call failed validation");
+        return Err(ScopeFault::Validation);
+    }
+    Ok(value)
+}
+
+/// Runs `body`; the browser build has no blocking error-scope pop.
+///
+/// # Errors
+///
+/// Never.
+#[cfg(target_arch = "wasm32")]
+pub fn with_error_scopes<T>(ctx: &GpuContext, body: impl FnOnce() -> T) -> Result<T, ScopeFault> {
+    let _ = ctx;
+    Ok(body())
+}
+
+/// The byte size of the largest of the three leaf buffers of `packed` (each is padded to one
 /// element on upload, so an empty array counts one element).
 #[must_use]
 pub fn max_leaf_buffer_bytes(packed: &PackedLeaves) -> u64 {
     [
-        packed.headers.len() as u64 * HEADER_BYTES,
-        packed.vertices.len() as u64 * VERTEX_BYTES,
-        packed.nodes.len() as u64 * NODE_BYTES,
-        packed.tile_offsets.len() as u64 * OFFSET_BYTES,
+        packed.headers.len().max(1) as u64 * HEADER_BYTES,
+        packed.vertices.len().max(1) as u64 * VERTEX_BYTES,
+        packed.nodes.len().max(1) as u64 * NODE_BYTES,
     ]
     .into_iter()
     .max()
@@ -92,7 +148,7 @@ fn upload_padded<T: Pod>(device: &wgpu::Device, label: &str, data: &[T]) -> wgpu
 
 impl LeafBufferSet {
     /// Uploads `packed`; `None` when a buffer would exceed the device's storage-binding limit or
-    /// the batch is empty (the caller halves the batch or declines the tile to the CPU).
+    /// the batch has no leaf (the caller skips such a piece, see `shade_into_slots`).
     #[must_use]
     pub fn upload(ctx: &GpuContext, packed: &PackedLeaves) -> Option<Self> {
         if packed.headers.is_empty() || max_leaf_buffer_bytes(packed) > leaf_binding_limit(ctx) {
@@ -104,7 +160,6 @@ impl LeafBufferSet {
             headers: upload_padded(device, "beam leaf headers", &packed.headers),
             vertices: upload_padded(device, "beam leaf vertices", &packed.vertices),
             nodes: upload_padded(device, "beam leaf nodes", &packed.nodes),
-            tile_offsets: upload_padded(device, "beam tile offsets", &packed.tile_offsets),
             leaf_count,
         })
     }
@@ -153,8 +208,10 @@ fn leaf_pixel_rect(vertices: &[GpuLeafVertex], size: (u32, u32)) -> [u32; 4] {
     }
     let x0 = clamp_to_pixel(f64::from(min_x + 0.5), size.0);
     let y0 = clamp_to_pixel(f64::from(min_y + 0.5), size.1);
-    let x1 = clamp_to_pixel(f64::from((max_x + 0.5).floor()) + 1.0, size.0);
-    let y1 = clamp_to_pixel(f64::from((max_y + 0.5).floor()) + 1.0, size.1);
+    // The cell of pixel `k` is `[k - 0.5, k + 0.5)`, so an edge exactly on a cell boundary does
+    // not reach into the next pixel: the exclusive end is the ceiling.
+    let x1 = clamp_to_pixel(f64::from((max_x + 0.5).ceil()), size.0);
+    let y1 = clamp_to_pixel(f64::from((max_y + 0.5).ceil()), size.1);
     if x1 <= x0 || y1 <= y0 {
         return EMPTY;
     }
@@ -164,10 +221,13 @@ fn leaf_pixel_rect(vertices: &[GpuLeafVertex], size: (u32, u32)) -> [u32; 4] {
 impl FragmentPlan {
     /// The plan of `packed` for an image of `size` pixels.
     ///
-    /// Each leaf's rectangle is `floor(min + 0.5) .. floor(max + 0.5) + 1` of its image polygon,
-    /// clipped to the image (an empty rectangle is all zero); `first_fragment` is the exclusive
+    /// Each leaf's rectangle is `floor(min + 0.5) .. ceil(max + 0.5)` of its image polygon (the
+    /// cells of the pixels it overlaps), clipped to the image (an empty rectangle is all zero);
+    /// `first_fragment` is the exclusive
     /// prefix sum of the rectangles' pixel counts with the total appended. The sum saturates at
-    /// `u32::MAX`; [`split_into_batches`] never lets a dispatched batch get near that.
+    /// `u32::MAX`; [`split_into_batches`] never lets a dispatched batch get near that. A header
+    /// whose vertex range lies outside the vertex array gets an empty rectangle here, while
+    /// [`sub_batch`] rejects the same header.
     #[must_use]
     pub fn from_leaves(packed: &PackedLeaves, size: (u32, u32)) -> Self {
         let mut first_fragment = Vec::with_capacity(packed.headers.len() + 1);
@@ -181,7 +241,8 @@ impl FragmentPlan {
                 .and_then(|end| packed.vertices.get(first..end))
                 .unwrap_or(&[]);
             let rect = leaf_pixel_rect(vertices, size);
-            let pixels = (rect[2] - rect[0]) * (rect[3] - rect[1]);
+            let pixels = u32::try_from(u64::from(rect[2] - rect[0]) * u64::from(rect[3] - rect[1]))
+                .unwrap_or(u32::MAX);
             running = running.saturating_add(pixels);
             pixel_rects.push(rect);
         }
@@ -270,9 +331,20 @@ pub struct PixelCsr {
 }
 
 impl PixelCsr {
-    /// The CSR of `plan`, built by a deterministic two-pass counting sort.
+    /// The CSR of `plan`, built by a deterministic two-pass counting sort; the empty CSR when the
+    /// slot count does not fit 32 bits (see [`Self::try_from_plan`]).
     #[must_use]
     pub fn from_plan(plan: &FragmentPlan) -> Self {
+        Self::try_from_plan(plan).unwrap_or_else(|| Self {
+            offsets: vec![0],
+            ..Self::default()
+        })
+    }
+
+    /// [`Self::from_plan`], `None` when the plan's slot count does not fit 32 bits (a saturated
+    /// plan) or its rectangles do not match its offsets.
+    #[must_use]
+    pub fn try_from_plan(plan: &FragmentPlan) -> Option<Self> {
         let rects = || {
             plan.pixel_rects
                 .iter()
@@ -280,10 +352,10 @@ impl PixelCsr {
                 .filter(|(rect, _)| rect[2] > rect[0] && rect[3] > rect[1])
         };
         let Some(bounds) = bounding_rect(&plan.pixel_rects) else {
-            return Self {
+            return Some(Self {
                 offsets: vec![0],
                 ..Self::default()
-            };
+            });
         };
         let width = bounds[2] - bounds[0];
         let height = bounds[3] - bounds[1];
@@ -299,7 +371,7 @@ impl PixelCsr {
         }
         let mut running = 0_u32;
         for offset in &mut offsets {
-            running += *offset;
+            running = running.checked_add(*offset)?;
             *offset = running;
         }
         let mut cursor = offsets.clone();
@@ -310,18 +382,20 @@ impl PixelCsr {
                 let row = (y - bounds[1]) as usize * width as usize;
                 for x in rect[0]..rect[2] {
                     let pixel = row + (x - bounds[0]) as usize;
-                    let slot = first + (y - rect[1]) * rect_width + (x - rect[0]);
-                    slots[cursor[pixel] as usize] = slot;
+                    let slot = first
+                        .checked_add((y - rect[1]).checked_mul(rect_width)?)?
+                        .checked_add(x - rect[0])?;
+                    *slots.get_mut(cursor[pixel] as usize)? = slot;
                     cursor[pixel] += 1;
                 }
             }
         }
-        Self {
+        Some(Self {
             origin: (bounds[0], bounds[1]),
             size: (width, height),
             offsets,
             slots,
-        }
+        })
     }
 
     /// The number of pixels of the rectangle.
@@ -368,6 +442,11 @@ struct ReduceParams {
     lanes: [u32; 4],
 }
 
+// The reduction shader reads this uniform as `vec4<u32>`; the leaf structs are the 32, 24 and 8
+// byte `BmLeafHeader`, `BmLeafVertex` and `BmLeafNode` of `fragments.wgsl`.
+const _: () = assert!(size_of::<ReduceParams>() == 16);
+const _: () = assert!(HEADER_BYTES == 32 && VERTEX_BYTES == 24 && NODE_BYTES == 8);
+
 /// The reduction pipeline of `ctx`'s device, compiled once.
 fn reduce_pipeline_for(ctx: &GpuContext) -> Arc<wgpu::ComputePipeline> {
     let mut slot = ctx
@@ -406,6 +485,7 @@ fn reduce_grid(ctx: &GpuContext, count: u32) -> Option<(u32, u32)> {
 /// be a storage buffer of `vec4<f32>` fragment slots indexed by the CSR. The compute pipeline is
 /// compiled once per device, and the call declines before allocating when a buffer would exceed
 /// the device's binding limit or the dispatch grid would exceed its group limit.
+#[cfg(test)]
 #[must_use]
 pub fn reduce_beam_fragments(
     ctx: &GpuContext,
@@ -447,22 +527,31 @@ pub struct ReduceScratch {
     staging: Option<Grown>,
     params: Option<wgpu::Buffer>,
     allocations: u32,
+    /// Set by a reduction whose readback failed (its staging buffer was destroyed): the next
+    /// submission starts from fresh buffers.
+    faulted: Arc<AtomicBool>,
+    /// Set while a submitted reduction has not been finished or dropped: a second submission on
+    /// the same buffers would map the staging buffer twice.
+    in_flight: Arc<AtomicBool>,
 }
 
 impl ReduceScratch {
     /// How many buffer allocations this set has made (a test seam: reuse keeps it flat).
+    #[cfg(test)]
     #[must_use]
     pub const fn allocations(&self) -> u32 {
         self.allocations
     }
 
-    /// Drops every buffer unless they were made on `ctx`'s device.
+    /// Drops every buffer unless they were made on `ctx`'s device and the last readback left
+    /// the staging buffer usable.
     fn adopt(&mut self, ctx: &GpuContext) {
         let same = self
             .owner
             .as_ref()
             .is_some_and(|owner| Arc::ptr_eq(owner, &ctx.validation_error_seen));
-        if !same {
+        let faulted = self.faulted.swap(false, Ordering::AcqRel);
+        if !same || faulted {
             *self = Self {
                 owner: Some(Arc::clone(&ctx.validation_error_seen)),
                 allocations: self.allocations,
@@ -483,7 +572,13 @@ fn grow<'a>(
 ) -> &'a wgpu::Buffer {
     let previous = slot.as_ref().map_or(0, |grown| grown.bytes);
     let make = |bytes: u64| {
-        let bytes = bytes.next_multiple_of(16);
+        // Rounded up to 16 bytes, but never past the limit the caller checked `need` against.
+        let rounded = bytes.next_multiple_of(16);
+        let bytes = if rounded > limit {
+            limit.max(need).next_multiple_of(4)
+        } else {
+            rounded
+        };
         Grown {
             buffer: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -509,6 +604,16 @@ pub struct PendingReduction {
     staging: Option<wgpu::Buffer>,
     copy: Option<wgpu::SubmissionIndex>,
     receiver: Option<std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>>,
+    /// The scratch's fault flag, set when the readback fails and destroys the staging buffer.
+    faulted: Arc<AtomicBool>,
+    /// The scratch's in-flight flag, cleared when this reduction is finished or dropped.
+    in_flight: Arc<AtomicBool>,
+}
+
+impl Drop for PendingReduction {
+    fn drop(&mut self) {
+        self.in_flight.store(false, Ordering::Release);
+    }
 }
 
 impl PendingReduction {
@@ -531,16 +636,25 @@ impl PendingReduction {
     /// The body of [`Self::finish`]; `note` is the context to record an abandoned wait on.
     ///
     /// On every failure the staging buffer is destroyed, so its pending map callback fires with an
-    /// error now instead of keeping a mapped buffer alive after the caller drops its scratch.
+    /// error now instead of keeping a mapped buffer alive after the caller drops its scratch, and
+    /// the scratch is marked faulted so its next submission allocates new buffers.
     fn finish_with(
-        self,
+        mut self,
         device: &wgpu::Device,
         note: Option<&GpuContext>,
     ) -> Option<Vec<[f32; 4]>> {
         if self.pixels == 0 {
             return Some(Vec::new());
         }
-        let (staging, copy, receiver) = (self.staging?, self.copy?, self.receiver?);
+        let (staging, copy, receiver) = (
+            self.staging.take()?,
+            self.copy.take()?,
+            self.receiver.take()?,
+        );
+        let fail = |staging: &wgpu::Buffer| {
+            self.faulted.store(true, Ordering::Release);
+            staging.destroy();
+        };
         if let Err(error) = device.poll(wgpu::PollType::Wait {
             submission_index: Some(copy.clone()),
             timeout: Some(compute::GPU_WAIT_TIMEOUT),
@@ -549,26 +663,26 @@ impl PendingReduction {
             if let Some(ctx) = note {
                 note_abandoned(ctx, copy);
             }
-            staging.destroy();
+            fail(&staging);
             return None;
         }
         match receiver.recv_timeout(compute::GPU_WAIT_TIMEOUT) {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 tracing::warn!(%error, "beam reduction readback mapping failed");
-                staging.destroy();
+                fail(&staging);
                 return None;
             }
             Err(error) => {
                 tracing::warn!(%error, "beam reduction readback callback did not fire");
-                staging.destroy();
+                fail(&staging);
                 return None;
             }
         }
         let bytes = self.pixels as u64 * SLOT_BYTES;
         let sums = {
             let Ok(data) = staging.slice(0..bytes).get_mapped_range() else {
-                staging.destroy();
+                fail(&staging);
                 return None;
             };
             bytemuck::cast_slice::<u8, [f32; 4]>(&data).to_vec()
@@ -727,6 +841,8 @@ pub fn submit_reduction(
             staging: None,
             copy: None,
             receiver: None,
+            faulted: Arc::default(),
+            in_flight: Arc::default(),
         });
     }
     let count = u32::try_from(pixels).ok()?;
@@ -739,6 +855,9 @@ pub fn submit_reduction(
     let (groups_x, groups_y) = reduce_grid(ctx, count)?;
     let pipeline = reduce_pipeline_for(ctx);
     scratch.adopt(ctx);
+    if scratch.in_flight.swap(true, Ordering::AcqRel) {
+        return None;
+    }
     let (device, queue) = (&ctx.device, &ctx.queue);
     let out_bytes = pixels as u64 * SLOT_BYTES;
     let ReduceBuffers {
@@ -783,6 +902,8 @@ pub fn submit_reduction(
         staging: Some(staging.clone()),
         copy: Some(copy),
         receiver: Some(receiver),
+        faulted: Arc::clone(&scratch.faulted),
+        in_flight: Arc::clone(&scratch.in_flight),
     })
 }
 
@@ -905,14 +1026,15 @@ pub fn split_into_batches(
 pub fn sub_batch(packed: &PackedLeaves, tiles: Range<usize>) -> Option<PackedLeaves> {
     let leaf_start = *packed.tile_offsets.get(tiles.start)? as usize;
     let leaf_end = *packed.tile_offsets.get(tiles.end)? as usize;
+    let base = *packed.tile_offsets.get(tiles.start)?;
     let mut sub = PackedLeaves {
         tiles: packed.tiles.get(tiles.clone())?.to_vec(),
         tile_offsets: packed
             .tile_offsets
             .get(tiles.start..=tiles.end)?
             .iter()
-            .map(|&offset| offset - packed.tile_offsets[tiles.start])
-            .collect(),
+            .map(|&offset| offset.checked_sub(base))
+            .collect::<Option<Vec<u32>>>()?,
         ..PackedLeaves::default()
     };
     for header in packed.headers.get(leaf_start..leaf_end)? {

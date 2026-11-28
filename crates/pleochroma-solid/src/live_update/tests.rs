@@ -1,10 +1,6 @@
 //! Tests for [`super`].
 
 use super::*;
-// Only `crackotto_step_design` (below) needs these, and it is itself
-// `#[cfg(not(target_arch = "wasm32"))]`.
-#[cfg(not(target_arch = "wasm32"))]
-use pleochroma::geometry::meet_solver::{Block, classify_blocks, meet_tier_inputs_from_asc};
 use pleochroma_cut_core::{ConstraintTier, PreformSpec, ScheduleMeta};
 use std::cell::Cell;
 
@@ -552,53 +548,13 @@ fn display_geometry_pairs_each_step_s_tools_with_its_planes() {
 /// (`timing_resolve_dirty_on_crackotto_step_103_tier`) is gated the same way.
 #[cfg(not(target_arch = "wasm32"))]
 const CRACKOTTO_STEP_ASC: &str =
-    include_str!("../../../pleochroma-cut-core/src/optimize_cost_probe_crackotto_step.asc");
+    include_str!("../../../pleochroma-cut-core/tests/data/optimize_cost_probe_crackotto_step.asc");
 
 #[cfg(not(target_arch = "wasm32"))]
 fn crackotto_step_design() -> Design {
     let schedule =
         pleochroma_formats::asc::parse_asc(CRACKOTTO_STEP_ASC).expect("fixture must parse");
-    let mut inputs = meet_tier_inputs_from_asc(&schedule);
-    let blocks = classify_blocks(&inputs);
-    for block in [Block::Crown, Block::Pavilion, Block::Girdle] {
-        let anchored = inputs
-            .iter()
-            .zip(&blocks)
-            .any(|(t, &b)| b == block && matches!(t.constraint, MeetConstraint::ScaleReference(_)));
-        if anchored {
-            continue;
-        }
-        if let Some(i) = (0..inputs.len()).find(|&i| blocks[i] == block) {
-            inputs[i].constraint = MeetConstraint::ScaleReference(schedule.tiers[i].mast);
-        }
-    }
-    let tiers = inputs
-        .into_iter()
-        .zip(&schedule.tiers)
-        .map(|(input, original)| ConstraintTier {
-            angle_deg: input.angle_deg,
-            name: original.name.clone(),
-            indices: input.indices,
-            constraint: input.constraint,
-            imported_meet: None,
-            original_notes: None,
-            detached: Vec::new(),
-        })
-        .collect();
-    Design::new(
-        PreformSpec::block(2.0, 1.0, 2.0),
-        ScheduleMeta {
-            gemcad_version: schedule.gemcad_version.clone(),
-            gear_teeth: schedule.gear_teeth,
-            gear_reference_angle: schedule.gear_reference_angle,
-            symmetry_order: schedule.symmetry_order,
-            mirror: schedule.mirror,
-            refractive_index: schedule.refractive_index,
-            headers: schedule.headers.clone(),
-            footnotes: schedule.footnotes,
-        },
-        tiers,
-    )
+    Design::from_asc_schedule_with_meets(PreformSpec::block(2.0, 1.0, 2.0), &schedule)
 }
 
 /// Timing measurement, not a correctness check. It calls `Design::resolve_dirty` directly

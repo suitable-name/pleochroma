@@ -16,6 +16,8 @@ fn v14_stream_events_round_trip_with_and_without_payloads() {
             payload_len: 40,
             encoding: PayloadEncoding::ShuffleZstd { level: 1 },
             raw_len: 48,
+            width: 2,
+            height: 2,
         }),
         StreamEvent::Preview(PreviewHeader {
             request_id: 2,
@@ -85,13 +87,19 @@ fn v14_stream_events_round_trip_with_and_without_payloads() {
     }
 }
 
-/// Pins the `StreamEvent` discriminants: each variant keeps its index, and new ones are
-/// appended.
+/// Pins the `StreamEvent` discriminants of the first six variants: each keeps its index, and
+/// new ones are appended.
 #[test]
 fn stream_event_discriminants_are_append_only() {
     let first_byte = |e: &StreamEvent| postcard::to_allocvec(e).unwrap()[0];
     assert_eq!(
-        first_byte(&StreamEvent::Frame(FrameHeader::for_payload(1, 0, 1, &[]))),
+        first_byte(&StreamEvent::Frame(FrameHeader::for_payload_sized(
+            1,
+            0,
+            1,
+            (0, 0),
+            &[]
+        ))),
         0
     );
     assert_eq!(
@@ -112,6 +120,19 @@ fn stream_event_discriminants_are_append_only() {
         2
     );
     assert_eq!(
+        first_byte(&StreamEvent::Done(Done {
+            request_id: 1,
+            cancelled: false,
+            stats: Stats {
+                samples_done: 0,
+                requested_cadence_ms: 0,
+                effective_cadence_ms: 0,
+                reclaimed_samples: 0,
+            },
+        })),
+        3
+    );
+    assert_eq!(
         first_byte(&StreamEvent::Error(ErrorMsg {
             code: 1,
             message: String::new(),
@@ -120,6 +141,63 @@ fn stream_event_discriminants_are_append_only() {
         4
     );
     assert_eq!(first_byte(&StreamEvent::Pong { nonce: 1 }), 5);
+}
+
+/// Pins the `StreamEvent` discriminants of the image, live pass, beam tile and later
+/// variants, and the `DisplayEncoding` indices.
+#[test]
+fn stream_event_image_discriminants_are_append_only() {
+    let first_byte = |e: &StreamEvent| postcard::to_allocvec(e).unwrap()[0];
+    // `DisplayFrame` and `FinalImage` have the same header shape bar the field order, so
+    // only their index tells them apart on the wire.
+    assert_eq!(
+        first_byte(&StreamEvent::DisplayFrame(DisplayFrameHeader {
+            request_id: 1,
+            samples_done: 0,
+            width: 1,
+            height: 1,
+            encoding: crate::messages::DisplayEncoding::Rgba8,
+            payload_len: 0,
+        })),
+        6
+    );
+    assert_eq!(
+        first_byte(&StreamEvent::FinalImage(FinalImageHeader {
+            request_id: 1,
+            width: 1,
+            height: 1,
+            samples_done: 0,
+            encoding: crate::messages::DisplayEncoding::Rgba8,
+            payload_len: 0,
+        })),
+        7
+    );
+    assert_eq!(
+        first_byte(&StreamEvent::LivePass(LivePassHeader {
+            request_id: 1,
+            first_sample: 0,
+            samples: 1,
+            live_pixels: 0,
+            payload_len: 0,
+        })),
+        14
+    );
+    assert_eq!(
+        first_byte(&StreamEvent::BeamTiles(BeamTilesHeader {
+            request_id: 1,
+            sample_offset: 0,
+            pixels: 0,
+            stats: BeamTileStats::default(),
+            payload_len: 0,
+        })),
+        15
+    );
+    let display_encoding = |e: crate::messages::DisplayEncoding| postcard::to_allocvec(&e).unwrap();
+    assert_eq!(
+        display_encoding(crate::messages::DisplayEncoding::Rgba8),
+        [0]
+    );
+    assert_eq!(display_encoding(crate::messages::DisplayEncoding::Png), [1]);
     assert_eq!(
         first_byte(&StreamEvent::CapabilityChanged { render: None }),
         8
@@ -197,10 +275,6 @@ fn asset_and_scene_environment_discriminants_are_pinned() {
 #[test]
 fn ping_and_final_image_request_round_trip_at_discriminants_4_and_5() {
     use crate::messages::{FinalImageRequest, FinalOutput, WireColorSpace};
-    use pleochroma::{
-        geometry::cuts::StandardGemCuts,
-        optics::{materials::GemMaterial, raytracer::LightingPreset},
-    };
 
     let ping = ClientMessage::Ping { nonce: 77 };
     let ping_bytes = postcard::to_allocvec(&ping).unwrap();
@@ -210,37 +284,7 @@ fn ping_and_final_image_request_round_trip_at_discriminants_4_and_5() {
     let decoded: ClientMessage = read_message(&mut std::io::Cursor::new(buf)).unwrap();
     assert_eq!(decoded, ping);
 
-    let scene = crate::scene::SceneState {
-        engine: pleochroma::renderer::engine::EngineSpec::default(),
-        width: 2,
-        height: 2,
-        yaw: 0.0,
-        camera_roll: 0.0,
-        stone_shadow: false,
-        tray_reflection: 0.0,
-        hdr_orientation: pleochroma::renderer::env_map::HdrOrientation::default(),
-        estimator: pleochroma::optics::raytracer::Estimator::Branching,
-        pitch: 0.0,
-        distance: 1.0,
-        light_yaw: 0.0,
-        light_pitch: 0.0,
-        exposure: 1.0,
-        max_bounces: 1,
-        lighting_preset: LightingPreset::Daylight,
-        material: GemMaterial::diamond(),
-        planes: StandardGemCuts::standard_round_brilliant(),
-        girdle_frosted: false,
-        backdrop: 0.0,
-        environment: crate::scene::SceneEnvironment::Studio,
-        surface_glare: 1.0,
-        tools: Vec::new(),
-        fluorescence: pleochroma::optics::fluorescence::Fluorescence::default(),
-        head_shadow_deg: 16.0,
-        frosted_planes: Vec::new(),
-        effects: crate::scene::effects::SceneEffects::default(),
-        camera_pan: [0.0, 0.0],
-        stone_pose: [0.0, 0.0, 0.0],
-    };
+    let scene = crate::messages::test_scene::scene(2, 2);
     let request = ClientMessage::FinalImageRequest(Box::new(FinalImageRequest {
         request_id: 9,
         scene,
@@ -353,42 +397,8 @@ fn v24_batch_events_are_appended_and_round_trip() {
 #[test]
 fn batch_render_request_is_appended_at_discriminant_8_and_round_trips() {
     use crate::messages::{BatchItem, BatchRenderRequest, BatchReply};
-    use pleochroma::{
-        geometry::cuts::StandardGemCuts,
-        optics::{materials::GemMaterial, raytracer::LightingPreset},
-    };
 
-    let scene = crate::scene::SceneState {
-        engine: pleochroma::renderer::engine::EngineSpec::default(),
-        width: 2,
-        height: 2,
-        yaw: 0.0,
-        camera_roll: 0.0,
-        stone_shadow: false,
-        tray_reflection: 0.0,
-        hdr_orientation: pleochroma::renderer::env_map::HdrOrientation::default(),
-        estimator: pleochroma::optics::raytracer::Estimator::Branching,
-        pitch: 0.0,
-        distance: 1.0,
-        light_yaw: 0.0,
-        light_pitch: 0.0,
-        exposure: 1.0,
-        max_bounces: 1,
-        lighting_preset: LightingPreset::Daylight,
-        material: GemMaterial::diamond(),
-        planes: StandardGemCuts::standard_round_brilliant(),
-        girdle_frosted: false,
-        backdrop: 0.0,
-        environment: crate::scene::SceneEnvironment::Studio,
-        surface_glare: 1.0,
-        tools: Vec::new(),
-        fluorescence: pleochroma::optics::fluorescence::Fluorescence::default(),
-        head_shadow_deg: 16.0,
-        frosted_planes: Vec::new(),
-        effects: crate::scene::effects::SceneEffects::default(),
-        camera_pan: [0.0, 0.0],
-        stone_pose: [0.0, 0.0, 0.0],
-    };
+    let scene = crate::messages::test_scene::scene(2, 2);
     let request = ClientMessage::BatchRenderRequest(Box::new(BatchRenderRequest {
         request_id: 12,
         reply: BatchReply::FinalPng,

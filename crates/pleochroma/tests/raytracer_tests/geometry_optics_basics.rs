@@ -15,9 +15,12 @@ use pleochroma::{
 #[test]
 fn test_standard_round_brilliant_planes() {
     let planes = StandardGemCuts::standard_round_brilliant();
-    assert!(
-        planes.len() >= 57,
-        "Standard round brilliant should have at least 57 facet planes"
+    // Table, 8 star, 8 crown main, 16 upper girdle break, 16 girdle, 8 pavilion main,
+    // 16 lower girdle break and the culet.
+    assert_eq!(
+        planes.len(),
+        74,
+        "Standard round brilliant should have exactly 74 facet planes"
     );
 }
 
@@ -74,6 +77,27 @@ fn test_camera_generation_and_orbit() {
     let ray = cam.generate_ray(400.0, 300.0, 800.0, 600.0, 0.0, 0.0);
     assert!((ray.origin.z - 3.0).abs() < 1e-3);
     assert!((ray.dir.z - (-1.0)).abs() < 1e-3);
+
+    // An orbited pose: the eye sits on the sphere of radius 3 at the given yaw and pitch and
+    // the centre ray looks at the origin.
+    let (yaw, pitch) = (0.5f32, 0.3f32);
+    let cam = Camera::new(yaw, pitch, 3.0, 45.0);
+    let ray = cam.generate_ray(400.0, 300.0, 800.0, 600.0, 0.0, 0.0);
+    let want_origin = Vec3::new(
+        3.0 * pitch.cos() * yaw.sin(),
+        3.0 * pitch.sin(),
+        3.0 * pitch.cos() * yaw.cos(),
+    );
+    assert!(
+        (ray.origin - want_origin).length() < 1e-3,
+        "eye at {:?}, want {want_origin:?}",
+        ray.origin
+    );
+    assert!(
+        (ray.dir + want_origin / 3.0).length() < 1e-3,
+        "centre ray {:?} should point at the origin",
+        ray.dir
+    );
 }
 
 #[test]
@@ -88,6 +112,8 @@ fn test_stokes_mueller_brewster_polarization() {
     let r_s = n2.mul_add(-cos_t, n1 * cos_i) / n2.mul_add(cos_t, n1 * cos_i);
     let r_p = n1.mul_add(-cos_t, n2 * cos_i) / n1.mul_add(cos_t, n2 * cos_i);
 
+    // Precondition computed here from the Fresnel amplitudes: the angle really is Brewster's.
+    // The library's part is the Mueller matrix and the degree of polarisation below.
     assert!(r_p.abs() < 1e-4, "r_p must be zero at Brewster angle");
 
     let refl_matrix = MuellerMatrix::fresnel_reflection(r_s, r_p);
@@ -110,8 +136,10 @@ fn test_birefringent_walk_off_moissanite() {
     let walk_off_rad = BirefringenceParams::walk_off_angle(n_o, n_e, theta);
     let walk_off_deg = walk_off_rad.to_degrees();
 
+    // The standard walk-off formula gives roughly 0.9 degrees for n_o about 2.65 and a
+    // birefringence of about 0.04; the window leaves room for the library's own values.
     assert!(
-        walk_off_deg.abs() > 0.5,
-        "Moissanite should exhibit significant extraordinary walk-off angle (|rho| > 0.5 deg)"
+        (0.5..2.0).contains(&walk_off_deg.abs()),
+        "Moissanite walk-off should be about 0.9 deg (0.5 < |rho| < 2 deg), got {walk_off_deg}"
     );
 }

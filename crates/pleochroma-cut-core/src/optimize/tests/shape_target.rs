@@ -7,11 +7,11 @@
 
 use super::{
     super::{
-        ObjectiveWeights, OptimizeConfig, OptimizeOptions, OptimizeResult, SearchHooks,
-        ShapeTarget, candidate, free_tier_indices_with, optimize_design_with,
+        OptimizeConfig, OptimizeOptions, OptimizeResult, SearchHooks, ShapeTarget, candidate,
+        free_tier_indices_with, optimize_design_with,
     },
     anchored::anchored_options,
-    fixtures::imported_rbc,
+    fixtures::{imported_rbc, yield_only_weights},
 };
 use crate::design::Design;
 use pleochroma::{
@@ -24,13 +24,7 @@ use pleochroma::{
 
 fn yield_only_config(max_evaluations: usize) -> OptimizeConfig {
     OptimizeConfig {
-        weights: ObjectiveWeights {
-            windowing: 0.0,
-            extinction: 0.0,
-            tilt_brilliance: 0.0,
-            yield_weight: 1.0,
-            ..ObjectiveWeights::default()
-        },
+        weights: yield_only_weights(),
         seed: 0,
         max_evaluations,
         polish_start_step_deg: None,

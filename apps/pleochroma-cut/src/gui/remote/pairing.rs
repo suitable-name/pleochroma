@@ -76,8 +76,7 @@ fn setup_read_link_callback(
                         .settings
                         .remote
                         .as_ref()
-                        .map(RemoteEndpoint::display_name)
-                        .unwrap_or_default();
+                        .map_or_default(RemoteEndpoint::display_name);
                     model.set_pair_name(offer.name().into());
                     model.set_pair_address_summary(offer.address_summary().into());
                     model.set_pair_replaces(replaces.into());
@@ -124,8 +123,7 @@ fn setup_confirm_callback(
 
             let settings_dir = crate::settings::store::default_settings_path()
                 .parent()
-                .map(std::path::Path::to_path_buf)
-                .unwrap_or_default();
+                .map_or_default(std::path::Path::to_path_buf);
             let ui_weak_result = ui.as_weak();
             let render_ctx = render_ctx.clone();
             let settings_store = settings_store.clone();

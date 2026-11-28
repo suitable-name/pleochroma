@@ -903,11 +903,14 @@ mod tests {
         let delete = backend.delete_job(JobId([2; 16])).unwrap_err();
         assert!(delete.contains("keeps no jobs"), "{delete}");
         let worker = backend.disconnect_worker(WorkerId(9)).unwrap_err();
-        assert!(!worker.is_empty());
+        assert_ne!(worker, "");
 
         let status = backend.status();
         assert_eq!(status.state, CoordinatorState::Running);
-        assert!(status.jobs.is_empty());
+        assert_eq!(
+            status.jobs,
+            [] as [pleochroma_net::admin::status::JobStatus; 0]
+        );
         backend.shutdown_blocking();
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -10,10 +10,13 @@
 ///
 /// Ray directions and normal components in `[-1, 1]` cross zero, so sign and negative zero are
 /// handled explicitly via [`to_ordered`].
+///
+/// A NaN on either side is `u32::MAX` apart, also from an identical NaN: a NaN never agrees.
 #[must_use]
 pub fn ulp_distance(a: f32, b: f32) -> u32 {
-    // Fast path for identical bit patterns, including identical NaNs. `to_ordered` gives the
-    // same 0 for them, so this is only a shortcut.
+    if a.is_nan() || b.is_nan() {
+        return u32::MAX;
+    }
     if a.to_bits() == b.to_bits() {
         return 0;
     }
@@ -30,7 +33,7 @@ pub fn ulp_distance(a: f32, b: f32) -> u32 {
 /// crosses (or nearly crosses) zero, or is too small to be physically meaningful.
 /// Examples: `sin(x)` near a multiple of π, where CPU/GPU trig can round to opposite
 /// sides of `0.0` (an absolute difference of ~1e-7 registering as billions of ULP);
-/// and `cie_1931_cmf` deep in a Gaussian tail (~1e-24), where relative precision is
+/// and the CMF table deep in a wavelength tail (~1e-24), where relative precision is
 /// inherently poor but the value is far below anything visibly distinguishable.
 /// `abs_floor` must stay far below the error a real algebra bug produces. Each call site
 /// documents its own choice.
@@ -62,6 +65,14 @@ mod tests {
         assert_eq!(ulp_distance(1.0, 1.0), 0);
         assert_eq!(ulp_distance(0.0, 0.0), 0);
         assert_eq!(ulp_distance(0.0, -0.0), 0);
+    }
+
+    #[test]
+    fn a_nan_is_never_close_to_anything() {
+        assert_eq!(ulp_distance(f32::NAN, f32::NAN), u32::MAX);
+        assert_eq!(ulp_distance(f32::NAN, 1.0), u32::MAX);
+        assert_eq!(ulp_distance(1.0, f32::NAN), u32::MAX);
+        assert!(!within_tolerance(f32::NAN, f32::NAN, 4, 1e-6));
     }
 
     #[test]

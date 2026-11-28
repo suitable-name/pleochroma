@@ -5,8 +5,9 @@
 //! and its reply relayed under the viewer's `request_id`.
 
 use super::{
-    Registry, ViewerSession,
-    lanes::{POLL, PatientReader, WRITE_TIMEOUT, next_worker_request_id},
+    ViewerSession,
+    forward::{send_request, wait_for_idle_worker},
+    lanes::{PatientReader, next_worker_request_id},
 };
 use crate::{
     serve::{CancelPoll, poll_for_cancel},
@@ -18,10 +19,10 @@ use pleochroma_net::messages::{
 };
 use std::{
     io::{Read, Write},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-use super::{LaneTimeouts, WorkerConn, WorkerHandle};
+use super::{LaneTimeouts, WorkerHandle};
 
 /// How long a tilt request waits for an idle joined worker.
 const WORKER_WAIT: Duration = Duration::from_secs(5);
@@ -58,7 +59,10 @@ pub fn serve_tilt<S: Read + Write + TimeoutRead>(
             }),
         );
     }
-    let Some(handle) = coordinator.registry().and_then(wait_for_idle_worker) else {
+    let Some(handle) = coordinator
+        .registry()
+        .and_then(|registry| wait_for_idle_worker(registry, WORKER_WAIT))
+    else {
         return reply(
             stream,
             &TiltCurvesResponse::Error(ErrorMsg {
@@ -78,27 +82,6 @@ pub fn serve_tilt<S: Read + Write + TimeoutRead>(
 
 fn reply<S: Write>(stream: &mut S, response: &TiltCurvesResponse) -> Result<(), NetError> {
     pleochroma_net::messages::write_message(stream, response)
-}
-
-/// Arms the worker socket's deadlines and writes `message` to it.
-fn send_request(mut conn: &mut dyn WorkerConn, message: &ClientMessage) -> Result<(), String> {
-    conn.set_timeouts(Some(POLL), Some(WRITE_TIMEOUT))
-        .map_err(|e| e.to_string())?;
-    pleochroma_net::messages::write_message(&mut conn, message).map_err(|e| e.to_string())
-}
-
-/// Checks out any idle worker, waiting up to [`WORKER_WAIT`].
-fn wait_for_idle_worker(registry: &std::sync::Arc<Registry>) -> Option<WorkerHandle> {
-    let deadline = Instant::now() + WORKER_WAIT;
-    loop {
-        if let Some(handle) = Registry::checkout(registry, |_| true) {
-            return Some(handle);
-        }
-        if Instant::now() >= deadline {
-            return None;
-        }
-        std::thread::sleep(POLL);
-    }
 }
 
 /// Sends the request to the worker under a coordinator-local id and relays its reply;

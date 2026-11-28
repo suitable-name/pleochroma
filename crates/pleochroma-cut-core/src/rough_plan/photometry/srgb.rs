@@ -25,7 +25,7 @@ pub fn linear_to_srgb(linear: f32) -> f32 {
 ///
 /// A conservative modelling constant, not a measurement (a quality 85 to 95 JPEG reproduces a
 /// code within 1 to 3 codes RMS). The calibration uses it when the stone frame's own estimate
-/// ([`estimate_stone_compression_sigma`]) is unavailable, and [`encoding_variance`] assumes it.
+/// ([`estimate_stone_compression_sigma`]) is unavailable.
 /// A flat white patch compresses almost perfectly, so it cannot stand in for a textured stone.
 pub const COMPRESSION_SIGMA_ENCODED: f32 = 0.008;
 
@@ -38,20 +38,75 @@ fn srgb_to_linear_slope(encoded: f32) -> f32 {
     }
 }
 
-/// The variance, in linear light, that the encoding of a non-linear source adds to a pixel of
-/// linear value `linear`, with the ASSUMED compression term [`COMPRESSION_SIGMA_ENCODED`].
-///
-/// See [`encoding_variance_with`].
-#[must_use]
-pub fn encoding_variance(source: super::linear::SourceKind, non_linear: bool, linear: f32) -> f32 {
-    encoding_variance_with(source, non_linear, linear, COMPRESSION_SIGMA_ENCODED)
+/// What the 256 codes of an 8-bit source give at each step of the encoding model: the linear
+/// value, its encoded value and the slope of the inverse EOTF there, each computed by the same
+/// functions a pixel of any other value goes through.
+struct CodeTables {
+    linear: [f32; 256],
+    encoded: [f32; 256],
+    slope: [f32; 256],
 }
 
-/// [`encoding_variance`] with the compression term `compression_sigma`.
+/// The tables of [`CodeTables`], built on first use.
+fn code_tables() -> &'static CodeTables {
+    static TABLES: std::sync::OnceLock<CodeTables> = std::sync::OnceLock::new();
+    TABLES.get_or_init(|| {
+        let linear = srgb8_table();
+        let mut encoded = [0.0_f32; 256];
+        let mut slope = [0.0_f32; 256];
+        for (code, &value) in linear.iter().enumerate() {
+            encoded[code] = linear_to_srgb(value);
+            slope[code] = srgb_to_linear_slope(encoded[code]);
+        }
+        CodeTables {
+            linear,
+            encoded,
+            slope,
+        }
+    })
+}
+
+/// The code whose linear value is exactly `value`, when there is one (the pixels of a decoded
+/// 8-bit frame are all table values).
+fn code_of(value: f32) -> Option<usize> {
+    let linear = &code_tables().linear;
+    let at = linear.partition_point(|&t| t < value);
+    (linear
+        .get(at)
+        .is_some_and(|t| t.to_bits() == value.to_bits()))
+    .then_some(at)
+}
+
+/// The sRGB-encoded value of the linear value `linear` clamped to `[0, 1]`: a table lookup for
+/// the value of an 8-bit code, [`linear_to_srgb`] otherwise.
+fn encode_clamped(linear: f32) -> f32 {
+    let value = linear.clamp(0.0, 1.0);
+    code_of(value).map_or_else(|| linear_to_srgb(value), |code| code_tables().encoded[code])
+}
+
+/// The slope of the inverse EOTF at the encoded value of the linear value `linear` (clamped to
+/// `[0, 1]`). A table lookup for the value of an 8-bit code. For any other value (an averaged
+/// frame) the closed form `2.4 / 1.055 * linear^(1.4 / 2.4)` of the same slope, one `powf`.
+fn slope_at_linear(linear: f32) -> f32 {
+    let value = linear.clamp(0.0, 1.0);
+    code_of(value).map_or_else(
+        || {
+            if value <= 0.003_130_8 {
+                1.0 / 12.92
+            } else {
+                2.4 / 1.055 * value.powf(1.4 / 2.4)
+            }
+        },
+        |code| code_tables().slope[code],
+    )
+}
+
+/// The variance, in linear light, that the encoding of a non-linear source adds to a pixel of
+/// linear value `linear`, with the compression term `compression_sigma`.
 ///
 /// `compression_sigma` is the standard deviation, in the encoded domain and in units of the
 /// encoded range, of the compression error of an 8-bit source; for example the estimate of
-/// [`estimate_compression_sigma`].
+/// [`estimate_compression_sigma`], or the assumed [`COMPRESSION_SIGMA_ENCODED`].
 ///
 /// The encoded value has the quantisation variance `step^2 / 12` (`step` = 1/255 for 8 bits,
 /// 1/65535 for a 16-bit file) and, for an 8-bit source, the compression variance
@@ -74,8 +129,7 @@ pub fn encoding_variance_with(
         SourceKind::Tiff16 => (1.0 / 65535.0, 0.0),
         SourceKind::Rgb8 => (1.0 / 255.0, compression_sigma.max(0.0)),
     };
-    let encoded = linear_to_srgb(linear.clamp(0.0, 1.0));
-    let slope = srgb_to_linear_slope(encoded);
+    let slope = slope_at_linear(linear);
     slope * slope * f32::mul_add(compression, compression, step * step / 12.0)
 }
 
@@ -121,11 +175,7 @@ pub fn estimate_compression_sigma(
         return None;
     }
     let limit = white.full_scale * saturation_fraction;
-    let encoded: Vec<[f32; 3]> = white
-        .pixels
-        .iter()
-        .map(|p| p.map(|v| linear_to_srgb(v.clamp(0.0, 1.0))))
-        .collect();
+    let encoded: Vec<[f32; 3]> = white.pixels.iter().map(|p| p.map(encode_clamped)).collect();
     let quantisation = 1.0 / (255.0 * 255.0 * 12.0);
     let box_pixels = ((2 * BOX_RADIUS + 1) * (2 * BOX_RADIUS + 1)) as f64;
     let mut out = [0.0_f32; 3];
@@ -147,7 +197,7 @@ pub fn estimate_compression_sigma(
                 let i = y * width + x;
                 let difference = f64::from(encoded[i][c]) - sum / box_pixels;
                 squares = difference.mul_add(difference, squares);
-                let slope = f64::from(srgb_to_linear_slope(encoded[i][c]));
+                let slope = f64::from(slope_at_linear(white.pixels[i][c]));
                 sensor += f64::from(noise.variance(c, white.pixels[i][c])) / (slope * slope);
                 count += 1;
             }
@@ -226,8 +276,11 @@ pub(super) fn block_dc_variance(
     if !non_linear || source != super::linear::SourceKind::Rgb8 {
         return 0.0;
     }
-    let slope = srgb_to_linear_slope(linear_to_srgb(linear.clamp(0.0, 1.0)));
     let sigma = block_dc_sigma.max(0.0);
+    if sigma <= 0.0 {
+        return 0.0;
+    }
+    let slope = slope_at_linear(linear);
     slope * slope * sigma * sigma
 }
 
@@ -361,11 +414,7 @@ pub fn estimate_stone_compression(
         return None;
     }
     let limit = image.full_scale * saturation_fraction;
-    let encoded: Vec<[f32; 3]> = image
-        .pixels
-        .iter()
-        .map(|p| p.map(|v| linear_to_srgb(v.clamp(0.0, 1.0))))
-        .collect();
+    let encoded: Vec<[f32; 3]> = image.pixels.iter().map(|p| p.map(encode_clamped)).collect();
     let quantisation = 1.0 / (255.0 * 255.0 * 12.0);
     let mut out = StoneCompression {
         ac: [0.0_f32; 3],
@@ -401,7 +450,7 @@ pub fn estimate_stone_compression(
                     + encoded[i - width][c]
                     + encoded[i + width][c];
                 laplacians.push(f64::from(4.0_f32.mul_add(encoded[i][c], -neighbours)));
-                let slope = f64::from(srgb_to_linear_slope(encoded[i][c]));
+                let slope = f64::from(slope_at_linear(image.pixels[i][c]));
                 sensors.push(f64::from(noise.variance(c, image.pixels[i][c])) / (slope * slope));
             }
         }

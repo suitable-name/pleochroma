@@ -136,8 +136,8 @@ impl PixelSampler<'_> {
             // and the un-jittered sample generate their rays there), so this pixel's
             // `[x, x + 1)` extent, in edge coordinates, is shifted back by half a pixel.
             let ray = self.camera.generate_ray(
-                (x as f32 + jx).mul_add(self.scale[0], self.origin[0] as f32 - 0.5),
-                (y as f32 + jy).mul_add(self.scale[1], self.origin[1] as f32 - 0.5),
+                (x as f32 + jx) * self.scale[0] + (self.origin[0] as f32 - 0.5),
+                (y as f32 + jy) * self.scale[1] + (self.origin[1] as f32 - 0.5),
                 self.projection[0] as f32,
                 self.projection[1] as f32,
                 0.0,
@@ -185,9 +185,8 @@ impl PixelSampler<'_> {
                         if self.want_fire {
                             if let Some((angle, weight)) = returned.fire {
                                 if angle.is_finite() && weight.is_finite() {
-                                    pixel.fire_sum_deg =
-                                        (if self.zero_dispersion { 0.0 } else { angle })
-                                            .mul_add(weight, pixel.fire_sum_deg);
+                                    pixel.fire_sum_deg +=
+                                        (if self.zero_dispersion { 0.0 } else { angle }) * weight;
                                     pixel.fire_qualified += 1;
                                 } else {
                                     pixel.fire_rejected += 1;

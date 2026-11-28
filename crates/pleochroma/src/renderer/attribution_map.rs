@@ -116,25 +116,8 @@ impl AttributionPixel {
             self.y_sum[k] += y;
             self.y_sq_sum[k] += y * y;
         }
-        self.scattered += u32::from(flags.scattered);
-        self.fluoresced += u32::from(flags.fluoresced);
-    }
-
-    /// Adds every count and sum of `other` (used for the whole-image totals).
-    fn merge(&mut self, other: &Self) {
-        self.samples = self.samples.saturating_add(other.samples);
-        self.hits = self.hits.saturating_add(other.hits);
-        for (a, b) in self.counts.iter_mut().zip(other.counts) {
-            *a = a.saturating_add(b);
-        }
-        for (a, b) in self.y_sum.iter_mut().zip(other.y_sum) {
-            *a += b;
-        }
-        for (a, b) in self.y_sq_sum.iter_mut().zip(other.y_sq_sum) {
-            *a += b;
-        }
-        self.scattered = self.scattered.saturating_add(other.scattered);
-        self.fluoresced = self.fluoresced.saturating_add(other.fluoresced);
+        self.scattered = self.scattered.saturating_add(u32::from(flags.scattered));
+        self.fluoresced = self.fluoresced.saturating_add(u32::from(flags.fluoresced));
     }
 
     /// The share of hits in class `k`, 0 to 1 (0 with no hits).
@@ -178,6 +161,60 @@ impl AttributionPixel {
         let mean = self.y_sum[k] / n;
         let variance = (-mean).mul_add(mean, self.y_sq_sum[k] / n).max(0.0) * n / (n - 1.0);
         (variance / n).sqrt()
+    }
+}
+
+/// The sums of every pixel of an [`AttributionMap`], with 64-bit counts so that a full-size map
+/// at a high sample count does not saturate.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AttributionTotals {
+    /// Samples traced, including the ones that missed the stone.
+    pub samples: u64,
+    /// Samples whose camera ray met the stone (the sum of `counts`).
+    pub hits: u64,
+    /// Hits per class, see the `CLASS_*` indices.
+    pub counts: [u64; ATTRIBUTION_CLASSES],
+    /// Delivered luminance per class, added in row-major pixel order.
+    pub y_sum: [f32; ATTRIBUTION_CLASSES],
+    /// Hits whose path scattered.
+    pub scattered: u64,
+    /// Hits whose path fluoresced.
+    pub fluoresced: u64,
+}
+
+impl AttributionTotals {
+    /// Adds every count and sum of the pixel `p`.
+    fn add_pixel(&mut self, p: &AttributionPixel) {
+        self.samples += u64::from(p.samples);
+        self.hits += u64::from(p.hits);
+        for (a, b) in self.counts.iter_mut().zip(p.counts) {
+            *a += u64::from(b);
+        }
+        for (a, b) in self.y_sum.iter_mut().zip(p.y_sum) {
+            *a += b;
+        }
+        self.scattered += u64::from(p.scattered);
+        self.fluoresced += u64::from(p.fluoresced);
+    }
+
+    /// The share of hits in class `k`, 0 to 1 (0 with no hits).
+    #[must_use]
+    pub const fn probability_share(&self, k: usize) -> f32 {
+        if self.hits == 0 {
+            return 0.0;
+        }
+        self.counts[k] as f32 / self.hits as f32
+    }
+
+    /// The share of delivered luminance in class `k`, 0 to 1 (0 when nothing was delivered).
+    #[must_use]
+    pub fn energy_share(&self, k: usize) -> f32 {
+        let total: f32 = self.y_sum.iter().sum();
+        if total > 0.0 {
+            self.y_sum[k] / total
+        } else {
+            0.0
+        }
     }
 }
 
@@ -237,10 +274,10 @@ impl AttributionMap {
 
     /// The sum over all pixels, in row-major order.
     #[must_use]
-    pub fn totals(&self) -> AttributionPixel {
-        let mut total = AttributionPixel::default();
+    pub fn totals(&self) -> AttributionTotals {
+        let mut total = AttributionTotals::default();
         for p in &self.pixels {
-            total.merge(p);
+            total.add_pixel(p);
         }
         total
     }
@@ -292,7 +329,7 @@ mod tests {
         }
         let total = map.totals();
         assert_eq!((total.samples, total.hits), (5, 4));
-        assert_eq!(total.counts.iter().sum::<u32>(), total.hits);
+        assert_eq!(total.counts.iter().sum::<u64>(), total.hits);
         // The miss counts as a sample but credits no luminance anywhere.
         let delivered: f32 = total.y_sum.iter().sum();
         assert!((delivered - 3.5).abs() <= 1e-6 * 3.5, "{delivered}");
@@ -361,7 +398,38 @@ mod tests {
         let mut map = map_with_samples();
         map.clear();
         assert_eq!((map.width, map.height, map.pixels.len()), (2, 2, 4));
-        assert_eq!(map.totals(), AttributionPixel::default());
+        assert_eq!(map.totals(), AttributionTotals::default());
+    }
+
+    /// Per-pixel counters saturate rather than wrap, and the totals add them in 64 bits.
+    #[test]
+    fn counters_saturate_per_pixel_and_totals_do_not() {
+        let scattered = Flags {
+            scattered: true,
+            fluoresced: true,
+        };
+        let mut p = AttributionPixel {
+            scattered: u32::MAX,
+            fluoresced: u32::MAX,
+            hits: u32::MAX,
+            samples: u32::MAX,
+            ..AttributionPixel::default()
+        };
+        p.counts[CLASS_RETURNED] = u32::MAX;
+        p.add(RETURNED, scattered, 1.0);
+        assert_eq!(
+            (p.scattered, p.fluoresced, p.hits),
+            (u32::MAX, u32::MAX, u32::MAX)
+        );
+
+        let mut map = AttributionMap::new(2, 1);
+        map.pixels[0] = p;
+        map.pixels[1] = p;
+        let total = map.totals();
+        assert_eq!(total.hits, 2 * u64::from(u32::MAX));
+        assert_eq!(total.samples, 2 * u64::from(u32::MAX));
+        assert_eq!(total.scattered, 2 * u64::from(u32::MAX));
+        assert_eq!(total.probability_share(CLASS_RETURNED), 1.0);
     }
 
     #[test]

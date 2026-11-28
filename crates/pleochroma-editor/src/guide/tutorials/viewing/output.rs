@@ -63,7 +63,7 @@ fn cutting_mode() -> Guide {
             "Cutting Mode covers the whole window, so this step carries everything you need to do in it.",
         )
         .actions([
-            "Click the Edit tab, then Cut Mode in the command bar (or choose Edit, Cutting Mode..., or press Ctrl+K and type cutting).",
+            "Click Cut Mode in the command bar (or choose Edit, Cutting Mode..., or press Ctrl+K and type cutting).",
             "Read the first page.",
             "Press Space or D, or click the button that reads like P1 Done \u{b7} Next, to mark the step done. The page goes on to the next step.",
             "Press Esc to close cutting mode and come back to this panel.",
@@ -103,7 +103,7 @@ fn export_asc() -> Guide {
             "An .asc file is the long-standing plain-text schedule: every facet's angle, index and meet instruction.",
         )
         .actions([
-            "Export .asc in the command bar's File menu writes the design as you edited it in this tab, wherever you choose.",
+            "Export .asc in the command bar's File menu writes the design as you edited it, wherever you choose.",
             "Copy Cutting Schedule, in the same menu, puts the cut order on the clipboard as text instead.",
             "It does not add anything to your library. Save writes the whole .psdd design file instead.",
         ])

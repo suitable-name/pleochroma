@@ -36,12 +36,42 @@ const MARK_POSITIONS: [(f64, f64, f64); 3] = [
     (0.0, -80.0, 70.0),
 ];
 
-fn mark_rig() -> RigProfile {
-    let poses = MARK_POSITIONS
+/// Three cameras that all see the bottom face (z = -5) of the cube.
+const BOTTOM_MARK_POSITIONS: [(f64, f64, f64); 3] = [
+    (-60.0, -60.0, -60.0),
+    (60.0, -60.0, -60.0),
+    (0.0, -80.0, -70.0),
+];
+
+fn rig_of(positions: &[(f64, f64, f64)]) -> RigProfile {
+    let poses = positions
         .iter()
         .map(|&(x, y, z)| ortho_pose(DVec3::new(x, y, z), 10.0, 200))
         .collect();
     RigProfile::new("marks", poses, STONE_N)
+}
+
+fn mark_rig() -> RigProfile {
+    rig_of(&MARK_POSITIONS)
+}
+
+/// Nine marks on the outline that the trigonal prism core (axis Z, apothem 2 mm) cuts in the
+/// face of the cube at height `z`: three on each side.
+fn prism_outline_marks(z: f64) -> Vec<DVec3> {
+    let circumradius = 2.0 * WATERMELON_APOTHEM_MM;
+    let corner = |k: u32| {
+        // The side normals are at 0, 120, 240 degrees; the corners lie between them.
+        let angle = TAU * (f64::from(k) + 0.5) / 3.0;
+        DVec3::new(circumradius * angle.cos(), circumradius * angle.sin(), z)
+    };
+    let mut points = Vec::new();
+    for k in 0..3 {
+        let (a, b) = (corner(k), corner((k + 1) % 3));
+        points.push(a.lerp(b, 0.2));
+        points.push(a.lerp(b, 0.5));
+        points.push(a.lerp(b, 0.8));
+    }
+    points
 }
 
 /// The polylines the user would click for the surface points `points`: one polyline per camera,
@@ -106,25 +136,62 @@ fn marks_find_a_prism_boundary_within_0_1_mm() {
     let rig = mark_rig();
     let scene = Scene::new(&mesh, &rig, Rigid::IDENTITY);
     // The trigonal prism core (axis Z, apothem 2 mm) meets the top face in an equilateral
-    // triangle; mark two points on each of its sides.
-    let circumradius = 2.0 * WATERMELON_APOTHEM_MM;
-    let corner = |k: u32| {
-        // The side normals are at 0, 120, 240 degrees; the corners lie between them.
-        let angle = TAU * (f64::from(k) + 0.5) / 3.0;
-        DVec3::new(circumradius * angle.cos(), circumradius * angle.sin(), 5.0)
-    };
-    let mut points = Vec::new();
-    for k in 0..3 {
-        let (a, b) = (corner(k), corner((k + 1) % 3));
-        points.push(a.lerp(b, 0.25));
-        points.push(a.lerp(b, 0.75));
-    }
+    // triangle; mark three points on each of its sides.
+    let points = prism_outline_marks(5.0);
     let clicks = click_points(&rig, &points, 0xB0D2);
     let located = BoundaryPoints::locate(&scene, &clicks, false, &LocateOptions::default())
         .expect("every mark is located");
-    // The crystal's axis is known (Z), as the planner provides it.
-    let fitted = fit_prism(&located, 3, Some(DVec3::Z), RadialRole::Core)
-        .expect("a prism fits six points with a fixed axis");
+    // With the crystal's axis given (Z), and without it: the application fits with a free axis
+    // (`fit_prism(.., None, ..)`). The marks all lie in the top face, so the free axis comes out
+    // along the plane's normal.
+    for (axis, how) in [(Some(DVec3::Z), "a given axis"), (None, "a free axis")] {
+        let fitted = fit_prism(&located, 3, axis, RadialRole::Core)
+            .unwrap_or_else(|e| panic!("a prism fits nine marks with {how}: {e}"));
+        let ZoneShape::CoaxialPrism {
+            axis_point,
+            axis_dir,
+            n_sides,
+            r_out,
+            phase,
+            ..
+        } = fitted.shape
+        else {
+            panic!("not a prism: {:?}", fitted.shape);
+        };
+        let error = prism_error_mm(axis_point, axis_dir, n_sides, r_out, phase, 8.0);
+        assert!(
+            error <= 0.1,
+            "{how}: prism boundary error {error} mm (apothem {r_out}, phase {phase}, rms {} mm)",
+            fitted.rms_mm
+        );
+    }
+}
+
+/// The application's call: a free axis (`fit_prism(.., None, ..)`) on marks from two faces. The
+/// top and the bottom face both show the outline of the prism core, so the points are not
+/// coplanar and the axis is determined by the marks alone.
+#[test]
+fn marks_on_two_faces_find_a_prism_boundary_with_a_free_axis_within_0_1_mm() {
+    let mesh = box_mesh(DVec3::splat(5.0)).expect("a cube");
+    let mut points = Vec::new();
+    for (positions, z, seed) in [
+        (&MARK_POSITIONS, 5.0, 0xB0D3),
+        (&BOTTOM_MARK_POSITIONS, -5.0, 0xB0D4),
+    ] {
+        let rig = rig_of(positions);
+        let scene = Scene::new(&mesh, &rig, Rigid::IDENTITY);
+        let clicks = click_points(&rig, &prism_outline_marks(z), seed);
+        let located = BoundaryPoints::locate(&scene, &clicks, false, &LocateOptions::default())
+            .expect("every mark is located");
+        points.extend(located.points);
+    }
+    let fitted = fit_prism(
+        &BoundaryPoints::from_points(points),
+        3,
+        None,
+        RadialRole::Core,
+    )
+    .expect("a prism fits eighteen marks with a free axis");
     let ZoneShape::CoaxialPrism {
         axis_point,
         axis_dir,
@@ -139,7 +206,7 @@ fn marks_find_a_prism_boundary_within_0_1_mm() {
     let error = prism_error_mm(axis_point, axis_dir, n_sides, r_out, phase, 8.0);
     assert!(
         error <= 0.1,
-        "prism boundary error {error} mm (apothem {r_out}, phase {phase}, rms {} mm)",
+        "prism boundary error {error} mm (axis {axis_dir:?}, apothem {r_out}, phase {phase}, rms {} mm)",
         fitted.rms_mm
     );
 }

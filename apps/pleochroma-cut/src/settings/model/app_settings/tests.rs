@@ -120,7 +120,7 @@ fn a_settings_file_predating_this_field_loads_with_nothing_suppressed() {
     assert!(restored.suppressed_confirmations.is_empty());
 }
 
-// --- Live Render colour: AppSettings::render_body_color_override ---
+// --- View-only colour: AppSettings::render_body_color_override ---
 
 /// The yellow body-colour preset's absorption triple: values with a fractional part that
 /// does not survive a lossy text round trip, so a bit-exact comparison is meaningful.
@@ -280,7 +280,7 @@ fn hand_edited_band_rows_keep_only_the_usable_rows() {
     );
 }
 
-// --- Live Render color variant: AppSettings::render_body_color_variant ---
+// --- View-only color variant: AppSettings::render_body_color_variant ---
 
 /// A pleochroic uniaxial choice with awkward float values and both band shapes, so a bit-exact
 /// comparison means something.

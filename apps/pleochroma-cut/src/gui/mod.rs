@@ -6,22 +6,22 @@ mod commands;
 // Converting a startup custom-materials row read into the render context's
 // material/specific-gravity lists -- see the module's own doc comment.
 mod custom_material_startup;
-// The `pleochroma-cut-core`-backed Edit sub-tab.
+// The `pleochroma-cut-core`-backed editor of the Design place.
 mod editor;
 #[cfg(feature = "ui-harness")]
 pub(crate) use editor::handles_hidden_reason;
 // Hand-made Color Patterns of custom materials: the vault storage API and the Color Pattern
 // Editor window -- see the module's own doc comment.
 mod color_pattern;
-// The Edit sub-tab's resizable-dock and collapsible-section layout persistence -- see
+// The side panel's resizable Tiers width and collapsible-section layout persistence -- see
 // the module's own doc comment.
 mod editor_layout;
-// The Parameters dock's persisted open/tab state -- see the module's own doc comment.
+// The side panel's persisted folded/tab state -- see the module's own doc comment.
 mod parameters_dock;
 // "Is an export running?" for the start guards, the header export indicator's wording and the
 // close guard's sentence for a dialog export -- see the module's own doc comment.
 mod export_run;
-// Opening the bundled user manual and revealing the Edit tab's last-saved folder --
+// Opening the bundled user manual and revealing the editor's last-saved folder --
 // see the module's own doc comment.
 mod external_links;
 // The in-app help: the manual compiled into the program and shown in its own window, the
@@ -120,7 +120,7 @@ pub(crate) use {
     color_pattern::{
         harness_open as harness_open_color_pattern, harness_window as harness_color_pattern_window,
     },
-    editor::harness_compare_window,
+    editor::{harness_compare_window, harness_design_from_record},
     library::local::apply_measured_metadata as harness_apply_measured_metadata,
     material_reference::harness_window as harness_material_reference_window,
     rough_plan::{
@@ -165,7 +165,7 @@ pub fn main() -> anyhow::Result<()> {
 /// covers.
 pub fn run_gui() -> anyhow::Result<()> {
     let handle = build_main_window()?;
-    // Whether the user has ever touched the Edit sub-tab's layout, from the settings store's
+    // Whether the user has ever touched the side panel's layout, from the settings store's
     // snapshot. `fit_initial_window_size` needs only this flag (see `window_sizing`).
     //
     // Read BEFORE `show()`: the queued layout writes of `apply_editor_layout_from_settings`

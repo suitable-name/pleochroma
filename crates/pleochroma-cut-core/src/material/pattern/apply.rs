@@ -4,10 +4,13 @@ use super::{
     ColorPattern, PATTERN_BASE_FORMAT_VERSION, PATTERN_FORMAT_VERSION, PatternAxis, PatternColor,
     PatternError, ZoneProblem, convert::zone_absorption, follow_noted_pattern,
 };
-use crate::rough_plan::zoned_plan::resolve_relative;
-use pleochroma::optics::{
-    materials::{AbsorptionUnit, GemMaterial},
-    zoning::ZonedAbsorption,
+use crate::material::PER_MM_PATH_SCALE;
+use pleochroma::{
+    optics::{
+        materials::{AbsorptionUnit, GemMaterial, variants::MAX_VARIANT_BANDS},
+        zoning::ZonedAbsorption,
+    },
+    render_setup::PHYSICS_DEFAULT_STONE_WIDTH_MM,
 };
 
 /// Applies a solved color pattern at the stone's physical width in millimeters.
@@ -49,6 +52,7 @@ pub fn apply_color_pattern(
         if bad_variant
             || zone.color.zone_colors().into_iter().any(|color| {
                 !color.lch.iter().all(|value| value.is_finite())
+                    || color.bands.len() > MAX_VARIANT_BANDS
                     || color.bands.iter().any(|row| {
                         !row.iter().all(|value| value.is_finite()) || row[1] <= 0.0 || row[2] < 0.0
                     })
@@ -71,26 +75,24 @@ pub fn apply_color_pattern(
     let width = if stone_width_mm.is_finite() && stone_width_mm > 0.0 {
         stone_width_mm
     } else {
-        7.0
+        f64::from(PHYSICS_DEFAULT_STONE_WIDTH_MM)
     };
-    let zoning = pattern
-        .to_zoned()?
-        .map(|zones| {
-            if pattern.relative_to_stone {
-                resolve_relative(&zones, width).ok_or(PatternError::BadZone {
-                    zone: None,
-                    problem: ZoneProblem::NotFinite,
-                })
-            } else {
-                Ok(zones)
-            }
-        })
-        .transpose()?;
+    let zoning = match pattern.to_zoned()? {
+        Some(zones) if pattern.relative_to_stone => {
+            // The scaling `resolve_relative` applies; the validation error names the cause.
+            let scaled = zones.scaled(width);
+            scaled
+                .validate()
+                .map_err(|error| PatternError::from_zoning(error, &pattern.base, &pattern.zones))?;
+            Some(scaled)
+        }
+        other => other,
+    };
     material.absorption = base.tensor;
     material.absorption_unit = AbsorptionUnit::PerMm;
     // Render setup replaces this with physical width / actual model width. Keeping
     // the normal unit-width preview scale also makes direct material consumers sane.
-    material.absorption_path_scale = 3.5;
+    material.absorption_path_scale = PER_MM_PATH_SCALE;
     material.zoning = zoning;
     follow_noted_pattern(&mut material);
     Ok(material)

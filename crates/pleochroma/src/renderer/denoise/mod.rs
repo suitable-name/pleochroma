@@ -29,7 +29,7 @@
 //! [`AtrousDenoiser::denoise_into`] on the averaged-XYZ accumulation buffer plus those
 //! three before tone-mapping. The accumulation buffer itself is never overwritten.
 //!
-//! ```ignore
+//! ```text
 //! let mut denoiser = AtrousDenoiser::new(); // persistent, alongside the accum buffer
 //! let inputs = GBuffers {
 //!     color: &avg_color_buf,        // accum_buffer[i] / current_sample_count
@@ -110,7 +110,7 @@ mod pass;
 
 use super::tonemap::effective_thread_count;
 use glam::Vec3;
-use pass::{SharedColors, TapConstants, run_passes, unit_normal_or_zero};
+use pass::{SharedColors, TapConstants, par_chunks_mut, run_passes, unit_normal_or_zero};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The auxiliary ("guide") buffers the filter needs alongside the noisy color buffer,
@@ -330,7 +330,13 @@ impl AtrousDenoiser {
         if cancel.load(Ordering::Relaxed) {
             return false;
         }
-        let len = inputs.width * inputs.height;
+        let Some(len) = inputs.width.checked_mul(inputs.height) else {
+            // Dimensions whose product does not fit `usize` describe no frame: degrade to the
+            // identity copy of the color buffer without sizing anything by the product.
+            output.clear();
+            output.extend_from_slice(inputs.color);
+            return !cancel.load(Ordering::Relaxed);
+        };
         // Every path below overwrites all `len` texels (`copy_to`, the identity copy, or
         // the copy-plus-zero-tail fallback), so a same-length buffer is left as it is
         // rather than zero-filled first.
@@ -371,7 +377,7 @@ impl AtrousDenoiser {
         let num_threads = effective_thread_count(threads);
 
         self.ensure_capacity(len);
-        if !self.buffers[0].fill_from(inputs.color, cancel) {
+        if !self.buffers[0].fill_from(inputs.color, num_threads, cancel) {
             return false;
         }
 
@@ -379,16 +385,18 @@ impl AtrousDenoiser {
         // (25 taps x up to 8 passes) per pixel -- see `unit_normal_or_zero` and
         // `TapConstants::normal_n`. `buffers_ok` above already guarantees
         // `inputs.normal.len() == len`.
-        for (idx, (dst, &src_n)) in self
-            .normal_n
-            .iter_mut()
-            .zip(inputs.normal.iter())
-            .enumerate()
-        {
-            if idx % 1024 == 0 && cancel.load(Ordering::Relaxed) {
-                return false;
+        let normals = inputs.normal;
+        let normalised = par_chunks_mut(&mut self.normal_n, num_threads, &|start, chunk| {
+            for (step, (dst, &src_n)) in chunk.iter_mut().zip(&normals[start..]).enumerate() {
+                if step % 1024 == 0 && cancel.load(Ordering::Relaxed) {
+                    return false;
+                }
+                *dst = unit_normal_or_zero(src_n);
             }
-            *dst = unit_normal_or_zero(src_n);
+            true
+        });
+        if !normalised {
+            return false;
         }
 
         let sigma_depth = params.sigma_depth.max(SIGMA_EPS);
@@ -404,7 +412,7 @@ impl AtrousDenoiser {
         else {
             return false;
         };
-        self.buffers[result].copy_to(output, cancel)
+        self.buffers[result].copy_to(output, num_threads, cancel)
     }
 }
 
@@ -538,11 +546,11 @@ mod tests {
                 buffer.resize(width * height);
             }
             let cancel = AtomicBool::new(false);
-            assert!(buffers[0].fill_from(&color, &cancel));
+            assert!(buffers[0].fill_from(&color, threads, &cancel));
             let result = run_passes(&buffers, &g, &tap, 3, threads, &cancel)
                 .expect("the frame was not cancelled");
             let mut out = vec![Vec3::ZERO; width * height];
-            assert!(buffers[result].copy_to(&mut out, &cancel));
+            assert!(buffers[result].copy_to(&mut out, threads, &cancel));
             out
         };
 
@@ -660,6 +668,21 @@ mod tests {
         let mut out = Vec::new();
         AtrousDenoiser::new().denoise_into(&with_sig, &AtrousParams::default(), &mut out);
         assert_bit_identical(&color, &out, "short signature");
+    }
+
+    /// Dimensions whose product overflows degrade to the identity copy and allocate nothing
+    /// by the product.
+    #[test]
+    fn overflowing_dimensions_fall_back_to_a_copy() {
+        let (g, color) = irregular_scene(20, 10, 9);
+        let huge = GBuffers {
+            width: usize::MAX,
+            height: 2,
+            ..g
+        };
+        let mut out = Vec::new();
+        AtrousDenoiser::new().denoise_into(&huge, &AtrousParams::default(), &mut out);
+        assert_bit_identical(&color, &out, "overflowing dimensions");
     }
 
     /// Reusing one denoiser across frames of different sizes must not leak state from

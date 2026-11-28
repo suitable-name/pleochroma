@@ -1,8 +1,8 @@
 use super::{
-    BTreeMap, DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2, Design, FacetSide, FlatRing, GIRDLE_COS_EPS,
-    InvalidReason, MIN_WIDTH, ManufacturabilityWarning, SolidStatus, SolvedTier, StoneAnalysis,
-    StoneProportions, check_manufacturability, girdle_band_in, is_horizontal_angle_deg,
-    mean_height, polygon_area, rings_by_plane, solid_facets_in, tier_hinges_in, tier_plane_ranges,
+    BTreeMap, DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2, Design, FacetSide, FlatRing, InvalidReason,
+    MIN_WIDTH, ManufacturabilityWarning, SolidStatus, SolvedTier, StoneAnalysis, StoneProportions,
+    check_manufacturability, girdle_band_in, is_girdle_angle, is_horizontal_angle, mean_height,
+    polygon_area, rings_by_plane, solid_facets_in, tier_hinges_in, tier_plane_ranges,
 };
 use pleochroma::geometry::stone_metrics::build_solid_mesh_and_measure;
 
@@ -91,7 +91,7 @@ fn analyze_solved_controlled(
     let mut flats = Vec::new();
     let mut band: Option<(f64, f64)> = None;
     for (tier_index, (tier, range)) in design.tiers.iter().zip(&ranges).enumerate() {
-        if is_horizontal_angle_deg(tier.angle_deg) {
+        if is_horizontal_angle(tier.angle_deg) {
             let ring = range.clone().find_map(|plane| rings.get(&plane));
             if let Some(ring) = ring {
                 flats.push(FlatRing {
@@ -101,7 +101,7 @@ fn analyze_solved_controlled(
                     height: mean_height(ring),
                 });
             }
-        } else if tier.angle_deg.abs().to_radians().cos().abs() <= GIRDLE_COS_EPS {
+        } else if is_girdle_angle(tier.angle_deg) {
             for plane in range.clone() {
                 if let Some(&ring) = rings.get(&plane) {
                     for vertex in ring {
@@ -139,7 +139,7 @@ fn analyze_solved_controlled(
         _ => None,
     };
     let depth_percent = (metrics.width_axis > MIN_WIDTH)
-        .then(|| 100.0 * proportions.total_depth / metrics.width_axis);
+        .then_some(100.0 * proportions.total_depth / metrics.width_axis);
     Ok(StoneAnalysis {
         preservation,
         authored: Some(std::sync::Arc::new(design.clone())),
@@ -200,7 +200,7 @@ mod tests {
         assert_eq!(bits(analysis.crown_height), bits(expected.crown_height));
         assert_eq!(bits(analysis.pavilion_depth), bits(expected.pavilion_depth));
         let depth_percent = (metrics.width_axis > MIN_WIDTH)
-            .then(|| 100.0 * expected.total_depth / metrics.width_axis);
+            .then_some(100.0 * expected.total_depth / metrics.width_axis);
         assert_eq!(bits(analysis.depth_percent), bits(depth_percent));
         let crown_to_pavilion = match (expected.crown_height, expected.pavilion_depth) {
             (Some(crown), Some(pavilion)) if pavilion > MIN_WIDTH => Some(crown / pavilion),

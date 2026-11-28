@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::{
-    design::{ConstraintTier, ScheduleMeta},
     manufacturability::{DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2, check_manufacturability},
     meet_preservation::MeetPreservationBaseline,
     optimize::{
@@ -12,8 +11,8 @@ use crate::{
         objective::{CANONICAL_LIGHTING_PRESET, ObjectiveWeights, full_sweep_runs},
         options::OptimizeOptions,
         space::SearchSpace,
+        tests::fixtures::brilliant,
     },
-    preform::PreformSpec,
 };
 use pleochroma::optics::materials::GemMaterial;
 use std::{
@@ -24,15 +23,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-
-/// The standard round brilliant in a rough deep enough that the preform never touches it.
-fn brilliant() -> Design {
-    Design::new(
-        PreformSpec::block(2.0, 1.0, 4.0),
-        ScheduleMeta::standard_round_brilliant(),
-        ConstraintTier::standard_round_brilliant(),
-    )
-}
 
 /// What `score_state` and `build_result` borrow: a baseline captured on the brilliant and the
 /// fixed settings of a default run.
@@ -86,6 +76,8 @@ impl Scene {
             guard: None,
             shape_target: None,
             preform_volume: preform_volume(&self.design),
+            look_gate: None,
+            look_badges: None,
         }
     }
 
@@ -93,6 +85,10 @@ impl Scene {
     fn baseline(&self) -> Baseline {
         Baseline {
             preservation: self.preservation.clone(),
+            facts: self
+                .preservation
+                .validate(&self.design, OptimizeOptions::default().preservation_policy)
+                .expect("the brilliant validates against its own capture"),
             before: ObjectiveComponents {
                 windowing_pct: 0.0,
                 extinction_pct: 0.0,
@@ -106,6 +102,7 @@ impl Scene {
             free: Vec::new(),
             anchors: BTreeMap::new(),
             guard: None,
+            look: None,
         }
     }
 }
@@ -133,30 +130,33 @@ fn scoring_a_state_solves_it_once_and_a_cancelled_sweep_scores_nothing() {
     assert_eq!(full_sweep_runs::count(), sweeps, "no sweep ran");
 }
 
-#[test]
-fn a_rival_stopped_by_a_cancellation_is_dropped_while_the_end_point_is_still_scored() {
-    let scene = Scene::new();
-    let ctx = scene.context();
-    let baseline = scene.baseline();
-    let summary = SearchRunSummary {
+fn quiet_summary() -> SearchRunSummary {
+    SearchRunSummary {
         evaluations: 0,
         cancelled: false,
         polish_evaluations: 0,
         polish_improvement: 0.0,
         starts_run: 1,
         best_start: 0,
-    };
+        end_score: 0.0,
+    }
+}
 
-    // The flag rises as the rival's scoring starts (its `FinalFull` report is the second):
-    // the end point's own scoring has finished by then.
+#[test]
+fn a_rival_stopped_by_a_cancellation_is_dropped() {
+    let scene = Scene::new();
+    let ctx = scene.context();
+    let baseline = scene.baseline();
+    let summary = quiet_summary();
+
+    // The end point changes nothing, so it is not scored and the rival's scoring is the
+    // first `FinalFull` report: the flag rises as it starts.
     let cancel = AtomicBool::new(false);
     let reports = Cell::new(0_usize);
     let on_progress = |_: usize, stage: SearchStage| {
         if stage == SearchStage::FinalFull {
             reports.set(reports.get() + 1);
-            if reports.get() == 2 {
-                cancel.store(true, Ordering::Relaxed);
-            }
+            cancel.store(true, Ordering::Relaxed);
         }
     };
     let hooks = SearchHooks {
@@ -165,10 +165,9 @@ fn a_rival_stopped_by_a_cancellation_is_dropped_while_the_end_point_is_still_sco
         on_start: None,
     };
 
-    // The end point changes nothing, so it never becomes a candidate and the rival is tried.
     let rivals = [scene.design.clone()];
     let sweeps = full_sweep_runs::count();
-    let result = build_result(
+    let (result, _) = build_result(
         &scene.design,
         &scene.design,
         &rivals,
@@ -180,10 +179,47 @@ fn a_rival_stopped_by_a_cancellation_is_dropped_while_the_end_point_is_still_sco
     );
     assert_eq!(
         full_sweep_runs::count() - sweeps,
-        1,
-        "exactly the end point's Full scoring ran"
+        0,
+        "the stopped rival's sweep scored nothing and the unchanged end point was not scored"
     );
-    assert_eq!(reports.get(), 2, "the rival's scoring did start");
+    assert_eq!(reports.get(), 1, "the rival's scoring did start");
     assert!(result.outcome.cancelled);
     assert_eq!(result.candidates, [] as [OptimizeCandidate; 0]);
+}
+
+#[test]
+fn an_end_point_that_changes_nothing_is_not_scored() {
+    let scene = Scene::new();
+    let ctx = scene.context();
+    let baseline = scene.baseline();
+    let reports = Cell::new(0_usize);
+    let on_progress = |_: usize, stage: SearchStage| {
+        if stage == SearchStage::FinalFull {
+            reports.set(reports.get() + 1);
+        }
+    };
+    let hooks = SearchHooks {
+        cancel: None,
+        on_progress: Some(&on_progress),
+        on_start: None,
+    };
+
+    let solves = Design::solve_call_count();
+    let sweeps = full_sweep_runs::count();
+    let (result, evidence) = build_result(
+        &scene.design,
+        &scene.design,
+        &[],
+        1,
+        &ctx,
+        &baseline,
+        &hooks,
+        &quiet_summary(),
+    );
+    assert!(evidence.is_empty(), "no candidate, so no evidence");
+    assert_eq!(full_sweep_runs::count(), sweeps, "no Full sweep ran");
+    assert_eq!(Design::solve_call_count(), solves, "nothing was solved");
+    assert_eq!(reports.get(), 0, "no scoring was reported");
+    assert!(result.candidates.is_empty(), "no candidate is reported");
+    assert!(result.outcome.changes.is_empty(), "no angle changes");
 }

@@ -49,7 +49,7 @@ pub extern "system" fn Java_com_indicatrixsuite_mobile_MainActivity_nativeFileRe
             let display_name = name.try_to_string(env)?;
             let bytes = read_byte_array(env, &bytes)?;
             pending::push_file(
-                request_id as u64,
+                request_id.cast_unsigned(),
                 PickedFile {
                     display_name,
                     bytes,
@@ -74,7 +74,7 @@ pub extern "system" fn Java_com_indicatrixsuite_mobile_MainActivity_nativeReques
     unowned
         .with_env(|env| -> JniResult<()> {
             let error = optional_string(env, &error)?;
-            pending::finish_documents(request_id as u64, error);
+            pending::finish_documents(request_id.cast_unsigned(), error);
             Ok(())
         })
         .resolve::<LogErrorAndDefault>();
@@ -96,7 +96,7 @@ pub extern "system" fn Java_com_indicatrixsuite_mobile_MainActivity_nativeSaveDo
         .with_env(|env| -> JniResult<()> {
             let display_name = optional_string(env, &display_name)?;
             let error = optional_string(env, &error)?;
-            pending::finish_save(request_id as u64, display_name, error);
+            pending::finish_save(request_id.cast_unsigned(), display_name, error);
             Ok(())
         })
         .resolve::<LogErrorAndDefault>();

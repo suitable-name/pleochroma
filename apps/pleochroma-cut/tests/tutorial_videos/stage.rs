@@ -3,8 +3,8 @@
 
 use crate::{debug_log, director::Film, pacing, support::app::pump, targets};
 use pleochroma_cut::{
-    EditorModel, GuideModel, LibraryModel, ManipulateModel, ParametersModel, SolidPreviewModel,
-    ViewportModel, harness_support,
+    EditorModel, LibraryModel, ManipulateModel, ParametersModel, SolidPreviewModel, ViewportModel,
+    harness_support,
 };
 use pleochroma_editor::guide::{CameraFocus, LibraryPanel, Stage, StageView};
 use slint::{
@@ -31,7 +31,7 @@ pub struct StageState {
 impl Default for StageState {
     fn default() -> Self {
         Self {
-            view: StageView::LiveRender,
+            view: StageView::Tiers,
             library: LibraryPanel::Shown,
             inspector_tab: None,
             parameters_tab: None,
@@ -57,63 +57,108 @@ impl Film<'_> {
         Ok(())
     }
 
+    /// Where the window is, in the stage's terms: `Look` while the Design place shows one of the
+    /// three look tabs of the side panel, `Tiers` for the rest of the Design place, `Either` on
+    /// the other two places.
     fn current_screen_view(&self) -> StageView {
-        if self.ui.get_active_tab() == 0 {
-            if self.ui.get_render_view_tab() == 1 {
-                StageView::Edit
-            } else {
-                StageView::LiveRender
-            }
+        if self.ui.get_active_tab() != 0 {
+            return StageView::Either;
+        }
+        let panel = self.ui.global::<ParametersModel>();
+        if panel.get_open() && panel.get_panel_tab() != 0 {
+            StageView::Look
         } else {
-            StageView::Either
+            StageView::Tiers
         }
     }
 
+    /// Whether the screen already is what `wanted` asks for. `Tiers` is the Design place with the
+    /// Tiers tab open and the picture showing the editor's own design (or no design to show);
+    /// `Look` is the Design place with a look tab open.
+    fn view_satisfied(&self, wanted: StageView) -> bool {
+        match wanted {
+            StageView::Either => true,
+            StageView::Look => self.current_screen_view() == StageView::Look,
+            StageView::Tiers => {
+                let owner = self.ui.global::<ViewportModel>().get_view_owner();
+                let has_design = self.ui.global::<EditorModel>().get_has_design();
+                self.current_screen_view() == StageView::Tiers
+                    && self.ui.global::<ParametersModel>().get_open()
+                    && (owner == 1 || !has_design)
+            }
+        }
+    }
+
+    /// Presses the side panel's tab control `tab` (`"tiers"`, `"stone"`, `"lighting"`,
+    /// `"render_output"`) and requires the panel to be open on it.
+    fn click_panel_tab(&mut self, tab: &str) -> Result<(), String> {
+        let index: i32 = match tab {
+            "tiers" => 0,
+            "lighting" => 2,
+            "render_output" => 3,
+            _ => 1,
+        };
+        let button = targets::dock_tab_button(&self.view(), tab)
+            .ok_or_else(|| format!("the {tab} tab control of the side panel is missing"))?;
+        self.click_and_invoke(&button)?;
+        pump(30);
+        let panel = self.ui.global::<ParametersModel>();
+        if !panel.get_open() || panel.get_panel_tab() != index {
+            return Err(format!("the side panel tab click did not select {tab:?}"));
+        }
+        Ok(())
+    }
+
+    /// Hands the picture back to the editor's design with the "Back to ..." button of the
+    /// view-only tier list. Nothing is clicked when the picture already is the editor's design or
+    /// the editor has none.
+    fn show_own_design(&mut self) -> Result<(), String> {
+        let owner = self.ui.global::<ViewportModel>().get_view_owner();
+        if owner == 1 || !self.ui.global::<EditorModel>().get_has_design() {
+            return Ok(());
+        }
+        let panel = self.ui.global::<ParametersModel>();
+        if !panel.get_open() || panel.get_panel_tab() != 0 {
+            self.click_panel_tab("tiers")?;
+        }
+        let back = targets::run(&self.view(), &targets::Query::LabelStart("Back to "))
+            .ok_or_else(|| "the Back button of the view-only tier list is missing".to_owned())?;
+        self.click_and_invoke(&back)?;
+        pump(60);
+        if self.ui.global::<ViewportModel>().get_view_owner() != 1 {
+            return Err("the Back button did not hand the picture back to the design".into());
+        }
+        Ok(())
+    }
+
     fn stage_view(&mut self, wanted: &Stage, filmed: bool) -> Result<(), String> {
-        let current = self.current_screen_view();
-        self.stage_state.view = current;
-        if wanted.view == StageView::Either || wanted.view == current {
+        self.stage_state.view = self.current_screen_view();
+        if self.view_satisfied(wanted.view) {
             return Ok(());
         }
 
-        let guide_model = self.ui.global::<GuideModel>();
-        let allows_tabs = guide_model.invoke_allows_view_tabs();
-
+        self.ensure_design_place()?;
         match wanted.view {
-            StageView::Edit => {
-                let pill = targets::edit_pill(&self.view())
-                    .ok_or_else(|| "Edit view pill not found on screen".to_owned())?;
-                self.click_and_invoke(&pill)?;
-                pump(30);
-                if self.current_screen_view() != StageView::Edit {
-                    return Err("Edit pill did not switch views".into());
+            StageView::Tiers => {
+                self.show_own_design()?;
+                if !self.view_satisfied(StageView::Tiers) {
+                    self.click_panel_tab("tiers")?;
                 }
-                if filmed {
-                    self.rec.hold(pacing::VIEW_SWITCH_HOLD)?;
-                }
-                self.stage_state.view = StageView::Edit;
-                self.stage_state.view_switches += 1;
             }
-            StageView::LiveRender => {
-                if !allows_tabs {
-                    return Err("guide lock forbids switching to Live Render".to_owned());
-                }
-                let pill = targets::live_render_pill(&self.view())
-                    .ok_or_else(|| "Live Render view pill not found on screen".to_owned())?;
-                self.click_and_invoke(&pill)?;
-                pump(30);
-                if self.current_screen_view() != StageView::LiveRender {
-                    return Err("Live Render pill did not switch views".into());
-                }
-                if filmed {
-                    self.rec.hold(pacing::VIEW_SWITCH_HOLD)?;
-                }
-                self.stage_state.view = StageView::LiveRender;
-                self.stage_state.view_switches += 1;
-            }
+            StageView::Look => self.click_panel_tab("stone")?,
             StageView::Either => {}
         }
-
+        if !self.view_satisfied(wanted.view) {
+            return Err(format!(
+                "the stage view {:?} could not be shown",
+                wanted.view
+            ));
+        }
+        if filmed {
+            self.rec.hold(pacing::VIEW_SWITCH_HOLD)?;
+        }
+        self.stage_state.view = wanted.view;
+        self.stage_state.view_switches += 1;
         Ok(())
     }
 
@@ -168,11 +213,10 @@ impl Film<'_> {
                 .ok_or("Tiers section header is missing")?;
             self.click_and_invoke(&header)?;
         }
-        if wanted.expand_settings && editor.get_settings_collapsed() {
-            let header = targets::run_label(&self.view(), "DESIGN")
-                .ok_or("Design Settings header is missing")?;
-            self.click_and_invoke(&header)?;
-        }
+        // `wanted.expand_settings` needs no click: the Tiers tab's Design bar ("Design ... Edit...")
+        // is one fixed line with no fold, so it is on screen whenever the Tiers tab is. No guide
+        // step stages it any more; the Material control of the new-design walkthrough is on the
+        // Stone tab.
         if editor.get_inspector_collapsed() {
             let header = targets::run_label(&self.view(), "INSPECTOR")
                 .ok_or("Inspector section header is missing")?;
@@ -212,25 +256,20 @@ impl Film<'_> {
             return Ok(());
         };
 
+        // The side panel's tab: 1 Stone, 2 Lighting, 3 Render (`ParametersModel.panel_tab`).
         let tab_idx: i32 = match tab {
-            "lighting" => 1,
-            "render_output" => 2,
-            _ => 0,
+            "lighting" => 2,
+            "render_output" => 3,
+            _ => 1,
         };
 
         let params = self.ui.global::<ParametersModel>();
-        if params.get_open() && params.get_active_tab() == tab_idx {
+        if params.get_open() && params.get_panel_tab() == tab_idx {
             self.stage_state.parameters_tab = Some(tab.to_owned());
             return Ok(());
         }
 
-        let button = targets::dock_tab_button(&self.view(), tab)
-            .ok_or("Parameters dock tab button is missing")?;
-        self.click_and_invoke(&button)?;
-        pump(30);
-        if !params.get_open() || params.get_active_tab() != tab_idx {
-            return Err(format!("Parameters tab click did not select {tab:?}"));
-        }
+        self.click_panel_tab(tab)?;
         if filmed {
             self.rec.hold(pacing::STAGE_HOLD)?;
         }
@@ -268,9 +307,9 @@ impl Film<'_> {
     }
 
     /// Why the camera must not be dragged right now, as a note key and a sentence; `None` when
-    /// the drag is free. In Edit, the Diagram view's drag pans its drawing instead of orbiting.
+    /// the drag is free. In the Diagram view the drag pans its drawing instead of orbiting.
     /// An active manipulation owns the gesture until it is finished.
-    fn camera_gesture_blocked(&self, screen: StageView) -> Option<(&'static str, &'static str)> {
+    fn camera_gesture_blocked(&self) -> Option<(&'static str, &'static str)> {
         let solid = self.ui.global::<SolidPreviewModel>();
         let manipulate = self.ui.global::<ManipulateModel>();
         if !solid.get_has_solid() {
@@ -279,28 +318,20 @@ impl Film<'_> {
             Some(("dragging", "a manipulation drag owns the camera gesture"))
         } else if manipulate.get_slice_mode() {
             Some(("slice-mode", "slice mode owns the camera gesture"))
-        } else if screen == StageView::Edit && solid.get_view_mode() == 3 {
-            Some(("diagram-in-edit", "the Diagram view drag pans its drawing"))
+        } else if solid.get_view_mode() == 3 {
+            Some(("diagram", "the Diagram view drag pans its drawing"))
         } else {
             None
         }
     }
 
-    /// The pointer surface that orbits the camera on `screen`.
-    fn camera_surface(&self, screen: StageView) -> Result<targets::Spot, String> {
-        if screen == StageView::Edit {
-            targets::run(
-                &self.view(),
-                &targets::Query::Id("SolidViewportView::drag_area"),
-            )
-            .ok_or_else(|| "active SolidViewport drag area is missing for camera framing".into())
-        } else {
-            targets::run(
-                &self.view(),
-                &targets::Query::Id("GemViewportView::touch_area"),
-            )
-            .ok_or_else(|| "active GemViewport touch area is missing for camera framing".into())
-        }
+    /// The pointer surface that orbits the camera.
+    fn camera_surface(&self) -> Result<targets::Spot, String> {
+        targets::run(
+            &self.view(),
+            &targets::Query::Id("SolidViewportView::drag_area"),
+        )
+        .ok_or_else(|| "the SolidViewport drag area is missing for camera framing".into())
     }
 
     /// Drags the viewport around `center` by (`dx`, `dy`) logical pixels in twelve moves, the
@@ -380,17 +411,19 @@ impl Film<'_> {
         let focus_changed =
             wanted_focus != CameraFocus::Keep && wanted_focus != self.stage_state.focus;
 
-        // has_solid can still describe the startup placeholder. In Edit the
-        // empty-state cards cover it until a tutorial actually creates/loads its
-        // design. Never drag those cards or remember a fit for that placeholder.
-        let screen = self.current_screen_view();
+        // has_solid can still describe the startup placeholder. The empty-state cards cover it
+        // until a tutorial actually creates or loads its design. Never drag those cards or
+        // remember a fit for that placeholder.
         let editor = self.ui.global::<EditorModel>();
         let viewport = self.ui.global::<ViewportModel>();
-        let has_design_picture = match screen {
-            StageView::Edit => editor.get_has_design(),
-            StageView::LiveRender if viewport.get_shows_editor_design() => editor.get_has_design(),
-            StageView::LiveRender => self.ui.global::<LibraryModel>().get_selected_entry_id() >= 0,
-            StageView::Either => false,
+        let has_design_picture = if self.ui.get_active_tab() != 0 {
+            false
+        } else {
+            match viewport.get_view_owner() {
+                1 => editor.get_has_design(),
+                2 => self.ui.global::<LibraryModel>().get_selected_entry_id() >= 0,
+                _ => false,
+            }
         };
         if !has_design_picture {
             self.note_once(
@@ -400,14 +433,14 @@ impl Film<'_> {
             return Ok(());
         }
 
-        if let Some((key, why)) = self.camera_gesture_blocked(screen) {
+        if let Some((key, why)) = self.camera_gesture_blocked() {
             self.note_once(
                 &format!("frame-skipped:{key}"),
                 format!("camera framing skipped: {why}"),
             );
             return Ok(());
         }
-        let spot = self.camera_surface(screen)?;
+        let spot = self.camera_surface()?;
 
         let (start_yaw, start_pitch, start_dist) = harness_support::camera_pose();
         let target_pose = effective_focus.pose().unwrap_or((start_yaw, start_pitch));

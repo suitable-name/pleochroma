@@ -344,7 +344,7 @@ fn status() -> Guide {
         .actions([
             "Above 16 tiers Solve runs in the background. The Solve button turns into Abandon Solve, and the strip's activity chip counts the seconds. Abandon Solve stops waiting and ignores the result; the strip goes back to Stale.",
             "Every task longer than about a fifth of a second (Deep Solve, Optimize, a sweep) shows as a small chip with its running time, and a cancel button where it can really be stopped.",
-            "Manufacturability warnings, such as a facet cut away entirely or an index between two gear teeth, show in the strip and in the full list of messages. They never block Solve.",
+            "Manufacturability warnings, such as a facet that does not reach the stone's surface or an index between two gear teeth, show in the strip and in the full list of messages. They never block Solve.",
         ])
         .why("A design with a warning still solves and still exports. The warnings are worth a look before you cut a stone for real; the overall verdict lesson shows how to fix several of them with one click.")
         .allow(SOLVE),
@@ -417,7 +417,7 @@ fn verdict() -> Guide {
             "Cut the same stone in a material with a lower refractive index and watch it start to leak light.",
         )
         .actions([
-            "Open the Stone tab of the Parameters dock (View > Stone Properties, or Ctrl+Alt+1).",
+            "Open the Stone tab of the side panel (View > Stone Properties, or Ctrl+Alt+1).",
             "Set Material to Opal. It applies at once. Its refractive index, 1.45, is lower than most gems.",
         ])
         .check("the Stone tab shows Opal, with its RI and critical angle (Critical) chips beside it.")
@@ -563,7 +563,7 @@ fn verdict_fixes() -> Guide {
             "Three more fixes exist, for reasons this stone does not have.",
         )
         .actions([
-            "Remove: after a confirmation, takes out the facets of a tier that later tiers cut away entirely (the whole tier when none is left), once it has checked that the finished stone is unchanged.",
+            "Remove: after a confirmation, takes out the facets of a tier that do not reach the stone's surface (the whole tier when none is left), once it has checked that the finished stone is unchanged.",
             "Move Later: moves a tier to just after the last tier it meets, so the schedule is cut in a workable order.",
             "Steepen: turns a pavilion facet that is below the critical angle to the critical angle plus 2 degrees about its girdle corners, so the girdle outline stays where it is.",
         ])
@@ -666,7 +666,7 @@ fn yield_and_carat() -> Guide {
             "A weight needs a density, and the density comes from the material.",
         )
         .actions([
-            "Open the Stone tab of the Parameters dock (View > Stone Properties, or Ctrl+Alt+1).",
+            "Open the Stone tab of the side panel (View > Stone Properties, or Ctrl+Alt+1).",
             "Set Material to Quartz. It applies at once.",
         ])
         .check("the Stone tab shows Quartz, with its RI and critical angle (Critical) chips beside it.")

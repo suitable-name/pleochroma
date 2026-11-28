@@ -10,17 +10,28 @@
 //! - every point sampled along the outline contributes its signed distance to the outline of the
 //!   projected mesh, positive outside.
 //!
-//! The projected outline is the convex hull of the projected vertices: exact for a convex rough
-//! and an outer bound for a concave one, whose bays then show up as a misfit. The remaining misfit
-//! per view is reported, and the alignment is refused (not accepted) above a threshold.
+//! The projected outline is the convex hull of the projected vertices of a sample of the mesh (at
+//! most [`AlignOptions::max_vertices`] vertices plus the extreme ones): for a convex rough the
+//! hull of a sample lies inside the true outline (exact when the sample holds every corner), and
+//! for a concave one it is an outer bound, whose bays then show up as a misfit. The remaining
+//! misfit per view is reported, and the alignment is refused (not accepted) above a threshold, or
+//! when the outlines do not fix all six parameters: the views must not all look along one line
+//! (see [`MIN_VIEW_ANGLE_DEG`]), because the translation along it is then undetermined.
 
 use glam::{DVec2, DVec3};
 
 use super::{
-    rig::{RigProfile, Rigid, ViewPose},
+    rig::{RigError, RigProfile, Rigid, ViewPose},
     solve::levenberg_marquardt,
 };
 use crate::rough_plan::shape::RoughMesh;
+
+/// The smallest angle, in degrees, between the viewing lines of two outlined views that fix the
+/// translation.
+///
+/// Below it the outlines no longer fix the translation along both lines: views that look along one line (the same
+/// direction or opposite ones) leave the translation along it to the start value.
+pub const MIN_VIEW_ANGLE_DEG: f64 = 15.0;
 
 /// The residual of a vertex that cannot be projected (behind the camera) or of a degenerate
 /// projection, in pixels.
@@ -89,6 +100,7 @@ pub struct AlignResult {
 
 /// Why an alignment could not be attempted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AlignError {
     /// No outlines were given.
     NoOutlines,
@@ -96,6 +108,8 @@ pub enum AlignError {
     NoSuchView(usize),
     /// This outline (0-based) has fewer than three points or a point that is not finite.
     BadOutline(usize),
+    /// The rig cannot be used (see [`RigProfile::validate`]).
+    BadRig(RigError),
 }
 
 impl std::fmt::Display for AlignError {
@@ -104,6 +118,7 @@ impl std::fmt::Display for AlignError {
             Self::NoOutlines => write!(f, "no outline was given"),
             Self::NoSuchView(view) => write!(f, "view {} does not exist", view + 1),
             Self::BadOutline(i) => write!(f, "outline {} is not a usable polygon", i + 1),
+            Self::BadRig(error) => write!(f, "{error}"),
         }
     }
 }
@@ -323,16 +338,30 @@ fn prepare<'a>(
     Ok(views)
 }
 
+/// Whether two of the views look along lines at least [`MIN_VIEW_ANGLE_DEG`] apart.
+fn views_fix_all_axes(views: &[Prepared<'_>]) -> bool {
+    let sine_limit = MIN_VIEW_ANGLE_DEG.to_radians().sin();
+    let forwards: Vec<DVec3> = views.iter().map(|view| view.pose.basis().forward).collect();
+    forwards.iter().enumerate().any(|(i, first)| {
+        forwards[i + 1..]
+            .iter()
+            .any(|second| first.cross(*second).length() >= sine_limit)
+    })
+}
+
 /// Aligns `mesh` to the rig from the stone's outline in each photo.
 ///
 /// `start` is the user's coarse transform (see [`Rigid::from_axes`]); the fit refines all six
 /// parameters together over every view. The result carries the misfit per view in pixels and
-/// `accepted == false` when the worst RMS misfit exceeds [`AlignOptions::max_misfit_px`].
+/// `accepted == false` when the worst RMS misfit exceeds [`AlignOptions::max_misfit_px`], or when
+/// no two outlined views look along lines [`MIN_VIEW_ANGLE_DEG`] or more apart (the translation
+/// along a single line of sight is not determined by an outline, and the start value would be
+/// returned as if it were measured).
 ///
 /// # Errors
 ///
-/// [`AlignError`] when there are no outlines, an outline names a view the rig lacks, or an
-/// outline is not a polygon.
+/// [`AlignError`] when there are no outlines, the rig cannot be used, an outline names a view
+/// the rig lacks, or an outline is not a polygon.
 pub fn align_mesh_to_rig(
     mesh: &RoughMesh,
     rig: &RigProfile,
@@ -343,6 +372,7 @@ pub fn align_mesh_to_rig(
     if outlines.is_empty() {
         return Err(AlignError::NoOutlines);
     }
+    rig.validate().map_err(AlignError::BadRig)?;
     let views = prepare(rig, outlines, options.outline_samples)?;
     let points = sample_vertices(mesh, options.max_vertices);
     let begin = [
@@ -385,15 +415,24 @@ pub fn align_mesh_to_rig(
         .max_by(|left, right| left.rms_px.total_cmp(&right.rms_px))
         .copied();
     let worst_rms_px = worst.map_or(0.0, |entry| entry.rms_px);
-    let accepted = worst_rms_px <= options.max_misfit_px;
-    let note = (!accepted).then(|| {
+    let fits = worst_rms_px <= options.max_misfit_px;
+    let determined = views_fix_all_axes(&views);
+    let accepted = fits && determined;
+    let note = if !fits {
         let view = worst.map_or(0, |entry| entry.view) + 1;
-        format!(
+        Some(format!(
             "the stone's outline misses the mesh by {worst_rms_px:.1} px in view {view} (limit {:.1} px): \
              check the start orientation, the outlines, and that the scan has the stone's true size",
             options.max_misfit_px
-        )
-    });
+        ))
+    } else if !determined {
+        Some(format!(
+            "the outlines do not fix the position along the line of sight: add the outline of a \
+             view that looks along a line at least {MIN_VIEW_ANGLE_DEG:.0} degrees away from the others"
+        ))
+    } else {
+        None
+    };
     Ok(AlignResult {
         transform,
         misfit,

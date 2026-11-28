@@ -21,7 +21,7 @@ While the guide is open:
 
 - Each step lists its actions as numbered lines, with the exact values to
   type, and outlines the control it is about: the New Design dialog, the
-  inspector's Tier tab, the Design Settings panel, the Solve button, the tier
+  inspector's Tier tab, the Stone tab of the side panel, the Solve button, the tier
   table, or the Preform tab.
 - A step moves on by itself once its goal is reached (the tier exists with the
   right name, angle and indices; the material is applied; the design solves
@@ -46,9 +46,9 @@ While the guide is open:
   the table) therefore show the Advanced controls while they are current, and
   say so in their explanation. The girdle step also names the **Girdle Facet
   Preset**, a shortcut that sets that entry for you.
-- On a wide window's Edit tab the guide sits in its own column beside the tier
-  table. Everywhere else -- a narrow window, the Live Render tab, and the
-  catalogue tabs (Cutting Instructions, Files & Downloads) -- it floats near the
+- On a wide window's Tiers tab the guide sits in its own column beside the tier
+  table. Everywhere else -- a narrow window, another tab of the side panel, and the
+  other places (Cutting Instructions, Files & Downloads) -- it floats near the
   window's bottom-right corner instead, so it never disappears mid-walkthrough.
   Drag the floating panel by its header to move it anywhere inside the window;
   it stays where you put it.
@@ -94,7 +94,7 @@ gear and stone width); see "Starting from a Shape Instead" below.
 - **Symmetry Order**: `8`.
 - **Mirror**: on.
 - **Starting Material**: `(none)` -- you can change this any time afterward
-  in the Stone tab of the Parameters dock (Chapter 6), including to a custom catalogue
+  in the Stone tab of the side panel (Chapter 6), including to a custom catalog
   material.
 
 Click **Create** (or press Enter while the form is valid). This replaces the
@@ -135,7 +135,7 @@ of the Empty form's fields:
 - **Stone Width (mm)** -- how wide the finished stone is across the girdle. It
   becomes the design's girdle diameter, which scales weights and the cutting
   instructions. The box starts at 6.5; leave it empty to set the width later in
-  the Edit tab, or type a number above 0 (at most 200). Create stays dimmed
+  the Stone tab, or type a number above 0 (at most 200). Create stays dimmed
   while the box holds something that is not a number.
 
 **Create** builds the stone on its own rough, on the gear you chose, at the width
@@ -146,14 +146,19 @@ an empty schedule.
 
 **When the material is not the one the stone was designed for.** If the refractive
 index of the material you picked differs from the design index shown on the card by
-more than 0.02, Create adapts the pavilion angles to the material before the stone
-appears. It does what Retarget does with the "Shift" method (Chapter 14): each
-pavilion angle moves by the change in the material's critical angle, the crown is
-left where it is, and the masts are refitted so the stone still closes. The result
+more than 0.02, Create checks whether the pavilion is still safe in the material
+before the stone appears. It does what Retarget does with the "Shift" method
+(Chapter 6). A material with a higher index has a smaller critical angle, so no
+pavilion facet has to get steeper: the template's angles are used as authored, and
+the toast says so. A material with a lower index has a larger critical angle: where
+a pavilion facet would lose its margin, every pavilion angle gets steeper, only as
+far as it needs to stay safe, the crown follows the pavilion, and the masts are
+refitted so the stone still closes. The result
 is kept only if Retarget's validity check passes (the stone closes, keeps its
 girdle, including the thinnest point of the girdle band at its corners, keeps its
 table, and no facet vanishes); the toast then reads "Pavilion angles adapted
-from n ... to n ...; the crown is as authored." with the check's figures. If the adapted stone would
+from n ... to n ..., as far as they need to stay safe; the crown follows the
+pavilion." with the check's figures. If the adapted stone would
 not be valid, Create keeps the template's own angles instead and says so in a
 warning toast, with the reason. You can still run Retarget afterwards (Chapter
 14) to try the Optimize method or a different crown policy. A material within 0.02
@@ -195,7 +200,7 @@ girdle band.
    the angle to 90 and Meets to Exact Scale Value 1.0 in one click.
 2. **Meets**: **Exact Scale Value**. Type the girdle's half-width, here
    `1.0`. This is the anchor of the girdle block. At 90 degrees the facet's
-   normal points straight out from the centre, so this scale value is
+   normal points straight out from the center, so this scale value is
    genuinely a half-width, the way it reads: the girdle is 2.0 wide, flat to
    flat. (The Simple interface leaves **Exact Scale Value** out of the Meets
    list for a new tier, so the guide's step shows the Advanced controls. If
@@ -214,7 +219,7 @@ the way you intended.
 
 Eight facets, one per repeat, angled steeply below the girdle.
 
-A **scale value** is the distance from the centre of the blank to the facet's
+A **scale value** is the distance from the center of the blank to the facet's
 plane, measured straight out from the plane -- the facet's mast (Chapter 3). The
 girdle is vertical, so its scale value is its half-width. A sloping facet's
 plane sits at a distance that also depends on its angle, so the pavilion's and
@@ -232,8 +237,8 @@ meets alone: it needs one stated number in each block.
    for now; Step 6 picks a real material and fixes it.
 2. **Meets**: **Exact Scale Value**, typing `0.56`. This is the anchor of
    the pavilion block. At 40.0 degrees it puts the culet, the point at the
-   bottom, about 0.73 below the centre, and the pavilion's top edge about 0.11
-   above the centre where it meets the girdle's flat face. (The Simple
+   bottom, about 0.73 below the center, and the pavilion's top edge about 0.11
+   above the center where it meets the girdle's flat face. (The Simple
    interface leaves **Exact Scale Value** out of the Meets list for a new
    tier, so the guide's step shows the Advanced controls; if you work without
    the guide, switch to Advanced.)
@@ -248,7 +253,7 @@ Eight facets, one per repeat, angled above the girdle.
 1. **Angle (deg)**: a starting value such as `34.5`.
 2. **Meets**: **Exact Scale Value**, typing `0.70`. This is the anchor of the
    crown block. At 34.5 degrees the crown's plane meets the girdle's flat
-   face about 0.16 above the centre. The girdle band is the gap between the
+   face about 0.16 above the center. The girdle band is the gap between the
    pavilion's top edge and the crown's lower edge on that face: about 0.054
    thick, which is 2.7 percent of the stone's 2.0 width -- thin, but real. (The
    guide's step shows the Advanced controls for the same reason as Step 3.)
@@ -269,7 +274,7 @@ One flat facet at the top, not indexed around the gear.
 
 1. **Angle (deg)**: `0.0`.
 2. **Meets**: **Exact Scale Value**, typing `0.46`. A flat table faces
-   straight up, so its scale value is simply its height above the centre.
+   straight up, so its scale value is simply its height above the center.
    0.46 makes the table about 57 percent as wide as the stone, with a crown
    about 0.30 high. (As in Steps 3 and 4, the guide's step shows the Advanced
    controls.)
@@ -289,8 +294,8 @@ The finished stone has these figures (Step 9 shows where to read the table
 percentage, the crown height, the pavilion depth and the total depth): girdle
 2.0 wide and 0.054 thick (2.7 percent of the width), table 57 percent of the
 width, crown 0.30 high (14.9 percent), pavilion 0.84 deep (42.0 percent), total
-depth 1.19 (59.6 percent). The culet sits 0.73 below the centre and the table
-0.46 above it. The blank from Step 1 reaches 0.75 above and below the centre,
+depth 1.19 (59.6 percent). The culet sits 0.73 below the center and the table
+0.46 above it. The blank from Step 1 reaches 0.75 above and below the center,
 so no wall of the blank touches the stone, but the culet is only 0.019 above
 the blank's floor. If you refine the pavilion later and make it steeper or
 deeper, the stone will reach the floor and the blank will clip it: make the
@@ -298,7 +303,7 @@ blank deeper first, in the inspector's Preform tab.
 
 ## Step 6: Pick a Real Material
 
-Open the **Stone** tab of the Parameters dock (View menu, or Ctrl+Alt+1; Chapter 6) and
+Open the **Stone** tab of the side panel (View menu, or Ctrl+Alt+1; Chapter 6) and
 set **Material** to, say, `Diamond`. It applies at once, as one undo step. Watch the **Effective RI**/
 **Critical Angle** readouts update, and re-check the pavilion tier's margin
 mark at the new (higher) RI -- diamond's critical angle (~24.4 degrees) is
@@ -342,7 +347,7 @@ interface, choose **Complete Orbit** in the row's "..." menu.
 
 1. On the inspector's Preform tab (Chapter 4), in its Yield section, set
    **Girdle Diameter (mm)** to a real size (e.g. the girdle half-width you
-   set in Step 2, doubled and converted to millimetres). Leave **Specific
+   set in Step 2, doubled and converted to millimeters). Leave **Specific
    Gravity Override** blank: the carat-weight estimate then uses the
    specific gravity of the material you set in the Stone tab in Step 6
    (Diamond). The Girdle Diameter is the same value as the Stone tab's **Stone
@@ -354,10 +359,10 @@ interface, choose **Complete Orbit** in the row's "..." menu.
    same tab's Proportions group shows table %, crown height, pavilion
    depth, total depth, and length-to-width for this stone. (With auto-solve
    on, the solve happens by itself.)
-2. Switch to Live Render (the places segment in the design header) to see the stone rendered -- it already shows the Diamond
-   you picked in Step 6. Pick a lighting rig (the Lighting chip, or the Lighting tab) and check the brilliance/windowing/
-   extinction readouts in the FACE-UP card. (The in-app guide completes this step when the
-   girdle diameter is applied and lists the Live Render visit on its closing step.)
+2. Choose **Path-Traced** on the picture's view switch to see the stone rendered -- it already shows the Diamond
+   you picked in Step 6. Pick a lighting rig in the Lighting tab and check the brilliance/windowing/
+   extinction readouts in the figures card. (The in-app guide completes this step when the
+   girdle diameter is applied and names the traced picture on its closing step.)
 
 ## Step 10: A Note on Manufacturability
 

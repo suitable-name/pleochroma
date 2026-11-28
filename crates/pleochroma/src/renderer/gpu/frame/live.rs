@@ -44,6 +44,7 @@ use crate::{
 use super::{
     CHUNK_TIMING_EMA_ALPHA, ChunkCursor, ChunkFrameState, ChunkSlotResources, ChunkTurnOutcome,
     GpuFrameError, GpuPipelineKind, TurnRequest, TurnSetup,
+    accumulate::check_dispatch_bounds,
     dispatch::{build_chunk_params, count_u32, workgroups_for},
     live_source::{LIVE_PIXELS_BINDING, LIVE_REDUCE_ENTRY, LIVE_REDUCE_SHADER_SRC},
     renderer::GpuFrameRenderer,
@@ -88,11 +89,28 @@ pub fn live_pixel_indices(live: &LiveTiles) -> Vec<u32> {
     pixels
 }
 
+/// The first pixel `pixels` lists a second time, if any. A strictly ascending list (what the
+/// live tiles give) is checked without allocating.
+fn first_repeated_pixel(pixels: &[u32]) -> Option<u32> {
+    if pixels.windows(2).all(|pair| pair[0] < pair[1]) {
+        return None;
+    }
+    let mut sorted = pixels.to_vec();
+    sorted.sort_unstable();
+    sorted
+        .windows(2)
+        .find(|pair| pair[0] == pair[1])
+        .map(|pair| pair[0])
+}
+
 /// The live pixels of one adaptive pass, uploaded for the GPU. Built once per pass by
 /// [`GpuFrameRenderer::begin_live_pass`] and shared by every turn of that pass.
 pub struct LivePass {
     /// Real pixel index of each virtual pixel (see [`live_pixel_indices`]).
     pixels: Vec<u32>,
+    /// The largest entry of `pixels` (`None` for an empty pass), checked against the frame of
+    /// every turn: an index past the frame would land on another pixel.
+    max_pixel: Option<u32>,
     /// `pixels` as the shader's `live_pixels` storage array.
     pub(super) list: wgpu::Buffer,
     /// The kept regions of a beam residual pass, uploaded; `Some` makes the pass run the
@@ -299,7 +317,8 @@ impl GpuFrameRenderer {
     ///
     /// # Errors
     ///
-    /// As [`Self::begin_live_pass`].
+    /// As [`Self::begin_live_pass`], plus [`GpuFrameError::LivePassUnavailable`] when `pixels`
+    /// names a pixel twice: two threads would race on one pixel's sums.
     pub(crate) fn begin_pixel_pass(&self, pixels: Vec<u32>) -> Result<LivePass, GpuFrameError> {
         let limits = self.ctx.device.limits();
         let list_bytes = (pixels.len() * size_of::<u32>()) as u64;
@@ -311,6 +330,11 @@ impl GpuFrameRenderer {
                 pixels.len()
             )));
         }
+        if let Some(pixel) = first_repeated_pixel(&pixels) {
+            return Err(GpuFrameError::LivePassUnavailable(format!(
+                "pixel {pixel} appears twice in the live pixel list"
+            )));
+        }
         // A storage binding cannot be empty; an empty pass never dispatches anyway.
         let upload: &[u32] = if pixels.is_empty() { &[0] } else { &pixels };
         let list = compute::upload(
@@ -320,6 +344,7 @@ impl GpuFrameRenderer {
             BufferUsages::STORAGE,
         );
         Ok(LivePass {
+            max_pixel: pixels.iter().copied().max(),
             pixels,
             list,
             #[cfg(feature = "beam")]
@@ -411,11 +436,9 @@ impl GpuFrameRenderer {
     ///
     /// The conditions of [`Self::accumulate`], plus [`GpuFrameError::LivePassUnavailable`] for
     /// the legacy wavefront kernels and [`GpuFrameError::DeviceLimits`] for a device that cannot
-    /// bind the live list beside the megakernel's own storage buffers.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a slice of `sums` is not as long as `pass` has live pixels.
+    /// bind the live list beside the megakernel's own storage buffers, and
+    /// [`GpuFrameError::InvalidRequest`] when a slice of `sums` is not as long as `pass` has live
+    /// pixels or the pass names a pixel outside the frame.
     pub(crate) fn accumulate_live_turn(
         &mut self,
         request: &TurnRequest<'_>,
@@ -472,8 +495,8 @@ impl GpuFrameRenderer {
         self.turn_in_progress = true;
         let result = self.accumulate_live_turn_body(request, pass, sink, cursor);
         self.turn_in_progress = false;
-        if matches!(&result, Err(GpuFrameError::DeviceLost(_))) {
-            self.abandon_in_flight();
+        if let Err(error) = &result {
+            self.settle_after_error(error);
         }
         result
     }
@@ -488,20 +511,28 @@ impl GpuFrameRenderer {
     ) -> Result<ChunkTurnOutcome, GpuFrameError> {
         let scene = request.scene;
         let live_count = pass.pixels.len();
-        if let LiveSink::Host(sums) = &*sink {
-            assert_eq!(
+        if let LiveSink::Host(sums) = &*sink
+            && (sums.sum.len() != live_count || sums.half_b.len() != live_count)
+        {
+            return Err(GpuFrameError::InvalidRequest(format!(
+                "the live sums hold {} and {} entries for {live_count} live pixels",
                 sums.sum.len(),
-                live_count,
-                "the accumulation buffer must have one entry per live pixel"
-            );
-            assert_eq!(
-                sums.half_b.len(),
-                live_count,
-                "half-buffer B must have one entry per live pixel"
-            );
+                sums.half_b.len()
+            )));
         }
         if request.spp == 0 || live_count == 0 {
             return Ok(ChunkTurnOutcome::Done);
+        }
+        check_dispatch_bounds(request)?;
+        let frame_pixels = scene.width as usize * scene.height as usize;
+        if pass
+            .max_pixel
+            .is_some_and(|pixel| pixel as usize >= frame_pixels)
+        {
+            return Err(GpuFrameError::InvalidRequest(format!(
+                "the live pixel list names a pixel outside the {}x{} frame",
+                scene.width, scene.height
+            )));
         }
         if !scene.material.gpu_supported() {
             return Err(GpuFrameError::UnsupportedMaterial(

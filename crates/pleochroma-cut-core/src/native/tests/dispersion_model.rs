@@ -3,12 +3,12 @@
 //! The curve is written as `[material.custom.dispersion_model]` and rebuilt as the same curve,
 //! not flattened to the plain Cauchy fit. A snapshot without a usable model takes the plain path.
 
-use super::fixtures::simple_design;
+use super::fixtures::round_trip_snapshot;
 use pleochroma::optics::{dispersion::DispersionModel, materials::GemMaterial};
 
 use crate::native::{
-    CustomMaterialSnapshot, DesignExtras, DispersionModelDto, design_from_str, design_to_string,
-    dispersion_model_dto, gem_material_from_custom_snapshot,
+    CustomMaterialSnapshot, DispersionModelDto, dispersion_model_dto,
+    gem_material_from_custom_snapshot,
 };
 
 const NAME: &str = "BK7 Copy";
@@ -36,18 +36,7 @@ fn snapshot_for(model: &DispersionModel) -> CustomMaterialSnapshot {
 
 /// Saves a design named `NAME` with `snapshot` attached and reads it back.
 fn round_trip(snapshot: &CustomMaterialSnapshot) -> (String, CustomMaterialSnapshot) {
-    let mut design = simple_design();
-    design.material.name = Some(NAME.to_string());
-    let extras = DesignExtras {
-        custom_material: Some(snapshot),
-        ..DesignExtras::default()
-    };
-    let text = design_to_string(&design, None, &extras).expect("must save");
-    let loaded = design_from_str(&text).expect("must load back");
-    let restored = loaded
-        .restorable_custom_material
-        .expect("the snapshot is restorable");
-    (text, restored)
+    round_trip_snapshot(NAME, snapshot)
 }
 
 /// The model reaches the file as its own table and comes back as the identical curve.

@@ -5,9 +5,7 @@
 //! `enable_internal_mode_coupling`). Both arms trace the SAME `(seed, hero_rand)` draws,
 //! so the paired per-sample differences carry only what the exit split changes; the
 //! shared path noise (which hero was drawn, which branch each bounce took) cancels out
-//! of them. The unbiasedness check and the variance-ratio measurement use two
-//! independent sample sets (disjoint seed ranges), so the two-sample z-test is the
-//! standard unpaired form.
+//! of them. The unbiasedness check is a paired z-test on those per-sample differences.
 
 use super::super::{
     super::{

@@ -105,7 +105,10 @@ const BM_FLAG_DELTAS: u32 = 4u;
 
 // Wachspress: a point within this fraction of the leaf extent of an edge is interpolated linearly
 // along it (the CPU twin uses 1e-12 in f64).
+// The band also holds `BM_COORD_ULPS` times the largest coordinate (the CPU twin's
+// `4 * EPSILON * max |coordinate|`, with the f32 epsilon).
 const BM_EDGE_EPS: f32 = 2.0e-6;
+const BM_COORD_ULPS: f32 = 4.0 * 1.1920929e-7;
 const BM_EDGE_T: f32 = 1.0e-5;
 // Slack on the sun early-out and the covered-area sanity bounds.
 const BM_SUN_SLACK: f32 = 1.0e-6;
@@ -132,6 +135,8 @@ var<private> bm_nfirst: u32 = 0u;
 var<private> bm_ncount: u32 = 0u;
 var<private> bm_flags: u32 = 0u;
 var<private> bm_size: f32 = 1.0;
+var<private> bm_reach: f32 = 1.0;
+var<private> bm_live_count: u32 = 0u;
 var<private> bm_key: vec3<f32> = vec3<f32>(0.0, 1.0, 0.0);
 var<private> bm_fill: vec3<f32> = vec3<f32>(0.0, 1.0, 0.0);
 var<private> bm_sin_lp: f32 = 0.0;
@@ -264,24 +269,57 @@ fn bm_lv(i: u32) -> vec2<f32> {
     return bm_sv(BM_LEAF, i);
 }
 
-// Area of the triangle (p, v_i, v_i+1) of the leaf polygon.
-fn bm_cap(i: u32, n: u32, p: vec2<f32>) -> f32 {
-    return 0.5 * bm_cross(bm_lv(i) - p, bm_lv(bm_next(i, n)) - p);
+// The weights scratch holds the weight of vertex `i` in `.x` and, in `.y` of slot `k`, the leaf
+// index of the `k`-th live vertex (a vertex equal to the one before it is not live; see
+// `bm_live_build`).
+fn bm_live_at(k: u32) -> u32 {
+    return u32(bm_scratch[bm_base + BM_WEIGHTS + k].y);
 }
 
-// Area of the triangle (v_i-1, v_i, v_i+1).
-fn bm_corner(i: u32, n: u32) -> f32 {
-    let o = bm_lv(bm_prev(i, n));
-    return 0.5 * bm_cross(bm_lv(i) - o, bm_lv(bm_next(i, n)) - o);
+// Live vertex `k` of the leaf polygon.
+fn bm_live_lv(k: u32) -> vec2<f32> {
+    return bm_lv(bm_live_at(k));
 }
 
-// The unnormalised Wachspress weight of vertex `i` at `p`.
-fn bm_wach_raw(i: u32, n: u32, p: vec2<f32>) -> f32 {
-    return bm_corner(i, n) / (bm_cap(bm_prev(i, n), n, p) * bm_cap(i, n, p));
+// Finds the live vertices of the leaf polygon (`bm_vcount` vertices at `BM_LEAF`) into the weights
+// scratch and returns their count: a vertex equal to the one before it is dropped, and so is the
+// last one when it equals the first.
+fn bm_live_build() -> u32 {
+    var kept = 0u;
+    for (var i = 0u; i < bm_vcount; i = i + 1u) {
+        var fresh = kept == 0u;
+        if (!fresh) {
+            fresh = any(bm_lv(i) != bm_live_lv(kept - 1u));
+        }
+        if (fresh) {
+            bm_scratch[bm_base + BM_WEIGHTS + kept].y = f32(i);
+            kept = kept + 1u;
+        }
+    }
+    if (kept > 1u && all(bm_live_lv(kept - 1u) == bm_live_lv(0u))) {
+        kept = kept - 1u;
+    }
+    return kept;
+}
+
+// Area of the triangle (p, v_k, v_k+1) of the live polygon of `m` vertices.
+fn bm_cap(k: u32, m: u32, p: vec2<f32>) -> f32 {
+    return 0.5 * bm_cross(bm_live_lv(k) - p, bm_live_lv(bm_next(k, m)) - p);
+}
+
+// Area of the triangle (v_k-1, v_k, v_k+1) of the live polygon of `m` vertices.
+fn bm_corner(k: u32, m: u32) -> f32 {
+    let o = bm_live_lv(bm_prev(k, m));
+    return 0.5 * bm_cross(bm_live_lv(k) - o, bm_live_lv(bm_next(k, m)) - o);
+}
+
+// The unnormalised Wachspress weight of live vertex `k` at `p`.
+fn bm_wach_raw(k: u32, m: u32, p: vec2<f32>) -> f32 {
+    return bm_corner(k, m) / (bm_cap(bm_prev(k, m), m, p) * bm_cap(k, m, p));
 }
 
 fn bm_set_weight(i: u32, w: f32) {
-    bm_scratch[bm_base + BM_WEIGHTS + i] = vec2<f32>(w, 0.0);
+    bm_scratch[bm_base + BM_WEIGHTS + i].x = w;
 }
 
 fn bm_weight(i: u32) -> f32 {
@@ -290,10 +328,14 @@ fn bm_weight(i: u32) -> f32 {
 
 // The Wachspress weights of the leaf at the pixel-local point `p`, normalised to sum to one, into
 // the weights scratch. A point on an edge gets the linear blend of its two ends (the edge rule);
-// a degenerate sum falls back to vertex 0. The weights depend on the point only, so a point's
-// nodes all read them through `bm_field_from_weights` / `bm_weight_at`.
+// a degenerate sum falls back to vertex 0. A repeated vertex takes weight 0 and the others are
+// computed without it. The weights depend on the point only, so a point's nodes all read them
+// through `bm_field_from_weights` / `bm_weight_at`.
 fn bm_wachspress(p: vec2<f32>) {
     let n = bm_vcount;
+    // The on-edge band: a fraction of the leaf extent plus the rounding of the coordinates.
+    let reach = max(bm_reach, max(abs(p.x), abs(p.y)));
+    let on_edge = fma(BM_EDGE_EPS, bm_size, BM_COORD_ULPS * reach);
     for (var i = 0u; i < n; i = i + 1u) {
         let j = bm_next(i, n);
         let a = bm_lv(i);
@@ -303,7 +345,7 @@ fn bm_wachspress(p: vec2<f32>) {
             let rel = p - a;
             let h = abs(bm_cross(edge, rel)) / sqrt(len2);
             let t = dot(rel, edge) / len2;
-            if (h <= BM_EDGE_EPS * bm_size && t >= -BM_EDGE_T && t <= 1.0 + BM_EDGE_T) {
+            if (h <= on_edge && t >= -BM_EDGE_T && t <= 1.0 + BM_EDGE_T) {
                 let tt = clamp(t, 0.0, 1.0);
                 for (var m = 0u; m < n; m = m + 1u) {
                     bm_set_weight(m, 0.0);
@@ -314,10 +356,21 @@ fn bm_wachspress(p: vec2<f32>) {
             }
         }
     }
+    for (var m = 0u; m < n; m = m + 1u) {
+        bm_set_weight(m, 0.0);
+    }
+    let live = bm_live_count;
+    if (live < 3u) {
+        // Fewer than three distinct vertices: the weights are equal.
+        for (var m = 0u; m < n; m = m + 1u) {
+            bm_set_weight(m, 1.0 / f32(n));
+        }
+        return;
+    }
     var total = 0.0;
-    for (var i = 0u; i < n; i = i + 1u) {
-        let raw = bm_wach_raw(i, n, p);
-        bm_set_weight(i, raw);
+    for (var k = 0u; k < live; k = k + 1u) {
+        let raw = bm_wach_raw(k, live, p);
+        bm_set_weight(bm_live_at(k), raw);
         total = total + raw;
     }
     if (!(abs(total) > 1.0e-30 && abs(total) < 1.0e30)) {
@@ -327,7 +380,8 @@ fn bm_wachspress(p: vec2<f32>) {
         bm_set_weight(0u, 1.0);
         return;
     }
-    for (var i = 0u; i < n; i = i + 1u) {
+    for (var k = 0u; k < live; k = k + 1u) {
+        let i = bm_live_at(k);
         bm_set_weight(i, bm_weight(i) / total);
     }
 }
@@ -395,14 +449,15 @@ fn bm_cmf(k: u32) -> vec3<f32> {
     return cie_1931_cmf(bm_lambda(k));
 }
 
-// `(400 / N_lambda) / 106.856`, the node width over the CIE normalisation.
+// `(400 / N_lambda) / 106.85547`, the node width over the CIE normalisation.
 fn bm_norm() -> f32 {
-    return (400.0 / f32(max(bm_params.n_lambda, 1u))) / 106.856;
+    return (400.0 / f32(max(bm_params.n_lambda, 1u))) / 106.85547;
 }
 
 // glam's `Vec3::any_orthonormal_vector` of the key (the CPU twin's fallback tangent of the nudge).
+// The sign is read from the sign bit, as `f32::signum` does: it is -1 for -0.0 (WGSL `sign` is 0).
 fn bm_key_orthonormal() -> vec3<f32> {
-    let sgn = select(1.0, -1.0, bm_key.z < 0.0);
+    let sgn = select(1.0, -1.0, (bitcast<u32>(bm_key.z) & 0x80000000u) != 0u);
     let a = -1.0 / (sgn + bm_key.z);
     let b = bm_key.x * bm_key.y * a;
     return vec3<f32>(b, sgn + bm_key.y * bm_key.y * a, -bm_key.y);
@@ -1102,7 +1157,9 @@ fn bm_setup(slot: u32, local_index: u32) -> u32 {
     bm_vfirst = header.first_vertex;
     bm_vcount = min(header.vertex_count, BM_MAX_LEAF_VERTICES);
     bm_nfirst = header.first_node;
-    bm_ncount = header.node_count;
+    // A leaf's interval never has more nodes than the spectral grid; the clamp only bounds the
+    // node loops against a damaged header.
+    bm_ncount = min(header.node_count, bm_params.n_lambda);
     bm_flags = header.flags;
     if (bm_vcount < 3u || bm_ncount == 0u) {
         return 0u;
@@ -1120,6 +1177,8 @@ fn bm_setup(slot: u32, local_index: u32) -> u32 {
     }
     let extent = hi - lo;
     bm_size = max(max(extent.x, extent.y), 1.0e-30);
+    bm_reach = max(max(abs(lo.x), abs(lo.y)), max(abs(hi.x), abs(hi.y)));
+    bm_live_count = bm_live_build();
     var n = bm_vcount;
     n = bm_clip(n, BM_ROOT, BM_SPARE, 0u, -0.5, true);
     n = bm_clip(n, BM_SPARE, BM_ROOT, 0u, 0.5, false);

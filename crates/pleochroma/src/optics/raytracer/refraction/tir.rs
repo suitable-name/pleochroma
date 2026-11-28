@@ -8,6 +8,7 @@ use super::{
 use crate::optics::{
     polarization::{MuellerMatrix, StokesVector},
     raytracer::{NUM_CHANNELS, uniaxial_fresnel},
+    tables::{OpticsTableSet, reflection_amplitudes},
 };
 use glam::Vec3;
 
@@ -49,13 +50,22 @@ pub(crate) fn tir_phase_delta(n1k: f32, cos_i: f32, sin_i: f32) -> f32 {
 /// probability. The reflection law acts on the wave normal `k_hat`, not `S` -- returns
 /// the reflected wave normal `k'`; the caller derives the reflected Poynting direction
 /// `S'` via [`poynting_dir_for_mode`] and sets `current_ray.origin` itself.
+///
+/// `tables` is the render's optics lookup tables (`None` computes the reflection amplitudes of a
+/// channel below its own critical angle by the closed forms).
 #[expect(
     clippy::similar_names,
     reason = "n_o/n_e are the established ordinary/extraordinary index names; ro_pow/re_pow are the established ordinary/extraordinary reflected-power names; r_s_k/r_p_k are the established s/p polarisation Fresnel names"
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the bounce's context (ctx, geo, tables), its incoming mode and wave normal, the \
+              facet normal, and the two per-channel accumulators it updates"
+)]
 pub(in crate::optics::raytracer) fn apply_tir_bounce(
     ctx: &RayMaterialContext,
     geo: &BounceRefractionGeometry,
+    tables: Option<&OpticsTableSet>,
     is_extraordinary: bool,
     k_hat: Vec3,
     normal: Vec3,
@@ -96,7 +106,7 @@ pub(in crate::optics::raytracer) fn apply_tir_bounce(
             }
             let n_inc = geo.n1_ch[k];
             let n_o_k = geo.n_o_ch[k];
-            let n_e_k = ctx.material.extraordinary_index_at(ctx.lambdas[k], n_o_k);
+            let n_e_k = geo.n_e_ch[k];
             let sol = uniaxial_fresnel::internal_solve(
                 n_inc,
                 n_o_k,
@@ -136,10 +146,7 @@ pub(in crate::optics::raytracer) fn apply_tir_bounce(
             // here is exactly 1, a no-op left unwritten.
         } else {
             let cos_t_k = (1.0 - geo.sin2_t_ch[k]).max(0.0).sqrt();
-            let r_s_k = f32::mul_add(n2k, -cos_t_k, n1k * geo.cos_i)
-                / f32::mul_add(n2k, cos_t_k, n1k * geo.cos_i);
-            let r_p_k = f32::mul_add(n1k, -cos_t_k, n2k * geo.cos_i)
-                / f32::mul_add(n1k, cos_t_k, n2k * geo.cos_i);
+            let (r_s_k, r_p_k) = reflection_amplitudes(tables, n1k, n2k, geo.cos_i, cos_t_k);
             let refl_matrix_k = MuellerMatrix::fresnel_reflection(r_s_k, r_p_k);
             stokes[k] = stokes[k].apply_matrix(&refl_matrix_k);
             // Channel k is genuinely below its own critical angle here even though

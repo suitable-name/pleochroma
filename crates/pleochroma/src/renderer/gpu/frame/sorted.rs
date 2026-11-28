@@ -24,14 +24,14 @@
 //! bit. Against the megakernel a sample differs by compiler rounding between kernels only, which
 //! the twin rule of `event_wavefront::compare` allows.
 //!
-//! Off unless `PLEOCHROMA_SORTED` is set (see [`sorted_requested`]); it then takes every chunk of
+//! Off unless `PLEOCHROMA_SORTED` is set (see `sorted_requested`); it then takes every chunk of
 //! the chunk loop (final pictures, the bench, the worker, the batch stepper and the viewport's
 //! progressive passes), ahead of the staged megakernel. The optics tables, the stone shadow, the
 //! legacy wavefront, a device short of buffer bindings or of indirect dispatch, and the adaptive
 //! passes keep their engines, with one warning per reason and renderer. The path cache's passes
 //! and the browser build never use it.
 
-use std::{collections::HashMap, sync::OnceLock};
+use std::collections::HashMap;
 
 use wgpu::BufferUsages;
 
@@ -40,7 +40,7 @@ use crate::{
     renderer::{
         buffers::{EwHit, EwRayChan, EwRayCore},
         gpu::{
-            MEGAKERNEL_STORAGE_BUFFERS, compute,
+            compute,
             timing::{self, Slot},
         },
     },
@@ -49,25 +49,17 @@ use crate::{
 use super::{
     ChunkFrameState, GpuPipelineKind,
     dispatch::count_u32,
+    failure::GrowingEngine,
     material_class,
     renderer::GpuFrameRenderer,
     scene_buffers::{FrameSceneBuffers, TransportOutputs},
+    sorted_plan::{
+        MAX_POOL_SLOTS, MAX_ROUNDS, SW_COUNTERS, SW_FLAG_CHECK, SW_I_ARM, SW_I_DRAIN, SW_I_FRONT,
+        SW_INDIRECTS, SW_QUEUES, SWITCH, SortedArm, SortedDecline, SortedPlan, SortedSettings,
+        SortedSwitch, pool_slots_for, process_sorted, rounds_for, slots_under_settings,
+        sorted_arms, sorted_decline,
+    },
 };
-
-/// The process switch, read once (see [`sorted_requested`]).
-const SWITCH: &str = "PLEOCHROMA_SORTED";
-
-/// Bytes in a MiB.
-pub(super) const MIB: usize = 1024 * 1024;
-
-/// The pool, in MiB, that `PLEOCHROMA_SORTED=1` asks for.
-pub(super) const DEFAULT_POOL_MIB: usize = 256;
-
-/// The smallest pool, in MiB, the switch takes.
-const MIN_POOL_MIB: usize = 16;
-
-/// The largest pool, in MiB, the switch takes.
-const MAX_POOL_MIB: usize = 4096;
 
 /// `shaders/sorted_wavefront.wgsl` behind the megakernel's prelude and bounce text, the event
 /// wavefront's ray records and surface phase, and the queue layout, concatenated by `build.rs`.
@@ -149,59 +141,8 @@ pub(super) const TRANSPORT_SLOTS: [u32; 21] = [
 pub(super) const PREPARE_SLOTS: [u32; 3] =
     [SW_PARAMS_BINDING, SW_COUNTS_BINDING, SW_INDIRECT_BINDING];
 
-/// Storage buffers a transport kernel binds: the megakernel's, the three ray records, the queues
-/// and the counters.
-const SORTED_STORAGE_BUFFERS: u32 = MEGAKERNEL_STORAGE_BUFFERS + 5;
-
-/// Buffers a transport kernel binds in all ([`TRANSPORT_SLOTS`]).
-const SORTED_TOTAL_BUFFERS: u32 = 21;
-
-/// Queue regions per slot (`SW_QUEUES` of `shaders/sorted_queues.wgsl`).
-pub(super) const SW_QUEUES: usize = 14;
-
-/// Words of the counter buffer (`SW_COUNTERS`).
-pub(super) const SW_COUNTERS: usize = 34;
-
-/// Indirect argument triples (`SW_INDIRECTS`).
-pub(super) const SW_INDIRECTS: usize = 7;
-
-/// The front kernel's triple (`SW_I_FRONT`).
-pub(super) const SW_I_FRONT: usize = 0;
-
-/// The first arm kernel's triple (`SW_I_ARM`); the arms follow in [`SortedArm::ALL`] order.
-pub(super) const SW_I_ARM: usize = 1;
-
-/// The drain's triple (`SW_I_DRAIN`).
-pub(super) const SW_I_DRAIN: usize = 6;
-
-/// The `SwParams` flag that counts and checksums every finished path (`SW_FLAG_CHECK`).
-pub(super) const SW_FLAG_CHECK: u32 = 1;
-
-/// Bytes of one ray slot: its three records and its place in every queue (712).
-pub(super) const SLOT_BYTES: usize = size_of::<EwRayCore>()
-    + size_of::<EwRayChan>()
-    + size_of::<EwHit>()
-    + SW_QUEUES * size_of::<u32>();
-
 /// The pool grows in steps of this many slots (44.5 MiB) and never shrinks.
 const POOL_GROWTH_SLOTS: usize = 65_536;
-
-/// The most slots: a 64-wide indirect dispatch addresses at most 65,535 workgroups.
-pub(super) const MAX_POOL_SLOTS: usize = 65_535 * 64;
-
-/// Rounds per tuple and slot that [`rounds_for`] plans while the pool is refilled. A path holds
-/// its slot for one round per bounce: about 3 rounds on average (2.9 to 3.8 at 32 bounces), and 5
-/// to 7 for the stone's own rays, which dominate a frame the stone fills. A round planned beyond
-/// the need costs a few empty dispatches; a tuple a short plan leaves unstarted goes to the drain.
-const ROUNDS_PER_TUPLE: usize = 8;
-
-/// The most bounces that the rounds [`rounds_for`] plans after the last refill cover (one round
-/// per bounce, plus the round of the first front half); a longer bounce cap leaves its longest
-/// paths to the drain.
-const TAIL_ROUNDS_MAX: u32 = 32;
-
-/// The most rounds one chunk encodes; the drain finishes the rest.
-pub(super) const MAX_ROUNDS: u32 = 1024;
 
 /// What a missing resource means in [`GpuFrameRenderer::dispatch_sorted`].
 const PREPARED: &str = "sorted_plan_for checked the sorted wavefront's resources";
@@ -221,283 +162,6 @@ pub(super) struct GpuSortedParams {
     flags: u32,
     /// Padding to 16 bytes.
     _pad: u32,
-}
-
-/// The sorted wavefront's settings while it is on.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct SortedSettings {
-    /// The pool budget in bytes: the ray records and the queue entries of every slot.
-    pub pool_bytes: usize,
-    /// At most this many slots (the tests); `None` plans them from the budget and the device.
-    pub pool_slots: Option<usize>,
-    /// Exactly this many rounds before the drain (the tests); `None` plans them from the
-    /// chunk, the pool and the bounce cap.
-    pub rounds: Option<u32>,
-    /// Counts and checksums every finished path, read back by the tests.
-    pub check: bool,
-}
-
-impl SortedSettings {
-    /// On with a pool budget of `pool_bytes`, the slots and rounds planned, no checks.
-    #[must_use]
-    pub const fn with_pool(pool_bytes: usize) -> Self {
-        Self {
-            pool_bytes,
-            pool_slots: None,
-            rounds: None,
-            check: false,
-        }
-    }
-}
-
-/// A renderer's switch of the sorted wavefront.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub enum SortedSwitch {
-    /// Follows `PLEOCHROMA_SORTED` ([`sorted_requested`]).
-    #[default]
-    Process,
-    /// Off, whatever the variable says.
-    Off,
-    /// On with these settings, whatever the variable says.
-    On(SortedSettings),
-}
-
-/// The pool budget in bytes that `value`, the content of `PLEOCHROMA_SORTED`, asks for; `None`
-/// keeps the sorted wavefront off.
-///
-/// Unset, empty or `0`: off. `1`: on with a pool of 256 MiB. A whole number from 16 to 4096: on
-/// with a pool of that many MiB. Anything else: off.
-#[must_use]
-pub fn sorted_requested(value: Option<&str>) -> Option<usize> {
-    let text = value.map(str::trim)?;
-    match text {
-        "" | "0" => None,
-        "1" => Some(DEFAULT_POOL_MIB * MIB),
-        _ => text
-            .parse::<usize>()
-            .ok()
-            .filter(|mib| (MIN_POOL_MIB..=MAX_POOL_MIB).contains(mib))
-            .map(|mib| mib * MIB),
-    }
-}
-
-/// The process's pool budget (`PLEOCHROMA_SORTED`), read once; the first read logs it or warns
-/// about a value the switch does not take.
-fn process_sorted() -> Option<usize> {
-    static POOL: OnceLock<Option<usize>> = OnceLock::new();
-    *POOL.get_or_init(|| {
-        let value = std::env::var(SWITCH).ok();
-        let pool = sorted_requested(value.as_deref());
-        log_switch(value.as_deref(), pool);
-        pool
-    })
-}
-
-/// The one line [`process_sorted`] logs.
-fn log_switch(value: Option<&str>, pool: Option<usize>) {
-    if let Some(bytes) = pool {
-        tracing::info!(
-            target: "pleochroma_cut::render_bench",
-            "sorted wavefront on ({SWITCH}): a ray pool of {} MiB; adaptive passes, the path \
-             cache's passes, the optics tables, the stone shadow and the legacy wavefront keep \
-             their engines",
-            bytes / MIB
-        );
-        return;
-    }
-    if let Some(text) = value
-        .map(str::trim)
-        .filter(|text| !text.is_empty() && *text != "0")
-    {
-        tracing::warn!(
-            target: "pleochroma_cut::render_bench",
-            "{SWITCH}={text} is not 0, 1 or a pool of {MIN_POOL_MIB} to {MAX_POOL_MIB} MiB: the \
-             sorted wavefront stays off"
-        );
-    }
-}
-
-/// The arm kernels, one per arm of the bounce text (`ARM_FROSTED` 1 to `ARM_GENERIC` 5).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(super) enum SortedArm {
-    /// The frosted (ground) finish.
-    Frosted,
-    /// Total internal reflection.
-    Tir,
-    /// The entry into a uniaxial stone.
-    UniEntry,
-    /// A uniaxial stone from inside: partial reflection and exit.
-    UniInternal,
-    /// Isotropic and biaxial reflection and refraction.
-    Generic,
-}
-
-impl SortedArm {
-    /// Every arm, in kernel order.
-    pub(super) const ALL: [Self; 5] = [
-        Self::Frosted,
-        Self::Tir,
-        Self::UniEntry,
-        Self::UniInternal,
-        Self::Generic,
-    ];
-
-    /// The kernel's entry point.
-    pub(super) const fn entry_point(self) -> &'static str {
-        match self {
-            Self::Frosted => "sw_arm_frosted",
-            Self::Tir => "sw_arm_tir",
-            Self::UniEntry => "sw_arm_uni_entry",
-            Self::UniInternal => "sw_arm_uni_internal",
-            Self::Generic => "sw_arm_generic",
-        }
-    }
-
-    /// The arm's place in the queue and indirect tables: its number in the bounce text minus 1.
-    pub(super) const fn index(self) -> usize {
-        match self {
-            Self::Frosted => 0,
-            Self::Tir => 1,
-            Self::UniEntry => 2,
-            Self::UniInternal => 3,
-            Self::Generic => 4,
-        }
-    }
-}
-
-/// The arm kernels a pipeline of `class` dispatches: every arm its rays can be filed for. An
-/// isotropic class never has an anisotropic ray and a biaxial class never takes a uniaxial arm
-/// (`MATERIAL_CLASS` folds both in `transport_hoist_ray_constants`), the rule the event
-/// wavefront's `kernels::arms_for` relies on too; the frosted arm is in every list, because a
-/// ground facet or the abraded edge can choose it in any scene.
-#[must_use]
-pub(super) fn sorted_arms(class: u32) -> Vec<SortedArm> {
-    let kind = class & material_class::KIND_MASK;
-    if kind == material_class::UNIAXIAL || kind == material_class::GENERIC {
-        SortedArm::ALL.to_vec()
-    } else {
-        vec![SortedArm::Frosted, SortedArm::Tir, SortedArm::Generic]
-    }
-}
-
-/// Why a chunk the switch gives to the sorted wavefront runs on another engine.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(super) enum SortedDecline {
-    /// The legacy compacting wavefront is selected.
-    LegacyWavefront,
-    /// The class uses the optics lookup tables.
-    OpticsTables,
-    /// The scene has a stone shadow or a tray reflection on the tray.
-    TrayVariant,
-    /// The device binds too few buffers per shader stage.
-    DeviceLimits,
-    /// The device cannot dispatch indirectly.
-    NoIndirectDispatch,
-    /// An adaptive (live-tile) pass.
-    AdaptivePass,
-}
-
-impl SortedDecline {
-    /// The decline's bit in the renderer's record of logged declines.
-    pub(super) const fn bit(self) -> u32 {
-        match self {
-            Self::LegacyWavefront => 1,
-            Self::OpticsTables => 2,
-            Self::TrayVariant => 4,
-            Self::DeviceLimits => 8,
-            Self::NoIndirectDispatch => 16,
-            Self::AdaptivePass => 32,
-        }
-    }
-
-    /// The reason, for the log line.
-    const fn reason(self) -> &'static str {
-        match self {
-            Self::LegacyWavefront => "the legacy wavefront is selected",
-            Self::OpticsTables => {
-                "the optics lookup tables are on, and the sorted kernels have no table variant yet"
-            }
-            Self::TrayVariant => {
-                "the scene has a stone shadow or tray reflection, and the sorted kernels have no \
-                 tray variant yet"
-            }
-            Self::DeviceLimits => {
-                "the device binds fewer than 16 storage buffers (21 buffers in all) per shader \
-                 stage"
-            }
-            Self::NoIndirectDispatch => "the device cannot dispatch indirectly",
-            Self::AdaptivePass => "adaptive passes run on the megakernel's live kernels",
-        }
-    }
-}
-
-/// The first reason a chunk of `class` cannot run sorted with the pipeline kind `kind` on a
-/// device with `limits` that can (`indirect`) or cannot dispatch indirectly; `None` when it can.
-#[must_use]
-pub(super) const fn sorted_decline(
-    kind: GpuPipelineKind,
-    class: u32,
-    limits: &wgpu::Limits,
-    indirect: bool,
-) -> Option<SortedDecline> {
-    if matches!(kind, GpuPipelineKind::Wavefront) {
-        Some(SortedDecline::LegacyWavefront)
-    } else if material_class::uses_optics_tables(class) {
-        Some(SortedDecline::OpticsTables)
-    } else if material_class::uses_tray_variant(class) {
-        Some(SortedDecline::TrayVariant)
-    } else if limits.max_storage_buffers_per_shader_stage < SORTED_STORAGE_BUFFERS
-        || limits.max_buffers_and_acceleration_structures_per_shader_stage < SORTED_TOTAL_BUFFERS
-    {
-        Some(SortedDecline::DeviceLimits)
-    } else if indirect {
-        None
-    } else {
-        Some(SortedDecline::NoIndirectDispatch)
-    }
-}
-
-/// One chunk's schedule.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(super) struct SortedPlan {
-    /// The chunk's tuples.
-    tuples: usize,
-    /// The slots of the pool it uses.
-    slots: usize,
-    /// The rounds before the drain.
-    rounds: u32,
-    /// `SwParams::flags`.
-    flags: u32,
-}
-
-/// The slots a chunk of `tuples` tuples gets under a pool budget of `pool_bytes` on a device whose
-/// largest storage binding holds `binding_bytes`: the widest record (`EwRayChan`) of every slot
-/// must fit one binding, and one dispatch must address every slot.
-#[must_use]
-pub(super) fn pool_slots_for(tuples: usize, pool_bytes: usize, binding_bytes: usize) -> usize {
-    tuples
-        .min(pool_bytes / SLOT_BYTES)
-        .min(binding_bytes / size_of::<EwRayChan>())
-        .min(MAX_POOL_SLOTS)
-}
-
-/// The rounds a chunk of `tuples` tuples runs with `slots` slots before the drain. A pool as large
-/// as the chunk is never refilled: one round per bounce plus the first front ends every path of
-/// up to 32 bounces in the rounds. A smaller pool is refilled while tuples are left
-/// ([`ROUNDS_PER_TUPLE`] rounds per tuple and slot), then gets the same tail. At most
-/// [`MAX_ROUNDS`].
-#[must_use]
-pub(super) fn rounds_for(tuples: usize, slots: usize, max_bounces: u32) -> u32 {
-    if tuples == 0 || slots == 0 {
-        return 0;
-    }
-    let tail = max_bounces.min(TAIL_ROUNDS_MAX) + 1;
-    let refill = if slots >= tuples {
-        0
-    } else {
-        u32::try_from((tuples * ROUNDS_PER_TUPLE).div_ceil(slots)).unwrap_or(MAX_ROUNDS)
-    };
-    refill.saturating_add(tail).min(MAX_ROUNDS)
 }
 
 /// The sorted kernels of one class.
@@ -627,9 +291,10 @@ impl GpuFrameRenderer {
     /// settings of its own, or following `PLEOCHROMA_SORTED` (the default). The chunk timing
     /// starts over, because the cost per tuple changes. The browser build stays off whatever
     /// the switch says: it carries no sorted unit.
-    pub const fn set_sorted(&mut self, switch: SortedSwitch) {
+    pub fn set_sorted(&mut self, switch: SortedSwitch) {
         self.sorted.switch = switch;
         self.last_scene_key = None;
+        self.timing_memory.clear();
     }
 
     /// The settings in force; `None` while the sorted wavefront is off, and always in the browser
@@ -699,9 +364,7 @@ impl GpuFrameRenderer {
     /// The slots a chunk of `tuples` tuples gets under `settings` on this device.
     fn sorted_slots(&self, settings: SortedSettings, tuples: usize) -> usize {
         let planned = pool_slots_for(tuples, settings.pool_bytes, self.storage_binding_bytes());
-        settings
-            .pool_slots
-            .map_or(planned, |slots| slots.min(planned))
+        slots_under_settings(settings, planned)
     }
 
     /// Prepares the chunk of `pixels` pixels of the frame `state` for the sorted wavefront:
@@ -709,6 +372,9 @@ impl GpuFrameRenderer {
     /// chunk does not run sorted: the switch is off, a decline (logged once per reason), or no
     /// slot (an empty chunk, or a budget or device binding smaller than one slot).
     pub(super) fn ensure_sorted(&mut self, state: &ChunkFrameState<'_>, pixels: usize) -> bool {
+        if !self.engine_memory.allows(GrowingEngine::Sorted) {
+            return false;
+        }
         let Some(settings) = self.sorted_settings() else {
             return false;
         };
@@ -731,10 +397,24 @@ impl GpuFrameRenderer {
     }
 
     /// Prepares the engine of the next chunk: the sorted wavefront when it takes the chunk, else
-    /// the staged megakernel (a no-op while its switch is off).
+    /// the staged megakernel (a no-op while its switch is off), else the plain megakernel,
+    /// which is compiled only here, for a chunk no other engine takes. The decision is the one
+    /// [`Self::dispatch_chunk`] makes with the same plans.
+    ///
+    /// An engine that ran out of device memory while growing its buffers is skipped for the rest
+    /// of this renderer's life (`super::failure::EngineMemory`), so its chunks take the next
+    /// engine.
     pub(super) fn ensure_chunk_engine(&mut self, state: &ChunkFrameState<'_>, pixels: usize) {
+        self.engine_memory.begin_chunk();
         if !self.ensure_sorted(state, pixels) {
             self.ensure_staged(state, pixels);
+        }
+        let tuples = pixels * state.spp as usize;
+        if self.pipeline_kind == GpuPipelineKind::Megakernel
+            && self.sorted_plan_for(state, tuples).is_none()
+            && self.staged_plan_for(state, tuples).is_none()
+        {
+            self.ensure_specialized_pipeline(state.pipeline_class);
         }
     }
 
@@ -816,7 +496,13 @@ impl GpuFrameRenderer {
             .next_multiple_of(POOL_GROWTH_SLOTS)
             .min(cap)
             .max(slots);
+        self.engine_memory.note_growth(GrowingEngine::Sorted);
         self.sorted.buffers = Some(SortedBuffers::new(&self.ctx.device, grown));
+    }
+
+    /// Frees the pool after an out-of-memory error while it grew; the engine is not used again.
+    pub(super) fn release_sorted_buffers(&mut self) {
+        self.sorted.buffers = None;
     }
 
     /// The schedule of a chunk of `tuples` tuples, or `None` when it does not run sorted: the
@@ -827,6 +513,9 @@ impl GpuFrameRenderer {
         state: &ChunkFrameState<'_>,
         tuples: usize,
     ) -> Option<SortedPlan> {
+        if !self.engine_memory.allows(GrowingEngine::Sorted) {
+            return None;
+        }
         let settings = self.sorted_settings()?;
         let pool = self.sorted.buffers.as_ref()?.slots;
         if self.sorted_decline_for(state.pipeline_class).is_some()
@@ -839,15 +528,19 @@ impl GpuFrameRenderer {
         if slots == 0 {
             return None;
         }
-        let rounds = settings
-            .rounds
-            .unwrap_or_else(|| rounds_for(tuples, slots, state.scene.max_bounces))
-            .min(MAX_ROUNDS);
+        let rounds = rounds_for(tuples, slots, state.scene.max_bounces);
+        #[cfg(any(test, feature = "gpu-self-test"))]
+        let rounds = settings.rounds.unwrap_or(rounds);
+        let rounds = rounds.min(MAX_ROUNDS);
+        #[cfg(any(test, feature = "gpu-self-test"))]
+        let flags = if settings.check { SW_FLAG_CHECK } else { 0 };
+        #[cfg(not(any(test, feature = "gpu-self-test")))]
+        let flags = 0;
         Some(SortedPlan {
             tuples,
             slots,
             rounds,
-            flags: if settings.check { SW_FLAG_CHECK } else { 0 },
+            flags,
         })
     }
 
@@ -932,6 +625,12 @@ impl GpuFrameRenderer {
             &buffers.counts,
             SW_COUNTERS,
         ))
+    }
+
+    /// Whether the sorted wavefront holds kernels for `class`.
+    #[cfg(test)]
+    pub(super) fn sorted_holds_class(&self, class: u32) -> bool {
+        self.sorted.pipelines.contains_key(&class)
     }
 
     /// The declines this renderer has logged ([`SortedDecline::bit`]).

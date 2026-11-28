@@ -34,6 +34,15 @@ pub(super) fn base_from_hull(dto: &RoughDto) -> Result<RoughBase, String> {
     if !dto.inclusions.is_empty() {
         return Err("rough.inclusions needs rough.mesh, the mesh they lie in".to_owned());
     }
+    if dto.hull.is_empty() {
+        return Err("rough.hull lists no corners, and the rough has no rough.mesh".to_owned());
+    }
+    if dto.hull.len() > MAX_MESH_VERTICES {
+        return Err(format!(
+            "rough.hull has {} corners, more than the {MAX_MESH_VERTICES} a rough may have",
+            dto.hull.len()
+        ));
+    }
     let corners: Vec<DVec3> = dto.hull.iter().map(|&c| DVec3::from_array(c)).collect();
     import_hull(&corners).map_err(|e| format!("rough.hull: {e}"))
 }

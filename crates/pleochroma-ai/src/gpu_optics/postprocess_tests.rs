@@ -1,7 +1,11 @@
 //! Source-parity tests for native lighting counts and tone compaction. They need a CUDA device.
 use super::{
-    diagnostics::Counters, fan::FanGeometry, lighting::ExitLighting, postprocess::Postprocess,
-    prepare, reduce, tone_cuda::ToneCuda,
+    diagnostics::Counters,
+    fan::{FanGeometry, StoneExtent},
+    lighting::ExitLighting,
+    postprocess::Postprocess,
+    prepare, reduce,
+    tone_cuda::ToneCuda,
 };
 use cudarc::driver::CudaContext;
 use glam::Vec3;
@@ -73,7 +77,7 @@ fn native_lighting_counts_and_ordered_tone_compaction_match_source() {
                 1
             };
             let raw = records(modes);
-            let fan = FanGeometry::from_half_width(1.0);
+            let fan = FanGeometry::from_extent(StoneExtent::UNMEASURED);
             let poses = prepare::pose_data(&[(0.0, 90.0f32.to_radians())], fan, true);
             let descriptor = [
                 0,
@@ -152,7 +156,7 @@ fn native_metric_reduction_reports_invalid_device_records() {
     let poses = stream
         .clone_htod(&prepare::pose_data(
             &[(0.0, 90.0f32.to_radians())],
-            FanGeometry::from_half_width(1.0),
+            FanGeometry::from_extent(StoneExtent::UNMEASURED),
             true,
         ))
         .unwrap_or_else(|e| panic!("{e}"));

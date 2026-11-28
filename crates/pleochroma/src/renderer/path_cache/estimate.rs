@@ -190,10 +190,11 @@ impl SizeEstimate {
         let positions = to_u64(to_f64(stone_pixels) * positions_per_stone_pixel);
         let records = to_u64(to_f64(positions) * records_per_position);
         let tiles = u64::from(tile_count(frame.0, frame.1, settings.tile));
-        let raw_bytes = records * RECORD_BYTES
-            + positions * POSITION_BYTES
-            + frame_pixels * PIXEL_BYTES
-            + tiles * TILE_BYTES;
+        let raw_bytes = records
+            .saturating_mul(RECORD_BYTES)
+            .saturating_add(positions.saturating_mul(POSITION_BYTES))
+            .saturating_add(frame_pixels.saturating_mul(PIXEL_BYTES))
+            .saturating_add(tiles.saturating_mul(TILE_BYTES));
         let compressed_bytes = to_u64(to_f64(raw_bytes) / compression_ratio.max(1.0));
         let fire_share = if measured.positions == 0 {
             0.0

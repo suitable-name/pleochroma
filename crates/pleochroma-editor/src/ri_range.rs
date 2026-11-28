@@ -238,7 +238,12 @@ impl Probe<'_> {
 /// Every index probed is a whole hundredth, so the result is the first hundredth that works
 /// and not a bracket of it.
 fn bisect(mut bad: f64, mut good: f64, meets: &mut dyn FnMut(f64) -> Option<bool>) -> Option<f64> {
-    while (bad - good).abs() > BISECT_RESOLUTION * 100.0 + 0.5 {
+    let stop = BISECT_RESOLUTION.mul_add(100.0, 0.5);
+    // Each step halves the gap, so 64 steps end any gap an index range can have.
+    for _ in 0..64 {
+        if (bad - good).abs() <= stop {
+            break;
+        }
         let mid = good + ((bad - good) / 2.0).trunc();
         if meets(mid / 100.0)? {
             good = mid;
@@ -263,7 +268,7 @@ fn search_low(n0: f64, meets: &mut dyn FnMut(f64) -> Option<bool>) -> Bound {
             Some(true) => good = n,
             Some(false) => {
                 let bad_h = (n * 100.0).round();
-                let good_h = (good * 100.0 - EPS).ceil();
+                let good_h = good.mul_add(100.0, -EPS).ceil();
                 return bisect(bad_h, good_h, meets).map_or(Bound::Cancelled, |found| {
                     // Never above the design's own index.
                     Bound::At((found / 100.0).min(round_hundredths(n0)))
@@ -288,7 +293,7 @@ fn search_high(n0: f64, meets: &mut dyn FnMut(f64) -> Option<bool>) -> Bound {
             Some(true) => good = n,
             Some(false) => {
                 let bad_h = (n * 100.0).round();
-                let good_h = (good * 100.0 + EPS).floor();
+                let good_h = good.mul_add(100.0, EPS).floor();
                 return bisect(bad_h, good_h, meets).map_or(Bound::Cancelled, |found| {
                     // Never below the design's own index.
                     Bound::At((found / 100.0).max(round_hundredths(n0)))
@@ -370,6 +375,20 @@ pub fn planes_hash(stone: FinishedStone<'_>) -> u64 {
     hasher.finish()
 }
 
+/// The design's own index as a stored range keys it: in ten-thousandths, so two indices that
+/// differ by less than 5e-5 count as one and an index typed with four decimals is exact.
+///
+/// The range depends on the index (the bounds are judged against the stone's own row at it), so
+/// the library stores it beside [`planes_hash`] and a range is current only when both match.
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a refractive index times 1e4 is a few tens of thousands"
+)]
+pub fn n0_key(n0: f64) -> i64 {
+    (n0 * 1.0e4).round() as i64
+}
+
 /// The whole cache key of a stone's range: [`planes_hash`] and [`THRESHOLD_VERSION`].
 #[must_use]
 pub fn cache_key(stone: FinishedStone<'_>) -> u64 {
@@ -444,6 +463,16 @@ pub fn range_text(statement: &RiStatement) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The index key rounds to ten-thousandths: a typed index is exact, a different material
+    /// differs, and a hair of float noise does not.
+    #[test]
+    fn the_index_key_is_in_ten_thousandths() {
+        assert_eq!(n0_key(1.77), 17_700);
+        assert_eq!(n0_key(1.770_000_000_1), n0_key(1.77));
+        assert_ne!(n0_key(1.54), n0_key(1.7));
+        assert_eq!(n0_key(1.5446), 15_446);
+    }
     use pleochroma::geometry::{StoneGeometry, cuts::StandardGemCuts};
 
     /// A range with the given bounds and nothing else.
@@ -604,7 +633,7 @@ mod tests {
         assert!((last.n - 2.70).abs() < 0.02);
         let low = range.n_low.expect("a low bound");
         assert!((1.40 - EPS..=n0 + EPS).contains(&low));
-        assert!((low * 100.0 - (low * 100.0).round()).abs() < 1e-6);
+        assert!(low.mul_add(100.0, -(low * 100.0).round()).abs() < 1e-6);
         let at_low = row_at(stone, low, &never).expect("not cancelled");
         assert!(meets_low(&at_low, &range.own));
         let raised = AtomicBool::new(true);
@@ -616,7 +645,7 @@ mod tests {
     fn a_stone_without_planes_has_no_bounds() {
         let stone = FinishedStone::polished(StoneGeometry::planes_only(&[]));
         let range = compute(stone, 1.77, &AtomicBool::new(false)).expect("not cancelled");
-        assert!(range.rows.is_empty());
+        assert_eq!(range.rows, [] as [RiGridRow; 0]);
         assert_eq!(range.n_low, None);
         assert_eq!(range.n_high, None);
         assert_eq!(range.statement(), None);

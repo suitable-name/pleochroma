@@ -22,11 +22,9 @@ use pleochroma::geometry::{
 use pleochroma_cut_core::{
     DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2, Design, ManufacturabilityWarning, Risk,
     critical_angle_deg, crown_window_margin_deg, crown_windowing_risk,
-    design::hinge::tier_plane_ranges,
-    manufacturability::check_manufacturability_available,
-    mm_per_unit,
-    optics_hints::{MAX_RETARGET_ANGLE_DEG, is_horizontal_angle_deg},
-    tier_margin_deg, windowing_risk,
+    design::hinge::tier_plane_ranges, is_horizontal_angle,
+    manufacturability::check_manufacturability_available, mm_per_unit,
+    optics_hints::MAX_RETARGET_ANGLE_DEG, tier_margin_deg, windowing_risk,
 };
 
 /// Said when the design does not solve and the caller has no better sentence.
@@ -163,7 +161,7 @@ fn windowing_of(design: &Design, blocks: &[Block], n_d: f64) -> Vec<TierWindowin
     let steepest_fixable = steep_target_deg(n_d) <= MAX_RETARGET_ANGLE_DEG;
     let mut found = Vec::new();
     for (index, (tier, block)) in design.tiers.iter().zip(blocks).enumerate() {
-        if is_horizontal_angle_deg(tier.angle_deg) {
+        if is_horizontal_angle(tier.angle_deg) {
             continue;
         }
         match block {
@@ -202,9 +200,10 @@ fn windowing_of(design: &Design, blocks: &[Block], n_d: f64) -> Vec<TierWindowin
 
 /// Whether the design has a crown (a sloping crown-block tier) but no table.
 fn missing_table(design: &Design, blocks: &[Block]) -> bool {
-    let has_crown =
-        design.tiers.iter().zip(blocks).any(|(tier, block)| {
-            *block == Block::Crown && !is_horizontal_angle_deg(tier.angle_deg)
-        });
+    let has_crown = design
+        .tiers
+        .iter()
+        .zip(blocks)
+        .any(|(tier, block)| *block == Block::Crown && !is_horizontal_angle(tier.angle_deg));
     has_crown && !has_table(design)
 }

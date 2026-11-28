@@ -188,24 +188,37 @@ fn a_slow_peer_moves_the_sender_to_the_slow_link_codec_from_the_next_frame() {
     );
 }
 
+/// An unthrottled wire writes every frame at memory speed, far past the cap on one sample
+/// (twice the current estimate, or twice the default tier's 300 Mbit/s before there is one).
+/// So the estimate is 600 Mbit/s after the first frame (the default tier), 690 after the
+/// second (still the default tier: moving up needs 755) and 793.5 after the third, which is
+/// one step up, to the 1000 Mbit/s tier. A fast link climbs a step at a time and never
+/// reaches the `Raw` tiers from one write.
 #[test]
-fn a_fast_peer_goes_raw_after_the_first_measurement_and_stays_there() {
+fn a_fast_peer_climbs_one_step_at_a_time_and_does_not_flap() {
     let link = adaptive_link("adaptive-link-test:fast");
     let mut wire = Wire::new(None);
 
     let first = stream_one_frame(&mut wire, &link, 1);
+    assert_eq!(
+        link.tier(),
+        BandwidthTier::DEFAULT,
+        "one write places no further up"
+    );
     let second = stream_one_frame(&mut wire, &link, 2);
     let third = stream_one_frame(&mut wire, &link, 3);
 
-    assert_eq!(first, PayloadEncoding::ShuffleZstd { level: 1 });
-    assert_eq!(link.tier(), BandwidthTier::HIGHEST);
-    assert_eq!(second, PayloadEncoding::Raw);
-    assert_eq!(third, PayloadEncoding::Raw);
-    assert_eq!(
-        link.tier_switches(),
-        0,
-        "no flapping after the first placement"
+    let default_tier_encoding = PayloadEncoding::ShuffleZstd { level: 1 };
+    assert_eq!(first, default_tier_encoding);
+    assert_eq!(second, default_tier_encoding);
+    assert_eq!(third, default_tier_encoding);
+    assert_eq!(link.tier(), BandwidthTier::from_index(3));
+    let estimate = link.estimate().expect("the writes were measured");
+    assert!(
+        (755.0..1000.0).contains(&estimate),
+        "estimated {estimate} Mbit/s after three capped samples"
     );
+    assert_eq!(link.tier_switches(), 1, "one step up, no flapping");
 }
 
 #[test]

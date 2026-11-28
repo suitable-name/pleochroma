@@ -18,9 +18,9 @@ pub const TARGET_HOLD: Duration = Duration::from_millis(800);
 pub const BEFORE_CLICK: Duration = Duration::from_millis(150);
 /// Time after Next, for the next step to build.
 pub const AFTER_NEXT_HOLD: Duration = Duration::from_millis(400);
-/// Time held after a stage transition (inspector tab, parameters dock, view mode, library toggle).
+/// Time held after a stage transition (inspector tab, side panel tab, view mode, library toggle).
 pub const STAGE_HOLD: Duration = Duration::from_millis(400);
-/// Time held after a view switch (Edit <-> Live Render).
+/// Time held after a place or panel tab switch (Design, the side panel's tabs).
 pub const VIEW_SWITCH_HOLD: Duration = Duration::from_millis(500);
 /// Multiplier applied to fit distance for framing margin (8%).
 pub const FIT_MARGIN: f32 = 1.08;

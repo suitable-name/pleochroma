@@ -8,10 +8,14 @@
 //!
 //! The cache serves the CPU live pass and the CPU full-frame accumulation of
 //! `renderer::cpu_frame` (`trace_live_tiles_surface_cached`,
-//! `trace_pixels_interleaved_surface_cached`). The caller owns the size and placement limits;
-//! [`CacheOptions::budget_bytes`] only carries the number.
+//! `trace_pixels_interleaved_surface_cached`). The caller owns the placement; the frame enforces
+//! [`CacheOptions::budget_bytes`] while it builds: once the built tiles exceed it, no further tile
+//! is built and its pixels are traced.
 
-use std::sync::OnceLock;
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use glam::Vec3;
 
@@ -39,8 +43,8 @@ pub struct CacheOptions {
     pub settings: BuildSettings,
     /// Whether the camera has depth of field (the cache is off then).
     pub depth_of_field: bool,
-    /// The most bytes the cache of the frame may hold, if the caller limits it. Carried for the
-    /// placement code; the frame does not enforce it.
+    /// The most bytes the cache of the frame may hold, if the caller limits it. The frame builds no
+    /// tile once its tiles exceed it (the tile that crosses the limit is kept).
     pub budget_bytes: Option<u64>,
 }
 
@@ -49,6 +53,8 @@ pub struct PathCacheFrame<'s, 'a> {
     builder: TileBuilder<'s, 'a>,
     shader: Shader<'s, 'a>,
     tiles: Vec<OnceLock<TileCache>>,
+    /// Bytes of the tiles built or preloaded so far.
+    held_bytes: AtomicUsize,
     size: (u32, u32),
     budget_bytes: Option<u64>,
 }
@@ -58,6 +64,10 @@ impl<'s, 'a> PathCacheFrame<'s, 'a> {
     ///
     /// `plane_soa` is the intersection arena of `scene.planes`; `extras` is the same
     /// `(tools, fluorescence, surface)` the CPU passes take, which the eligibility rules read.
+    ///
+    /// The tiles are traced under the process default of the optics tables, read here through
+    /// `PreparedMaterial::new`; the cache key reads the same default
+    /// (`CacheKeyInputs::from_scene`), which the command line sets once before any render.
     ///
     /// # Errors
     ///
@@ -96,6 +106,7 @@ impl<'s, 'a> PathCacheFrame<'s, 'a> {
             builder,
             shader: Shader::new(scene, plane_soa, prepared),
             tiles,
+            held_bytes: AtomicUsize::new(0),
             size: (scene.width, scene.height),
             budget_bytes: options.budget_bytes,
         })
@@ -107,7 +118,7 @@ impl<'s, 'a> PathCacheFrame<'s, 'a> {
         self.size.0 == width && self.size.1 == height
     }
 
-    /// The byte limit the caller gave, if any (not enforced here).
+    /// The byte limit the caller gave, if any.
     #[must_use]
     pub const fn budget_bytes(&self) -> Option<u64> {
         self.budget_bytes
@@ -151,12 +162,25 @@ impl<'s, 'a> PathCacheFrame<'s, 'a> {
         y / tile * self.size.0.div_ceil(tile) + x / tile
     }
 
-    /// The cache of a tile, built on first use; `None` for an index past the last tile.
+    /// The cache of a tile, built on first use; `None` for an index past the last tile, and for a
+    /// tile that is not built yet when the built tiles already exceed the byte limit.
     #[must_use]
     pub fn tile(&self, index: u32) -> Option<&TileCache> {
-        self.tiles
-            .get(index as usize)
-            .map(|slot| slot.get_or_init(|| self.builder.build_tile(index)))
+        let slot = self.tiles.get(index as usize)?;
+        if let Some(built) = slot.get() {
+            return Some(built);
+        }
+        if let Some(limit) = self.budget_bytes
+            && self.held_bytes.load(Ordering::Relaxed) as u64 > limit
+        {
+            return None;
+        }
+        Some(slot.get_or_init(|| {
+            let tile = self.builder.build_tile(index);
+            self.held_bytes
+                .fetch_add(tile.byte_len(), Ordering::Relaxed);
+            tile
+        }))
     }
 
     /// Puts tiles read from a persisted cache in place of building them, and returns how many
@@ -170,10 +194,12 @@ impl<'s, 'a> PathCacheFrame<'s, 'a> {
         let mut taken = 0;
         for tile in tiles {
             let index = tile.header().tile_index as usize;
-            if let Some(slot) = self.tiles.get(index)
-                && slot.set(tile).is_ok()
-            {
-                taken += 1;
+            if let Some(slot) = self.tiles.get(index) {
+                let bytes = tile.byte_len();
+                if slot.set(tile).is_ok() {
+                    self.held_bytes.fetch_add(bytes, Ordering::Relaxed);
+                    taken += 1;
+                }
             }
         }
         taken

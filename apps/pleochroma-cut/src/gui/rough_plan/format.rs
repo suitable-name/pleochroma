@@ -461,7 +461,7 @@ fn exact_fit_text(layout: &RoughLayout) -> String {
     };
     let [x, y, z] = stone.pose.center_mm;
     format!(
-        "Exact fit, no saw plan: place the stone as shown in Orientation ({}), centre {x:.2}, {y:.2}, {z:.2} mm",
+        "Exact fit, no saw plan: place the stone as shown in Orientation ({}), center {x:.2}, {y:.2}, {z:.2} mm",
         table_orientation(stone.pose.axes[1])
     )
 }
@@ -915,7 +915,7 @@ mod tests {
         assert_eq!(
             row.cut_plan,
             "Exact fit, no saw plan: place the stone as shown in Orientation \
-             (table tilted 37° from Top), centre 5.00, 4.00, 3.00 mm"
+             (table tilted 37° from Top), center 5.00, 4.00, 3.00 mm"
         );
         assert_eq!(row.saw_text, "");
         assert_eq!(row.stone_count, 1);

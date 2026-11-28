@@ -20,7 +20,6 @@ use wgpu::util::DeviceExt;
 /// overwriting its geometry, tables, or camera. Reuse throughout a tap batch.
 pub struct WhittedGpuScene {
     pub(super) device_id: u64,
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) upload_id: u64,
     pub(super) camera: wgpu::Buffer,
     pub(super) planes: wgpu::Buffer,
@@ -294,7 +293,6 @@ impl WhittedGpuRenderer {
         let params = GpuWhittedParams::new(scene, tools.len(), prep);
         Ok(WhittedGpuScene {
             device_id: self.id,
-            #[cfg(not(target_arch = "wasm32"))]
             upload_id: next_upload_id(),
             camera: upload(
                 "Ray camera",
@@ -325,7 +323,6 @@ impl WhittedGpuRenderer {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn next_upload_id() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT_UPLOAD: AtomicU64 = AtomicU64::new(1);

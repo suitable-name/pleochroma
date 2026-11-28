@@ -19,11 +19,29 @@ pub const PLANES: usize = 4;
 /// Every component must be finite and not negative. A sample failing this is dropped (it
 /// adds nothing) but still counts towards the frame's sample total, the same rule every
 /// render backend applies to its own samples, so one hostile or corrupt value can never
-/// poison a running sum.
+/// poison a running sum. A sample that passes can still overflow the running sum;
+/// [`add_valid`] refuses that case too.
 #[inline]
 #[must_use]
 pub fn is_valid_sample(v: Vec3) -> bool {
     v.is_finite() && v.x >= 0.0 && v.y >= 0.0 && v.z >= 0.0
+}
+
+/// Adds `delta` onto `acc` when it passes [`is_valid_sample`] and the sum stays finite;
+/// otherwise leaves `acc` as it was. Returns whether the pixel was added.
+///
+/// Two valid deltas of `2e38` would otherwise leave an infinity in the buffer.
+#[inline]
+pub fn add_valid(acc: &mut Vec3, delta: Vec3) -> bool {
+    if !is_valid_sample(delta) {
+        return false;
+    }
+    let sum = *acc + delta;
+    if !sum.is_finite() {
+        return false;
+    }
+    *acc = sum;
+    true
 }
 
 /// Byte-shuffles `src` (little-endian `f32` values) into `dst`: all byte 0s, then all
@@ -46,11 +64,16 @@ pub fn shuffle_into(src: &[u8], dst: &mut [u8]) {
     let (p0, rest) = dst.split_at_mut(n);
     let (p1, rest) = rest.split_at_mut(n);
     let (p2, p3) = rest.split_at_mut(n);
-    for (i, v) in src.as_chunks::<PLANES>().0.iter().enumerate() {
-        p0[i] = v[0];
-        p1[i] = v[1];
-        p2[i] = v[2];
-        p3[i] = v[3];
+    let planes = p0
+        .iter_mut()
+        .zip(p1.iter_mut())
+        .zip(p2.iter_mut())
+        .zip(p3.iter_mut());
+    for (v, (((b0, b1), b2), b3)) in src.as_chunks::<PLANES>().0.iter().zip(planes) {
+        *b0 = v[0];
+        *b1 = v[1];
+        *b2 = v[2];
+        *b3 = v[3];
     }
 }
 
@@ -74,23 +97,25 @@ pub fn unshuffle_into(src: &[u8], dst: &mut [u8]) {
     let (p0, rest) = src.split_at(n);
     let (p1, rest) = rest.split_at(n);
     let (p2, p3) = rest.split_at(n);
-    for (i, v) in dst.as_chunks_mut::<PLANES>().0.iter_mut().enumerate() {
-        v[0] = p0[i];
-        v[1] = p1[i];
-        v[2] = p2[i];
-        v[3] = p3[i];
+    let planes = p0.iter().zip(p1).zip(p2).zip(p3);
+    for (v, (((b0, b1), b2), b3)) in dst.as_chunks_mut::<PLANES>().0.iter_mut().zip(planes) {
+        v[0] = *b0;
+        v[1] = *b1;
+        v[2] = *b2;
+        v[3] = *b3;
     }
 }
 
 /// Adds the `f32` values encoded in shuffled `planes` onto `acc`, element by element.
 ///
-/// [`unshuffle_into`] fused with the accumulator's `+=`, so a compressed FRAME delta is
-/// summed without a second full-frame scratch buffer. Bit-identical to unshuffling into
-/// a `[f32]` and adding that (one IEEE `f32` add per element either way).
+/// [`unshuffle_into`] fused with the accumulator's `+=`. Bit-identical to unshuffling into
+/// a `[f32]` and adding that (one IEEE `f32` add per element either way). The reference
+/// the tests hold [`add_unshuffled_valid`] against.
 ///
 /// # Panics
 ///
 /// Panics if `planes.len()` is not a multiple of 4 or `planes.len() != acc.len() * 4`.
+#[cfg(test)]
 pub fn add_unshuffled(planes: &[u8], acc: &mut [f32]) {
     assert!(
         planes.len().is_multiple_of(PLANES),
@@ -111,10 +136,11 @@ pub fn add_unshuffled(planes: &[u8], acc: &mut [f32]) {
 }
 
 /// Adds the pixels encoded in shuffled `planes` onto `acc`, skipping every pixel that
-/// fails [`is_valid_sample`]. Returns how many pixels were skipped.
+/// fails [`add_valid`] (a non-finite or negative component, or a sum that is not finite).
+/// Returns how many pixels were skipped.
 ///
-/// For valid pixels this is bit-identical to [`add_unshuffled`] over the same floats (one
-/// IEEE `f32` add per component).
+/// For the pixels it adds this is bit-identical to unshuffling and adding the same floats
+/// (one IEEE `f32` add per component).
 ///
 /// # Panics
 ///
@@ -129,14 +155,17 @@ pub fn add_unshuffled_valid(planes: &[u8], acc: &mut [Vec3]) -> u32 {
     let (p0, rest) = planes.split_at(n);
     let (p1, rest) = rest.split_at(n);
     let (p2, p3) = rest.split_at(n);
-    let at = |i: usize| f32::from_le_bytes([p0[i], p1[i], p2[i], p3[i]]);
+    let triples = p0
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(p1.as_chunks::<3>().0)
+        .zip(p2.as_chunks::<3>().0)
+        .zip(p3.as_chunks::<3>().0);
     let mut dropped = 0u32;
-    for (pixel, a) in acc.iter_mut().enumerate() {
-        let base = pixel * 3;
-        let v = Vec3::new(at(base), at(base + 1), at(base + 2));
-        if is_valid_sample(v) {
-            *a += v;
-        } else {
+    for (a, (((b0, b1), b2), b3)) in acc.iter_mut().zip(triples) {
+        let at = |i: usize| f32::from_le_bytes([b0[i], b1[i], b2[i], b3[i]]);
+        if !add_valid(a, Vec3::new(at(0), at(1), at(2))) {
             dropped = dropped.saturating_add(1);
         }
     }
@@ -174,6 +203,30 @@ mod tests {
         assert_eq!(acc[2], Vec3::ONE);
         assert_eq!(acc[3], Vec3::ONE);
         assert_eq!(acc[4], Vec3::new(1.0, 1.0, 5.0));
+    }
+
+    /// Two finite deltas whose sum overflows `f32` leave the buffer finite: the second pixel
+    /// is skipped and counted, the first stays summed.
+    #[test]
+    fn a_sum_that_would_overflow_is_skipped_and_counted() {
+        let big = Vec3::splat(2.0e38);
+        let raw: Vec<u8> = [big, big]
+            .iter()
+            .flat_map(Vec3::to_array)
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let mut planes = vec![0; raw.len()];
+        shuffle_into(&raw, &mut planes);
+
+        let mut acc = vec![Vec3::splat(2.0e38), Vec3::ZERO];
+        let dropped = add_unshuffled_valid(&planes, &mut acc);
+        assert_eq!(dropped, 1);
+        assert_eq!(acc[0], Vec3::splat(2.0e38));
+        assert_eq!(acc[1], big);
+
+        let mut direct = Vec3::splat(2.0e38);
+        assert!(!add_valid(&mut direct, big));
+        assert_eq!(direct, Vec3::splat(2.0e38));
     }
 
     /// Property: for many lengths and seeds, unshuffle(shuffle(x)) == x byte for byte.

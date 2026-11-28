@@ -9,8 +9,8 @@ use pleochroma_net::{
     messages::{ErrorMsg, error_codes},
 };
 use pleochroma_vault::{
-    db::sqlite::{Database, DisplayFilters, SEARCH_RESULT_CAP, SortOrder},
-    model::frosting::StoredTierFrosting,
+    db::sqlite::{Database, DisplayFilters, SEARCH_RESULT_CAP, SortOrder, filter_text},
+    model::{entry::DiagramListItem, filter::RangeFilter, frosting::StoredTierFrosting},
 };
 
 use super::convert::{from_range_wire, to_frosting_wire, to_ranges_wire, to_summary};
@@ -50,10 +50,9 @@ pub(super) fn search(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let tag_filter = match tag_filter.map(|name| db.tag_id_by_name(name)) {
-        Some(Ok(id)) => id,
-        Some(Err(e)) => return db_error("tag_id_by_name", &e),
-        None => None,
+    let tag_filter = match resolve_tag(db, tag_filter) {
+        Ok(id) => id,
+        Err(response) => return response,
     };
     let filters = DisplayFilters {
         order: sort_order_from_wire(order),
@@ -61,7 +60,13 @@ pub(super) fn search(
         tag_filter,
         id_filter: None,
     };
-    match db.search_diagrams_display(query, shape_filter, gear_filter, &range, filters) {
+    match db.search_diagrams_display(
+        query,
+        filter_text(shape_filter),
+        filter_text(gear_filter),
+        &range,
+        filters,
+    ) {
         Ok(result) => LibraryResponse::SearchResults {
             items: result.items.iter().map(to_summary).collect(),
             // Capped at SEARCH_RESULT_CAP (1000), so the conversion never saturates.
@@ -69,6 +74,18 @@ pub(super) fn search(
                 .unwrap_or(u32::MAX),
         },
         Err(e) => db_error("search_diagrams_display", &e),
+    }
+}
+
+/// Resolves a request's tag name to this database's tag id. An unknown name resolves to
+/// `None` (no restriction), as does no name at all.
+///
+/// `Err` carries the ready-to-return reply of a failed lookup.
+fn resolve_tag(db: &Database, tag_filter: Option<&str>) -> Result<Option<i64>, LibraryResponse> {
+    match tag_filter.map(|name| db.tag_id_by_name(name)) {
+        Some(Ok(id)) => Ok(id),
+        Some(Err(e)) => Err(db_error("tag_id_by_name", &e)),
+        None => Ok(None),
     }
 }
 
@@ -233,6 +250,9 @@ fn design_source_reply(
 /// `excluded_for_missing_curves` is always `0`: `Database` has no page-scoped form of
 /// `search_diagrams_with_performance_exclusions`. Harmless today, because the only caller
 /// (`library_mirror`'s full walk) sets no performance filter.
+///
+/// `tag_filter` is a tag name, resolved as in [`search`]; a known tag restricts the walk to the
+/// designs carrying it ([`tagged_page`]).
 pub(super) fn search_page(
     db: &Database,
     query: &str,
@@ -240,19 +260,38 @@ pub(super) fn search_page(
     gear_filter: &str,
     range: &RangeFilterWire,
     cursor: Option<i64>,
+    tag_filter: Option<&str>,
 ) -> LibraryResponse {
     let range = match from_range_wire(range) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    match db.search_diagrams_page(
-        query,
-        shape_filter,
-        gear_filter,
-        &range,
-        cursor,
-        SEARCH_RESULT_CAP,
-    ) {
+    let tag_id = match resolve_tag(db, tag_filter) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    let page = tag_id.map_or_else(
+        || {
+            db.search_diagrams_page(
+                query,
+                filter_text(shape_filter),
+                filter_text(gear_filter),
+                &range,
+                cursor,
+                SEARCH_RESULT_CAP,
+            )
+        },
+        |tag_id| {
+            tagged_page(
+                db,
+                (query, shape_filter, gear_filter),
+                &range,
+                cursor,
+                tag_id,
+            )
+        },
+    );
+    match page {
         Ok(items) => {
             let page_full = items.len() == usize::try_from(SEARCH_RESULT_CAP).unwrap_or(usize::MAX);
             let next_cursor = if page_full {
@@ -269,6 +308,53 @@ pub(super) fn search_page(
         }
         Err(e) => db_error("search_diagrams_page", &e),
     }
+}
+
+/// One keyset page of the designs that carry `tag_id` and match the filters: the first
+/// [`SEARCH_RESULT_CAP`] matching ids above `cursor`, in id order, then their rows.
+///
+/// The vault pages without a tag, so the matching ids are listed first
+/// ([`Database::matching_entry_ids`], which has no cap and rechecks the performance filters) and
+/// the page's rows are read for exactly those ids.
+fn tagged_page(
+    db: &Database,
+    (query, shape_filter, gear_filter): (&str, &str, &str),
+    range: &RangeFilter,
+    cursor: Option<i64>,
+    tag_id: i64,
+) -> anyhow::Result<Vec<DiagramListItem>> {
+    let tagged = DisplayFilters {
+        tag_filter: Some(tag_id),
+        ..DisplayFilters::default()
+    };
+    let cap = usize::try_from(SEARCH_RESULT_CAP).unwrap_or(usize::MAX);
+    let ids: Vec<i64> = db
+        .matching_entry_ids(
+            query,
+            filter_text(shape_filter),
+            filter_text(gear_filter),
+            range,
+            tagged,
+        )?
+        .into_iter()
+        .filter(|id| cursor.is_none_or(|after| *id > after))
+        .take(cap)
+        .collect();
+    // An empty `id_filter` means "no restriction" to the vault, so an empty page ends here.
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = db.search_diagrams_display(
+        query,
+        filter_text(shape_filter),
+        filter_text(gear_filter),
+        range,
+        DisplayFilters {
+            id_filter: Some(&ids),
+            ..tagged
+        },
+    )?;
+    Ok(rows.items)
 }
 
 /// Handles

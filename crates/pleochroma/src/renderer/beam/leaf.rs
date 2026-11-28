@@ -22,9 +22,9 @@ use super::{
         homography::{PlaneBasis, camera_direction_map},
         polygon::{ConvexPolygon, MAX_VERTICES},
     },
-    interact::{InteractKit, IntervalHeroes, build_subnodes},
+    interact::{InteractKit, IntervalHeroes, build_subnodes, to_f32},
     lighting::tau_omega,
-    primary::{TileRect, image_polygon},
+    primary::{TileRect, image_polygon, vertex_state_area},
     propagate::retrace_state,
     retrace::{RetraceKit, exact_ray},
     spectral::{centroid_follows, indices_constant_at, shrink_leaf, strictly_constant},
@@ -70,15 +70,6 @@ pub const SPLIT_FLOOR_PX2: f64 = 1.0 / 16.0;
 /// The code of a merged reflect event in a branch step word (`branch_step`: `(facet << 8) | (code
 /// << 1) | is_ext`).
 const REFLECT_CODE: u32 = 1;
-
-/// A weight sum as `f32`, the precision the tracer's radiance has.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "weights are far inside the f32 range; the tracer works in f32"
-)]
-const fn to_f32(v: f64) -> f32 {
-    v as f32
-}
 
 /// The spectral node count a render with `settings` uses.
 ///
@@ -886,6 +877,22 @@ pub fn split_retraced(beam: &Beam, kit: &InteractKit<'_, '_>) -> Option<(Beam, B
     Some((first, second))
 }
 
+/// [`split_retraced`] that also splits a polygon whose bisection needs several pieces per side.
+///
+/// That is a 12-gon, see `ConvexPolygon::bisect`: every piece comes back, the pieces of the near
+/// side first. For a polygon [`split_retraced`] splits, it is the same two beams in the same order.
+///
+/// `None` under the conditions of [`split_retraced`].
+#[must_use]
+pub fn split_retraced_pieces(beam: &Beam, kit: &InteractKit<'_, '_>) -> Option<Vec<Beam>> {
+    let (near, far) = image_polygon(beam)?.bisect()?;
+    let basis = PlaneBasis::new(kit.retrace.stone.plane(beam.facet));
+    near.iter()
+        .chain(&far)
+        .map(|piece| half_beam(beam, piece, kit, &basis))
+        .collect()
+}
+
 /// The leaf of `beam` over its image polygon `image`, from the exact states at the vertices, and
 /// the nodes the leaf cannot carry.
 ///
@@ -1162,7 +1169,10 @@ fn exit_into(
         return false;
     }
     let Some(image) = image_polygon(beam) else {
-        stats.record_drop(DropReason::Sliver, 0.0);
+        stats.record_drop(
+            DropReason::Sliver,
+            vertex_state_area(beam) * peak_weight(beam),
+        );
         return false;
     };
     let area = image.area();
@@ -1244,10 +1254,13 @@ fn split_or_end(
     stats: &mut BeamStats,
     out: &mut Vec<Leaf>,
 ) {
-    let halves = can_split.then(|| split_retraced(beam, kit)).flatten();
-    if let Some((first, second)) = halves {
-        exit_into(&first, kit, (flat, clip), depth + 1, stats, out);
-        exit_into(&second, kit, (flat, clip), depth + 1, stats, out);
+    let pieces = can_split
+        .then(|| split_retraced_pieces(beam, kit))
+        .flatten();
+    if let Some(pieces) = pieces {
+        for piece in &pieces {
+            exit_into(piece, kit, (flat, clip), depth + 1, stats, out);
+        }
     } else if emptied {
         // The piece cannot be bisected after all (a new point straddles a boundary): it stays
         // emptied, with the band it had before.

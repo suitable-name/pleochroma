@@ -139,16 +139,6 @@ impl AxisKey {
             second_deg: axis.second_deg,
         }
     }
-
-    /// The key's values as bits, for ordering and grouping (floats have no `Ord`).
-    #[must_use]
-    pub fn bits(self) -> (u32, u32, Option<u32>) {
-        (
-            self.tilt_deg.to_bits(),
-            self.azimuth_deg.to_bits(),
-            self.second_deg.map(f32::to_bits),
-        )
-    }
 }
 
 impl<'a> FingerprintMaterial<'a> {

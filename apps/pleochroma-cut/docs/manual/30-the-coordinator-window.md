@@ -268,7 +268,7 @@ that will use it (for example "Laptop 2") and choose **Create code**. The code w
 expires after 3 minutes. It shows as a link, a QR code and a code. The two levels are:
 
 - **Monitor only** sees everything and changes nothing. Its actions that would change something are
-  greyed out with the reason "You have monitor access."
+  grayed out with the reason "You have monitor access."
 - **Full administration** can pair devices, remove access, cancel jobs and change settings on this coordinator.
   Give it only to a computer you trust.
 
@@ -304,7 +304,7 @@ and finds the coordinator again if its address changes.
 `--headless` runs the program as before, without ever opening a window: `pleochroma-worker --headless serve ...`,
 `--headless render ...`, `--headless join ...`, `--headless cert ...`. Use it in every service and script.
 
-- **Deprecation.** A command given without `--headless` still runs in 0.12.1, but prints one warning on
+- **Deprecation.** A command given without `--headless` still runs in 0.12.2, but prints one warning on
   standard error: `warning: "serve" without --headless is deprecated; add --headless`. Change scripts, service
   files and shortcuts now. A line with no command, or only `--minimized`, `--config <file>` or the other global flags, opens
   the window.

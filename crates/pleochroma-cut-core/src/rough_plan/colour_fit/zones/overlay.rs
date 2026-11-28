@@ -10,8 +10,11 @@
 //!   from the endpoints in a canonical order so that neighbouring triangles agree to the last
 //!   bit). Planar surfaces are exact. A curved surface is 1-Lipschitz, so a triangle whose
 //!   vertices are all farther from it than the triangle's longest edge cannot be crossed and is
-//!   skipped; the others are subdivided (4 ways, up to [`OverlayOptions::max_subdivision`]
-//!   levels, always to the full depth so neighbours stay compatible) and marched.
+//!   skipped; the others are subdivided (4 ways) and marched. The depth is the same for every
+//!   triangle of a surface, so that neighbours stay compatible: the fewest levels at which the
+//!   longest sub-edge `e` of the triangles that can be crossed keeps the chord error
+//!   `e^2 / (8 r)` of a surface of radius `r` within [`OverlayOptions::tolerance_mm`], at most
+//!   [`OverlayOptions::max_subdivision`] (itself limited to [`MAX_SUBDIVISION`]) levels.
 //! * A mesh-shell zone is cut against the stone's triangles exactly (triangle against triangle).
 //! * Segments are chained into polylines through shared endpoints (quantised to 1e-6 of the mesh
 //!   size, in key order, so the result is deterministic).
@@ -34,20 +37,29 @@ use crate::rough_plan::{
     shape::RoughMesh,
 };
 
+/// The most subdivision levels a curved boundary gets whatever [`OverlayOptions::max_subdivision`]
+/// says: a triangle becomes `4^levels` sub-triangles.
+pub const MAX_SUBDIVISION: u32 = 8;
+
 /// Settings of the overlay.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OverlayOptions {
     /// Draw only the parts of the boundary on triangles that face the camera (default true).
     pub front_only: bool,
-    /// Subdivision levels for curved boundaries (default 4).
+    /// The most subdivision levels for curved boundaries (default 6, limited to
+    /// [`MAX_SUBDIVISION`]); fewer are used where the triangles are small enough for
+    /// `tolerance_mm`.
     pub max_subdivision: u32,
+    /// How far a drawn curved boundary may lie from the true one, mm (default 0.02).
+    pub tolerance_mm: f64,
 }
 
 impl Default for OverlayOptions {
     fn default() -> Self {
         Self {
             front_only: true,
-            max_subdivision: 4,
+            max_subdivision: 6,
+            tolerance_mm: 0.02,
         }
     }
 }
@@ -156,6 +168,50 @@ impl Surface {
     const fn is_planar(&self) -> bool {
         matches!(self, Self::Plane { .. } | Self::Wedge { .. })
     }
+
+    /// The radius (apothem for a prism) of a curved surface; `None` for a planar one.
+    const fn radius(&self) -> Option<f64> {
+        match self {
+            Self::Cylinder { radius, .. } => Some(*radius),
+            Self::Prism { apothem, .. } => Some(*apothem),
+            Self::Plane { .. } | Self::Wedge { .. } => None,
+        }
+    }
+}
+
+/// The subdivision depth of a curved `surface`: the fewest levels (at most `cap`) at which the
+/// longest edge `longest` of the triangles that can be crossed is halved to the `sqrt(8 r tol)`
+/// that keeps the chord error of a circle of radius `r` within `tol`.
+fn subdivision_depth(surface: &Surface, longest: f64, tolerance: f64, cap: u32) -> u32 {
+    let Some(radius) = surface.radius() else {
+        return 0;
+    };
+    let wanted = (8.0 * radius * tolerance).sqrt();
+    if !(wanted.is_finite() && wanted > 0.0) {
+        return cap;
+    }
+    let mut depth = 0;
+    let mut edge = longest;
+    while edge > wanted && depth < cap {
+        edge *= 0.5;
+        depth += 1;
+    }
+    depth
+}
+
+/// The longest edge among the triangles that `march` does not reject at its first level.
+fn crossable_longest_edge(surface: &Surface, frame: &ZoneFrame, triangles: &[Tri]) -> f64 {
+    let mut longest = 0.0_f64;
+    for tri in triangles {
+        let f = tri.corners.map(|p| surface.value(frame.inverse_point(p)));
+        let edge = longest_edge(&tri.corners);
+        let same_sign = f.iter().all(|v| *v >= 0.0) || f.iter().all(|v| *v < 0.0);
+        let nearest = f.iter().map(|v| v.abs()).fold(f64::INFINITY, f64::min);
+        if !same_sign || nearest <= edge {
+            longest = longest.max(edge);
+        }
+    }
+    longest
 }
 
 /// The boundary surfaces of an implicit zone, in the zone frame. Empty for a mesh shell (see
@@ -441,7 +497,7 @@ type Key = [i64; 3];
 
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "p / tol is a lattice index of a mesh point (millimetre scale over a tolerance); the saturating cast only matters for non-finite input"
+    reason = "p / tol is a lattice index of a mesh point (millimeter scale over a tolerance); the saturating cast only matters for non-finite input"
 )]
 fn quantise(p: DVec3, tol: f64) -> Key {
     [
@@ -538,6 +594,7 @@ pub fn surface_traces(
     let (lo, hi) = mesh.bounds();
     let scale = (hi - lo).length().max(1e-9);
     let tol = 1e-6 * scale;
+    let cap = options.max_subdivision.min(MAX_SUBDIVISION);
     let mut traces = Vec::new();
     for (index, zone) in zoned.zones.iter().enumerate() {
         let zone_index = index + 1;
@@ -545,13 +602,24 @@ pub fn surface_traces(
         let surfaces = boundary_surfaces(zone);
         for surface in &surfaces {
             let mut segments = Vec::new();
+            // A planar surface is exact at any depth; only a curved one needs the sub-triangles.
+            let depth = if surface.is_planar() {
+                0
+            } else {
+                subdivision_depth(
+                    surface,
+                    crossable_longest_edge(surface, &zoned.frame, &triangles),
+                    options.tolerance_mm,
+                    cap,
+                )
+            };
             for tri in &triangles {
                 march(
                     surface,
                     &zoned.frame,
                     tri.corners,
                     tri.normal,
-                    options.max_subdivision,
+                    depth,
                     &mut segments,
                 );
             }

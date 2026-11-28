@@ -7,7 +7,8 @@ use glam::DVec3;
 use super::{
     BASIN_ALIGNMENT, EXACT_LEVEL, EXACT_ORIENTATIONS, EXACT_SPINS, OrientCandidate,
     POLISH_DIAGONAL_BELOW, POLISH_MIN_STEP, POLISH_START_STEP, PoseLimits, SCREEN_LEVEL,
-    SCREEN_ORIENTATIONS, SCREEN_SPINS, TOP_KEEP, insert_candidate,
+    SCREEN_ORIENTATIONS, SCREEN_SPINS, SingleFit, StonePose, TOP_KEEP, insert_candidate,
+    merge_fits_scored,
     orient::{
         Quat, diagonal_perturbation, direction_count, generate_orientations, perturbation,
         screening_orientations,
@@ -16,12 +17,8 @@ use super::{
     support::{SupportWorkspace, compute_proxy_vertices, opposite_pairs},
     tests::{assert_rotation, make_box_hull},
 };
-use crate::rough_plan::{
-    PlanSettings,
-    shape::{
-        BoxFace, RoughBase, RoughCut, RoughModel, base::block_halfspaces,
-        sampling::sphere_directions,
-    },
+use crate::rough_plan::shape::{
+    BoxFace, RoughBase, RoughCut, RoughModel, base::block_halfspaces, sampling::sphere_directions,
 };
 
 /// A rotation of `degrees` about world axis `axis` (0, 1 or 2).
@@ -413,17 +410,14 @@ fn a_round_design_is_scored_by_the_stone_that_fits_not_by_its_proxy() {
     // least 0.97 r and k <= 5 / (0.97 r) = 3.436: the score is at most 40.6 V (41 below).
     let hull = round_hull(1, 1.5);
     let region = block_halfspaces(10.0, 10.0, 10.0);
-    let settings = PlanSettings::default();
 
-    let scores = screen_designs(&region, std::slice::from_ref(&hull), &settings, &mut |_| {
-        true
-    })
-    .expect("screening completes");
+    let scores = screen_designs(&region, std::slice::from_ref(&hull), &mut |_| true)
+        .expect("screening completes");
     assert_eq!(scores.len(), 1);
     let score = scores[0].1;
     assert!(
         score >= (10.0_f64 / 3.0).powi(3) * hull.volume * (1.0 - 1e-9),
-        "score {score} below the centred ball"
+        "score {score} below the centered ball"
     );
     assert!(
         score <= 41.0 * hull.volume,
@@ -469,9 +463,7 @@ fn a_long_design_on_a_cube_diagonal_survives_the_shortlist() {
     assert_eq!(hulls.len(), 50);
 
     let region = block_halfspaces(10.0, 10.0, 10.0);
-    let settings = PlanSettings::default();
-    let scores =
-        screen_designs(&region, &hulls, &settings, &mut |_| true).expect("screening completes");
+    let scores = screen_designs(&region, &hulls, &mut |_| true).expect("screening completes");
     let score_of = |id: i64| scores.iter().find(|s| s.0 == id).expect("scored").1;
 
     assert!(
@@ -516,4 +508,96 @@ fn edge_and_corner_cut_planes_have_no_partner() {
     let region = model.usable_halfspaces(0.5).expect("usable halfspaces");
     assert_eq!(region.len(), 8);
     assert_eq!(opposite_pairs(&region), [(0, 1), (2, 3), (4, 5)]);
+}
+
+use pleochroma::optics::materials::GemMaterial;
+
+use super::ruled::within_cone;
+use crate::{
+    crystal_axis::{CrystalOrientation, OrientationRule, OrientationRuleKind, RuleStrength},
+    rough_plan::orientation::ResolvedRule,
+};
+
+/// The rule of `kind` at `tolerance_deg` for a sapphire rough whose axis is `orientation`.
+fn required_rule(
+    kind: OrientationRuleKind,
+    tolerance_deg: f64,
+    orientation: CrystalOrientation,
+) -> ResolvedRule {
+    ResolvedRule::from_rule(
+        &OrientationRule {
+            kind,
+            tolerance_deg,
+            strength: RuleStrength::Required,
+        },
+        orientation,
+        &GemMaterial::by_name("Sapphire").expect("sapphire is a built-in material"),
+    )
+    .expect("a rule that applies")
+}
+
+#[test]
+fn an_exact_fit_is_held_to_the_pose_it_is_delivered_in() {
+    // The axis lies in the x/z plane at azimuth 30 and the rule wants the line at azimuth 150.
+    // The identity pose is 60 degrees off; a half turn of a box stone would reach the target, but
+    // an exact fit is delivered as it was fitted.
+    let rule = required_rule(
+        OrientationRuleKind::CustomAngle {
+            tilt_deg: 90.0,
+            azimuth_deg: Some(150.0),
+        },
+        1.0,
+        CrystalOrientation::from_angles(90.0, 30.0, None),
+    );
+    let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let deviation = rule.deviation_for_axes(&identity).expect("a proper pose");
+    assert!((deviation - 60.0).abs() < 1e-6, "{deviation}");
+    assert!(
+        rule.factor_for_axes(&identity) > 0.0,
+        "the box-symmetric reading lets it through"
+    );
+    let limits = PoseLimits {
+        guard: None,
+        cone: Some(&rule),
+    };
+    assert!(!limits.allows(&identity));
+}
+
+#[test]
+fn a_tight_cone_is_topped_up_on_both_sides_of_the_axis() {
+    // The cone is 2 degrees wide: the grid has no direction in it, and the table normal near the
+    // axis and the one near its opposite both satisfy the rule.
+    let slanted = CrystalOrientation::from_angles(37.0, 123.0, None);
+    let rule = required_rule(OrientationRuleKind::TableAcross, 2.0, slanted);
+    let axis = rule.orientation.axis.direction();
+    let kept = within_cone(
+        generate_orientations(EXACT_LEVEL, EXACT_SPINS),
+        &rule,
+        EXACT_SPINS,
+    );
+    let along = |sign: f64| {
+        kept.iter()
+            .any(|orient| DVec3::from_array(orient.axes[1]).dot(axis) * sign > 0.99)
+    };
+    assert!(along(1.0), "no table normal near the axis");
+    assert!(along(-1.0), "no table normal near the opposite of the axis");
+}
+
+#[test]
+fn equal_values_rank_the_same_whatever_order_the_fits_arrive_in() {
+    let fit = |axes: [[f64; 3]; 3]| SingleFit {
+        entry_id: 1,
+        pose: StonePose {
+            center_mm: [0.0; 3],
+            axes,
+            mm_per_unit: 1.0,
+        },
+        volume_mm3: 8.0,
+        carat: 8.0,
+    };
+    let first = fit([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+    let second = fit([[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]]);
+    let forward = merge_fits_scored(vec![first.clone(), second.clone()], 1, &|_| None);
+    let backward = merge_fits_scored(vec![second, first], 1, &|_| None);
+    assert_eq!(forward, backward);
 }

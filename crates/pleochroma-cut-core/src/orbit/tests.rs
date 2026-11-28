@@ -55,10 +55,10 @@ fn mirrored_offaxis_facet_folds_two_clusters_into_one_complete_orbit() {
     assert_eq!(units[0].expected_len, 8);
 }
 
-/// A tier folding two distinct, individually complete orbits under the same
-/// stated symmetry must report two complete units.
+/// A tier folding three distinct, individually complete orbits (residues 0, 8 and 16 of the
+/// 24-tooth step) under the same stated symmetry must report three complete units.
 #[test]
-fn two_folded_complete_orbits_are_two_complete_units() {
+fn three_folded_complete_orbits_are_three_complete_units() {
     let m = meta(96, 4, false);
     let indices = vec![
         96.0, 88.0, 80.0, 72.0, 64.0, 56.0, 48.0, 40.0, 32.0, 24.0, 16.0, 8.0,
@@ -114,6 +114,29 @@ fn adding_one_member_expands_to_its_whole_orbit() {
     let edit = design.add_orbit_member(0, 0.0).expect("tier 0 exists");
     history.apply(&mut design, edit).expect("edit must apply");
     assert_eq!(design.tiers[0].indices, vec![0.0, 24.0, 48.0, 72.0]);
+}
+
+/// A file's own order of the positions survives the first added facet, and the design says when
+/// an orbit does not land on whole teeth.
+#[test]
+fn adding_a_member_keeps_a_files_own_order_and_reports_a_fractional_orbit() {
+    let design = Design::new(
+        PreformSpec::block(1.0, 1.0, 2.0),
+        meta(96, 4, false),
+        vec![tier_with(&[72.0, 48.0], &[])],
+    );
+    let Edit::SetIndices { indices, .. } = design.add_orbit_member(0, 0.0).expect("tier 0") else {
+        panic!("expected SetIndices");
+    };
+    assert_eq!(indices, vec![72.0, 48.0, 0.0, 24.0]);
+    assert!(design.orbit_step_is_whole());
+
+    let odd = Design::new(
+        PreformSpec::block(1.0, 1.0, 2.0),
+        meta(96, 5, false),
+        vec![tier_with(&[], &[])],
+    );
+    assert!(!odd.orbit_step_is_whole());
 }
 
 /// A detached occurrence must survive undo/redo of *other* edits, and
@@ -426,6 +449,25 @@ fn out_of_range_tier_is_rejected() {
     assert!(design.orbit_units(0).is_err());
 }
 
+/// A position the tier does not hold is refused with its own cause, not as an out-of-range
+/// tier.
+#[test]
+fn a_position_the_tier_does_not_hold_names_its_own_cause() {
+    let design = Design::new(
+        PreformSpec::block(1.0, 1.0, 2.0),
+        meta(96, 4, false),
+        vec![tier_with(&[0.0, 24.0, 48.0, 72.0], &[])],
+    );
+    let missing = 12.0;
+    for error in [
+        design.remove_orbit_member(0, missing).unwrap_err(),
+        design.detach_orbit_member(0, missing).unwrap_err(),
+    ] {
+        assert_eq!(error.reason, crate::edit::EditRefusal::PositionNotInTier);
+        assert_eq!(error.index, 0);
+    }
+}
+
 /// `rotate_indices`/`mirror_indices` (the pure functions) must wrap modulo
 /// the gear and leave a `gear_teeth_abs == 0` schedule's values untouched.
 #[test]
@@ -456,6 +498,109 @@ fn design_rotate_indices_rotates_indices_and_detached_together() {
     assert_eq!(indices, vec![6.0, 30.0, 54.0, 78.0]);
     assert_eq!(detached, vec![6.0]);
     assert!(design.rotate_indices(1, 6.0).is_err());
+}
+
+/// Rotating a tier moves its per-facet frosting, per-facet surface finish and the picked corners
+/// that name its facets with its indices, and the batch undoes in one step.
+#[test]
+fn rotate_and_mirror_move_the_per_facet_annotations_with_the_facets() {
+    use crate::design::{
+        PickedFacet, SurfaceFinish, SurfaceGrade, TierFrosting, TierMeetPick, TierSurface,
+    };
+    let mut design = Design::new(
+        PreformSpec::block(1.0, 1.0, 2.0),
+        meta(96, 4, false),
+        vec![
+            tier_with(&[0.0, 24.0, 48.0, 72.0], &[]),
+            tier_with(&[12.0, 36.0, 60.0, 84.0], &[]),
+        ],
+    );
+    let id = design.tier_id_at(0).expect("tier 0 has an id");
+    let other = design.tier_id_at(1).expect("tier 1 has an id");
+    design
+        .tier_frosting
+        .insert(id, TierFrosting::Facets(vec![24.0]));
+    // The facet differs from the tier's own finish: an entry equal to it states nothing, and a
+    // surface of such entries is not stored.
+    let finish = SurfaceFinish::of_grade(SurfaceGrade::Commercial);
+    design.tier_surfaces.insert(
+        id,
+        TierSurface {
+            finish: SurfaceFinish::default(),
+            facets: vec![(24.0, finish)],
+        },
+    );
+    let facet = |tier, index| PickedFacet { tier, index };
+    design.tier_meet_picks.insert(
+        other,
+        TierMeetPick {
+            facets: [facet(id, 24.0), facet(id, 48.0), facet(id, 72.0)],
+        },
+    );
+    let before = design.clone();
+
+    let edit = design.rotate_indices(0, 6.0).expect("tier 0 exists");
+    let mut history = History::new();
+    history.apply(&mut design, edit).expect("must apply");
+    let frosting = design.tier_frosting(0).expect("still frosted");
+    let gear = f64::from(design.meta.gear_teeth_abs());
+    assert!(
+        frosting.covers_on_gear(30.0, gear),
+        "the frosting moved to the facet at 30"
+    );
+    assert!(!frosting.covers_on_gear(24.0, gear), "and left 24");
+    assert_eq!(
+        design.tier_surface(0).expect("still finished").facets[0].0,
+        30.0
+    );
+    let pick = design.tier_meet_pick(1).expect("the pick stays");
+    assert_eq!(
+        pick.facets.map(|f| f.index),
+        [30.0, 54.0, 78.0],
+        "the picked corner follows the rotated facets"
+    );
+    assert!(history.undo(&mut design).unwrap());
+    assert_eq!(design, before, "one undo restores every map");
+
+    let edit = design.mirror_indices(0).expect("tier 0 exists");
+    history.apply(&mut design, edit).expect("must apply");
+    let gear = f64::from(design.meta.gear_teeth_abs());
+    assert!(
+        design
+            .tier_frosting(0)
+            .expect("frosted")
+            .covers_on_gear(72.0, gear)
+    );
+}
+
+/// Removing an orbit drops the per-facet frosting and surface entries of the removed facets.
+#[test]
+fn removing_an_orbit_drops_its_per_facet_annotations() {
+    use crate::design::{SurfaceFinish, TierFrosting, TierSurface};
+    let mut design = Design::new(
+        PreformSpec::block(1.0, 1.0, 2.0),
+        meta(96, 4, false),
+        vec![tier_with(&[0.0, 24.0, 48.0, 72.0], &[])],
+    );
+    let id = design.tier_id_at(0).expect("tier 0 has an id");
+    design
+        .tier_frosting
+        .insert(id, TierFrosting::Facets(vec![24.0]));
+    let finish = SurfaceFinish::default();
+    design.tier_surfaces.insert(
+        id,
+        TierSurface {
+            finish,
+            facets: vec![(24.0, finish)],
+        },
+    );
+    let edit = design.remove_orbit_member(0, 24.0).expect("present");
+    let mut history = History::new();
+    history.apply(&mut design, edit).expect("must apply");
+    assert!(design.tier_frosting(0).is_none());
+    assert!(design.tier_surface(0).is_none());
+    assert!(history.undo(&mut design).unwrap());
+    assert!(design.tier_frosting(0).is_some());
 }
 
 /// `Design::mirror_indices` must negate (mod gear) both `indices` and

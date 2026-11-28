@@ -1,5 +1,5 @@
 //! Wires `super::super::retarget` (the "Retarget for material" proposal
-//! builder/applier) and `ui/components/retarget_dialog.slint` into the Edit tab --
+//! builder/applier) and `ui/components/retarget_dialog.slint` into the editor --
 //! `setup_*` functions, one per `RetargetDialog`/`EditorView` callback, mirroring
 //! `solve_actions`'s Optimize callbacks in shape.
 //!

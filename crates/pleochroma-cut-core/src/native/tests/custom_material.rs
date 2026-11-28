@@ -1,33 +1,23 @@
 //! A custom material's optics and refractive index through a save and open.
 //!
-//! Covers [`crate::native::DesignExtras::custom_material`] and
-//! [`crate::native::SaveExtras::custom_catalogue`]. The material must not silently resolve to
+//! Covers [`crate::native::DesignExtras::custom_material`] and the `custom_catalogue` argument
+//! of [`crate::native::catalogue_asc_extended`]. The material must not silently resolve to
 //! Diamond or the legacy schedule RI.
 
-use super::fixtures::{FULLY_CANONICAL_ASC, fully_anchored_design, reopen, simple_design};
+use super::fixtures::{
+    FULLY_CANONICAL_ASC, fully_anchored_design, reopen, save_and_open, simple_design,
+};
 use pleochroma::optics::materials::GemMaterial;
 
 use crate::{
     design::Design,
     material::{LibraryMaterial, MaterialSelection},
     native::{
-        CustomMaterialSnapshot, DesignExtras, LoadedDesign, MaterialResolution, SaveExtras,
-        catalogue_asc_extended, catalogue_asc_extended_from_solved, design_from_str,
-        design_to_file, design_to_string, gem_material_from_custom_snapshot,
+        CustomMaterialSnapshot, DesignExtras, MaterialResolution, catalogue_asc_extended,
+        catalogue_asc_extended_from_solved, design_to_file, design_to_string,
+        gem_material_from_custom_snapshot,
     },
 };
-
-/// `design` written as a design file with `snapshot` attached as its custom material,
-/// and opened again: the file text and what the load found.
-fn save_and_open(design: &Design, snapshot: &CustomMaterialSnapshot) -> (String, LoadedDesign) {
-    let extras = DesignExtras {
-        custom_material: Some(snapshot),
-        ..DesignExtras::default()
-    };
-    let text = design_to_string(design, None, &extras).expect("must save");
-    let loaded = design_from_str(&text).expect("must load back");
-    (text, loaded)
-}
 
 /// A `[material.custom]` snapshot attached via [`DesignExtras::custom_material`] must
 /// actually reach the written file's `material.custom` field.
@@ -171,21 +161,11 @@ fn catalogue_asc_extended_and_from_solved_agree_for_a_solved_design() {
     let design = fully_anchored_design();
     let solved = design.solve().expect("fully_anchored_design always solves");
 
-    let via_extended = catalogue_asc_extended(
-        &design,
-        Some(FULLY_CANONICAL_ASC),
-        None,
-        &SaveExtras::default(),
-    )
-    .expect("catalogue_asc_extended must write");
-    let via_solved = catalogue_asc_extended_from_solved(
-        &design,
-        &solved,
-        Some(FULLY_CANONICAL_ASC),
-        None,
-        &SaveExtras::default(),
-    )
-    .expect("catalogue_asc_extended_from_solved must write");
+    let via_extended = catalogue_asc_extended(&design, Some(FULLY_CANONICAL_ASC), None, &[])
+        .expect("catalogue_asc_extended must write");
+    let via_solved =
+        catalogue_asc_extended_from_solved(&design, &solved, Some(FULLY_CANONICAL_ASC), None, &[])
+            .expect("catalogue_asc_extended_from_solved must write");
 
     assert_eq!(via_extended.asc_text, via_solved.asc_text);
     assert_eq!(via_extended.asc_preserved, via_solved.asc_preserved);
@@ -211,19 +191,13 @@ fn anchored_design_on(name: &str) -> Design {
     let mut design = fully_anchored_design();
     design.material = MaterialSelection {
         name: Some(name.to_string()),
-        specific_gravity_override: None,
-        refractive_index_override: None,
-        body_color_override: None,
-        body_color_bands_override: None,
-        absorption_path_scale_override: None,
-        color_pattern_override: None,
-        color_variant_override: None,
+        ..MaterialSelection::none()
     };
     design
 }
 
 /// `catalogue_asc_extended` writes an `I` line matching a custom catalogue material's `n_D`
-/// (here 1.9) once `extras.custom_catalogue` names it. With an empty catalogue, the same design
+/// (here 1.9) once the `custom_catalogue` argument names it. With an empty catalogue, the same design
 /// falls back to the legacy schedule RI. No `original_asc_text` is given, so both writes
 /// regenerate `asc_text` rather than keeping text that would hide the `I`-line difference.
 #[test]
@@ -231,22 +205,13 @@ fn catalogue_asc_extended_resolves_a_custom_materials_own_refractive_index() {
     let design = anchored_design_on("My Garnet");
     let custom = [custom_garnet(1.9)];
 
-    let with_catalogue = catalogue_asc_extended(
-        &design,
-        None,
-        None,
-        &SaveExtras {
-            custom_material: None,
-            history_entries: &[],
-            custom_catalogue: &custom,
-        },
-    )
-    .expect("catalogue_asc_extended must write");
+    let with_catalogue = catalogue_asc_extended(&design, None, None, &custom)
+        .expect("catalogue_asc_extended must write");
     let with_catalogue_schedule = pleochroma_formats::asc::parse_asc(&with_catalogue.asc_text)
         .expect("freshly exported .asc must parse");
     assert!((with_catalogue_schedule.refractive_index - 1.9).abs() < 1e-6);
 
-    let built_ins_only = catalogue_asc_extended(&design, None, None, &SaveExtras::default())
+    let built_ins_only = catalogue_asc_extended(&design, None, None, &[])
         .expect("catalogue_asc_extended must write");
     let built_ins_only_schedule = pleochroma_formats::asc::parse_asc(&built_ins_only.asc_text)
         .expect("freshly exported .asc must parse");
@@ -263,25 +228,14 @@ fn catalogue_asc_extended_from_solved_resolves_a_custom_materials_own_refractive
     let custom = [custom_garnet(1.9)];
     let solved = design.solve().expect("fully_anchored_design always solves");
 
-    let with_catalogue = catalogue_asc_extended_from_solved(
-        &design,
-        &solved,
-        None,
-        None,
-        &SaveExtras {
-            custom_material: None,
-            history_entries: &[],
-            custom_catalogue: &custom,
-        },
-    )
-    .expect("catalogue_asc_extended_from_solved must write");
+    let with_catalogue = catalogue_asc_extended_from_solved(&design, &solved, None, None, &custom)
+        .expect("catalogue_asc_extended_from_solved must write");
     let with_catalogue_schedule = pleochroma_formats::asc::parse_asc(&with_catalogue.asc_text)
         .expect("freshly exported .asc must parse");
     assert!((with_catalogue_schedule.refractive_index - 1.9).abs() < 1e-6);
 
-    let built_ins_only =
-        catalogue_asc_extended_from_solved(&design, &solved, None, None, &SaveExtras::default())
-            .expect("catalogue_asc_extended_from_solved must write");
+    let built_ins_only = catalogue_asc_extended_from_solved(&design, &solved, None, None, &[])
+        .expect("catalogue_asc_extended_from_solved must write");
     let built_ins_only_schedule = pleochroma_formats::asc::parse_asc(&built_ins_only.asc_text)
         .expect("freshly exported .asc must parse");
     assert_eq!(
@@ -297,19 +251,10 @@ fn catalogue_asc_extended_matches_byte_for_byte_on_a_built_in_regardless_of_cata
     let design = anchored_design_on("Diamond");
     let custom = [custom_garnet(1.9)];
 
-    let without_catalogue = catalogue_asc_extended(&design, None, None, &SaveExtras::default())
+    let without_catalogue = catalogue_asc_extended(&design, None, None, &[])
         .expect("catalogue_asc_extended must write");
-    let with_catalogue = catalogue_asc_extended(
-        &design,
-        None,
-        None,
-        &SaveExtras {
-            custom_material: None,
-            history_entries: &[],
-            custom_catalogue: &custom,
-        },
-    )
-    .expect("catalogue_asc_extended must write");
+    let with_catalogue = catalogue_asc_extended(&design, None, None, &custom)
+        .expect("catalogue_asc_extended must write");
 
     assert_eq!(without_catalogue.asc_text, with_catalogue.asc_text);
     let schedule =
@@ -324,8 +269,8 @@ mod physics_color {
     use crate::{
         material::{ActiveColor, ColorMode, color::fantasy_lab},
         native::{
-            SnapshotColor, color_recipe_dto, gem_material_from_custom_snapshot_keeping_recipe,
-            snapshot_color,
+            SnapshotColor, snapshot_color, try_color_recipe_dto,
+            try_gem_material_from_custom_snapshot_keeping_recipe,
         },
     };
     use pleochroma::{
@@ -345,7 +290,7 @@ mod physics_color {
     fn snapshot_for(mode: &ColorMode) -> CustomMaterialSnapshot {
         CustomMaterialSnapshot::new(1.768, 0.018, -0.008, None, "Trigonal", "UniaxialNegative")
             .with_body_color(Some(mode.fallback_rgb()))
-            .with_color_recipe(Some(color_recipe_dto(mode)))
+            .with_color_recipe(Some(try_color_recipe_dto(mode).expect("serialises")))
     }
 
     /// Save -> open: the file carries both the recipe DTO and the fallback color, and the
@@ -415,7 +360,8 @@ mod physics_color {
             SnapshotColor::EditedElsewhere(_)
         ));
         let edited = gem_material_from_custom_snapshot("Physics Ruby", &snapshot);
-        let kept = gem_material_from_custom_snapshot_keeping_recipe("Physics Ruby", &snapshot);
+        let kept = try_gem_material_from_custom_snapshot_keeping_recipe("Physics Ruby", &snapshot)
+            .expect("a usable snapshot");
         let fantasy = GemMaterial::new_custom("x", 1.768, 0.018, -0.008, [0.1, 0.2, 2.5]);
         assert_eq!(edited.absorption, fantasy.absorption);
         assert_eq!(
@@ -426,6 +372,12 @@ mod physics_color {
                 .resolved_bands
                 .to_tensor()
         );
+        // The kept recipe renders as an active one does: per millimetre, with the same path
+        // scale (not the scale of the edited triple the material was built with first).
+        let active = gem_material_from_custom_snapshot("Physics Ruby", &snapshot_for(&mode));
+        assert_eq!(kept.absorption_unit, active.absorption_unit);
+        assert_eq!(kept.absorption_path_scale, active.absorption_path_scale);
+        assert_ne!(edited.absorption_path_scale, active.absorption_path_scale);
     }
 
     /// A material saved while fantasy is active is plain fantasy on restore.
@@ -562,10 +514,7 @@ fn per_ray_rows_that_do_not_fit_the_optical_character_are_ignored() {
 
 mod crystal_optics {
     use super::*;
-    use crate::{
-        material::{ActiveColor, ColorMode},
-        native::color_recipe_dto,
-    };
+    use crate::{material::ColorMode, native::try_color_recipe_dto};
     use pleochroma::optics::{
         chromophore::{ChromophoreCatalogue, ColorRecipe, ResolvedBands, resolve},
         materials::{AbsorptionUnit, CrystalSystem, OpticalCharacter},
@@ -582,11 +531,7 @@ mod crystal_optics {
         let (tensor, _) = resolve(&recipe, catalogue).expect("tanzanite resolves");
         assert!(tensor.beta_ray.is_some());
         recipe.resolved_bands = ResolvedBands::from_tensor(&tensor);
-        let mode = ColorMode {
-            active: ActiveColor::Physics,
-            fantasy_rgb: [0.0; 3],
-            last_recipe: Some(recipe),
-        };
+        let mode = ColorMode::physics(recipe, [0.0; 3]);
         // Built the way `LibraryMaterial::snapshot` builds one.
         let snapshot = CustomMaterialSnapshot::new(
             1.70,
@@ -598,7 +543,7 @@ mod crystal_optics {
         )
         .with_biaxial_delta(Some(0.004))
         .with_body_color(Some(mode.fallback_rgb()));
-        let mut dto = color_recipe_dto(&mode);
+        let mut dto = try_color_recipe_dto(&mode).expect("serialises");
         if let Some(top_level) = snapshot.absorption_rgb {
             dto.fallback_rgb = top_level;
         }
@@ -651,6 +596,49 @@ mod crystal_optics {
         assert_eq!(material.crystal_system, CrystalSystem::Cubic);
         assert_eq!(material.optical_character, OpticalCharacter::Isotropic);
         assert_eq!(material.biaxial_delta_beta_alpha, None);
+    }
+
+    /// A snapshot named biaxial follows a library row's two rules: a delta the optic-sign rule
+    /// rejects (here larger than the birefringence) is not installed, which the notes of the
+    /// open say, and the birefringence is held as a magnitude whatever sign the file stored.
+    #[test]
+    fn a_biaxial_snapshot_follows_the_rules_of_a_library_row() {
+        let too_big =
+            CustomMaterialSnapshot::new(1.65, 0.02, 0.005, None, "Orthorhombic", "BiaxialPositive")
+                .with_biaxial_delta(Some(0.009));
+        let material = gem_material_from_custom_snapshot("Too Big", &too_big);
+        assert_eq!(
+            material.optical_character,
+            OpticalCharacter::BiaxialPositive
+        );
+        assert_eq!(material.biaxial_delta_beta_alpha, None);
+        let notes = crate::native::custom_snapshot_notes(&too_big);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("biaxial delta"), "{notes:?}");
+
+        let signed = CustomMaterialSnapshot::new(
+            1.65,
+            0.02,
+            -0.011,
+            None,
+            "Orthorhombic",
+            "BiaxialPositive",
+        )
+        .with_biaxial_delta(Some(0.003));
+        let material = gem_material_from_custom_snapshot("Signed", &signed);
+        assert!(
+            (f64::from(material.birefringence_delta) - 0.011).abs() < 1e-6,
+            "{}",
+            material.birefringence_delta
+        );
+        let kept = material
+            .biaxial_delta_beta_alpha
+            .expect("a delta the rule accepts is kept");
+        assert!((f64::from(kept) - 0.003).abs() < 1e-6, "{kept}");
+        assert_eq!(
+            crate::native::custom_snapshot_notes(&signed),
+            Vec::<String>::new()
+        );
     }
 
     /// A biaxial snapshot with no delta keeps its biaxial character and restores no delta (the

@@ -42,6 +42,11 @@ export struct OptimizeCandidateRow {
     tone_dir: int,
     tone_swatch: color,
     has_tone: bool,
+    // Whether the candidate keeps the design's look: 0 not judged (no chip), 1 kept, 2 changed.
+    // The label is the chip's text and the tooltip says what changed.
+    look_state: int,
+    look_label: string,
+    look_tooltip: string,
 }
 
 export global OptimizeModel {
@@ -71,6 +76,9 @@ export global OptimizeModel {
     in property <bool> vary_default: false;
     // Reject a candidate whose girdle is thinner than half the starting girdle.
     in-out property <bool> keep_girdle: true;
+    // Keep the Design's Look; set once per session from the starting mode (Simple on,
+    // Advanced off). Fine-tunes the angles only.
+    in-out property <bool> keep_look: false;
     // The angle ranges table is shown.
     in-out property <bool> ranges_open: false;
     // "3 tiers can change; 1 tier follows a relation and stays put."

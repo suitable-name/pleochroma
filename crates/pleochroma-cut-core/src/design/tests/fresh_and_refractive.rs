@@ -12,6 +12,42 @@ use pleochroma::geometry::meet_solver::MeetConstraint;
 
 // --- FreshDesignSpec / Design::fresh_from_spec / Design::fresh compatibility ---
 
+/// `try_fresh` refuses what `Edit::SetSchedule` and the file reader refuse, and what cannot
+/// be a rough or a refractive index.
+#[test]
+fn try_fresh_refuses_a_gear_an_order_an_index_or_a_rough_that_cannot_be_used() {
+    use crate::design::FreshDesignError;
+
+    let block = PreformSpec::block(1.0, 1.0, 2.0);
+    assert!(Design::try_fresh(block.clone(), 96, 4, 1.62).is_ok());
+    assert_eq!(
+        Design::try_fresh(block.clone(), 0, 4, 1.62).err(),
+        Some(FreshDesignError::NoGearTeeth)
+    );
+    assert_eq!(
+        Design::try_fresh(block.clone(), 96, 0, 1.62).err(),
+        Some(FreshDesignError::NoSymmetryOrder)
+    );
+    for index in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            Design::try_fresh(block.clone(), 96, 4, index).err(),
+            Some(FreshDesignError::BadRefractiveIndex),
+            "index {index}"
+        );
+    }
+    for rough in [
+        PreformSpec::block(0.0, 1.0, 2.0),
+        PreformSpec::block(1.0, f64::NAN, 2.0),
+        PreformSpec::block(1.0, 1.0, -2.0),
+        PreformSpec::cylinder(96, f64::INFINITY, 1.0, 2.0),
+    ] {
+        assert_eq!(
+            Design::try_fresh(rough, 96, 4, 1.62).err(),
+            Some(FreshDesignError::BadPreform)
+        );
+    }
+}
+
 /// [`crate::design::Design::fresh_from_spec`] must build exactly the
 /// gear/symmetry/mirror/material the spec names, with no tiers yet -- the same
 /// "closed on its own" property `fresh_design_alone_is_closed` already checks for

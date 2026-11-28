@@ -144,7 +144,7 @@ export component InclusionsSection inherits VerticalLayout {
                     hint: "Silk Color: the color of the light the inclusions scatter.\nGrey is white, Slightly Blue and Blue are the bluish look\nof fine silk. Preset's Own keeps the preset's color." + root.saved_note;
                 }
                 KitFillSegments {
-                    labels: ["Preset's Own", "Grey", "Slightly Blue", "Blue"];
+                    labels: ["Preset's Own", "Gray", "Slightly Blue", "Blue"];
                     picked: RenderEffectsModel.inclusion_color;
                     selected(i) => {
                         RenderEffectsModel.inclusion_color = i;

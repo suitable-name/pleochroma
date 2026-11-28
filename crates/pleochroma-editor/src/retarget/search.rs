@@ -7,7 +7,8 @@
 
 use super::{
     anchors::{angle_differences, fold_relations, mast_differences},
-    check::{AnalysisResult, Attempt, GirdleAllowance, best_attempt},
+    check::{AnalysisResult, Attempt, GirdleAllowance, best_attempt, shift_attempt},
+    look::{LOOK_GUARD, look_baseline, look_report},
     metrics::{MetricColumn, RetargetMetrics, measure_analysis_column},
     plan::RetargetPlan,
     retarget_scope,
@@ -21,8 +22,8 @@ use pleochroma::{
     optics::{LightingPreset, materials::GemMaterial},
 };
 use pleochroma_cut_core::{
-    Design, ObjectivePreset, OptimizeCandidate, OptimizeConfig, OptimizeOptions, SearchHooks,
-    ShapeTarget,
+    Design, LookBaseline, ObjectivePreset, OptimizeCandidate, OptimizeConfig, OptimizeOptions,
+    OptimizeResult, SearchHooks, ShapeTarget,
     design::hinge::{TierHinge, tier_hinges},
     free_tier_indices_with,
     optics_hints::{
@@ -36,7 +37,10 @@ use pleochroma_cut_core::{
 };
 use std::{
     collections::BTreeMap,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 mod probe;
@@ -69,9 +73,11 @@ pub const CANDIDATES_KEPT: usize = 3;
 /// [`ShapeTarget`]): 10 % of drift in the table size or the ratio costs 5 score points.
 pub const KEEP_LOOK_WEIGHT: f32 = 0.5;
 
-/// The most margin over the target's critical angle a pavilion floor asks for: the floor keeps
-/// the design's own margin, but never more than this many degrees of it.
-const PAVILION_MARGIN_CAP_DEG: f64 = 2.0;
+/// The most margin over the target's critical angle a pavilion floor asks for, in degrees.
+///
+/// The floor keeps the design's own margin, but never more than this much of it. It is the
+/// margin from which a facet reads Safe (`pleochroma_cut_core::optics_hints::SAFE_MARGIN_DEG`).
+pub const PAVILION_MARGIN_CAP_DEG: f64 = 2.0;
 
 /// The seed of the search. A constant, so the same inputs give the same candidates.
 const SEARCH_SEED: u64 = 0;
@@ -99,8 +105,16 @@ pub struct SearchSettings {
     pub seed: u64,
     /// How many ranked alternatives to keep.
     pub keep: usize,
-    /// Penalise every option for drifting from the design's table size and crown-to-pavilion
-    /// ratio ([`KEEP_LOOK_WEIGHT`]). On by default.
+    /// Keep the design's look. On by default.
+    ///
+    /// The search then only accepts stones in which every facet row keeps its share of its
+    /// zone within a fifth and the rows keep their order of steepness, read against the live
+    /// design ([`super::look`]), and every option is penalised for drifting from the design's
+    /// table size and crown-to-pavilion ratio ([`KEEP_LOOK_WEIGHT`]). When it finds none from a
+    /// start that changes the look, it tries again from the largest part of the Shift change
+    /// that keeps the look ([`SearchReport::look_start`]); when no valid option keeps the look
+    /// even then, it runs without the first rule and the report says so
+    /// ([`SearchReport::look_fallback`]).
     pub keep_look: bool,
     /// May the girdle band thicken (up to +10 %) when its corners would otherwise pinch? On by
     /// default. `None` keeps the band as it is.
@@ -285,6 +299,8 @@ fn free_candidates(design: &Design) -> Vec<usize> {
 /// Its critical angle plus the margin the live angle has over the critical angle of the
 /// current material, at most [`PAVILION_MARGIN_CAP_DEG`] of it. A pavilion that was safe
 /// stays as safe as that in the target, so a search cannot trade a window for brilliance.
+/// The Shift moves the pavilion only as far as this floor asks
+/// ([`super::plan::shift_part`]), so its stone lies on the edge of what a search may try.
 #[must_use]
 pub fn pavilion_floor_deg(live_angle_deg: f64, n_from: f64, n_to: f64) -> f64 {
     critical_angle_deg(n_to) + tier_margin_deg(live_angle_deg, n_from).min(PAVILION_MARGIN_CAP_DEG)
@@ -384,14 +400,82 @@ impl Columns {
     }
 }
 
-/// The largest part of the Shift change that passes the gate, found by halving, or the design
-/// as it is when not even a small part does.
-fn partial_start(
+/// A stone a search starts from.
+struct Start {
+    /// The stone and what the gate says about it.
+    attempt: Attempt,
+    /// Where on the Shift change it lies.
+    point: StartPoint,
+    /// How much of the Shift change it is: `1.0` is the Shift result, `0.0` the design as it is.
+    fraction: f64,
+}
+
+impl Start {
+    /// The full Shift result.
+    const fn shift(attempt: Attempt) -> Self {
+        Self {
+            attempt,
+            point: StartPoint::Shift,
+            fraction: 1.0,
+        }
+    }
+
+    /// `fraction` of the Shift change, or the design as it is when no part was found.
+    fn part(
+        inputs: &SearchInputs<'_>,
+        original: &StoneAnalysis,
+        found: Option<(f64, Attempt)>,
+    ) -> Self {
+        match found {
+            Some((fraction, attempt)) => {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "fraction is a bisection point within 0..=1, so the percentage is within 0..=100"
+                )]
+                let percent = (fraction * 100.0).round() as u32;
+                Self {
+                    attempt,
+                    // A part too small to round to a percent is still a part, not nothing.
+                    point: StartPoint::Partial {
+                        percent: percent.max(1),
+                    },
+                    fraction,
+                }
+            }
+            None => Self {
+                attempt: Attempt::unchanged(inputs.design, original),
+                point: StartPoint::Unchanged,
+                fraction: 0.0,
+            },
+        }
+    }
+
+    /// How the stone compares with the look `look`, when it has a look that can be read.
+    fn keeps_look(&self, look: &LookBaseline) -> Option<bool> {
+        keeps_look(look, &self.attempt)
+    }
+}
+
+/// Whether the stone of `attempt` keeps the look `look`: every facet row its share of its zone,
+/// the rows their order. `None` when the stone has no look that can be read.
+fn keeps_look(look: &LookBaseline, attempt: &Attempt) -> Option<bool> {
+    let analysis = attempt.analysis.as_ref().ok()?;
+    look_report(look, analysis)
+        .as_ref()
+        .map(pleochroma_cut_core::LookReport::shares_and_order_kept)
+}
+
+/// The largest part of the Shift change, at most `upper` of it, whose stone passes the gate and
+/// `accepts`, found by halving. `None` when not even a small part does.
+fn largest_part(
     inputs: &SearchInputs<'_>,
     original: &StoneAnalysis,
+    upper: f64,
+    accepts: &dyn Fn(&Attempt) -> bool,
     should_stop: &dyn Fn() -> bool,
-) -> Result<(Attempt, StartPoint), SearchError> {
-    let (mut low, mut high) = (0.0_f64, 1.0_f64);
+) -> Result<Option<(f64, Attempt)>, SearchError> {
+    let (mut low, mut high) = (0.0_f64, upper);
     let mut best: Option<(f64, Attempt)> = None;
     for _ in 0..PARTIAL_STEPS {
         if should_stop() {
@@ -407,41 +491,61 @@ fn partial_start(
             should_stop,
         ) {
             Ok(None) => return Err(SearchError::Cancelled),
-            Ok(Some(attempt)) if attempt.reasons.is_empty() => {
+            Ok(Some(attempt)) if attempt.reasons.is_empty() && accepts(&attempt) => {
                 low = middle;
                 best = Some((middle, attempt));
             }
             Ok(Some(_)) | Err(_) => high = middle,
         }
     }
-    Ok(match best {
-        Some((fraction, attempt)) => {
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "fraction is a bisection point within 0..=1, so the percentage is within 0..=100"
-            )]
-            let percent = (fraction * 100.0).round() as u32;
-            (attempt, StartPoint::Partial { percent })
-        }
-        None => (
-            Attempt::unchanged(inputs.design, original),
-            StartPoint::Unchanged,
-        ),
-    })
+    Ok(best)
+}
+
+/// The largest part of the Shift change that passes the gate, found by halving, or the design
+/// as it is when not even a small part does.
+fn partial_start(
+    inputs: &SearchInputs<'_>,
+    original: &StoneAnalysis,
+    should_stop: &dyn Fn() -> bool,
+) -> Result<Start, SearchError> {
+    let found = largest_part(inputs, original, 1.0, &|_| true, should_stop)?;
+    Ok(Start::part(inputs, original, found))
+}
+
+/// A second start for a search that keeps the design's look, when `start` itself changes it.
+///
+/// A search only accepts stones which keep the look `look` and beat its start, so from a start
+/// that has left the look already it often finds nothing. The second start is the largest part
+/// of the Shift change, up to `start`, that passes the gate and keeps the look, or the design as
+/// it is when not even a small part does. `None` when `start` keeps the look, or has none that
+/// can be read: there is no other start to try.
+fn look_keeping_start(
+    inputs: &SearchInputs<'_>,
+    original: &StoneAnalysis,
+    look: &LookBaseline,
+    start: &Start,
+    should_stop: &dyn Fn() -> bool,
+) -> Result<Option<Start>, SearchError> {
+    if start.keeps_look(look) != Some(false) {
+        return Ok(None);
+    }
+    let keeps = |attempt: &Attempt| keeps_look(look, attempt) == Some(true);
+    let found = largest_part(inputs, original, start.fraction, &keeps, should_stop)?;
+    Ok(Some(Start::part(inputs, original, found)))
 }
 
 /// Picks the start stone: the full Shift result when it is valid, else the largest valid part
-/// of it. Also returns the verdict on the full Shift result.
+/// of it. A Shift that changes no angle starts the search from the design as it is. Also
+/// returns the verdict on the full Shift result.
 fn choose_start(
     inputs: &SearchInputs<'_>,
     original: &StoneAnalysis,
     should_stop: &dyn Fn() -> bool,
-) -> Result<(Attempt, StartPoint, RetargetValidity), SearchError> {
-    let moves = inputs.plan.moving_angles();
-    let shift_verdict = match best_attempt(
+) -> Result<(Start, RetargetValidity), SearchError> {
+    // The same stone the Shift's own check gives, the floor held (`check::shift_attempt`).
+    let shift_verdict = match shift_attempt(
         inputs.design,
-        &moves,
+        inputs.plan,
         original,
         inputs.settings.girdle,
         should_stop,
@@ -456,7 +560,14 @@ fn choose_start(
             )
             .with_girdle_thickened(attempt.girdle_step);
             if attempt.reasons.is_empty() {
-                return Ok((attempt, StartPoint::Shift, verdict));
+                // A Shift that changes no angle is the design as it is: that is where the
+                // search starts, and no option stands for it.
+                let start = if inputs.plan.changes_nothing() {
+                    Start::part(inputs, original, None)
+                } else {
+                    Start::shift(attempt)
+                };
+                return Ok((start, verdict));
             }
             verdict
         }
@@ -466,8 +577,8 @@ fn choose_start(
             RetargetValidity::judged(original, &none, vec![reason], RetargetStrategy::AnglesOnly)
         }
     };
-    let (start, point) = partial_start(inputs, original, should_stop)?;
-    Ok((start, point, shift_verdict))
+    let start = partial_start(inputs, original, should_stop)?;
+    Ok((start, shift_verdict))
 }
 
 /// Gives every tier that follows a relation, and whose angle moved away from `start`'s, the
@@ -586,21 +697,21 @@ fn finish_candidate(
     })
 }
 
-/// The candidate that stands for the search's own start (Shift or a partial Shift), or
-/// `None` when the search started from the unchanged design.
+/// The candidate that stands for a start stone (Shift or a partial Shift), or `None` for the
+/// unchanged design. `numbers` are the stone's own.
 fn start_candidate(
     inputs: &SearchInputs<'_>,
     original: &StoneAnalysis,
-    start: &Attempt,
-    start_point: StartPoint,
+    start: &Start,
     columns: &Columns,
     numbers: CandidateNumbers,
 ) -> Option<SearchCandidate> {
-    let kind = match start_point {
+    let kind = match start.point {
         StartPoint::Shift => CandidateKind::Shift,
         StartPoint::Partial { percent } => CandidateKind::Partial { percent },
         StartPoint::Unchanged => return None,
     };
+    let start = &start.attempt;
     Some(SearchCandidate {
         preservation: None,
         kind,
@@ -646,13 +757,16 @@ fn analyze_original(
 /// result the gate refused.
 ///
 /// The candidates are the start stone's own (when the search did not start from the unchanged
-/// design) and every optimizer result in `results` that passes the gate.
+/// design), every optimizer result in `results` that passes the gate, and the stone of `also`
+/// when there is one: the start the search left for one that keeps the design's look
+/// ([`look_keeping_start`]). It is a valid stone and is offered as it is, with the figures of
+/// its own design.
 fn ranked_candidates(
     inputs: &SearchInputs<'_>,
     original: &StoneAnalysis,
-    start: &Attempt,
-    start_point: StartPoint,
+    start: &Start,
     start_numbers: CandidateNumbers,
+    also: Option<&Start>,
     results: &[OptimizeCandidate],
 ) -> (Vec<SearchCandidate>, Vec<Vec<InvalidReason>>) {
     let columns = Columns::measure(inputs, original);
@@ -661,19 +775,24 @@ fn ranked_candidates(
         inputs,
         original,
         start,
-        start_point,
         &columns,
         start_numbers,
     ));
+    if let Some(also) = also
+        && let Ok(stone) = &also.attempt.analysis
+    {
+        let numbers = delivered_numbers(inputs, original, &also.attempt.design, stone);
+        candidates.extend(start_candidate(inputs, original, also, &columns, numbers));
+    }
     let mut dropped = Vec::new();
     for found in results {
         match finish_candidate(
             inputs,
             original,
-            &start.design,
+            &start.attempt.design,
             found,
             &columns,
-            start.girdle_step,
+            start.attempt.girdle_step,
         ) {
             Ok(candidate) => candidates.push(candidate),
             Err(reasons) => dropped.push(reasons),
@@ -689,12 +808,140 @@ fn ranked_candidates(
                 baseline,
                 fair_baseline.score,
                 inputs.settings.keep,
+                inputs.settings.keep_look,
             )
         });
     (ranked, dropped)
 }
 
+/// One run of the optimizer from the start stone, with `on_progress` hearing its counts.
+fn run_optimizer(
+    inputs: &SearchInputs<'_>,
+    start: &Design,
+    config: &OptimizeConfig,
+    options: &OptimizeOptions,
+    cancel: &AtomicBool,
+    on_progress: &dyn Fn(usize, SearchStage),
+) -> Result<OptimizeResult, SearchError> {
+    let hooks = SearchHooks {
+        cancel: Some(cancel),
+        on_progress: Some(on_progress),
+        on_start: None,
+    };
+    let result = optimize_design_with(start, &inputs.plan.target.gem, config, options, &hooks);
+    // A run that was cancelled may end in an error of its own; either way it was cancelled.
+    if cancel.load(Ordering::Relaxed) {
+        return Err(SearchError::Cancelled);
+    }
+    result.map_err(|error| SearchError::Solve(error.to_string()))
+}
+
+/// What one optimizer run found, as the report gives it.
+struct Ran {
+    /// The numbers of the stone the run started from.
+    start_numbers: CandidateNumbers,
+    /// The valid options, in the report's order.
+    candidates: Vec<SearchCandidate>,
+    /// The reasons of every result the gate refused.
+    dropped: Vec<Vec<InvalidReason>>,
+    /// The evaluations the run spent.
+    evaluations: usize,
+    /// How many angles the run could vary.
+    free_tiers: usize,
+}
+
+impl Ran {
+    /// Whether at least one of the options keeps the design's look.
+    fn keeps_the_look(&self) -> bool {
+        self.candidates
+            .iter()
+            .any(|candidate| candidate.validity.keeps_look() == Some(true))
+    }
+}
+
+/// One optimizer run from `start` and its ranked options.
+///
+/// With a `look` the run only accepts stones that keep it. `also` is a start the search left
+/// for `start`; its stone is offered among the options ([`ranked_candidates`]).
+fn search_from(
+    inputs: &SearchInputs<'_>,
+    original: &StoneAnalysis,
+    start: &Start,
+    look: Option<&Arc<LookBaseline>>,
+    also: Option<&Start>,
+    cancel: &AtomicBool,
+    on_progress: &dyn Fn(usize, SearchStage),
+) -> Result<Ran, SearchError> {
+    let stone = &start.attempt;
+    let start_analysis = stone
+        .analysis
+        .as_ref()
+        .map_err(|reason| SearchError::Unusable(reason.clone()))?;
+    let hinges = tier_hinges(&stone.design, &start_analysis.solved);
+    let free = free_candidates(&stone.design);
+    let mut options = search_options(
+        inputs,
+        original,
+        &stone.design,
+        &free,
+        &hinges,
+        guard_fractions(original, start_analysis),
+    );
+    options
+        .preservation_baseline
+        .clone_from(&original.preservation);
+    options.preservation_policy =
+        pleochroma_cut_core::meet_preservation::PreservationPolicy::RETARGET;
+    let free_tiers = free_tier_indices_with(&stone.design, &options).len();
+    // "Keep the design's look": the look to hold to is the live design's, not the start
+    // stone's, which the Shift has changed already.
+    if let Some(look) = look {
+        options.look_guard = Some(LOOK_GUARD);
+        options.look_baseline = Some(Arc::clone(look));
+    }
+    let config = inputs.settings.config(inputs.lighting);
+    let result = run_optimizer(
+        inputs,
+        &stone.design,
+        &config,
+        &options,
+        cancel,
+        on_progress,
+    )?;
+    let start_numbers = CandidateNumbers::new(
+        result.outcome.before,
+        result.outcome.before_score,
+        result.outcome.before_yield_loss_pct,
+    );
+    let (candidates, dropped) = ranked_candidates(
+        inputs,
+        original,
+        start,
+        start_numbers,
+        also,
+        &result.candidates,
+    );
+    Ok(Ran {
+        start_numbers,
+        candidates,
+        dropped,
+        evaluations: result.outcome.evaluations,
+        free_tiers,
+    })
+}
+
 /// Runs the whole search.
+///
+/// With "Keep the design's look" ([`SearchSettings::keep_look`]) the optimizer only accepts
+/// stones that keep the look of the live design. When it finds none, and the stone it started
+/// from (the Shift result, or its largest valid part) had left the look already, it tries again
+/// from the largest part of the Shift change that keeps the look
+/// ([`SearchReport::look_start`]) and offers the stone it left among the options. When no valid
+/// option keeps the look after that, the optimizer runs without that gate, from the first
+/// start: a stone that changes the look, and says so, is better than none
+/// ([`SearchReport::look_fallback`]). Every run is a run of its own for `on_progress`, which
+/// hears its counts from zero again; [`SearchReport::evaluations`] is their sum. So a search
+/// runs once when its first run finds a stone that keeps the look, and at most three times.
 ///
 /// `cancel` is read between steps (and handed to the optimizer, which reads it once per tier
 /// decision); `on_progress` hears the running evaluation count and the stage. Both are
@@ -716,69 +963,72 @@ pub fn run_search(
     let should_stop = || cancel.load(Ordering::Relaxed);
     let original = analyze_original(inputs, cancel, &should_stop)?;
 
-    let (start, start_point, shift_validity) = choose_start(inputs, &original, &should_stop)?;
-    let start_analysis = start
-        .analysis
-        .as_ref()
-        .map_err(|reason| SearchError::Unusable(reason.clone()))?;
-    let hinges = tier_hinges(&start.design, &start_analysis.solved);
-    let free = free_candidates(&start.design);
-    let mut options = search_options(
-        inputs,
-        &original,
-        &start.design,
-        &free,
-        &hinges,
-        guard_fractions(&original, start_analysis),
-    );
-    options
-        .preservation_baseline
-        .clone_from(&original.preservation);
-    options.preservation_policy =
-        pleochroma_cut_core::meet_preservation::PreservationPolicy::RETARGET;
-    let free_tiers = free_tier_indices_with(&start.design, &options).len();
-
-    let config = inputs.settings.config(inputs.lighting);
-    let hooks = SearchHooks {
-        cancel: Some(cancel),
-        on_progress: Some(on_progress),
-        on_start: None,
-    };
-    let result = optimize_design_with(
-        &start.design,
-        &inputs.plan.target.gem,
-        &config,
-        &options,
-        &hooks,
-    )
-    .map_err(|error| SearchError::Solve(error.to_string()))?;
-    if should_stop() {
-        return Err(SearchError::Cancelled);
-    }
-
-    let start_numbers = CandidateNumbers::new(
-        result.outcome.before,
-        result.outcome.before_score,
-        result.outcome.before_yield_loss_pct,
-    );
-    let (candidates, dropped) = ranked_candidates(
+    let (start, shift_validity) = choose_start(inputs, &original, &should_stop)?;
+    let look = inputs
+        .settings
+        .keep_look
+        .then(|| look_baseline(&original))
+        .flatten()
+        .map(Arc::new);
+    let first = search_from(
         inputs,
         &original,
         &start,
-        start_point,
-        start_numbers,
-        &result.candidates,
-    );
+        look.as_ref(),
+        None,
+        cancel,
+        on_progress,
+    )?;
+    let mut evaluations = first.evaluations;
+    let found_none = look.is_some() && !first.keeps_the_look();
+    // The search found no stone that keeps the look. When its start had left the look already,
+    // that says little: it tries again from the largest part of the Shift change that keeps it.
+    let look_start = match &look {
+        Some(look) if found_none => {
+            look_keeping_start(inputs, &original, look, &start, &should_stop)?
+        }
+        _ => None,
+    };
+    let second = match &look_start {
+        Some(part) => {
+            let ran = search_from(
+                inputs,
+                &original,
+                part,
+                look.as_ref(),
+                Some(&start),
+                cancel,
+                on_progress,
+            )?;
+            evaluations += ran.evaluations;
+            ran.keeps_the_look().then_some(ran)
+        }
+        None => None,
+    };
+    // Without a facet to vary, a run without the gate would find what the first run did.
+    let look_fallback = found_none && second.is_none() && first.free_tiers > 0;
+    let look_started = second.is_some();
+    let (ran, started) = match second {
+        Some(ran) => (ran, look_start.as_ref().unwrap_or(&start)),
+        None if look_fallback => {
+            let ran = search_from(inputs, &original, &start, None, None, cancel, on_progress)?;
+            evaluations += ran.evaluations;
+            (ran, &start)
+        }
+        None => (first, &start),
+    };
 
     Ok(SearchReport {
-        start: start_point,
+        start: started.point,
+        look_start: look_started,
         shift_validity,
-        start_numbers,
-        candidates,
-        dropped,
-        evaluations: result.outcome.evaluations,
-        free_tiers,
+        start_numbers: ran.start_numbers,
+        candidates: ran.candidates,
+        dropped: ran.dropped,
+        evaluations,
+        free_tiers: ran.free_tiers,
         keep_look: inputs.settings.keep_look,
+        look_fallback,
         baseline: original.preservation,
     })
 }

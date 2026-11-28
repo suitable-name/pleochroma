@@ -1,6 +1,6 @@
 //! The color of the delivered render's border, for `ViewportModel.render_backdrop_color`.
 //!
-//! The Live Render view paints its background in this color, so a letterboxed picture has no
+//! The Design picture paints its background in this color, so a letterboxed picture has no
 //! bars beside it. Only a few dozen pixels along the four edges are read (never the whole
 //! frame), once per delivered frame.
 

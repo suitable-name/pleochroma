@@ -1,12 +1,13 @@
 //! Continuous spatial refinement of guillotine cut positions in shaped roughs.
 //!
-//! Mirrors plain-block refinement with 32 boundary samples, evaluating pieces at their
-//! absolute spatial coordinates and resolving LP bounds for clipped partial pieces.
+//! Mirrors plain-block refinement: each boundary is tried at 32 even samples, and a
+//! golden-section search then narrows in on the best of them. Pieces are evaluated at
+//! their absolute spatial coordinates, resolving LP bounds for clipped partial pieces.
 //! Every boundary also tries the kink positions of its neighbours (where a stone becomes
 //! bound by another axis or wide enough to be feasible): they are exact for interior
 //! pieces and harmless extra samples for clipped ones.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use glam::DVec3;
 
@@ -17,13 +18,13 @@ use super::{
     tree::layout_from_tree_shaped,
 };
 use crate::rough_plan::{
-    CandidateDesign, FitMesh, PASSES, PlanSettings, REL_TOL, RoughLayout,
+    CandidateDesign, FitMesh, PASSES, PlanSettings, REL_TOL, RoughLayout, Valuer,
     piece::{ASSIGNMENTS, Norm, min_width_floor, stone_value},
     refine::{KinkFrame, optimise_boundary_samples, own_pool},
     tree::{Bar, Leaf, Slab, Tree, orient_of_pose, to_canonical},
 };
 
-/// Even samples per boundary (half the plain planner's, to bound the LP count).
+/// Even samples per boundary, before the golden-section search of `optimise_boundary_samples`.
 const SAMPLES: usize = 32;
 /// Relative margin by which a refined layout must beat its input to replace it.
 const ACCEPT_REL: f64 = 1e-12;
@@ -50,9 +51,21 @@ struct LeafEval<'a> {
     /// The rough's mesh, which a leaf's stone must also stay inside.
     mesh: Option<FitMesh<'a>>,
     work: RefCell<EvalWork>,
+    /// Asked once per boundary and per re-picked piece; `true` ends the refinement.
+    should_stop: &'a dyn Fn() -> bool,
+    /// Set when `should_stop` has answered `true`; it stays set.
+    stopped: Cell<bool>,
 }
 
 impl LeafEval<'_> {
+    /// Whether the refinement is to end. Asks `should_stop` until it answers `true`.
+    fn is_stopped(&self) -> bool {
+        if !self.stopped.get() && (self.should_stop)() {
+            self.stopped.set(true);
+        }
+        self.stopped.get()
+    }
+
     /// The stone box of the piece at `origin` with `size`; its usable extents are
     /// computed from the size alone, as the layout builder's fitter does.
     fn stone_box(&self, origin: [f64; 3], size: [f64; 3]) -> StoneBox {
@@ -203,6 +216,9 @@ impl LeafEval<'_> {
             for bar in &mut slab.bars {
                 let mut l_off = self.origin[self.ord[2]];
                 for leaf in &mut bar.leaves {
+                    if self.is_stopped() {
+                        return;
+                    }
                     let origin = to_canonical(self.ord, [t_off, w_off, l_off]);
                     let size = to_canonical(self.ord, [slab.thickness, bar.width, leaf.len]);
                     (leaf.design, leaf.orient) =
@@ -218,6 +234,9 @@ impl LeafEval<'_> {
 
 /// Moves the boundary between two adjacent slabs starting at `t_off`.
 fn move_slab_boundary(ev: &LeafEval<'_>, t_off: f64, pair: &mut [Slab]) {
+    if ev.is_stopped() {
+        return;
+    }
     let total = pair[0].thickness + pair[1].thickness;
     let mut kinks = Vec::new();
     for (side, slab) in pair.iter().enumerate() {
@@ -245,10 +264,30 @@ fn move_slab_boundary(ev: &LeafEval<'_>, t_off: f64, pair: &mut [Slab]) {
     }
 }
 
-/// Moves the boundary between two adjacent bars of a slab of thickness `t` at
-/// `(t_off, w_off)`.
-fn move_bar_boundary(ev: &LeafEval<'_>, offsets: [f64; 2], t: f64, pair: &mut [Bar]) {
-    let [t_off, w_off] = offsets;
+/// Where a pair of adjacent bars sits: the slab's start `t_off` and thickness `t`, and the
+/// start `w_off` of the first bar along stage B.
+#[derive(Debug, Clone, Copy)]
+struct BarFrame {
+    t_off: f64,
+    w_off: f64,
+    t: f64,
+}
+
+/// Where a pair of adjacent pieces sits: the first piece's start corner in the stage frame
+/// and the cross sizes `t` (slab) and `w` (bar) of the bar that holds them.
+#[derive(Debug, Clone, Copy)]
+struct LeafFrame {
+    start: [f64; 3],
+    t: f64,
+    w: f64,
+}
+
+/// Moves the boundary between two adjacent bars of the slab described by `frame`.
+fn move_bar_boundary(ev: &LeafEval<'_>, frame: BarFrame, pair: &mut [Bar]) {
+    if ev.is_stopped() {
+        return;
+    }
+    let BarFrame { t_off, w_off, t } = frame;
     let total = pair[0].width + pair[1].width;
     let mut kinks = Vec::new();
     for (side, bar) in pair.iter().enumerate() {
@@ -272,10 +311,12 @@ fn move_bar_boundary(ev: &LeafEval<'_>, offsets: [f64; 2], t: f64, pair: &mut [B
     }
 }
 
-/// Moves the boundary between two adjacent pieces of a bar (`t` by `w`) whose
-/// first piece starts at `start`.
-fn move_leaf_boundary(ev: &LeafEval<'_>, start: [f64; 3], cross: [f64; 2], pair: &mut [Leaf]) {
-    let [t, w] = cross;
+/// Moves the boundary between two adjacent pieces of the bar described by `frame`.
+fn move_leaf_boundary(ev: &LeafEval<'_>, frame: LeafFrame, pair: &mut [Leaf]) {
+    if ev.is_stopped() {
+        return;
+    }
+    let LeafFrame { start, t, w } = frame;
     let total = pair[0].len + pair[1].len;
     let mut kinks = Vec::new();
     for (side, leaf) in pair.iter().enumerate() {
@@ -314,7 +355,8 @@ fn refine_slab(ev: &LeafEval<'_>, t_off: f64, slab: &mut Slab) {
     let w_start = ev.origin[ev.ord[1]];
     let mut w_off = w_start;
     for i in 0..slab.bars.len().saturating_sub(1) {
-        move_bar_boundary(ev, [t_off, w_off], t, &mut slab.bars[i..=i + 1]);
+        let frame = BarFrame { t_off, w_off, t };
+        move_bar_boundary(ev, frame, &mut slab.bars[i..=i + 1]);
         w_off += slab.bars[i].width + ev.kerf;
     }
 
@@ -323,8 +365,12 @@ fn refine_slab(ev: &LeafEval<'_>, t_off: f64, slab: &mut Slab) {
         let w = bar.width;
         let mut l_off = ev.origin[ev.ord[2]];
         for i in 0..bar.leaves.len().saturating_sub(1) {
-            let start = [t_off, w_off, l_off];
-            move_leaf_boundary(ev, start, [t, w], &mut bar.leaves[i..=i + 1]);
+            let frame = LeafFrame {
+                start: [t_off, w_off, l_off],
+                t,
+                w,
+            };
+            move_leaf_boundary(ev, frame, &mut bar.leaves[i..=i + 1]);
             l_off += bar.leaves[i].len + ev.kerf;
         }
         w_off += bar.width + ev.kerf;
@@ -349,22 +395,27 @@ fn refine_tree_pass(ev: &LeafEval<'_>, tree: &mut Tree) {
 /// Continuously refines the cut positions of a shaped layout.
 ///
 /// Keeps the tree structure, moves every boundary over 32 samples plus the
-/// neighbours' kink positions, and re-picks each piece's design and assignment
-/// from `pool` after every pass (pass a layout's own designs to restrict it to
-/// them). A move or a re-pick is taken only when strictly better, so a piece keeps
-/// its design unless another one is worth more in it.
+/// neighbours' kink positions (then a golden-section search), and re-picks each piece's
+/// design and assignment from `pool` after every pass (pass a layout's own designs to
+/// restrict it to them). A move or a re-pick is taken only when strictly better, so a
+/// piece keeps its design unless another one is worth more in it.
 ///
-/// Returns the refined layout if it beats `layout` in volume by more than a relative
+/// Returns the refined layout if it beats `layout` in value (the volume with each stone counted
+/// at the factor of its design's orientation rule, see `Valuer`) by more than a relative
 /// `1e-12`; otherwise returns `layout` untouched, as it also does when `pool` lacks one
 /// of the layout's designs. The refined layout is built like any other: a piece that
 /// ends up without a stone (moved below the minimum width, say) is merged into its
 /// neighbour, so its piece and stone counts can be lower than the input's.
+///
+/// `should_stop` is asked before every boundary and every re-picked piece. When it answers
+/// `true` the refinement ends at once and `layout` comes back unchanged.
 #[must_use]
-pub fn refine_shaped(
+pub fn refine_shaped_cancellable(
     ctx: &ShapedCtx,
     layout: &RoughLayout,
     pool: &[CandidateDesign],
     settings: &PlanSettings,
+    should_stop: &dyn Fn() -> bool,
 ) -> RoughLayout {
     let ev = LeafEval {
         ord: layout.cut_order.axes(),
@@ -379,6 +430,8 @@ pub fn refine_shaped(
             solver: PartialSolver::new(),
             violated: Vec::new(),
         }),
+        should_stop,
+        stopped: Cell::new(false),
     };
 
     let Some(mut tree) = tree_from_layout(layout, pool) else {
@@ -389,6 +442,9 @@ pub fn refine_shaped(
     for _ in 0..PASSES {
         refine_tree_pass(&ev, &mut tree);
         ev.repick_tree(&mut tree);
+        if ev.is_stopped() {
+            return layout.clone();
+        }
         let now = ev.tree_value(&tree);
         let gain = now - previous;
         previous = now;
@@ -398,15 +454,19 @@ pub fn refine_shaped(
     }
 
     let refined = layout_from_tree_shaped(ctx, layout.cut_order, &tree, pool, settings);
-    let margin = ACCEPT_REL * layout.total_volume_mm3.abs();
-    if refined.total_volume_mm3 > layout.total_volume_mm3 + margin {
+    // The planner's value of a layout, as the refinement itself maximised it: without rules
+    // it is the total volume, bit for bit.
+    let valuer = Valuer::of(pool);
+    let before = valuer.value(layout);
+    let margin = ACCEPT_REL * before.abs();
+    if valuer.value(&refined) > before + margin {
         refined
     } else {
         layout.clone()
     }
 }
 
-/// [`refine_shaped`] of `layout` over `pool`, within the design cap.
+/// [`refine_shaped_cancellable`] of `layout` over `pool`, within the design cap.
 ///
 /// The re-pick may give a piece a design the layout did not use. When that takes the
 /// layout past [`PlanSettings::max_designs`], the refinement is redone over the layout's own
@@ -415,19 +475,23 @@ pub fn refine_shaped(
 /// The stone cap needs no such care: the refinement keeps the tree and the compaction of the
 /// refined layout can only merge pieces, so the stone count never grows (a debug assertion
 /// checks it).
+///
+/// It ends at once, returning `layout` unchanged, when `should_stop` answers `true` (it is
+/// asked before every boundary and every re-picked piece).
 #[must_use]
-pub fn refine_shaped_capped(
+pub fn refine_shaped_capped_cancellable(
     ctx: &ShapedCtx,
     layout: &RoughLayout,
     pool: &[CandidateDesign],
     all: &[CandidateDesign],
     settings: &PlanSettings,
+    should_stop: &dyn Fn() -> bool,
 ) -> RoughLayout {
-    let refined = refine_shaped(ctx, layout, pool, settings);
-    let within = if refined.design_count() <= settings.max_designs_usize() {
+    let refined = refine_shaped_cancellable(ctx, layout, pool, settings, should_stop);
+    let within = if should_stop() || refined.design_count() <= settings.max_designs_usize() {
         refined
     } else {
-        refine_shaped(ctx, layout, &own_pool(all, layout), settings)
+        refine_shaped_cancellable(ctx, layout, &own_pool(all, layout), settings, should_stop)
     };
     debug_assert!(
         within.stone_count() <= layout.stone_count(),
@@ -489,7 +553,76 @@ mod tests {
                 solver: PartialSolver::new(),
                 violated: Vec::new(),
             }),
+            should_stop: &|| false,
+            stopped: Cell::new(false),
         }
+    }
+
+    #[test]
+    fn a_stopped_evaluator_moves_no_boundary() {
+        let mut ev = evaluator(&[box_design(1)], 0.5, 0.0);
+        ev.should_stop = &|| true;
+        let leaf = |len: f64| Leaf {
+            len,
+            design: 0,
+            orient: 0,
+        };
+        let mut pair = [leaf(4.0), leaf(6.0)];
+        let frame = LeafFrame {
+            start: [0.0; 3],
+            t: 4.0,
+            w: 4.0,
+        };
+        move_leaf_boundary(&ev, frame, &mut pair);
+        assert!(ev.is_stopped());
+        assert_eq!(pair[0].len.to_bits(), 4.0f64.to_bits());
+        assert_eq!(pair[1].len.to_bits(), 6.0f64.to_bits());
+    }
+
+    #[test]
+    fn a_boundary_moves_to_the_hand_derived_optimum() {
+        // A cube stone in a 4 x 4 cross section is as long as its piece up to 4 mm and
+        // no longer, so two pieces sharing 10 mm are worth `min(4, a)^3 + min(4, 10 - a)^3`:
+        // 2 and 8 mm give 8 + 64, and every split with both pieces at least 4 mm long gives
+        // the maximum, two full cubes. The even samples (spacing 10 / 32 mm) and the kink at
+        // 4 mm lie inside that plateau of 4..=6 mm.
+        let ev = evaluator(&[box_design(1)], 0.5, 0.0);
+        let leaf = |len: f64| Leaf {
+            len,
+            design: 0,
+            orient: 0,
+        };
+        let frame = LeafFrame {
+            start: [0.0; 3],
+            t: 4.0,
+            w: 4.0,
+        };
+        let mut pair = [leaf(2.0), leaf(8.0)];
+        move_leaf_boundary(&ev, frame, &mut pair);
+        let cube = ev.leaf_val_at([0.0; 3], [4.0; 3], 0, 0);
+        assert!(cube > 0.0, "a 4 mm cube holds a stone");
+        assert!(
+            pair[0].len >= 4.0 - 1e-9 && pair[1].len >= 4.0 - 1e-9,
+            "the boundary left the plateau: {} and {}",
+            pair[0].len,
+            pair[1].len
+        );
+        assert!(
+            (pair[0].len + pair[1].len - 10.0).abs() < 1e-12,
+            "the two lengths still add up to the 10 mm they share"
+        );
+        let value = ev.leaf_val_at([0.0; 3], [4.0, 4.0, pair[0].len], 0, 0)
+            + ev.leaf_val_at(
+                [0.0, 0.0, pair[0].len + ev.kerf],
+                [4.0, 4.0, pair[1].len],
+                0,
+                0,
+            );
+        assert!(
+            2.0f64.mul_add(-cube, value).abs() < 1e-9,
+            "value {value} is not two full cubes ({})",
+            2.0 * cube
+        );
     }
 
     #[test]
@@ -540,7 +673,12 @@ mod tests {
             orient: 0,
         };
         let mut pair = [leaf(0.1), leaf(0.2)];
-        move_leaf_boundary(&ev, [0.0; 3], [0.5, 0.5], &mut pair);
+        let frame = LeafFrame {
+            start: [0.0; 3],
+            t: 0.5,
+            w: 0.5,
+        };
+        move_leaf_boundary(&ev, frame, &mut pair);
         assert_eq!(pair[0].len.to_bits(), 0.1f64.to_bits());
         assert_eq!(pair[1].len.to_bits(), 0.2f64.to_bits());
     }

@@ -1,14 +1,20 @@
-//! The Live Render viewport's Solid view and crystal-axis marker with a Stone Pose.
+//! The Solid view and the crystal-axis marker of both tabs with a Stone Pose.
 //!
 //! The traced picture shows the stone turned by the pose `R` in front of a fixed camera. The Solid
 //! raster has no tray and always draws the stone as designed, so it shows the same picture by
 //! drawing the unrotated stone with the camera turned by `R^-1` about the stone's origin: the
 //! eye, the right axis and the up axis of the camera all turn, and the view of the stone is the
 //! same. Any orientation that looks at the origin is a yaw, a pitch and a roll, so no new camera
-//! type is needed; the pan is in picture axes and carries over unchanged. Only the Live Render
-//! tab uses this; the Edit tab's Solid camera never receives it.
+//! type is needed; the pan is in picture axes and carries over unchanged.
+//!
+//! The render context holds the WORLD camera ([`world_camera`]), which every orbit, roll, pan,
+//! zoom, Fit and view preset changes and the settings store. The turned camera
+//! ([`solid_camera`]) is derived from it for drawing only: every Solid redraw and replan of both
+//! tabs asks for it, and nothing writes it back. Whatever maps between the screen and the drawn
+//! stone (picking, handles, slice lines) reads the camera of the drawn frame
+//! (`FrameGeometry::camera`), which is this one.
 
-use crate::gui::solid_preview::preview_state::CameraPose;
+use crate::{bridge::render_thread::RenderContext, gui::solid_preview::preview_state::CameraPose};
 use pleochroma::{
     optics::raytracer::{Camera, DEFAULT_FOV_DEG},
     render_setup::StonePose,
@@ -17,6 +23,32 @@ use pleochroma::{
 /// Below this horizontal length of the unit eye direction the eye is at a pole of the orbit and
 /// its yaw is arbitrary; the camera's own yaw is kept there and the roll takes up the rest.
 const POLE_HORIZONTAL: f32 = 1e-4;
+
+/// The world camera of `ctx`: its orbit, roll, distance and pan, as the drags change them.
+///
+/// Orbit, roll, pan, zoom, Fit, the view presets and the settings read and write this one; the
+/// Solid raster draws with [`solid_camera`] instead.
+#[must_use]
+pub const fn world_camera(ctx: &RenderContext) -> CameraPose {
+    CameraPose {
+        yaw: ctx.yaw,
+        pitch: ctx.pitch,
+        roll: ctx.camera_roll,
+        distance: ctx.distance,
+        pan: ctx.camera_pan,
+    }
+}
+
+/// The camera the Solid raster draws with: [`world_camera`] of `ctx` turned by the inverse of its
+/// clamped Stone Pose ([`inverse_pose_camera`]), the world camera untouched for the identity.
+///
+/// The one camera of every Solid redraw and replan on the Design picture, so the
+/// Solid layer lies on the traced picture of a posed stone. Derived for drawing only: it is never
+/// written back into the context or the settings.
+#[must_use]
+pub fn solid_camera(ctx: &RenderContext) -> CameraPose {
+    inverse_pose_camera(ctx.effective_stone_pose(), world_camera(ctx))
+}
 
 /// The camera that draws the stone as designed the way `camera` sees it posed by `pose`: the
 /// eye, the right axis and the up axis of `camera` (orbit, roll and distance) turned by the
@@ -121,6 +153,69 @@ mod tests {
     fn view_of(camera: &Camera, point: Vec3) -> Vec3 {
         let d = point - camera.origin;
         Vec3::new(d.dot(camera.right), d.dot(camera.up), d.dot(camera.forward))
+    }
+
+    fn context_of(camera: CameraPose, stone_pose: StonePose) -> RenderContext {
+        RenderContext {
+            yaw: camera.yaw,
+            pitch: camera.pitch,
+            camera_roll: camera.roll,
+            distance: camera.distance,
+            camera_pan: camera.pan,
+            stone_pose,
+            ..RenderContext::default()
+        }
+    }
+
+    /// The Solid camera of a posed stone, whatever the picture shows (the context knows no
+    /// view), is the world camera turned by the inverse pose; the world camera itself is
+    /// what the context holds and stays as it was.
+    #[test]
+    fn the_solid_camera_of_a_posed_stone_is_the_world_camera_turned_by_the_inverse_pose() {
+        for pose in POSES {
+            for camera in cameras() {
+                let ctx = context_of(camera, pose);
+                assert_eq!(
+                    world_camera(&ctx),
+                    camera,
+                    "the world camera is the context's"
+                );
+                assert_eq!(
+                    solid_camera(&ctx),
+                    inverse_pose_camera(pose, camera),
+                    "pose {pose:?} camera {camera:?}"
+                );
+                assert_ne!(
+                    solid_camera(&ctx),
+                    camera,
+                    "a posed stone is drawn with a turned camera"
+                );
+                assert_eq!(
+                    world_camera(&ctx),
+                    camera,
+                    "deriving the Solid camera writes nothing back"
+                );
+            }
+        }
+    }
+
+    /// An unposed stone is drawn with the world camera untouched, bit for bit; a pose beyond its
+    /// ranges is clamped first, as the traced picture clamps it.
+    #[test]
+    fn the_solid_camera_of_an_unposed_stone_is_the_world_camera() {
+        for camera in cameras() {
+            let ctx = context_of(camera, StonePose::IDENTITY);
+            assert_eq!(solid_camera(&ctx), camera);
+        }
+        let camera = cameras()[1];
+        let beyond = StonePose {
+            tilt_deg: 400.0,
+            ..POSES[1]
+        };
+        assert_eq!(
+            solid_camera(&context_of(camera, beyond)),
+            inverse_pose_camera(beyond.clamped(), camera)
+        );
     }
 
     #[test]

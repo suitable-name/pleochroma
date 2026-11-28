@@ -76,7 +76,7 @@ export global EditorModel {
     in-out property <int> filter_focus_seen: 0;
 
     // --- Showing the right area for an action ---------------------------------------------
-    // On a short narrow window the Edit view shows ONE pane at a time (`Tab3dContent.one_pane`):
+    // On a short narrow window the Design place shows ONE pane at a time (`Tab3dContent.one_pane`):
     // 0 the 3D view, 1 the tier editor. An action whose result or controls are in the other
     // pane asks for it here. `Tab3dContent` owns the pane and reads the request in `init` and
     // in a `changed` handler (it may be mounted only after the request), compares `pane_pulse`
@@ -141,7 +141,7 @@ export global EditorModel {
             root.tier_table_collapsed = false;
         }
     }
-    // Puts the cursor into the tier filter box (Ctrl+F on the Edit view, "Filter Tiers"): the
+    // Puts the cursor into the tier filter box (Ctrl+Shift+F, "Filter Tiers"): the
     // tier table unfolded, the tier editor pane, then the focus pulse.
     public function focus_tier_filter() {
         root.tier_table_collapsed = false;
@@ -149,7 +149,7 @@ export global EditorModel {
         root.filter_focus_pulse += 1;
     }
 
-    // Path the startup prompt offers to open, or "" for no offer. The Edit tab
+    // Path the startup prompt offers to open, or "" for no offer. The editor
     // still starts blank either way; this only offers to avoid surprising silent
     // reopening of yesterday's work, which would hide a crash-recovery file.
     in-out property <string> startup_restore_path: "";
@@ -672,6 +672,15 @@ export global EditorModel {
     // `manufacturability_warnings` (same length, same order) to link warnings to
     // tiers in the table.
     in property <[int]> manufacturability_warning_tiers: [];
+    // Every manufacturability finding of the last pass. The list above holds the same findings
+    // (the ones about concave tiers on their table row, the ones about the whole design at -1),
+    // so this equals its length. 0 until a pass lands; the status strip shows the larger of the
+    // two.
+    in property <int> manufacturability_warning_count: 0;
+    // How many of those findings are problem facets (a facet that vanishes or comes out very
+    // small): the number of the Baseline strip's "Problem Facets" figure. 0 before a solve, which
+    // the status strip leaves out.
+    in property <int> manufacturability_facet_count: 0;
 
     // Solver's state as a real tri-state: one of "solving" | "stale" | "solved"
     // | "failed" (plain string, not enum). Lets the UI show persistent status and
@@ -802,11 +811,11 @@ export global EditorModel {
     changed tier_table_collapsed => { layout_changed(); }
     changed remap_collapsed => { layout_changed(); }
 
-    // True while a text field in the Edit tab has keyboard focus. Every such `LineEdit` sets it
+    // True while a text field in the Design place has keyboard focus. Every such `LineEdit` sets it
     // from `changed has-focus`. `app.slint`'s global shortcuts read it so that Ctrl+Z and Ctrl+Y
     // do not undo a design edit while a value is being typed. A last-write-wins flag: a focus
     // move between two fields can leave it false for one frame. A field unmounted while it has
-    // focus never reports the change, so the parameters dock clears the flag when it folds or
+    // focus never reports the change, so the Design panel clears the flag when it folds or
     // switches tab.
     in-out property <bool> text_focus: false;
 

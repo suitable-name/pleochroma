@@ -1,8 +1,6 @@
 //! The exact single-stone fit in a non-convex rough: the C-shaped mesh of
 //! [`C_SHAPE_OBJ`] against its convex hull.
 
-use glam::DVec3;
-
 use super::{SingleFit, fit_single_stones, fit_single_stones_with};
 use crate::rough_plan::{
     DesignHull, RoughLayout, RoughModel,
@@ -61,7 +59,7 @@ fn single_fit_avoids_notch() {
     let (fit, layout) = best_fit(true, &hull);
     assert!(
         !stone_enters_notch(&layout, &layout.stones[0], hulls),
-        "the guarded stone reaches into the notch: centre {:?}, scale {}",
+        "the guarded stone reaches into the notch: center {:?}, scale {}",
         fit.pose.center_mm,
         fit.pose.mm_per_unit
     );
@@ -72,11 +70,17 @@ fn single_fit_avoids_notch() {
         "only {} mm^3 fit",
         fit.volume_mm3
     );
-    // And the stone lies in the cube, clear of the outer faces.
-    let centre = DVec3::from(fit.pose.center_mm);
-    let reach = 0.5 * fit.pose.mm_per_unit * 3.0_f64.sqrt();
-    assert!(centre.min_element() > 0.2 - 1e-6 && centre.max_element() < 19.8 + 1e-6);
-    assert!(reach > 0.0);
+    // And the stone lies in the cube, clear of the outer faces: its reach along each axis (a cube
+    // of edge `scale`, turned by the pose's axes) stays inside.
+    for axis in 0..3 {
+        let reach =
+            0.5 * fit.pose.mm_per_unit * fit.pose.axes.iter().map(|a| a[axis].abs()).sum::<f64>();
+        let centre = fit.pose.center_mm[axis];
+        assert!(
+            centre - reach > 0.2 - 1e-6 && centre + reach < 19.8 + 1e-6,
+            "axis {axis}: centre {centre}, reach {reach}"
+        );
+    }
 }
 
 #[test]
@@ -105,7 +109,7 @@ fn single_fit_beside_a_noisy_scanned_notch() {
     let (fit, layout) = best_fit_in(&model, true, &hull);
     assert!(
         !stone_enters_notch(&layout, &layout.stones[0], hulls),
-        "the stone reaches into the notch: centre {:?}",
+        "the stone reaches into the notch: center {:?}",
         fit.pose.center_mm
     );
     // The left block, less the noise and the clearance, still holds a good cube.

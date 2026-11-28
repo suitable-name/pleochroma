@@ -23,6 +23,7 @@ fn worker_info(worker_id: u32, label: Option<&str>) -> WorkerInfo {
         peer: None,
         label: label.map(str::to_string),
         payload_encoding: PayloadEncoding::Raw,
+        source_differs: false,
     }
 }
 
@@ -167,6 +168,7 @@ fn idle_registry(workers: &[(Backend, &str)]) -> (Arc<Registry>, Vec<TcpStream>)
             peer: None,
             label: Some((*label).to_string()),
             payload_encoding: PayloadEncoding::Raw,
+            source_differs: false,
         };
         registry.insert(info, Box::new(near), None);
     }

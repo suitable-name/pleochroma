@@ -5,7 +5,7 @@
 
 use glam::DVec3;
 
-use super::{BvhNode, LEAF_SIZE};
+use super::{BvhNode, LEAF_SIZE, STACK};
 
 /// A mesh element count or index as the `u32` the mesh stores. A mesh with more than
 /// `u32::MAX` triangles or vertices cannot be represented at all, so overflow is a bug.
@@ -76,41 +76,140 @@ pub(super) fn build_bvh(verts: &[DVec3], tris: &[[u32; 3]]) -> (Vec<BvhNode>, Ve
     (nodes, order)
 }
 
+/// Visits the triangles of every leaf under a node `enter` accepts; `visit` returns `false` to
+/// stop. This is the one traversal of a BVH, for the BVH of a mesh and for one not yet part of
+/// a mesh (the self-intersection check and the shell orientation).
+pub(super) fn walk(
+    bvh: &[BvhNode],
+    order: &[u32],
+    mut enter: impl FnMut(&BvhNode) -> bool,
+    mut visit: impl FnMut(u32) -> bool,
+) {
+    walk_with(
+        bvh,
+        order,
+        (),
+        |node, ()| enter(node).then_some(()),
+        |t, ()| visit(t),
+    );
+}
+
+/// [`walk`] with a state that goes down the tree: `enter` gets a node and the state of its
+/// parent (`root` for the root) and returns the node's own, or `None` to skip the node; `visit`
+/// gets the state of the leaf it is in. The left child is visited first.
+pub(super) fn walk_with<S: Copy>(
+    bvh: &[BvhNode],
+    order: &[u32],
+    root: S,
+    mut enter: impl FnMut(&BvhNode, S) -> Option<S>,
+    mut visit: impl FnMut(u32, S) -> bool,
+) {
+    let mut stack = [(0_u32, root); STACK];
+    let mut top = 1;
+    while top > 0 {
+        top -= 1;
+        let (index, parent) = stack[top];
+        let node = &bvh[index as usize];
+        let Some(state) = enter(node, parent) else {
+            continue;
+        };
+        if node.count > 0 {
+            for &t in &order[node.first as usize..(node.first + node.count) as usize] {
+                if !visit(t, state) {
+                    return;
+                }
+            }
+        } else {
+            // A full stack would drop both children: a missed triangle, which reads as `Clear`
+            // instead of `Crossing`. The median split keeps the depth far below it.
+            debug_assert!(
+                top + 2 <= STACK,
+                "the BVH is deeper than the traversal stack"
+            );
+            if top + 2 <= STACK {
+                // The left child is popped first.
+                stack[top] = (node.first + 1, state);
+                stack[top + 1] = (node.first, state);
+                top += 2;
+            }
+        }
+    }
+}
+
+/// The `t` at which the line `origin + t dir` enters and leaves the box (the largest entry
+/// and the smallest exit over the three slabs); `inv` is `1 / dir`. The line misses the box
+/// when the exit is before the entry.
+///
+/// A direction with a zero component gives an infinite `inv` there: the slab then holds the
+/// whole line when the origin lies in it (on its boundary plane too) and none of it otherwise.
+/// A plain product would be `0 * inf = NaN` for an origin on the plane.
+pub(super) fn ray_box_interval(origin: DVec3, inv: DVec3, min: DVec3, max: DVec3) -> (f64, f64) {
+    if inv.is_finite() {
+        let t1 = (min - origin) * inv;
+        let t2 = (max - origin) * inv;
+        return (t1.min(t2).max_element(), t1.max(t2).min_element());
+    }
+    let (mut enter, mut exit) = (f64::NEG_INFINITY, f64::INFINITY);
+    for axis in 0..3 {
+        let (near, far) = if inv[axis].is_infinite() {
+            if origin[axis] >= min[axis] && origin[axis] <= max[axis] {
+                (f64::NEG_INFINITY, f64::INFINITY)
+            } else {
+                (f64::INFINITY, f64::NEG_INFINITY)
+            }
+        } else {
+            let a = (min[axis] - origin[axis]) * inv[axis];
+            let b = (max[axis] - origin[axis]) * inv[axis];
+            (a.min(b), a.max(b))
+        };
+        enter = enter.max(near);
+        exit = exit.min(far);
+    }
+    (enter, exit)
+}
+
 /// Whether the ray `origin + t dir`, `t >= 0`, meets the box; `inv` is `1 / dir`.
 pub(super) fn ray_meets_box(origin: DVec3, inv: DVec3, min: DVec3, max: DVec3) -> bool {
-    let t1 = (min - origin) * inv;
-    let t2 = (max - origin) * inv;
-    let t_enter = t1.min(t2).max_element();
-    let t_exit = t1.max(t2).min_element();
+    let (t_enter, t_exit) = ray_box_interval(origin, inv, min, max);
     t_exit >= t_enter.max(0.0)
 }
 
-/// Whether the ray `origin + t dir`, `t > 0`, meets the triangle (Moller-Trumbore, both
-/// sides). A hit exactly on an edge may count for both triangles of it; the callers vote
-/// over three rays instead of trusting one.
+/// The `t` at which the line `origin + t dir` meets the triangle (Moller-Trumbore, both
+/// sides), or `None` when it misses. `t` may be negative; the caller filters.
 #[expect(
     clippy::many_single_char_names,
     reason = "Moller-Trumbore's own variable names"
 )]
-pub(super) fn ray_meets_triangle(origin: DVec3, dir: DVec3, [a, b, c]: [DVec3; 3]) -> bool {
+pub(super) fn ray_triangle_distance(
+    origin: DVec3,
+    dir: DVec3,
+    [a, b, c]: [DVec3; 3],
+) -> Option<f64> {
     let (e1, e2) = (b - a, c - a);
     let p = dir.cross(e2);
     let det = e1.dot(p);
     if det.abs() <= 1e-18 * e1.length() * e2.length() * dir.length() {
-        return false;
+        return None;
     }
     let inv = 1.0 / det;
     let s = origin - a;
     let u = s.dot(p) * inv;
     if !(0.0..=1.0).contains(&u) {
-        return false;
+        return None;
     }
     let q = s.cross(e1);
     let v = dir.dot(q) * inv;
     if v < 0.0 || u + v > 1.0 {
-        return false;
+        return None;
     }
-    e2.dot(q) * inv > 0.0
+    Some(e2.dot(q) * inv)
+}
+
+/// Whether the ray `origin + t dir`, `t > 0`, meets the triangle (both sides). A hit exactly
+/// on an edge may count for both triangles of it; the callers vote over three rays instead of
+/// trusting one.
+pub(super) fn ray_meets_triangle(origin: DVec3, dir: DVec3, tri: [DVec3; 3]) -> bool {
+    ray_triangle_distance(origin, dir, tri).is_some_and(|t| t > 0.0)
 }
 
 /// Whether the triangle meets the closed box with the given centre and half extents

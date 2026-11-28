@@ -43,7 +43,7 @@ fn compute_channel_transmission(
     let r_s_k = fma(n2k, -cos_t_k, n1k * cos_i) / fma(n2k, cos_t_k, n1k * cos_i);
     let r_p_k = fma(n1k, -cos_t_k, n2k * cos_i) / fma(n1k, cos_t_k, n2k * cos_i);
     let r_unpol_k = clamp(0.5 * fma(r_p_k, r_p_k, r_s_k * r_s_k), 1e-4, 1.0 - 1e-4);
-    var result: ChannelTransmissionW;
+    var result = ChannelTransmissionW();
     result.transmitted = transmitted;
     result.r_unpol_k = r_unpol_k;
     return result;
@@ -71,7 +71,7 @@ fn compute_uniaxial_exit_transmission(
     let transmitted = vec4<f32>(
         incident_i * i_unit, incident_i * q_unit, incident_i * u_unit, incident_i * v_unit,
     ) * (1.0 / (1.0 - r_branch));
-    var result: UniaxialExitTransmissionW;
+    var result = UniaxialExitTransmissionW();
     result.transmitted = transmitted;
     result.i_unit = i_unit;
     return result;
@@ -110,8 +110,6 @@ fn narrow_compat(
             var matches_ab: bool = true;
             if (a == 0u) {
                 matches_ab = ((hero_match >> b) & 1u) != 0u;
-            } else if (b == 0u) {
-                matches_ab = ((hero_match >> a) & 1u) != 0u;
             } else if (((dirs_valid >> a) & (dirs_valid >> b) & 1u) != 0u) {
                 matches_ab = directions_match(dirs[a], dirs[b]);
             } else {

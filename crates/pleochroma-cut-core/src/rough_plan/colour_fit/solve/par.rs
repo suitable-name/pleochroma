@@ -9,6 +9,8 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
+use super::FitError;
+
 /// The number of threads to use: `requested`, or the available parallelism when 0, never more
 /// than `tasks`, never less than 1.
 pub(super) fn thread_count(requested: usize, tasks: usize) -> usize {
@@ -41,6 +43,24 @@ pub(super) fn par_map<T: Send>(
     work: &(dyn Fn(usize) -> T + Sync),
 ) -> Vec<Option<T>> {
     par_map_progress(count, threads, cancel, work, &mut |_| {})
+}
+
+/// The values of the results of [`par_map`] of fallible tasks, in task order.
+///
+/// # Errors
+///
+/// [`FitError::Cancelled`] when a task was not started because the flag was raised, else the error
+/// of the first task (in task order) that failed.
+pub(super) fn collect_ok<T>(results: Vec<Option<Result<T, FitError>>>) -> Result<Vec<T>, FitError> {
+    let mut out = Vec::with_capacity(results.len());
+    for result in results {
+        match result {
+            None => return Err(FitError::Cancelled),
+            Some(Err(error)) => return Err(error),
+            Some(Ok(value)) => out.push(value),
+        }
+    }
+    Ok(out)
 }
 
 /// [`par_map`] with a progress hook: `report(finished)` is called on the CALLING thread after

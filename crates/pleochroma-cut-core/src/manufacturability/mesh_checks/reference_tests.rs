@@ -9,12 +9,13 @@ use super::*;
 use crate::{
     design::{
         Design,
-        concave_frame::{dop_frame, support_vertex},
+        concave_frame::{dop_frame, support_vertex_in},
     },
     manufacturability::DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2,
 };
+use core::fmt::Write as _;
 use glam::Vec3;
-use pleochroma::geometry::tool::ToolSweep;
+use pleochroma::geometry::{stone_metrics::measure_solid_with_vertices, tool::ToolSweep};
 
 /// A sphere that certainly contains `tool` with its sweep: centre, and the sum of its
 /// largest radius, half-length and half-stroke.
@@ -26,6 +27,29 @@ fn reference_bounding_sphere(tool: &ToolPrimitive) -> (DVec3, f64) {
     );
     let radius = tool.origin[3].max(tool.profile[0]).max(tool.profile[1]);
     (centre, f64::from(radius + tool.axis[3] + tool.profile[2]))
+}
+
+/// The smallest and the largest corner of the box around `vertices`.
+fn reference_extents(vertices: &[DVec3]) -> (DVec3, DVec3) {
+    let lo = vertices
+        .iter()
+        .fold(DVec3::splat(f64::INFINITY), |a, &v| a.min(v));
+    let hi = vertices
+        .iter()
+        .fold(DVec3::splat(f64::NEG_INFINITY), |a, &v| a.max(v));
+    (lo, hi)
+}
+
+/// The mesh of the stone `planes` cut by every one of `polytopes`, when it closes.
+fn reference_clipped(planes: &[(DVec3, f64)], polytopes: &[&[(DVec3, f64)]]) -> Option<SolidMesh> {
+    let mut all = planes.to_vec();
+    for polytope in polytopes {
+        all.extend_from_slice(polytope);
+    }
+    match build_solid_mesh(&all) {
+        SolidStatus::Closed(mesh) => Some(mesh),
+        _ => None,
+    }
 }
 
 /// The reference: full plane lists, a bounding-sphere pair pre-test, and no `ToolEnclosed`.
@@ -46,21 +70,17 @@ fn reference_warnings(
     let area_threshold = min_facet_area_fraction_of_w2 * metrics.width_axis * metrics.width_axis;
     let min_removed = REMOVED_VOLUME_FRACTION * metrics.volume;
     let eps = VERTEX_EPS * (1.0 + metrics.width_axis);
-    let lo = vertices
-        .iter()
-        .fold(DVec3::splat(f64::INFINITY), |a, &v| a.min(v));
-    let hi = vertices
-        .iter()
-        .fold(DVec3::splat(f64::NEG_INFINITY), |a, &v| a.max(v));
-    let clipped = |polytopes: &[&[(DVec3, f64)]]| {
-        let mut all = planes.to_vec();
-        for polytope in polytopes {
-            all.extend_from_slice(polytope);
-        }
-        match build_solid_mesh(&all) {
-            SolidStatus::Closed(mesh) => Some(mesh),
-            _ => None,
-        }
+    let (lo, hi) = reference_extents(&vertices);
+    let clipped = |polytopes: &[&[(DVec3, f64)]]| reference_clipped(planes, polytopes);
+
+    let shrunk = match build_solid_mesh_geom(planes, tools) {
+        SolidStatus::Closed(carved) => Some(shrunk_extremes(
+            lo,
+            hi,
+            &carved,
+            EXTENT_FRACTION * (hi - lo).max_element(),
+        )),
+        _ => None,
     };
 
     let polytopes: Vec<Vec<(DVec3, f64)>> = tools
@@ -109,8 +129,11 @@ fn reference_warnings(
                     vertex,
                 });
             }
-            removes_hull_vertex |= (0..3)
-                .any(|axis| (v[axis] - lo[axis]).abs() <= eps || (v[axis] - hi[axis]).abs() <= eps);
+            removes_hull_vertex |= (0..3).any(|axis| {
+                let (low_side, high_side) = shrunk.map_or((true, true), |s| s[axis].into());
+                (low_side && (v[axis] - lo[axis]).abs() <= eps)
+                    || (high_side && (v[axis] - hi[axis]).abs() <= eps)
+            });
         }
         if removes_hull_vertex {
             warnings.push(ManufacturabilityWarning::ToolRemovesHullVertex { tier, placement });
@@ -392,18 +415,22 @@ fn displacement_to(design: &Design, solved: &[SolvedTier], tier: usize, target: 
     let (metrics, vertices) = measure_solid_with_vertices(&design.planes_from_solved(solved))
         .expect("the fixture closes");
     let concave = &design.concave_tiers[tier];
-    let (u, v, n) = dop_frame(
+    let frame = dop_frame(
         concave.angle_deg,
         concave.indices[0],
         design.meta.gear_reference_angle,
         design.meta.gear_teeth,
     );
-    let contact = support_vertex(&vertices, n, metrics.width_axis).expect("the stone has corners");
+    let (u, v, n) = frame;
+    let contact = support_vertex_in(design.concave_frame, &vertices, frame, metrics.width_axis)
+        .expect("the stone has corners");
     let offset = (target - contact) / metrics.width_axis;
     [offset.dot(u), offset.dot(v), -offset.dot(n)]
 }
 
 /// An enclosed dimple is reported against its tier, once per placement, through the design API.
+/// A dimple another tool reaches is not enclosed: it opens into that tool, and the check
+/// reports the overlap instead. On the fixture one Groove tool reaches one of the four dimples.
 ///
 /// The position is computed, not scanned. A dop-frame tool starts at the stone's contact point
 /// for its facet normal and moves along `-n`. On the fixture that contact point is a
@@ -438,6 +465,8 @@ fn an_enclosed_concave_tier_is_reported_by_the_design_check() {
         .filter(|&(_, &(tier, _))| tier == 1)
         .collect();
     assert_eq!(dimples.len(), 4, "one ball per dimple placement");
+    let all_warnings = check_concave_tools(&design, &solved, DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2);
+    println!("{}", warnings_report(&all_warnings, &tools, &placements));
     for (tool, &(_, placement)) in dimples {
         let centre = DVec3::new(
             f64::from(tool.origin[0]),
@@ -449,6 +478,10 @@ fn an_enclosed_concave_tier_is_reported_by_the_design_check() {
             .iter()
             .map(|&(normal, offset)| (offset - normal.dot(centre)) / normal.length())
             .fold(f64::INFINITY, f64::min);
+        println!(
+            "dimple placement {placement}: centre {centre:.9?} radius {radius:.9} clearance {clearance:.9}\n{}",
+            enclosed_probe(&planes, tool)
+        );
         assert!(
             clearance > 2.0 * radius,
             "placement {placement}: the ball (radius {radius}) at {centre:?} is only {clearance} \
@@ -456,18 +489,118 @@ fn an_enclosed_concave_tier_is_reported_by_the_design_check() {
         );
     }
 
-    let enclosed: Vec<_> =
-        check_concave_tools(&design, &solved, DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2)
-            .into_iter()
-            .filter(|w| matches!(w, ManufacturabilityWarning::ToolEnclosed { .. }))
-            .collect();
+    let enclosed: Vec<_> = all_warnings
+        .iter()
+        .filter(|w| matches!(w, ManufacturabilityWarning::ToolEnclosed { .. }))
+        .cloned()
+        .collect();
+    // Whether another tool reaches the dimple at `placement`: an overlap names its tool.
+    let opened = |placement: usize| {
+        let tool = placements
+            .iter()
+            .position(|&entry| entry == (1, placement))
+            .expect("the dimple tier has this placement");
+        all_warnings.iter().any(|warning| {
+            matches!(
+                warning,
+                ManufacturabilityWarning::ToolsOverlap { a, b } if *a == tool || *b == tool
+            )
+        })
+    };
     let expected: Vec<_> = (0..4)
+        .filter(|&placement| !opened(placement))
         .map(|placement| ManufacturabilityWarning::ToolEnclosed { tier: 1, placement })
         .collect();
+    assert!(
+        !expected.is_empty(),
+        "the fixture leaves no dimple that no other tool reaches"
+    );
     assert_eq!(
         enclosed, expected,
-        "one per dimple placement, none for the grooves"
+        "one per dimple placement no other tool reaches, none for the grooves"
     );
+}
+
+/// Every warning of the design check, one per line with `{:?}`, and the tool index each
+/// `(tier, placement)` has, so a `ToolsOverlap { a, b }` can be read against the placements.
+fn warnings_report(
+    warnings: &[ManufacturabilityWarning],
+    tools: &[ToolPrimitive],
+    placements: &[(usize, usize)],
+) -> String {
+    let mut text = format!("{} warning(s) from check_concave_tools:\n", warnings.len());
+    for warning in warnings {
+        let _ = writeln!(text, "  {warning:?}");
+    }
+    for (k, (tool, &(tier, placement))) in tools.iter().zip(placements).enumerate() {
+        let _ = writeln!(
+            text,
+            "  tool {k} is tier {tier} placement {placement}, kind {} origin {:.9?}",
+            tool.kind, tool.origin
+        );
+    }
+    let missing = placements
+        .iter()
+        .position(|&placement| placement == (1, 3))
+        .map(|k| {
+            let missed = warnings.contains(&ManufacturabilityWarning::ToolMissesStone {
+                tier: 1,
+                placement: 3,
+            });
+            let named_by_overlap = warnings.iter().any(|w| {
+                matches!(w, ManufacturabilityWarning::ToolsOverlap { a, b } if *a == k || *b == k)
+            });
+            format!("placement 3 is tool {k}: reported as missing {missed}, named by an overlap {named_by_overlap}")
+        });
+    let _ = writeln!(text, "  {missing:?}");
+    text
+}
+
+/// What `concave_tool_warnings_with_flat` measures for `tool` on the stone `planes`: whether
+/// its box lies outside the stone, the clipped mesh's volume against the floor, and the area
+/// of every flat facet the tool touches against the contact floor.
+fn enclosed_probe(planes: &[(DVec3, f64)], tool: &ToolPrimitive) -> String {
+    let Some((metrics, vertices)) = measure_solid_with_vertices(planes) else {
+        return "    the flat stone does not measure\n".to_owned();
+    };
+    let eps = VERTEX_EPS * (1.0 + metrics.width_axis);
+    let min_removed = REMOVED_VOLUME_FRACTION * metrics.volume;
+    let contact_floor = CONTACT_AREA_FRACTION * metrics.width_axis * metrics.width_axis;
+    let stone = stone_around(planes, &vertices, eps);
+    let polytope = tessellate_tool(tool, TOOL_SEGMENTS);
+    let bounds = tool_bounds(tool, TOOL_SEGMENTS);
+    let outside = bounds
+        .as_ref()
+        .map(|b| outside_stone(&Bound::Obb(b), planes, eps));
+    let mut text = format!(
+        "    polytope planes {}, bounds {}, outside the stone {outside:?}\n",
+        polytope.len(),
+        bounds.is_some()
+    );
+    let clipped = bounds
+        .as_ref()
+        .and_then(|b| stone.clipped(&[(polytope.as_slice(), b)]));
+    let Some((mesh, kept)) = clipped else {
+        text.push_str("    the clipped mesh does not close\n");
+        return text;
+    };
+    let _ = writeln!(
+        text,
+        "    removed volume {:.12e} (floor {min_removed:.12e}), contact floor {contact_floor:.12e}, \
+         flat planes kept {}",
+        mesh_volume(&mesh),
+        kept.len()
+    );
+    for (id, area) in facet_areas(&mesh) {
+        if id < kept.len() {
+            let _ = writeln!(
+                text,
+                "    flat facet {id} (stone plane {}): area {area:.12e}",
+                kept[id]
+            );
+        }
+    }
+    text
 }
 
 /// A hash collision must not hand one stone another's warnings: a cache hit needs every

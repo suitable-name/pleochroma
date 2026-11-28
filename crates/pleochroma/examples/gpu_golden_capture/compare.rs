@@ -4,14 +4,20 @@
 //! 1. **EXACT:** bitwise equal.
 //! 2. **TOL:** otherwise, per pixel and channel, `|a-b| <= 1e-5 * max(|a|, |b|) + 1e-6 * spp`,
 //!    allowing at most `max(2, (0.001 * total_pixels) as usize)` pixels to fail.
-//! 3. **STAT:** otherwise, run the Tier-3 z-test helpers from `pleochroma::renderer::gpu::z_stats`
-//!    (`SIGMA_THRESHOLD = 3.0`, `MAX_CLUSTER_PIXELS = 6`).
+//! 3. **REVIEW:** otherwise, screen the difference with the Tier-3 z-test helpers from
+//!    `pleochroma::renderer::gpu::z_stats` (`SIGMA_THRESHOLD = 3.0`, `MAX_CLUSTER_PIXELS = 6`) on
+//!    X, Y and Z: the per-pixel rule on the largest `|z|` of the three, and the aggregate bound of
+//!    each component's mean z. A capture stores only per-pixel sums, so the z's standard error is
+//!    estimated from the 3x3 neighbourhood of buffer `a`, which holds image structure as well as
+//!    sampling noise: this is a screen that asks for a human decision, not a statistical test, and
+//!    a scene that passes it is never reported as passing.
 
 use std::{fmt::Write as _, path::Path};
 
 use glam::Vec3;
 use pleochroma::renderer::gpu::z_stats::{
-    NULL_OVER_3_SIGMA_RATE, SIGMA_THRESHOLD, connected_components, passes_z_criteria,
+    NULL_OVER_3_SIGMA_RATE, SIGMA_THRESHOLD, connected_components, mean_z_within_bound,
+    passes_z_criteria,
 };
 
 /// Comparison verdict for a scene.
@@ -21,9 +27,10 @@ pub enum Verdict {
     Exact,
     /// Within tolerance formula allowing at most max(2, 0.1% pixels) branch flips.
     Tol,
-    /// Passed statistical z-test (Tier 3), no clusters larger than `MAX_CLUSTER_PIXELS`.
-    StatPass,
-    /// Failed statistical test (clustering or excessive outliers).
+    /// Beyond the tolerance, but the z screen on X, Y and Z finds nothing structured: the owner
+    /// decides.
+    Review,
+    /// Failed the screen (clustering, excessive outliers or an aggregate shift in a component).
     Fail,
 }
 
@@ -34,7 +41,7 @@ impl Verdict {
         match self {
             Self::Exact => "EXACT",
             Self::Tol => "TOL",
-            Self::StatPass => "STAT-PASS",
+            Self::Review => "REVIEW",
             Self::Fail => "FAIL",
         }
     }
@@ -63,10 +70,12 @@ pub struct ComparisonResult {
     pub max_abs_diff: f32,
     /// Maximum relative component difference across all channels.
     pub max_rel_diff: f32,
-    /// Number of pixels with |z| > `SIGMA_THRESHOLD` (for STAT).
+    /// Number of pixels whose largest component `|z|` exceeds `SIGMA_THRESHOLD` (for the screen).
     pub stat_over_3_sigma: usize,
-    /// Connected component cluster sizes of |z| > `SIGMA_THRESHOLD` pixels (largest first).
+    /// Connected component cluster sizes of those pixels (largest first).
     pub stat_cluster_sizes: Vec<usize>,
+    /// Image-aggregate mean z of X, Y and Z (all zero when the screen did not run).
+    pub stat_mean_z: [f64; 3],
 }
 
 /// Reads a little-endian `w*h*3` float buffer from a `.f32` file on disk.
@@ -185,13 +194,13 @@ fn allowed_tol_failures(total_pixels: usize) -> usize {
     2.max((0.001 * total_pixels as f64) as usize)
 }
 
-/// Sample variance of the luminance (Y per sample) in the 3x3 window around `(x, y)` of
+/// Sample variance of one component (per sample) in the 3x3 window around `(x, y)` of
 /// `image`, clipped at the image border.
 fn window_variance(
     image: &[Vec3],
     (width, height): (usize, usize),
     (x, y): (usize, usize),
-    spp: f32,
+    (spp, channel): (f32, usize),
 ) -> f64 {
     let mut sum = 0.0;
     let mut sum_sq = 0.0;
@@ -202,7 +211,7 @@ fn window_variance(
                 continue;
             };
             if nx < width && ny < height {
-                let val = f64::from(image[ny * width + nx].y / spp);
+                let val = f64::from(image[ny * width + nx][channel] / spp);
                 sum += val;
                 sum_sq = val.mul_add(val, sum_sq);
                 count += 1.0;
@@ -217,22 +226,29 @@ fn window_variance(
     }
 }
 
-/// The per-pixel z-scores of tier 3: the luminance difference over the standard error
-/// estimated from `a`'s own 3x3 neighbourhood (floored by the TOL tolerance).
-fn z_scores(a: &[Vec3], b: &[Vec3], width: u32, height: u32, spp: u32) -> Vec<f64> {
+/// The per-pixel z-scores of the screen for one component (`channel`: 0 = X, 1 = Y, 2 = Z): the
+/// difference over a standard error estimated from `a`'s own 3x3 neighbourhood (floored by the
+/// TOL tolerance). An equal pixel scores 0; a pixel whose components differ elsewhere is judged
+/// on those components.
+fn z_scores(
+    (a, b): (&[Vec3], &[Vec3]),
+    (width, height): (u32, u32),
+    spp: u32,
+    channel: usize,
+) -> Vec<f64> {
     let dims = (width as usize, height as usize);
     let spp_f32 = spp as f32;
     let mut z_grid = vec![0.0f64; a.len()];
     for y in 0..dims.1 {
         for x in 0..dims.0 {
             let idx = y * dims.0 + x;
-            let ya = f64::from(a[idx].y / spp_f32);
-            let yb = f64::from(b[idx].y / spp_f32);
+            let ya = f64::from(a[idx][channel] / spp_f32);
+            let yb = f64::from(b[idx][channel] / spp_f32);
             let delta = yb - ya;
             if delta == 0.0 {
                 continue;
             }
-            let variance = window_variance(a, dims, (x, y), spp_f32);
+            let variance = window_variance(a, dims, (x, y), (spp_f32, channel));
             let se_sample = (2.0 * variance / f64::from(spp)).sqrt();
             let tol_floor = 1e-5_f64.mul_add(ya.abs().max(yb.abs()), 1e-6);
             z_grid[idx] = delta / se_sample.max(tol_floor);
@@ -241,7 +257,7 @@ fn z_scores(a: &[Vec3], b: &[Vec3], width: u32, height: u32, spp: u32) -> Vec<f6
     z_grid
 }
 
-/// A result with no tier-3 statistics (tiers 1 and 2, and the non-finite failure).
+/// A result with no screen statistics (tiers 1 and 2, and the non-finite failure).
 fn result_without_stat(
     scene_name: &str,
     verdict: Verdict,
@@ -258,6 +274,58 @@ fn result_without_stat(
         max_rel_diff: tally.max_rel_diff,
         stat_over_3_sigma: 0,
         stat_cluster_sizes: Vec::new(),
+        stat_mean_z: [0.0; 3],
+    }
+}
+
+/// Tier 3: the z screen on X, Y and Z of two buffers that left the TOL tier.
+///
+/// A pixel counts as failing on its largest component `|z|`; the image passes when the per-pixel
+/// rule holds ([`passes_z_criteria`]) and every component's aggregate mean z stays within
+/// [`mean_z_within_bound`].
+fn z_screen(
+    buffers: (&[Vec3], &[Vec3]),
+    dims: (u32, u32),
+    spp: u32,
+    tally: &PixelTally,
+    scene_name: &str,
+) -> ComparisonResult {
+    let total_pixels = buffers.0.len();
+    let grids: Vec<Vec<f64>> = (0..3)
+        .map(|channel| z_scores(buffers, dims, spp, channel))
+        .collect();
+    let mut stat_mean_z = [0.0f64; 3];
+    for (mean, grid) in stat_mean_z.iter_mut().zip(&grids) {
+        *mean = grid.iter().sum::<f64>() / total_pixels.max(1) as f64;
+    }
+    let worst: Vec<f64> = (0..total_pixels)
+        .map(|pixel| {
+            grids
+                .iter()
+                .map(|grid| grid[pixel].abs())
+                .fold(0.0, f64::max)
+        })
+        .collect();
+    let over_3_sigma_count = worst.iter().filter(|&&z| z > SIGMA_THRESHOLD).count();
+    let cluster_sizes = connected_components(&worst, dims.0, dims.1, SIGMA_THRESHOLD);
+    let passed = passes_z_criteria(
+        over_3_sigma_count,
+        total_pixels,
+        NULL_OVER_3_SIGMA_RATE,
+        &cluster_sizes,
+    ) && stat_mean_z
+        .iter()
+        .all(|&mean| mean_z_within_bound(mean, total_pixels));
+    ComparisonResult {
+        verdict: if passed {
+            Verdict::Review
+        } else {
+            Verdict::Fail
+        },
+        stat_over_3_sigma: over_3_sigma_count,
+        stat_cluster_sizes: cluster_sizes,
+        stat_mean_z,
+        ..result_without_stat(scene_name, Verdict::Fail, total_pixels, tally)
     }
 }
 
@@ -320,30 +388,8 @@ pub fn compare_buffers(
         return result_without_stat(scene_name, Verdict::Tol, total_pixels, &tally);
     }
 
-    // Tier 3: STAT (Tier-3 z-test helpers from z_stats)
-    let z_grid = z_scores(a, b, width, height, spp);
-    let over_3_sigma_count = z_grid
-        .iter()
-        .filter(|&&z| z.abs() > SIGMA_THRESHOLD)
-        .count();
-    let cluster_sizes = connected_components(&z_grid, width, height, SIGMA_THRESHOLD);
-    let passed = passes_z_criteria(
-        over_3_sigma_count,
-        total_pixels,
-        NULL_OVER_3_SIGMA_RATE,
-        &cluster_sizes,
-    );
-
-    ComparisonResult {
-        verdict: if passed {
-            Verdict::StatPass
-        } else {
-            Verdict::Fail
-        },
-        stat_over_3_sigma: over_3_sigma_count,
-        stat_cluster_sizes: cluster_sizes,
-        ..result_without_stat(scene_name, Verdict::Fail, total_pixels, &tally)
-    }
+    // Tier 3: the z screen (a human decides what passes it).
+    z_screen((a, b), (width, height), spp, &tally, scene_name)
 }
 
 /// Formats a list of comparison results into a user-facing Title Case table.
@@ -409,6 +455,18 @@ mod tests {
         }
         let r = compare_buffers("t", &a, &b, 8, 8, 2);
         assert!(!r.verdict.is_pass(), "got {:?}", r.verdict);
+    }
+
+    #[test]
+    fn a_shift_in_x_alone_is_a_fail_not_a_review() {
+        let a = flat(64, 1.0);
+        let mut b = a.clone();
+        for px in &mut b {
+            px.x *= 1.5;
+        }
+        let r = compare_buffers("t", &a, &b, 8, 8, 2);
+        assert_eq!(r.verdict, Verdict::Fail);
+        assert_eq!(r.stat_over_3_sigma, 64);
     }
 
     #[test]

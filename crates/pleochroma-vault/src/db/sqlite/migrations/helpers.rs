@@ -180,6 +180,41 @@ impl Database {
         Ok(Self::column_sql_type(conn, table, column)?.is_some())
     }
 
+    /// Whether the database behind `conn` has a table named `table`, via `sqlite_master`.
+    /// The counterpart of [`Self::column_exists`] for a whole table; a view or an index of
+    /// that name does not count.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the `sqlite_master` query fails (for a file that is not a
+    /// database, for example).
+    pub(in crate::db::sqlite) fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [table],
+            |row| row.get(0),
+        )
+        .with_context(|| format!("Failed to look for the table '{table}'"))
+    }
+
+    /// The names of `table`'s columns in physical order, via `PRAGMA table_info`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `table` is not a valid SQL identifier (see
+    /// [`sql_identifier`]) or the `PRAGMA table_info` query fails.
+    pub(in crate::db::sqlite) fn column_names(
+        conn: &Connection,
+        table: &str,
+    ) -> Result<Vec<String>> {
+        let table = sql_identifier(table)?;
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let names = stmt
+            .query_map([], |row| row.get::<_, String>("name"))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(names)
+    }
+
     /// `table.column`'s declared SQL type (e.g. `"TEXT"`, `"REAL"`, `"INTEGER"`) via
     /// `PRAGMA table_info`, or `None` if `table` has no such column. Lets a migration
     /// gate itself on what a column actually IS rather than merely whether it exists

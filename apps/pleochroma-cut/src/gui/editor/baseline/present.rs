@@ -56,7 +56,7 @@ pub(super) fn label_text(origin: &str, seconds: u64) -> String {
     format!("Baseline: {origin} {}", age_text(seconds))
 }
 
-/// The place of a figure in the cells: Live Render's order (brilliance, fire, scintillation,
+/// The place of a figure in the cells: the face-up figures' order (brilliance, fire, scintillation,
 /// windowing, extinction), then Contrast, then the rest as `DeltaFigure::ALL` has them. The
 /// remaining figures rank from 10 up (index 5 and above, plus 5), so Contrast's 5 sits between.
 const fn display_rank(figure: DeltaFigure) -> usize {
@@ -79,7 +79,7 @@ fn split_text(text: &str) -> (String, String) {
     )
 }
 
-/// The cells of `deltas`, one per figure, in Live Render's figure order.
+/// The cells of `deltas`, one per figure, in the face-up figures' order.
 #[must_use]
 pub(super) fn cells_of(deltas: &[FigureDelta]) -> Vec<CellView> {
     let mut ordered: Vec<&FigureDelta> = deltas.iter().collect();

@@ -13,14 +13,15 @@ use crate::{
         Ctx,
         persist::schedule_save,
         push::{MessageKind, push_design, show_message},
-        solve::{auto_solve, forget_failures, with_solved},
-        state::WebApp,
+        solve::{auto_solve, forget_failures, when_solved, with_solved},
+        state::{StepKind, WebApp},
     },
     views,
 };
 use pleochroma::geometry::meet_solver::MeetConstraint;
 use pleochroma_cut_core::{Edit, design::TierRef};
 use pleochroma_editor::{
+    adoption::AdoptionBaseline,
     guide::solving_events::SOLVE_REQUESTED,
     session::{RemoveTierError, selection_after_remove},
 };
@@ -52,7 +53,21 @@ impl Dirty {
 /// summary (name, dirty marker, undo/redo), schedules the auto-solve and the
 /// `sessionStorage` save, redraws the Solid/Diagram views and brings the tier table up to
 /// date. Call with no `RefCell` borrow held.
+///
+/// This is the one place the finish-only edits (material, render effects, frosting, surface,
+/// note, RI range; `Edit::keeps_masts`) are told apart from the rest: such an edit moves no
+/// mast, so a solved design is re-stamped solved here, before anything reads the solve, and
+/// the auto-solve then finds nothing to do. Every other edit leaves "Not solved since the last
+/// edit" as it was.
 pub fn finish_edit(ctx: &Ctx, dirty: Dirty) {
+    with_app(ctx, |app| app.keep_solve_after_step(StepKind::Applied));
+    finish_edit_after_solve(ctx, dirty);
+}
+
+/// [`finish_edit`] without the finish-only check of a single new edit, for a step that has
+/// already decided what happens to the solve itself (a History-tab jump, which may have
+/// crossed many steps: its newest undo entry says nothing about them).
+pub fn finish_edit_after_solve(ctx: &Ctx, dirty: Dirty) {
     table::mark_stale(dirty);
     if let Some(ui) = ctx.ui.upgrade() {
         push_design(&ui, &ctx.state.borrow());
@@ -324,17 +339,58 @@ fn toggle_detach(ctx: &Ctx, index: i32) {
     }
 }
 
+/// Says how far the adopted meets land from the depths the tiers were pinned to
+/// (`baseline`, read before the Adopt), once the design is solved.
+///
+/// It starts no solve of its own ([`when_solved`]): with auto-solve off the message follows
+/// the Solve button. A design that does not solve says so in the status line, so nothing is
+/// added here.
+fn report_adoption(ctx: &Ctx, baseline: AdoptionBaseline) {
+    if baseline.is_empty() {
+        return;
+    }
+    when_solved(ctx, move |ctx, solved| {
+        let Ok(solved) = solved else {
+            return;
+        };
+        let report = {
+            let app = ctx.state.borrow();
+            app.design
+                .as_ref()
+                .and_then(|design| baseline.report(&design.session.design, &solved))
+        };
+        if let Some(report) = report {
+            let kind = if report.is_notable() {
+                MessageKind::Warning
+            } else {
+                MessageKind::Info
+            };
+            show_message(ctx, kind, &report.sentence());
+        }
+    });
+}
+
 /// The row's Adopt: switches tier `index` to the meet its source file stated.
 fn adopt(ctx: &Ctx, index: i32) {
     let Some(index) = table::editable_tier(ctx, index, "Adopt") else {
         return;
     };
     let result = with_app(ctx, |app| {
-        Some(app.design.as_mut()?.session.adopt_imported_meet(index))
+        let session = &mut app.design.as_mut()?.session;
+        // The pinned depth, read before the edit replaces it.
+        let baseline = AdoptionBaseline::capture_one(&session.design, index);
+        Some(
+            session
+                .adopt_imported_meet(index)
+                .map(|adopted| (adopted, baseline)),
+        )
     });
     match result {
-        None | Some(Ok(false)) => {}
-        Some(Ok(true)) => finish_edit(ctx, Dirty::one(index)),
+        None | Some(Ok((false, _))) => {}
+        Some(Ok((true, baseline))) => {
+            finish_edit(ctx, Dirty::one(index));
+            report_adoption(ctx, baseline);
+        }
         Some(Err(e)) => show_message(ctx, MessageKind::Error, &e.to_string()),
     }
 }
@@ -343,25 +399,29 @@ fn adopt(ctx: &Ctx, index: i32) {
 fn adopt_many(ctx: &Ctx, selected: bool) {
     let result = with_app(ctx, |app| {
         let session = &mut app.design.as_mut()?.session;
-        Some(if selected {
+        // The pinned depths, read before the edit replaces them.
+        let baseline =
+            AdoptionBaseline::capture(&session.design, selected.then_some(&session.multi_selected));
+        let adopted = if selected {
             session.adopt_selected_imported_meets()
         } else {
             session.adopt_all_imported_meets()
-        })
+        };
+        Some(adopted.map(|count| (count, baseline)))
     });
     match result {
         None => {}
         // A template-built or hand-authored design has no imported meets; the Optimize tab
         // sends its reader here ("adopt it"), so say why nothing happened.
-        Some(Ok(0)) => show_message(
+        Some(Ok((0, _))) => show_message(
             ctx,
             MessageKind::Info,
             "Nothing to adopt: this design has no imported meets (its tiers already state \
              their own meets).",
         ),
-        Some(Ok(count)) => {
-            // The values adopted are what the last solve produced, but which rows they
-            // move is not tracked: every mast is re-solved.
+        Some(Ok((count, baseline))) => {
+            // Every adopted tier gets a new depth, and which other rows that moves is not
+            // tracked: every mast is re-solved.
             finish_edit(ctx, Dirty::All);
             let plural = if count == 1 { "" } else { "s" };
             let from = if selected { " from the selection" } else { "" };
@@ -370,6 +430,7 @@ fn adopt_many(ctx: &Ctx, selected: bool) {
                 MessageKind::Info,
                 &format!("Adopted {count} imported meet{plural}{from}"),
             );
+            report_adoption(ctx, baseline);
         }
         Some(Err(e)) => show_message(ctx, MessageKind::Error, &e.to_string()),
     }

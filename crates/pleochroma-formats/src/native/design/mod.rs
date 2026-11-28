@@ -1,7 +1,7 @@
 //! The self-contained `.psdd` design file (Pleochroma Suite Design Document) -- see
 //! [`schema`] for the format, its tables and an example.
 //!
-//! [`parse`]/[`to_string`] are the codec, [`detect_kind`]/[`detect_kind_of_path`] tell
+//! [`parse`]/[`parse_verified`]/[`to_string`] are the codec, [`detect_kind`]/[`detect_kind_of_path`] tell
 //! a design file from anything else, and [`is_design_path`]/[`design_path_for`] with
 //! the `DESIGN_*` constants are the naming and media-type rules the apps share. Turning a
 //! [`DesignFile`] into an editor design is `pleochroma-cut-core`'s `native` module.
@@ -15,6 +15,7 @@ mod base64;
 mod codec;
 mod effects_tables;
 mod meta;
+mod numbers;
 mod path;
 mod schema;
 #[cfg(test)]
@@ -30,8 +31,8 @@ pub use attachment::{
     attachment_blobs, attachment_tables, mime_type_for_name, validate_attachments,
 };
 pub use codec::{
-    DesignFileError, FileKind, check_header, detect_kind, parse, to_string, validate,
-    validate_extras,
+    DesignFileError, FileKind, check_header, detect_kind, parse, parse_structure, parse_verified,
+    to_string, validate, validate_extras,
 };
 pub use effects_tables::{InclusionEffectsTable, StructureEffectsTable};
 pub use meta::{
@@ -44,7 +45,8 @@ pub use path::{
     detect_kind_of_path, is_design_path,
 };
 pub use schema::{
-    CONCAVE_FRAME_V0, CrystalAxisPlanTable, DESIGN_FORMAT, DESIGN_VERSION, DESIGN_VERSION_CONCAVE,
-    DESIGN_VERSION_MEET_PICKS, DESIGN_VERSION_PLANES, DESIGN_VERSION_RELATIONS, DesignFile,
-    LEGACY_DESIGN_FORMAT, MAX_DESIGN_TIERS, RenderEffectsTable, ScheduleTable, is_design_format,
+    CONCAVE_FRAME_V0, CONCAVE_FRAME_V1, CrystalAxisPlanTable, DESIGN_FORMAT, DESIGN_VERSION,
+    DESIGN_VERSION_CONCAVE, DESIGN_VERSION_MEET_PICKS, DESIGN_VERSION_PLANES,
+    DESIGN_VERSION_RELATIONS, DesignFile, LEGACY_DESIGN_FORMAT, MAX_DESIGN_TIERS,
+    RenderEffectsTable, ScheduleTable, is_design_format,
 };

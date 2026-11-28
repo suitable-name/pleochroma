@@ -3,7 +3,8 @@
 //! The axis is a line through the stone's centre (the model origin), as long as 60 percent of
 //! the shown stone's bounding radius on each side, with a handle at its upper end; a biaxial
 //! stone also shows the Second Axis. It is drawn in every view that has a rendered frame (the
-//! solid raster's camera, which the path tracer shares) and on the Diagram's profile panel.
+//! solid raster's camera, which a Stone Pose turns by the inverse pose so that it matches the
+//! posed picture of the path tracer) and on the Diagram's profile panel.
 //! Dragging a handle edits the Stone-tab controls live (the same path as the sliders: one debounced
 //! commit, one undo step) and Escape puts the axis back.
 //!

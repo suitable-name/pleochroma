@@ -293,6 +293,111 @@ fn wachspress_partition_of_unity_and_affine_precision() {
 }
 
 #[test]
+fn a_twelve_gon_whose_bisection_needs_a_thirteenth_vertex_is_still_split() {
+    // A half disc: the diameter is the longest edge and ten arc points lie to one side of its
+    // bisector, so that side would need 11 + 2 vertices.
+    let mut pts = vec![DVec2::new(10.0, 0.0)];
+    for k in 1..=10_u32 {
+        let angle = (8.0 * f64::from(k)).to_radians();
+        pts.push(DVec2::new(
+            5.0_f64.mul_add(angle.cos(), 5.0),
+            5.0 * angle.sin(),
+        ));
+    }
+    pts.push(DVec2::new(0.0, 0.0));
+    let poly = ConvexPolygon::from_image_points(&pts).unwrap();
+    assert_eq!(poly.len(), MAX_VERTICES);
+    let (near, far) = poly.bisect().expect("a bisection");
+    assert!(near.len() + far.len() > 2);
+    let total: f64 = near.iter().chain(&far).map(ConvexPolygon::area).sum();
+    assert!((total - poly.area()).abs() <= 1e-12 * poly.area());
+    let quads = poly.quadrisect();
+    assert!(quads.len() > 1, "the polygon itself is no quadrisection");
+    assert!(quads.iter().all(|p| p.len() <= MAX_VERTICES));
+    let total: f64 = quads.iter().map(ConvexPolygon::area).sum();
+    assert!((total - poly.area()).abs() <= 1e-12 * poly.area());
+}
+
+#[test]
+fn a_vertex_exactly_on_the_plane_gives_no_duplicate_vertex_at_zero_eps() {
+    let sq = unit_square();
+    // The plane x + y = 1 passes through the vertices (1, 0) and (0, 1).
+    let (inside, outside) = sq.clip(DVec3::new(1.0, 1.0, 0.0), 1.0, 0.0).unwrap();
+    for piece in [inside.unwrap(), outside.unwrap()] {
+        assert_eq!(piece.len(), 3);
+        let pts = piece.vertices();
+        for (i, a) in pts.iter().enumerate() {
+            assert!(pts.iter().skip(i + 1).all(|b| b != a), "a duplicate vertex");
+        }
+        assert!((piece.area() - 0.5).abs() < 1e-15);
+    }
+}
+
+#[test]
+fn wachspress_gives_finite_weights_for_a_repeated_vertex() {
+    let poly = ConvexPolygon::from_image_points(&[
+        DVec2::new(0.0, 0.0),
+        DVec2::new(1.0, 0.0),
+        DVec2::new(1.0, 0.0),
+        DVec2::new(1.0, 1.0),
+        DVec2::new(0.0, 1.0),
+    ])
+    .unwrap();
+    let w = poly.wachspress(DVec2::new(0.4, 0.3));
+    assert!(w[..5].iter().all(|x| x.is_finite()));
+    assert!((w[..5].iter().sum::<f64>() - 1.0).abs() < 1e-12);
+    assert_eq!(w[2], 0.0, "the repeated vertex takes no weight");
+    // The weights still reproduce the point.
+    let pts = [
+        DVec2::new(0.0, 0.0),
+        DVec2::new(1.0, 0.0),
+        DVec2::new(1.0, 0.0),
+        DVec2::new(1.0, 1.0),
+        DVec2::new(0.0, 1.0),
+    ];
+    let rebuilt = (0..5).fold(DVec2::ZERO, |acc, i| acc + pts[i] * w[i]);
+    assert!((rebuilt - DVec2::new(0.4, 0.3)).length() < 1e-12);
+}
+
+#[test]
+fn a_point_on_the_edge_of_a_small_polygon_far_from_the_origin_reads_the_edge() {
+    // A 0.1 px triangle at a 4K pixel coordinate; the point is 3 ulp off the hypotenuse line.
+    let base = 3800.25;
+    let poly = ConvexPolygon::from_image_points(&[
+        DVec2::new(base, base),
+        DVec2::new(base + 0.1, base),
+        DVec2::new(base, base + 0.1),
+    ])
+    .unwrap();
+    let on_edge = DVec2::new(base + 0.05, base);
+    let nudged = DVec2::new(on_edge.x, f64::from_bits(on_edge.y.to_bits() + 3));
+    let w = poly.wachspress(nudged);
+    assert!((w[0] - 0.5).abs() < 1e-9 && (w[1] - 0.5).abs() < 1e-9 && w[2] == 0.0);
+}
+
+#[test]
+fn split_by_polyline_refuses_a_non_finite_point_and_a_closed_loop() {
+    let sq = unit_square();
+    let mid = DVec2::new(0.0, 0.5);
+    assert!(
+        sq.split_by_polyline(
+            &[mid, DVec2::new(f64::NAN, 0.5), DVec2::new(1.0, 0.5)],
+            1e-9
+        )
+        .is_none()
+    );
+    assert!(
+        sq.split_by_polyline(&[mid, DVec2::new(0.5, 0.5), mid], 1e-9)
+            .is_none()
+    );
+    let (left, right) = sq
+        .split_by_polyline(&[mid, DVec2::new(1.0, 0.5)], 1e-9)
+        .unwrap();
+    let area = |side: &[ConvexPolygon]| side.iter().map(ConvexPolygon::area).sum::<f64>();
+    assert!((area(&left) + area(&right) - 1.0).abs() < 1e-12);
+}
+
+#[test]
 fn wachspress_at_vertices_and_edges_is_linear() {
     let sq = unit_square();
     let w = sq.wachspress(DVec2::new(1.0, 0.0));

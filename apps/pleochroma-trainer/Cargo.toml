@@ -1,6 +1,6 @@
 [package]
 name = "pleochroma-trainer"
-version = "0.12.1"
+version = "0.12.2"
 edition = "2024"
 rust-version = "1.95"
 authors = ["Suitable-Name"]
@@ -37,11 +37,11 @@ path = "src/throughput_main.rs"
 [dependencies]
 pleochroma-ai = { path = "../../crates/pleochroma-ai" }
 pleochroma = { path = "../../crates/pleochroma" }
-pleochroma-cut-core = { path = "../../crates/pleochroma-cut-core" }
+pleochroma-cut-core = { path = "../../crates/pleochroma-cut-core", features = ["test-fixtures"] }
 pleochroma-formats = { path = "../../crates/pleochroma-formats" }
 pleochroma-update = { path = "../../crates/pleochroma-update" }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.151", features = ["float_roundtrip"] }
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 rmp-serde = "1.3.1"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 # Native file dialog of the GUI's "Load Weights" (same version as the workspace).
@@ -55,10 +55,10 @@ tempfile = "3.27.0"
 # Clean CLI stop on SIGINT/SIGTERM (Ctrl-C): a flag on the first signal, an exit on the second.
 # Already in the lockfile (crossterm's dependency), so no new crate is downloaded.
 signal-hook = { version = "0.3.18", default-features = false }
-slint = { version = "1.18.1", optional = true, default-features = false, features = ["std", "compat-1-18", "backend-default", "renderer-femtovg", "renderer-software", "accessibility"] }
+slint = { version = "1.19.1", optional = true, default-features = false, features = ["std", "compat-1-18", "backend-default", "renderer-femtovg", "renderer-software", "accessibility"] }
 
 [build-dependencies]
-slint-build = { version = "1.18.1", optional = true }
+slint-build = { version = "1.19.1", optional = true }
 
 # Same override as the root workspace's `Cargo.toml` (this crate is standalone, so it does not
 # inherit it), extended to the environment crate: the trainer's tests play environment

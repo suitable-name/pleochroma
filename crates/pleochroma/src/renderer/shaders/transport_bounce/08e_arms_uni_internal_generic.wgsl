@@ -75,6 +75,14 @@ fn bounce_arm_uni_internal_branches(
         // incident value.
         let original_stokes_i = (*s).stokes[k].x;
         let n_inc_k = n_medium_ch[k];
+        // The transmit branch tests a channel's own critical angle before it solves
+        // (`apply_uniaxial_internal_transmit_channels`); the hero (channel 0) solves first for
+        // the branch draw.
+        if (k != 0u && !internal_reflects && n_inc_k * n_inc_k * fma(-cos_i, cos_i, 1.0) > 1.0) {
+            (*s).stokes[k] = (*s).stokes[k] * 0.0;
+            (*s).path_pdf[k] = 0.0;
+            continue;
+        }
         let sol = internal_solve(n_inc_k, n_o_hoisted[k], n_e_raw_ch[k], c_axis, uframe, !(*s).is_extraordinary);
         if (k == 0u) {
             let flux_inc_hero_i = max(sol.flux_inc, 1e-12);
@@ -124,7 +132,10 @@ fn bounce_arm_uni_internal_branches(
             // the result differs by 1 ULP.
             let r_total_k = min(fma(cplx_norm_sqr(sol.r_e), sol.flux_re, cplx_norm_sqr(sol.r_o) * sol.flux_ro) / flux_inc_k, 1.0);
             (*s).stokes[k] = (*s).stokes[k] * (r_total_k / internal_r_div);
-            if (!collect_on) {
+            // A channel past its own critical angle reflects all of its energy with no branch
+            // choice: its density is left as it is (`apply_uniaxial_internal_reflect_solved`).
+            let sin2_t_reflect = n_inc_k * n_inc_k * fma(-cos_i, cos_i, 1.0);
+            if (!collect_on && sin2_t_reflect <= 1.0) {
                 (*s).path_pdf[k] = (*s).path_pdf[k] * clamp(r_total_k, 1e-4, 1.0 - 1e-4);
             }
             continue;
@@ -169,13 +180,21 @@ fn bounce_arm_uni_internal_branches(
     }
     if (internal_reflects) {
         let new_k_i = wave_dir_at_bounce - 2.0 * dot(wave_dir_at_bounce, normal) * normal;
-        (*s).origin = hit_point + new_k_i * RAY_EPS;
-        (*s).dir = new_k_i;
         (*s).k = new_k_i;
         (*s).is_extraordinary = internal_mode_coupling_draw(
             c_axis, is_biaxial, current_plane_normal, new_k_i,
             (*s).stokes[0].x, (*s).stokes[0].y, (*s).stokes[0].z, true, internal_p_o_exact, seed0, bounce,
         );
+        // The energy direction `S'` of the reflected wave: `poynting_dir_for_mode` for `k'` and
+        // the mode label the coupling draw just left (`dispatch_bounce` takes it after
+        // `maybe_apply_internal_mode_coupling`).
+        let s_prime_i = poynting_dir_for_mode(
+            rc.is_anisotropic, is_biaxial, (*s).inside_gem, (*s).is_extraordinary, new_k_i, c_axis,
+            idx.n_o_hero, idx.n_e_hero, rc.n_alpha_hero, rc.n_beta_hero, rc.n_gamma_hero,
+            rc.biax_ax0, rc.biax_ax1, rc.biax_ax2,
+        );
+        (*s).origin = hit_point + s_prime_i * RAY_EPS;
+        (*s).dir = s_prime_i;
     } else {
         (*s).origin = hit_point + hero_refr_dir_i * RAY_EPS;
         (*s).dir = hero_refr_dir_i;
@@ -324,7 +343,7 @@ fn bounce_arm_generic_core(
             let n2k = select(n_medium_ch[k], 1.0, (*s).inside_gem);
             let etak = n1k / n2k;
             let sin2_t_k = etak * etak * fma(-cos_i, cos_i, 1.0);
-            var refl: mat4x4<f32>;
+            var refl = mat4x4<f32>();
             if (sin2_t_k > 1.0) {
                 let delta_k = tir_phase_delta(n1k, cos_i, sin_i);
                 refl = mueller_tir_retardation(delta_k);
@@ -363,15 +382,8 @@ fn bounce_arm_generic_core(
                 (*s).stokes[k] = reflected_k * (1.0 / r_div);
             }
         }
-        // Reflects the wave normal `k`, then re-derives the Poynting direction `S'` via
-        // `poynting_dir_for_mode`.
+        // Reflects the wave normal `k`.
         let k_prime = wave_dir_at_bounce - 2.0 * dot(wave_dir_at_bounce, normal) * normal;
-        let s_prime = poynting_dir_for_mode(
-            is_anisotropic, is_biaxial, (*s).inside_gem, (*s).is_extraordinary, k_prime, c_axis,
-            n_o_hero, n_e_hero, n_alpha_hero, n_beta_hero, n_gamma_hero, biax_ax0, biax_ax1, biax_ax2,
-        );
-        (*s).origin = hit_point + s_prime * RAY_EPS;
-        (*s).dir = s_prime;
         (*s).k = k_prime;
 
         // This arm never changes `(*inside_gem)` (unlike the refract arm
@@ -386,6 +398,15 @@ fn bounce_arm_generic_core(
                 (*s).stokes[0].x, (*s).stokes[0].y, (*s).stokes[0].z, false, 0.0, seed0, bounce,
             );
         }
+        // The energy direction `S'` of the reflected wave: `poynting_dir_for_mode` for `k'` and
+        // the mode label the coupling draw above left (`dispatch_bounce` takes it after
+        // `maybe_apply_internal_mode_coupling`); outside the crystal it is `k'`.
+        let s_prime = poynting_dir_for_mode(
+            is_anisotropic, is_biaxial, (*s).inside_gem, (*s).is_extraordinary, k_prime, c_axis,
+            n_o_hero, n_e_hero, n_alpha_hero, n_beta_hero, n_gamma_hero, biax_ax0, biax_ax1, biax_ax2,
+        );
+        (*s).origin = hit_point + s_prime * RAY_EPS;
+        (*s).dir = s_prime;
     }
     // The refraction: the drawn branch, or the undivided continuation of a collected entry (the
     // reflect block above then only staged the mirror leaf; the ray it wrote is overwritten below).
@@ -405,8 +426,8 @@ fn bounce_arm_generic_core(
         // `refr_wave_dir` is the Snell-refracted wave normal `k'`, from `wave_dir_at_bounce`
         // and not S. It goes into `new_k` alongside the Poynting direction `final_refr_dir`
         // (`S'`), since both are needed later.
-        var new_k: vec3<f32>;
-        var final_refr_dir: vec3<f32>;
+        var new_k = vec3<f32>(0.0, 0.0, 0.0);
+        var final_refr_dir = vec3<f32>(0.0, 0.0, 0.0);
         if (entering_anisotropic && is_biaxial) {
             let n2_hero_dir = select(n_biax_a_hero, n_biax_b_hero, use_extraordinary);
             let eta_dir = n1 / n2_hero_dir;
@@ -443,14 +464,11 @@ fn bounce_arm_generic_core(
             let light_pdf = nee_light_pdf(phase_dir_this_check, studio_key_dir);
             split_mis_weight = balance_heuristic(phase_pdf_this_check, light_pdf);
         }
-        var scalar_dirs: array<vec3<f32>, 8>;
+        var scalar_dirs: array<vec3<f32>, 8> = array<vec3<f32>, 8>();
         // Bit k: channel k refracted (`scalar_dirs[k]` holds its direction); that direction
         // matches the hero's.
         var scalar_dirs_valid: u32 = 0u;
         var scalar_hero_match: u32 = 0u;
-        for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-            scalar_dirs[k] = vec3<f32>(0.0, 0.0, 0.0);
-        }
         for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
             // captured before any mutation below, so the mismatch/split
             // branch (which needs the ORIGINAL incident value after `(*stokes)[k]`

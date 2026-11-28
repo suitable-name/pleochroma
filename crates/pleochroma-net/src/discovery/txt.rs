@@ -9,7 +9,7 @@
 
 use crate::{messages::PROTOCOL_VERSION, tls::Fingerprint};
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, fmt::Write};
+use std::collections::HashMap;
 
 /// The browse type: the service type plus the local domain.
 pub const SERVICE_TYPE: &str = "_pleochroma._tcp.local.";
@@ -42,12 +42,7 @@ pub struct TxtRecord {
 #[must_use]
 pub fn ca_tag(ca_fingerprint: &Fingerprint) -> String {
     let digest = Sha256::digest(ca_fingerprint);
-    digest[..8]
-        .iter()
-        .fold(String::with_capacity(16), |mut tag, byte| {
-            let _ = write!(tag, "{byte:02x}");
-            tag
-        })
+    crate::hex::encode(&digest[..8])
 }
 
 /// The TXT properties an announcement for `ca_fingerprint` carries.
@@ -158,11 +153,7 @@ mod tests {
     #[test]
     fn tag_does_not_contain_the_fingerprint() {
         let print = fp(7);
-        let hex = print.iter().take(8).fold(String::new(), |mut acc, b| {
-            use std::fmt::Write as _;
-            let _ = write!(acc, "{b:02x}");
-            acc
-        });
+        let hex = crate::hex::encode(&print[..8]);
         assert_ne!(ca_tag(&print), hex);
     }
 

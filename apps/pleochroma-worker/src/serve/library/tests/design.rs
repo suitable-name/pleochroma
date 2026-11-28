@@ -48,7 +48,7 @@ fn fetch_design_carries_the_stored_preview_material() {
         refractive_index: 2.417,
     }];
     let stored = db
-        .ensure_preview_material(1, 2.417, &candidates, 0.01, &mut || 0.0)
+        .ensure_preview_material_by(1, 2.417, &candidates, 0.01, &mut |_| 0)
         .unwrap();
     assert_eq!(stored.as_deref(), Some("Diamond"));
 
@@ -238,11 +238,11 @@ fn filter_options_reports_the_seeded_shape_alongside_the_canonical_vocabulary() 
     };
 
     assert!(
-        shapes.contains(&"Round".to_string()),
+        shapes.iter().any(|i: &String| i == "Round"),
         "the served library's own shape must still be reported, got {shapes:?}"
     );
     assert!(
-        shapes.contains(&"Marquise".to_string()),
+        shapes.iter().any(|i: &String| i == "Marquise"),
         "the seeded canonical vocabulary must reach a remote client too, got {shapes:?}"
     );
     // "Round" is both seeded and present on the fixture -- must dedupe.

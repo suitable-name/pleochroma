@@ -89,8 +89,8 @@ pub struct VariantTensorRows {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub beta_ray: Option<Vec<VariantBandRow>>,
     /// Whether the eigenmodes use different band sets (`AbsorptionTensor::is_pleochroic`).
-    /// Stored as given, never derived: a pleochroic tensor whose sets happen to be equal stays
-    /// pleochroic.
+    /// A pleochroic tensor whose sets happen to be equal stays pleochroic; rows whose sets differ
+    /// or that carry a `beta_ray` are pleochroic whatever this says (`AbsorptionTensor::from_parts`).
     pub pleochroic: bool,
 }
 
@@ -105,17 +105,17 @@ fn rows_of(bands: &[AbsorptionBand]) -> Vec<VariantBandRow> {
 }
 
 impl VariantTensorRows {
-    /// The renderer tensor of these rows. Exact: every field is copied, so
-    /// `from_tensor(t).to_tensor() == t` bit for bit (`is_pleochroic` stays the stored
-    /// `pleochroic`, and `beta_ray` stays `Some` / `None`).
+    /// The renderer tensor of these rows. Every field is copied, so `from_tensor(t).to_tensor()
+    /// == t` bit for bit for a tensor whose flag agrees with its sets (`is_pleochroic` stays the
+    /// stored `pleochroic`, and `beta_ray` stays `Some` / `None`).
     #[must_use]
     pub fn to_tensor(&self) -> AbsorptionTensor {
-        AbsorptionTensor {
-            o_ray: bands_of(&self.o_ray),
-            e_ray: bands_of(&self.e_ray),
-            beta_ray: self.beta_ray.as_deref().map(bands_of),
-            is_pleochroic: self.pleochroic,
-        }
+        AbsorptionTensor::from_parts(
+            bands_of(&self.o_ray),
+            bands_of(&self.e_ray),
+            self.beta_ray.as_deref().map(bands_of),
+            self.pleochroic,
+        )
     }
 
     /// The rows of a renderer tensor. Exact inverse of [`Self::to_tensor`].

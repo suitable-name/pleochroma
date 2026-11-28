@@ -154,6 +154,70 @@ pub fn fit_to_crystal_length(
             *cell /= count;
         }
     }
+    crystal_length_of_covariance(covariance, second_turn_deg)
+}
+
+/// Fit to Crystal Length of a closed surface: the principal axis of the surface's second moments
+/// over its triangles, each weighted by its area.
+///
+/// A scan has more vertices where its surface is detailed; weighting by area makes the axis
+/// follow the shape. `None` for no triangles, a vertex that is not finite, or a surface with no
+/// area or spread.
+#[must_use]
+pub fn fit_to_crystal_length_of_surface(
+    vertices: &[DVec3],
+    triangles: &[[u32; 3]],
+    second_turn_deg: Option<f64>,
+) -> Option<CrystalLengthFit> {
+    let corners = |tri: &[u32; 3]| -> Option<[DVec3; 3]> {
+        let get = |i: u32| vertices.get(i as usize).copied().filter(|p| p.is_finite());
+        Some([get(tri[0])?, get(tri[1])?, get(tri[2])?])
+    };
+    let mut area_sum = 0.0;
+    let mut first_moment = DVec3::ZERO;
+    for tri in triangles {
+        let [a, b, c] = corners(tri)?;
+        let area = 0.5 * (b - a).cross(c - a).length();
+        area_sum += area;
+        first_moment += (a + b + c) * (area / 3.0);
+    }
+    if !(area_sum.is_finite() && area_sum > 0.0) {
+        return None;
+    }
+    let centre = first_moment / area_sum;
+    // The integral of d d^T over a triangle with corners d_i (relative to the centre) is
+    // `area / 12 * (sum d_i d_i^T + s s^T)` with `s = sum d_i`.
+    let mut covariance = [[0.0_f64; 3]; 3];
+    for tri in triangles {
+        let [a, b, c] = corners(tri)?.map(|p| (p - centre).to_array());
+        let area = 0.5
+            * (DVec3::from(b) - DVec3::from(a))
+                .cross(DVec3::from(c) - DVec3::from(a))
+                .length();
+        let sum = [a[0] + b[0] + c[0], a[1] + b[1] + c[1], a[2] + b[2] + c[2]];
+        for (i, row) in covariance.iter_mut().enumerate() {
+            for (j, cell) in row.iter_mut().enumerate() {
+                let moment = a[i].mul_add(
+                    a[j],
+                    b[i].mul_add(b[j], c[i].mul_add(c[j], sum[i] * sum[j])),
+                );
+                *cell = (area / 12.0).mul_add(moment, *cell);
+            }
+        }
+    }
+    for row in &mut covariance {
+        for cell in row {
+            *cell /= area_sum;
+        }
+    }
+    crystal_length_of_covariance(covariance, second_turn_deg)
+}
+
+/// The fit of the principal axis of `covariance`.
+fn crystal_length_of_covariance(
+    covariance: [[f64; 3]; 3],
+    second_turn_deg: Option<f64>,
+) -> Option<CrystalLengthFit> {
     let (values, vectors) = eigen_symmetric(covariance);
     if !(values[0].is_finite() && values[0] > 1e-18) {
         return None;
@@ -185,7 +249,11 @@ pub fn fit_to_crystal_length_of(
     if let RoughBase::Hull { .. } = model.base
         && let Some(mesh) = model.mesh()
     {
-        return fit_to_crystal_length(mesh.outer_vertices(), second_turn_deg);
+        return fit_to_crystal_length_of_surface(
+            mesh.outer_vertices(),
+            mesh.outer_triangles(),
+            second_turn_deg,
+        );
     }
     let corners = model.base.vertices(false).ok()?;
     fit_to_crystal_length(&corners, second_turn_deg)

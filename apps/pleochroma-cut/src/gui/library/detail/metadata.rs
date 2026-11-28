@@ -149,18 +149,13 @@ fn finish_save_metadata(
     }
 }
 
-/// Deletes `entry_id`'s cached previews, tilt curves and solid extents after a metadata edit.
+/// Deletes `entry_id`'s cached previews, tilt curves, solid extents and hull after a metadata
+/// edit, in one transaction.
 ///
-/// The edited fields (shape, index, gear) feed those renders and sweeps. Errors are logged,
+/// The edited fields (shape, index, gear) feed those renders and sweeps. An error is logged,
 /// not propagated, since the edit itself succeeded.
 fn invalidate_derived_caches(db: &Database, entry_id: i64) {
-    if let Err(e) = db.delete_preview_images(entry_id) {
-        tracing::warn!("Metadata edit: failed to drop cached previews for #{entry_id}: {e}");
-    }
-    if let Err(e) = db.delete_tilt_curves(entry_id) {
-        tracing::warn!("Metadata edit: failed to drop cached tilt curves for #{entry_id}: {e}");
-    }
-    if let Err(e) = db.delete_solid_extents(entry_id) {
-        tracing::warn!("Metadata edit: failed to drop cached solid extents for #{entry_id}: {e}");
+    if let Err(e) = db.invalidate_design_caches(entry_id) {
+        tracing::warn!("Metadata edit: failed to drop the cached renders for #{entry_id}: {e}");
     }
 }

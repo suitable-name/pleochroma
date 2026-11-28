@@ -4,6 +4,7 @@
 //! Runs on worker threads.
 
 use super::work::{Calibration, PreparedView, SceneData};
+use glam::DVec3;
 use pleochroma::optics::zoning::{Zone, ZoneShape, ZonedAbsorption};
 use pleochroma_cut_core::rough_plan::{
     colour_fit::{
@@ -24,6 +25,7 @@ use pleochroma_cut_core::rough_plan::{
     },
     locate::{LocateOptions, ViewPolyline},
     photometry::{PixelMask, WorkingGrid},
+    shape::RoughMesh,
 };
 use std::{fmt::Write as _, path::PathBuf, sync::atomic::AtomicBool};
 
@@ -63,6 +65,10 @@ pub struct FitSetup {
     pub host_id: Option<String>,
     /// The planned stone width, mm.
     pub planned_mm: f64,
+    /// The direction of the rough's Crystal Axis in the mesh frame, when the rough has one: the
+    /// zone suggestions prefer boundaries along it and a marked cylinder or prism is fitted
+    /// around it.
+    pub c_axis: Option<DVec3>,
 }
 
 /// A fit and what the Compare step shows.
@@ -182,7 +188,11 @@ fn build(setup: &FitSetup) -> Result<Built, String> {
     if observed.len() < 2 {
         return Err("Fit needs at least two prepared views.".to_owned());
     }
-    let lighting = RigLighting::backlight(panels, whites);
+    // The holder the masks flagged is the one the forward model treats as dark.
+    let mut lighting = RigLighting::backlight(panels, whites);
+    if let Some(holder) = &setup.data.holder {
+        lighting = lighting.with_holder(RoughMesh::clone(holder));
+    }
     Ok(Built {
         rig: ColourRig::new(rig.clone(), lighting),
         observed,
@@ -352,34 +362,42 @@ pub fn run_refine(
     .map_err(|e| format!("The refinement failed: {e}"))
 }
 
-/// Suggests zone boundaries from the fit's residual maps (or, without a fit, from the photos).
+/// Suggests zone boundaries from what `fit` left unexplained: its residual maps, gated by its own
+/// verdict on whether they show any structure (`ColourFit::suggest_zoning`).
+///
+/// There is no suggestion from the photos alone. The stone's own faces bend the backlight into
+/// regions of different brightness, and a clustering of the photos reads those as zones (an
+/// unzoned hexagonal prism got six). The residual of a fit is free of them, because the fit's
+/// model traces the same faces.
 ///
 /// # Errors
 ///
-/// A sentence for the window.
-pub fn suggest(setup: &FitSetup, fit: Option<&ColourFit>) -> Result<Vec<ZoneSuggestion>, String> {
+/// A sentence for the window: the fit holds no residual maps (a fit restored from a saved plan),
+/// or the suggestion itself failed.
+pub fn suggest(setup: &FitSetup, fit: &ColourFit) -> Result<Vec<ZoneSuggestion>, String> {
     let views: Vec<SuggestView> = setup
         .views
         .iter()
-        .map(|prepared| {
-            fit.and_then(|f| f.residuals.iter().find(|m| m.view == prepared.view))
-                .map_or_else(
-                    || {
-                        let mut observed =
-                            ObservedView::from_resampled(prepared.view, &prepared.observed);
-                        let mask = prepared.combined_mask();
-                        for (i, var) in observed.variance.iter_mut().enumerate() {
-                            if mask.get(i % mask.width(), i / mask.width()) != 0 {
-                                *var = [f32::INFINITY; 3];
-                            }
-                        }
-                        SuggestView::from_observed(prepared.grid, &observed)
-                    },
-                    |map| SuggestView::from_residual(prepared.grid, map),
-                )
+        .filter_map(|prepared| {
+            fit.residuals
+                .iter()
+                .find(|map| map.view == prepared.view)
+                .map(|map| SuggestView::from_residual(prepared.grid, map))
         })
         .collect();
-    let report = suggest_zones(&setup.data.scene(), &views, &SuggestOptions::default())
+    if views.is_empty() {
+        return Err(
+            "No suggestion: this fit has no difference maps. Run Start Fit again.".to_owned(),
+        );
+    }
+    // The fit's verdict on whether the stone shows any structure gates the suggestions. The
+    // rough's Crystal Axis steers the boundaries.
+    let options = SuggestOptions {
+        structure_evidence: Some(fit.suggest_zoning),
+        c_axis: setup.c_axis,
+        ..SuggestOptions::default()
+    };
+    let report = suggest_zones(&setup.data.scene(), &views, &options)
         .map_err(|e| format!("No suggestion: {e}"))?;
     Ok(report.suggestions)
 }
@@ -438,8 +456,8 @@ pub fn zone_from_marks(
     let fitted = match kind {
         ShapeKind::HalfSpace => fit_half_space(&points, None),
         ShapeKind::Slab => fit_slab(&points, &locate(second)?),
-        ShapeKind::Cylinder => fit_cylinder(&points, None, RadialRole::Core),
-        ShapeKind::Prism => fit_prism(&points, sides, None, RadialRole::Core),
+        ShapeKind::Cylinder => fit_cylinder(&points, setup.c_axis, RadialRole::Core),
+        ShapeKind::Prism => fit_prism(&points, sides, setup.c_axis, RadialRole::Core),
         ShapeKind::Sector => fit_sector(&points, &locate(second)?, None, None),
     }
     .map_err(|e| format!("The boundary could not be fitted: {e}"))?;

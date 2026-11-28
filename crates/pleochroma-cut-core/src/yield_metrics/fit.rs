@@ -6,10 +6,8 @@
 
 use crate::design::Design;
 use pleochroma::geometry::{
-    GpuFacetPlane,
-    cuts::StandardGemCuts,
     meet_solver::SolvedTier,
-    stone_metrics::{SolidMetrics, SolidStatus, build_solid_mesh, measure_solid},
+    stone_metrics::{SolidMetrics, SolidStatus, build_solid_mesh_and_measure, measure_solid},
 };
 
 /// Whether the schedule's own facet planes -- **ignoring the preform entirely** --
@@ -33,18 +31,42 @@ use pleochroma::geometry::{
 /// to measure.
 #[must_use]
 pub fn exceeds_preform(design: &Design, solved: &[SolvedTier]) -> Option<PreformFit> {
-    let schedule = design.to_asc_schedule_from_solved(solved);
-    let facet_planes: Vec<(glam::DVec3, f64)> = StandardGemCuts::from_asc_schedule(&schedule)
-        .into_iter()
-        .map(GpuFacetPlane::to_halfspace_f64)
-        .collect();
+    exceeds_preform_with(design, solved, None)
+}
 
-    let SolidStatus::Closed(mesh) = build_solid_mesh(&facet_planes) else {
+/// [`exceeds_preform`] for a caller that already measured the rough.
+///
+/// `rough` is `measure_solid(&design.preform.planes())` when the caller has it. It is used when
+/// the rough sits at no vertical offset ([`Design::preform_y_offset`] is zero), where those are
+/// the planes this function would measure; otherwise, and for `None`, the rough is measured
+/// here.
+pub(super) fn exceeds_preform_with(
+    design: &Design,
+    solved: &[SolvedTier],
+    rough: Option<&SolidMetrics>,
+) -> Option<PreformFit> {
+    let schedule = design.to_asc_schedule_from_solved(solved);
+    let preform_planes = design.preform.planes_offset(design.preform_y_offset);
+    // The facet planes as the production arrangement has them, cheater offsets applied: the
+    // arrangement lists the rough's planes first.
+    let facet_planes: Vec<(glam::DVec3, f64)> = design
+        .planes_from_schedule(&schedule)
+        .split_off(preform_planes.len());
+
+    // One arrangement walk gives the mesh and the metrics of the facets alone.
+    let (status, measured) = build_solid_mesh_and_measure(&facet_planes);
+    let SolidStatus::Closed(mesh) = status else {
         return None;
     };
-    let facets_alone = measure_solid(&facet_planes)?;
-    let preform_planes = design.preform.planes_offset(design.preform_y_offset);
-    let preform = measure_solid(&preform_planes)?;
+    let facets_alone = measured?;
+    let measured_here;
+    let preform = match rough {
+        Some(rough) if design.preform_y_offset == 0.0 => rough,
+        _ => {
+            measured_here = measure_solid(&preform_planes)?;
+            &measured_here
+        }
+    };
 
     let fit = PreformFit {
         design_width: facets_alone.width_axis,
@@ -197,33 +219,43 @@ impl PreformFit {
     }
 }
 
-impl std::fmt::Display for PreformFit {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "design exceeds its stated rough: ")?;
+impl PreformFit {
+    /// The finding as a sentence, every length followed by `unit`: pass `"mm"` for a fit
+    /// converted by [`Self::to_mm`], or `"model units"` for one still in mast units. The rough's
+    /// face is named by its 1-based number in the list of the rough's planes.
+    #[must_use]
+    pub fn describe(&self, unit: &str) -> String {
         let mut parts = Vec::new();
         if self.exceeds_width() {
             parts.push(format!(
-                "width {:.4} > preform {:.4}",
+                "width {:.4} {unit} > rough {:.4} {unit}",
                 self.design_width, self.preform_width
             ));
         }
         if self.exceeds_length() {
             parts.push(format!(
-                "length {:.4} > preform {:.4}",
+                "length {:.4} {unit} > rough {:.4} {unit}",
                 self.design_length, self.preform_length
             ));
         }
         if self.exceeds_height() {
             parts.push(format!(
-                "height {:.4} > preform {:.4}",
+                "height {:.4} {unit} > rough {:.4} {unit}",
                 self.design_height, self.preform_height
             ));
         }
         if let Some((plane, violation)) = self.outside_halfspace {
             parts.push(format!(
-                "vertex outside preform plane {plane} by {violation:.4}"
+                "a vertex is outside face {} of the rough by {violation:.4} {unit}",
+                plane + 1
             ));
         }
-        write!(f, "{}", parts.join(", "))
+        format!("design exceeds its stated rough: {}", parts.join(", "))
+    }
+}
+
+impl std::fmt::Display for PreformFit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.describe("model units"))
     }
 }

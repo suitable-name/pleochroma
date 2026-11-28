@@ -1,9 +1,10 @@
 //! The design library screen without the window: what the page shows and what its buttons do,
 //! as plain functions the native tests can run.
 //!
-//! - [`run_query`]: the search box, the filter combos and chips and the sort order become the
-//!   indexes of the matching entries (the vault's `local::search`, the same rules the desktop
-//!   library uses); [`filter_options`] lists what the combos offer.
+//! - [`run_query`] (and [`run_query_in`] on kept [`search_records`]): the search box, the
+//!   filter combos and chips and the sort order become the indexes of the matching entries (the
+//!   vault's `local::search`, the same rules the desktop library uses, the title order included:
+//!   it ignores the accents of Latin letters); [`filter_options`] lists what the combos offer.
 //! - [`row_text`], [`detail_fields`], [`detail_info`]: the words on a row and in the detail pane.
 //! - [`apply_detail_edit`]: the detail pane's Save Changes, validated.
 //! - [`open_candidate`] and [`export_psdd`]: the file an entry opens from, and its `.psdd`
@@ -19,16 +20,16 @@ use crate::{
     storage_keys::sha256_hex,
 };
 use pleochroma_cut_core::native::{
-    DesignExtras, design_from_str, design_to_file, design_to_string,
+    DesignExtras, design_file_to_string, design_from_str, design_to_file, design_to_string,
 };
-use pleochroma_formats::native::design::{self as design_file, DesignMetadata};
+use pleochroma_formats::native::design::DesignMetadata;
 use pleochroma_vault::{
     local::{
         DesignFileKind, is_native_design_name, native_design_attachment_position,
         primary_design_attachment,
         search::{SearchOptions, SearchRecord, SortOrder, search},
     },
-    model::{design_key::normalize_design_uuid, file::AttachedFile, filter::RangeFilter},
+    model::{FieldSet, design_key::normalize_design_uuid, file::AttachedFile, filter::RangeFilter},
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -135,12 +136,29 @@ pub struct QueryResult {
     pub total: usize,
 }
 
+/// The records the search reads, one per entry of `entries`, in the same order.
+///
+/// Built once when the listing changes and kept for [`run_query_in`], so a keystroke in the
+/// search box does not map every entry again.
+#[must_use]
+pub fn search_records(entries: &[LibraryEntry]) -> Vec<SearchRecord> {
+    entries.iter().map(LibraryEntry::search_record).collect()
+}
+
 /// The entries of `entries` that match `query`, in the order it asks for.
 ///
-/// Entries are told apart by their store id (`item.id`), which the store makes unique.
+/// Entries are told apart by their store id (`item.id`), which the store makes unique. A
+/// caller that runs many queries on one listing keeps [`search_records`] and calls
+/// [`run_query_in`].
 #[must_use]
 pub fn run_query(entries: &[LibraryEntry], query: &LibraryQuery) -> QueryResult {
-    let records: Vec<SearchRecord> = entries.iter().map(LibraryEntry::search_record).collect();
+    run_query_in(&search_records(entries), query)
+}
+
+/// [`run_query`] on the records of the listing ([`search_records`]); `indexes` are positions
+/// in `records`, which are the positions of the entries they were made from.
+#[must_use]
+pub fn run_query_in(records: &[SearchRecord], query: &LibraryQuery) -> QueryResult {
     let range = RangeFilter {
         include_ignored: query.show_ignored,
         has_concave: query.concave_only.then_some(true),
@@ -154,7 +172,7 @@ pub fn run_query(entries: &[LibraryEntry], query: &LibraryQuery) -> QueryResult 
         id_filter: None,
     };
     let outcome = search(
-        &records,
+        records,
         &query.text,
         query.shape.trim(),
         query.gear.trim(),
@@ -376,11 +394,24 @@ fn designer_line(designer: Option<&str>, citation: Option<&str>) -> Option<Strin
     }
 }
 
+/// Whether two optional texts are the same value: trimmed, with blank and missing alike.
+fn same_text(a: Option<&str>, b: Option<&str>) -> bool {
+    fn value(text: Option<&str>) -> Option<&str> {
+        text.map(str::trim).filter(|text| !text.is_empty())
+    }
+    value(a) == value(b)
+}
+
 /// Applies the detail pane's fields to `entry`.
 ///
 /// Nothing changes when a field is refused. The listing text (`entry.item`) follows the
 /// edited detail; the `Designer; Citation` line is rebuilt only when the designer or the
 /// citation changed, so a hand-written line survives an edit of another field.
+///
+/// Every field whose value the edit changes (the title included) is added to the entry's
+/// `hand_edits`, so a later re-import of the design's file keeps what the owner typed. A field
+/// the pane shows as it was is not: the number fields are compared with what the pane showed
+/// (rounded), not with the stored text.
 ///
 /// # Errors
 ///
@@ -396,11 +427,33 @@ pub fn apply_detail_edit(entry: &mut LibraryEntry, fields: &DetailFields) -> Res
     let designer = optional_text(&fields.designer);
     let citation = optional_text(&fields.citation);
 
+    let shown = detail_fields(entry);
+    let changed = |now: &str, before: &str| now.trim() != before.trim();
+    let mut edited = FieldSet::EMPTY;
+    edited.insert_if(changed(title, &shown.title), FieldSet::TITLE);
+    edited.insert_if(
+        changed(&fields.designer, &shown.designer),
+        FieldSet::DESIGNER,
+    );
+    edited.insert_if(
+        changed(&fields.citation, &shown.citation),
+        FieldSet::SOURCE_CITATION,
+    );
+    edited.insert_if(changed(&fields.shape, &shown.shape), FieldSet::SHAPE);
+    edited.insert_if(changed(&fields.ri, &shown.ri), FieldSet::REFRACTIVE_INDEX);
+    edited.insert_if(changed(&fields.lw, &shown.lw), FieldSet::LW_RATIO);
+    edited.insert_if(changed(&fields.volume, &shown.volume), FieldSet::VOLUME);
+
     let detail = &mut entry.detail;
     let line_changed = detail.designer.as_deref().map(str::trim) != designer.as_deref()
         || detail.source_citation.as_deref().map(str::trim) != citation.as_deref();
     if line_changed {
-        detail.designer_info = designer_line(designer.as_deref(), citation.as_deref());
+        let line = designer_line(designer.as_deref(), citation.as_deref());
+        edited.insert_if(
+            !same_text(detail.designer_info.as_deref(), line.as_deref()),
+            FieldSet::DESIGNER_INFO,
+        );
+        detail.designer_info = line;
     }
     detail.designer = designer;
     detail.source_citation = citation;
@@ -411,6 +464,7 @@ pub fn apply_detail_edit(entry: &mut LibraryEntry, fields: &DetailFields) -> Res
     title.clone_into(&mut entry.item.title);
     entry.item.ignored = fields.ignored;
     entry.tags = normalize_tags(fields.tags.split(','));
+    entry.hand_edits.insert(edited);
     entry.refresh_item();
     Ok(())
 }
@@ -563,7 +617,7 @@ pub fn export_psdd(
             },
         )
         .with_draft(loaded.draft);
-        design_file::to_string(&file_record)
+        design_file_to_string(&file_record)
     } else {
         let design = design_of_file(file)?;
         let mut meta = DesignMetadata::default();

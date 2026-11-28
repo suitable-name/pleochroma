@@ -9,13 +9,12 @@ use super::{
     DEFAULT_EDITOR_INSPECTOR_HEIGHT, DEFAULT_EXPORT_FILENAME_TEMPLATE, DEFAULT_EXPOSURE,
     DEFAULT_GIRDLE_FROSTED, DEFAULT_HEAD_SHADOW_DEG, DEFAULT_INCLUSION_SIGMA_S,
     DEFAULT_LIGHT_PITCH_DEG, DEFAULT_LIGHT_YAW_DEG, DEFAULT_LIGHTING_RIG,
-    DEFAULT_LIVE_COMPUTE_TARGET, DEFAULT_LIVE_VIEW_MODE, DEFAULT_LOCAL_COMPUTE_TARGET,
-    DEFAULT_LOCAL_PREVIEW_SCALE, DEFAULT_MATERIAL, DEFAULT_MAX_BOUNCES, DEFAULT_PREVIEW_SIZE,
-    DEFAULT_PREVIEW_SPP, DEFAULT_REMOTE_BATCH_LANES, DEFAULT_REMOTE_PREVIEW_BATCH_SIZE,
-    DEFAULT_RENDER_HEIGHT, DEFAULT_RENDER_WIDTH, DEFAULT_SOLID_VIEW_MODE, DEFAULT_STONE_WIDTH_MM,
-    DEFAULT_SURFACE_GLARE, DEFAULT_TARGET_SAMPLES, MAX_REMOTE_BATCH_LANES,
-    MAX_REMOTE_PREVIEW_BATCH_SIZE, MIN_REMOTE_BATCH_LANES, MIN_REMOTE_PREVIEW_BATCH_SIZE,
-    TiltVideoCompute, UiMode,
+    DEFAULT_LIVE_COMPUTE_TARGET, DEFAULT_LOCAL_COMPUTE_TARGET, DEFAULT_LOCAL_PREVIEW_SCALE,
+    DEFAULT_MATERIAL, DEFAULT_MAX_BOUNCES, DEFAULT_PREVIEW_SIZE, DEFAULT_PREVIEW_SPP,
+    DEFAULT_REMOTE_BATCH_LANES, DEFAULT_REMOTE_PREVIEW_BATCH_SIZE, DEFAULT_RENDER_HEIGHT,
+    DEFAULT_RENDER_WIDTH, DEFAULT_SOLID_VIEW_MODE, DEFAULT_STONE_WIDTH_MM, DEFAULT_SURFACE_GLARE,
+    DEFAULT_TARGET_SAMPLES, MAX_REMOTE_BATCH_LANES, MAX_REMOTE_PREVIEW_BATCH_SIZE,
+    MIN_REMOTE_BATCH_LANES, MIN_REMOTE_PREVIEW_BATCH_SIZE, TiltVideoCompute, UiMode,
 };
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -141,7 +140,6 @@ impl Default for AppSettings {
             gestures_seen: false,
             figures_folded: false,
             solid_view_mode: DEFAULT_SOLID_VIEW_MODE,
-            live_view_mode: DEFAULT_LIVE_VIEW_MODE,
             editor_auto_solve_budget_ms: DEFAULT_EDITOR_AUTO_SOLVE_BUDGET_MS,
             editor_dock_width: DEFAULT_EDITOR_DOCK_WIDTH,
             editor_inspector_height: DEFAULT_EDITOR_INSPECTOR_HEIGHT,
@@ -182,8 +180,8 @@ impl Default for AppSettings {
             output: super::super::output_settings::OutputSettings::default(),
             // A brand-new install has no old per-app stone effects to carry over.
             migrated_stone_effects: true,
-            parameters_dock_open: false,
-            parameters_dock_tab: 0,
+            design_panel_folded: false,
+            design_panel_tab: 0,
             stone_folds_open: 0,
             update_check: pleochroma_update::UpdatePreferences::default(),
             faceting_machine: super::super::FacetingMachineSetting::default(),

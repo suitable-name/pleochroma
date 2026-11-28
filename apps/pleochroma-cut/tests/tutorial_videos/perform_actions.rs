@@ -23,7 +23,7 @@ const FIELD_PAUSE: Duration = Duration::from_millis(200);
 /// Mock time held before the Solve button is clicked: the app's auto-solve debounce and a little
 /// more, so an auto-solve armed by the edit before it has started (and can be waited for) before
 /// the click sets off.
-pub(crate) const AUTO_SOLVE_SETTLE: Duration =
+pub const AUTO_SOLVE_SETTLE: Duration =
     pleochroma_editor::solve_policy::AUTO_SOLVE_DEBOUNCE.saturating_add(Duration::from_millis(50));
 
 /// The component that holds the Steps / Mirror panel. The Tier form in the inspector carries
@@ -469,16 +469,17 @@ impl Film<'_> {
         Ok(())
     }
 
-    /// Films choosing a material in the Stone tab of the Parameters dock.
+    /// Films choosing a material in the Stone tab of the side panel.
     pub(crate) fn film_material(&mut self, name: &str) -> Result<(), String> {
         let params = self.ui.global::<ParametersModel>();
-        if !params.get_open() || params.get_active_tab() != 0 {
+        // The panel's tabs: 0 Tiers, 1 Stone, 2 Lighting, 3 Render.
+        if !params.get_open() || params.get_panel_tab() != 1 {
             let btn = targets::dock_tab_button(&self.view(), "stone")
                 .or_else(|| targets::run_label(&self.view(), "Edit in Stone Tab"))
                 .ok_or("Stone tab button is missing")?;
             self.click_and_invoke(&btn)?;
             pump(100);
-            if !params.get_open() || params.get_active_tab() != 0 {
+            if !params.get_open() || params.get_panel_tab() != 1 {
                 return Err("Stone tab click did not open the tab".into());
             }
             self.hold(pacing::STAGE_HOLD)?;
@@ -641,6 +642,7 @@ impl Film<'_> {
     }
 
     /// Films clicking the visible toolbar/row button for a command and executing it.
+    #[expect(clippy::too_many_lines, reason = "one filmed route step by step")]
     pub(crate) fn film_command(&mut self, id: &str) -> Result<(), String> {
         debug_log::route_command(id);
         let palette_title = PALETTE_COMMANDS
@@ -808,7 +810,7 @@ impl Film<'_> {
             ),
             "solve.snapshot" => resolved("snapshot_button"),
             CMD_COMPARE => resolved("compare_button"),
-            "view.live_render" => targets::live_render_pill(&view),
+            "view.design" => targets::design_pill(&view),
             _ => None,
         }
     }

@@ -67,7 +67,7 @@ pub struct SolidPreviewState {
     /// and the tools' polytopes) is too slow for it. See
     /// `pleochroma_cut_core::manufacturability::concave_tool_warnings`.
     pub(super) warnings: SharedWarnings,
-    /// The Edit tab's view mode as last reported ([`Self::note_view_mode`]), or
+    /// The picture's view mode as last reported ([`Self::note_view_mode`]), or
     /// [`VIEW_MODE_UNNOTED`]. The RENDER worker draws every `Planned` frame at this mode, not
     /// the mode of its job: a plan can finish after the user switched views, and the frame
     /// would otherwise show a view the window cannot display.
@@ -121,7 +121,7 @@ impl SolidPreviewState {
         state
     }
 
-    /// Records the Edit tab's view mode (0 Solid ... 3 Diagram ... 5) the moment the window
+    /// Records the picture's view mode (0 Solid ... 3 Diagram ... 5) the moment the window
     /// changes it, before the redraw at the new mode is requested. From then on a `Planned`
     /// frame is drawn at this mode whatever mode its job was planned at -- see
     /// [`Self::view_mode_note`]. Does NOT redraw.

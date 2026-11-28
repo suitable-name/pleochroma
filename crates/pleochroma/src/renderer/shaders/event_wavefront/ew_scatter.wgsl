@@ -68,11 +68,7 @@ fn ew_scatter_commit_plain(
 }
 
 @compute @workgroup_size(64)
-fn ew_scatter(
-    @builtin(global_invocation_id) gid: vec3<u32>,
-    @builtin(local_invocation_index) local_index: u32,
-) {
-    ew_fill_planes_shared(local_index);
+fn ew_scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i >= ew.chunk_rays) {
         return;
@@ -89,13 +85,13 @@ fn ew_scatter(
 
     var tag: u32 = TAG_SURFACE;
     if (bounce_scatter_applies(&s)) {
-        var alphas: array<f32, 8>;
+        var alphas: array<f32, 8> = array<f32, 8>();
         bounce_scatter_alphas(&s, rc, &alphas);
         let ev = ew_scatter_sample_plain(&s, &h, ew.bounce, seed0, alphas);
         if (ev.scattered != 0u) {
-            // The plain haze has no Bragg reflection (`ev.bragg` is 0). With NEE enabled, an HDR
+            // The plain haze has no structure and no Bragg reflection. With NEE enabled, an HDR
             // scatter event is parked for `ew_nee_hg`.
-            if (SCATTER_NEE && params.env_mode == 2u && scatter_nee_zone_free() && ev.bragg == 0u) {
+            if (SCATTER_NEE && params.env_mode == 2u && ew_scatter_nee_allowed()) {
                 s.prev_plane_normal = ev.scatter_point;
                 s.pending_light_mis_dir = ev.new_dir;
                 tag = TAG_NEE_HG;
@@ -107,5 +103,5 @@ fn ew_scatter(
     }
     ew_store(i, s);
     ew_hit_store(i, h);
-    ray_core[i].ray_meta.z = tag;
+    ew_set_tag(i, tag);
 }

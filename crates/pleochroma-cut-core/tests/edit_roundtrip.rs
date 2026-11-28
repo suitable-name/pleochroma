@@ -1,9 +1,11 @@
 //! Property tests for the edit vocabulary.
 //!
-//! Every [`Edit`] variant, applied through
+//! The [`Edit`] variants covered here, applied through
 //! [`Design::apply_edit`] and then undone by applying the [`Edit`] it returns, must reproduce
-//! the exact original [`Design`]. `#[derive(PartialEq)]` on [`Design`] is the oracle, so no
-//! field is compared by hand.
+//! the exact original [`Design`], and the inverse's own inverse must reproduce the edited one.
+//! [`Design`]'s `PartialEq` (authored content, tier ids excluded) and [`Design::tier_ids_eq`]
+//! are the oracle. Every variant has a case, the concave ones in `retarget_and_concave.rs`; a
+//! variant that the equality cannot see change (the id edits) is checked through the ids.
 //!
 //! The cases come from a small seeded generator over a fixed multi-tier fixture, at several
 //! seeds each, so a combination of indices and values that breaks an undo has more chances to
@@ -92,13 +94,8 @@ fn round_brilliant_fixture() -> Design {
     design.girdle_diameter_mm = Some(6.5);
     design.material = MaterialSelection {
         name: Some("Diamond".to_string()),
-        specific_gravity_override: None,
         refractive_index_override: Some(1.54),
-        body_color_override: None,
-        body_color_bands_override: None,
-        absorption_path_scale_override: None,
-        color_pattern_override: None,
-        color_variant_override: None,
+        ..MaterialSelection::none()
     };
     design
 }
@@ -116,9 +113,20 @@ fn assert_round_trips(mut design: Design, edit: &Edit, label: &str) {
     // Every case is generated to change something: a round trip of a no-op edit
     // would not catch a broken apply, such as an inverse built from the wrong field.
     assert_ne!(design, before, "{label}: edit was a no-op");
-    design
+    let after = design.clone();
+    let redo = design
         .apply_edit(inverse.clone())
         .unwrap_or_else(|e| panic!("{label}: undo failed for {inverse:?} (from {edit:?}): {e}"));
+    let undone = design.clone();
+    // The inverse of the inverse puts the edit's own result back.
+    design
+        .apply_edit(redo.clone())
+        .unwrap_or_else(|e| panic!("{label}: redo failed for {redo:?} (from {edit:?}): {e}"));
+    assert_eq!(
+        design, after,
+        "{label}: the inverse's own inverse {redo:?} did not reproduce the edited design"
+    );
+    design = undone;
     assert_eq!(
         design, before,
         "{label}: {edit:?} then its own inverse {inverse:?} did not reproduce the original design"
@@ -238,9 +246,9 @@ fn undoing_a_tier_removal_restores_the_exact_tier_id() {
     }
 }
 
-/// A tier pushed straight onto `tiers` has no `TierId` (so a target, which is keyed by
-/// id, cannot be set on it); `ensure_tier_ids` gives it one without disturbing the
-/// ids already there, and a second call changes nothing.
+/// A tier pushed straight onto `tiers` has no `TierId`; `ensure_tier_ids` gives it one
+/// without disturbing the ids already there, and a second call changes nothing. (An edit that
+/// is keyed by id heals the missing ids itself; that is tested in `src/edit/tests/`.)
 #[test]
 fn ensure_tier_ids_seeds_missing_ids_and_keeps_existing_ones() {
     let mut design = round_brilliant_fixture();
@@ -251,15 +259,6 @@ fn ensure_tier_ids_seeds_missing_ids_and_keeps_existing_ones() {
     design.tiers.push(seeded);
     let new_index = design.tiers.len() - 1;
     assert_eq!(design.tier_id_at(new_index), None, "pushed without an id");
-    assert!(
-        design
-            .apply_edit(Edit::SetTierTarget {
-                index: new_index,
-                target: Some(TierTarget::DepthMm(1.0)),
-            })
-            .is_err(),
-        "a target needs the tier's id"
-    );
 
     design.ensure_tier_ids();
     for (index, id) in existing.iter().enumerate() {
@@ -323,19 +322,10 @@ fn move_tier_round_trips() {
         let design = round_brilliant_fixture();
         let tier_count = design.tiers.len();
         let from = rng.index(tier_count);
-        // A move to itself is a no-op (`assert_round_trips` requires a real
-        // change) -- resample until `to != from`, bounded by `tier_count`
-        // itself so this can never loop forever on a design with only one tier.
-        let mut to = rng.index(tier_count);
-        for _ in 0..tier_count {
-            if to != from {
-                break;
-            }
-            to = rng.index(tier_count);
-        }
-        if to == from {
-            continue; // exhausted the resample budget above; try the next seed.
-        }
+        // A move to itself is a no-op (`assert_round_trips` requires a real change): step
+        // from `from` by 1 to `tier_count - 1` places, which never lands on `from`. The
+        // fixture has five tiers, so the range is never empty.
+        let to = (from + 1 + rng.index(tier_count - 1)) % tier_count;
         assert_round_trips(design, &Edit::MoveTier { from, to }, "MoveTier");
     }
 }
@@ -442,13 +432,8 @@ fn set_material_round_trips() {
         let design = round_brilliant_fixture();
         let material = MaterialSelection {
             name: Some(if rng.bool() { "Sapphire" } else { "Ruby" }.to_string()),
-            specific_gravity_override: None,
             refractive_index_override: Some(rng.range_f64(1.5, 1.9)),
-            body_color_override: None,
-            body_color_bands_override: None,
-            absorption_path_scale_override: None,
-            color_pattern_override: None,
-            color_variant_override: None,
+            ..MaterialSelection::none()
         };
         assert_round_trips(
             design,
@@ -650,10 +635,21 @@ fn set_schedule_round_trips() {
     for &seed in &SEEDS {
         let mut rng = Lcg::new(seed);
         let design = round_brilliant_fixture();
+        let gear_teeth = 8 + i32::try_from(rng.index(56)).unwrap_or(8);
+        let symmetry_order = 2 + u32::try_from(rng.index(6)).unwrap_or(2);
+        let mut mirror = rng.bool();
+        // The edit must change something: the fixture's own schedule is 16 teeth, order 4, not
+        // mirrored, and a draw that lands on it flips the mirror flag instead.
+        if gear_teeth == design.meta.gear_teeth
+            && symmetry_order == design.meta.symmetry_order
+            && mirror == design.meta.mirror
+        {
+            mirror = !mirror;
+        }
         let edit = Edit::SetSchedule {
-            gear_teeth: 8 + i32::try_from(rng.index(56)).unwrap_or(8),
-            symmetry_order: 2 + u32::try_from(rng.index(6)).unwrap_or(2),
-            mirror: rng.bool(),
+            gear_teeth,
+            symmetry_order,
+            mirror,
         };
         assert_round_trips(design, &edit, "SetSchedule");
     }
@@ -699,5 +695,7 @@ fn restore_indices_round_trips() {
     }
 }
 
+#[path = "edit_roundtrip/annotations_and_state.rs"]
+mod annotations_and_state;
 #[path = "edit_roundtrip/retarget_and_concave.rs"]
 mod retarget_and_concave;

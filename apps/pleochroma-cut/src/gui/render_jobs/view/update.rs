@@ -22,7 +22,7 @@ use crate::{
         editor::native_io::ask_write_confirm,
         render_jobs::{
             capture_video::{VideoFacts, video_summary},
-            controller::{is_running, job_changed},
+            controller::{is_running, job_changed, unix_now},
             convert,
             edit::{
                 load::load_job_for_edit,
@@ -47,7 +47,7 @@ use pleochroma_render_jobs::{
     state::JobState,
 };
 use pleochroma_vault::{
-    db::sqlite::{Database, ExpectedRow, UpdatedJob},
+    db::sqlite::{Database, ExpectedRow, RenderJobState, UpdatedJob},
     model::render_job::RenderJobMeta,
 };
 use slint::{ComponentHandle as _, Timer, TimerMode};
@@ -244,10 +244,7 @@ fn run_update(ui: &MainWindow, hdr_confirmed: bool) {
             return;
         }
     };
-    let seeded = ExpectedRow {
-        state: meta.state.clone(),
-        frames_done: i64::from(meta.frames_done),
-    };
+    let seeded = ExpectedRow::from_meta(&meta);
     if wants_curves(&new) {
         start_measure(ui, id, seeded, job, new);
         return;
@@ -303,8 +300,7 @@ fn plan_update(
 fn base_dir(job: &RenderJobFile) -> PathBuf {
     Path::new(&job.output)
         .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_default()
+        .map_or_default(Path::to_path_buf)
 }
 
 /// Whether the job names an HDR map that is gone or no longer the file the job was made with.
@@ -593,7 +589,10 @@ pub(super) fn write_update(
     new: &RenderJobFile,
     running: bool,
 ) -> UpdateOutcome {
-    if meta.state != seeded.state || i64::from(meta.frames_done) != seeded.frames_done {
+    if meta.state != seeded.state
+        || meta.frames_done != seeded.frames_done
+        || meta.revision != seeded.revision
+    {
         return UpdateOutcome::RowChanged;
     }
     if running {
@@ -618,13 +617,13 @@ pub(super) fn write_update(
         label: new.label.clone(),
         summary: summary_of(new),
         output_path: new.output.clone(),
-        frames_total: i64::from(new.frames_total()),
-        snapshot_version: i64::from(new.format),
+        frames_total: new.frames_total(),
+        snapshot_version: new.format,
         snapshot: text,
-        new_state: requeued.then(|| JobState::Queued.as_str().to_string()),
+        new_state: requeued.then_some(RenderJobState::Queued),
         reset_progress: true,
     };
-    match db.update_render_job(meta.job_id, seeded, &updated) {
+    match db.update_render_job_at(meta.job_id, seeded, &updated, unix_now()) {
         Ok(true) => {
             // The zones now live in the job file itself.
             if let Err(error) = crate::gui::rough_colour::store::delete_job_zoning(db, meta.job_id)

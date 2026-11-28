@@ -41,7 +41,8 @@ pub(super) struct Deps {
     pub(super) mesh_bounding_radius: Arc<Mutex<f64>>,
 }
 
-/// Sets up the render queue: marks a job the last session left running as paused, creates
+/// Sets up the render queue: marks a job the last session left running as paused (a job
+/// another Pleochroma window still renders holds its claim and is left alone), creates
 /// the controller, wires `RenderJobsModel`, and shows the waiting jobs in the header chip.
 #[expect(
     clippy::too_many_lines,

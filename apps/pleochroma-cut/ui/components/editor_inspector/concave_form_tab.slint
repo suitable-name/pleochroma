@@ -96,8 +96,8 @@ component ToolTile inherits Rectangle {
 // is no Simple and Advanced split: every field of a concave tier is needed.
 //
 // `unlocked` is `GuideModel.allows_concave_tier()` (see `GuideAllow`): every input and
-// button ANDs it into its own `enabled:`. The Add and Save button is pinned under the scroll area
-// by `EditorInspector`; while it is off its tooltip says what the form still lacks.
+// button ANDs it into its own `enabled:`. The Add and Save button is the last row of this form;
+// in Simple mode `EditorInspector` grows to fit it. While it is off its tooltip says what the form still lacks.
 export component ConcaveFormTab inherits VerticalLayout {
     in property <bool> unlocked: true;
 

@@ -45,7 +45,8 @@ pub(super) fn render_uncovered(
             .collect(),
     );
     let next = AtomicUsize::new(0);
-    let scene = super::engine::frame_scene(frame);
+    let finishes = super::engine::ray_finishes(frame);
+    let scene = super::engine::ray_scene(frame, &finishes);
     let _lease = pleochroma::renderer::tonemap::live_cpu_budget::single_core_lease();
     let _trace_lease = pleochroma::renderer::tonemap::live_cpu_budget::trace_lease();
     let threads = pleochroma::renderer::tonemap::live_cpu_budget::partition().0;
@@ -112,7 +113,8 @@ pub(super) fn render_frame(
             .collect::<Vec<_>>(),
     );
     let next = AtomicUsize::new(0);
-    let scene = super::engine::frame_scene(frame);
+    let finishes = super::engine::ray_finishes(frame);
+    let scene = super::engine::ray_scene(frame, &finishes);
     let _lease = pleochroma::renderer::tonemap::live_cpu_budget::single_core_lease();
     let _trace_lease = pleochroma::renderer::tonemap::live_cpu_budget::trace_lease();
     let threads = pleochroma::renderer::tonemap::live_cpu_budget::partition().0;
@@ -130,7 +132,7 @@ pub(super) fn render_frame(
                         .unwrap_or_else(std::sync::PoisonError::into_inner)[y]
                         .take()
                         .expect("an atomic row index is claimed exactly once");
-                    for x in 0..width {
+                    for (x, slot) in row.accum.iter_mut().enumerate().take(width) {
                         let pixel = u32::try_from(y * width + x).expect("a frame pixel fits u32");
                         let mut sum = Vec3::ZERO;
                         for tap in frame.sample_offset..frame.sample_offset + frame.spp {
@@ -142,7 +144,7 @@ pub(super) fn render_frame(
                                 whitted_tap_xyz(scene, frame.tools, planes, prep, pixel, tap, None),
                             );
                         }
-                        row.accum[x] += sum;
+                        *slot += sum;
                     }
                 }
             });

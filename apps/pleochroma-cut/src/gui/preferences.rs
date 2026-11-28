@@ -22,8 +22,8 @@
 //!   sets it before any window exists, so a change needs a restart.
 
 use crate::{
-    CompareWindow, CrystalAxisModel, LocateWindow, MainWindow, ManipulateModel, PreferencesModel,
-    RigWindow, RoughPlannerWindow, Theme, TiltWindows,
+    CompareWindow, CrystalAxisModel, LocateWindow, MainWindow, ManipulateModel, OptimizeModel,
+    PreferencesModel, RigWindow, RoughPlannerWindow, Theme, TiltWindows,
     bridge::render_thread::RenderContext,
     gui::{
         external_links::open_local_path,
@@ -387,6 +387,10 @@ pub(super) fn bind_rig_window_theme(window: &RigWindow) {
 pub(super) fn apply_loaded(ui: &MainWindow, settings: &AppSettings) {
     let prefs = ui.global::<PreferencesModel>();
     prefs.set_simple_mode(settings.ui_mode.is_simple());
+    // Optimize keeps the design's look from the start in Simple and not in Advanced. Set once
+    // here; switching modes later leaves the session's choice alone.
+    ui.global::<OptimizeModel>()
+        .set_keep_look(settings.ui_mode.is_simple());
     prefs.set_ui_scale_percent(i32::from(settings.ui_scale_percent));
     prefs.set_ui_scale_options(ModelRc::new(VecModel::from(
         ui_scale_labels()

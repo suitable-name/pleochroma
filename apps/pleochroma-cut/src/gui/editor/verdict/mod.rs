@@ -51,7 +51,8 @@ use crate::{
 use pleochroma::{geometry::meet_solver::SolvedTier, optics::LightingPreset};
 use pleochroma_cut_core::{ConstraintTier, Design};
 use pleochroma_editor::verdict::{
-    FixAction, SolveFacts, VanishNotice, VanishSnapshot, Verdict, evaluate, vanish_notice,
+    FixAction, Level, ReasonKind, SolveFacts, VanishNotice, VanishSnapshot, Verdict, evaluate,
+    vanish_notice,
 };
 use slint::{ComponentHandle, Timer, TimerMode};
 use std::{
@@ -86,9 +87,46 @@ struct Services {
     design_epoch: Arc<AtomicU64>,
 }
 
+/// What the cutter hid with the cross of the design viewport's problem banner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum HiddenBanner {
+    /// Nothing: the banner shows whenever the design has a Problem.
+    #[default]
+    Nothing,
+    /// The problem of the design as it stands, whose verdict has not landed yet: the first
+    /// Problem of the next verdict is the one that was hidden.
+    Next,
+    /// The Problem of this kind, until a verdict lands without it in front.
+    Kind(ReasonKind),
+}
+
+/// The kind of the Problem the banner words: the first reason, when it is a Problem.
+fn first_problem(verdict: &Verdict) -> Option<ReasonKind> {
+    verdict
+        .reasons
+        .first()
+        .filter(|reason| reason.level == Level::Problem)
+        .map(|reason| reason.kind)
+}
+
+/// What stays hidden once a verdict whose banner would word `problem` has landed.
+///
+/// The banner stays away while the same kind of Problem is in front (a stone that loses 67 % of
+/// its light and then 64 % is the same matter). It comes back for another kind of Problem, and
+/// after the Problem went away, so one that returns later is said again.
+fn hidden_after(hidden: HiddenBanner, problem: Option<ReasonKind>) -> HiddenBanner {
+    match (hidden, problem) {
+        (HiddenBanner::Next, Some(kind)) => HiddenBanner::Kind(kind),
+        (HiddenBanner::Kind(was), Some(kind)) if was == kind => hidden,
+        _ => HiddenBanner::Nothing,
+    }
+}
+
 /// What the UI thread remembers of the latest verdict.
 #[derive(Default)]
 struct Slot {
+    /// What the problem banner's cross hid.
+    hidden: HiddenBanner,
     /// Bumped by every request and every edit. A worker result with another serial is dropped.
     serial: u64,
     /// The verdict on screen, if any.
@@ -152,6 +190,37 @@ pub(super) fn setup_verdict(
                 present::set_vanish_notice(&ui, None);
             }
         });
+    let ui_weak = ui.as_weak();
+    ui.global::<VerdictModel>()
+        .on_problem_banner_dismiss(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                dismiss_problem_banner(&ui);
+            }
+        });
+}
+
+/// The problem banner's cross: hides the banner for the Problem it words.
+///
+/// That is the first Problem of the verdict on screen when the verdict describes the design as
+/// it stands, and otherwise (a solve that just failed, whose verdict is still on its way) the
+/// first Problem of the next verdict. [`hidden_after`] says when the banner comes back.
+fn dismiss_problem_banner(ui: &MainWindow) {
+    SLOT.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let worded = if slot.current {
+            slot.verdict.as_ref().and_then(first_problem)
+        } else {
+            None
+        };
+        slot.hidden = worded.map_or(HiddenBanner::Next, HiddenBanner::Kind);
+    });
+    present::set_problem_banner_hidden(ui, true);
+}
+
+/// Lets the problem banner show again: the document was replaced or has nothing to judge.
+fn show_problem_banner(ui: &MainWindow) {
+    SLOT.with(|cell| cell.borrow_mut().hidden = HiddenBanner::Nothing);
+    present::set_problem_banner_hidden(ui, false);
 }
 
 /// A solve's numbers reached the panel: asks for a new verdict on `design`.
@@ -176,6 +245,8 @@ pub(super) fn on_solved(ui: &MainWindow, design: &Design, solved: Option<&[Solve
         forget_vanish_baseline();
         SLOT.with(|cell| cell.borrow_mut().epoch = epoch);
         present::set_vanish_notice(ui, None);
+        // What was hidden was hidden for the document before.
+        show_problem_banner(ui);
     }
     let serial = SLOT.with(|cell| {
         let mut slot = cell.borrow_mut();
@@ -247,6 +318,7 @@ fn reset(ui: &MainWindow) {
         slot.vanish_baseline = None;
         slot.tiers.clear();
         slot.current = false;
+        slot.hidden = HiddenBanner::Nothing;
     });
     DEBOUNCE.with(Timer::stop);
     present::push_hidden(ui);
@@ -290,11 +362,15 @@ fn finish(ui: &MainWindow, serial: u64, had_solution: bool, outcome: Option<Outc
         }
     }
     let verdict = evaluate(&inputs);
-    SLOT.with(|cell| {
+    let banner_hidden = SLOT.with(|cell| {
         let mut slot = cell.borrow_mut();
+        slot.hidden = hidden_after(slot.hidden, first_problem(&verdict));
         slot.verdict = Some(verdict.clone());
         slot.current = true;
+        slot.hidden != HiddenBanner::Nothing
     });
+    // Before the verdict, so a banner that stays hidden does not show for a frame.
+    present::set_problem_banner_hidden(ui, banner_hidden);
     present::push_verdict(ui, &verdict);
     // Only a design that closes has facets to count; one that does not solve keeps the baseline.
     if inputs.solve == SolveFacts::Closed {

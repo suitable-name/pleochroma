@@ -1,4 +1,4 @@
-//! Yield/weight and proportion view-model text, the proportion verdicts, and the Edit tab's
+//! Yield/weight and proportion view-model text, the proportion verdicts, and the editor's
 //! cut-order schedule rows.
 //!
 //! The logic lives in `pleochroma_editor::view_model::yield_report` (shared with the web app); this
@@ -14,7 +14,7 @@ pub(in crate::gui::editor) use pleochroma_editor::view_model::yield_report::{
 };
 
 /// [`pleochroma_editor::view_model::yield_report::cutting_instructions_rows`], mapped
-/// to the Slint `AngleItem`s the Edit tab's schedule shows.
+/// to the Slint `AngleItem`s the editor's schedule shows.
 pub(in crate::gui::editor) fn cutting_instructions_rows(
     design: &Design,
     solved: &[SolvedTier],

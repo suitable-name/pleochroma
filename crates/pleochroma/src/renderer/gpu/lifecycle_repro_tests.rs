@@ -9,9 +9,6 @@
 
 use super::{GpuContext, compute};
 
-/// `1` makes a missing adapter a failure.
-const REQUIRE_GPU_ENV: &str = "PLEOCHROMA_REQUIRE_GPU";
-
 /// Adds its index to every cell.
 const KERNEL: &str = "
 @group(0) @binding(0) var<storage, read_write> cells: array<u32>;
@@ -27,17 +24,7 @@ fn repro_main(@builtin(global_invocation_id) gid: vec3<u32>) {
 /// The device of one lifecycle, acquired on the calling thread; `None` (the test skips) when no
 /// adapter is available and `PLEOCHROMA_REQUIRE_GPU` is not `1`.
 pub(super) fn acquire_or_skip(name: &str) -> Option<GpuContext> {
-    match GpuContext::acquire() {
-        Ok(ctx) => Some(ctx),
-        Err(error) => {
-            assert!(
-                !std::env::var(REQUIRE_GPU_ENV).is_ok_and(|value| value == "1"),
-                "{name}: {REQUIRE_GPU_ENV}=1 but no GPU is available: {error}"
-            );
-            eprintln!("skipping {name}: no adapter ({error})");
-            None
-        }
-    }
+    super::test_support::context_or_skip(name)
 }
 
 /// The tiny kernel, compiled on the calling thread.

@@ -14,7 +14,8 @@
 //! fan-out.
 
 use super::{
-    BLANK_HALF_EXTENT, EPS_FEAS, LEVEL_TOL, MIN_TRIPLE_DET, MeetTierInput, blocks::tier_sides,
+    BLANK_HALF_EXTENT, EPS_FEAS, LEVEL_TOL, MIN_TRIPLE_DET, MeetTierInput, SolveControl,
+    blocks::tier_sides,
 };
 use glam::DVec3;
 
@@ -153,15 +154,16 @@ fn flush_candidate_batch(
 /// `src/simd/mod.rs`). Lanes drain in ascending order, so the result matches an
 /// unbatched scalar solve.
 ///
-/// `cancel` is checked once per outer `a` iteration and once per middle `b` iteration,
-/// so the longest uninterrupted work is one `O(P)` inner `c` loop. Checking only per `a`
-/// would leave a whole `O(P^2)` chunk unobserved. On a set flag this returns `None` and
-/// discards the partial scan. `cancel` is `None` for callers without a
-/// [`super::SolveControl`]; that costs one `Option::is_some` check per iteration.
+/// `control` is polled ([`super::SolveControl::is_cancelled`], so a cancel flag and a stop
+/// predicate alike) once per outer `a` iteration and once per middle `b` iteration, so the
+/// longest uninterrupted work is one `O(P)` inner `c` loop. Checking only per `a` would
+/// leave a whole `O(P^2)` chunk unobserved. On a cancel this returns `None` and discards
+/// the partial scan. `control` is `None` for callers without a [`super::SolveControl`];
+/// that costs one `Option::is_some` check per iteration.
 pub(super) fn enumerate_candidate_vertices_cancellable(
     planes: &[SolvePlane],
     first_real: usize,
-    cancel: Option<&std::sync::atomic::AtomicBool>,
+    control: Option<&SolveControl<'_>>,
 ) -> Option<Vec<CandidateVertex>> {
     let mut soa = crate::simd::PlanesSoA64::with_capacity(planes.len());
     for q in planes {
@@ -178,7 +180,7 @@ pub(super) fn enumerate_candidate_vertices_cancellable(
     let mut batch = crate::simd::TripleBatch::default();
     let mut owner_meta = [[0usize; 3]; crate::simd::TRIPLE_LANES];
     for a in first_real..p {
-        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+        if control.is_some_and(SolveControl::is_cancelled) {
             return None;
         }
         for b in (a + 1)..p {
@@ -189,7 +191,7 @@ pub(super) fn enumerate_candidate_vertices_cancellable(
             // chunk's own worst-case latency could still exceed a caller's
             // cancel budget in an unoptimized build. Checking per `b` bounds
             // the uninterrupted unit of work to one `O(P)` inner `c` loop.
-            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            if control.is_some_and(SolveControl::is_cancelled) {
                 return None;
             }
             for c in (b + 1)..p {
@@ -222,7 +224,15 @@ pub(super) fn sort_total_order(vals: &mut [f64]) {
 /// descending `partial_cmp` order and reversed [`f64::total_cmp`] order coincide, so
 /// [`sort_total_order`] gives the same output.
 pub(super) fn group_levels(mut vals: Vec<f64>) -> Vec<f64> {
-    sort_total_order(&mut vals);
+    group_levels_in(&mut vals)
+}
+
+/// [`group_levels`] on values the caller keeps: `vals` is sorted in place, so a caller that
+/// groups many times can refill one buffer instead of handing over a new vector each time.
+/// The levels are those of [`group_levels`] on the same values, bit for bit: a sort in a
+/// total order has one result, whatever order the values came in.
+pub(super) fn group_levels_in(vals: &mut [f64]) -> Vec<f64> {
+    sort_total_order(vals);
     let mut levels: Vec<f64> = Vec::new();
     for &v in vals.iter().rev() {
         match levels.last() {
@@ -239,8 +249,11 @@ pub(super) fn group_levels(mut vals: Vec<f64>) -> Vec<f64> {
 /// copies off any meet vertex. Falls back to the unfiltered list when the filter would
 /// empty it.
 ///
-/// Each other instance's `n_j . v` values are sorted once, so membership is a binary
-/// search per level.
+/// `levels` must be descending, as [`group_levels`] returns them. For each other instance
+/// the values `n_j . v` are scanned once, unsorted: the levels a value supports form one
+/// contiguous run of `levels` (found by two binary searches) and are marked. The test per
+/// level is `head - tol <= val <= head + tol` in [`f64::total_cmp`] order, so non-finite
+/// values stay consistent with it on every input.
 pub(super) fn filter_levels_by_instance_support(
     levels: Vec<f64>,
     normals_i: &[DVec3],
@@ -249,39 +262,43 @@ pub(super) fn filter_levels_by_instance_support(
     if normals_i.len() < 2 || levels.is_empty() {
         return levels;
     }
-    let sorted_per_instance: Vec<Vec<f64>> = normals_i[1..]
-        .iter()
-        .map(|&nj| {
-            let mut vals: Vec<f64> = usable.iter().map(|c| nj.dot(c.v)).collect();
-            sort_total_order(&mut vals);
-            vals
-        })
-        .collect();
     let tol = 4.0 * LEVEL_TOL;
-    let supported: Vec<f64> = levels
-        .iter()
-        .copied()
-        .filter(|&head| {
-            sorted_per_instance
-                .iter()
-                .all(|vals| any_within_tol(vals, head, tol))
-        })
-        .collect();
-    if supported.is_empty() {
-        levels
-    } else {
-        supported
+    let mut supported = vec![true; levels.len()];
+    let mut hit = vec![false; levels.len()];
+    for &nj in &normals_i[1..] {
+        hit.fill(false);
+        let mut marked = 0usize;
+        'values: for c in usable {
+            let val = nj.dot(c.v);
+            // Levels whose lower bound is above `val` come first, then those whose upper
+            // bound is still at or above it; the run between the two partitions is hit.
+            let first = levels.partition_point(|&head| (head - tol).total_cmp(&val).is_gt());
+            let end = levels.partition_point(|&head| (head + tol).total_cmp(&val).is_ge());
+            for flag in hit.iter_mut().take(end).skip(first) {
+                if !*flag {
+                    *flag = true;
+                    marked += 1;
+                    if marked == levels.len() {
+                        break 'values;
+                    }
+                }
+            }
+        }
+        let mut any_left = false;
+        for (keep, &was_hit) in supported.iter_mut().zip(&hit) {
+            *keep &= was_hit;
+            any_left |= *keep;
+        }
+        if !any_left {
+            return levels;
+        }
     }
-}
-
-/// `true` iff `sorted` (ascending, `total_cmp` order) has a value within `tol` of
-/// `target`, via binary search instead of a full scan. `total_cmp` (not `<`) drives
-/// the search so it stays consistent with `sorted`'s own order on every input,
-/// including the non-finite values a degenerate triple could in principle produce.
-fn any_within_tol(sorted: &[f64], target: f64, tol: f64) -> bool {
-    let lower = target - tol;
-    let idx = sorted.partition_point(|v| v.total_cmp(&lower).is_lt());
-    idx < sorted.len() && sorted[idx].total_cmp(&(target + tol)).is_le()
+    levels
+        .iter()
+        .zip(&supported)
+        .filter(|&(_, &keep)| keep)
+        .map(|(&head, _)| head)
+        .collect()
 }
 
 #[cfg(test)]
@@ -415,6 +432,31 @@ mod tests {
         }
     }
 
+    /// Phase 3 refills one buffer for every tier visit. `group_levels_in` on a buffer that is
+    /// cleared and refilled must give the levels of `group_levels` on a fresh vector, bit for
+    /// bit, whatever the buffer held before and however long it was.
+    #[test]
+    fn group_levels_in_a_refilled_buffer_matches_a_fresh_vector() {
+        let mut state = 11u64;
+        let mut buffer: Vec<f64> = Vec::new();
+        for len in [5000_usize, 37, 0, 1200, 1, 5000] {
+            let vals: Vec<f64> = (0..len)
+                .map(|_| {
+                    let base = (lcg(&mut state).abs() * 40.0).floor().mul_add(0.05, 0.1);
+                    (lcg(&mut state) * 3.0).mul_add(LEVEL_TOL, base)
+                })
+                .collect();
+            buffer.clear();
+            buffer.extend(vals.iter().copied());
+            let got = group_levels_in(&mut buffer);
+            let want = group_levels(vals);
+            assert_eq!(got.len(), want.len(), "{len} values");
+            for (one, other) in got.iter().zip(&want) {
+                assert_eq!(one.to_bits(), other.to_bits(), "{len} values");
+            }
+        }
+    }
+
     /// The binary-search `filter_levels_by_instance_support` must return
     /// exactly the same levels, in the same order, as the linear-scan
     /// reference above, on seeded synthetic levels/candidates.
@@ -448,6 +490,85 @@ mod tests {
             let want = filter_levels_by_instance_support_linear(&levels, &normals_i, &usable);
             let got = filter_levels_by_instance_support(levels, &normals_i, &usable);
             assert_eq!(want, got);
+        }
+    }
+
+    /// Sort-and-binary-search reference with the same `total_cmp` predicate, for the
+    /// unsorted-scan version above.
+    fn filter_levels_by_instance_support_sorted(
+        levels: &[f64],
+        normals_i: &[DVec3],
+        usable: &[&CandidateVertex],
+    ) -> Vec<f64> {
+        if normals_i.len() < 2 || levels.is_empty() {
+            return levels.to_vec();
+        }
+        let tol = 4.0 * LEVEL_TOL;
+        let sorted_per_instance: Vec<Vec<f64>> = normals_i[1..]
+            .iter()
+            .map(|&nj| {
+                let mut vals: Vec<f64> = usable.iter().map(|c| nj.dot(c.v)).collect();
+                sort_total_order(&mut vals);
+                vals
+            })
+            .collect();
+        let supported: Vec<f64> = levels
+            .iter()
+            .copied()
+            .filter(|&head| {
+                sorted_per_instance.iter().all(|vals| {
+                    let lower = head - tol;
+                    let idx = vals.partition_point(|v| v.total_cmp(&lower).is_lt());
+                    idx < vals.len() && vals[idx].total_cmp(&(head + tol)).is_le()
+                })
+            })
+            .collect();
+        if supported.is_empty() {
+            levels.to_vec()
+        } else {
+            supported
+        }
+    }
+
+    /// The unsorted scan returns the sorted version's levels bit for bit, including
+    /// non-finite and signed-zero values, and levels placed exactly on the tolerance edge.
+    #[test]
+    fn filter_levels_by_instance_support_matches_sorted_reference_with_non_finite_values() {
+        let mut state = 21u64;
+        let tol = 4.0 * LEVEL_TOL;
+        for _case in 0..200 {
+            let normals_i = vec![DVec3::X, DVec3::X, DVec3::Y, DVec3::Z];
+            let owned_verts: Vec<CandidateVertex> = (0..24)
+                .map(|k| {
+                    let v = match k % 8 {
+                        0 => DVec3::new(f64::NAN, f64::NAN, f64::NAN),
+                        1 => DVec3::new(-f64::NAN, 0.0, 0.0),
+                        2 => DVec3::new(f64::INFINITY, -0.0, 0.0),
+                        3 => DVec3::new(0.0, -0.0, -0.0),
+                        // Exactly one tolerance above a level of the grid below.
+                        4 => DVec3::new(0.0, 0.5 + tol, 0.5 - tol),
+                        _ => DVec3::new(lcg(&mut state), lcg(&mut state), lcg(&mut state)) * 2.0,
+                    };
+                    CandidateVertex {
+                        v,
+                        violated: None,
+                        owners: [0, 1, 2],
+                    }
+                })
+                .collect();
+            let usable: Vec<&CandidateVertex> = owned_verts.iter().collect();
+            let levels: Vec<f64> = {
+                let mut v: Vec<f64> = (0..8).map(|_| lcg(&mut state) * 2.0).collect();
+                v.push(0.5);
+                v.sort_by(|x, y| y.partial_cmp(x).unwrap());
+                v
+            };
+            let want = filter_levels_by_instance_support_sorted(&levels, &normals_i, &usable);
+            let got = filter_levels_by_instance_support(levels, &normals_i, &usable);
+            assert_eq!(want.len(), got.len());
+            for (w, g) in want.iter().zip(&got) {
+                assert_eq!(w.to_bits(), g.to_bits());
+            }
         }
     }
 

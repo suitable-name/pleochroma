@@ -3,27 +3,23 @@
 //! not bind changes nothing, and every stage and ranking keeps it.
 
 use super::{
-    Axis, CandidateDesign, CutOrder, CutPlan, FINAL_LAYOUTS, Grid, LayoutCaps, LayoutGroup,
-    PlacedStone, PlanInput, PlanProgress, PlanSettings, RoughBase, RoughBlock, RoughLayout,
-    RoughModel, StonePose, best_layout, build_piece_table, choose_grid,
+    CandidateDesign, CutOrder, FINAL_LAYOUTS, Grid, LayoutCaps, LayoutGroup, PlanInput,
+    PlanProgress, PlanSettings, RoughBase, RoughBlock, RoughLayout, RoughModel, best_layout_valued,
+    build_piece_table, choose_grid,
     dp::run_order_dp,
-    finish_plan, finish_plan_lanes, merge_and_rank, merge_and_rank_capped, merge_and_rank_within,
+    finish_plan, finish_plan_lanes, merge_and_rank, merge_and_rank_valued,
     pareto::sanitize,
-    pareto_front,
-    piece::{Norm, stone_value, usable_rough},
-    plan_alternatives, plan_alternatives_lanes, plan_design_cap, plan_rough_for_order,
-    rank_indices, rank_indices_within, refine, refine_capped,
+    pareto_front, plan_alternatives, plan_alternatives_lanes, plan_design_cap,
+    plan_rough_for_order, rank_indices, rank_indices_valued, refine, refine_capped,
     shape::mesh_fixture::box_hull,
     tests::{
-        Lcg, assert_layout_geometry, box_design, close, cube, plan, random_designs, settings_with,
+        LANES, Lcg, assert_layout_geometry, box_design, close, cube, plan, random_designs,
+        settings_with,
     },
+    tests_assembly::layout,
     tests_design_cap::mixed_best,
-    uniform::{cell_size, enumerate_grids},
     uniform_layouts, uniform_layouts_lanes,
 };
-
-/// Lane counts below, at and above the work available in the small fixtures.
-const LANES: [usize; 3] = [1, 3, 7];
 
 /// Settings with the design cap `max_designs` and the stone cap `max_stones` (`0` is none).
 fn capped(
@@ -305,7 +301,7 @@ fn the_chain_and_the_alternatives_keep_the_stone_cap() {
         assert!(group.layouts.iter().all(|l| l.stone_count() <= 2));
     }
     let last = chain.last().expect("a group");
-    let last_best = best_layout(&last.layouts).expect("a layout");
+    let last_best = best_layout_valued(&last.layouts, &[]).expect("a layout");
     assert_eq!(last_best.design_count(), 1);
 
     let alternatives =
@@ -316,26 +312,91 @@ fn the_chain_and_the_alternatives_keep_the_stone_cap() {
     }
 }
 
+#[test]
+fn the_capped_uniform_pass_matches_a_hand_count_of_the_cube_bar() {
+    // 40 x 6 x 6 mm of cubes, kerf 0.3, allowance 0.2: the stone is limited by the 6 mm
+    // sides to 6 - 0.4 = 5.6 mm, so n cells along the bar give n cubes of 5.6 mm as long as
+    // a cell is longer than that: four cells (9.775 mm each) hold 4 * 5.6^3 = 702.464 mm^3.
+    // No grid of at most four cells with more than one cell across the bar does better.
+    let rough = RoughBlock {
+        x_mm: 40.0,
+        y_mm: 6.0,
+        z_mm: 6.0,
+    };
+    let settings = capped(4, 4, 0.3, 0.2, 1.0);
+    let layouts =
+        uniform_layouts(&rough, &settings, &[box_design(100)], &mut |_| true).expect("uniform");
+    let best = layouts
+        .iter()
+        .map(|layout| layout.total_volume_mm3)
+        .fold(0.0, f64::max);
+    assert!(
+        close(best, 4.0 * 5.6_f64.powi(3), 1e-9),
+        "{best} vs {}",
+        4.0 * 5.6_f64.powi(3)
+    );
+    let four = layouts
+        .iter()
+        .find(|layout| layout.stone_count() == 4)
+        .expect("the four-cube layout");
+    for stone in &four.stones {
+        assert!(close(stone.stone_size_mm[1], 5.6, 1e-9));
+        assert!(close(stone.pose.mm_per_unit, 5.6, 1e-9));
+    }
+}
+
 /// The best total of an equal-cell layout of one design in `rough`, over every grid of at most
 /// `cells` cells, every design and every assignment: the closed form of the uniform pass.
+///
+/// Written out from the physics, without the planner's own grid, cell or scale functions: a
+/// cell of `n` along an axis of usable length `u` is `(u + kerf) / n - kerf` long, the stone
+/// loses the allowance on both sides, and a design of dimensions `(w, l, h)` placed with
+/// dimension `j` along axis `perm[j]` scales until the first of its dimensions touches the
+/// cell wall. Its volume is `volume / w^3` times the cube of that scale.
 fn best_equal_cells(
     rough: &RoughBlock,
     settings: &PlanSettings,
     designs: &[CandidateDesign],
     cells: usize,
 ) -> f64 {
-    let usable = usable_rough(rough, settings.skin_mm);
-    let a2 = 2.0 * settings.allowance_mm;
+    /// Every way to lay the three dimensions of a design along the three axes of a cell.
+    const PERMUTATIONS: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let usable = [rough.x_mm, rough.y_mm, rough.z_mm]
+        .map(|length| 2.0_f64.mul_add(-settings.skin_mm, length).max(0.0));
+    let narrowest = settings.min_width_mm * (1.0 - 1e-12);
     let mut best = 0.0_f64;
-    for counts in enumerate_grids(cells) {
-        let piece = cell_size(&usable, settings.kerf_mm, counts).map(|size| size - a2);
-        let stones = counts.iter().product::<usize>() as f64;
-        for design in designs {
-            let norm = Norm::of(design);
-            for orient in 0..6 {
-                let value = stone_value(&norm, orient, piece, settings.min_width_mm);
-                if value > 0.0 {
-                    best = best.max(stones * value);
+    for nx in 1..=cells {
+        for ny in 1..=cells / nx {
+            for nz in 1..=cells / (nx * ny) {
+                let counts = [nx, ny, nz];
+                let stones = (nx * ny * nz) as f64;
+                let cell = [0, 1, 2].map(|axis| {
+                    let along =
+                        (usable[axis] + settings.kerf_mm) / counts[axis] as f64 - settings.kerf_mm;
+                    2.0_f64.mul_add(-settings.allowance_mm, along)
+                });
+                for design in designs {
+                    let dims = [
+                        1.0,
+                        design.length / design.width,
+                        design.height / design.width,
+                    ];
+                    let per_cube = design.volume / design.width.powi(3);
+                    for perm in PERMUTATIONS {
+                        let width = (0..3)
+                            .map(|j| cell[perm[j]] / dims[j])
+                            .fold(f64::INFINITY, f64::min);
+                        if width > 0.0 && width >= narrowest {
+                            best = best.max(stones * per_cube * width.powi(3));
+                        }
+                    }
                 }
             }
         }
@@ -387,7 +448,9 @@ fn capped_lanes_match_serial() {
     let grid = choose_grid(&rough, &settings);
     let mixed = order_layouts(&grid, &designs);
     assert!(mixed.iter().all(|l| l.stone_count() <= 3));
-    let best = best_layout(&mixed).expect("a feasible layout").clone();
+    let best = best_layout_valued(&mixed, &[])
+        .expect("a feasible layout")
+        .clone();
 
     let alternatives =
         plan_alternatives(&grid, &designs, &best, &mut |_| true).expect("alternatives");
@@ -526,38 +589,10 @@ fn the_grid_does_not_depend_on_the_stone_cap() {
     }
 }
 
-/// A layout of `(entry_id, volume)` stones with hand-set totals.
-fn fake_layout(stones: &[(i64, f64)]) -> RoughLayout {
-    let placed = |&(entry_id, volume): &(i64, f64)| PlacedStone {
-        entry_id,
-        piece_origin_mm: [0.0; 3],
-        piece_size_mm: [1.0; 3],
-        stone_size_mm: [1.0; 3],
-        table_axis: Axis::Y,
-        carat: volume / 10.0,
-        volume_mm3: volume,
-        pose: StonePose {
-            center_mm: [0.0; 3],
-            axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-            mm_per_unit: 1.0,
-        },
-    };
-    let total: f64 = stones.iter().map(|stone| stone.1).sum();
-    RoughLayout {
-        cut_order: CutOrder::Xyz,
-        stones: stones.iter().map(placed).collect(),
-        cut_plan: CutPlan { slabs: Vec::new() },
-        total_carat: total / 10.0,
-        total_volume_mm3: total,
-        yield_fraction: 0.1,
-        exact_fit: false,
-    }
-}
-
 #[test]
 fn the_layout_caps_admit_by_designs_and_stones_with_a_minimum_of_one() {
-    let two_of_one = fake_layout(&[(1, 5.0), (1, 5.0)]);
-    let three_designs = fake_layout(&[(1, 5.0), (2, 4.0), (3, 3.0)]);
+    let two_of_one = layout(&[(1, 5.0), (1, 5.0)]);
+    let three_designs = layout(&[(1, 5.0), (2, 4.0), (3, 3.0)]);
     let caps = |max_designs, max_stones| LayoutCaps {
         max_designs,
         max_stones,
@@ -570,8 +605,8 @@ fn the_layout_caps_admit_by_designs_and_stones_with_a_minimum_of_one() {
     assert!(caps(3, 3).admits(&three_designs));
     assert!(!caps(3, 2).admits(&three_designs));
     // A layout without a stone is never admitted, and a cap of zero counts as one.
-    assert!(!LayoutCaps::NONE.admits(&fake_layout(&[])));
-    assert!(caps(0, 0).admits(&fake_layout(&[(1, 5.0)])));
+    assert!(!LayoutCaps::NONE.admits(&layout(&[])));
+    assert!(caps(0, 0).admits(&layout(&[(1, 5.0)])));
     assert!(!caps(0, 0).admits(&two_of_one));
     assert_eq!(
         LayoutCaps::designs_only(2),
@@ -594,11 +629,11 @@ fn the_layout_caps_admit_by_designs_and_stones_with_a_minimum_of_one() {
 #[test]
 fn the_within_rankings_filter_before_the_dedup_and_the_per_set_cap() {
     // Five layouts of design 1 (and one of three designs) in the same ranked list.
-    let one = fake_layout(&[(1, 100.0)]);
-    let two = fake_layout(&[(1, 75.0), (1, 75.0)]);
-    let mixed = fake_layout(&[(1, 100.0), (2, 60.0), (3, 40.0)]);
-    let four = fake_layout(&[(1, 47.5), (1, 47.5), (1, 47.5), (1, 47.5)]);
-    let five = fake_layout(&[(1, 24.0), (1, 24.0), (1, 24.0), (1, 24.0), (1, 24.0)]);
+    let one = layout(&[(1, 100.0)]);
+    let two = layout(&[(1, 75.0), (1, 75.0)]);
+    let mixed = layout(&[(1, 100.0), (2, 60.0), (3, 40.0)]);
+    let four = layout(&[(1, 47.5), (1, 47.5), (1, 47.5), (1, 47.5)]);
+    let five = layout(&[(1, 24.0), (1, 24.0), (1, 24.0), (1, 24.0), (1, 24.0)]);
     let all = vec![one.clone(), two.clone(), mixed, four.clone(), five];
     let caps = LayoutCaps {
         max_designs: 2,
@@ -608,7 +643,7 @@ fn the_within_rankings_filter_before_the_dedup_and_the_per_set_cap() {
     // The cap applies first: design 1's best three (four, two, one stones) all qualify. Cutting
     // the plain ranking down afterwards loses the one-stone layout, which the per-set limit
     // already dropped for the five-stone one.
-    let within = merge_and_rank_within(all.clone(), 10, caps);
+    let within = merge_and_rank_valued(all.clone(), 10, caps, &[]);
     assert_eq!(within, vec![four.clone(), two.clone(), one]);
     let late: Vec<RoughLayout> = merge_and_rank(all.clone(), 10)
         .into_iter()
@@ -617,15 +652,11 @@ fn the_within_rankings_filter_before_the_dedup_and_the_per_set_cap() {
     assert_eq!(late, vec![four, two]);
 
     // The indices agree, and the narrower forms are the same function.
-    let indices = rank_indices_within(&all, 10, caps);
+    let indices = rank_indices_valued(&all, 10, caps, &[]);
     assert_eq!(indices, vec![3, 1, 0]);
     assert_eq!(
-        rank_indices_within(&all, 10, LayoutCaps::NONE),
+        rank_indices_valued(&all, 10, LayoutCaps::NONE, &[]),
         rank_indices(&all, 10)
-    );
-    assert_eq!(
-        merge_and_rank_capped(all.clone(), 10, 2),
-        merge_and_rank_within(all.clone(), 10, LayoutCaps::designs_only(2))
     );
 
     // The partial ranking of a stopped plan keeps both caps too.
@@ -635,11 +666,11 @@ fn the_within_rankings_filter_before_the_dedup_and_the_per_set_cap() {
     }];
     let extra = all[3..].to_vec();
     assert_eq!(
-        super::partial_ranking_within(&groups, extra.clone(), caps),
-        merge_and_rank_within(all.clone(), FINAL_LAYOUTS, caps)
+        super::partial_ranking_valued(&groups, extra.clone(), caps, &[]),
+        merge_and_rank_valued(all.clone(), FINAL_LAYOUTS, caps, &[])
     );
     assert_eq!(
-        super::partial_ranking_within(&groups, extra, LayoutCaps::NONE),
+        super::partial_ranking_valued(&groups, extra, LayoutCaps::NONE, &[]),
         merge_and_rank(all, FINAL_LAYOUTS)
     );
 }

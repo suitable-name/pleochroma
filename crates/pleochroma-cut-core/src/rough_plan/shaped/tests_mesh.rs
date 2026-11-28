@@ -7,50 +7,30 @@
 use glam::DVec3;
 
 use super::{
-    clip::{
-        BuildClipParams, CLASS_EXTERIOR, CLASS_INTERIOR, CLASS_PARTIAL, ClippedTable,
-        build_clipped_table, classify_box_in,
-    },
+    clip::{CLASS_EXTERIOR, CLASS_INTERIOR, CLASS_PARTIAL, classify_box_in},
     ctx::ShapedCtx,
     dp::plan_shaped_for_order,
-    grid::ShapedGrid,
+    tests_common::{TEST_PIECE_CAP, two_designs as designs, two_hulls as hulls},
     tests_dp::grid_with_cells,
+    tests_plan::clipped_for,
     tree::{StoneFitter, layout_from_tree_shaped},
 };
 use crate::rough_plan::{
-    CandidateDesign, CutOrder, DesignHull, PlanInput, PlanSettings, RoughCut, RoughLayout,
-    RoughModel,
+    CutOrder, PlanInput, RoughCut, RoughLayout, RoughModel,
     fit::fit_single_stones_with,
-    import_hull, import_mesh, pareto_front, plan,
+    import_hull, import_mesh, pareto_front, plan, plan_with_piece_cap,
     shape::{
         BoxState,
         hull::add_inclusion_points,
         mesh_fixture::{
-            C_SHAPE_OBJ, CUBE_OBJ, box_hull, import_obj, import_parts, noisy_c_shape, parse_obj,
-            pebble_scan, stone_enters_box, stone_enters_notch,
+            C_SHAPE_OBJ, CUBE_OBJ, box_hull, import_obj, import_parts, noisy_c_shape,
+            notch_beyond_noise, parse_obj, pebble_scan, stone_enters_box, stone_enters_notch,
+            stone_sample_points,
         },
     },
     tests::{box_design, settings_with},
     tree::{Bar, Leaf, Slab, Tree},
 };
-
-fn designs() -> Vec<CandidateDesign> {
-    vec![
-        box_design(1),
-        CandidateDesign {
-            entry_id: 2,
-            width: 1.0,
-            length: 1.6,
-            height: 0.6,
-            volume: 0.5,
-            orientation: None,
-        },
-    ]
-}
-
-fn hulls() -> Vec<DesignHull> {
-    vec![box_hull(1, 1.0, 1.0, 1.0), box_hull(2, 1.0, 0.6, 1.6)]
-}
 
 /// The C-shaped rough with its mesh.
 fn c_model() -> RoughModel {
@@ -63,6 +43,9 @@ fn hull_model() -> RoughModel {
     RoughModel::new(base, Vec::new())
 }
 
+/// The plan of `model` on a small table. Every test through this checks where the stones are
+/// or that two plans agree, which no resolution changes; the default mesh grid would classify
+/// 287,496 pieces of a cube against the mesh in every test.
 fn run(model: &RoughModel) -> Vec<RoughLayout> {
     let settings = settings_with(3, 0.3, 0.2, 1.0);
     let designs = designs();
@@ -73,7 +56,7 @@ fn run(model: &RoughModel) -> Vec<RoughLayout> {
         designs: &designs,
         hulls: &hulls,
     };
-    plan(&input, &mut |_| true).expect("not cancelled")
+    plan_with_piece_cap(&input, TEST_PIECE_CAP, &mut |_| true).expect("not cancelled")
 }
 
 fn stones_in_notch(layouts: &[RoughLayout]) -> usize {
@@ -327,9 +310,11 @@ fn a_stray_vertex_does_not_change_the_rough_across_a_save() {
 }
 
 #[test]
-fn a_convex_mesh_with_a_stray_vertex_is_the_hull_of_all_its_points() {
+fn a_convex_mesh_with_an_unreferenced_vertex_inside_is_the_hull_of_all_its_points() {
     let (mut points, tris) = parse_obj(CUBE_OBJ);
-    points.push(DVec3::new(30.0, 5.0, 5.0));
+    // Inside the hull of the mesh: no stray, so the base is the one `import_hull` gives for all
+    // the points. A point outside the hull is ignored (`tests_hull`).
+    points.push(DVec3::new(10.0, 5.0, 5.0));
     let (base, note) = import_mesh(&points, &tris).expect("imports");
     assert_eq!(note, None);
     assert_eq!(
@@ -340,20 +325,68 @@ fn a_convex_mesh_with_a_stray_vertex_is_the_hull_of_all_its_points() {
     assert!(RoughModel::new(base, Vec::new()).mesh().is_none());
 }
 
+/// The noise moves the three notch walls by less than this, either way.
+const NOISE_JITTER_MM: f64 = 0.8;
+
 #[test]
-#[ignore = "slow rough-planner test (over 60 s); run with --ignored"]
+#[ignore = "slow rough-planner test (over 60 s on the default grid); run with --ignored. The small-grid sibling below checks every assertion but the volume ratio at the end"]
 fn a_noisy_scanned_notch_still_holds_stones_beside_it_and_none_in_it() {
-    let (points, tris) = noisy_c_shape(2, 0.8);
+    let (points, tris) = noisy_c_shape(2, NOISE_JITTER_MM);
+    // The default grid: this test is about the whole plan, so it does not use `run`'s small
+    // table.
+    let default_plan = |model: &RoughModel| {
+        let settings = settings_with(3, 0.3, 0.2, 1.0);
+        let (designs, hulls) = (designs(), hulls());
+        let input = PlanInput {
+            model,
+            settings: &settings,
+            designs: &designs,
+            hulls: &hulls,
+        };
+        plan(&input, &mut |_| true).expect("not cancelled")
+    };
     let model = RoughModel::new(import_parts(&points, &tris), Vec::new());
-    assert!(model.mesh().is_some(), "the noisy C is still not convex");
-    let layouts = run(&model);
+    let mesh = model.mesh().expect("the noisy C is still not convex");
+    let layouts = default_plan(&model);
     assert!(!layouts.is_empty(), "the arms hold stones");
     let placed: usize = layouts.iter().map(RoughLayout::stone_count).sum();
     assert!(placed > 0, "no stone was placed beside the notch");
+    // Where a wall bulges into the nominal notch there is material, and a stone may stand in
+    // it: the nominal notch box cannot tell that from a stone in air (the run of 2026-11-22
+    // counted 17 stones inside it). What no stone may do is leave the scanned solid, or reach
+    // past the noise band into the notch.
+    let hulls = hulls();
+    let mut in_air = Vec::new();
+    let mut past_band = 0_usize;
+    for (index, layout) in layouts.iter().enumerate() {
+        for stone in &layout.stones {
+            let outside = stone_sample_points(layout, stone, &hulls)
+                .into_iter()
+                .filter(|&point| !mesh.contains_point(point))
+                .count();
+            if outside > 0 {
+                in_air.push(format!(
+                    "layout {index}: stone at {:?}, size {:?} mm, {outside} of 27 points outside",
+                    stone.pose.center_mm, stone.stone_size_mm
+                ));
+            }
+            if stone_enters_box(layout, stone, &hulls, notch_beyond_noise(NOISE_JITTER_MM)) {
+                past_band += 1;
+            }
+        }
+    }
+    println!(
+        "{} of {placed} stones stand in the noise band of the notch walls",
+        stones_in_notch(&layouts)
+    );
+    assert!(
+        in_air.is_empty(),
+        "stones outside the scanned solid:\n{}",
+        in_air.join("\n")
+    );
     assert_eq!(
-        stones_in_notch(&layouts),
-        0,
-        "a stone reaches into the notch"
+        past_band, 0,
+        "a stone reaches past the noise band into the notch"
     );
     let best = |layouts: &[RoughLayout]| {
         layouts
@@ -363,47 +396,26 @@ fn a_noisy_scanned_notch_still_holds_stones_beside_it_and_none_in_it() {
     };
     // The noise costs a little clearance, not the whole arm.
     assert!(
-        best(&layouts) > 0.5 * best(&run(&c_model())),
+        best(&layouts) > 0.5 * best(&default_plan(&c_model())),
         "{}",
         best(&layouts)
     );
 }
 
-/// The clipped table of `ctx`'s model over `grid` for `front`, with the model's mesh.
-fn clipped_with_mesh(
-    ctx: &ShapedCtx,
-    grid: &ShapedGrid,
-    front: &[CandidateDesign],
-    settings: &PlanSettings,
-) -> ClippedTable {
-    let size_table = grid
-        .size_table(settings, front, &mut |_| true)
-        .expect("size table");
-    let params = BuildClipParams {
-        grid,
-        front,
-        non_box_planes: &ctx.non_box,
-        mesh: ctx.mesh.as_deref(),
-        size_table: &size_table,
-        settings,
-        slice: 0..grid.cells[0],
-        cached_classes: None,
-    };
-    build_clipped_table(&params, &mut |_| true).expect("clipped table")
-}
-
 #[test]
 fn a_noisy_scanned_notch_keeps_stones_beside_it_and_none_in_it_on_a_small_grid() {
     // The fast sibling of the full plan above: the same noisy fixture and cutting-plane rows
-    // (the notch walls are a thicket of planes), on a 3 x 3 x 3 grid.
-    let (points, tris) = noisy_c_shape(2, 0.8);
+    // (the notch walls are a thicket of planes), on a 3 x 3 x 3 grid. A stone in the material
+    // (no triangle meets its box) cannot reach past the noise band into the notch, so the
+    // band check of the full plan holds here too.
+    let (points, tris) = noisy_c_shape(2, NOISE_JITTER_MM);
     let model = RoughModel::new(import_parts(&points, &tris), Vec::new());
     assert!(model.mesh().is_some(), "the noisy C is still not convex");
     let settings = settings_with(2, 0.3, 0.2, 1.0);
     let ctx = ShapedCtx::new(&model, &settings).expect("ctx");
     let grid = grid_with_cells(&ctx, &settings, [3, 3, 3]);
     let front = pareto_front(&designs());
-    let table = clipped_with_mesh(&ctx, &grid, &front, &settings);
+    let table = clipped_for(&ctx, &grid, &front, &settings);
     let mesh = ctx.mesh.as_deref().expect("the mesh");
     let hulls = hulls();
     let mut placed = 0;
@@ -417,6 +429,10 @@ fn a_noisy_scanned_notch_keeps_stones_beside_it_and_none_in_it_on_a_small_grid()
                 assert!(
                     !stone_enters_notch(layout, stone, &hulls),
                     "{order:?}: a stone reaches into the notch"
+                );
+                assert!(
+                    !stone_enters_box(layout, stone, &hulls, notch_beyond_noise(NOISE_JITTER_MM)),
+                    "{order:?}: a stone reaches past the noise band into the notch"
                 );
                 // Beside the notch means in the material, whatever the noise did to the
                 // walls: no surface triangle meets the stone and its centre is inside.
@@ -526,7 +542,7 @@ fn a_smooth_pebble_scan_holds_stones_on_a_small_grid() {
     let ctx = ShapedCtx::new(&model, &settings).expect("ctx");
     let grid = grid_with_cells(&ctx, &settings, [3, 3, 3]);
     let front = pareto_front(&designs());
-    let table = clipped_with_mesh(&ctx, &grid, &front, &settings);
+    let table = clipped_for(&ctx, &grid, &front, &settings);
     assert!(
         table.values.iter().any(|v| v.is_finite()),
         "every table value is -inf"

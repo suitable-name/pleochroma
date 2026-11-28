@@ -2,35 +2,45 @@
 
 ## What You Will Do
 
-This chapter covers the Edit tab's Solid viewport: a second, independent
-view of your design's actual solved shape, shown alongside the ordinary
-spectral render. You will learn the view choices and combinations, how to orbit, zoom,
-and pick facets, how the Cut slider shows the stone step by step, what hover
-and click do, the hatched and outlined
+This chapter covers the picture of the Design place: one viewport that shows your
+design's actual solved shape, flat-shaded, and the same stone as a physically based
+spectral render, in whichever view you choose. You will learn the view choices and
+combinations, how to orbit, zoom, and pick facets, how the Cut slider shows the stone
+step by step, what hover and click do, the hatched and outlined
 overlays, and what the "Not solved" banner means here versus in Chapter 5
 — including the case where an edit genuinely does not solve at all.
 
-## Why a Second Viewport
+## One Picture, Several Views
 
-The Live Render viewport shows a physically based spectral render — the
+The traced views (Path-Traced and Ray-Traced) show a physically based render — the
 gem as light actually behaves in it, in whatever material you have chosen.
-It is expensive to keep exactly current, so (per Chapter 5) it only
-refreshes on an explicit Solve. The Solid viewport is a much cheaper,
+A path-traced picture is expensive to keep exactly current, so (per Chapter 5) it only
+refreshes on an explicit Solve. The Solid view is a much cheaper,
 flat-shaded rendering of the same solved geometry, built for one job:
 letting you see and pick individual facets while you edit, updated after
-almost every change — not just after Solve.
+almost every change — not just after Solve. All views share one camera, one
+toolbar and one set of side-panel tabs, so you switch between them without
+changing place.
+
+**A library design on the picture.** When you click a design in the library, it
+opens in the editor and the picture shows it. When the open design has unsaved changes,
+or an Optimize, Deep Solve or Angle Sweep is running, the clicked design is shown
+view-only instead, with a line above the Tiers tab's list that says why and the buttons
+**Back to <name>** and **Edit This Design** (Chapter 3). While the picture shows a library
+design or a render job's view, facet hover and click, the drag handles, **Slice**,
+**Pick Meet**, the hint line, the Cut slider and the Diagram are off, because they edit
+the design open in the editor; the camera, the view switch, the toolbar and the three
+look tabs (Stone, Lighting, Render) work as usual.
 
 ## View Choices and Combinations
 
 ![The Solid view mode of the inspection viewport.](../../../../assets/solid_rendering.png)
 
-The mode segment at the top left of the Edit view, on the same glass as the Live Render
-view's, has four choices:
+The view switch at the top left of the picture, on glass, has four choices:
 
 - **Solid** — the flat-shaded software render, independent of the spectral
   path tracer.
-- **Path-Traced** — the same image the Live Render tab shows, forwarded
-  here so you can compare without switching tabs. Hover and click picking
+- **Path-Traced** — the spectral render, drawn live. Hover and click picking
   still work here (see "Hovering and Clicking a Facet" below); you just
   won't see the facet tint or edges the Solid render draws underneath.
 - **Diagram** — a GemCAD-style flat 2D faceting diagram (crown, pavilion, and
@@ -48,56 +58,77 @@ alone. The two tracers are mutually exclusive. **Diagram** replaces every 3D vie
 There is no separate Both button.
 
 Keys **1–4** keep Solid, Path-Traced, Solid + Path-Traced and Diagram; **5** selects Ray-Traced.
-Live Render also offers Solid, Path-Traced and Ray-Traced. In the Advanced interface,
-**Render & Output → Ray-Traced View** sets Anti-Aliasing (Off, 4×, 8× or 16×) and Fire.
+In the Advanced interface, **Render & Output → Ray-Traced View** sets Anti-Aliasing
+(Off, 4×, 8× or 16×) and Fire.
 
 The mode you pick is saved with your settings (Chapter 1 covers where settings
-are stored generally), but it is not restored: the app always starts in Solid,
-on the Live Render tab as well as in this viewport.
+are stored generally), but it is not restored: the app always starts in Solid.
 
-**The toolbar and the hint strip.** The controls float over the picture, on glass, like
-the Live Render view's. Every button has a hover note that says what it does, and you can
+**Clean traced pictures.** While a tracer is selected without Solid (Path-Traced or
+Ray-Traced alone), the picture is left clean: no drag handles, no Cut To slider, and
+**Snap**, **Slice** and **Pick Meet** are not listed in the **Show** menu. A cut that is
+active shows a small amber badge beside **Show**. Keep Solid selected with the tracer to
+get them back.
+
+**Pause and Live.** In a traced view a status pill at the bottom right says **Live**,
+**Paused**, **Exporting** or **Paused (Batch)**, and its button pauses or resumes the
+render. While an Optimize, a Deep Solve or an Angle Sweep runs, the pill reads "Paused
+while Optimize runs" (or Deep Solve, or the Angle Sweep) and the render resumes by itself
+when the run ends.
+
+**The toolbar and the hint strip.** The controls float over the picture, on glass. Every
+button has a hover note that says what it does, and you can
 reach each one with the Tab key and press it with Space or Enter; the viewport itself shows
 a colored outline while it has the keyboard.
 
-- **Top right:** the camera icons **Front**, **Top**, **Bottom**, **Left**, **Right**,
-  **Fit** and **Reset**, then a round **?** that opens this chapter. **Fit** keeps the
-  angle and changes only the distance so the whole stone fits; **Reset** puts the camera
-  angle, distance and light back and centres the stone.
+- **Top right:** **View**, **Tilt Curve** (Advanced), **Diagnostics** (in the Path-Traced
+  views), **Export** and a round **?** that opens this chapter. **View** holds the eight
+  camera poses: **Reset Camera**, **Front**, **Top**, **Bottom**, **Left**, **Right**,
+  **Fit** and **Turn 90°**. On a picture narrower than about 1040 px they sit in a menu
+  under the **View** button; on a wider one they are eight buttons beside it. **Fit** keeps
+  the angle and changes only the distance so the whole stone fits; **Reset Camera** puts the
+  camera angle, distance and light back and centers the stone. **Export** opens a menu:
+  **Picture…**, **Tilt Video…**, **Cutting Sheet (PDF)…** and **Render Jobs…** (Chapter 9).
+  The picture has no lighting menu: lighting is the **Lighting** tab of the side panel
+  (Chapter 2).
 - **The SHOW group** (second row, left): toggles for **Preform**, **Snap**, **Crystal Axis**,
-  **Surface Finish** and **Slice**. A toggle that is on has a cyan surface. Preform shows in
-  the Solid view only; Crystal Axis only for a material that has an axis; Surface Finish and
-  Slice in every mode except Diagram. Below about 900 px the group folds into one **Show**
+  **Surface Finish**, **Slice** and **Pick Meet**. A toggle that is on has a cyan surface.
+  Preform shows in the Solid view only; Crystal Axis only for a material that has an axis;
+  Surface Finish and Slice in every mode except Diagram; Snap, Slice and Pick Meet only while
+  Solid is selected. Below about 900 px the group folds into one **Show**
   menu, with a count of how many are on; each item says in one line what it draws.
-- **Tilt Curve** is not in this toolbar: it is in the Edit view's command bar (Chapter 14),
-  and Simple mode (Chapter 17) hides it. The **Save Lighting** button is gone from here; the
-  lighting is saved from the rig menu of the Live Render view (Chapter 2).
+- **Tilt Curve** is on this toolbar and on the editor's command bar (Chapter 14); Simple
+  mode (Chapter 17) hides it. The lighting is saved from the **Lighting** tab.
 - **Bottom left:** a mouse button that opens the **gestures card** (drag, Ctrl and drag,
-  middle drag, scroll, a click on a facet, a drag on a handle). It opens by itself the
-  first time, closes when you drag in the view, and is shared with the Live Render view.
+  middle drag, scroll, right drag to move the light in a traced view, a click on a facet,
+  a drag on a handle). It opens by itself the
+  first time and closes when you drag in the view.
   Next to it a short status line says when the picture is one edit behind, or that the
   Ray-Traced view is approximate.
 - **The hint strip** under the toolbar shows what the pointer will do and carries the Slice
   tool's own small buttons, each with a hover note too.
 
-Diagram hides the camera icons because its projections do not use the 3D camera; it shows
+Banners (a problem with the design, a vanished facet, a render job's view) stack in one
+slot under the toolbar.
+
+Diagram hides the camera buttons because its projections do not use the 3D camera; it shows
 **Reset View**, **Crown**, **Pavilion** and **Profile** in their place. Its pan, zoom, picking
 and profile controls remain available. Below about 760 px the toolbar takes three rows.
 
 ## Orbiting
 
-Drag inside the Solid viewport (in Solid, Path-Traced, Solid + Path-Traced, or Ray-Traced mode) to
-orbit, and scroll to zoom. Both are shared with the Live Render viewport —
-orbiting or zooming in one moves the other, so the two views always show
-the stone from the same pose. **Front** and **Top** buttons above the
-viewport snap that shared camera to the same canonical poses Chapter 2
+Drag inside the picture (in Solid, Path-Traced, Solid + Path-Traced, or Ray-Traced mode) to
+orbit, and scroll to zoom. All of these views share one camera, so
+switching between them keeps the stone at the same pose. The **View** poses
+snap that camera to the canonical poses Chapter 2
 describes. A drag that barely moves before you release the mouse is still
 treated as a click, not a drag — see "Hovering and Clicking a Facet" below.
 
 Middle-drag, or Ctrl and drag (Cmd on macOS) on an empty part of the picture, moves the
-stone within the picture, shared with the Live Render viewport like the orbit; a press on a
+stone within the picture; a press on a
 handle still grabs the handle, and in Slice mode a left drag still draws the line. **Front**,
-**Top**, the other named views and **Reset** centre the stone again.
+**Top**, the other named views and **Reset Camera** center the stone again. In the traced
+views, right-drag or Shift+drag moves the light.
 
 Diagram mode does not share this camera — its three panels are fixed
 orthographic projections — but dragging and scrolling still do something
@@ -108,7 +139,7 @@ Diagram mode to snap both back to their defaults.
 ## The Cut slider
 
 The small slider in the toolbar, with a short label beside it, lets you
-watch the stone being cut. It works in **Solid**, **Path-Traced**, **Solid + Path-Traced** and **Ray-Traced**
+watch the stone being cut. It works in **Solid**, **Solid + Path-Traced** and **Solid + Ray-Traced**
 mode, and appears as soon as the design has at least one tier.
 
 - **All the way left is the rough.** The label reads **Rough** and the
@@ -156,10 +187,10 @@ until the edit solves, and the banner says why.
 **Solid + Path-Traced mode.** The path-traced picture is drawn from the same cut stone,
 but it takes a moment to catch up with each step. Until it does, **Solid + Path-Traced**
 shows the flat-shaded stone with its edges, with a small note saying so,
-rather than a path-traced picture of the wrong stone. The Live Render tab
-and the path-traced mode draw from the same geometry, so they follow the cut
+rather than a path-traced picture of the wrong stone. The path-traced
+mode draws from the same geometry, so it follows the cut
 as well; put the slider back to Finished when you want a picture of the
-whole design. Over the Live Render picture a small amber badge says that the
+whole design. Over a clean traced picture a small amber badge says that the
 stone is cut back and has a **Show Finished** button that puts the slider
 back for you. An export, the tilt video and the tilt curves never use the cut
 stone; they always draw the finished gem (Chapter 9).
@@ -251,7 +282,7 @@ concave form, and selecting a concave row tints all of its tool facets (Chapter 
 
 Once a tier is selected (by clicking one of its facets, or by clicking its
 row in the tier list) and the design is solved, three handles grow out of
-that facet's centre in **Solid**, **Path-Traced**, and **Solid + Path-Traced** mode. Each
+that facet's center in **Solid**, **Solid + Path-Traced** and **Solid + Ray-Traced** mode. Each
 is a colored line ending in a marker with a letter beside it, and each
 drags the **whole tier** — every facet of its symmetric orbit — not just
 the facet you grabbed:
@@ -324,10 +355,10 @@ where they have no handle (see below) takes its handles from another panel.
 **What each panel offers.**
 
 - **Crown and pavilion.** **A** and **D** both lie along the line from the
-  centre of the wheel out through the facet, **A** nearer and **D** farther
+  center of the wheel out through the facet, **A** nearer and **D** farther
   out so the two never sit on top of each other. Drag **A** away from the
-  centre to make the facet steeper, towards the centre to make it shallower;
-  drag **D** away from the centre to move the tier outward, towards the centre
+  center to make the facet steeper, towards the center to make it shallower;
+  drag **D** away from the center to move the tier outward, towards the center
   to move it inward (this pins the tier's mast, as described above). **I** lies
   along the wheel. Drag it round the wheel: the pointer's angle around the
   middle of the panel is the turn, so moving it in the direction the tooth
@@ -363,8 +394,8 @@ discarded, the Diagram view shows no handles; keep or discard it first.
 
 The **Slice** pill in the toolbar (or the **S** key, once you have clicked into
 the viewport) lets you start a new tier by drawing on the stone instead of
-typing an angle and an index. It works in **Solid**, **Path-Traced**, and
-**Solid + Path-Traced** mode. While Slice is on, the pill is lit, the line under the toolbar
+typing an angle and an index. It works whenever Solid is selected: alone, or
+with a tracer (**Solid + Path-Traced**, **Solid + Ray-Traced**). While Slice is on, the pill is lit, the line under the toolbar
 explains what to do, and a left drag draws a line instead of orbiting the
 stone.
 
@@ -380,10 +411,10 @@ stone.
    free crown or pavilion name (for example C3), and the line under the
    toolbar says how many facets it has, its angle and its index. If the side
    is the wrong way round, press **Flip** (or **F**): the same line is used, the
-   other side is cut away. (In **Path-Traced** mode the picture is the render
+   other side is cut away. (The traced picture is the render
    of the committed design, which does not include the new tier until you keep
-   it, so there the provisional facet shows only as its handles; use **Solid**
-   or **Solid + Path-Traced** to see the cut.)
+   it, so with a tracer the provisional facet shows only as its handles; use **Solid**
+   alone to see the cut.)
 3. **Cut it in.** The provisional tier has the same three handles as any
    other tier. Drag its **depth handle inward** to make the cut deeper; the
    angle and index handles work as described above. These drags edit only
@@ -392,7 +423,7 @@ stone.
    facet starts exactly touching the stone, so it cuts nothing at first: the
    line under the toolbar says "Drag the depth handle inward first", and
    **Keep** refuses (with the same message) until the facet actually touches
-   the stone. You can orbit, zoom, or switch between Solid, Path-Traced and Solid + Path-Traced
+   the stone. You can orbit, zoom, or switch between Solid and Solid + Path-Traced
    while you work; the provisional facet stays on screen. If the Cut slider
    is set short of the new tier, the line under the toolbar asks you to move
    it to the end.
@@ -419,7 +450,7 @@ until you Keep or Discard.
 Some facets can be cut to more than one corner of the stone, and the solver
 takes the shallowest by default (Chapter 4, "How the Meets Modes Choose a
 Corner"). **Pick Meet** lets you click the corner you want instead. It works
-in the Solid view and the other 3D views, not in the Diagram view, and only
+whenever Solid is selected (alone or with a tracer), not in the Diagram view or a clean traced picture, and only
 in the desktop app: the web app and the Android app read a pick that is in
 the file and show its effect, but they have no pick mode.
 
@@ -439,7 +470,7 @@ the file and show its effect, but they have no pick mode.
 3. **Rings mark the corners.** Every corner the tier can be cut to carries a
    ring. Move the pointer over one and it lights up in amber, its facets are
    outlined, and a label names the tiers that meet there (for example
-   `P1 · P2 · G1`). A grey ring is a corner with an unnamed facet: the line
+   `P1 · P2 · G1`). A gray ring is a corner with an unnamed facet: the line
    under the toolbar says which tier to name before the corner can be picked.
    The corner this tier already meets is green and says "meets here". Corners
    on the far side of the stone are not drawn; orbit the stone to reach them.
@@ -474,7 +505,7 @@ Two visual cues appear directly on the solid, independent of hover/click:
 
 ## Live Update and the "Not Solved" Banner
 
-Unlike the Live Render viewport, most edits *do* update the Solid view —
+Unlike the path-traced picture, most edits *do* update the Solid view —
 a single tier's angle, name, or indices change is normally resolved and
 redrawn well within the time it takes to notice, without ever touching the
 UI thread (the actual geometry solve always runs on a background worker,
@@ -500,7 +531,7 @@ happen after an edit:
    This is a different, narrower situation than Chapter 5's "Not solved"
    banner: the Solid view is not blank or stale in the sense that nothing
    has been computed — it is one edit behind. Press **Solve** to bring
-   everything (Solid viewport, tier list, and Live Render viewport) fully
+   everything (Solid view, tier list, and the traced views) fully
    current.
 
 An edit whose effect on the rest of the design cannot be narrowed down

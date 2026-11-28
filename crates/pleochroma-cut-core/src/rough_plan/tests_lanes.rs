@@ -3,15 +3,12 @@
 
 use super::{
     CandidateDesign, CutOrder, LayoutGroup, PieceTable, PlanProgress, PlanSettings, RoughBlock,
-    best_layout, build_piece_table, build_piece_table_lanes, choose_grid, finish_plan,
+    best_layout_valued, build_piece_table, build_piece_table_lanes, choose_grid, finish_plan,
     finish_plan_lanes, pareto_front, plan_alternatives, plan_alternatives_lanes,
     plan_rough_for_order,
-    tests::{Lcg, cube, random_designs, settings_with},
+    tests::{LANES, Lcg, cube, random_designs, settings_with},
     uniform_layouts, uniform_layouts_lanes,
 };
-
-/// Lane counts below, at and above the work available in the small fixtures.
-const LANES: [usize; 3] = [1, 3, 7];
 
 /// A small block, its settings and a dozen candidate designs.
 fn fixture() -> (RoughBlock, PlanSettings, Vec<CandidateDesign>) {
@@ -76,7 +73,9 @@ fn best_of_orders(
         mixed
             .extend(plan_rough_for_order(grid, table, front, order, &mut |_| true).expect("order"));
     }
-    let best = best_layout(&mixed).expect("a feasible layout").clone();
+    let best = best_layout_valued(&mixed, &[])
+        .expect("a feasible layout")
+        .clone();
     (mixed, best)
 }
 

@@ -1,13 +1,14 @@
 //! Scenarios: the face-up Contrast figure and the Zones (ASET-style) block.
 //!
-//! `aset_figures_live_card` brings up the Live Render card in Path-Traced view, feeds it the figures
+//! `aset_figures_live_card` brings up the face-up figures card (the card of a picture that is not
+//! the editor's design) in Path-Traced view, feeds it the figures
 //! the render thread would push and checks what the card shows: the Contrast row and the zones block
 //! with its split line in the Advanced interface, the `?` button that opens the "How the Face-Up
 //! Figures Are Measured" popover and the popover's closing, the absence of both when the figures
 //! are not measured, and the Simple interface (Contrast only, no zones block). It also pins the
 //! wording: no label reads "ASET Zones", and the popover carries the attribution sentence.
 //!
-//! `aset_figures_edit_and_compare` checks the Edit card's Contrast cell and the Compare window's
+//! `aset_figures_edit_and_compare` checks the Baseline card's Contrast cell and the Compare window's
 //! Contrast row, its Zones (ASET-style) row and the lighting footnote, and that the zones row is
 //! gone when the sides have no zones.
 
@@ -23,7 +24,7 @@ use crate::support::{
 };
 use pleochroma_cut::{
     BaselineCell, BaselineModel, CompareMetricRow, CompareModel, EditorModel, MainWindow,
-    PreferencesModel, ViewportModel, harness_support,
+    PreferencesModel, SolidPreviewModel, ViewportModel, harness_support,
 };
 use slint::{
     ComponentHandle, Model, ModelRc, VecModel,
@@ -82,17 +83,14 @@ fn write_figures(ui: &MainWindow, figures: Option<(f32, &[f32], &str)>) {
     viewport.set_scintillation_pct(61.0);
     viewport.set_windowing_pct(9.0);
     viewport.set_extinction_pct(29.0);
-    match figures {
-        Some((contrast, shares, split)) => {
-            viewport.set_contrast(contrast);
-            viewport.set_aset_shares(ModelRc::new(VecModel::from(shares.to_vec())));
-            viewport.set_aset_split_text(split.into());
-        }
-        None => {
-            viewport.set_contrast(-1.0);
-            viewport.set_aset_shares(ModelRc::default());
-            viewport.set_aset_split_text("".into());
-        }
+    if let Some((contrast, shares, split)) = figures {
+        viewport.set_contrast(contrast);
+        viewport.set_aset_shares(ModelRc::new(VecModel::from(shares.to_vec())));
+        viewport.set_aset_split_text(split.into());
+    } else {
+        viewport.set_contrast(-1.0);
+        viewport.set_aset_shares(ModelRc::default());
+        viewport.set_aset_split_text("".into());
     }
 }
 
@@ -124,12 +122,25 @@ fn figures_hold(ui: &MainWindow, figures: Option<(f32, &[f32], &str)>) -> bool {
 /// ones). The figures are written again until they have stayed for 300 ms of real time.
 fn feed(ui: &MainWindow, figures: Option<(f32, &[f32], &str)>) {
     for _ in 0..10 {
+        show_library_picture(ui);
         write_figures(ui, figures);
         pump(250);
         settle(300);
         if figures_hold(ui, figures) {
             return;
         }
+    }
+}
+
+/// Shows `figures` on the card and opens the card when it is folded.
+///
+/// Beside the side panel the picture is narrow, and a narrow card starts folded to one line (three
+/// figures, no Contrast row, no zones block, no `?` button): the card's own fold button opens it.
+fn feed_open(ctx: &Ctx<'_>, ui: &MainWindow, figures: Option<(f32, &[f32], &str)>) {
+    feed(ui, figures);
+    if click(ctx.app, UNFOLD_LABEL) {
+        pump(200);
+        feed(ui, figures);
     }
 }
 
@@ -177,7 +188,7 @@ fn press_escape(ui: &MainWindow) {
 
 /// Switches the interface mode through its header pill, or through the model when the pill cannot
 /// be found.
-fn set_interface(ctx: &mut Ctx<'_>, simple: bool) {
+fn set_interface(ctx: &Ctx<'_>, simple: bool) {
     let label = if simple {
         "Simple Interface"
     } else {
@@ -191,7 +202,17 @@ fn set_interface(ctx: &mut Ctx<'_>, simple: bool) {
     pump(250);
 }
 
-/// A design in the Live Render tab, Path-Traced, with the figures card open and no solve running.
+/// Makes the picture a library design's (`ViewportModel.view_owner` 2): the face-up figures card
+/// is the card of a picture that is not the editor's design. A solve's end hands the picture back
+/// to the editor, so this is written again whenever the figures are.
+fn show_library_picture(ui: &MainWindow) {
+    let viewport = ui.global::<ViewportModel>();
+    viewport.set_view_owner(2);
+    viewport.set_shows_editor_design(false);
+}
+
+/// A library design's picture on the Design place, Path-Traced, with the figures card open and no
+/// solve running.
 fn open_live_card(ctx: &mut Ctx<'_>) -> bool {
     show_edit_tab(ctx.app);
     if !ctx.expect(
@@ -210,7 +231,8 @@ fn open_live_card(ctx: &mut Ctx<'_>) -> bool {
     );
     select_top_tab_model(ctx.app, 0);
     select_render_view(ctx.app, 0);
-    ui.global::<ViewportModel>().set_live_view_mode(1);
+    show_library_picture(&ui);
+    ui.global::<SolidPreviewModel>().set_view_mode(1);
     pump(400);
     wait_for_measured_figures(&ui);
     true
@@ -229,12 +251,12 @@ fn live_card(ctx: &mut Ctx<'_>) {
     let viewport = ui.global::<ViewportModel>();
 
     // Advanced: the Contrast row and the zones block with its split line.
-    feed(&ui, Some((27.3, &SHARES, SPLIT)));
+    feed_open(ctx, &ui, Some((27.3, &SHARES, SPLIT)));
     let view = ctx.app.main_view();
     ctx.expect(
         view.has(CARD_LABEL),
         "aset-card",
-        format!("the Live Render figures card ({CARD_LABEL:?}) is not showing"),
+        format!("the face-up figures card ({CARD_LABEL:?}) is not showing"),
     );
     ctx.expect(
         view.has("Contrast"),
@@ -273,9 +295,9 @@ fn live_card(ctx: &mut Ctx<'_>) {
         "aset-name",
         "a label of the card reads \"ASET Zones\"",
     );
-    ctx.check_health("Live Render card with Contrast and zones");
-    ctx.sweep_main_at_sizes("Live Render, figures card with Contrast and zones");
-    feed(&ui, Some((27.3, &SHARES, SPLIT)));
+    ctx.check_health("face-up card with Contrast and zones");
+    ctx.sweep_main_at_sizes("Design place, face-up figures card with Contrast and zones");
+    feed_open(ctx, &ui, Some((27.3, &SHARES, SPLIT)));
 
     // The ? button opens the popover; the title and the attribution line are in it.
     let pressed = click(ctx.app, HELP_LABEL);
@@ -323,7 +345,7 @@ fn live_card(ctx: &mut Ctx<'_>) {
         "a label of the popover reads \"ASET Zones\"",
     );
     ctx.check_health("figures popover open");
-    ctx.sweep_main_at_sizes("Live Render, figures popover");
+    ctx.sweep_main_at_sizes("Design place, figures popover");
     if !viewport.get_figures_help_open() {
         // The size sweep closed it (a resize or an outside press); open it again to close it.
         viewport.set_figures_help_open(true);
@@ -343,7 +365,7 @@ fn live_card(ctx: &mut Ctx<'_>) {
     ctx.check_health("figures popover closed");
 
     // Not measured: neither the row nor the block.
-    feed(&ui, None);
+    feed_open(ctx, &ui, None);
     let view = ctx.app.main_view();
     ctx.expect(
         !view.has("Contrast") && !view.has(ZONES_TITLE),
@@ -352,9 +374,9 @@ fn live_card(ctx: &mut Ctx<'_>) {
     );
 
     // Simple: Contrast stays, the zones block goes.
-    feed(&ui, Some((27.3, &SHARES, SPLIT)));
+    feed_open(ctx, &ui, Some((27.3, &SHARES, SPLIT)));
     set_interface(ctx, true);
-    feed(&ui, Some((27.3, &SHARES, SPLIT)));
+    feed_open(ctx, &ui, Some((27.3, &SHARES, SPLIT)));
     let view = ctx.app.main_view();
     ctx.expect(
         view.has("Contrast"),
@@ -366,17 +388,17 @@ fn live_card(ctx: &mut Ctx<'_>) {
         "aset-block-simple",
         "the Simple interface shows the Zones (ASET-style) block",
     );
-    ctx.check_health("Live Render card, Simple interface");
-    ctx.sweep_main_at_sizes("Live Render, figures card, Simple interface");
+    ctx.check_health("face-up card, Simple interface");
+    ctx.sweep_main_at_sizes("Design place, face-up figures card, Simple interface");
     set_interface(ctx, false);
-    feed(&ui, Some((27.3, &SHARES, SPLIT)));
+    feed_open(ctx, &ui, Some((27.3, &SHARES, SPLIT)));
     let view = ctx.app.main_view();
     ctx.expect(
         view.has(ZONES_TITLE),
         "aset-block-back",
         "the zones block did not return with the Advanced interface",
     );
-    ctx.check_health("Live Render card, Advanced interface again");
+    ctx.check_health("face-up card, Advanced interface again");
 }
 
 /// The eleven Baseline cells of the Edit card, with Contrast after Extinction.
@@ -399,7 +421,7 @@ fn baseline_cells() -> Vec<BaselineCell> {
         cell("Extinction", "Ext.", "28.9 %", "-1.1"),
         cell("Contrast", "Contr.", "27.3", "+9"),
         cell("Yield", "Yield", "41 %", "0"),
-        cell("Warnings", "Warn.", "0", "0"),
+        cell("Problem Facets", "Prob. Facets", "0", "0"),
         cell("Brilliance, tilt", "Tilt B.", "55.0 %", "+1.0"),
         cell("Windowing, tilt", "Tilt W.", "12.0 %", "-0.5"),
         cell("Extinction, tilt", "Tilt E.", "30.0 %", "-0.9"),
@@ -471,7 +493,7 @@ fn edit_and_compare(ctx: &mut Ctx<'_>) {
     select_top_tab_model(ctx.app, 0);
     select_render_view(ctx.app, 1);
     show_baseline_cells(&ui, baseline_cells());
-    // Beside the tier table the Edit viewport is narrow, and a narrow card starts folded to one
+    // Beside the tier table the picture is narrow, and a narrow card starts folded to one
     // line (three figures, no ? button): it is opened with its own fold button first.
     if click(ctx.app, UNFOLD_LABEL) {
         pump(200);
@@ -510,7 +532,7 @@ fn edit_and_compare(ctx: &mut Ctx<'_>) {
         pump(200);
     }
     ctx.check_health("Edit card with Contrast");
-    ctx.sweep_main_at_sizes("Edit view, figures card with Contrast");
+    ctx.sweep_main_at_sizes("Design place, Baseline figures card with Contrast");
     let without: Vec<BaselineCell> = baseline_cells()
         .into_iter()
         .filter(|cell| cell.name.as_str() != "Contrast")

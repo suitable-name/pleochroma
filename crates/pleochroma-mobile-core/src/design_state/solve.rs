@@ -22,9 +22,12 @@ use std::{collections::BTreeSet, sync::atomic::AtomicBool, time::Duration};
 
 use pleochroma::geometry::{GpuFacetPlane, meet_solver::SolvedTier};
 use pleochroma_cut_core::Design;
-use pleochroma_editor::solve_policy::{
-    AUTO_SOLVE_DEBOUNCE, SolveCostEstimate, should_schedule_auto_solve,
-    should_solve_synchronously_for,
+use pleochroma_editor::{
+    adoption::AdoptionBaseline,
+    solve_policy::{
+        AUTO_SOLVE_DEBOUNCE, SolveCostEstimate, should_schedule_auto_solve,
+        should_solve_synchronously_for,
+    },
 };
 use pleochroma_web_core::solve::{
     SolveOutcome, SolveResponse, TierWarning, solve_design, to_solved_tiers,
@@ -100,6 +103,9 @@ pub struct SolveState {
     dirty: DirtyTiers,
     /// Bumped by every change a front end may need to re-push; a cache key.
     revision: u64,
+    /// The pinned depths an Adopt replaced and the generation it led to, kept until that
+    /// generation is solved ([`take_adoption_notice`]).
+    adoption: Option<(u64, AdoptionBaseline)>,
 }
 
 impl SolveState {
@@ -213,6 +219,13 @@ impl SolveState {
         };
     }
 
+    /// Remembers the pinned depths (`baseline`) that the Adopt leading to `generation`
+    /// replaced, for [`take_adoption_notice`]. An Adopt with nothing to compare forgets the
+    /// one before it.
+    pub fn expect_adoption(&mut self, generation: u64, baseline: AdoptionBaseline) {
+        self.adoption = (!baseline.is_empty()).then_some((generation, baseline));
+    }
+
     /// Records that the design moved from `before` to `after` by an edit that made `scope`
     /// untrustworthy. An edit chain with a gap (the dirty set was not valid at `before`)
     /// makes every tier dirty.
@@ -228,6 +241,32 @@ impl SolveState {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    /// Keeps a finished solve of generation `before` current at generation `after`, for an
+    /// edit that moved no mast (`Edit::keeps_masts`: a finish, a material, the RI range).
+    ///
+    /// Only a successful solve of exactly `before` is carried over; a stale, failed or missing
+    /// solve stays as it is, so the design reads "Not solved" as before. The dirty set is
+    /// clean again, because the masts are the ones the solve produced. Returns whether the
+    /// solve was carried over.
+    pub fn rebase_after_finish_edit(&mut self, before: u64, after: u64) -> bool {
+        let Some(solved) = self
+            .solved
+            .as_mut()
+            .filter(|solved| solved.generation == before)
+        else {
+            return false;
+        };
+        solved.generation = after;
+        self.failed = None;
+        self.dirty = DirtyTiers {
+            generation: after,
+            all: false,
+            tiers: BTreeSet::new(),
+        };
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
     /// The tiers (of `tier_count`) whose solved mast cannot be trusted at `generation`.
     #[must_use]
     pub fn dirty_tiers(&self, generation: u64, tier_count: usize) -> BTreeSet<usize> {
@@ -237,6 +276,28 @@ impl SolveState {
             self.dirty.tiers.clone()
         }
     }
+}
+
+/// How far the meets of the last Adopt land from the depths the tiers were pinned to, as a
+/// sentence for a toast (`pleochroma_editor::adoption`). A front end asks after it installed
+/// a solve.
+///
+/// `Some` once: when the design is still the one that Adopt led to and it is solved. While
+/// that design has no answer yet the question stays open; it is dropped when the design has
+/// moved on or does not solve (the status line says so).
+pub fn take_adoption_notice(state: &mut AppState) -> Option<String> {
+    let generation = state.session.current_generation();
+    let (wanted, baseline) = state.solve.adoption.take()?;
+    if wanted != generation {
+        return None;
+    }
+    let Some(tiers) = state.solve.current_tiers(generation) else {
+        if state.solve.failure(generation).is_none() {
+            state.solve.adoption = Some((wanted, baseline));
+        }
+        return None;
+    };
+    Some(baseline.report(&state.session.design, tiers)?.sentence())
 }
 
 /// A design to solve, stamped with the generation it was taken at.

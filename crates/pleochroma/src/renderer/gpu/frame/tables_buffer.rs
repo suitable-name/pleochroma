@@ -29,34 +29,65 @@ use crate::{
 const DISABLED_KEY: &[u8] = b"disabled";
 
 /// The optics-table buffer of one render, rebuilt only when the encoded material changes.
+///
+/// It keeps the buffer it replaced as well, so two materials that take turns (two requests, or a
+/// colour edit and back) build their tables once each.
 #[derive(Default)]
 pub struct OpticsTablesGpu {
     /// The bytes of the encoded material the buffer was built for (or [`DISABLED_KEY`]).
     key: Vec<u8>,
     buffer: Option<wgpu::Buffer>,
+    /// The key and buffer the current ones replaced last.
+    spare: Option<(Vec<u8>, wgpu::Buffer)>,
 }
 
 impl OpticsTablesGpu {
-    /// Makes the buffer hold the tables of `material`, building them unless `key` (the bytes of
-    /// the encoded material) is the one the buffer was built for.
-    pub fn ensure(&mut self, device: &wgpu::Device, material: &GemMaterial, key: &[u8]) {
+    /// Makes the buffer for `key` the current one when it is the current or the spare one;
+    /// false when neither was built for `key`. A non-matching current buffer becomes the spare.
+    fn select(&mut self, key: &[u8]) -> bool {
         if self.buffer.is_some() && self.key == key {
+            return true;
+        }
+        if let Some((spare_key, spare_buffer)) = self
+            .spare
+            .take_if(|(spare_key, _)| spare_key.as_slice() == key)
+        {
+            let current_key = std::mem::replace(&mut self.key, spare_key);
+            if let Some(current) = self.buffer.replace(spare_buffer) {
+                self.spare = Some((current_key, current));
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Installs a freshly built buffer for `key`, keeping the one it replaces as the spare.
+    fn install(&mut self, key: &[u8], buffer: wgpu::Buffer) {
+        let current_key = std::mem::replace(&mut self.key, key.to_vec());
+        if let Some(current) = self.buffer.replace(buffer) {
+            self.spare = Some((current_key, current));
+        }
+    }
+
+    /// Makes the buffer hold the tables of `material`, building them unless `key` (the bytes of
+    /// the encoded material) is the one the buffer (or the spare) was built for.
+    pub fn ensure(&mut self, device: &wgpu::Device, material: &GemMaterial, key: &[u8]) {
+        if self.select(key) {
             return;
         }
         let set = OpticsTableSet::for_material(material);
-        self.buffer = Some(upload_gpu_buffer(device, &pack_gpu_words(&set)));
-        self.key.clear();
-        self.key.extend_from_slice(key);
+        self.install(key, upload_gpu_buffer(device, &pack_gpu_words(&set)));
     }
 
     /// Makes the buffer a disabled one: a table kernel then runs the shipped closed forms.
     pub fn ensure_disabled(&mut self, device: &wgpu::Device) {
-        if self.buffer.is_some() && self.key == DISABLED_KEY {
+        if self.select(DISABLED_KEY) {
             return;
         }
-        self.buffer = Some(upload_gpu_buffer(device, &pack_disabled_gpu_words()));
-        self.key.clear();
-        self.key.extend_from_slice(DISABLED_KEY);
+        self.install(
+            DISABLED_KEY,
+            upload_gpu_buffer(device, &pack_disabled_gpu_words()),
+        );
     }
 
     /// The buffer to bind at `OPTICS_TABLES_BINDING`; `None` until one was built.

@@ -17,7 +17,7 @@ use super::{
     design_source::{design_of_with_frosting, primary_attachment, progress_stems},
     handle::db_error,
     import::{invalidate_caches, panic_text},
-    measure::{apply_measured_metadata, fill_designer_info, merge_existing_metadata},
+    measure::{apply_measured_metadata, fill_designer_info},
 };
 use crate::{
     app_state::AppState,
@@ -70,7 +70,7 @@ impl LibraryHandle {
     /// With `id` of an existing entry the entry is overwritten in place: the stored
     /// design file, the angle table and the measured metadata are replaced, hand-entered
     /// metadata (designer, competition, ...) and the url stay, the title follows the new
-    /// file, and the cached previews are dropped. Otherwise a new entry is inserted; if
+    /// file unless the owner edited it by hand, and the cached previews are dropped. Otherwise a new entry is inserted; if
     /// another entry already has the name, the new one is named `<name> (2).<ext>` and
     /// so on, so one design never overwrites another. Designs saved here are the user's
     /// own (`local://` urls), which is what "Mine" selects.
@@ -99,7 +99,7 @@ impl LibraryHandle {
         };
         let parsed = parse_native(&name, native_bytes)?;
         let ImportedAsc {
-            entry,
+            mut entry,
             mut detail,
             extras,
             ..
@@ -113,7 +113,15 @@ impl LibraryHandle {
             None => None,
         };
         let saved_id = if let Some((id, existing)) = overwritten {
-            merge_existing_metadata(&mut detail, &existing);
+            // `skip_identical` is off: saving the same bytes again still refreshes the row. A
+            // file that is not this entry's design leaves the row alone.
+            if local::reconcile_import(&mut entry, &mut detail, Some(&existing), false)
+                == local::ImportTarget::OtherDesign
+            {
+                return Err(
+                    "This entry holds a different design, so it was left as it is.".to_owned(),
+                );
+            }
             database
                 .save_diagram_detail(&detail, id)
                 .map_err(db_error("The design could not be stored"))?;
@@ -307,7 +315,7 @@ impl LibraryHandle {
         };
         let database = self.lock();
         for number in 1..=999_u32 {
-            let candidate = numbered_name(base, number);
+            let candidate = local::numbered_name(base, number);
             let taken = database
                 .diagram_entry_id_for_url(&format!("local://{candidate}"))
                 .map_err(db_error("The library could not be checked for the name"))?;
@@ -354,16 +362,6 @@ impl AppState {
         }
         detached
     }
-}
-
-/// `base` for number 1, else `<stem> (<number>)<extension>`: the name a design gets when the
-/// plain one is taken.
-pub(super) fn numbered_name(base: &str, number: u32) -> String {
-    if number <= 1 {
-        return base.to_owned();
-    }
-    let (stem, extension) = base.rfind('.').map_or((base, ""), |dot| base.split_at(dot));
-    format!("{stem} ({number}){extension}")
 }
 
 /// The done-mark file names of entry `id`'s design, from the stored entry; empty when the

@@ -158,6 +158,26 @@ fn accepts_whole_number_symmetry_order_written_as_decimal() {
     );
 }
 
+/// A symmetry order above the shared bound is a hostile file: a consumer walks one
+/// orbit entry per step, so `y 4000000000 n` would ask for gigabytes.
+#[test]
+fn rejects_a_symmetry_order_above_the_shared_bound() {
+    let bound = AscParseError::MAX_GEAR_TEETH;
+    let header = |order: u32| {
+        format!("GemCad 5.0\ng 96 0.0\ny {order} n\nI 1.54\nH Test\na -41.000000 0.5 92 n P1\n")
+    };
+    assert_eq!(
+        parse_asc(&header(bound))
+            .expect("the bound itself is accepted")
+            .symmetry_order,
+        bound
+    );
+    for order in [bound + 1, 4_000_000_000] {
+        let err = parse_asc(&header(order)).expect_err("an order above the bound must error");
+        assert_eq!(err, AscParseError::SymmetryOrderTooLarge { line: 3, order });
+    }
+}
+
 #[test]
 fn rejects_fractional_symmetry_order_with_the_line_number_and_token() {
     // Line 3 (1-indexed): the 'y' line itself.

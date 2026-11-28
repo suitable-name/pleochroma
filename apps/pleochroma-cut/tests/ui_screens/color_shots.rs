@@ -3,21 +3,22 @@
 //! Custom color editor on a uniaxial (sapphire) and a biaxial (tanzanite) stone, a design that
 //! keeps an old single color on a sapphire (the legacy note with "Convert..." and "Nearest
 //! Variant"), the Color Variants section of the Gem Material Editor, a Color Pattern zone whose
-//! Source is Variant, and the Live Render color popup on a sapphire. Each drives the real app
-//! through the model calls its controls make.
+//! Source is Variant, and the color popup of a library design shown view-only as a sapphire. Each
+//! drives the real app through the model calls its controls make.
 //!
-//! The Stone tab shots work on a design in the editor (a library design shows a view-only color
-//! instead); the Live Render popup shot works on a library design.
+//! The Stone tab shots work on a design in the editor (a library design shown view-only has a
+//! color popup instead); the popup shot works on a library design held back from the editor by
+//! unsaved changes in the open design.
 
 use crate::{
     dialog_shots::{open_material_editor, popup_in, scroll_to_label},
-    kit::{Rect, Sc, card_rect, click_first, find_inherits, rect_of},
+    kit::{Rect, Sc, card_rect, click_first, find_inherits, panel_rect},
     nav::{FVS, STUDIO},
     support::{SecondaryWindow, app::pump},
 };
 use pleochroma_cut::{
-    BodyColorEditorModel, ColorPatternModel, ColorVariantsModel, EditorModel, ParametersModel,
-    ViewportModel, Zoning, harness_support,
+    BodyColorEditorModel, ColorPatternModel, ColorVariantsModel, EditorModel, ViewportModel,
+    Zoning, harness_support,
 };
 use slint::{ComponentHandle, Model};
 use uiprobe::screenshot::Shot;
@@ -66,22 +67,18 @@ fn design_on(sc: &Sc<'_, '_>, wanted: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The design of the editor shots in `material`, in the Live Render view with the Parameters dock
-/// on its Stone tab.
+/// The design of the editor shots in `material`, in the Design place with the side panel on its
+/// Stone tab.
 fn stone_tab_of(sc: &Sc<'_, '_>, material: &str) -> Result<(), String> {
     sc.open_in_editor(FVS)?;
     design_on(sc, material)?;
-    sc.show_live_view();
-    let ui = sc.ui();
-    let dock = ui.global::<ParametersModel>();
-    dock.set_open(true);
-    dock.invoke_show_tab(0);
+    sc.show_panel(1);
     pump(1500);
     Ok(())
 }
 
 /// Scrolls the Stone tab until the Body Color combo is near the top of the Parameters panel and
-/// returns the dock's rectangle.
+/// returns the side panel's rectangle.
 fn body_color_into_view(sc: &Sc<'_, '_>) -> Result<Rect, String> {
     let view = sc.view();
     let panel = find_inherits(&view, "ParametersPanel")
@@ -111,7 +108,7 @@ fn body_color_into_view(sc: &Sc<'_, '_>) -> Result<Rect, String> {
         area.scroll(0.0, -above);
         pump(300);
     }
-    rect_of(&sc.view(), "ParametersDock").or_else(|_| rect_of(&sc.view(), "ParametersPanel"))
+    panel_rect(&sc.view())
 }
 
 /// The labels of the Body Color combo.
@@ -172,8 +169,7 @@ fn custom_editor(sc: &Sc<'_, '_>, material: &str, rows: usize) -> Result<Shot, S
     let options = editor.get_body_color_options();
     let custom = options
         .row_data(options.row_count().saturating_sub(1))
-        .map(|name| name.to_string())
-        .unwrap_or_default();
+        .map_or_default(|name| name.to_string());
     body_color_into_view(sc)?;
     // The last tile is Custom: pressing it opens the editor under the tiles.
     if !click_first(&sc.view(), &custom) {
@@ -318,7 +314,6 @@ pub fn variants_section(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
 pub fn pattern_variant(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     sc.open_in_editor(FVS)?;
     design_on(sc, "sapphire")?;
-    sc.show_live_view();
     let ui = sc.ui();
     ui.global::<Zoning>().invoke_edit_stone_pattern();
     if !Sc::wait(30, || {
@@ -349,22 +344,21 @@ pub fn pattern_variant(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     sc.snap_window("ColorPatternWindow", &window)
 }
 
-/// `color_variants_live_render.png`: the color popup of a library design shown as a sapphire (the
-/// Stone tab's Color pill, in the Live Render view): its own color and its color variants with
-/// their dots, the Custom Color row and the zoning section, and no generic colors.
+/// `color_variants_live_render.png`: the color popup of a library design shown view-only as a
+/// sapphire (the Stone tab's Color pill, while the picture is a library design the open design
+/// holds back): its own color and its color variants with their dots, the Custom Color row and
+/// the zoning section, and no generic colors.
 ///
 /// # Errors
 ///
-/// The design or the material is missing, or the popup does not open.
+/// The designs or the material are missing, the row is not shown view-only, or the popup does not
+/// open.
 pub fn live_render_popup(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
-    sc.select_design(STUDIO)?;
+    sc.show_view_only(FVS, STUDIO)?;
     sc.choose_material("sapphire")?;
-    sc.show_live_view();
     let ui = sc.ui();
     // The Color pill of a library design is the Stone tab's color control, under its Material.
-    let dock = ui.global::<ParametersModel>();
-    dock.set_open(true);
-    dock.invoke_show_tab(0);
+    sc.show_panel(1);
     pump(1000);
     let viewport = ui.global::<ViewportModel>();
     viewport.invoke_render_color_refresh();

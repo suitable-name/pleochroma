@@ -241,13 +241,7 @@ fn mesh_of_surface(
                 let (other_id, other_normal, _) = &pieces[other];
                 // Two triangles of one cap never draw their seam; other pairs draw a
                 // cap boundary, and the rough's own triangles a sharp crease.
-                if id != other_id {
-                    true
-                } else if *id == 0 {
-                    normal.dot(*other_normal) < crease
-                } else {
-                    false
-                }
+                id != other_id || (*id == 0 && normal.dot(*other_normal) < crease)
             }
             // An edge of one triangle or of three: not a flat run, so show it.
             _ => true,
@@ -575,6 +569,7 @@ const fn error_row(error: &ShapeError) -> Option<usize> {
         ShapeError::NonPositiveSize
         | ShapeError::TooLarge
         | ShapeError::NothingLeft
+        | ShapeError::OutlineUnavailable
         | ShapeError::BadInset { .. }
         // An inclusion index, not a cut row: the error shows on the model line.
         | ShapeError::Inclusion { .. } => None,

@@ -95,17 +95,19 @@ impl RoughCut {
 
     /// Validates the cut against `base` and computes its outward halfspace `n · p <= m`.
     ///
-    /// `base_verts` must contain the vertices of the base polytope in the rough frame,
-    /// used to evaluate support for [`RoughCut::Face`]; [`RoughBase::vertices`] with
-    /// `coarse == false` gives them. They are ignored by edge and corner cuts. A face cut
-    /// is positioned against these vertices only, so passing the fine polytope's vertices
+    /// `base_verts` must contain the points of the rough's own surface in the rough frame,
+    /// used to evaluate support for [`RoughCut::Face`]: [`RoughBase::vertices`] with
+    /// `coarse == false` gives them for every base but a scan with a simplified outer
+    /// outline, whose corners lie outside the rough (the model passes the scan's own outer
+    /// vertices there). They are ignored by edge and corner cuts. A face cut
+    /// is positioned against these points only, so passing the fine polytope's vertices
     /// gives the same plane whichever resolution of the base it is then combined with.
     ///
     /// # Errors
     ///
     /// Returns [`ShapeError`] if the cut is incompatible with the base shape, if face
     /// selections are invalid, or if setbacks/depths are out of range, and
-    /// [`ShapeError::NothingLeft`] if a face cut is given no base vertices.
+    /// [`ShapeError::OutlineUnavailable`] if a face cut is given no base vertices.
     pub fn to_halfspace(
         &self,
         index: usize,
@@ -167,7 +169,7 @@ impl RoughCut {
                 }
 
                 if base_verts.is_empty() {
-                    return Err(ShapeError::NothingLeft);
+                    return Err(ShapeError::OutlineUnavailable);
                 }
                 let mut h_base = f64::NEG_INFINITY;
                 let mut min_base = f64::INFINITY;
@@ -210,10 +212,7 @@ fn check_setback(index: usize, setback_mm: f64, face_mm: f64) -> Result<(), Shap
 ///
 /// Each term specifies `(axis, is_high_side, setback)`. The kept region satisfies:
 /// `sum_t (u_{k_t} / s_t) >= 1`.
-pub(crate) fn plane_from_intercepts(
-    terms: &[(usize, bool, f64)],
-    extents: [f64; 3],
-) -> (DVec3, f64) {
+fn plane_from_intercepts(terms: &[(usize, bool, f64)], extents: [f64; 3]) -> (DVec3, f64) {
     let mut a = DVec3::ZERO;
     let mut c = 0.0;
 

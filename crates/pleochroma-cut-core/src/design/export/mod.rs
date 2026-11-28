@@ -11,11 +11,14 @@ mod refractive;
 mod schedule;
 
 #[cfg(test)]
+mod concave_frame_tests;
+#[cfg(test)]
 mod concave_tests;
 #[cfg(test)]
 mod tests;
 
-pub use concave::{ConcaveResolveError, FlatAndTools, ToolPlacements, resolve_tiers_on_planes};
+pub use concave::{ConcaveResolveError, FlatAndTools, ToolPlacements, resolve_tiers_on_planes_in};
+pub use concave_frame::ConcaveFrame;
 pub use schedule::{
     CONCAVE_FOOTNOTE_MARKER, concave_facet_footnote, concave_tool_footnote, meet_name_is_asc_safe,
 };

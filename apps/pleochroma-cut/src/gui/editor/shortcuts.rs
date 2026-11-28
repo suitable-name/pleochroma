@@ -35,8 +35,8 @@ pub struct Shortcut {
 pub enum Context {
     Global,
     TierList,
-    /// `solid_viewport.slint`'s own `viewport_focus` `FocusScope` -- the Edit tab's
-    /// Solid viewport, once it has keyboard focus (click into it first).
+    /// `solid_viewport.slint`'s own `viewport_focus` `FocusScope` -- the Design place's
+    /// viewport, once it has keyboard focus (click into it first).
     Viewport,
     /// The tier list's inline angle cell and the inspector's Angle field, while they
     /// are being edited.
@@ -106,12 +106,12 @@ pub const SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         keys: "Ctrl+Z",
-        action: "Undo (Edit tab)",
+        action: "Undo (the design open in the editor)",
         context: Context::Global,
     },
     Shortcut {
         keys: "Ctrl+Y (or Ctrl+Shift+Z)",
-        action: "Redo (Edit tab)",
+        action: "Redo (the design open in the editor)",
         context: Context::Global,
     },
     Shortcut {
@@ -126,27 +126,32 @@ pub const SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         keys: "Ctrl+E",
-        action: "Toggle the 3D Spectral Preview tab's Live Render / Edit pill; from the Cutting Instructions or Files & Downloads tab, go to the Edit view. **Not** Export -- \"Export Edited .asc\" has no keyboard shortcut of its own.",
+        action: "Fold or unfold the side panel of the Design place; from Cutting Instructions or Files & Downloads, go to Design. **Not** Export -- \"Export Edited .asc\" has no keyboard shortcut of its own.",
         context: Context::Global,
     },
     Shortcut {
         keys: "Ctrl+F",
-        action: "Focus the catalogue search box, or, in the Edit view, the tier list's own filter box instead. The list that is searched is unfolded first.",
+        action: "Focus the library search box. The library is unfolded first.",
+        context: Context::Global,
+    },
+    Shortcut {
+        keys: "Ctrl+Shift+F",
+        action: "Focus the tier list's own filter box. The Tiers tab of the side panel is opened first.",
         context: Context::Global,
     },
     Shortcut {
         keys: "Ctrl+1 / Ctrl+2 / Ctrl+3",
-        action: "Switch to the 3D Spectral Preview tab / Cutting Instructions tab / Files & Downloads tab. There is no Ctrl+4 -- the window only has these three top-level tabs.",
+        action: "Switch to Design, Cutting Instructions, or Files & Downloads.",
         context: Context::Global,
     },
     Shortcut {
         keys: "Ctrl+Alt+1 / Ctrl+Alt+2 / Ctrl+Alt+3",
-        action: "Open the Parameters panel on its Stone / Lighting & Environment / Render & Output tab, in the Live Render view and in the Edit view. The View menu and the buttons beside the viewport open it too; Esc folds a floating panel away.",
+        action: "Open the side panel of the Design place on its Stone / Lighting / Render tab. The View menu and the panel's own tab row open them too.",
         context: Context::Global,
     },
     Shortcut {
         keys: "1 / 2 / 3 / 4 / 5",
-        action: "Solid / Path-Traced / Solid + Path-Traced / Diagram / Ray-Traced view of the Edit tab's viewport. Only while the Edit view is on screen and no text field has focus; a short window that shows one pane at a time switches to the 3D view.",
+        action: "Solid / Path-Traced / Solid + Path-Traced / Diagram / Ray-Traced view of the picture. Only while the Design place is on screen and no text field has focus; a short window that shows one pane at a time switches to the 3D view. The Diagram needs the design open in the editor.",
         context: Context::Global,
     },
     Shortcut {
@@ -156,12 +161,12 @@ pub const SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         keys: "F5",
-        action: "Solve (Edit tab) -- disabled while a solve is already running, so F5 cannot start a second one on top of it",
+        action: "Solve (the design open in the editor) -- disabled while a solve is already running, so F5 cannot start a second one on top of it",
         context: Context::Global,
     },
     Shortcut {
         keys: "F1",
-        action: "Help for this screen -- opens the manual at the page for what is on screen (the open inspector tab in the Edit tab, Live Render, the Cutting Instructions tab). Works while a text field has focus.",
+        action: "Help for this screen -- opens the manual at the page for what is on screen (the open tab of the side panel in the Design place, the Cutting Instructions tab). Works while a text field has focus.",
         context: Context::Global,
     },
     Shortcut {

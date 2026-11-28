@@ -181,7 +181,7 @@ pub(super) fn sized_for_design(
         },
     );
     // The stone is oriented as the design orients it (its own Crystal Axis, when it sets one),
-    // so a compared stone shows and scores the colors the Live Render shows.
+    // so a compared stone shows and scores the colors the Design picture shows.
     let orientation = orientation_override(&design.render_effects, &material);
     let mut sized = pleochroma::render_setup::material_for_stone_oriented(
         material,
@@ -216,7 +216,7 @@ pub(super) struct CompareSide {
     /// authored `frosted` planes it gives the facet finishes the figures are measured on.
     pub(super) girdle_frosted: bool,
     /// How many leading entries of `stone.planes` are the rough's own preform planes
-    /// (tinted in the solid view, like the Edit tab's Solid view does).
+    /// (tinted in the solid view, like the Design picture's Solid view does).
     pub(super) preform_planes: usize,
     /// The traced material, or why there is none.
     pub(super) material: Result<GemMaterial, String>,

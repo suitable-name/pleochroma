@@ -257,11 +257,7 @@ pub enum GemSource {
 
 /// Capitalizes the first letter of `text` and turns separators into spaces.
 fn title_case(text: &str) -> String {
-    let spaced = text.replace(['_', '-'], " ");
-    let mut chars = spaced.chars();
-    chars.next().map_or_else(String::new, |first| {
-        first.to_uppercase().chain(chars).collect()
-    })
+    capitalize(&text.replace(['_', '-'], " "))
 }
 
 impl GemSource {

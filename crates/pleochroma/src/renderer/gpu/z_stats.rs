@@ -135,16 +135,39 @@ pub fn passes_z_criteria(
     observed_ok && largest <= MAX_CLUSTER_PIXELS
 }
 
+/// Number of standard errors of the image-aggregate mean z that [`mean_z_within_bound`] allows.
+pub const MEAN_Z_SIGMA: f64 = 5.0;
+
+/// Whether the image-aggregate mean z is consistent with zero.
+///
+/// Under the null each pixel's z has unit variance, so the mean over `total_pixels` pixels has
+/// standard error `1 / sqrt(total_pixels)`; the bound is [`MEAN_Z_SIGMA`] of them. A bias that
+/// moves every pixel by a fraction of a sigma passes the per-pixel count and cluster rules of
+/// [`passes_z_criteria`] and fails here. A NaN or infinite mean fails.
+#[must_use]
+pub fn mean_z_within_bound(mean_z: f64, total_pixels: usize) -> bool {
+    mean_z.abs() <= MEAN_Z_SIGMA / (total_pixels.max(1) as f64).sqrt()
+}
+
 /// 4-connectivity connected-component sizes of `|z| > threshold` pixels in a `width x
 /// height` grid, largest first.
 ///
 /// Flood fill over 4-connected failing pixels. Connectivity matters more than a plain count: a
 /// real porting bug leaves a connected region (one facet, one branch of the physics), while
 /// independent per-sample noise lands as scattered singletons.
+///
+/// # Panics
+///
+/// Panics if `z_grid.len() != width * height`.
 #[must_use]
 pub fn connected_components(z_grid: &[f64], width: u32, height: u32, threshold: f64) -> Vec<usize> {
     let w = width as usize;
     let h = height as usize;
+    assert_eq!(
+        z_grid.len(),
+        w * h,
+        "the z grid holds width * height values"
+    );
     let mut visited = vec![false; z_grid.len()];
     let mut sizes = Vec::new();
     let mut stack = Vec::new();
@@ -242,4 +265,27 @@ pub fn batch_frames_agree(
         z.len()
     );
     (passed, summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_uniform_shift_fails_the_mean_bound_only() {
+        let total = 48 * 48;
+        assert!(mean_z_within_bound(0.02, total));
+        assert!(!mean_z_within_bound(0.8, total));
+        assert!(!mean_z_within_bound(-0.8, total));
+        assert!(!mean_z_within_bound(f64::NAN, total));
+        assert!(!mean_z_within_bound(f64::INFINITY, total));
+        // The count and cluster rules alone let that shift through.
+        assert!(passes_z_criteria(31, total, NULL_OVER_3_SIGMA_RATE, &[1]));
+    }
+
+    #[test]
+    #[should_panic(expected = "width * height")]
+    fn connected_components_rejects_a_mismatched_grid() {
+        let _ = connected_components(&[0.0; 5], 2, 2, SIGMA_THRESHOLD);
+    }
 }

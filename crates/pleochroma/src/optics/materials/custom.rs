@@ -8,7 +8,51 @@ use crate::optics::{
 };
 use glam::Vec3;
 
+/// A [`GemMaterial`] value the tracer would have to repair before it can read it, as reported by
+/// [`GemMaterial::validate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MaterialProblem {
+    /// `scattering_g` is NaN, infinite, or has `|g| >= 1`.
+    ScatteringAsymmetry,
+    /// `scattering_sigma_s` is NaN, infinite or negative.
+    ScatteringCoefficient,
+}
+
+impl std::fmt::Display for MaterialProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ScatteringAsymmetry => {
+                f.write_str("the scattering asymmetry g must be finite with |g| < 1")
+            }
+            Self::ScatteringCoefficient => {
+                f.write_str("the scattering coefficient sigma_s must be finite and not negative")
+            }
+        }
+    }
+}
+
+impl std::error::Error for MaterialProblem {}
+
 impl GemMaterial {
+    /// Checks the values the scattering medium reads: `scattering_g` must be finite with
+    /// `|g| < 1`, and `scattering_sigma_s` finite and not negative. The scattering code clamps
+    /// what it reads (`optics::raytracer::scattering::hg`), so a material that fails here still
+    /// renders; the check refuses the input where it enters.
+    ///
+    /// # Errors
+    ///
+    /// The first [`MaterialProblem`] found, asymmetry before coefficient.
+    pub fn validate(&self) -> Result<(), MaterialProblem> {
+        if !self.scattering_g.is_finite() || self.scattering_g.abs() >= 1.0 {
+            return Err(MaterialProblem::ScatteringAsymmetry);
+        }
+        if !self.scattering_sigma_s.is_finite() || self.scattering_sigma_s < 0.0 {
+            return Err(MaterialProblem::ScatteringCoefficient);
+        }
+        Ok(())
+    }
+
     /// Creates a custom gemstone material with specified physical optical properties.
     ///
     /// # `dispersion_delta` convention: Fraunhofer F-C, not B-G
@@ -20,8 +64,8 @@ impl GemMaterial {
     /// from the matching built-ins (Diamond 0.0256, Sapphire 0.0106, ...).
     ///
     /// The constructor fits the single-term Cauchy `n(lambda) = a + b / lambda_um^2`. The F-C
-    /// interval of that curve is `b` times `1 / F^2 - 1 / C^2` (about 1.9095 um^-2), so
-    /// `b = delta / 1.9095` reproduces the requested F-C delta exactly. The factor is computed
+    /// interval of that curve is `b` times `1 / F^2 - 1 / C^2` (about 1.910 um^-2), so
+    /// `b = delta / 1.910` reproduces the requested F-C delta exactly. The factor is computed
     /// from the wavelengths, not typed in. Regression test:
     /// `new_custom_dispersion_delta_measures_exactly_at_f_and_c`.
     #[must_use]
@@ -303,9 +347,7 @@ impl GemMaterial {
     pub fn with_body_color(mut self, absorption_rgb: [f32; 3]) -> Self {
         self.absorption = AbsorptionTensor::isotropic(legacy_rgb_bands(absorption_rgb));
         self.absorption_unit = AbsorptionUnit::ModelUnit;
-        {
-            self.zoning = None;
-        }
+        self.zoning = None;
         self
     }
 
@@ -351,9 +393,7 @@ impl GemMaterial {
         if path_scale.is_finite() && path_scale > 0.0 {
             self.absorption_path_scale = path_scale;
         }
-        {
-            self.zoning = None;
-        }
+        self.zoning = None;
         self
     }
 
@@ -388,10 +428,15 @@ impl GemMaterial {
     /// Replaces this material's absorption tensor with physically-based chromophore
     /// absorption bands. These are per millimetre, so the material becomes
     /// [`AbsorptionUnit::PerMm`].
+    ///
+    /// This also drops any color zones, like [`Self::with_body_color`]: the tensor replaces the
+    /// color, and a zoned material's color is its zones, which the tracer would otherwise keep
+    /// rendering while every swatch showed the new tensor.
     #[must_use]
     pub fn with_chromophore_absorption(mut self, tensor: AbsorptionTensor) -> Self {
         self.absorption = tensor;
         self.absorption_unit = AbsorptionUnit::PerMm;
+        self.zoning = None;
         self
     }
 

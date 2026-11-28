@@ -2,16 +2,15 @@ import { LightingPresetItem } from "../types.slint";
 import { PhysicscolorModel } from "physics_color.slint";
 import { Theme } from "../theme.slint";
 
-// Shared state of the 3D viewport interactions: `GemViewportView`'s camera, lighting and material
-// controls and the read-only optical-metrics readout, plus `SolidViewportView`'s camera drag,
-// which moves the same `bridge::render_thread::context::RenderContext` yaw, pitch and pan as the
-// Live Render viewport.
+// Shared state of the design viewport's interactions: `SolidViewportView`'s camera drag, which
+// moves the `bridge::render_thread::context::RenderContext` yaw, pitch and pan, the lighting and
+// material controls and the read-only optical-metrics readout.
 export global ViewportModel {
     in property <image> render_image;
     in property <bool> has_render: false;
     // The color of the current render's border (the median of pixels along its four edges),
-    // set with every delivered frame (`gui::render::backdrop_color`). The Live Render view
-    // paints its background with it so a letterboxed picture shows no bars.
+    // set with every delivered frame (`gui::render::backdrop_color`). The traced views
+    // paint their background with it so a letterboxed picture shows no bars.
     in property <color> render_backdrop_color: Theme.viewport-bg;
     in property <bool> render_progress_visible: false;
     in property <bool> render_progress_indeterminate: true;
@@ -19,18 +18,24 @@ export global ViewportModel {
     in property <int> render_samples_target: 0;
     in property <string> render_progress_stage: "Preparing preview";
     in property <string> render_eta_text: "";
-    // Live Render renderer: 0 Solid (the fast CPU raster, `SolidPreviewModel.image`, always in
-    // solid view mode; see `gui::render::camera_lighting::resubmit_live_solid`), 1 Path-Traced
-    // (`render_image`, the default), 2 Ray-Traced (the deterministic tracer). Kept here so it
-    // survives `GemViewportView` being recreated on tab switches. It gates the tracer itself, not
-    // only the picture (`gui::render::render_visibility::render_is_visible`).
-    in-out property <int> live_view_mode: 1;
-    // Persists `live_view_mode` through the debounced settings writer -- same pattern
-    // as `SolidPreviewModel.view_mode_changed`.
-    callback live_view_mode_changed(int);
-    changed live_view_mode => { live_view_mode_changed(live_view_mode); }
-    // Kept here, not in `GemViewportView`: a global survives that view being recreated on tab
-    // switches, while a local property would reset and desync from the render thread's `paused`.
+    // Who owns the picture: 0 the built-in placeholder, 1 the editor's design, 2 a library design,
+    // 3 a render job's view. Pushed by `gui::editor::finished_stone::push_viewport_owner`. Anything
+    // but 1 is view-only: no facet picking, drag handles, Slice, Pick Meet or Cut To.
+    in property <int> view_owner: 0;
+    // The picture is not the editor's design (`view_owner != 1`).
+    out property <bool> view_only: view_owner != 1;
+    // Why a library design is held view-only instead of opened for editing: 0 not held (loading,
+    // or the editor's own design), 1 the open design has unsaved changes, 2 an action is running,
+    // 3 the design cannot be opened (`view_only_text` has the loader's sentence), 4 a render job's
+    // view.
+    in property <int> view_only_reason: 0;
+    // The loader's sentence for `view_only_reason` 3.
+    in property <string> view_only_text: "";
+    // Why the live render is held still by a running action: "" while it is not, else "Paused while
+    // Optimize runs", "Paused while Deep Solve runs" or "Paused while the Angle Sweep runs".
+    in property <string> render_hold_reason: "";
+    // Kept here, not in the viewport: a global survives the viewport being recreated, while a local
+    // property would reset and desync from the render thread's `paused`.
     in-out property <bool> render_paused: false;
     callback pause_toggled(bool);
     // The Material Editor's visibility. Kept here like `render_paused`, since the material picker
@@ -75,28 +80,29 @@ export global ViewportModel {
     // (`RenderContext::traced_planes_are_stale`).
     in property <bool> trace_stale: false;
 
-    // Whether the live viewport shows the Edit tab's design (true), or a library row or the
-    // placeholder (false). Live Render follows the Edit tab's Cut slider, and shows its "Cut: ..."
-    // pill, only while this is true; a library row is always drawn whole. Pushed by
-    // `gui::editor::finished_stone::push_viewport_owner`.
+    // Whether the viewport shows the editor's design (true), or a library row or the placeholder
+    // (false); set with `view_owner` (`view_owner == 1`). The picture follows the Cut slider, and
+    // shows its "Cut: ..." pill, only while this is true; a library row is always drawn whole.
+    // Pushed by `gui::editor::finished_stone::push_viewport_owner`.
     in property <bool> shows_editor_design: true;
 
     // A lost GPU device, shown instead of a silently frozen viewport. Pushed by the render thread
     // (`bridge::render_thread::gpu_backend::ViewportGpu::status_message`): empty while healthy, a
     // "reacquiring" message during the brief re-acquire, or a "CPU fallback" message once the GPU
-    // is given up for the session. `gem_viewport.slint` shows it as a pill beside the pause pill,
-    // in Path-traced mode only (Solid mode never uses the tracer).
+    // is given up for the session. The banner slot (`solid_viewport/banners.slint`) shows it in
+    // Path-traced pictures only (Solid mode never uses the tracer).
     in property <string> gpu_status_text: "";
 
     // Why the active design cannot be traced honestly, for the cutter; empty while tracing is
     // valid. Pushed by the render thread's frame loop from `RenderContext::material_unresolved`.
-    // `gem_viewport.slint` shows it as a banner and dims the image instead of a stale frame.
+    // The banner slot (`solid_viewport/banners.slint`) shows it as a banner and the picture
+    // (`solid_viewport/layers.slint`) dims the image instead of a stale frame.
     in property <string> trace_refusal: "";
 
     // A soft remark about the current trace, "" when none: the Stone Shadow's and Tray
     // Reflection's notes ("not used with this light", "Beam tracing off: ..."). The picture stays
-    // valid, unlike with `trace_refusal`. `gem_viewport/toolbar_actions.slint` shows it in
-    // Path-traced mode.
+    // valid, unlike with `trace_refusal`. `solid_viewport/toolbar.slint` shows it beside the render's
+    // status in Path-traced pictures.
     in property <string> trace_note: "";
 
     // This list is what actually reaches the ComboBox. ORDER is load-bearing: must
@@ -154,7 +160,7 @@ export global ViewportModel {
     // The Zones (ASET-style) line of the copied figures text, with one decimal ("Zones (ASET-style):
     // Red 44.0% ..."); empty when not measured. `copy_metrics` appends it.
     in property <string> aset_copy_text: "";
-    // Whether the "How the Face-Up Figures Are Measured" popover over the Live Render viewport is
+    // Whether the "How the Face-Up Figures Are Measured" popover over the viewport is
     // open (the card's "?" button opens it).
     in-out property <bool> figures_help_open: false;
 
@@ -171,7 +177,7 @@ export global ViewportModel {
     // release. A stray extra `end` is harmless.
     callback camera_drag_begin();
     callback camera_drag_end();
-    // A Stone Pose drag of `(dx, dy)` logical pixels in the Live Render view (Alt or Ctrl and Shift
+    // A Stone Pose drag of `(dx, dy)` logical pixels in the traced views (Alt or Ctrl and Shift
     // with the left button): the stone turns the way the camera orbit turns it, vertical about
     // the camera's right axis, horizontal about the vertical, without a stop
     // (`gui::render::stone_pose`). Its button edges come as
@@ -197,12 +203,12 @@ export global ViewportModel {
     callback env_map_clear();
     // Two hints the cutter has dealt with, persisted in the app settings and restored at startup
     // (`gui::startup_settings`). Neither is touched by any "Reset This Tab".
-    // The mouse-gestures card (Live Render and Edit viewports) opens by itself until this is
+    // The mouse-gestures card of the viewport opens by itself until this is
     // true; the view calls `gestures_seen_set(true)` on the first drag. Both properties are
     // `in`: the Rust handler of each setter stores the value and writes the property back.
     in property <bool> gestures_seen: false;
     callback gestures_seen_set(bool);
-    // Whether the Live Render viewport's Face-Up figures card is folded to one line.
+    // Whether the viewport's Face-Up figures card is folded to one line.
     // The view reads it and asks for a change through `figures_folded_set`.
     in property <bool> figures_folded: false;
     callback figures_folded_set(bool);
@@ -232,7 +238,7 @@ export global ViewportModel {
     callback apply_lighting_preset(int);
     callback rename_lighting_preset(int, string);
     callback delete_lighting_preset(int);
-    // The Parameters panel's "usable for export" checkbox next to a preset row.
+    // The Lighting tab's "usable for export" checkbox next to a preset row.
     callback toggle_preset_export_usable(int, bool);
     callback copy_metrics();
     // Arguments: name, ri, dispersion, birefringence, color_idx, crystal_system_idx,
@@ -294,13 +300,17 @@ export global ViewportModel {
     in-out property <string> gem_data_fracture: "";
     in-out property <string> gem_data_care: "";
     in-out property <string> gem_data_source: "";
+    // The stored material the fields above were filled from ("" for none). Set with them and read
+    // only by Rust when Save runs: a save under a new name carries over the keys a newer build
+    // stored for that material.
+    in property <string> gem_data_origin: "";
 
-    // ---- The Live Render toolbar's "Color" control -------------------------------------
+    // ---- The Stone tab's "Preview Color" control -------------------------------------
     // (`ui/components/gem_viewport/render_color_picker.slint`; Rust side:
     // `gui::render::render_body_color`.) A quick colour change that needs no custom
     // material. While the view shows the editor's open design with the render material
     // linked, a pick is that design's own colour override (the same undoable edit as the
-    // Edit tab's color box); otherwise it is a view-only setting that is remembered but
+    // design's Body Color box); otherwise it is a view-only setting that is remembered but
     // never written to a design. Everything below is pushed from Rust.
     //
     // The list is the same keyed list as the design's color combo, for the viewed material:
@@ -342,7 +352,7 @@ export global ViewportModel {
     in property <color> render_color_current: transparent;
     // The colors of the traced material's zones, base zone first (a Two-Color zone as its
     // unpolarised blend); empty for a material without a color pattern. The Material chip draws
-    // them as a strip instead of the single dot, and the Ray-Traced footnote of the Live Render
+    // them as a strip instead of the single dot, and the Ray-Traced footnote of the
     // viewport says the pattern shows in Path-Traced views while this is not empty.
     in property <[color]> render_color_zone_swatches: [];
     // False for a material that defines its own colour (a physics recipe): the control is

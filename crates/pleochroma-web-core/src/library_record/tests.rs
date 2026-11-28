@@ -1,5 +1,5 @@
 use super::*;
-use pleochroma_vault::local::ImportedExtras;
+use pleochroma_vault::local::{ImportKind, ImportedAsc, ImportedExtras, import_bytes};
 
 const ID_A: &str = "886313e1-3b8a-5372-9b90-0c9aee199e5d";
 
@@ -33,7 +33,9 @@ fn parsed(file_name: &str, bytes: &[u8]) -> ImportedAsc {
 fn stored(plan: ImportPlan) -> StoreImport {
     match plan {
         ImportPlan::Store(store) => *store,
-        ImportPlan::Identical { .. } => panic!("expected a store plan"),
+        ImportPlan::Identical { .. } | ImportPlan::NoFreeName { .. } => {
+            panic!("expected a store plan")
+        }
     }
 }
 
@@ -142,7 +144,14 @@ fn a_new_import_is_keyed_by_the_url_uuid_and_keeps_bytes_out_of_the_summary() {
     let mut p = parsed("round.asc", b"asc text");
     p.extras.tags = vec!["round".to_owned(), "round".to_owned()];
     p.extras.ignored = true;
-    let store = stored(plan_import(p, None, None, 1000.0, true));
+    let store = stored(plan_import(
+        p,
+        None,
+        None,
+        &LocalNames::default(),
+        1000.0,
+        true,
+    ));
     let entry = &store.entry;
     assert_eq!(entry.design_id, catalogue_design_uuid("local://round.asc"));
     assert_eq!(entry.item.id, 0);
@@ -165,6 +174,7 @@ fn the_meta_id_keys_a_new_import() {
         parsed("a.asc", b"x"),
         Some(ID_A),
         None,
+        &LocalNames::default(),
         5.0,
         true,
     ));
@@ -173,10 +183,12 @@ fn the_meta_id_keys_a_new_import() {
 
 #[test]
 fn the_same_bytes_under_the_same_url_are_identical_and_other_bytes_replace() {
+    let none = LocalNames::default();
     let first = stored(plan_import(
         parsed("round.asc", b"v1"),
         None,
         None,
+        &none,
         10.0,
         true,
     ));
@@ -190,6 +202,7 @@ fn the_same_bytes_under_the_same_url_are_identical_and_other_bytes_replace() {
         parsed("round.asc", b"v1"),
         None,
         Some((&old, &files)),
+        &none,
         20.0,
         true,
     );
@@ -199,6 +212,7 @@ fn the_same_bytes_under_the_same_url_are_identical_and_other_bytes_replace() {
         parsed("round.asc", b"v1"),
         None,
         Some((&old, &files)),
+        &none,
         20.0,
         false,
     ));
@@ -206,7 +220,14 @@ fn the_same_bytes_under_the_same_url_are_identical_and_other_bytes_replace() {
 
     let mut changed = parsed("round.asc", b"v2");
     changed.extras.tags = vec!["new".to_owned()];
-    let replaced = stored(plan_import(changed, None, Some((&old, &files)), 30.0, true));
+    let replaced = stored(plan_import(
+        changed,
+        None,
+        Some((&old, &files)),
+        &none,
+        30.0,
+        true,
+    ));
     let entry = &replaced.entry;
     assert!(replaced.replaced);
     assert_eq!(entry.design_id, old.design_id, "side data stays attached");
@@ -224,13 +245,18 @@ fn the_full_record_carries_the_detail_and_the_attachments() {
         parsed("round.asc", b"x"),
         None,
         None,
+        &LocalNames::default(),
         1.0,
         true,
     ));
-    let record = store.entry.full_record(store.attachments.clone());
+    let mut entry = store.entry.clone();
+    entry.hand_edits = FieldSet::TITLE;
+    let record = entry.full_record(store.attachments);
     assert_eq!(record.url, "local://round.asc");
     assert_eq!(record.shape.as_deref(), Some("Round"));
     assert_eq!(record.attached_files.len(), 1);
+    assert_eq!(record.hand_edits, FieldSet::TITLE);
+    assert_eq!(record.file_fields, entry.file_fields);
 }
 
 #[test]
@@ -239,6 +265,7 @@ fn refreshing_the_item_follows_the_detail_and_keeps_id_and_ignored() {
         parsed("round.asc", b"x"),
         None,
         None,
+        &LocalNames::default(),
         1.0,
         true,
     ));
@@ -259,7 +286,15 @@ fn an_entry_becomes_a_search_record_with_tags_ignored_and_seconds() {
     p.detail.refractive_index = Some("1.54".to_owned());
     p.detail.facets_count = Some("57".to_owned());
     p.extras.tags = vec!["Round".to_owned()];
-    let mut entry = stored(plan_import(p, None, None, 5000.0, true)).entry;
+    let mut entry = stored(plan_import(
+        p,
+        None,
+        None,
+        &LocalNames::default(),
+        5000.0,
+        true,
+    ))
+    .entry;
     entry.item.id = 9;
     entry.item.ignored = true;
     entry.updated_ms = 7500.0;
@@ -362,14 +397,29 @@ fn records_round_trip_through_json() {
         parsed("round.asc", b"x"),
         None,
         None,
+        &LocalNames::default(),
         1.0,
         true,
     ));
-    let json = serde_json::to_string(&store.entry).unwrap();
+    let mut entry = store.entry;
+    entry.hand_edits = FieldSet::TITLE.with(FieldSet::SHAPE);
+    let json = serde_json::to_string(&entry).unwrap();
     let back: LibraryEntry = serde_json::from_str(&json).unwrap();
-    assert_eq!(back.design_id, store.entry.design_id);
-    assert_eq!(back.item.shape, store.entry.item.shape);
+    assert_eq!(back.design_id, entry.design_id);
+    assert_eq!(back.item.shape, entry.item.shape);
     assert_eq!(back.version, RECORD_VERSION);
+    assert_eq!(back.hand_edits, entry.hand_edits);
+    assert_eq!(back.file_fields, entry.file_fields);
+    // An entry stored before the two sets existed reads with both empty.
+    let mut old: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let object = old.as_object_mut().expect("an entry is an object");
+    object.remove("hand_edits");
+    object.remove("file_fields");
+    let read: LibraryEntry = serde_json::from_value(old).unwrap();
+    assert_eq!(
+        (read.hand_edits, read.file_fields),
+        (FieldSet::EMPTY, FieldSet::EMPTY)
+    );
     let lighting = LightingRecord {
         preset_name: "Studio".to_owned(),
         settings_json: "{}".to_owned(),
@@ -400,23 +450,199 @@ fn the_storage_estimate_reports_the_used_share() {
     assert!(!unknown.is_nearly_full());
 }
 
-#[test]
-fn an_import_never_puts_two_entries_on_one_url() {
-    // A was found by its `[meta]` id, B owns the url the new file would take.
-    let a = stored(plan_import(
-        parsed("a.asc", b"1"),
-        Some(ID_A),
+/// A cutting schedule that parses, headed `title`, with refractive index `ri`.
+fn asc_text(title: &str, ri: &str) -> String {
+    format!(
+        "GemCad 5.0\ng 96 0.0\ny 6 y\nI {ri}\nH {title}\n\
+         a -41.000000 0.64991234 92 n 1 84 76 68 60\na 41.000000 0.5 92 n T\n"
+    )
+}
+
+/// `file_name` read by the vault's importer, the way the page reads a picked file.
+fn imported(file_name: &str, text: &str) -> ImportedAsc {
+    import_bytes(
+        file_name,
+        ImportKind::Asc,
+        text.as_bytes(),
         None,
+        |_| {},
+        |_| {},
+    )
+    .unwrap_or_else(|failure| panic!("{failure}"))
+    .parsed
+}
+
+/// The library's names after `entries` were stored.
+fn names_of(entries: &[&LibraryEntry]) -> LocalNames {
+    LocalNames::of_entries(entries.iter().copied())
+}
+
+#[test]
+fn names_that_differ_in_case_or_accent_form_are_one_name() {
+    let mut round = stored(plan_import(
+        parsed("Round.asc", b"x"),
+        None,
+        None,
+        &LocalNames::default(),
         1.0,
         true,
     ))
     .entry;
-    let b = stored(plan_import(parsed("b.asc", b"2"), None, None, 1.0, true)).entry;
-    assert_ne!(a.design_id, b.design_id);
-    let owner = url_taken_by_other(Some(&a), Some(&b)).expect("B is another entry");
-    assert_eq!(owner.design_id, b.design_id);
-    // The same entry found twice, an import with no id match, and a free url are all fine.
-    assert!(url_taken_by_other(Some(&a), Some(&a)).is_none());
-    assert!(url_taken_by_other(None, Some(&b)).is_none());
-    assert!(url_taken_by_other(Some(&a), None).is_none());
+    let mut names = names_of(&[&round]);
+    assert!(names.is_taken("round.ASC"));
+    assert_eq!(
+        names.design_id_of("ROUND.asc"),
+        Some(round.design_id.as_str())
+    );
+    assert!(!names.is_taken("round (2).asc"));
+    // The entry takes another name: the old one is free again.
+    round.item.url = local_url("oval.asc");
+    names.record(&round);
+    assert!(!names.is_taken("round.asc"));
+    assert!(names.is_taken("Oval.asc"));
+    let accent = |text: &str| {
+        let mut entry = round.clone();
+        entry.design_id = ID_A.to_owned();
+        entry.item.url = local_url(text);
+        names_of(&[&entry])
+    };
+    assert!(accent("Caf\u{e9}.asc").is_taken("Cafe\u{301}.asc"));
+}
+
+#[test]
+fn another_design_under_a_taken_name_is_stored_beside_the_first() {
+    let none = LocalNames::default();
+    let first = stored(plan_import(
+        imported("round.asc", &asc_text("Round", "1.54")),
+        None,
+        None,
+        &none,
+        10.0,
+        true,
+    ));
+    let names = names_of(&[&first.entry]);
+
+    // The same design edited, under the name in another letter case: it replaces the entry.
+    let edited = stored(plan_import(
+        imported("ROUND.asc", &asc_text("Round", "1.76")),
+        None,
+        Some((&first.entry, &first.attachments)),
+        &names,
+        20.0,
+        true,
+    ));
+    assert!(edited.replaced);
+    assert_eq!(edited.renamed_to, None);
+    assert_eq!(edited.entry.design_id, first.entry.design_id);
+
+    // A file with another title under the same name is another design: a new entry under a
+    // numbered name, the first entry untouched.
+    let other = stored(plan_import(
+        imported("round.asc", &asc_text("Oval", "1.54")),
+        None,
+        Some((&first.entry, &first.attachments)),
+        &names,
+        30.0,
+        true,
+    ));
+    assert!(!other.replaced);
+    assert_eq!(other.renamed_to.as_deref(), Some("round (2).asc"));
+    assert_eq!(other.entry.item.url, "local://round (2).asc");
+    assert_eq!(other.entry.design_file.as_deref(), Some("round (2).asc"));
+    assert_eq!(other.attachments[0].name, "round (2).asc");
+    assert_ne!(other.entry.design_id, first.entry.design_id);
+    assert_eq!(other.entry.item.id, 0, "a new entry gets its own number");
+    assert_eq!(other.entry.hand_edits, FieldSet::EMPTY);
+
+    // With the second stored, a third design takes the next number.
+    let names = names_of(&[&first.entry, &other.entry]);
+    let third = stored(plan_import(
+        imported("round.asc", &asc_text("Heart", "1.54")),
+        None,
+        Some((&first.entry, &first.attachments)),
+        &names,
+        40.0,
+        true,
+    ));
+    assert_eq!(third.renamed_to.as_deref(), Some("round (3).asc"));
+}
+
+#[test]
+fn a_design_found_by_its_id_whose_name_another_entry_holds_takes_a_numbered_name() {
+    let none = LocalNames::default();
+    let a = stored(plan_import(
+        imported("a.asc", &asc_text("Round", "1.54")),
+        Some(ID_A),
+        None,
+        &none,
+        1.0,
+        true,
+    ));
+    let b = stored(plan_import(
+        imported("b.asc", &asc_text("Oval", "1.54")),
+        None,
+        None,
+        &none,
+        2.0,
+        true,
+    ));
+    let names = names_of(&[&a.entry, &b.entry]);
+    // A's design again, now from a file named like B: the entry of A is replaced, and the file
+    // does not take B's name.
+    let planned = stored(plan_import(
+        imported("b.asc", &asc_text("Round", "1.76")),
+        Some(ID_A),
+        Some((&a.entry, &a.attachments)),
+        &names,
+        3.0,
+        true,
+    ));
+    assert!(planned.replaced);
+    assert_eq!(planned.entry.design_id, ID_A);
+    assert_eq!(planned.entry.item.url, "local://b (2).asc");
+    assert_eq!(planned.renamed_to.as_deref(), Some("b (2).asc"));
+}
+
+#[test]
+fn a_hand_edited_field_survives_a_re_import_and_the_file_fields_are_kept() {
+    let none = LocalNames::default();
+    let first = stored(plan_import(
+        imported("round.asc", &asc_text("Round", "1.54")),
+        None,
+        None,
+        &none,
+        1.0,
+        true,
+    ));
+    assert!(first.entry.file_fields.contains(FieldSet::TITLE));
+    assert!(first.entry.file_fields.contains(FieldSet::REFRACTIVE_INDEX));
+    assert!(!first.entry.file_fields.contains(FieldSet::DESIGNER));
+    let mut old = first.entry.clone();
+    old.item.title = "My Round".to_owned();
+    old.detail.shape = Some("Hand shape".to_owned());
+    old.hand_edits = FieldSet::TITLE.with(FieldSet::SHAPE);
+
+    let again = stored(plan_import(
+        imported("round.asc", &asc_text("Round", "1.76")),
+        None,
+        Some((&old, &first.attachments)),
+        &names_of(&[&old]),
+        2.0,
+        true,
+    ));
+    assert!(again.replaced);
+    assert_eq!(again.entry.item.title, "My Round");
+    assert_eq!(again.entry.detail.shape.as_deref(), Some("Hand shape"));
+    let index = again
+        .entry
+        .detail
+        .refractive_index
+        .as_deref()
+        .and_then(|text| text.trim().parse::<f64>().ok());
+    assert_eq!(
+        index,
+        Some(1.76),
+        "a field the owner left alone follows the file"
+    );
+    assert_eq!(again.entry.hand_edits, old.hand_edits);
 }

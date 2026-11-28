@@ -10,7 +10,8 @@
 
 use super::{build_design, launch, perform, progress, runtime, stage_nav};
 use crate::{
-    EditorModel, GuideModel, MainWindow, PreferencesModel, TutorialRowData, TutorialsModel,
+    EditorModel, GuideModel, MainWindow, OptimizeModel, PreferencesModel, TutorialRowData,
+    TutorialsModel,
     gui::editor::state::EditorState,
     settings::{SettingsPersister, model::AppSettings},
 };
@@ -60,8 +61,7 @@ fn listing(
 /// The ids of the tutorials finished so far, from the saved settings.
 fn completed_tutorials() -> BTreeSet<String> {
     SettingsPersister::installed_for_this_thread()
-        .map(|store| store.snapshot().settings.tutorials_completed)
-        .unwrap_or_default()
+        .map_or_default(|store| store.snapshot().settings.tutorials_completed)
 }
 
 /// Fills the browser's list for `query`.
@@ -113,6 +113,35 @@ pub(super) fn setup(ui: &MainWindow, state: &Rc<RefCell<EditorState>>) {
     setup_welcome_callbacks(ui);
 }
 
+/// The id of the Optimize lesson.
+const OPTIMIZE_LESSON_ID: &str = "optimizing-optimize";
+
+/// The title of the Optimize lesson's step that tells the learner the Keep the Design's Look
+/// switch stays off.
+const OPTIMIZE_LOOK_STEP: &str = "Look at what may change";
+
+/// Turns the Optimize tab's Keep the Design's Look switch off when the Optimize lesson reaches
+/// its step "Look at what may change", whose text says the switch stays off there (a session that
+/// started in Simple mode has it on). Any other guide or step leaves the switch as it is.
+fn lesson_keeps_look_off(ui: &MainWindow) {
+    let guide = ui.global::<GuideModel>();
+    if guide.get_guide_id().as_str() != OPTIMIZE_LESSON_ID {
+        return;
+    }
+    let Ok(at) = usize::try_from(guide.get_step_index()) else {
+        return;
+    };
+    let on_step = runtime::guide(OPTIMIZE_LESSON_ID).is_some_and(|lesson| {
+        lesson
+            .steps
+            .get(at)
+            .is_some_and(|step| step.title == OPTIMIZE_LOOK_STEP)
+    });
+    if on_step {
+        ui.global::<OptimizeModel>().set_keep_look(false);
+    }
+}
+
 /// The running guide's callbacks.
 fn setup_guide_callbacks(ui: &MainWindow) {
     let guide = ui.global::<GuideModel>();
@@ -147,6 +176,7 @@ fn setup_guide_callbacks(ui: &MainWindow) {
                 guide.get_revisiting(),
             );
             build_design::step_entered(&ui);
+            lesson_keeps_look_off(&ui);
             progress::check_now(&ui);
             stage_nav::check_stage_alignment(&ui);
         }

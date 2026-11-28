@@ -27,9 +27,7 @@ use super::{
     model::Guide,
     perform_table::{self, Action},
     solving_events::{SNAPSHOT_TAKEN, SOLVE_REQUESTED},
-    viewing_events::{
-        HELP_OPENED, LIVE_RENDER_OPENED, SHORTCUTS_OPENED, SLICE_STARTED, SNAP_TOGGLED,
-    },
+    viewing_events::{HELP_OPENED, SHORTCUTS_OPENED, SLICE_STARTED, SNAP_TOGGLED},
 };
 use pleochroma::geometry::meet_solver::MeetConstraint;
 use pleochroma_cut_core::{
@@ -65,7 +63,6 @@ pub const COMMANDS: &[&str] = &[
     CMD_ADOPT_ALL,
     "solve.snapshot",
     CMD_COMPARE,
-    "view.live_render",
     "view.snap",
     "view.slice",
     "help.shortcuts",
@@ -488,7 +485,6 @@ fn event_command(name: &str) -> Option<&'static str> {
     match name {
         SOLVE_REQUESTED => Some(CMD_SOLVE),
         SNAPSHOT_TAKEN => Some("solve.snapshot"),
-        LIVE_RENDER_OPENED => Some("view.live_render"),
         SHORTCUTS_OPENED => Some("help.shortcuts"),
         HELP_OPENED => Some("help.manual"),
         SNAP_TOGGLED => Some("view.snap"),

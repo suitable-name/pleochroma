@@ -547,7 +547,7 @@ pub(super) fn solve_step() -> GuideStep {
     )
     .actions([
         "Click Solve on the command bar (or press F5).",
-        "Read the status strip at the bottom of the Edit tab.",
+        "Read the status strip at the bottom of the Tiers tab.",
     ])
     .check("the status strip reports \"Closed solid\" and the stone's volume.")
     .why(
@@ -625,7 +625,7 @@ pub(super) fn final_step(target: &Design, title: &str) -> GuideStep {
     {
         actions.push(format!(
             "The original is cut in {material}: set Material to {material} in the Stone tab \
-             of the Parameters dock (Ctrl+Alt+1) to see the same margins."
+             of the side panel (Ctrl+Alt+1) to see the same margins."
         ));
     }
     GuideStep::new(

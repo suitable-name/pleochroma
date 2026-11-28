@@ -198,7 +198,7 @@ fn minimized_and_config_are_stripped_and_stored() {
     assert!(flags.minimized);
     assert!(!flags.headless);
     assert_eq!(flags.config, Some(PathBuf::from("pleochroma.toml")));
-    assert!(line.is_empty());
+    assert_eq!(line, [] as [String; 0]);
 
     let mut line = argv(&[
         "serve",

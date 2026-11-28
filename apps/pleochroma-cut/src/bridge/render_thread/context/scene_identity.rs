@@ -72,7 +72,7 @@ const fn dims(ctx: &RenderContext) -> [u32; 3] {
 }
 
 /// The scene's floats as bit patterns: the camera, the lighting and stone numbers, then the
-/// stone pose as the Live Render tab shows it (tilt, turn, spin; the identity on the Edit tab).
+/// clamped stone pose (tilt, turn, spin), which both tabs show.
 fn floats(ctx: &RenderContext) -> [u32; 17] {
     let pose = ctx.effective_stone_pose().to_array();
     [
@@ -355,7 +355,7 @@ mod tests {
         assert_eq!(ctx.scene_generation(), third);
     }
 
-    /// The Live Render view color can be a variant: picking one restarts the scene, repeating it
+    /// The picture's view color can be a variant: picking one restarts the scene, repeating it
     /// does not, and moving one peak of the same variant restarts it again.
     #[test]
     fn a_view_color_variant_restarts_the_scene_and_so_does_a_changed_peak() {
@@ -545,24 +545,32 @@ mod tests {
         assert!(ctx.scene_generation() > tilted, "the spin counts too");
     }
 
-    /// The Edit tab shows the stone as designed, so a pose edit made while it is shown changes
-    /// nothing, and switching tabs is a scene change exactly while a pose is set.
+    /// Both tabs show the stone posed, so no tab is a scene field: the scene follows the clamped
+    /// pose alone, and a raw pose that clamps to the pose already traced is no change.
     #[test]
-    fn the_edit_tab_ignores_the_stone_pose() {
-        let mut ctx = RenderContext {
-            live_tab_shown: false,
-            ..RenderContext::default()
-        };
+    fn the_scene_follows_the_clamped_stone_pose_on_every_tab() {
+        let mut ctx = RenderContext::default();
         let first = ctx.scene_generation();
         ctx.stone_pose.tilt_deg = 60.0;
-        assert_eq!(ctx.scene_generation(), first, "a pose edit on the Edit tab");
-        assert!(ctx.effective_stone_pose().is_identity());
-        ctx.live_tab_shown = true;
-        let live = ctx.scene_generation();
-        assert!(live > first, "the Live Render tab now shows the pose");
-        assert!(!ctx.effective_stone_pose().is_identity());
-        ctx.live_tab_shown = false;
-        assert!(ctx.scene_generation() > live, "and the Edit tab drops it");
+        let tilted = ctx.scene_generation();
+        assert!(tilted > first, "a pose edit is a scene change");
+        assert_eq!(
+            ctx.effective_stone_pose().tilt_deg.to_bits(),
+            60.0f32.to_bits()
+        );
+        ctx.stone_pose.tilt_deg = 500.0;
+        let clamped = ctx.scene_generation();
+        assert!(clamped > tilted, "the clamped tilt is a new pose");
+        assert_eq!(
+            ctx.effective_stone_pose().tilt_deg.to_bits(),
+            180.0f32.to_bits()
+        );
+        ctx.stone_pose.tilt_deg = 900.0;
+        assert_eq!(
+            ctx.scene_generation(),
+            clamped,
+            "a raw tilt that clamps to the traced one changes nothing"
+        );
     }
 
     /// Holding a pose drag stops the shadow builds; it is not a scene field.

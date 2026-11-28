@@ -40,7 +40,7 @@ component SectionCaption inherits Rectangle {
 
 // High-resolution render export, independent of the viewport. Follows the
 // same modal-card conventions as `MaterialEditorDialog` (full-viewport backdrop +
-// centered card), the same segmented-pill selector style as the Parameters panel
+// centered card), the same segmented-pill selector style as the Design panel
 // (quality/bounce pickers) for output size, and the same labelled-value `Slider`
 // pattern as `MaterialEditorDialog`'s RI/dispersion/birefringence controls for the
 // sample count, whose useful range is too wide for a handful of pills. Reads
@@ -135,7 +135,7 @@ export component ExportDialog inherits Rectangle {
         // Modal Card Container
         Rectangle {
             // 420px, but never wider than the viewport it opens over less a 12px margin each
-            // side (the minimum window leaves the Live Render viewport about 380px).
+            // side (the minimum window leaves the viewport about 380px).
             width: min(420px, max(240px, root.width - 24px));
             // Content-driven height. Without an explicit height a `Rectangle` fills its parent, so
             // the card would stretch to the bottom of the window. Capped at the backdrop's height
@@ -225,7 +225,7 @@ export component ExportDialog inherits Rectangle {
                         // The material this export will use (read-only; the Stone tab changes it).
                         MaterialLine {}
 
-                        // The Live Render pose goes into every export and queued job, so say so
+                        // The Stone Pose goes into every export and queued job, so say so
                         // when the stone is not shown as designed.
                         if SettingsModel.stone_pose_detail != "": WrappedNote {
                             text: SettingsModel.stone_pose_detail;

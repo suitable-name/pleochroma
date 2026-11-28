@@ -206,28 +206,99 @@ impl SharedColors {
         z.store(value.z.to_bits(), Ordering::Relaxed);
     }
 
-    /// Overwrites the leading texels with `source`.
-    pub(super) fn fill_from(&self, source: &[Vec3], cancel: &AtomicBool) -> bool {
-        for (idx, &value) in source.iter().enumerate().take(self.texels.len()) {
-            if idx % 1024 == 0 && cancel.load(Ordering::Relaxed) {
-                return false;
+    /// Overwrites the leading texels with `source`, on up to `threads` threads.
+    pub(super) fn fill_from(&self, source: &[Vec3], threads: usize, cancel: &AtomicBool) -> bool {
+        let len = source.len().min(self.texels.len());
+        let complete = par_ranges(len, threads, &|range| {
+            for (step, idx) in range.enumerate() {
+                if step % 1024 == 0 && cancel.load(Ordering::Relaxed) {
+                    return false;
+                }
+                self.store(idx, source[idx]);
             }
-            self.store(idx, value);
-        }
-        !cancel.load(Ordering::Relaxed)
+            true
+        });
+        complete && !cancel.load(Ordering::Relaxed)
     }
 
-    /// Copies the leading texels into `dest`.
-    pub(super) fn copy_to(&self, dest: &mut [Vec3], cancel: &AtomicBool) -> bool {
-        let shared = self.texels.len();
-        for (idx, out) in dest.iter_mut().enumerate().take(shared) {
-            if idx % 1024 == 0 && cancel.load(Ordering::Relaxed) {
-                return false;
+    /// Copies the leading texels into `dest`, on up to `threads` threads.
+    pub(super) fn copy_to(&self, dest: &mut [Vec3], threads: usize, cancel: &AtomicBool) -> bool {
+        let len = dest.len().min(self.texels.len());
+        let complete = par_chunks_mut(&mut dest[..len], threads, &|start, chunk| {
+            for (step, out) in chunk.iter_mut().enumerate() {
+                if step % 1024 == 0 && cancel.load(Ordering::Relaxed) {
+                    return false;
+                }
+                *out = self.load(start + step);
             }
-            *out = self.load(idx);
-        }
-        !cancel.load(Ordering::Relaxed)
+            true
+        });
+        complete && !cancel.load(Ordering::Relaxed)
     }
+}
+
+/// Texels below which a serial phase around the filter stays on the calling thread: a thread
+/// costs more than the copy it would run.
+const PARALLEL_COPY_MIN: usize = 1 << 16;
+
+/// Runs `work(range)` on up to `threads` threads over disjoint ranges that cover `0..len`;
+/// `true` when every range reports it completed. The ranges are independent, so the result is
+/// the serial one.
+pub(super) fn par_ranges(
+    len: usize,
+    threads: usize,
+    work: &(dyn Fn(Range<usize>) -> bool + Sync),
+) -> bool {
+    let threads = threads.min(len / PARALLEL_COPY_MIN).max(1);
+    if threads == 1 {
+        return work(0..len);
+    }
+    let per_thread = len.div_ceil(threads);
+    let mut complete = true;
+    thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
+                let range = (t * per_thread).min(len)..((t + 1) * per_thread).min(len);
+                scope.spawn(move || work(range))
+            })
+            .collect();
+        for handle in handles {
+            match handle.join() {
+                Ok(done) => complete &= done,
+                Err(payload) => resume_unwind(payload),
+            }
+        }
+    });
+    complete
+}
+
+/// [`par_ranges`] over disjoint mutable chunks of `items`: `work(start, chunk)` gets the index of
+/// the chunk's first item.
+pub(super) fn par_chunks_mut<T: Send>(
+    items: &mut [T],
+    threads: usize,
+    work: &(dyn Fn(usize, &mut [T]) -> bool + Sync),
+) -> bool {
+    let threads = threads.min(items.len() / PARALLEL_COPY_MIN).max(1);
+    if threads == 1 {
+        return work(0, items);
+    }
+    let per_thread = items.len().div_ceil(threads);
+    let mut complete = true;
+    thread::scope(|scope| {
+        let handles: Vec<_> = items
+            .chunks_mut(per_thread)
+            .enumerate()
+            .map(|(t, chunk)| scope.spawn(move || work(t * per_thread, chunk)))
+            .collect();
+        for handle in handles {
+            match handle.join() {
+                Ok(done) => complete &= done,
+                Err(payload) => resume_unwind(payload),
+            }
+        }
+    });
+    complete
 }
 
 /// The centre pixel's own guide values, read once per output pixel.

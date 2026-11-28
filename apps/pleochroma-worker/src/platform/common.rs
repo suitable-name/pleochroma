@@ -601,9 +601,13 @@ mod tests {
 
     #[test]
     fn warnings_are_plain_and_quiet_when_fine() {
-        assert!(network_warnings(FirewallState::Open, NetworkProfile::Private, &[7878]).is_empty());
-        assert!(
-            network_warnings(FirewallState::Unknown, NetworkProfile::Unknown, &[7878]).is_empty()
+        assert_eq!(
+            network_warnings(FirewallState::Open, NetworkProfile::Private, &[7878]),
+            [] as [String; 0]
+        );
+        assert_eq!(
+            network_warnings(FirewallState::Unknown, NetworkProfile::Unknown, &[7878]),
+            [] as [String; 0]
         );
         let both = network_warnings(
             FirewallState::Blocked,

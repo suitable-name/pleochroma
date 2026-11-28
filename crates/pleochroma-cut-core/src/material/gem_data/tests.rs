@@ -43,6 +43,28 @@ fn all_source_lists(name: &str, entry: &GemData) -> Vec<(String, &'static [GemSo
     lists
 }
 
+/// A synthetic that takes its cleavage and fracture from the natural mineral's page holds them at
+/// `Medium`, like the Rutile row (the rule beside `Confidence`).
+#[test]
+fn synthetic_moissanite_holds_the_natural_minerals_values_at_medium() {
+    use super::Confidence;
+    let moissanite = data("Synthetic Moissanite");
+    assert_eq!(
+        moissanite
+            .cleavage
+            .as_ref()
+            .map(|cleavage| cleavage.confidence),
+        Some(Confidence::Medium)
+    );
+    assert_eq!(
+        moissanite
+            .fracture
+            .as_ref()
+            .map(|fracture| fracture.confidence),
+        Some(Confidence::Medium)
+    );
+}
+
 /// T-D1: every built-in material has an entry, and no other name has one.
 #[test]
 fn every_built_in_has_an_entry_and_no_other_name_does() {

@@ -8,14 +8,9 @@
 use crate::model::surface_finish::{
     StoredEdgeAbrasion, StoredSurfaceFinish, StoredSurfaceGrade, StoredTierSurface,
 };
-use pleochroma_formats::native::{
-    SurfaceFacetTable, TierTable,
-    design::{self, DesignFile},
-};
+use pleochroma_formats::native::{SurfaceFacetTable, TierTable, design::DesignFile};
 
-/// Two index-wheel positions this close are the same facet (the tolerance the frosting
-/// reader uses too).
-const SAME_INDEX_EPSILON: f64 = 1e-6;
+use super::native_design::{SAME_INDEX_EPSILON, parse_document};
 
 /// The grade a tier's own keys state.
 fn tier_grade(tier: &TierTable) -> StoredSurfaceGrade {
@@ -90,52 +85,20 @@ pub fn surface_finish_of(file: &DesignFile) -> StoredSurfaceFinish {
 /// attached file.
 #[must_use]
 pub fn surface_finish_of_bytes(bytes: &[u8]) -> StoredSurfaceFinish {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return StoredSurfaceFinish::default();
-    };
-    design::parse(text)
-        .map(|file| surface_finish_of(&file))
-        .unwrap_or_default()
+    parse_document(bytes).map_or_default(|file| surface_finish_of(&file))
 }
 
 #[cfg(test)]
 pub mod tests {
-    use super::*;
-    use pleochroma_formats::native::{
-        MaterialTable, NativeMeetConstraint, NativePreformShape, PreformTable, SurfaceColumns,
-        design::ScheduleTable,
+    use super::{
+        super::native_design::tests::{design_file_of as file_of, sample_tier},
+        *,
     };
+    use pleochroma_formats::native::{SurfaceColumns, design};
 
+    /// A tier at 41 degrees with four indices, the one every test here builds on.
     fn tier(name: &str) -> TierTable {
-        let mut tier = TierTable::new(
-            name,
-            NativeMeetConstraint::ScaleReference { mast: 0.5 },
-            Vec::new(),
-        );
-        tier.angle_deg = Some(41.0);
-        tier.indices = Some(vec![0.0, 24.0, 48.0, 72.0]);
-        tier
-    }
-
-    fn file_of(tiers: Vec<TierTable>) -> DesignFile {
-        let schedule = ScheduleTable {
-            gemcad_version: "5.0".to_string(),
-            gear_teeth: 96,
-            gear_reference_angle: 0.0,
-            symmetry_order: 4,
-            mirror: true,
-            refractive_index: 1.54,
-            headers: Vec::new(),
-            footnotes: Vec::new(),
-            unknown: std::iter::empty().collect(),
-        };
-        DesignFile::new(
-            PreformTable::new(NativePreformShape::Block, 1.0, 1.0, 2.0),
-            MaterialTable::new(None, None, None),
-            schedule,
-            None,
-            tiers,
-        )
+        sample_tier(name, 41.0)
     }
 
     fn commercial() -> SurfaceColumns {

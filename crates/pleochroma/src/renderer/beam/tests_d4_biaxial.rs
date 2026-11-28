@@ -33,7 +33,7 @@ use super::{
     retrace::{RetraceKit, camera_direction, exact_ray_at, is_total_reflection},
     stats::{BeamStats, DropReason},
     stone::BeamStone,
-    tests_support::{BeamRig, MAX_BOUNCES, diamond, glass, sapphire},
+    tests_support::{BeamRig, MAX_BOUNCES, compare_streams_checked, diamond, glass, sapphire},
 };
 use crate::{
     geometry::tool::StoneGeometry,
@@ -58,7 +58,7 @@ use crate::{
             bounce::{EventKind, Expansion, ExplicitHit, PathState, expand_at},
             build::HeroContext,
         },
-        test_stats::{assert_z_stats, compare_streams, draw},
+        test_stats::{assert_z_stats, draw},
     },
 };
 
@@ -101,7 +101,8 @@ const FULL: Size = Size {
     nodes: N_LAMBDA,
 };
 
-/// The small row that stays in a default run: 256 samples, 8 pixels, 16 nodes (two groups). The
+/// The small row, which `scripts/run_beam_tests.sh` runs in its steps (the tests are `#[ignore]`d):
+/// 256 samples, 8 pixels, 16 nodes (two groups). The
 /// z-statistics are normalised by the estimated spread, so `Z_LIMIT` holds unchanged at the
 /// smaller sample count; the row only guards against gross breakage. The 32 pixel frame stays
 /// because the faceted stone's kept regions leave few interior pixels in a smaller one.
@@ -267,7 +268,7 @@ fn the_retracers_biaxial_internal_steps_equal_the_tracers_bit_for_bit() {
 }
 
 #[test]
-fn relabelled_biaxial_children_share_one_poynting_direction_and_split_the_energy_evenly() {
+fn relabelled_biaxial_children_follow_their_own_mode_and_split_the_energy_evenly() {
     let rig = BeamRig::cube(named("Tanzanite"));
     let prepared = PreparedMaterial::new(&rig.material);
     let hero = hero(&prepared);
@@ -297,11 +298,18 @@ fn relabelled_biaxial_children_share_one_poynting_direction_and_split_the_energy
             };
             let context = format!("k {k:?}, parent ext {is_ext}, exits {exits:?}");
             assert_ne!(first.state.is_ext, second.state.is_ext, "{context}");
-            assert_eq!(
-                bits3(first.s),
-                bits3(second.s),
-                "the shared pre-relabel S: {context}"
-            );
+            // Each child's energy direction belongs to the mode it ends with.
+            let indicatrix = rig
+                .material
+                .biaxial_indicatrix(test_lambda())
+                .expect("a biaxial material");
+            for child in [first, second] {
+                assert_eq!(
+                    bits3(child.s),
+                    bits3(indicatrix.mode_poynting_dir(child.state.k, child.state.is_ext)),
+                    "S of the child's own mode: {context}"
+                );
+            }
             assert_eq!(
                 bits3(first.state.k),
                 bits3(second.state.k),
@@ -553,15 +561,17 @@ fn the_optic_axes_are_where_the_two_roots_of_fresnels_equation_meet() {
 
 // ---- the other classes are untouched ----
 
-/// The uniaxial index formula, the reference for the uniaxial branch of [`mode_index`].
+/// The uniaxial index formula, the reference for the uniaxial branch of [`mode_index`]: the
+/// tracer's form, with the sine of the angle to the optic axis taken from its cosine.
 fn reference_uniaxial_index(material: &GemMaterial, lambda_nm: f32, k: Vec3, is_ext: bool) -> f32 {
     let n_o = material.dispersion.evaluate(lambda_nm);
     if !is_ext {
         return n_o;
     }
     let n_e = material.extraordinary_index_at(lambda_nm, n_o);
-    let theta = k.dot(material.c_axis).clamp(-1.0, 1.0).abs().acos();
-    BirefringenceParams::effective_extraordinary_index(n_o, n_e, theta)
+    let cos_t = k.dot(material.c_axis).clamp(-1.0, 1.0).abs();
+    let sin_t = ((1.0 - cos_t) * (1.0 + cos_t)).max(0.0).sqrt();
+    BirefringenceParams::effective_extraordinary_index_sc(n_o, n_e, sin_t, cos_t)
 }
 
 #[test]
@@ -802,9 +812,12 @@ fn render(rig: &BeamRig, environment: EnvironmentSource<'_>, label: &str, size: 
 
 /// The studio environment of the rows, with the grey tray under it.
 fn environment() -> EnvironmentSource<'static> {
-    LightingPreset::Daylight
-        .studio(1.0, 0.4, 0.35)
-        .with_backdrop(BACKDROP_GREY)
+    environment_of(LightingPreset::Daylight)
+}
+
+/// The studio environment of `preset` with the grey tray under it.
+fn environment_of(preset: LightingPreset) -> EnvironmentSource<'static> {
+    preset.studio(1.0, 0.4, 0.35).with_backdrop(BACKDROP_GREY)
 }
 
 /// The reference tracer on the pixels of a rig.
@@ -961,11 +974,16 @@ fn screened(
 
 /// The guard share, the counters and the branch-filtered z-test of one biaxial scene (§16.2).
 fn check_biaxial(rig: &BeamRig, label: &str, size: Size) {
+    check_biaxial_under(rig, LightingPreset::Daylight, label, size);
+}
+
+/// [`check_biaxial`] under the studio `preset`.
+fn check_biaxial_under(rig: &BeamRig, preset: LightingPreset, label: &str, size: Size) {
     assert!(
         is_biaxial_crystal(&rig.material),
         "{label}: not a biaxial material"
     );
-    let env = environment();
+    let env = environment_of(preset);
     let image = render(rig, env, label, size);
     let stats = &image.stats;
     assert!(stats.leaves > 0, "{label}: no leaves");
@@ -1001,11 +1019,12 @@ fn check_biaxial(rig: &BeamRig, label: &str, size: Size) {
         pixels.len()
     );
     let beam_value = |pixel: (u32, u32)| image.xyz[(pixel.1 * FRAME + pixel.0) as usize];
-    let zs = compare_streams(
+    let zs = compare_streams_checked(
         pixels.len(),
         (size.samples, 2),
         |k, i| reference.kept_branches(pixels[k], i, index_of(&image, pixels[k])),
         |k, _| beam_value(pixels[k]),
+        label,
     );
     assert_z_stats(&zs, Z_LIMIT, label);
     let total: f64 = pixels
@@ -1041,6 +1060,28 @@ fn tanzanite_brilliant_branches_match_the_reference_under_the_studio_rig_smoke()
     check_biaxial(
         &BeamRig::brilliant(named("Tanzanite")),
         "brilliant tanzanite studio (small)",
+        SMALL,
+    );
+}
+
+#[test]
+#[ignore = "beam equivalence: long; scripts/run_beam_tests.sh --with-long (step 09) runs it"]
+fn tanzanite_cube_branches_match_the_reference_under_daylight_sun() {
+    check_biaxial_under(
+        &BeamRig::cube(named("Tanzanite")),
+        LightingPreset::DaylightSun,
+        "cube tanzanite daylight sun (small)",
+        SMALL,
+    );
+}
+
+#[test]
+#[ignore = "beam equivalence: long; scripts/run_beam_tests.sh --with-long (step 09) runs it"]
+fn tanzanite_cube_branches_match_the_reference_under_the_light_tent() {
+    check_biaxial_under(
+        &BeamRig::cube(named("Tanzanite")),
+        LightingPreset::LightTent,
+        "cube tanzanite light tent (small)",
         SMALL,
     );
 }

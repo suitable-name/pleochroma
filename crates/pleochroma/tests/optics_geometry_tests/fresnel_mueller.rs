@@ -1,6 +1,8 @@
-//! Regression test for `MuellerMatrix::fresnel_transmission` at normal incidence.
+//! Tests for the Fresnel Mueller matrices.
 //!
-//! With no polarization effect there, the (1,1) and (3,3) elements must be equal.
+//! At normal incidence `MuellerMatrix::fresnel_transmission` has no polarization effect, so
+//! its (1,1) and (3,3) elements must be equal. At oblique incidence reflection plus
+//! transmission conserves flux per polarization.
 
 use pleochroma::optics::polarization::MuellerMatrix;
 
@@ -45,4 +47,46 @@ fn fresnel_transmission_normal_incidence_m11_equals_m33() {
         (m33 - 0.9099).abs() > 0.01,
         "m33 looks like the old, buggy sqrt() value: {m33}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// At oblique incidence the reflection and transmission Mueller matrices of one dielectric
+// interface must conserve flux, per polarization: R_s + T_s = 1 and R_p + T_p = 1.
+// ---------------------------------------------------------------------------
+#[test]
+fn fresnel_reflection_plus_transmission_conserves_flux_at_oblique_incidence() {
+    let n1 = 1.0f32;
+    let n2 = 2.4178f32;
+    for angle_deg in [20.0f32, 50.0, 70.0, 85.0] {
+        let (sin_i, cos_i) = angle_deg.to_radians().sin_cos();
+        let sin_t = (n1 / n2) * sin_i;
+        let cos_t = sin_t.mul_add(-sin_t, 1.0).sqrt();
+
+        let r_s = n2.mul_add(-cos_t, n1 * cos_i) / n2.mul_add(cos_t, n1 * cos_i);
+        let r_p = n1.mul_add(-cos_t, n2 * cos_i) / n1.mul_add(cos_t, n2 * cos_i);
+        let t_s = (2.0 * n1 * cos_i) / n2.mul_add(cos_t, n1 * cos_i);
+        let t_p = (2.0 * n1 * cos_i) / n1.mul_add(cos_t, n2 * cos_i);
+
+        let refl = MuellerMatrix::fresnel_reflection(r_s, r_p);
+        let trans = MuellerMatrix::fresnel_transmission(n1, n2, cos_i, cos_t, t_s, t_p);
+
+        // Column 0 of each is [a, b, 0, 0] with a = (s + p) / 2 and b = (s - p) / 2, so
+        // a + b is the s power and a - b the p power.
+        let s_total = (refl.x_axis.x + refl.x_axis.y) + (trans.x_axis.x + trans.x_axis.y);
+        let p_total = (refl.x_axis.x - refl.x_axis.y) + (trans.x_axis.x - trans.x_axis.y);
+        assert!(
+            (s_total - 1.0).abs() < 1e-4,
+            "{angle_deg} deg: R_s + T_s = {s_total}, want 1"
+        );
+        assert!(
+            (p_total - 1.0).abs() < 1e-4,
+            "{angle_deg} deg: R_p + T_p = {p_total}, want 1"
+        );
+        // Unpolarized flux, the (0,0) elements.
+        let total = refl.x_axis.x + trans.x_axis.x;
+        assert!(
+            (total - 1.0).abs() < 1e-4,
+            "{angle_deg} deg: R + T = {total}, want 1"
+        );
+    }
 }

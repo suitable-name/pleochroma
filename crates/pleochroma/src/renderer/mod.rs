@@ -41,6 +41,9 @@ pub mod whitted;
 // on any machine. Declared outside the `gpu` gate so plain `cargo test` runs it. The files
 // stay under `gpu/` because their `include_str!` paths are relative to the file.
 #[cfg(test)]
+#[path = "gpu/shader_validation_layout_tests.rs"]
+mod shader_validation_layout_tests;
+#[cfg(test)]
 #[path = "gpu/shader_validation_sorted_tests.rs"]
 mod shader_validation_sorted_tests;
 #[cfg(test)]

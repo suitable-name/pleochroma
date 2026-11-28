@@ -21,10 +21,9 @@
 use std::sync::OnceLock;
 
 use super::buffers::{FragmentPlan, LeafBufferSet};
-use crate::renderer::{
-    gpu::{context::GpuContext, frame::SHADER_SRC},
-    gpu_backend::GpuSceneRef,
-};
+use crate::renderer::gpu::frame::SHADER_SRC;
+#[cfg(any(test, target_arch = "wasm32"))]
+use crate::renderer::{gpu::context::GpuContext, gpu_backend::GpuSceneRef};
 
 /// `shaders/beam/fragments.wgsl`.
 pub const FRAGMENTS_WGSL: &str = include_str!("../../shaders/beam/fragments.wgsl");
@@ -56,10 +55,12 @@ pub const WORKGROUP_SIZE: u32 = 16;
 /// Workgroup memory per workgroup in bytes (`16 * 40` `vec2<f32>` scratch slots).
 pub const WORKGROUP_STORAGE_BYTES: u32 = 5120;
 
-/// The spectral node count assumed when the caller does not say (`BeamSettings` default).
+/// The spectral node count of the test entry points (`BeamSettings` default).
+#[cfg(test)]
 pub const DEFAULT_N_LAMBDA: u32 = 48;
 
-/// The smoothness tolerance `τ_L` assumed when the caller does not say (guide §11.4).
+/// The smoothness tolerance `τ_L` of the test entry points (guide §11.4).
+#[cfg(test)]
 pub const DEFAULT_TOLERANCE: f32 = 1e-3;
 
 /// The deepest refine level (guide §11.4); larger requests are clamped to it.
@@ -70,6 +71,36 @@ const MAX_GROUPS_X: u32 = 4096;
 
 /// The most fragment slots one kernel submission covers; larger plans run as several chunks.
 pub const FRAGMENT_CHUNK: u32 = 4096;
+
+/// The fewest fragment slots one submission covers, a multiple of [`WORKGROUP_SIZE`].
+pub const MIN_FRAGMENT_CHUNK: u32 = 256;
+
+/// `max_levels * n_lambda` at the defaults (six levels, 48 nodes), where a chunk is
+/// [`FRAGMENT_CHUNK`] slots.
+const REFERENCE_FRAGMENT_COST: u64 = 6 * 48;
+
+/// The slots one submission covers for refine depth `max_levels` and `n_lambda` spectral nodes.
+///
+/// A fragment's work grows with the depth and with the node count, so the chunk shrinks in
+/// proportion from [`FRAGMENT_CHUNK`] (reached at the defaults and below) down to
+/// [`MIN_FRAGMENT_CHUNK`], keeping one submission well inside the operating system's GPU watchdog.
+/// A multiple of [`WORKGROUP_SIZE`]. Chunking never changes a slot's value.
+#[must_use]
+pub fn fragment_chunk(max_levels: u32, n_lambda: u32) -> u32 {
+    let cost = u64::from(max_levels.clamp(1, MAX_REFINE_LEVELS)) * u64::from(n_lambda.max(1));
+    let scaled = u64::from(FRAGMENT_CHUNK) * REFERENCE_FRAGMENT_COST / cost;
+    let scaled = u32::try_from(scaled)
+        .unwrap_or(FRAGMENT_CHUNK)
+        .min(FRAGMENT_CHUNK);
+    (scaled / WORKGROUP_SIZE * WORKGROUP_SIZE).max(MIN_FRAGMENT_CHUNK)
+}
+
+// The shaders keep `BM_SLOT_STRIDE` (40) `vec2<f32>` scratch slots for each of `BM_WG` (16)
+// invocations; the host's workgroup size and storage requirement must match.
+const _: () = assert!(WORKGROUP_STORAGE_BYTES == WORKGROUP_SIZE * 40 * 8);
+const _: () = assert!(MIN_FRAGMENT_CHUNK.is_multiple_of(WORKGROUP_SIZE));
+const _: () = assert!(FRAGMENT_CHUNK.is_multiple_of(WORKGROUP_SIZE));
+const _: () = assert!(crate::renderer::beam::beam::GPU_LEAF_MAX_VERTICES == 8);
 
 /// The bound on the wait for one fragment or refine chunk.
 ///
@@ -111,8 +142,8 @@ pub const REQUIRED_ANCHORS: [&str; 14] = [
     "const SUN_ONE_MINUS_COS: f32",
 ];
 
-/// The per-fragment output of [`dispatch_fragments`]: `plan.total` slots of `vec4<f32>` (XYZ and a
-/// spare lane), in the plan's fragment order.
+/// The per-fragment output of [`dispatch_fragments_cancellable`]: `plan.total` slots of
+/// `vec4<f32>` (XYZ and a spare lane), in the plan's fragment order.
 pub struct FragmentSlots {
     /// The slot buffer (storage and copy source, read by the reduction).
     pub slots: wgpu::Buffer,
@@ -131,6 +162,7 @@ pub struct FragmentOptions {
     pub tolerance: f32,
 }
 
+#[cfg(test)]
 impl FragmentOptions {
     /// The defaults ([`DEFAULT_N_LAMBDA`], [`DEFAULT_TOLERANCE`]) with `max_levels`.
     #[must_use]
@@ -166,31 +198,32 @@ fn kernel_prefix(source: &str) -> Option<&str> {
 /// The first-level fragment kernel: the generated text up to `transport_main` plus
 /// `fragments.wgsl`; built once, `None` when an anchor drifted.
 #[must_use]
-pub fn fragment_kernel_source() -> Option<String> {
+pub fn fragment_kernel_source() -> Option<&'static str> {
     static SOURCE: OnceLock<Option<String>> = OnceLock::new();
     SOURCE
         .get_or_init(|| {
             kernel_prefix(SHADER_SRC).map(|prefix| format!("{prefix}\n{FRAGMENTS_WGSL}"))
         })
-        .clone()
+        .as_deref()
 }
 
 /// The refine kernel: [`fragment_kernel_source`] plus `refine.wgsl`.
 #[must_use]
-pub fn refine_kernel_source() -> Option<String> {
+pub fn refine_kernel_source() -> Option<&'static str> {
     static SOURCE: OnceLock<Option<String>> = OnceLock::new();
     SOURCE
         .get_or_init(|| {
             kernel_prefix(SHADER_SRC)
                 .map(|prefix| format!("{prefix}\n{FRAGMENTS_WGSL}\n{REFINE_WGSL}"))
         })
-        .clone()
+        .as_deref()
 }
 
 /// Runs the fragment kernel and its refine pass over the batch's leaves under the scene's
 /// lighting; `None` when the device declines (limits, pipeline creation, a lost device).
 ///
 /// Uses the default `N_λ` and `τ_L`; [`dispatch_fragments_with`] takes them explicitly.
+#[cfg(test)]
 #[must_use]
 pub fn dispatch_fragments(
     ctx: &GpuContext,
@@ -210,7 +243,7 @@ fn plan_matches(plan: &FragmentPlan, leaves: &LeafBufferSet) -> bool {
         && plan.first_fragment.last() == Some(&plan.total)
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(test, target_arch = "wasm32"))]
 /// Beam fragments are not offered in the browser.
 #[must_use]
 pub fn dispatch_fragments_with(
@@ -250,8 +283,10 @@ pub const fn precompile_pipelines(ctx: &GpuContext) -> bool {
     false
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub use native::dispatch_fragments_with;
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::{dispatch_fragments_cancellable, dispatch_fragments_with, precompile_pipelines};
+pub use native::{dispatch_fragments_cancellable, precompile_pipelines};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
@@ -266,25 +301,28 @@ mod native {
     use bytemuck::{Pod, Zeroable};
 
     use super::{
-        BEAM_CHUNK_WAIT_TIMEOUT, DECLINE_KERNEL, DECLINE_TIME_BOUND, FRAGMENT_CHUNK,
-        FRAGMENTS_ENTRY, FragmentOptions, FragmentSlots, FragmentStop, MAX_GROUPS_X,
-        MAX_REFINE_LEVELS, REFINE_ENTRY, STORAGE_BUFFERS, UNIFORM_BUFFERS, WORKGROUP_SIZE,
-        WORKGROUP_STORAGE_BYTES, fragment_kernel_source, plan_matches, refine_kernel_source,
+        BEAM_CHUNK_WAIT_TIMEOUT, DECLINE_KERNEL, DECLINE_TIME_BOUND, FRAGMENTS_ENTRY,
+        FragmentOptions, FragmentSlots, FragmentStop, MAX_GROUPS_X, MAX_REFINE_LEVELS,
+        REFINE_ENTRY, STORAGE_BUFFERS, UNIFORM_BUFFERS, WORKGROUP_SIZE, WORKGROUP_STORAGE_BYTES,
+        fragment_chunk, fragment_kernel_source, plan_matches, refine_kernel_source,
     };
     use crate::{
         optics::raytracer::{EnvironmentSource, head_shadow_cosines},
         renderer::{
             beam::lighting::sigma_l,
             buffers::{GpuCameraParams, GpuTransportParams},
-            env_map_gpu::HdrEnvGpuData,
+            env_map_gpu::{GpuHdrEnvDims, HdrEnvGpuData},
             gpu::{compute, context::GpuContext, frame::environment_params},
             gpu_backend::GpuSceneRef,
         },
     };
 
     use super::super::{
-        buffers::{FragmentPlan, LeafBufferSet, busy_reason, note_abandoned},
-        device_caches::BeamFragmentPipelines,
+        buffers::{
+            FragmentPlan, LeafBufferSet, ScopeFault, busy_reason, note_abandoned, with_error_scopes,
+        },
+        device_caches::{BeamFragmentPipelines, BeamHdr},
+        engine::DECLINE_OUT_OF_MEMORY,
     };
 
     /// `BmParams` of the shaders (32 bytes).
@@ -302,28 +340,42 @@ mod native {
         slot_base: u32,
     }
 
-    /// A hash of the map's size and every texel's bits (FNV-1a), the cache key of its upload.
-    fn hdr_key(map: &crate::renderer::env_map::EnvironmentMap) -> u64 {
-        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-        let mut mix = |word: u64| {
-            hash = (hash ^ word).wrapping_mul(0x0000_0100_0000_01b3);
+    const _: () = assert!(size_of::<FragParams>() == 32);
+
+    /// The texels and size of an HDR environment as the beam kernels bind them (bindings 10, 11).
+    fn upload_hdr(
+        device: &wgpu::Device,
+        label: &str,
+        texels: &[[f32; 4]],
+        size: (u32, u32),
+    ) -> BeamHdr {
+        let dims = GpuHdrEnvDims {
+            width: size.0,
+            height: size.1,
+            _pad0: 0,
+            _pad1: 0,
         };
-        mix(map.width() as u64);
-        mix(map.height() as u64);
-        for texel in map.pixels() {
-            for channel in texel {
-                mix(u64::from(channel.to_bits()));
-            }
+        BeamHdr {
+            texels: compute::upload(device, label, texels, wgpu::BufferUsages::STORAGE),
+            dims: compute::upload(
+                device,
+                label,
+                std::slice::from_ref(&dims),
+                wgpu::BufferUsages::UNIFORM,
+            ),
         }
-        hash
     }
 
     /// The HDR environment of `map` on `ctx`'s device, uploaded once per distinct map.
+    ///
+    /// The cache key is the map's process-unique id and its size, so a hit costs no pass over
+    /// the texels. Only the texels and the size are uploaded: the kernels do not importance-sample
+    /// the map. `None` when the map's size does not fit the GPU size words.
     fn hdr_for(
         ctx: &GpuContext,
         map: &crate::renderer::env_map::EnvironmentMap,
-    ) -> Arc<HdrEnvGpuData> {
-        let key = hdr_key(map);
+    ) -> Option<Arc<BeamHdr>> {
+        let key = (map.id(), map.width(), map.height());
         let mut slot = ctx
             .beam_caches
             .hdr
@@ -332,10 +384,40 @@ mod native {
         if let Some((cached, data)) = slot.as_ref()
             && *cached == key
         {
-            return Arc::clone(data);
+            return Some(Arc::clone(data));
         }
-        let data = Arc::new(HdrEnvGpuData::upload(&ctx.device, map));
+        let size = (
+            u32::try_from(map.width()).ok()?,
+            u32::try_from(map.height()).ok()?,
+        );
+        let texels: Vec<[f32; 4]> = map
+            .pixels()
+            .iter()
+            .map(|&[r, g, b]| [r, g, b, 0.0])
+            .collect();
+        let data = Arc::new(upload_hdr(&ctx.device, "beam hdr env", &texels, size));
         *slot = Some((key, Arc::clone(&data)));
+        drop(slot);
+        Some(data)
+    }
+
+    /// The one-texel black environment bound while the scene's environment is not an HDR map.
+    fn studio_hdr_for(ctx: &GpuContext) -> Arc<BeamHdr> {
+        let mut slot = ctx
+            .beam_caches
+            .studio_hdr
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(found) = slot.as_ref() {
+            return Arc::clone(found);
+        }
+        let data = Arc::new(upload_hdr(
+            &ctx.device,
+            "beam hdr env (placeholder)",
+            &[[0.0; 4]],
+            (1, 1),
+        ));
+        *slot = Some(Arc::clone(&data));
         drop(slot);
         data
     }
@@ -370,19 +452,24 @@ mod native {
         }
         let fragments_source = fragment_kernel_source()?;
         let refine_source = refine_kernel_source()?;
+        let info = ctx.adapter.get_info();
         let scope = ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let built = catch_unwind(AssertUnwindSafe(|| BeamFragmentPipelines {
-            fragments: compute::create_compute_pipeline(
+            fragments: compute::create_persisted_compute_pipeline(
                 &ctx.device,
+                &info,
                 "beam fragments",
-                &fragments_source,
+                fragments_source,
                 FRAGMENTS_ENTRY,
+                &[],
             ),
-            refine: compute::create_compute_pipeline(
+            refine: compute::create_persisted_compute_pipeline(
                 &ctx.device,
+                &info,
                 "beam refine",
-                &refine_source,
+                refine_source,
                 REFINE_ENTRY,
+                &[],
             ),
         }));
         let error = pollster::block_on(scope.pop());
@@ -449,6 +536,7 @@ mod native {
     /// Runs the fragment kernel and its refine pass with explicit options.
     ///
     /// [`dispatch_fragments_cancellable`] with a token that is never set; `None` on any decline.
+    #[cfg(test)]
     #[must_use]
     pub fn dispatch_fragments_with(
         ctx: &GpuContext,
@@ -468,19 +556,21 @@ mod native {
         device_suffices(ctx) && pipelines_for(ctx).is_some()
     }
 
-    /// Runs the fragment kernel and its refine pass in chunks of [`FRAGMENT_CHUNK`] slots.
+    /// Runs the fragment kernel and its refine pass in chunks of [`fragment_chunk`] slots.
     ///
-    /// Every fragment chunk runs first, then every refine chunk over `0..plan.total` (the refine
-    /// list is global; its kernel bounds itself by the atomic count). Each chunk's submission is
-    /// waited for with [`BEAM_CHUNK_WAIT_TIMEOUT`] and `cancel` is polled between chunks, so one
-    /// piece can neither run unbounded nor ignore a cancel. A chunk that misses the bound is
-    /// recorded as an abandoned dispatch of the device.
+    /// Every fragment chunk runs first, then the refine chunks over the refine list: the list is
+    /// global and the number of its entries is read back after the fragment chunks, so the refine
+    /// pass covers only the fragments that need it. Each chunk's submission is waited for with
+    /// [`BEAM_CHUNK_WAIT_TIMEOUT`] and `cancel` is polled between chunks, so one piece can neither
+    /// run unbounded nor ignore a cancel. A chunk that misses the bound is recorded as an
+    /// abandoned dispatch of the device. Allocation and validation errors are captured in error
+    /// scopes around the whole dispatch.
     ///
     /// # Errors
     ///
     /// [`FragmentStop::Cancelled`] when `cancel` was observed set; [`FragmentStop::Declined`] for
-    /// a device that is busy, too small or lost, a plan that does not match the leaves, a
-    /// validation error, or a chunk that exceeded the time bound.
+    /// a device that is busy, too small or lost, a plan that does not match the leaves, an
+    /// out-of-memory or validation error, or a chunk that exceeded the time bound.
     pub fn dispatch_fragments_cancellable(
         ctx: &GpuContext,
         scene: &GpuSceneRef<'_>,
@@ -501,62 +591,65 @@ mod native {
         if plan.total == 0 {
             return Ok(empty_slots(ctx));
         }
-        let scope = ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let result = run(ctx, scene, leaves, plan, options, cancel);
-        let error = pollster::block_on(scope.pop());
-        if let Some(error) = error {
-            tracing::warn!(%error, "beam fragment dispatch declined");
-            return Err(FragmentStop::Declined(DECLINE_KERNEL));
-        }
+        let result = match with_error_scopes(ctx, || run(ctx, scene, leaves, plan, options, cancel))
+        {
+            Ok(result) => result,
+            Err(ScopeFault::OutOfMemory) => {
+                return Err(FragmentStop::Declined(DECLINE_OUT_OF_MEMORY));
+            }
+            Err(ScopeFault::Validation) => return Err(FragmentStop::Declined(DECLINE_KERNEL)),
+        };
         if ctx.failure().is_some() {
             return Err(FragmentStop::Declined(DECLINE_KERNEL));
         }
         result
     }
 
-    /// The buffers every chunk of one dispatch binds, and what a chunk's parameters start from.
+    /// What every chunk of one dispatch shares: the context, the cancel token, the slots one chunk
+    /// covers, the parameters a chunk starts from and the uniform buffer (binding 208) they are
+    /// written to before each submission.
     struct ChunkJob<'a> {
         ctx: &'a GpuContext,
         cancel: &'a AtomicBool,
-        total: u32,
+        chunk: u32,
         params: FragParams,
-        shared: Vec<(u32, &'a wgpu::Buffer)>,
+        params_buffer: &'a wgpu::Buffer,
     }
 
     impl ChunkJob<'_> {
-        /// Submits `pipeline` over the chunk starting at slot `base` and waits for it.
+        /// Submits `pipeline` with `group` over the chunk starting at entry `base` (the chunk
+        /// ends at `end` at the latest) and waits for it.
+        ///
+        /// The previous chunk's wait has returned before the parameters are rewritten, so one
+        /// uniform buffer serves every chunk.
         fn run(
             &self,
             pipeline: &wgpu::ComputePipeline,
-            label: &str,
-            base: u32,
+            group: &wgpu::BindGroup,
+            (base, end): (u32, u32),
         ) -> Result<(), FragmentStop> {
             if self.cancel.load(Ordering::Relaxed) {
                 return Err(FragmentStop::Cancelled);
             }
             let device = &self.ctx.device;
-            let size = (self.total - base).min(FRAGMENT_CHUNK);
+            let size = (end - base).min(self.chunk);
             let (groups_x, groups_y) =
                 grid(self.ctx, size).ok_or(FragmentStop::Declined(DECLINE_KERNEL))?;
-            let params = compute::upload(
-                device,
-                "beam fragment params",
-                &[FragParams {
+            self.ctx.queue.write_buffer(
+                self.params_buffer,
+                0,
+                bytemuck::bytes_of(&FragParams {
                     total: size,
                     grid_width: groups_x * WORKGROUP_SIZE,
                     slot_base: base,
                     ..self.params
-                }],
-                wgpu::BufferUsages::UNIFORM,
+                }),
             );
-            let mut entries = self.shared.clone();
-            entries.push((208, &params));
-            let group = compute::bind_buffers(device, label, pipeline, &entries);
             let index = compute::dispatch(
                 device,
                 &self.ctx.queue,
                 pipeline,
-                &group,
+                group,
                 (groups_x, groups_y, 1),
             );
             device
@@ -584,16 +677,17 @@ mod native {
         let declined = FragmentStop::Declined(DECLINE_KERNEL);
         let device = &ctx.device;
         let pipelines = pipelines_for(ctx).ok_or(declined)?;
-        grid(ctx, FRAGMENT_CHUNK.min(plan.total)).ok_or(declined)?;
+        let chunk = fragment_chunk(options.max_levels, options.n_lambda);
+        grid(ctx, chunk.min(plan.total)).ok_or(declined)?;
         let (camera_params, transport) = scene_uniforms(scene);
         let hdr = match scene.environment {
             EnvironmentSource::HdrMap { map, .. } => {
                 if !HdrEnvGpuData::fits_storage_binding(device, map) {
                     return Err(declined);
                 }
-                hdr_for(ctx, map)
+                hdr_for(ctx, map).ok_or(declined)?
             }
-            EnvironmentSource::Studio { .. } => Arc::new(HdrEnvGpuData::dummy(device)),
+            EnvironmentSource::Studio { .. } => studio_hdr_for(ctx),
         };
         let uniform = wgpu::BufferUsages::UNIFORM;
         let storage = wgpu::BufferUsages::STORAGE;
@@ -601,19 +695,30 @@ mod native {
         let params = compute::upload(device, "beam scene params", &[transport], uniform);
         let first = compute::upload(device, "beam first fragment", &plan.first_fragment, storage);
         let rects = compute::upload(device, "beam pixel rects", &plan.pixel_rects, storage);
-        let slots = compute::zeroed_buffer::<[f32; 4]>(
+        // wgpu buffers start zeroed, so the slot and list buffers need no host-side zeros.
+        let slots = zero_buffer(
             device,
             "beam fragment slots",
-            plan.total as usize,
+            u64::from(plan.total) * SLOT_BYTES,
             storage | wgpu::BufferUsages::COPY_SRC,
         );
-        let list =
-            compute::zeroed_buffer::<u32>(device, "beam refine list", plan.total as usize, storage);
-        let count = compute::zeroed_buffer::<u32>(device, "beam refine count", 1, storage);
+        let list = zero_buffer(
+            device,
+            "beam refine list",
+            u64::from(plan.total) * LIST_ENTRY_BYTES,
+            storage,
+        );
+        let count = zero_buffer(
+            device,
+            "beam refine count",
+            LIST_ENTRY_BYTES,
+            storage | wgpu::BufferUsages::COPY_SRC,
+        );
+        let params_buffer = frag_params_buffer(device);
         let job = ChunkJob {
             ctx,
             cancel,
-            total: plan.total,
+            chunk,
             params: FragParams {
                 total: plan.total,
                 leaf_count: leaves.leaf_count,
@@ -624,31 +729,94 @@ mod native {
                 grid_width: 0,
                 slot_base: 0,
             },
-            shared: vec![
-                (0, &camera),
-                (1, &params),
-                (10, &hdr.texels),
-                (11, &hdr.dims),
-                (200, &leaves.headers),
-                (201, &leaves.vertices),
-                (202, &leaves.nodes),
-                (203, &first),
-                (204, &rects),
-                (205, &slots),
-                (206, &list),
-                (207, &count),
-            ],
+            params_buffer: &params_buffer,
         };
-        let bases = || (0..plan.total).step_by(FRAGMENT_CHUNK as usize);
-        for base in bases() {
-            job.run(&pipelines.fragments, "beam fragments bind group", base)?;
+        let entries = [
+            (0, &camera),
+            (1, &params),
+            (10, &hdr.texels),
+            (11, &hdr.dims),
+            (200, &leaves.headers),
+            (201, &leaves.vertices),
+            (202, &leaves.nodes),
+            (203, &first),
+            (204, &rects),
+            (205, &slots),
+            (206, &list),
+            (207, &count),
+            (208, &params_buffer),
+        ];
+        let fragments_group = compute::bind_buffers(
+            device,
+            "beam fragments bind group",
+            &pipelines.fragments,
+            &entries,
+        );
+        for base in (0..plan.total).step_by(chunk as usize) {
+            job.run(&pipelines.fragments, &fragments_group, (base, plan.total))?;
         }
-        for base in bases() {
-            job.run(&pipelines.refine, "beam refine bind group", base)?;
+        let refine_total = refine_count(ctx, &count)?.min(plan.total);
+        if refine_total > 0 {
+            let refine_group = compute::bind_buffers(
+                device,
+                "beam refine bind group",
+                &pipelines.refine,
+                &entries,
+            );
+            for base in (0..refine_total).step_by(chunk as usize) {
+                job.run(&pipelines.refine, &refine_group, (base, refine_total))?;
+            }
         }
         Ok(FragmentSlots {
             slots,
             count: plan.total,
         })
+    }
+
+    /// Bytes of one fragment slot (`vec4<f32>`).
+    const SLOT_BYTES: u64 = 16;
+
+    /// Bytes of one refine-list entry and of the refine count (`u32`).
+    const LIST_ENTRY_BYTES: u64 = 4;
+
+    /// The uniform buffer the chunks of one run rewrite their [`FragParams`] into.
+    fn frag_params_buffer(device: &wgpu::Device) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("beam fragment params"),
+            size: size_of::<FragParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    /// A device buffer of `bytes` bytes, zeroed by wgpu (no host copy).
+    fn zero_buffer(
+        device: &wgpu::Device,
+        label: &str,
+        bytes: u64,
+        usage: wgpu::BufferUsages,
+    ) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: bytes.max(LIST_ENTRY_BYTES),
+            usage,
+            mapped_at_creation: false,
+        })
+    }
+
+    /// The number of entries the fragment chunks put on the refine list, read back from `count`
+    /// (a `COPY_SRC` buffer of one `u32`).
+    fn refine_count(ctx: &GpuContext, count: &wgpu::Buffer) -> Result<u32, FragmentStop> {
+        let device = &ctx.device;
+        let (staging, copy) =
+            compute::copy_to_staging::<u32>(device, &ctx.queue, count, 1, "beam refine count copy");
+        let receiver = compute::begin_map_read(&staging);
+        compute::finish_map_read::<u32>(device, &staging, copy, &receiver)
+            .ok()
+            .and_then(|words| words.first().copied())
+            .ok_or_else(|| {
+                tracing::warn!("beam refine count readback failed");
+                FragmentStop::Declined(DECLINE_KERNEL)
+            })
     }
 }

@@ -266,10 +266,11 @@ mod tests {
         let clear = GemMaterial::new_custom("Mineral", 1.76, 0.018, -0.008, [0.0; 3]);
         assert_ne!(built.material.absorption, clear.absorption);
         // The snapshot rebuilds the same optics on the next load.
-        let restored = pleochroma_cut_core::native::gem_material_from_custom_snapshot(
+        let restored = pleochroma_cut_core::native::try_gem_material_from_custom_snapshot(
             "Mineral",
             &built.snapshot,
-        );
+        )
+        .expect("a usable snapshot");
         assert_eq!(restored.crystal_system, built.material.crystal_system);
         assert_eq!(restored.optical_character, built.material.optical_character);
         // ... and the body color too: the restored material is not colorless.

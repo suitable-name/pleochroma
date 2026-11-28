@@ -6,8 +6,8 @@ use pleochroma_cut_core::{ConstraintTier, Design, Edit};
 
 /// The tiers whose `MeetNamed` constraint names one of `design.tiers[tier]`'s names.
 ///
-/// Names resolve the way `ConstraintTier::meet_target_indices` does (first exact match,
-/// then ASCII case-insensitive). Ascending; never contains `tier` itself. `MeetExisting`
+/// Names resolve the way `ConstraintTier::meet_target_indices` does (the solver's own name
+/// resolver). Ascending; never contains `tier` itself. `MeetExisting`
 /// and `ScaleReference` tiers name nothing, so they never appear. Empty when `tier` does
 /// not exist or has no name.
 #[must_use]
@@ -51,8 +51,9 @@ pub fn moved_tiers(
 }
 
 /// The position of the tier a `MeetNamed` token resolves to: the first tier bearing the
-/// name exactly, else the first bearing it ASCII case-insensitively -- the precedence
-/// `ConstraintTier::meet_target_indices` applies.
+/// name exactly, else the first bearing it ASCII case-insensitively -- the first two rules of
+/// the solver's name resolver, which `ConstraintTier::meet_target_indices` applies in full
+/// (it also reads synonyms, plurals and compound specs, which a rename does not rewrite).
 fn resolve_token(token: &str, tiers: &[ConstraintTier]) -> Option<usize> {
     tiers
         .iter()

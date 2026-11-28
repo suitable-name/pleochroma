@@ -16,7 +16,7 @@ use pleochroma::{
     optics::materials::GemMaterial,
 };
 use pleochroma_cut_core::{
-    CrystalOrientation, CutSheetRow, CuttingSheet, Design, design::TierRef,
+    CrystalOrientation, CutSheetRow, CuttingSheet, Design, SolveMismatch, design::TierRef,
     format_sheet_indices_on_gear,
 };
 use std::fmt::Write as _;
@@ -338,9 +338,21 @@ pub struct SectionLine {
 /// It is the meet instruction, with the frosting note [`CutSheetRow::instruction`] adds, but
 /// without the tier's name in front (the template has no name column; the name is printed in
 /// the HTML sheet's mast table).
+///
+/// Superseded by [`template_instruction_on_gear`]; kept until its callers have moved. It lists
+/// a frosted facet at the index wheel's zero as `00`.
 #[must_use]
 pub fn template_instruction(row: &CutSheetRow) -> String {
-    let full = row.instruction();
+    template_instruction_on_gear(row, 0)
+}
+
+/// [`template_instruction`] with the frosted facet list written for a gear of `gear_teeth` teeth.
+///
+/// The list is written as the printed sheet writes the index column on that gear: index 0 is the
+/// tooth count, so the row and its frosted list agree. A gear of zero teeth keeps `00`.
+#[must_use]
+pub fn template_instruction_on_gear(row: &CutSheetRow, gear_teeth: u32) -> String {
+    let full = row.instruction_on_gear(gear_teeth);
     let Some(name) = row.descriptive_name() else {
         return full;
     };
@@ -407,19 +419,18 @@ impl SheetLayout {
     /// Builds the layout of `design` from its solved masts.
     ///
     /// `custom` is the caller's own resolved catalogue materials, consulted for the printed
-    /// refractive index exactly as [`Design::cutting_sheet_with`] does.
+    /// refractive index exactly as [`Design::try_cutting_sheet_with`] does.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Same alignment contract as [`Design::cutting_sheet`]: `solved` must have one entry per
-    /// tier `design` currently has, in the same order.
-    #[must_use]
+    /// [`SolveMismatch`] when `solved` does not have one entry per tier `design` currently has,
+    /// in the same order (the lengths differ).
     pub fn build(
         design: &Design,
         solved: &[SolvedTier],
         custom: &[GemMaterial],
         details: &SheetDetails,
-    ) -> Self {
+    ) -> Result<Self, SolveMismatch> {
         Self::build_with_default(design, solved, custom, None, details)
     }
 
@@ -427,18 +438,17 @@ impl SheetLayout {
     /// (`LibraryMaterial::default_orientation` of its library row), so the Orientation block
     /// prints for a custom material whose cutter set "tilt 0". With `None` it is [`Self::build`].
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Same alignment contract as [`Self::build`].
-    #[must_use]
+    /// See [`Self::build`].
     pub fn build_with_default(
         design: &Design,
         solved: &[SolvedTier],
         custom: &[GemMaterial],
         stored_default: Option<CrystalOrientation>,
         details: &SheetDetails,
-    ) -> Self {
-        let sheet = design.cutting_sheet_with_default(solved, custom, stored_default);
+    ) -> Result<Self, SolveMismatch> {
+        let sheet = design.try_cutting_sheet_with_default(solved, custom, stored_default)?;
         let blocks = row_blocks(design);
         let facets = FacetData::count(&sheet.rows, &blocks);
         let yield_report = design.yield_report(solved);
@@ -458,7 +468,7 @@ impl SheetLayout {
         let sizes = SizeData::measure(design, solved);
         let summary = StoneSummary::build(design, solved, &sizes, n_d, yield_report.carat_weight);
 
-        Self {
+        Ok(Self {
             details: details.clone(),
             facets,
             sizes,
@@ -470,7 +480,7 @@ impl SheetLayout {
             blocks,
             mm_per_unit: yield_report.mm_per_unit,
             girdle_diameter_mm: design.girdle_diameter_mm,
-        }
+        })
     }
 
     /// The sheet's heading: the title, else [`UNTITLED_HEADING`].
@@ -538,7 +548,7 @@ impl SheetLayout {
                 } else {
                     self.index_text(row)
                 },
-                instruction: template_instruction(row),
+                instruction: template_instruction_on_gear(row, self.gear_teeth),
                 shaded,
                 tool: false,
             });

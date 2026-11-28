@@ -19,7 +19,7 @@ another design or an earlier state.
 
 Three things from that chapter matter when you compare. The table, the
 culet and the girdle keep their angles (the table and culet are listed
-greyed as **Not changed**); with **Allow a Thicker Girdle (up to +10 %)** on,
+grayed as **Not changed**); with **Allow a Thicker Girdle (up to +10 %)** on,
 the girdle band may grow in thickness (never in outline) when a change would
 otherwise pinch it, and the result text says so. The retargeted stone is judged before you can
 apply it: the dialog shows **Checking...**, then **Valid: ...** with the
@@ -61,12 +61,12 @@ is normally ready at once.
 
 **The Baseline is not saved anywhere.** It lives only in memory for the rest of this
 session: closing the design or the app loses it. It is not written to the `.psdd`
-file, and it is not the same thing as Deep Solve's comparison against the catalogue's
+file, and it is not the same thing as Deep Solve's comparison against the catalog's
 printed proportions (Chapter 8): the Baseline only ever compares the current design
-against your own earlier state, never against catalogue data.
+against your own earlier state, never against catalog data.
 
 **What counts as a change.** The strip and the tables color a change green, red or
-grey by the noise threshold of each figure; the thresholds are listed under "The
+gray by the noise threshold of each figure; the thresholds are listed under "The
 Numbers Under the Pictures" below.
 
 ## Visual Before/After Comparison
@@ -96,7 +96,7 @@ the "before" design to its left and the "after" design to its right, both
 rendered at exactly the same pose and size. Dragging in either image (or
 anywhere in the split view) turns both stones together, the mouse wheel
 zooms both, and a double-click resets them to the front view. **Solid**
-(the default) is the Edit tab's flat grey view and updates instantly;
+(the default) is the picture's flat gray Solid view and updates instantly;
 **Path-Traced** runs the path tracer at a modest fixed quality in the design's
 own material (for Retarget, the "after" side uses the target material) and
 starts once you stop turning the stone, showing the solid view meanwhile —
@@ -155,7 +155,7 @@ sides are present.
 
 The figures are measured **table up**, which means looking straight down at the
 table, with each side in its **own material** (for Retarget, the "after" side uses
-the target material) and under the **lighting that was selected in the viewport when
+the target material) and under the **lighting that was selected on the Lighting tab when
 you opened Compare**. If you change the lighting, open Compare again to measure
 again. They are the same quick figures Optimize and the Angle Sweep use, so the
 numbers agree with theirs. One difference: this table uses the viewport's
@@ -239,34 +239,34 @@ Tune rate all tilts to ±90°, whatever the preference says.
 
 ## Tilt Curves: When a Computed Result Actually Persists
 
-The **Compute Tilt Curves** button (and the catalogue-wide batch tool in
+The **Compute Tilt Curves** button (and the catalog-wide batch tool in
 Chapter 2's Advanced Filters panel) always computes the full sweep and
 shows it to you regardless of whether the design is saved. Whether that
 result is then **kept** depends on one thing: does this design already
-have a row in your catalogue?
+have a row in your catalog?
 
 ![The Tilt Performance dialog opened from the Diagram view.](../../../../assets/tilt_performance_cad.png)
 
-- **Design already in the catalogue** (you loaded it from there, or have
+- **Design already in the catalog** (you loaded it from there, or have
   already run Save at least once): the curves are written back to
-  that catalogue row, and you get a success toast, e.g. "Saved
+  that catalog row, and you get a success toast, e.g. "Saved
   tilt-performance curves for this design." A later Tilt Performance
   filter (Chapter 2) can then use them without recomputing.
-- **Design not yet in the catalogue** (a brand-new design, or one loaded
+- **Design not yet in the catalog** (a brand-new design, or one loaded
   as a placeholder reconstruction with no attached file): the curves are
   computed and shown in the dialog, but nothing is written anywhere. The
   toast says so directly: "Computed tilt-performance curves -- save this
-  design to the catalogue to keep them."
+  design to the catalog to keep them."
 - **Design edited while the sweep was running**: the result is discarded
   either way, with an info toast asking you to re-run it: "The design
   changed while computing tilt curves -- re-run to save an up-to-date
   result."
 
 In short: compute tilt curves on a design you intend to keep only after
-you have saved it into your catalogue at least once (Chapter 11), or plan
+you have saved it into your catalog at least once (Chapter 11), or plan
 to recompute them once you have.
 
-The catalogue-wide batch is different from the single-design button: it does
+The catalog-wide batch is different from the single-design button: it does
 not show a result, it computes and saves the sweep of every design you chose.
 With a remote coordinator configured and Live Compute including it, the batch
 sends several designs to the remote at once (one request per design, so a
@@ -282,6 +282,8 @@ high-quality frame per swept angle (posed exactly like the dialog's own
 hover preview), optionally overlays the swept brilliance/windowing/
 extinction/angle values into each frame, then muxes the numbered PNG
 sequence into an MP4 (or an animated GIF if `ffmpeg` is not on your PATH).
+The **Tilt Video…** entry of the picture's **Export** menu opens the dialog, as does the
+**Tilt Curve** button on the picture's toolbar and the editor's command bar.
 
 ![The Tilt Performance dialog with the Export Tilt Video section unfolded.](../../../../assets/tilt_performance_export.png)
 
@@ -321,9 +323,9 @@ both off by default, so a video is the stone as designed on the lit tray, as it 
 been. **Stone Shadow** lets the stone cast its shadow and colored light onto the tray in every
 frame, and **Tray Reflection** shows the stone mirrored in a glossy tray. The Lighting tab
 decides how: the video uses its Stone Shadow settings and the strength of its Tray Reflection,
-and a Tray Reflection that is Off there is drawn at 4 %. Like in the Live Render, both need a studio
+and a Tray Reflection that is Off there is drawn at 4 %. As in the Path-Traced picture, both need a studio
 light with a backdrop; with an HDR map, As Lit or "Contrast view (ASET-style)" the video is drawn without
-them. The stone itself is never posed in a video: a Stone Pose of the Live Render is left out
+them. The stone itself is never posed in a video: a Stone Pose is left out
 and the stone is tipped about its own axes as designed; only the shadow and the mirror image
 are added. They also go to a remote worker. A video added to the queue freezes the choice
 (the job is then format 3 with the shadow and format 4 with the reflection, like a still),
@@ -343,7 +345,7 @@ Sampling** check box and **Target Noise** list as the export dialog (Fine, Stand
 Chapter 9). Adaptive sampling stops each part of a frame once it is clean enough; the
 samples setting becomes the most any part gets. Every frame decides this for itself, so a
 frame with a calm background and a sparkling stone saves most of its time on the
-background. Frames that repeat an earlier pose are still copies. The box is greyed out for
+background. Frames that repeat an earlier pose are still copies. The box is grayed out for
 the Ray-Traced renderer, and a video drawn this way renders on this computer only for
 now, so choose **Local Only** under Compute.
 
@@ -353,7 +355,7 @@ together with **Keep Path Cache for This Video**, which writes the cache of ever
 disk, so that drawing the same video again with other lighting starts from them; the first
 run takes longer than a video without the cache. With **Path Cache** ticked alone the video
 is drawn as without it and a line says so. Kept caches take disk space: the cache folder and
-its size limit are in **Preferences** (Chapter 17). The boxes are greyed out for the
+its size limit are in **Preferences** (Chapter 17). The boxes are grayed out for the
 Ray-Traced renderer. They are shown only when the path cache can be used, so they are not
 shown while the app renders with exit collection (Chapter 9, "Exit Collection"), which does
 not use it; the saved choices stay as they are.
@@ -367,7 +369,7 @@ rounds its edges, the frame is drawn as it would be without the box and a note n
 reason. Every frame is a new pose of the stone, so every frame builds its own beams and
 nothing is reused between frames; resuming a video works per frame as always. With Beam
 Tracing ticked, **Keep Path Cache for This Video** also appears, and it keeps the beams of
-every frame on disk as well (there is no separate box for beams here). The box is greyed
+every frame on disk as well (there is no separate box for beams here). The box is grayed
 out for the Ray-Traced renderer. Remote workers draw the beam tiles of the frames too
 (Chapter 9), except for frames whose beams are being kept, which are drawn on this computer
 ("Keeping the beams renders on this computer."); every worker must run the same version as
@@ -409,7 +411,7 @@ with the rest of the app, the live viewport pauses for the whole
 video's duration — exactly as it does during a still-image export — and
 resumes automatically once the video finishes, is cancelled, or fails.
 
-A video always draws the finished gem, even while the Edit tab's Cut slider is on an
+A video always draws the finished gem, even while the picture's Cut slider is on an
 earlier step (Chapter 9).
 
 While the video renders, **Run in Background** closes the dialog and lets the export
@@ -420,7 +422,7 @@ open the dialog again with its live progress. When the video is finished, cancel
 fails, a message appears even if the dialog is closed. The still-image export dialog
 works the same way: clicking its chip opens the dialog again on whatever page you are on. Only one export runs at a time: while one is running, every
 button that would start another (Export, Start Video Export, the Jobs window's Start
-Queue) is greyed out, and its hover note says so. **Add to Queue** stays available,
+Queue) is grayed out, and its hover note says so. **Add to Queue** stays available,
 because it only saves a job. If you close the program while an export runs, it asks
 first.
 
@@ -464,13 +466,13 @@ thing that can ever refresh a trace.
 ## Next Steps
 
 Chapter 6 covers Retarget in full; Chapter 8 covers Deep Solve's own,
-catalogue-proportion-based comparison; Chapter 11 covers Save and
-what putting a design in your catalogue actually means.
+catalog-proportion-based comparison; Chapter 11 covers Save and
+what putting a design in your catalog actually means.
 
 
 ## Inspect optical paths at a tilt angle
 
-Tilt Performance uses the finished stone, even while the Live Render Cut slider shows an earlier cutting stage. Its curves are scored under one standard: the Grading tray at a fixed light position, with the observer's head shadow at 16°. Your lighting, light position, Head Shadow setting and HDR map never change them, so they are the same as Optimize scores, as the curves the library stores for a design, as the Compare window's tilt averages and as a tilt video's printed curves. The head shadow is part of the figures: a ray that leaves the stone inside it counts as extinction, as it does for a real viewer. The hover preview is a picture, so it shows the stone under your current lighting.
+Tilt Performance uses the finished stone, even while the picture's Cut slider shows an earlier cutting stage. Its curves are scored under one standard: the Grading tray at a fixed light position, with the observer's head shadow at 16°. Your lighting, light position, Head Shadow setting and HDR map never change them, so they are the same as Optimize scores, as the curves the library stores for a design, as the Compare window's tilt averages and as a tilt video's printed curves. The head shadow is part of the figures: a ray that leaves the stone inside it counts as extinction, as it does for a real viewer. The hover preview is a picture, so it shows the stone under your current lighting.
 
 The tilt curves also follow the stone's frosting: frosted facets (the Frosted Girdle switch and any tier you frosted) scatter light, so a frosted design's curves differ from its polished ones, and a design without frosting is swept exactly as before. Changing the frosting makes stored curves stale, and the next Tilt Curves batch recomputes them. The live Checks numbers and the optimizer's scores still treat every facet as polished.
 

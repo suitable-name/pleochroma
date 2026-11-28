@@ -11,18 +11,20 @@ import { ExportModel } from "../../models/export.slint";
 import { KitFigure, KitFigures } from "../kit/kit.slint";
 import { FiguresHelp } from "../gem_viewport/figures_help.slint";
 
-// The Edit viewport's figures card: the same `KitFigures` and the same figure order as Live Render's
-// (`gem_viewport/live_figures.slint`: brilliance, fire, scintillation, windowing, extinction, then
-// Contrast, yield, warnings and the tilt averages), here with the change since the Baseline beside every
-// figure (`BaselineModel.cells`, which Rust already orders that way). "Keep as Trial" is its action.
+// The figures card of the editor's design: the same `KitFigures` and the same figure order as the
+// view-only card (`gem_viewport/live_figures.slint`: brilliance, fire, scintillation, windowing,
+// extinction, then Contrast, yield, warnings and the tilt averages), here with the change since the
+// Baseline beside every figure (`BaselineModel.cells`, which Rust already orders that way). "Keep as
+// Trial" is its action.
 //
 // Open by default; folded to one line when `ViewportModel.figures_folded` says so (the same saved
-// choice as Live Render's card) and by itself on a narrow view (`narrow`, not remembered) and on
+// choice as the view-only card) and by itself on a narrow view (`narrow`, not remembered) and on
 // a view too short for the open card (`room`: in the narrow stack the view is 140-260 px tall,
 // and the open card lay over the Cut slider). The two states are two instances (`if`), as in
 // `LiveFigures`.
 //
-// The Simple interface shows the figures without their changes and without Keep as Trial.
+// The Simple interface shows the figures without their changes and without Keep as Trial, and the
+// card reads "FACE-UP", as the view-only card does.
 export component EditFigures inherits Rectangle {
     in property <bool> narrow: false;
     // The height the viewport has for the card, from the card's top to the viewport's bottom row.
@@ -83,7 +85,7 @@ export component EditFigures inherits Rectangle {
         : root.n == 6 ? [fig(0), fig(1), fig(2), fig(3), fig(4), fig(5)]
         : root.n == 5 ? [fig(0), fig(1), fig(2), fig(3), fig(4)]
         : root.placeholder;
-    // Folded, the line names the first three, in Live Render's folded order: Bril, Wind, Ext.
+    // Folded, the line names the first three, in the view-only card's folded order: Bril, Wind, Ext.
     property <[KitFigure]> folded_list: root.n >= 5 ? [sfig(0), sfig(3), sfig(4), sfig(1), sfig(2)] : [blank("Bril"), blank("Wind"), blank("Ext"), blank("Fire"), blank("Scint")];
 
     // Contrast sits right after the five (cell 5) when the design's zones were measured.
@@ -107,7 +109,7 @@ export component EditFigures inherits Rectangle {
     figures_lay := HorizontalLayout {
         alignment: start;
         if root.tight: KitFigures {
-            title: BaselineModel.has_baseline ? "VS BASELINE" : "FIGURES";
+            title: root.deltas ? (BaselineModel.has_baseline ? "VS BASELINE" : "FIGURES") : "FACE-UP";
             figures: !root.narrow_open ? root.folded_list : root.open_list;
             folded: !root.narrow_open;
             show_bars: false;
@@ -124,7 +126,7 @@ export component EditFigures inherits Rectangle {
             fold_toggled(f) => { root.narrow_open = !f; }
         }
         if !root.tight: KitFigures {
-            title: BaselineModel.has_baseline ? "VS BASELINE" : "FIGURES";
+            title: root.deltas ? (BaselineModel.has_baseline ? "VS BASELINE" : "FIGURES") : "FACE-UP";
             figures: root.wide_folded ? root.folded_list : root.open_list;
             folded: root.wide_folded;
             show_bars: false;
@@ -145,7 +147,7 @@ export component EditFigures inherits Rectangle {
         }
     }
 
-    // The same popover as Live Render's "?", beside the card: its right edge plus 12 px, the same top.
+    // The same popover as the view-only card's "?", beside the card: its right edge plus 12 px, the same top.
     if ViewportModel.figures_help_open && !TiltModel.dialog_open && !ExportModel.is_open: FiguresHelp {
         x: root.width + 12px;
         y: 0px;

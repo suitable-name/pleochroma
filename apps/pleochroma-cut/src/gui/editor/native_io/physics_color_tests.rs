@@ -15,7 +15,7 @@ use pleochroma::{
 use pleochroma_cut_core::{
     Design, FreshDesignSpec, MaterialSelection, PreformSpec,
     material::ColorMode,
-    native::{SnapshotColor, gem_material_from_custom_snapshot, snapshot_color},
+    native::{SnapshotColor, snapshot_color, try_gem_material_from_custom_snapshot},
 };
 use pleochroma_vault::db::sqlite::Database;
 use std::sync::{Arc, Mutex};
@@ -44,7 +44,7 @@ fn db_with(mode: &ColorMode) -> Arc<Mutex<Database>> {
         -0.008,
         fallback,
         None,
-        Some(&mode.to_json()),
+        Some(&mode.try_to_json().expect("the recipe serialises")),
     )
     .expect("save");
     Arc::new(Mutex::new(db))
@@ -100,7 +100,9 @@ fn the_vault_row_and_the_design_snapshot_carry_the_typed_recipe() {
         SnapshotColor::Physics(_)
     ));
     assert_eq!(
-        gem_material_from_custom_snapshot(NAME, &snapshot).absorption,
+        try_gem_material_from_custom_snapshot(NAME, &snapshot)
+            .expect("a usable snapshot")
+            .absorption,
         mode.resolve_tensor()
     );
 }

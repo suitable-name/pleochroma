@@ -83,6 +83,13 @@ pub(super) trait Progress: Sync {
     fn time_stopped(&self) -> bool {
         false
     }
+
+    /// Whether the plan should stop now: the user cancelled, a lane aborted, or the time limit
+    /// has passed. Unlike [`Progress::event`] it reports nothing, so a stage can ask it as
+    /// often as it likes without moving the bar. A sink that never stops says `false`.
+    fn should_stop(&self) -> bool {
+        false
+    }
 }
 
 /// A stretch of the progress bar: `start + len * t` for `t` in `0..=1`.
@@ -395,6 +402,20 @@ impl Progress for Tracker<'_> {
 
     fn time_stopped(&self) -> bool {
         self.stopped.load(Ordering::Relaxed) && !self.reporter.cancelled()
+    }
+
+    fn should_stop(&self) -> bool {
+        if self.reporter.cancelled() || self.stopped.load(Ordering::Relaxed) {
+            return true;
+        }
+        let expired = self
+            .deadline
+            .get()
+            .is_some_and(|deadline| deadline.expired(Instant::now()));
+        if expired {
+            self.stopped.store(true, Ordering::Relaxed);
+        }
+        expired
     }
 }
 

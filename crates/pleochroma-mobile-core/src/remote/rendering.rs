@@ -13,9 +13,10 @@ use pleochroma_net::{
     client::{self, Accumulator, ApplyOutcome, ClientError},
     framing::FramingError,
     messages::{
-        self, Backend, MAX_ASSET_LEN, NetError, RenderCapability, RenderRequest, RequestIntent,
-        StreamConfig, StreamEvent, TransferMode,
+        self, Backend, ErrorMsg, MAX_ASSET_LEN, NetError, RenderCapability, RenderRequest,
+        RequestIntent, StreamConfig, StreamEvent, TransferMode,
         envmap_asset::{encode_envmap_asset, envmap_asset_hash, envmap_asset_len},
+        error_codes,
     },
     scene::{HdrEnvironment, SceneEnvironment, SceneState},
 };
@@ -130,6 +131,32 @@ pub(super) fn client_error(error: &ClientError) -> RunError {
     }
 }
 
+/// The sentence for an error message of the endpoint.
+///
+/// [`error_codes::NO_RENDER_CAPACITY`] is over as soon as capacity returns, so it says to try
+/// again later. [`error_codes::VALIDATION_FAILED`] repeats for the same request, so it says
+/// the request itself was refused. Any other code keeps the endpoint's own text.
+pub(super) fn refusal_message(error: &ErrorMsg) -> String {
+    match error.code {
+        error_codes::NO_RENDER_CAPACITY => {
+            "The computer has no free render capacity right now. Try again later.".to_owned()
+        }
+        error_codes::VALIDATION_FAILED => {
+            format!(
+                "The computer refused this request as invalid: {}",
+                error.message
+            )
+        }
+        _ => error.message.clone(),
+    }
+}
+
+/// [`refusal_message`] as the failure of a session: a refusal is not a lost transport, so the
+/// session is not started again by itself.
+pub(super) fn refusal(error: &ErrorMsg) -> RunError {
+    RunError::Failed(refusal_message(error))
+}
+
 /// The phone's effective lighting map, with the scene reference that names it.
 ///
 /// The map is the exact `EnvironmentMap` the device renders with (size reduction already
@@ -216,7 +243,8 @@ impl HdrAsset {
         sent: &mut bool,
     ) -> Result<(), RunError> {
         let bytes = self.bytes_for(requested, sent)?;
-        client::send_asset(stream, &bytes).map_err(|error| client_error(&error))
+        client::send_asset_with_hash(stream, &bytes, &requested)
+            .map_err(|error| client_error(&error))
     }
 }
 
@@ -277,6 +305,9 @@ pub(super) struct Session<'a> {
     pub owned: OwnedScene,
     pub scene: SceneState,
     pub asset: Option<HdrAsset>,
+    /// Whether the endpoint advertised exact material zoning (`Welcome::zoning`): the request
+    /// writers send the zone payload only to a peer that has it.
+    pub zoning: bool,
 }
 
 /// Builds the scene, applies the metered-network policy, connects and checks that the
@@ -339,6 +370,7 @@ pub(super) fn open_session<'a>(
         owned,
         scene,
         asset,
+        zoning: welcome.zoning,
     })
 }
 
@@ -382,6 +414,7 @@ pub fn run(
         owned,
         scene,
         asset,
+        zoning,
     } = open_session(
         platform,
         settings,
@@ -433,8 +466,15 @@ pub fn run(
     );
     ready(label.clone());
     let mut accumulator = Accumulator::new(spec.scene.width, spec.scene.height);
-    accumulator.begin_request_for_range(REQUEST_ID, 0, samples);
-    client::send_render_request(&mut stream, &request).map_err(|error| client_error(&error))?;
+    // A plain worker delivers its frames as contiguous sub-ranges, which the accumulator then
+    // insists on; a coordinator's frames each name the request's own first sample.
+    if matches!(capability.backend, Backend::Coordinator { .. }) {
+        accumulator.begin_request_for_range(REQUEST_ID, 0, samples);
+    } else {
+        accumulator.begin_request_contiguous(REQUEST_ID, 0, samples);
+    }
+    client::send_render_request_for_peer(&mut stream, &request, zoning)
+        .map_err(|error| client_error(&error))?;
     // Until the first samples arrive the status says what the computer is doing.
     ready(waiting_report(&settings.name));
     let outcome = receive(
@@ -610,7 +650,7 @@ fn receive(
                 {
                     return Err("Remote display dimensions or sample count are invalid.".into());
                 }
-                let rgba = pleochroma_net::display::decode_rgba8(
+                let rgba = pleochroma_net::display::decode_rgba8_cow(
                     picture.encoding,
                     picture.width,
                     picture.height,
@@ -618,9 +658,9 @@ fn receive(
                 )
                 .map_err(|error| error.to_string())?;
                 last_samples = picture.samples_done;
-                last_picture = Some(rgba.clone());
+                last_picture = Some(rgba.to_vec());
                 frame(FrameUpdate {
-                    rgba: Some(rgba),
+                    rgba: Some(rgba.into_owned()),
                     samples: last_samples,
                     done: false,
                     denoised: scene.engine().denoises(),
@@ -672,7 +712,7 @@ fn receive(
             }
             ApplyOutcome::WorkerError => {
                 if let StreamEvent::Error(error) = event {
-                    return Err(error.message.into());
+                    return Err(refusal(&error));
                 }
             }
             ApplyOutcome::NeedAsset { content_hash } => {

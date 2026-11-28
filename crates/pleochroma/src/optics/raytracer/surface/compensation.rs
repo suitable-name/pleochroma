@@ -125,7 +125,8 @@ fn table() -> &'static [f32] {
 /// The bracketing node index and the interpolation weight of `x` on an ascending node list.
 fn bracket(nodes: &[f32], x: f32) -> (usize, f32) {
     let last = nodes.len() - 1;
-    if x <= nodes[0] {
+    // A NaN passes both guards below and has no bracket: the first node holds.
+    if x.is_nan() || x <= nodes[0] {
         return (0, 0.0);
     }
     if x >= nodes[last] {

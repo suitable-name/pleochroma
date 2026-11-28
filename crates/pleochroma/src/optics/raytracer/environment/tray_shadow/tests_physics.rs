@@ -140,13 +140,17 @@ fn a_clear_plate_transmits_its_diffuse_transmittance_full() {
     check_clear_plate(512, 1024, 12_000_000);
 }
 
+/// A haze coefficient so thick that no photon crosses any interior segment of a stone: the
+/// transmitted share `exp(-sigma_s * length)` is zero for every length above `1e-4`.
+const THICK_HAZE: f32 = 1.0e6;
+
 #[test]
 fn light_reaches_the_paper_under_a_clear_plate() {
-    // A scattering body deposits nothing (C is zero) but blocks identically, so the
+    // A thickly hazed body transmits nothing (C is zero) but blocks identically, so the
     // difference of the two maps is the redirected fraction C itself.
     let clear = clear_plate_material();
     let mut matte = clear.clone();
-    matte.scattering_sigma_s = 1.0;
+    matte.scattering_sigma_s = THICK_HAZE;
     let build = |material: &GemMaterial| {
         map(
             &plate(),
@@ -217,8 +221,9 @@ fn the_stone_never_creates_light() {
     }
 }
 
-#[test]
-fn an_opaque_body_deposits_no_photons() {
+/// The total weight the photons of one chunk deposit on the tray, through a brilliant with the
+/// haze coefficient `sigma_s`.
+fn deposited_weight(sigma_s: f32) -> f64 {
     use super::{
         geometry::{StoneFrame, StoneHit},
         photons::{PhotonCtx, trace_chunk},
@@ -240,14 +245,71 @@ fn an_opaque_body_deposits_no_photons() {
         table: &lights,
         n: [1.5; TRAY_SHADOW_BANDS],
         absorption: &absorption,
-        opaque_body: true,
+        sigma_s,
         convex: true,
         max_bounces: 8,
         weight: 1.0,
     };
     let mut deposits = Vec::new();
     trace_chunk(&context, 0, 0, 4096, &mut deposits);
-    assert!(deposits.is_empty());
+    deposits.iter().map(|d| f64::from(d.weight)).sum()
+}
+
+#[test]
+fn a_thick_haze_lets_almost_no_light_through_the_stone() {
+    // Only the surface reflections that leave the entry facet downward reach the tray.
+    let clear = deposited_weight(0.0);
+    let thick = deposited_weight(THICK_HAZE);
+    assert!(clear > 0.0);
+    assert!(
+        thick < 0.25 * clear,
+        "thick haze deposits {thick}, a clear stone {clear}"
+    );
+}
+
+#[test]
+fn a_haze_dims_the_deposited_light_continuously() {
+    // Each step of the haze removes light: the deposited weight falls strictly, and a haze of
+    // 1e-6 changes it by no more than its own optical thickness over the stone allows.
+    let weights = [0.0, 1.0e-6, 0.3, 1.0, 3.0, THICK_HAZE].map(deposited_weight);
+    for pair in weights.windows(2) {
+        assert!(pair[1] < pair[0], "weights not decreasing: {weights:?}");
+    }
+    assert!(
+        weights[1] > 0.999 * weights[0],
+        "a trace of haze must not cast a shadow: {weights:?}"
+    );
+}
+
+#[test]
+fn a_haze_darkens_the_shadow_monotonically() {
+    let centre = |sigma_s: f32| {
+        let mut material = clear_plate_material();
+        material.scattering_sigma_s = sigma_s;
+        centre_mean(&map(
+            &plate(),
+            &material,
+            LightingPreset::IsoHemisphere,
+            32,
+            64,
+            200_000,
+        ))
+    };
+    let values = [0.0, 0.5, 2.0, 8.0, THICK_HAZE].map(centre);
+    assert!(
+        values[1] < values[0] - 1.0e-3,
+        "the centre of the shadow must darken with the haze: {values:?}"
+    );
+    for pair in values.windows(2) {
+        assert!(
+            pair[1] < pair[0],
+            "the centre of the shadow must darken with the haze: {values:?}"
+        );
+    }
+    assert!(
+        values[4] < 0.05,
+        "a thick haze casts a full shadow: {values:?}"
+    );
 }
 
 #[test]
@@ -379,7 +441,7 @@ fn a_diamond_spreads_its_caustics_by_wavelength() {
         200_000,
     );
     let mut absorber = diamond.clone();
-    absorber.scattering_sigma_s = 1.0;
+    absorber.scattering_sigma_s = THICK_HAZE;
     let blocked = map(
         &planes,
         &absorber,
@@ -388,12 +450,13 @@ fn a_diamond_spreads_its_caustics_by_wavelength() {
         64,
         200_000,
     );
+    let side = usize::try_from(m.resolution()).expect("resolution fits usize");
     let centroid = |band: usize| {
         let mut weighted = Vec3::ZERO;
         let mut sum = 0.0;
-        for y in 0..32 {
-            for x in 0..32 {
-                let index = (y * 32 + x) * 20 + band;
+        for y in 0..side {
+            for x in 0..side {
+                let index = (y * side + x) * 20 + band;
                 let value = (m.factors()[index] - blocked.factors()[index]).max(0.0);
                 weighted += Vec3::new(x as f32, 0.0, y as f32) * value;
                 sum += value;
@@ -432,7 +495,7 @@ fn a_round_brilliant_separates_extreme_band_caustics() {
         200_000,
     );
     let mut absorber = diamond;
-    absorber.scattering_sigma_s = 1.0;
+    absorber.scattering_sigma_s = THICK_HAZE;
     let blocked = map(
         &planes,
         &absorber,
@@ -441,12 +504,13 @@ fn a_round_brilliant_separates_extreme_band_caustics() {
         64,
         200_000,
     );
+    let side = usize::try_from(m.resolution()).expect("resolution fits usize");
     let centroid = |band: usize| {
         let mut weighted = Vec3::ZERO;
         let mut sum = 0.0;
-        for y in 0..32 {
-            for x in 0..32 {
-                let index = (y * 32 + x) * 20 + band;
+        for y in 0..side {
+            for x in 0..side {
+                let index = (y * side + x) * 20 + band;
                 let value = (m.factors()[index] - blocked.factors()[index]).max(0.0);
                 weighted += Vec3::new(x as f32, 0.0, y as f32) * value;
                 sum += value;
@@ -454,5 +518,108 @@ fn a_round_brilliant_separates_extreme_band_caustics() {
         }
         if sum > 0.0 { weighted / sum } else { weighted }
     };
-    assert!((centroid(0) - centroid(19)).length() > 1e-5);
+    // The centroids are in texel units: float noise is far below a thousandth of a texel.
+    assert!((centroid(0) - centroid(19)).length() > 1e-3);
+}
+
+/// The frame of the round brilliant for a sun at `pitch`, with the stone's vertices and the
+/// frame of the minimum extent.
+fn brilliant_frames(
+    pitch: f32,
+) -> (
+    super::geometry::StoneFrame,
+    super::geometry::StoneFrame,
+    Vec<Vec3>,
+) {
+    use super::{geometry::StoneFrame, lights::lowest_light_pitch};
+    use crate::optics::raytracer::environment::tray_plane::solid_vertices;
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let geom = StoneGeometry::planes_only(&planes);
+    let lowest = lowest_light_pitch(LightingPreset::DaylightSun, 0.0, pitch);
+    assert!(lowest.is_some(), "a sun is a discrete light");
+    (
+        StoneFrame::for_light(geom, lowest).expect("valid stone"),
+        StoneFrame::new(geom).expect("valid stone"),
+        solid_vertices(geom).expect("closed stone"),
+    )
+}
+
+#[test]
+fn the_map_holds_the_shadow_tip_of_a_low_light() {
+    let pitch = 0.4;
+    let (frame, minimum, vertices) = brilliant_frames(pitch);
+    // The farthest point of the stone's shadow from the map centre: each vertex's horizontal
+    // offset plus its height over the tray along the light's ground track.
+    let tip = vertices
+        .iter()
+        .map(|v| {
+            (v.x - frame.center[0]).hypot(v.z - frame.center[1])
+                + (v.y - frame.plane_y) / pitch.tan()
+        })
+        .fold(0.0_f32, f32::max);
+    assert!(
+        frame.half_extent > minimum.half_extent,
+        "a light at {pitch} rad lengthens the shadow past three radii"
+    );
+    assert!(
+        tip <= 0.85 * frame.half_extent,
+        "shadow tip {tip} lies in the faded border of a map of half-extent {}",
+        frame.half_extent
+    );
+    assert!(frame.resolution_scale > 1.0 && frame.resolution_scale <= 2.0);
+}
+
+#[test]
+fn the_map_extent_stops_at_eight_radii_and_the_resolution_at_twice() {
+    let (frame, minimum, _) = brilliant_frames(0.15);
+    let ratio = frame.half_extent / minimum.half_extent;
+    assert!((ratio - 8.0 / 3.0).abs() < 1.0e-5, "extent ratio {ratio}");
+    assert_eq!(frame.resolution_scale.to_bits(), 2.0_f32.to_bits());
+}
+
+#[test]
+fn a_light_at_forty_five_degrees_keeps_the_minimum_extent_bit_for_bit() {
+    let (frame, minimum, _) = brilliant_frames(std::f32::consts::FRAC_PI_4);
+    assert_eq!(frame.half_extent.to_bits(), minimum.half_extent.to_bits());
+    assert_eq!(frame.resolution_scale.to_bits(), 1.0_f32.to_bits());
+}
+
+#[test]
+fn lighting_without_a_discrete_light_keeps_the_minimum_extent() {
+    use super::lights::lowest_light_pitch;
+    assert!(lowest_light_pitch(LightingPreset::IsoHemisphere, 0.0, 0.15).is_none());
+    assert!(lowest_light_pitch(LightingPreset::DaylightDome, 0.0, 0.15).is_none());
+}
+
+#[test]
+fn a_built_map_follows_its_extent_and_resolution() {
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let material = GemMaterial::diamond();
+    let input = TrayShadowInput {
+        geom: StoneGeometry::planes_only(&planes),
+        material: &material,
+        preset: LightingPreset::DaylightSun,
+        yaw: 0.0,
+        pitch: 0.15,
+        max_bounces: 8,
+    };
+    let (frame, minimum, _) = brilliant_frames(0.15);
+    let m = build_with_settings(
+        &input,
+        TrayShadowQuality::Preview,
+        &AtomicBool::new(false),
+        &mut |_| {},
+        BuildSettings {
+            resolution: 8,
+            directions: 8,
+            photons: 4_097,
+            photon_chunk_size: 256,
+            threads: 1,
+        },
+    )
+    .expect("small map");
+    assert_eq!(m.half_extent().to_bits(), frame.half_extent.to_bits());
+    assert!(m.half_extent() > minimum.half_extent);
+    assert_eq!(m.resolution(), 16);
+    assert_eq!(m.factors().len(), 16 * 16 * TRAY_SHADOW_BANDS);
 }

@@ -23,7 +23,7 @@ impl GemMaterial {
     /// a completely different stone (`n_d` 1.92 vs 2.15) — for `by_name("Cubic Zirconia")`.
     #[must_use]
     pub fn by_name(name: &str) -> Option<Self> {
-        let all = Self::all_materials();
+        let all = Self::built_in();
         if let Some(m) = all.iter().find(|m| m.name.eq_ignore_ascii_case(name)) {
             return Some(m.clone());
         }
@@ -39,7 +39,7 @@ impl GemMaterial {
             NAME_ALIASES
                 .iter()
                 .find(|(alias, _)| needle.contains(alias))
-                .and_then(|(_, material)| all.into_iter().find(|m| m.name == *material))
+                .and_then(|(_, material)| all.iter().find(|m| m.name == *material).cloned())
         })
     }
 

@@ -5,8 +5,11 @@
 
 use glam::DVec3;
 
-/// Worker thread count for the parallel per-design analysis.
-pub const THREADS: usize = 16;
+/// Worker thread count for the parallel per-design analysis: the machine's parallelism. The
+/// results are collected in row order, so they do not depend on it.
+pub fn thread_count() -> usize {
+    std::thread::available_parallelism().map_or(16, std::num::NonZero::get)
+}
 /// Bounding-blank half extent (matches the solver's `BLANK_HALF_EXTENT`).
 pub const BLANK: f64 = 64.0;
 /// Feasibility slack: a vertex may poke this far (absolute, masts are ~1) beyond a

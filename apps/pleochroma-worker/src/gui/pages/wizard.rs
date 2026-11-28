@@ -315,8 +315,7 @@ pub fn choices(window: &AppWindow) -> WizardChoices {
 fn network_text() -> String {
     pleochroma_net::netinfo::lan_ipv4()
         .first()
-        .map(|a| format!("{} · {}", a.addr, a.interface))
-        .unwrap_or_default()
+        .map_or_default(|a| format!("{} · {}", a.addr, a.interface))
 }
 
 /// A coordinator folder is one with a `pki` folder inside: the keys a headless setup made.

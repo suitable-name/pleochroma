@@ -5,7 +5,7 @@ The phone and tablet app: a touch-first [Slint](https://slint.dev) UI over
 Kotlin `NativeActivity` shim. The same UI also runs in a desktop window for development
 (the desktop preview, below).
 
-**Status.** Version 0.12.1 (versionCode 14), public on
+**Status.** Version 0.12.2 (versionCode 15), public on
 [Google Play](https://play.google.com/store/apps/details?id=com.indicatrixsuite.mobile). Anyone can also build the app and install it on their own
 Android phone or tablet: a debug APK from Android Studio or from `gradlew assembleDebug` plus
 `adb install` (see "Build and run"). The same UI also runs in a desktop window with the
@@ -50,7 +50,7 @@ apps/pleochroma-mobile-android/
   android/                    the Gradle project (Kotlin side, manifest, cargo-ndk task)
 ```
 
-Package and application id: `com.indicatrixsuite.mobile`. versionName 0.12.1, versionCode 14,
+Package and application id: `com.indicatrixsuite.mobile`. versionName 0.12.2, versionCode 15,
 minSdk 28, targetSdk 37, compileSdk 37, ABI `arm64-v8a`.
 
 ## One-time setup (Windows)
@@ -300,7 +300,7 @@ Progress and the actual backend remain visible in the normal-size preview.
   Root navigation belongs to Android, and cancelled predictive gestures do not commit
   navigation. Device validation remains required on API 28/32, 33, 34/35 and 36,
   Pixel and Samsung, gesture/three-button navigation, IME, rotation and rapid actions.
-  See `vendor/slint-android-activity-1.18.1/PATCH.md`; do not independently change the
+  See `vendor/slint-android-activity-1.19.0/PATCH.md`; do not independently change the
   manifest ownership metadata or dispatcher opt-in.
 
 - **Soft keyboard.** Slint drives the keyboard through its own Java helper; numeric entry

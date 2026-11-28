@@ -5,7 +5,7 @@
 //!
 //! None of this touches `diagram_entries`.
 
-use super::Database;
+use super::{Database, preview_axis::tolerate_missing_table};
 use crate::model::{cut_progress::CutProgressMark, design_key::require_design_uuid};
 use anyhow::{Context, Result, bail};
 use rusqlite::params;
@@ -80,24 +80,26 @@ impl Database {
     /// Returns an error if `design_uuid` is not a UUID or the query fails.
     pub fn cut_progress(&self, design_uuid: &str) -> Result<Vec<CutProgressMark>> {
         let key = require_design_uuid(design_uuid)?;
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT step_key, step_signature, done_at
-                 FROM design_cut_progress
-                 WHERE design_uuid = ?1
-                 ORDER BY done_at, step_key",
-            )
-            .context("Failed to prepare the cutting progress query")?;
-        stmt.query_map(params![key], |row| {
-            Ok(CutProgressMark {
-                step_key: row.get(0)?,
-                step_signature: row.get(1)?,
-                done_at: row.get(2)?,
-            })
-        })
-        .context("Failed to run the cutting progress query")?
-        .collect::<rusqlite::Result<Vec<_>>>()
+        tolerate_missing_table(
+            self.conn
+                .prepare_cached(
+                    "SELECT step_key, step_signature, done_at
+                     FROM design_cut_progress
+                     WHERE design_uuid = ?1
+                     ORDER BY done_at, step_key",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_map(params![key], |row| {
+                        Ok(CutProgressMark {
+                            step_key: row.get(0)?,
+                            step_signature: row.get(1)?,
+                            done_at: row.get(2)?,
+                        })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                }),
+            Vec::new(),
+        )
         .with_context(|| format!("Failed to read the cutting progress of design {key}"))
     }
 

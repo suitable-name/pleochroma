@@ -103,6 +103,16 @@ fn to_asc_string_rejects_a_header_containing_a_newline() {
 }
 
 #[test]
+fn to_asc_string_rejects_a_version_containing_a_newline() {
+    let mut schedule = one_tier_schedule();
+    schedule.gemcad_version = "5.0\ng 12 0".to_string();
+    assert!(matches!(
+        to_asc_string(&schedule),
+        Err(AscWriteError::VersionContainsNewline { .. })
+    ));
+}
+
+#[test]
 fn to_asc_string_rejects_a_footnote_containing_a_newline() {
     let mut schedule = one_tier_schedule();
     schedule.footnotes = vec!["line one\nline two".to_string()];

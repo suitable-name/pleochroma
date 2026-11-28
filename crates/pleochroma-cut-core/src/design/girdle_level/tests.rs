@@ -13,11 +13,18 @@
 
 use super::{GIRDLE_LEVEL_TOLERANCE_FRACTION, runs_level};
 use crate::{
-    design::{ConstraintTier, Design, ScheduleMeta},
+    design::{
+        ConstraintTier, Design, ScheduleMeta,
+        girdle_band::{corner_resolution, girdle_walls, wall_thinnest_within},
+        hinge::tier_plane_ranges,
+    },
     preform::PreformSpec,
 };
 use glam::DVec3;
-use pleochroma::geometry::meet_solver::MeetConstraint;
+use pleochroma::geometry::{
+    meet_solver::MeetConstraint,
+    stone_metrics::{SolidStatus, build_solid_mesh},
+};
 
 /// Pentalume, the published design, with each tier named by its code (`P1`, ..., `T`).
 const PENTALUME: &str = include_str!("pentalume.asc");
@@ -127,6 +134,18 @@ fn pentalumes_girdle_is_cut_into_by_p3_and_c3() {
     let (thinnest, thickest) = level.thickness_range();
     assert_close("thinnest", thinnest, 0.054);
     assert_close("thickest", thickest, 0.085);
+    // The girdle at a corner lies between the bounds.
+    assert!(
+        level.thickness.0 >= thinnest - CLOSE,
+        "{:?}",
+        level.thickness
+    );
+    assert!(level.thickness.0 <= level.thickness.1);
+    assert!(
+        level.thickness.1 <= thickest + CLOSE,
+        "{:?}",
+        level.thickness
+    );
     assert_close(
         "tolerance",
         level.tolerance(),
@@ -169,6 +188,18 @@ fn a_meet_point_designs_girdle_is_level_even_off_centre() {
     let (thinnest, thickest) = level.thickness_range();
     assert_close("thinnest", thinnest, 0.062_794_8);
     assert_close("thickest", thickest, 0.062_840_9);
+    // Every corner is within the spread of the corners' heights.
+    assert!(
+        level.thickness.0 >= thinnest - CLOSE,
+        "{:?}",
+        level.thickness
+    );
+    assert!(level.thickness.0 <= level.thickness.1);
+    assert!(
+        level.thickness.1 <= thickest + CLOSE,
+        "{:?}",
+        level.thickness
+    );
     assert!(level.cut_in.is_empty(), "{:?}", level.cut_in);
     assert!(level.is_level());
 }
@@ -192,6 +223,8 @@ fn a_brilliants_v_scallop_is_not_a_cut_into_its_girdle() {
     let (thinnest, thickest) = level.thickness_range();
     assert_close("thinnest", thinnest, 0.005_046_3);
     assert_close("thickest", thickest, 0.005_046_3);
+    assert_close("thinnest at a corner", level.thickness.0, thinnest);
+    assert_close("thickest at a corner", level.thickness.1, thickest);
     assert!(level.cut_in.is_empty(), "{:?}", level.cut_in);
     assert!(level.is_level());
 }
@@ -211,9 +244,22 @@ fn iris_girdle_lines_stand_at_several_heights() {
     assert_close("highest top line corner", level.top.1, 0.040_681_6);
     assert_close("lowest bottom line corner", level.bottom.0, -0.073_498_3);
     assert_close("highest bottom line corner", level.bottom.1, -0.033_004_8);
+    // The bounds pair the lowest top corner with the highest bottom corner, and the highest top
+    // corner with the lowest bottom one, though they stand at different corners.
     let (thinnest, thickest) = level.thickness_range();
-    assert_close("thinnest", thinnest, 0.064_029_1);
-    assert_close("thickest", thickest, 0.114_179_9);
+    assert_close("lowest top over highest bottom", thinnest, 0.064_029_1);
+    assert_close("highest top over lowest bottom", thickest, 0.114_179_9);
+    // The girdle at a corner is thicker than that: the corner where the top is lowest has its
+    // own, lower, bottom. The thinnest corners are the two at 97.5 and 112.5 degrees, where the
+    // top is 0.032 05 above and the bottom 0.033 00 below.
+    assert_close("thinnest at a corner", level.thickness.0, 0.065_06);
+    assert!(
+        level.thickness.0 > thinnest + 5e-4,
+        "the thinnest corner {} is not thicker than the cross-corner pairing {thinnest}",
+        level.thickness.0
+    );
+    assert!(level.thickness.0 <= level.thickness.1);
+    assert!(level.thickness.1 <= thickest + CLOSE);
     assert!(!level.is_level());
     let expected: Vec<usize> = [
         "Trailing_shoulders",
@@ -232,6 +278,39 @@ fn iris_girdle_lines_stand_at_several_heights() {
     .map(|name| position(&design, name))
     .collect();
     assert_eq!(level.cut_in, expected);
+}
+
+/// The thinnest girdle at Iris's corners is the thinnest gap at the end of a girdle face: the
+/// band's gap is the same measure by another route, which pairs each corner's own top and
+/// bottom.
+#[test]
+fn irises_thinnest_corner_is_the_thinnest_wall_end() {
+    let design = design_of(IRIS);
+    let solved = design.solve().expect("every tier is pinned");
+    let level = design
+        .girdle_level(&solved)
+        .expect("the stone closes and has a girdle");
+    let planes = design.planes_from_solved(&solved);
+    let SolidStatus::Closed(mesh) = build_solid_mesh(&planes) else {
+        panic!("Iris closes");
+    };
+    let ranges = tier_plane_ranges(&design, &solved);
+    let resolution = corner_resolution(&planes);
+    let thinnest_wall_end = girdle_walls(&design, &ranges, &planes, &mesh)
+        .filter_map(|wall| wall_thinnest_within(wall.ring, wall.normal, resolution))
+        .fold(f64::INFINITY, f64::min);
+    assert_close(
+        "thinnest corner against thinnest wall end",
+        level.thickness.0,
+        thinnest_wall_end,
+    );
+    // At 10 mm across, the girdle is 0.325 mm at its thinnest corner, not 0.320 mm.
+    let mm = 10.0 / level.width;
+    assert!(
+        level.thickness.0.mul_add(mm, -0.3253).abs() < 1e-3,
+        "{}",
+        level.thickness.0 * mm
+    );
 }
 
 #[test]

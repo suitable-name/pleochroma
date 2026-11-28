@@ -180,7 +180,8 @@ fn a_fractional_index_reports_the_achievable_position_and_error() {
             // against `f64::round` itself rather than a hardcoded literal so this
             // assertion can't silently drift from that documented behavior.
             assert_eq!(*achievable, 24.5_f64.round());
-            assert!(azimuth_error_deg.abs() > 0.0);
+            // 24.5 rounds to 25: half a tooth short of it, 360 / 96 degrees per tooth.
+            assert!((azimuth_error_deg - 360.0 * (24.5 - 25.0) / 96.0).abs() < 1e-12);
             // Design itself must be untouched -- the check never rounds anything.
             assert_eq!(design.tiers[0].indices[1], 24.5);
         }
@@ -425,10 +426,43 @@ fn tier_index_reads_back_every_variants_own_field() {
     assert_eq!(unsafe_meet_name.facet_plane_index(), None);
 }
 
-/// Only `UndersizedFacet` names a facet plane to highlight -- every other variant
-/// is about a tier as a whole.
+/// `problem_facets()` counts real facets: a vanishing finding covers its tier's whole `vanished`
+/// orbit, an undersized one is a single facet, and every other finding is none.
 #[test]
-fn facet_plane_index_is_only_some_for_undersized_facet() {
+fn problem_facets_counts_real_facets_not_findings() {
+    let vanishing = ManufacturabilityWarning::VanishingFacet {
+        tier_index: 3,
+        tier_id: TierId(3),
+        tier_name: "V".to_string(),
+        vanished: 8,
+        total: 8,
+    };
+    let undersized = ManufacturabilityWarning::UndersizedFacet {
+        tier_index: 4,
+        tier_id: TierId(4),
+        tier_name: "U".to_string(),
+        facet_plane_index: 7,
+        area: 0.001,
+        threshold: 0.01,
+        width_axis: 1.0,
+    };
+    let fractional = ManufacturabilityWarning::FractionalIndex {
+        tier_index: 5,
+        tier_id: TierId(5),
+        tier_name: "F".to_string(),
+        requested: 24.5,
+        achievable: 25.0,
+        azimuth_error_deg: 1.0,
+    };
+    assert_eq!(vanishing.problem_facets(), 8);
+    assert_eq!(undersized.problem_facets(), 1);
+    assert_eq!(fractional.problem_facets(), 0);
+}
+
+/// Only `UndersizedFacet` and `ToolBreaksThrough` name a facet plane to highlight -- every
+/// other variant is about a tier as a whole.
+#[test]
+fn facet_plane_index_is_only_some_for_the_variants_that_name_a_facet() {
     let undersized = ManufacturabilityWarning::UndersizedFacet {
         tier_index: 0,
         tier_id: TierId(0),
@@ -439,6 +473,12 @@ fn facet_plane_index_is_only_some_for_undersized_facet() {
         width_axis: 1.0,
     };
     assert_eq!(undersized.facet_plane_index(), Some(7));
+    let breaks_through = ManufacturabilityWarning::ToolBreaksThrough {
+        tier: 0,
+        placement: 0,
+        facet: 4,
+    };
+    assert_eq!(breaks_through.facet_plane_index(), Some(4));
 
     let out_of_order = ManufacturabilityWarning::OutOfOrderMeet {
         tier_index: 0,
@@ -508,167 +548,40 @@ fn undersized_facet_display_reports_a_percentage_of_stone_width() {
     assert!(text.contains("1.00% minimum"), "got {text}");
 }
 
-/// `|x|, |y|, |z| <= 1`, in the order x, -x, y, -y, z, -z.
-fn unit_cube_planes() -> Vec<(glam::DVec3, f64)> {
-    use glam::DVec3;
-    vec![
-        (DVec3::X, 1.0),
-        (DVec3::NEG_X, 1.0),
-        (DVec3::Y, 1.0),
-        (DVec3::NEG_Y, 1.0),
-        (DVec3::Z, 1.0),
-        (DVec3::NEG_Z, 1.0),
-    ]
-}
-
+/// A facet whose plane is a face of the rough is on the stone's surface: the mesh files its ring
+/// under the rough's plane, and the facet is not cut away.
 #[test]
-fn a_tool_entirely_outside_the_stone_warns_tool_misses_stone() {
-    use pleochroma::geometry::tool::ToolPrimitive;
-    let tools = [ToolPrimitive::ball(glam::Vec3::new(5.0, 0.0, 0.0), 0.5)];
-    let warnings = mesh_checks::concave_tool_warnings(
-        &unit_cube_planes(),
-        0,
-        &tools,
-        &[(0, 0)],
-        DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2,
-    );
-    assert_eq!(
-        warnings,
-        vec![ManufacturabilityWarning::ToolMissesStone {
-            tier: 0,
-            placement: 0
-        }]
-    );
-    assert!(warnings[0].to_string().contains("outside the stone"));
-    assert_eq!(warnings[0].concave_tier(), Some(0));
-}
-
-#[test]
-fn a_through_cylinder_on_the_girdle_warns_breaks_through() {
-    use pleochroma::geometry::tool::ToolPrimitive;
-    // A cylinder along z, well past both z walls, with no stroke: a plain hole.
-    let hole = ToolPrimitive::cylinder(glam::Vec3::ZERO, glam::Vec3::Z, 0.3, 2.0);
-    let warnings = mesh_checks::concave_tool_warnings(
-        &unit_cube_planes(),
-        0,
-        &[hole],
-        &[(2, 3)],
-        DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2,
-    );
-    // Facet 4 is the +z wall, the lowest-numbered of the opposite pair.
-    assert_eq!(
-        warnings,
-        vec![ManufacturabilityWarning::ToolBreaksThrough {
-            tier: 2,
-            placement: 3,
-            facet: 4
-        }]
-    );
-    assert_eq!(warnings[0].facet_plane_index(), Some(4));
-
-    // The same cylinder reciprocating along its own axis leaves through those
-    // walls by design, so it is not a break-through.
-    let groove = hole.with_sweep(
-        pleochroma::geometry::tool::ToolSweep::AlongAxis,
-        1.0,
-        glam::Vec3::ZERO,
-    );
-    assert_eq!(
-        mesh_checks::concave_tool_warnings(
-            &unit_cube_planes(),
-            0,
-            &[groove],
-            &[(0, 0)],
-            DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2,
-        ),
-        [] as [ManufacturabilityWarning; 0]
-    );
-}
-
-#[test]
-fn a_ball_on_a_corner_removes_the_meet_and_the_hull_vertex() {
-    use pleochroma::geometry::tool::ToolPrimitive;
-    let ball = ToolPrimitive::ball(glam::Vec3::new(1.0, 1.0, 1.0), 0.5);
-    let warnings = mesh_checks::concave_tool_warnings(
-        &unit_cube_planes(),
-        0,
-        &[ball],
-        &[(0, 0)],
-        DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2,
-    );
-    let meets = warnings
-        .iter()
-        .filter(|w| matches!(w, ManufacturabilityWarning::ToolRemovesMeet { .. }))
-        .count();
-    assert_eq!(meets, 1, "{warnings:?}");
-    assert!(
-        warnings.contains(&ManufacturabilityWarning::ToolRemovesHullVertex {
-            tier: 0,
-            placement: 0
-        })
-    );
-}
-
-#[test]
-fn two_balls_at_the_same_spot_overlap_and_a_planar_design_stays_silent() {
-    use pleochroma::geometry::tool::ToolPrimitive;
-    // On the +z facet, so each ball is an ordinary cut (a ball at the centre would sit wholly
-    // inside the stone, which is its own warning).
-    let ball = ToolPrimitive::ball(glam::Vec3::new(0.0, 0.0, 1.0), 0.3);
-    let warnings = mesh_checks::concave_tool_warnings(
-        &unit_cube_planes(),
-        0,
-        &[ball, ball],
-        &[(0, 0), (0, 1)],
-        DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2,
-    );
-    assert_eq!(
-        warnings,
-        vec![ManufacturabilityWarning::ToolsOverlap { a: 0, b: 1 }]
-    );
-
+fn a_facet_on_a_face_of_the_rough_is_not_vanishing() {
     let mut design = Design::fresh(PreformSpec::block(1.0, 1.0, 2.0), 96, 4, 1.62);
-    design
-        .tiers
-        .push(tier("T", 0.0, MeetConstraint::ScaleReference(0.3), &[]));
+    // A vertical facet at distance 1.0 from the axis at four azimuths: the rough's own walls.
+    design.tiers.push(tier(
+        "Girdle",
+        90.0,
+        MeetConstraint::ScaleReference(1.0),
+        &[0.0, 24.0, 48.0, 72.0],
+    ));
     let solved = solved(&design);
-    assert_eq!(
-        check_concave_tools(&design, &solved, DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2),
-        [] as [ManufacturabilityWarning; 0]
+    let warnings = check_manufacturability(&design, &solved, DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2);
+    assert!(
+        !warnings
+            .iter()
+            .any(|w| matches!(w, ManufacturabilityWarning::VanishingFacet { .. })),
+        "{warnings:?}"
     );
 }
 
-/// The cached concave warnings equal a fresh computation, on a repeat call and after the
-/// geometry changed (a stale hit would return the old stone's answer).
+/// A NaN or infinite index lands on no tooth.
 #[test]
-fn concave_tool_warnings_cache_never_changes_the_result() {
-    let uncached = |design: &Design| {
-        let solved = solved(design);
-        let (planes, tools, placements) = design
-            .geometry_from_solved(&solved)
-            .expect("the fixture resolves");
-        concave_tool_warnings(
-            &planes,
-            design.preform.planes().len(),
-            &tools,
-            &placements,
-            DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2,
-        )
-    };
-    let cached = |design: &Design| {
-        check_concave_tools(
-            design,
-            &solved(design),
-            DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2,
-        )
-    };
-    let design = Design::concave_fixture();
-    let fresh = uncached(&design);
-    assert_eq!(cached(&design), fresh, "first call fills the cache");
-    assert_eq!(cached(&design), fresh, "second call reads it");
-
-    let mut wider = design.clone();
-    wider.concave_tiers[0].diameter_ratio = 0.9;
-    assert_eq!(cached(&wider), uncached(&wider), "a changed tool is a miss");
-    assert_eq!(cached(&design), fresh, "and the first stone still answers");
+fn a_non_finite_index_is_reported() {
+    let mut design = Design::fresh(PreformSpec::block(1.0, 1.0, 2.0), 96, 4, 1.62);
+    design.tiers.push(tier(
+        "P1",
+        -41.0,
+        MeetConstraint::ScaleReference(0.5),
+        &[0.0, f64::NAN, f64::INFINITY],
+    ));
+    let warnings = check_gear_quantization(&design);
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
 }
+
+mod concave_tools;

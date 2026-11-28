@@ -7,6 +7,8 @@
 //!   callers.
 //! - [`edit`]: the small, targeted mutations a cutter can make to an already-imported
 //!   design (rename, hand-corrected metadata, provenance, ignore, delete).
+//! - [`import`]: an import written in one transaction (entry, detail and the row state of its
+//!   extras), and the lookup of a local file name.
 
 use super::Database;
 use crate::model::{detail::FacetingDiagramDetail, entry::FacetingDiagramEntry};
@@ -16,7 +18,26 @@ use tracing::debug;
 
 mod detail;
 mod edit;
+mod import;
 mod read;
+
+/// The error an edit of one design returns when no `diagram_entries` row has the id.
+///
+/// A caller tells "that design does not exist" from a database failure with
+/// `error.downcast_ref::<EntryNotFound>()`; the message is the text of the error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryNotFound {
+    /// The id no row has.
+    pub entry_id: i64,
+}
+
+impl std::fmt::Display for EntryNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "No diagram entry with id {}.", self.entry_id)
+    }
+}
+
+impl std::error::Error for EntryNotFound {}
 
 impl Database {
     /// Saves a diagram entry tagged with `source_id`.
@@ -32,11 +53,20 @@ impl Database {
     /// [`Self::diagram_entry_for_url`] first and declines to write on a hit it does not
     /// own. Prefer [`Self::save_design`] when a detail is saved alongside.
     ///
+    /// The insert-or-update and the id lookup run in one transaction.
+    ///
     /// # Errors
     ///
     /// Returns an error if the `INSERT`, `UPDATE`, or follow-up ID `SELECT` fails.
     pub fn save_diagram_entry(&self, entry: &FacetingDiagramEntry, source_id: &str) -> Result<i64> {
-        Self::save_diagram_entry_conn(&self.conn, entry, source_id)
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .context("Failed to start save_diagram_entry transaction")?;
+        let id = Self::save_diagram_entry_conn(&tx, entry, source_id)?;
+        tx.commit()
+            .context("Failed to commit save_diagram_entry transaction")?;
+        Ok(id)
     }
 
     /// [`Self::save_diagram_entry`]'s body, taking `conn: &Connection` rather than
@@ -63,10 +93,12 @@ impl Database {
                 now,
                 now
             ])
-            .context(format!(
-                "Failed to INSERT OR IGNORE diagram entry with URL: {}",
-                entry.url
-            ))?;
+            .with_context(|| {
+                format!(
+                    "Failed to INSERT OR IGNORE diagram entry with URL: {}",
+                    entry.url
+                )
+            })?;
 
         if changes > 0 {
             let id = conn.last_insert_rowid();
@@ -93,19 +125,23 @@ impl Database {
                     now,
                     entry.url
                 ])
-                .context(format!(
-                    "Failed to UPDATE existing diagram entry with URL: {}",
-                    entry.url
-                ))?;
+                .with_context(|| {
+                    format!(
+                        "Failed to UPDATE existing diagram entry with URL: {}",
+                        entry.url
+                    )
+                })?;
 
             let mut stmt_select =
                 conn.prepare_cached("SELECT id FROM diagram_entries WHERE url = ?1")?;
             let id: i64 = stmt_select
                 .query_row(params![entry.url], |row| row.get(0))
-                .context(format!(
-                    "Failed to SELECT ID of existing diagram entry with URL: {}",
-                    entry.url
-                ))?;
+                .with_context(|| {
+                    format!(
+                        "Failed to SELECT ID of existing diagram entry with URL: {}",
+                        entry.url
+                    )
+                })?;
             debug!(
                 "Updated existing diagram entry '{}' (URL: {}), existing ID: {}",
                 entry.title, entry.url, id
@@ -166,7 +202,7 @@ impl Database {
                 |row| row.get(0),
             )
             .optional()
-            .context(format!("Failed to look up diagram entry id for url: {url}"))
+            .with_context(|| format!("Failed to look up diagram entry id for url: {url}"))
     }
 
     /// [`Self::diagram_entry_id_for_url`] plus the row's title: `(id, title)` of the
@@ -184,7 +220,7 @@ impl Database {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
-            .context(format!("Failed to look up diagram entry for url: {url}"))
+            .with_context(|| format!("Failed to look up diagram entry for url: {url}"))
     }
 }
 

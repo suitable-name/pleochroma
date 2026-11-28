@@ -12,6 +12,7 @@ use glam::DVec3;
 use std::{
     collections::BTreeMap,
     f64::consts::{PI, TAU},
+    sync::LazyLock,
 };
 
 /// A tool's convex polytope and a bounding sphere around it.
@@ -129,6 +130,28 @@ fn icosphere(level: u32) -> (Vec<DVec3>, Vec<[usize; 3]>) {
     (verts, faces)
 }
 
+/// The unit icosphere at [`TOOL_ICOSPHERE_LEVEL`] with its enclosed volume, built once:
+/// every ball tool scales it, and the polytope and the bounds both need its volume.
+struct UnitIcosphere {
+    verts: Vec<DVec3>,
+    faces: Vec<[usize; 3]>,
+    /// The polyhedron's own volume (below the unit sphere's `4 pi / 3`).
+    volume: f64,
+}
+
+static UNIT_ICOSPHERE: LazyLock<UnitIcosphere> = LazyLock::new(|| {
+    let (verts, faces) = icosphere(TOOL_ICOSPHERE_LEVEL);
+    let volume: f64 = faces
+        .iter()
+        .map(|&[i, j, k]| verts[i].dot(verts[j].cross(verts[k])) / 6.0)
+        .sum();
+    UnitIcosphere {
+        verts,
+        faces,
+        volume,
+    }
+});
+
 /// The radial profile `(z, r)` of a tool along its axis, a concave polyline.
 ///
 /// `stroke` is the along-axis half-stroke: the Minkowski sum with an axial
@@ -182,13 +205,13 @@ pub(in crate::geometry::stone_metrics) fn polytope(
 
     if kind == ToolKind::Ball {
         let r = f64::from(tool.origin[3]);
-        let (verts, faces) = icosphere(TOOL_ICOSPHERE_LEVEL);
+        let UnitIcosphere {
+            verts,
+            faces,
+            volume: unit_volume,
+        } = &*UNIT_ICOSPHERE;
         // Scale the icosphere to the true sphere's volume so a dimple removes
         // the right amount of stone (the polytope's own volume constant).
-        let unit_volume: f64 = faces
-            .iter()
-            .map(|&[i, j, k]| verts[i].dot(verts[j].cross(verts[k])) / 6.0)
-            .sum();
         let scale = r * (4.0 * PI / 3.0 / unit_volume).cbrt();
         let dir = swept.then(|| {
             if sweep == ToolSweep::AlongAxis {
@@ -197,7 +220,7 @@ pub(in crate::geometry::stone_metrics) fn polytope(
                 dvec3(tool.sweep_dir).normalize()
             }
         });
-        for &[i, j, k] in &faces {
+        for &[i, j, k] in faces {
             let (p, q, s) = (verts[i] * scale, verts[j] * scale, verts[k] * scale);
             let nrm = (q - p).cross(s - p).normalize();
             // Support function of the Minkowski sum with the segment.
@@ -351,12 +374,7 @@ pub(in crate::geometry::stone_metrics) fn bounds(
     };
     let v = a.cross(d);
     let half: [f64; 3] = if kind == ToolKind::Ball {
-        let (verts, faces) = icosphere(TOOL_ICOSPHERE_LEVEL);
-        let unit_volume: f64 = faces
-            .iter()
-            .map(|&[i, j, k]| verts[i].dot(verts[j].cross(verts[k])) / 6.0)
-            .sum();
-        let scale = f64::from(tool.origin[3]) * (4.0 * PI / 3.0 / unit_volume).cbrt();
+        let scale = f64::from(tool.origin[3]) * (4.0 * PI / 3.0 / UNIT_ICOSPHERE.volume).cbrt();
         // A swept ball is a capsule: its flats sit on a polygon of the equal-area
         // circumradius around the stroke, and the ends reach `stroke` further.
         let wide = if swept { equal_area * scale } else { scale };

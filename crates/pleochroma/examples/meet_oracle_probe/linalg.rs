@@ -97,8 +97,11 @@ pub fn rank4(rows: &mut [[f64; 4]]) -> usize {
     rank
 }
 
-/// Least squares via regularized normal equations; returns `None` on an empty or
-/// singular system.
+/// Least squares via regularized normal equations; returns `None` for an empty system.
+///
+/// The diagonal regularisation (`1e-10 * scale`) exceeds the pivot test (`1e-14 * scale`), so a
+/// rank-deficient system still solves, to its minimum-norm solution, and shows up as error in the
+/// result rather than as `None`.
 pub fn solve_normal_equations(rows: &[Vec<f64>], rhs: &[f64], k: usize) -> Option<Vec<f64>> {
     if rows.is_empty() || k == 0 {
         return None;
@@ -125,8 +128,7 @@ pub fn solve_normal_equations(rows: &[Vec<f64>], rhs: &[f64], k: usize) -> Optio
     let mut a = ata;
     let mut b = atb;
     for col in 0..k {
-        let pivot =
-            (col..k).max_by(|&x, &y| a[x][col].abs().partial_cmp(&a[y][col].abs()).unwrap())?;
+        let pivot = (col..k).max_by(|&x, &y| a[x][col].abs().total_cmp(&a[y][col].abs()))?;
         if a[pivot][col].abs() < 1e-14 * scale.max(1.0) {
             return None;
         }

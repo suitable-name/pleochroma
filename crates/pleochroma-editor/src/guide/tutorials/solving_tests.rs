@@ -11,7 +11,7 @@
 //!
 //! Beside the walks, the premises a lesson states about the design are asserted: a girdle with no
 //! anchor does not solve and says so, the verdict offers the Fix a lesson presses, a retarget to
-//! topaz is valid, a search for sapphire offers an option, a sweep can reach the pavilion.
+//! quartz is valid, a search for quartz offers an option, a sweep can reach the pavilion.
 //!
 //! The submodules hold the walks, one file for each file of lessons.
 
@@ -306,7 +306,7 @@ fn the_solving_tutorials_are_registered_in_order() {
         assert_eq!(
             catalogue.iter().filter(|guide| guide.id == id).count(),
             1,
-            "{id} is in the catalogue exactly once"
+            "{id} is in the catalog exactly once"
         );
     }
 }
@@ -373,7 +373,7 @@ fn a_material_step_sends_the_learner_to_the_stone_tab() {
             assert!(
                 step.actions
                     .iter()
-                    .any(|action| action.contains("Stone tab of the Parameters dock")),
+                    .any(|action| action.contains("Stone tab of the side panel")),
                 "{at}: the actions never send the learner to the Stone tab"
             );
             assert!(

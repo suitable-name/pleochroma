@@ -1,49 +1,42 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../../theme.slint";
 import { ViewportModel } from "../../models/viewport.slint";
-import { GuideModel } from "../../models/guide.slint";
 import { ParametersModel } from "../../models/parameters.slint";
 import { EditorModel } from "../../models/editor.slint";
-import { HelpTopics } from "../../models/help.slint";
-import { HelpButton } from "../help_button.slint";
-import { IconButton } from "../icon_button.slint";
-import { KitFillSegments, KitIcons } from "../kit/kit.slint";
-import { FadedScroll, FooterButton, QuietLink, TabHint, TabRing } from "parts.slint";
+import { KitIcons } from "../kit/kit.slint";
+import { FadedScroll, FooterButton, QuietLink } from "parts.slint";
 import { StoneTab } from "stone_tab.slint";
 import { LightingTab } from "lighting_tab.slint";
 import { RigGallery } from "rig_gallery.slint";
 import { RenderOutputTab } from "render_output_tab.slint";
 
-// The Parameters panel: the Stone, Lighting & Environment and Render & Output tabs under a header
-// (title, manual "?" and collapse button), with a "Reset this tab" footer. It shows in both views:
-// docked beside the viewport (`ParametersDock`), or floating over the window where there is no
-// room to dock (`floating`, set by `app.slint`).
+// The body of the side panel's three look tabs (Stone, Lighting & Environment, Render & Output),
+// with a "Reset this tab" footer. `DesignPanel` (`design_panel.slint`) draws the panel's frame, its
+// tab bar and the Tiers tab; this component fills the area under the tab bar and draws nothing
+// while the Tiers tab is the one on screen.
 //
-// The open tab and whether the panel is expanded live in `ParametersModel` and persist. Each
-// tab is its own `ScrollView`, so switching tabs also puts the scroll position back to the top.
+// The open tab lives in `ParametersModel` and persists. Each tab is its own `ScrollView`, so
+// switching tabs also puts the scroll position back to the top.
 //
 // "Reset this tab" is two steps (the first press only asks). Confirming calls
 // `ParametersModel.reset_tab(tab)`; Rust (`gui::render::reset_tab`, on top of
 // `settings::model::reset_tab` and the `Default` impls of the settings structs) puts the tab back
 // to its defaults and re-pushes its controls. No default is written in this file.
 export component ParametersPanel inherits Rectangle {
-    // The panel floats over the window instead of sitting in a layout: it gets a heavier edge and
-    // a shadow, the close button says "Close", and it swallows the pointer events over it so a
-    // click never reaches the viewport underneath.
-    in property <bool> floating: false;
-
     property <bool> confirming_reset: false;
     // The Lighting tab's rig gallery, drawn over the tab's area so it does not scroll with it.
     property <bool> rig_gallery_open: false;
-    property <int> tab: ParametersModel.active_tab;
+    // The look tab on screen: 0 Stone, 1 Lighting, 2 Render, -1 while the Tiers tab shows.
+    property <int> tab: ParametersModel.panel_tab - 1;
     // The tab shown before the latest switch. A plain property seeded once in `init` (a binding to
-    // `active_tab` would always read the NEW tab until its first assignment).
+    // `tab` would always read the NEW tab until its first assignment).
     property <int> last_tab;
     init => { root.last_tab = root.tab; }
     // Leaving a tab unmounts its fields, and a destroyed field never runs its `changed has-focus`:
     // clear the shared text-focus flag here, and keep a Stone width typed but not applied. The
     // hand-over only runs when the typed text differs from the design's width as a number too, so
-    // an unchanged "7" against "7.0000" makes no Rust call.
+    // an unchanged "7" against "7.0000" makes no Rust call. The panel stays mounted while the
+    // Tiers tab shows, so leaving the Stone tab for it hands the width over as well.
     changed tab => {
         root.confirming_reset = false;
         root.rig_gallery_open = false;
@@ -72,97 +65,14 @@ export component ParametersPanel inherits Rectangle {
         }
     }
 
-    background: root.floating ? Theme.popup-surface : Theme.bg-card;
-    border-radius: Theme.radius-md;
-    border-width: 1px;
-    border-color: root.floating ? Theme.border-dialog : Theme.border-subtle;
-    drop-shadow-blur: root.floating ? 24px : 0px;
-    drop-shadow-color: Theme.shadow-heavy;
-    drop-shadow-offset-y: root.floating ? 6px : 0px;
+    background: transparent;
 
-    // Behind everything: a floating panel must not let a click or a scroll through to the
-    // viewport. The controls above it still get their own events.
-    TouchArea {
-        enabled: root.floating;
-        // The wheel over the header or footer must not zoom the viewport beneath either.
-        scroll-event(event) => { return accept; }
-    }
-
-    VerticalLayout {
-        padding: 12px;
+    if root.tab >= 0: VerticalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 6px;
+        padding-bottom: 12px;
         spacing: 10px;
-
-        // Header: the open tab's name, the manual's "?" and the collapse button.
-        HorizontalLayout {
-            spacing: 8px;
-            height: 26px;
-
-            // Centred by a layout of its own: a fixed-size Image in the row sits at the top of
-            // its cell (`vertical-alignment` only places the picture inside the Image).
-            VerticalLayout {
-                alignment: center;
-                Image {
-                    source: root.tab == 0
-                        ? @image-url("../../icons/gem.svg")
-                        : (root.tab == 1 ? @image-url("../../icons/lightbulb.svg") : @image-url("../../icons/gear.svg"));
-                    colorize: Theme.accent-cyan;
-                    width: 15px;
-                    height: 15px;
-                }
-            }
-            Text {
-                horizontal-stretch: 1;
-                text: ParametersModel.tab_title(root.tab);
-                font-size: 13px;
-                font-weight: 700;
-                color: Theme.text-primary;
-                vertical-alignment: center;
-                overflow: elide;
-            }
-            VerticalLayout {
-                alignment: center;
-                HelpButton {
-                    topic: root.tab == 0 ? HelpTopics.stone-tab : (root.tab == 1 ? HelpTopics.lighting-tab : HelpTopics.render-output-tab);
-                    hint: "Open the manual page on this tab of the parameters panel";
-                }
-            }
-            icon-button-floating := IconButton {
-                icon: root.floating ? @image-url("../../icons/close.svg") : @image-url("../../icons/chevron-right.svg");
-                glyph: 12px;
-                hint: root.floating ? "Close the parameters panel" : "Fold the parameters panel away to its rail";
-                clicked => { ParametersModel.collapse(); }
-            }
-        }
-
-        // The three tabs as a segment bar. The 10 px right padding matches the scroll area's
-        // gutter, so the bar ends where the controls below end. The tooltips lie under the bar and
-        // a tutorial step's outline over it, one third each (the bar's segments share its width).
-        HorizontalLayout {
-            padding-right: 10px;
-            Rectangle {
-                horizontal-stretch: 1;
-                height: 32px;
-                HorizontalLayout {
-                    padding: 3px;
-                    spacing: 2px;
-                    TabHint { hint: "Stone: its material and color, its width and the material effects."; }
-                    TabHint { hint: "Lighting and environment: the light, the exposure,\nthe backdrop, the HDR map and the saved lightings."; }
-                    TabHint { hint: "Render and output: picture quality, resolution,\ncompute, ray bounces and thumbnails."; }
-                }
-                KitFillSegments {
-                    labels: ["Stone", "Lighting", "Render"];
-                    picked: root.tab;
-                    selected(i) => { ParametersModel.active_tab = i; }
-                }
-                HorizontalLayout {
-                    padding: 2px;
-                    spacing: 2px;
-                    TabRing { highlighted: GuideModel.highlight_target == "stone_tab" || GuideModel.highlight_target == "design_settings"; }
-                    TabRing { highlighted: GuideModel.highlight_target == "lighting_tab"; }
-                    TabRing { highlighted: GuideModel.highlight_target == "render_output_tab"; }
-                }
-            }
-        }
 
         // The tab's controls. `min-height: 0px` lets the panel shrink with the window; the
         // `ScrollView` makes what is past the edge reachable.
@@ -174,7 +84,7 @@ export component ParametersPanel inherits Rectangle {
             if root.tab == 0: FadedScroll {
                 width: 100%;
                 height: 100%;
-                tint: root.floating ? Theme.popup-surface : Theme.bg-card;
+                tint: Theme.bg-card;
                 // Extra bottom room so the last row scrolls clear of the edge. Slint sizes a
                 // word-wrapped note by its first line only, so the scrolled height falls short by
                 // about a line per wrapped note; 120 px leaves room for the notes in this tab.
@@ -183,7 +93,7 @@ export component ParametersPanel inherits Rectangle {
             if root.tab == 1: FadedScroll {
                 width: 100%;
                 height: 100%;
-                tint: root.floating ? Theme.popup-surface : Theme.bg-card;
+                tint: Theme.bg-card;
                 LightingTab {
                     padding-right: 10px;
                     padding-bottom: 20px;
@@ -193,7 +103,7 @@ export component ParametersPanel inherits Rectangle {
             if root.tab == 2: FadedScroll {
                 width: 100%;
                 height: 100%;
-                tint: root.floating ? Theme.popup-surface : Theme.bg-card;
+                tint: Theme.bg-card;
                 RenderOutputTab { padding-right: 10px; padding-bottom: 20px; }
             }
             // The rig gallery: a popover over the Lighting tab's area, scrolling on its own.

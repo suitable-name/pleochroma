@@ -71,13 +71,11 @@ pub enum CancelPoll {
 /// Checks whether a `CANCEL` for `request_id` is already sitting on `stream`'s socket
 /// buffer, without blocking longer than [`CANCEL_POLL_TIMEOUT`].
 ///
-/// Mirrors `crate::stream_emit`'s private `poll_for_client_message`. The length prefix's
-/// first byte is read with a raw `read()`, not `read_exact`, which leaves the bytes read on
-/// an error unspecified, so a timeout can only land before a message starts. Once a byte
+/// Mirrors `crate::stream_emit`'s private `poll_for_client_message`. The first byte is awaited
+/// with `pleochroma_net::framing::poll_frame`, so a timeout can only land before a message
+/// starts (it counts `WriteZero` too, which a TLS stream reports for a timeout). Once a byte
 /// is seen, the rest is read under `FRAME_REMAINDER_TIMEOUT` (bounded by
-/// `MAX_CONTROL_FRAME_LEN`), where a timeout is a protocol error. The first byte's timeout
-/// is classified by [`crate::stream_emit::is_stream_timeout`], since a TLS stream can
-/// report a timeout as `WriteZero`.
+/// `MAX_CONTROL_FRAME_LEN`), where a timeout is a protocol error.
 ///
 /// Anything besides a matching `CANCEL` (a stale `CANCEL`, or any other pipelined
 /// `ClientMessage`) is logged and dropped as [`CancelPoll::Pending`]: `TILT_CURVES`
@@ -91,34 +89,24 @@ pub fn poll_for_cancel<S: Read + TimeoutRead>(
     stream: &mut S,
     request_id: u32,
 ) -> Result<CancelPoll, NetError> {
-    stream
-        .set_read_timeout(Some(CANCEL_POLL_TIMEOUT))
-        .map_err(|e| NetError::Framing(pleochroma_net::framing::FramingError::Io(e)))?;
-
-    let mut len_bytes = [0u8; pleochroma_net::framing::LEN_PREFIX_BYTES];
-    let n = match stream.read(&mut len_bytes) {
-        Ok(0) => return Ok(CancelPoll::Closed),
-        Ok(n) => n,
-        Err(e) if crate::stream_emit::is_stream_timeout(&e) => {
-            return Ok(CancelPoll::Pending);
-        }
-        Err(e) => {
-            return Err(NetError::Framing(
-                pleochroma_net::framing::FramingError::Io(e),
-            ));
-        }
-    };
-
-    // At least one byte of a message has arrived -- commit to reading the rest of it
-    // under a bounded timeout, not `None` (see this function's own doc comment).
-    stream
-        .set_read_timeout(Some(crate::stream_emit::FRAME_REMAINDER_TIMEOUT))
-        .map_err(|e| NetError::Framing(pleochroma_net::framing::FramingError::Io(e)))?;
-    let payload = pleochroma_net::framing::read_frame_continuing(
+    // Once a byte of a message has arrived the rest of it is read under a bounded timeout, not
+    // `None` (see this function's own doc comment).
+    let frame = crate::poll::poll_control_frame(
         stream,
-        &len_bytes[..n],
-        pleochroma_net::framing::MAX_CONTROL_FRAME_LEN,
-    )?;
+        CANCEL_POLL_TIMEOUT,
+        crate::stream_emit::FRAME_REMAINDER_TIMEOUT,
+        TimeoutRead::set_read_timeout,
+    );
+    let payload = match frame {
+        Ok(None) => return Ok(CancelPoll::Pending),
+        Ok(Some(payload)) => payload,
+        Err(pleochroma_net::framing::FramingError::Io(e))
+            if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+        {
+            return Ok(CancelPoll::Closed);
+        }
+        Err(e) => return Err(NetError::Framing(e)),
+    };
 
     let msg: pleochroma_net::messages::ClientMessage =
         pleochroma_net::messages::decode_control_frame(&payload)?;
@@ -149,9 +137,8 @@ pub fn poll_for_cancel<S: Read + TimeoutRead>(
         }
         other => {
             tracing::debug!(
-                "ignoring a message pipelined while request_id={request_id}'s tilt-curves \
-                 computation was in flight (TILT_CURVES has no mid-request pipelining in this \
-                 phase): {other:?}"
+                "ignoring a message pipelined while request_id={request_id}'s computation was \
+                 in flight (TILT_CURVES and RI_RANGE have no mid-request pipelining): {other:?}"
             );
             CancelPoll::Pending
         }

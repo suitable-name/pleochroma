@@ -70,6 +70,8 @@ pub use attributed::{
     trace_spectral_ray_attributed_soa_geom, trace_spectral_ray_attributed_soa_geom_surface,
 };
 pub use path_events::{ExitEvent, PathEvents};
+#[cfg(test)]
+pub use prepared::trace_spectral_ray_prepared_with_direction_match;
 pub use prepared::{
     PreparedMaterial, trace_spectral_ray_attributed_prepared, trace_spectral_ray_prepared,
 };
@@ -136,7 +138,8 @@ pub enum PathTermination {
 /// call site) compute it via `low_discrepancy_base2` + `cranley_patterson_rotate` from
 /// the sample and pixel index separately -- information a single opaque `rng_seed`
 /// cannot carry. Callers that don't care about stratification can pass
-/// `(hash_u32(rng_seed) as f32) / 4_294_967_295.0`. `rng_seed` seeds every other per-bounce
+/// `(hash_u32(rng_seed) >> 8) as f32 / 16_777_216.0`: a hash divided by `u32::MAX` rounds the
+/// top 128 values to exactly `1.0`, outside `[0, 1)`. `rng_seed` seeds every other per-bounce
 /// draw (Fresnel branch, Russian roulette, birefringent split).
 #[expect(
     clippy::too_many_arguments,

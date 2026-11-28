@@ -1,9 +1,9 @@
-//! Angle <-> vector conversion for the Parameters panel's crystal-axis orientation
+//! Angle <-> vector conversion for the Stone tab's crystal-axis orientation
 //! override.
 //!
 //! `GemMaterial::c_axis` is a raw `Vec3`, but a *direction* only has two degrees of
 //! freedom -- three free `f32` sliders would over-parameterize it and admit invalid
-//! states (zero-length, non-unit). So the Parameters panel drags two angles instead,
+//! states (zero-length, non-unit). So the Stone tab drags two angles instead,
 //! like the light-position controls (`light_yaw_deg`/`light_pitch_deg`):
 //!
 //! - `tilt_deg` (theta): angle from the table normal (`+Y`), 0-90 degrees -- how
@@ -21,7 +21,7 @@ use glam::Vec3;
 /// The direction for a tilt from `+Y` and an azimuth around it:
 /// `(sin(theta)*cos(phi), cos(theta), sin(theta)*sin(phi))` (see the module doc).
 ///
-/// The angles are not clamped: the Parameters panel sliders already limit them (0-90, 0-360),
+/// The angles are not clamped: the Stone tab's sliders already limit them (0-90, 0-360),
 /// and any real input gives a direction, so an out-of-range value from a hand-edited settings
 /// file resolves to the direction the formula gives.
 ///

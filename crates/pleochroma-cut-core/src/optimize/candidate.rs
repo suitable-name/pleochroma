@@ -7,6 +7,7 @@
 
 use super::{
     guard::ShapeGuard,
+    look::{LookBaseline, LookGuard},
     objective::{
         ObjectiveComponents, ObjectiveFidelity, ObjectiveWeights,
         evaluate_objective_finished_under, evaluate_objective_with_tone_finished_under_cancellable,
@@ -18,8 +19,9 @@ use super::{
 use crate::{
     design::Design,
     manufacturability::{
-        DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2, check_manufacturability_with_geometry,
+        DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2, check_manufacturability_flat_with_geometry,
     },
+    meet_preservation::telemetry::PhaseSlot,
 };
 use glam::DVec3;
 use pleochroma::{
@@ -33,6 +35,7 @@ use pleochroma::{
     },
     optics::{materials::GemMaterial, raytracer::LightingPreset},
 };
+use std::borrow::Cow;
 
 pub(super) use super::scored_stone::ScoredStone;
 #[path = "candidate_warnings.rs"]
@@ -42,8 +45,10 @@ pub(super) use warnings::{BaselineWarningCounts, manufacturability_regressed};
 /// A candidate's yield loss, `0.0` to `100.0` (LOWER is better).
 ///
 /// It is `100.0` minus [`crate::yield_metrics::volumetric_yield`]'s percentage, and `0.0`
-/// when either solid fails to measure. A candidate that does not close is rejected before
-/// this runs, so the fallback never rejects a closed candidate.
+/// when no solid was measured or the preform does not measure. A measured finished solid
+/// whose volume is not positive and finite gives NaN, which every scoring path refuses (a
+/// non-finite score is a rejection). A candidate that does not close is rejected before
+/// this runs.
 ///
 /// Takes the finished solid already measured (`measure_solid` of the finished planes), so a
 /// caller that also needs the stone's shape figures measures once.
@@ -70,6 +75,7 @@ pub(super) fn yield_loss_pct_with_preform(
     finished: Option<&SolidMetrics>,
 ) -> f32 {
     let yield_fraction = match (finished, preform_volume) {
+        (Some(f), Some(_)) if !(f.volume.is_finite() && f.volume > 0.0) => return f32::NAN,
         (Some(f), Some(p)) => crate::yield_metrics::volumetric_yield(f.volume, p),
         _ => None,
     };
@@ -332,24 +338,28 @@ pub fn free_tier_indices_with(design: &Design, options: &OptimizeOptions) -> Vec
 /// half-degree margin.
 pub const MAX_SAFE_CANDIDATE_ANGLE_DEG: f64 = 89.5;
 
-/// Angles closer to zero than this are horizontal (the table, the culet): never free.
+/// Angles closer to zero than this are horizontal (the table, the culet): never free. The
+/// threshold of [`crate::design::is_horizontal_angle`].
+#[cfg(test)]
 pub(super) const MIN_VARIABLE_ANGLE_DEG: f64 = 1e-9;
 
 /// Whether a tier authored at `angle_deg` may be moved at all: neither horizontal
-/// (`|angle| < 1e-9`) nor vertical (`|angle| >= 89.5`). A non-finite angle may not.
+/// ([`crate::design::is_horizontal_angle`]) nor vertical (`|angle| >= 89.5`). A non-finite
+/// angle may not.
 ///
 /// Public so a front end can list the tiers a run could move (an angle-range table)
 /// without repeating the rule.
 #[must_use]
 pub fn angle_is_variable(angle_deg: f64) -> bool {
-    (MIN_VARIABLE_ANGLE_DEG..MAX_SAFE_CANDIDATE_ANGLE_DEG).contains(&angle_deg.abs())
+    !crate::design::is_horizontal_angle(angle_deg) && angle_deg.abs() < MAX_SAFE_CANDIDATE_ANGLE_DEG
 }
 
 /// Whether a tier's candidate angle is safe to attempt, given its `original_deg`.
 ///
-/// Unsafe when the candidate is not finite or its magnitude passes
-/// [`MAX_SAFE_CANDIDATE_ANGLE_DEG`], when it lands on the girdle plane (`0.0`, either
-/// sign), or when its sign differs from the original's.
+/// Unsafe when the candidate is not finite or its magnitude reaches
+/// [`MAX_SAFE_CANDIDATE_ANGLE_DEG`] (the same bound [`angle_is_variable`] uses, so a tier
+/// is never stepped onto an angle that freezes it), when it lands on the girdle plane (`0.0`,
+/// either sign), or when its sign differs from the original's.
 ///
 /// The sign bit of `angle_deg` picks a tier's crown or pavilion side. Crossing or landing
 /// on zero can therefore remove a block's scale anchor or move a facet to the other block.
@@ -357,7 +367,7 @@ pub fn angle_is_variable(angle_deg: f64) -> bool {
 /// `-0.0` on the pavilion side. Horizontal tiers are never free ([`free_tier_indices`]).
 #[must_use]
 pub(super) fn candidate_angle_is_safe(original_deg: f64, candidate_deg: f64) -> bool {
-    if !candidate_deg.is_finite() || candidate_deg.abs() > MAX_SAFE_CANDIDATE_ANGLE_DEG {
+    if !candidate_deg.is_finite() || candidate_deg.abs() >= MAX_SAFE_CANDIDATE_ANGLE_DEG {
         return false;
     }
     candidate_deg != 0.0 && candidate_deg.is_sign_negative() == original_deg.is_sign_negative()
@@ -401,12 +411,13 @@ pub(super) fn evaluate_candidate(
     preform_volume: Option<f64>,
 ) -> CandidateOutcome {
     evaluate_candidate_controlled(
-        design,
+        Cow::Borrowed(design),
         material,
         weights,
         baseline_warnings,
         lighting,
         guard,
+        None,
         shape_target,
         preform_volume,
         None,
@@ -415,32 +426,51 @@ pub(super) fn evaluate_candidate(
     )
 }
 
+/// The planes, closed mesh and metrics of one arrangement walk of a design, as the gate
+/// that certified it measured them.
+pub(super) struct CertifiedMesh {
+    pub(super) planes: Vec<(DVec3, f64)>,
+    pub(super) mesh: SolidMesh,
+    pub(super) metrics: SolidMetrics,
+}
+
+/// What certified a candidate: its solve and, when the gate handed it over, the arrangement
+/// of the same solve, so the evaluation neither solves nor arranges it again.
+pub(super) struct Certified {
+    pub(super) solved: Vec<SolvedTier>,
+    pub(super) geometry: Option<CertifiedMesh>,
+}
+
 /// [`evaluate_candidate`] with the cancellation flag and telemetry of a running search.
 ///
-/// `presolved` is the solve of exactly `design` that certified it (the tiers
-/// `FeasibleSpace::project_solved` returns with the projected design); `None` solves
-/// `design` here. Pass the tiers only straight from the call that produced them, never
-/// across a mutation of `design`.
+/// `presolved` is the solve (and arrangement) of exactly `design` that certified it, as
+/// `FeasibleSpace::project_certified` returns them with the projected design; `None` solves
+/// `design` here. A `presolved` without geometry arranges the solve here. Pass it only
+/// straight from the call that produced it, never across a mutation of `design`.
+///
+/// An accepted candidate carries the design: an owned `design` moves into the outcome, a
+/// borrowed one is cloned there.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the two callers pass the search's fixed settings plus the pre-solve, cancel and telemetry; bundling them is SearchContext, which `evaluate_candidate` deliberately bypasses"
+    reason = "the two callers pass the search's fixed settings plus the pre-solve, cancel, telemetry and the look gate; bundling them is SearchContext, which `evaluate_candidate` deliberately bypasses"
 )]
 pub(super) fn evaluate_candidate_controlled(
-    design: &Design,
+    design: Cow<'_, Design>,
     material: &GemMaterial,
     weights: &ObjectiveWeights,
     baseline_warnings: &BaselineWarningCounts,
     lighting: LightingPreset,
     guard: Option<&ShapeGuard>,
+    look: Option<LookGate<'_>>,
     shape_target: Option<ShapeTarget>,
     preform_volume: Option<f64>,
-    presolved: Option<Vec<SolvedTier>>,
+    presolved: Option<Certified>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     telemetry: Option<&crate::meet_preservation::telemetry::Telemetry>,
 ) -> CandidateOutcome {
-    let solve_timer = telemetry.map(|t| t.phase(2));
-    let solved = if let Some(solved) = presolved {
-        solved
+    let solve_timer = telemetry.map(|t| t.phase_slot(PhaseSlot::Solve));
+    let (solved, certified_mesh) = if let Some(certified) = presolved {
+        (certified.solved, certified.geometry)
     } else {
         let Ok(solved) = design.solve_with(&cancel.map_or_else(
             pleochroma::geometry::meet_solver::SolveControl::default,
@@ -448,21 +478,36 @@ pub(super) fn evaluate_candidate_controlled(
         )) else {
             return CandidateOutcome::Rejected;
         };
-        solved
+        (solved, None)
     };
     drop(solve_timer);
-    let planes = design.planes_from_solved(&solved);
-    // One arrangement for the mesh and the measures.
-    let (SolidStatus::Closed(mesh), metrics) = build_solid_mesh_and_measure(&planes) else {
-        return CandidateOutcome::Rejected;
+    let (planes, mesh, metrics) = if let Some(certified) = certified_mesh {
+        (certified.planes, certified.mesh, Some(certified.metrics))
+    } else {
+        let planes = design.planes_from_solved(&solved);
+        // One arrangement for the mesh and the measures.
+        let (SolidStatus::Closed(mesh), metrics) = build_solid_mesh_and_measure(&planes) else {
+            return CandidateOutcome::Rejected;
+        };
+        (planes, mesh, metrics)
     };
     if let Some(guard) = guard
-        && !guard.admits(design, &solved, &planes, &mesh, metrics.as_ref())
+        && !guard.admits(&design, &solved, &planes, &mesh, metrics.as_ref())
     {
         return CandidateOutcome::Rejected;
     }
-    let warnings = check_manufacturability_with_geometry(
-        design,
+    if let Some(gate) = look
+        && !gate
+            .baseline
+            .kept_fast(gate.guard, &design, &solved, &planes, &mesh)
+    {
+        return CandidateOutcome::Rejected;
+    }
+    // The flat checks only: the concave tool checks are outside the gate (see
+    // `candidate_warnings`), and every candidate is a new stone, so they would never hit the
+    // check cache.
+    let warnings = check_manufacturability_flat_with_geometry(
+        &design,
         &solved,
         Some(&mesh),
         metrics.as_ref(),
@@ -473,8 +518,14 @@ pub(super) fn evaluate_candidate_controlled(
     }
     // The stone with its concave tools and its facet finishes (none for a flat polished
     // design), as every scoring path measures it.
-    let stone = ScoredStone::of(design, &solved, &planes);
-    let _optics = telemetry.map(|t| t.phase(4));
+    let stone = ScoredStone::of(&design, &solved, &planes);
+    // A carve that closed at the start must keep closing: the flat figures standing in for a
+    // failed carve would read a better yield than the carved start.
+    let (yield_metrics, carve_closes) = stone.yield_metrics_checked(&planes, metrics.as_ref());
+    if baseline_warnings.carve_regressed(carve_closes) {
+        return CandidateOutcome::Rejected;
+    }
+    let _optics = telemetry.map(|t| t.phase_slot(PhaseSlot::FastOptics));
     let (components, _, tone_loss) = measure_with_tone(
         stone.finished(),
         material,
@@ -484,10 +535,7 @@ pub(super) fn evaluate_candidate_controlled(
     );
     let mut score = weights.score_with_tone(
         &components,
-        yield_loss_pct_with_preform(
-            preform_volume,
-            stone.yield_metrics(&planes, metrics.as_ref()).as_ref(),
-        ),
+        yield_loss_pct_with_preform(preform_volume, yield_metrics.as_ref()),
         tone_loss,
     );
     if shape_target.is_some() {
@@ -498,28 +546,25 @@ pub(super) fn evaluate_candidate_controlled(
     }
     CandidateOutcome::Accepted {
         score,
-        design: Box::new(design.clone()),
+        design: Box::new(design.into_owned()),
     }
 }
 
 /// [`evaluate_candidate_controlled`] with every fixed input taken from `ctx`. With a
 /// feasible space the design is first projected, and the projection's solve is reused.
 pub(super) fn evaluate_in_context(design: &Design, ctx: &SearchContext) -> CandidateOutcome {
-    let projected;
-    let presolved;
-    let design = if let Some(feasible) = &ctx.space.feasible {
-        // The projection's accepting `assess` already solved this exact design: take its
-        // tiers instead of solving again.
-        let Some((candidate, solved)) = feasible.project_solved(design, ctx.space, ctx.cancel)
+    let (design, presolved) = if let Some(feasible) = &ctx.space.feasible {
+        // The projection's accepting `assess` already solved and arranged this exact design:
+        // take its tiers, planes and mesh instead of building them again. The projected
+        // design is ours, so an accepted outcome takes it without a copy.
+        let Some((candidate, certified)) =
+            feasible.project_certified(design, ctx.space, ctx.cancel)
         else {
             return CandidateOutcome::Rejected;
         };
-        projected = candidate;
-        presolved = Some(solved);
-        &projected
+        (Cow::Owned(candidate), Some(certified))
     } else {
-        presolved = None;
-        design
+        (Cow::Borrowed(design), None)
     };
     evaluate_candidate_controlled(
         design,
@@ -528,6 +573,7 @@ pub(super) fn evaluate_in_context(design: &Design, ctx: &SearchContext) -> Candi
         ctx.baseline_warnings,
         ctx.lighting,
         ctx.guard,
+        ctx.look_gate,
         ctx.shape_target,
         ctx.preform_volume,
         presolved,
@@ -611,176 +657,24 @@ pub(super) struct SearchContext<'a> {
     /// The starting design's preform volume ([`preform_volume`]), measured once per run: the
     /// search never writes `design.preform`, so every candidate shares it.
     pub(super) preform_volume: Option<f64>,
+    /// The look gate of a keep-look run: every candidate must keep the starting design's look.
+    pub(super) look_gate: Option<LookGate<'a>>,
+    /// The starting look, when the final scoring measures a look report for every candidate
+    /// (free mode with [`OptimizeOptions::look_badges`]).
+    pub(super) look_badges: Option<&'a LookBaseline>,
 }
 
-/// Builds the candidate [`Design`]s for the directions [`candidate_angle_is_safe`] allows.
-///
-/// Each is paired with the absolute angle it represents. This needs no solve (a clone and a
-/// field write), so a pair with no survivor starts no threads in [`evaluate_candidate_pair`].
-/// Order is `[+step_deg, -step_deg]` with rejected directions absent.
-///
-/// A tier with angle bounds never proposes outside them: a step that overshoots is
-/// clamped to the bound, and dropped when the clamp leaves the tier where it is. If
-/// both directions clamp to the same angle only the first is kept.
-pub(super) fn select_candidate_directions(
-    current: &Design,
-    tier_index: usize,
-    original_deg: f64,
-    step_deg: f64,
-    space: &SearchSpace,
-) -> Vec<(f64, Design)> {
-    let mut survivors: Vec<(f64, Design)> = Vec::with_capacity(2);
-    for delta in [step_deg, -step_deg] {
-        let proposed_deg = original_deg + delta;
-        let candidate_deg = space.clamp(tier_index, proposed_deg);
-        let clamped_in_place = candidate_deg.to_bits() != proposed_deg.to_bits()
-            && candidate_deg.to_bits() == original_deg.to_bits();
-        if clamped_in_place
-            || !candidate_angle_is_safe(original_deg, candidate_deg)
-            || survivors
-                .iter()
-                .any(|(deg, _)| is_same_angle(*deg, candidate_deg))
-        {
-            continue;
-        }
-        let mut candidate = current.clone();
-        if space.write_angle(&mut candidate, tier_index, candidate_deg) {
-            survivors.push((candidate_deg, candidate));
-        }
-    }
-    survivors
+/// The settings and the starting measurements of a keep-look run's look gate.
+#[derive(Clone, Copy)]
+pub(super) struct LookGate<'a> {
+    pub(super) guard: &'a LookGuard,
+    pub(super) baseline: &'a LookBaseline,
 }
 
-/// Whether two candidate angles are the identical value, as when both directions clamp to
-/// one bound.
-#[expect(
-    clippy::float_cmp,
-    reason = "candidates that clamp to the same bound are bit-identical; near-equal angles are distinct"
-)]
-const fn is_same_angle(a_deg: f64, b_deg: f64) -> bool {
-    a_deg == b_deg
-}
-
-/// Evaluates both surviving candidates from [`select_candidate_directions`], on two OS
-/// threads via `std::thread::scope` natively.
-///
-/// `wasm32` cannot spawn OS threads, so its build has a sequential definition below that
-/// evaluates `design_a` then `design_b`. Each candidate depends only on its own `Design`,
-/// so the result is the same either way.
-#[cfg(not(target_arch = "wasm32"))]
-fn evaluate_two_survivors(
-    design_a: &Design,
-    design_b: &Design,
-    ctx: &SearchContext,
-) -> (CandidateOutcome, CandidateOutcome) {
-    std::thread::scope(|scope| {
-        let handle_a = scope.spawn(|| evaluate_in_context(design_a, ctx));
-        let handle_b = scope.spawn(|| evaluate_in_context(design_b, ctx));
-        (
-            handle_a
-                .join()
-                .expect("candidate evaluation thread must not panic"),
-            handle_b
-                .join()
-                .expect("candidate evaluation thread must not panic"),
-        )
-    })
-}
-
-/// The `wasm32` arm of [`evaluate_two_survivors`] -- see that function's doc comment.
-#[cfg(target_arch = "wasm32")]
-fn evaluate_two_survivors(
-    design_a: &Design,
-    design_b: &Design,
-    ctx: &SearchContext,
-) -> (CandidateOutcome, CandidateOutcome) {
-    let outcome_a = evaluate_in_context(design_a, ctx);
-    let outcome_b = evaluate_in_context(design_b, ctx);
-    (outcome_a, outcome_b)
-}
-
-/// What [`evaluate_survivors`] (and so [`evaluate_candidate_pair`]) found.
-pub(super) struct SurvivorEvaluation {
-    /// `Some((design, score))` for the best accepted direction that also beats the score
-    /// it was compared against; `None` if no direction does.
-    pub(super) best: Option<(Design, f32)>,
-    /// How many directions were actually solved (0, 1 or 2).
-    pub(super) evaluations: usize,
-    /// Every accepted direction with its score, whether or not it beat the comparison
-    /// score -- what a run that keeps several candidates feeds its pool.
-    pub(super) accepted: Vec<(Design, f32)>,
-}
-
-/// Evaluates every surviving `(candidate_deg, Design)` from
-/// [`select_candidate_directions`] and reduces them to the [`SurvivorEvaluation`]
-/// [`evaluate_candidate_pair`] documents. Threading is
-/// shaped by how many survivors there are: two are solved concurrently via
-/// `std::thread::scope` natively (`wasm32` solves them sequentially instead, in the
-/// same `[a, b]` order -- see [`evaluate_two_survivors`]); exactly one is solved
-/// inline, no scope, no spawn; zero (both directions rejected before either was
-/// solved) returns an empty evaluation immediately, starting no threads at all.
-pub(super) fn evaluate_survivors(
-    survivors: Vec<(f64, Design)>,
-    ctx: &SearchContext,
-    current_score: f32,
-) -> SurvivorEvaluation {
-    let outcomes: Vec<(f64, CandidateOutcome)> =
-        if let [(deg_a, design_a), (deg_b, design_b)] = survivors.as_slice() {
-            let (outcome_a, outcome_b) = evaluate_two_survivors(design_a, design_b, ctx);
-            vec![(*deg_a, outcome_a), (*deg_b, outcome_b)]
-        } else {
-            survivors
-                .into_iter()
-                .map(|(deg, design)| (deg, evaluate_in_context(&design, ctx)))
-                .collect()
-        };
-
-    let mut evaluations = 0usize;
-    let mut best: Option<(Design, f32)> = None;
-    let mut accepted = Vec::new();
-    for (_candidate_deg, outcome) in outcomes {
-        evaluations += 1;
-        if let CandidateOutcome::Accepted { score, design } = outcome {
-            accepted.push(((*design).clone(), score));
-            if score < current_score
-                && best
-                    .as_ref()
-                    .is_none_or(|(_, best_score)| score < *best_score)
-            {
-                best = Some((*design, score));
-            }
-        }
-    }
-    SurvivorEvaluation {
-        best,
-        evaluations,
-        accepted,
-    }
-}
-
-/// Evaluates a free tier's two candidate directions, `original_deg ± step_deg`.
-///
-/// [`select_candidate_directions`] drops the unsafe ones and [`evaluate_survivors`] solves the
-/// rest: concurrently on two OS threads when both survive, natively (see the module doc
-/// comment's "Where the compute runs" section), and in the same order on `wasm32`.
-///
-/// [`SurvivorEvaluation::best`] is `Some((design, score))` for the accepted direction that
-/// scores below `current_score`, preferring the lower score when both qualify; `None` if
-/// neither does. [`SurvivorEvaluation::evaluations`] counts every direction actually solved
-/// (0, 1 or 2); a direction rejected by [`candidate_angle_is_safe`] before a
-/// [`Design::solve`] is not counted.
-pub(super) fn evaluate_candidate_pair(
-    current: &Design,
-    tier_index: usize,
-    original_deg: f64,
-    step_deg: f64,
-    ctx: &SearchContext,
-    current_score: f32,
-) -> SurvivorEvaluation {
-    let survivors =
-        select_candidate_directions(current, tier_index, original_deg, step_deg, ctx.space);
-    evaluate_survivors(survivors, ctx, current_score)
-}
+mod pair;
+pub(super) use pair::{SurvivorEvaluation, evaluate_candidate_pair};
+#[cfg(test)]
+pub(super) use pair::{evaluate_survivors, select_candidate_directions};
 
 #[cfg(test)]
 #[path = "candidate_solve_tests.rs"]

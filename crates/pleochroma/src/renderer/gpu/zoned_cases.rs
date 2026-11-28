@@ -309,9 +309,123 @@ fn slab_and_tube() -> ZonedAbsorption {
     )
 }
 
+/// One zoning that reaches branches of the zone kernel that [`ZonedImageCase::ALL`] leaves out.
+#[derive(Debug, Clone)]
+pub struct KernelBranchFixture {
+    /// A short label for reports.
+    pub label: &'static str,
+    /// The zoning.
+    pub zoning: ZonedAbsorption,
+    /// Whether a polygon edge or a sector angle goes through `sin`/`cos` on the device, so the
+    /// per-segment twin test allows the trigonometric tolerance.
+    pub trigonometry: bool,
+}
+
+/// Zonings for the per-segment kernel twin test only.
+///
+/// They are the soft slab, soft cylinder and soft sector, a full-turn sector, a prism with more
+/// than three sides, and solid (`r_in = 0`) prism and cylinder. They are not image cases, so [`ZonedImageCase::ALL`] (which drives the
+/// image comparisons) stays as it is.
+#[must_use]
+pub fn kernel_branch_fixtures() -> Vec<KernelBranchFixture> {
+    let slab = |softness_mm: f32| {
+        zoned(
+            clear(),
+            vec![Zone {
+                shape: ZoneShape::Slab {
+                    normal: DVec3::Z,
+                    offset_min: -1.2,
+                    offset_max: 1.2,
+                },
+                absorption: green_absorbing(),
+            }],
+            softness_mm,
+        )
+    };
+    let tube = |r_in: f64, r_out: f64, softness_mm: f32| {
+        zoned(
+            clear(),
+            vec![Zone {
+                shape: ZoneShape::CoaxialCylinder {
+                    axis_point: DVec3::ZERO,
+                    axis_dir: DVec3::Y,
+                    r_in,
+                    r_out,
+                },
+                absorption: red_absorbing(),
+            }],
+            softness_mm,
+        )
+    };
+    let sector = |angle_from: f64, angle_to: f64, softness_mm: f32| {
+        zoned(
+            clear(),
+            vec![Zone {
+                shape: ZoneShape::Sector {
+                    axis_point: DVec3::ZERO,
+                    axis_dir: DVec3::Y,
+                    angle_from,
+                    angle_to,
+                },
+                absorption: blue_absorbing(),
+            }],
+            softness_mm,
+        )
+    };
+    let prism = |n_sides: u32, r_in: f64, r_out: f64, softness_mm: f32| {
+        zoned(
+            clear(),
+            vec![Zone {
+                shape: ZoneShape::CoaxialPrism {
+                    axis_point: DVec3::ZERO,
+                    axis_dir: DVec3::Y,
+                    n_sides,
+                    r_in,
+                    r_out,
+                    phase: 0.2,
+                },
+                absorption: green_absorbing(),
+            }],
+            softness_mm,
+        )
+    };
+    let fixture = |label, zoning, trigonometry| KernelBranchFixture {
+        label,
+        zoning,
+        trigonometry,
+    };
+    vec![
+        fixture("soft slab", slab(1.0), false),
+        fixture("soft cylinder tube", tube(0.6, 1.6, 0.9), false),
+        fixture("soft sector", sector(0.3, 1.9, 0.7), true),
+        fixture("wide sector", sector(0.3, 4.4, 0.0), true),
+        fixture(
+            "full-turn sector",
+            sector(0.0, std::f64::consts::TAU, 0.0),
+            true,
+        ),
+        fixture("five-sided prism tube", prism(5, 0.6, 1.7, 0.0), true),
+        fixture("soft six-sided prism tube", prism(6, 0.6, 1.7, 0.8), true),
+        fixture("solid prism", prism(6, 0.0, 1.5, 0.0), true),
+        fixture("solid cylinder", tube(0.0, 1.3, 0.0), false),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_kernel_branch_fixture_is_valid_and_gpu_renderable() {
+        for fixture in kernel_branch_fixtures() {
+            let material = GemMaterial::diamond()
+                .with_zoning(fixture.zoning.clone())
+                .with_absorption_path_scale(ZONED_PATH_SCALE);
+            let zoning = material.zoning.as_ref().expect("zoned");
+            assert_eq!(zoning.validate(), Ok(()), "{}", fixture.label);
+            assert!(material.gpu_supported(), "{}", fixture.label);
+        }
+    }
 
     #[test]
     fn every_fixture_is_valid_and_gpu_renderable() {

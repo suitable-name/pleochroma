@@ -23,7 +23,7 @@ use crate::{
     gui::{
         editor::{
             edit_intent::{EditIntent, EditIntentQueue},
-            retarget::{CrownShift, RetargetPlan, RetargetProposal, build_plan},
+            retarget::{CrownShift, RetargetPlan, RetargetProposal, build_shift_plan},
             stale::{self, ResultKind},
             stall_guard::stall_guard,
             state::{EditorState, design_material_options},
@@ -91,7 +91,7 @@ fn resolve_plan(
         }
     };
     push_target_readout(ui, &selection, &target);
-    let plan = build_plan(design, &target, crown, &custom_materials);
+    let plan = build_shift_plan(design, &target, crown, &custom_materials);
     Some((plan, custom_materials))
 }
 
@@ -201,8 +201,7 @@ pub(in crate::gui::editor) fn setup_retarget_open_callback(
             st.design
                 .material
                 .refractive_index_override
-                .map(|v| format!("{v}"))
-                .unwrap_or_default()
+                .map_or_default(|v| format!("{v}"))
                 .into(),
         );
         ui.global::<RetargetModel>()

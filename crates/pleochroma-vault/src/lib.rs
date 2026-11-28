@@ -24,7 +24,7 @@
 pub mod db;
 /// Import/export of the user's own design files, independent of any online source.
 ///
-/// See [`local::import_asc`]/[`local::reconstruct_asc_schedule`].
+/// See [`local::import_asc`]/[`local::reconstruct_asc_schedule_checked`].
 pub mod local;
 /// Plain data models: `FacetingDiagramDetail`, `AngleSetting`, `AttachedFile`, search and
 /// range filters.

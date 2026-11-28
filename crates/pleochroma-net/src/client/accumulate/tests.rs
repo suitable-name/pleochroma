@@ -7,10 +7,41 @@ use crate::{
     radiance,
 };
 
-fn frame_event(request_id: u32, value: f32, pixel_count: usize) -> (StreamEvent, Vec<u8>) {
+/// A `FRAME` header for a raw payload of `width * height` pixels.
+pub(super) fn frame_header(
+    request_id: u32,
+    first_sample: u32,
+    samples: u32,
+    bytes: &[u8],
+    (width, height): (u32, u32),
+) -> FrameHeader {
+    let len = u32::try_from(bytes.len()).unwrap();
+    FrameHeader {
+        request_id,
+        first_sample,
+        samples,
+        payload_len: len,
+        encoding: crate::messages::PayloadEncoding::Raw,
+        raw_len: len,
+        width,
+        height,
+    }
+}
+
+/// The `(width, height)` of a frame of `pixel_count` pixels in these tests' accumulators,
+/// which are all two pixels wide.
+fn two_wide(pixel_count: usize) -> (u32, u32) {
+    (2, u32::try_from(pixel_count / 2).unwrap())
+}
+
+pub(super) fn frame_event(
+    request_id: u32,
+    value: f32,
+    pixel_count: usize,
+) -> (StreamEvent, Vec<u8>) {
     let buf = vec![Vec3::splat(value); pixel_count];
     let bytes = radiance::encode(&buf);
-    let header = FrameHeader::for_payload(request_id, 0, 1, &bytes);
+    let header = frame_header(request_id, 0, 1, &bytes, two_wide(pixel_count));
     (StreamEvent::Frame(header), bytes)
 }
 
@@ -261,7 +292,7 @@ fn begin_request_resets_samples_done() {
     assert_eq!(acc.samples_done(), 0);
 }
 
-fn ranged_frame_event(
+pub(super) fn ranged_frame_event(
     request_id: u32,
     first_sample: u32,
     samples: u32,
@@ -269,7 +300,13 @@ fn ranged_frame_event(
 ) -> (StreamEvent, Vec<u8>) {
     let buf = vec![Vec3::ONE; pixel_count];
     let bytes = radiance::encode(&buf);
-    let header = FrameHeader::for_payload(request_id, first_sample, samples, &bytes);
+    let header = frame_header(
+        request_id,
+        first_sample,
+        samples,
+        &bytes,
+        two_wide(pixel_count),
+    );
     (StreamEvent::Frame(header), bytes)
 }
 
@@ -402,7 +439,7 @@ fn invalid_radiance_pixels_are_skipped_but_the_samples_still_count() {
         Vec3::new(1.0, 1.0, -1.0),
     ];
     let bytes = radiance::encode(&pixels);
-    let header = FrameHeader::for_payload(7, 0, 2, &bytes);
+    let header = frame_header(7, 0, 2, &bytes, (2, 2));
     assert_eq!(
         acc.apply(&StreamEvent::Frame(header), Some(&bytes))
             .unwrap(),
@@ -438,6 +475,8 @@ fn a_malformed_frame_payload_is_a_hard_error_not_a_stale_drop() {
         payload_len: 3,
         encoding: crate::messages::PayloadEncoding::Raw,
         raw_len: 3,
+        width: 2,
+        height: 2,
     };
     let bad_bytes = vec![0u8; 3]; // not a multiple of BYTES_PER_PIXEL, and wrong length for 2x2
     let event = StreamEvent::Frame(header);
@@ -485,7 +524,7 @@ fn compressed_frames_sum_bit_identically_to_raw_frames() {
         for (i, delta) in deltas.iter().enumerate() {
             let packed = encoder.encode(radiance::as_bytes(delta));
             let first_sample = u32::try_from(i).expect("frame index fits in u32") * 10;
-            let header = FrameHeader::for_encoded(1, first_sample, 10, &packed);
+            let header = FrameHeader::for_encoded_sized(1, first_sample, 10, (w, h), &packed);
             let outcome = acc
                 .apply(&StreamEvent::Frame(header), Some(packed.bytes))
                 .unwrap();
@@ -517,7 +556,7 @@ fn a_compressed_frame_with_a_lying_raw_len_is_a_hard_error() {
     let delta = delta_buffer(16, 3);
     let mut encoder = radiance::PayloadEncoder::new(PayloadEncoding::ShuffleLz4);
     let packed = encoder.encode(radiance::as_bytes(&delta));
-    let mut header = FrameHeader::for_encoded(1, 0, 1, &packed);
+    let mut header = FrameHeader::for_encoded_sized(1, 0, 1, (4, 4), &packed);
     header.raw_len *= 2;
     let err = acc
         .apply(&StreamEvent::Frame(header), Some(packed.bytes))
@@ -637,7 +676,7 @@ fn a_raw_display_frame_of_the_wrong_length_is_rejected() {
     });
     assert!(matches!(
         acc.apply(&event, Some(&[0, 0, 0])),
-        Err(RadianceError::LengthMismatch { .. })
+        Err(RadianceError::PictureLengthMismatch { .. })
     ));
 }
 

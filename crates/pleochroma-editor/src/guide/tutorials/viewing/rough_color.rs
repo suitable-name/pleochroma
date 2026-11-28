@@ -98,7 +98,7 @@ fn wizard() -> Guide {
         )
         .actions([
             "A stone without zones has just the Base Zone. For a watermelon, a bicolor or an ametrine, add zones with the five shape buttons: Half Space, Slab, Cylinder, Prism and Sector, up to four besides the base. Select a zone to type its numbers, or drag its handles in the Rough Planner's 3D view.",
-            "Zones from Marks fits a zone to boundary points you click in at least two photos, and Suggest from the Photos lists up to six candidate zones that you can Accept one by one.",
+            "Zones from Marks fits a zone to boundary points you click in at least two photos. After a fit, Suggest from the Photos lists up to six candidate zones from what that fit could not explain, and you Accept them one by one.",
             "Press Start Fit. This is the long step, minutes for a frosted rough with all eight views. The progress line shows the stage and the time left, and Cancel stops it. The tracing is stored, so fitting again after a color-only change is fast.",
         ])
         .why("Refine Geometry moves the unlocked zone boundaries to where they fit the photos best; run Start Fit again afterwards.")
@@ -187,9 +187,9 @@ fn in_planner() -> Guide {
             "The material carries real millimeters, so the color scales with the stone and no slider is involved.",
         )
         .actions([
-            "Open the Stone tab of the Parameters dock and click New/Edit Material... in the Material Menu. Its Color Pattern section shows the zones as a strip of swatches, and Edit Pattern... opens them in the Color Pattern window.",
+            "Open the Stone tab of the side panel and click New/Edit Material... in the Material Menu. Its Color Pattern section shows the zones as a strip of swatches, and Edit Pattern... opens them in the Color Pattern window.",
             "Zone Geometry Relative to Stone Size keeps the zones as fractions of the stone width, so a stone cut twice as wide gets zones twice as wide. Off, the zones keep their millimeter sizes.",
-            "A design's Body Color and the Live Render Color control do not apply to a zoned material, because its color is its zones. Both are grayed out with a note.",
+            "A design's Body Color and the Color control of the Render tab do not apply to a zoned material, because its color is its zones. Both are grayed out with a note.",
             "Zones show in the Path-Traced views. A zoned stone with scattering renders on the processor.",
         ])
         .why("Every control is unlocked again.")
@@ -225,7 +225,7 @@ fn ametrine() -> Guide {
             "The Stone tab's Material list sets the material of the open design at once.",
         )
         .actions([
-            "Open the Stone tab of the Parameters dock (View > Stone Properties, or Ctrl+Alt+1).",
+            "Open the Stone tab of the side panel (View > Stone Properties, or Ctrl+Alt+1).",
             "Set Material to Ametrine. It applies at once.",
         ])
         .check("the Stone tab shows Ametrine.")
@@ -255,7 +255,7 @@ fn ametrine() -> Guide {
             "The color of Ametrine is its two zones, so a single color has nothing to change.",
         )
         .actions([
-            "A design's Body Color in the Stone tab and the Live Render Color control are grayed out with a note. The refractive-index override still applies.",
+            "A design's Body Color in the Stone tab and the Color control of the Render tab are grayed out with a note. The refractive-index override still applies.",
             "To change a zone, open New/Edit Material... in the Stone tab. The Color Pattern section shows both halves as swatches with the note Built-in pattern. Save the material under a new name to change it.",
             "Saving Ametrine under a new name makes a custom material that keeps both zones, and its pattern can then be edited in the Color Pattern window.",
         ])

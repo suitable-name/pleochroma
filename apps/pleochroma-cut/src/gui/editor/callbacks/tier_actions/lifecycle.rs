@@ -5,21 +5,23 @@ use std::{
     cell::RefCell,
     rc::Rc,
     sync::{Arc, Mutex, atomic::AtomicU64},
+    time::Duration,
 };
 
 use pleochroma_cut_core::History;
 use pleochroma_editor::{EditorSession, guide::solving_events::SOLVE_REQUESTED};
 use pleochroma_vault::db::sqlite::Database;
-use slint::ComponentHandle;
+use slint::{ComponentHandle, SharedString, Timer, TimerMode};
 
 use super::{misc::bump_form_reset_pulse, new_design::do_new_design_create, planned_stone};
 use crate::{
-    EditorModel, LibraryModel, MainWindow,
+    EditorModel, GuideModel, LibraryModel, MainWindow, ViewportModel,
     bridge::{library::source::LibrarySource, render_thread::RenderContext},
     gui::{
         editor::{
             callbacks::solve_actions::clear_analysis_results,
-            landing, loading,
+            landing::{self, Landing},
+            loading,
             material_lookup::{EditorMaterialLookup, nearest_built_in_material},
             native_io::{self, AfterSave, do_open_native},
             stall_guard::stall_guard,
@@ -30,6 +32,7 @@ use crate::{
             view::{SolidLastSolved, push_has_design, refresh_all_now},
         },
         library::remote::fetch_remote_design_source,
+        render::render_hold,
         show_toast,
         solid_preview::preview_state::SolidPreviewState,
         tutorial_events::raise,
@@ -108,6 +111,10 @@ struct LoadedDesignOutcome<'a> {
     /// has no `[meta].id` takes the UUID derived from this `url`, so reopening the entry finds its
     /// saved variants. A remote design gets a fresh UUID: its `.asc` file name is not stable.
     catalogue_url: Option<&'a str>,
+    /// Whether the load takes the cutter to the Design place ([`Landing::ShowEditView`], the
+    /// explicit Load Selected) or leaves the place and the open tab alone
+    /// ([`Landing::FromSelection`], a click on a library row).
+    landing: Landing,
 }
 
 /// The shared tail of [`setup_load_selected_callback`]'s local and remote branches:
@@ -141,6 +148,7 @@ fn apply_loaded_design(
         label: loaded_label,
         source_entry_id,
         catalogue_url,
+        landing: how_it_lands,
     } = outcome;
     let schedule_ri = loaded.design.meta.refractive_index;
     // The design carries the material the library shows for its entry, so the Stone tab
@@ -236,7 +244,9 @@ fn apply_loaded_design(
             // "info" toast does.
             "warning",
         );
-    } else {
+    } else if pattern_problem || how_it_lands != Landing::FromSelection {
+        // A click on a library row opens the design without a toast of its own: the design
+        // on the screen is the answer, and stepping through rows would stack one per row.
         show_toast(
             ui,
             &format!("Loaded '{loaded_label}' into the editor.{pattern_note}"),
@@ -266,16 +276,18 @@ fn apply_loaded_design(
         ui.global::<EditorModel>()
             .set_material_suggestion_text("".into());
     }
-    // The design that landed is worked on in the Edit view, so the cutter is taken there from
-    // whichever page the load was started on, also when the load took a while and the page
-    // changed meanwhile. A design a guide launched leaves the page to the guide. The view
-    // changes after the refresh above, which may wait one turn of the event loop (see
-    // `landing`). Noted before a planned stone is applied below, which is an edit of its own.
+    // The design that landed through Load Selected is worked on in the Design place, so the
+    // cutter is taken there from whichever page the load was started on, also when the load took
+    // a while and the page changed meanwhile. A design opened by a click on a library row changes
+    // neither the place nor the open tab, and a design a guide launched leaves the page to the
+    // guide. The place changes after the refresh above, which may wait one turn of the event loop
+    // (see `landing`). Noted before a planned stone is applied below, which is an edit of its
+    // own.
     let generation = state.borrow().current_generation();
     landing::design_landed(
         ui,
         generation,
-        landing::Landing::ShowEditView,
+        how_it_lands,
         landing::Refresh::MayBeDeferred,
     );
     // A stone the Rough Planner asked to open (`planned_stone`) is applied as one undoable edit
@@ -328,6 +340,14 @@ pub(in crate::gui::editor) fn setup_load_selected_callback(
         db,
         source,
     );
+    install_open_selection(
+        &state,
+        render_ctx,
+        preview_state,
+        solid_last_solved,
+        db,
+        source,
+    );
     let render_ctx = Arc::clone(render_ctx);
     let preview_state = Arc::clone(preview_state);
     let solid_last_solved = Arc::clone(solid_last_solved);
@@ -341,6 +361,8 @@ pub(in crate::gui::editor) fn setup_load_selected_callback(
             };
             // A load the person starts outlives no stone the planner left behind.
             planned_stone::load_selected_invoked();
+            // The selection made just before this load is not judged afterwards.
+            stop_pending_selection();
             let entry_id = ui.global::<LibraryModel>().get_selected_entry_id();
             if entry_id < 0 {
                 show_toast(&ui, "No diagram selected to load.", "error");
@@ -359,14 +381,346 @@ pub(in crate::gui::editor) fn setup_load_selected_callback(
             do_load_selected(
                 &ui,
                 &state,
-                &render_ctx,
-                &preview_state,
-                &solid_last_solved,
+                &RenderPreviewHandles {
+                    render_ctx: &render_ctx,
+                    preview_state: &preview_state,
+                    solid_last_solved: &solid_last_solved,
+                },
                 &db,
                 &source,
+                Landing::ShowEditView,
             );
         });
     });
+}
+
+/// `ViewportModel.view_only_reason` while the open design has unsaved changes.
+const REASON_UNSAVED_CHANGES: i32 = 1;
+/// `ViewportModel.view_only_reason` while a Deep Solve, Optimize or Angle Sweep runs.
+const REASON_ACTION_RUNNING: i32 = 2;
+/// `ViewportModel.view_only_reason` for a design the loader could not open.
+const REASON_CANNOT_OPEN: i32 = 3;
+
+/// How often [`try_open_selection`] looks again while a plain Solve runs.
+///
+/// A Solve ends by itself within moments, so a click made right after another design opened waits
+/// for it instead of being held back.
+const SOLVE_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+/// How many times [`try_open_selection`] looks again while a plain Solve runs.
+const SOLVE_RETRY_LIMIT: u32 = 20;
+
+/// What a click on a library row does, from the state of the editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClickOutcome {
+    /// Open the design for editing.
+    Open,
+    /// The selected row is the one the open design came from: nothing to load, and the picture
+    /// goes back to the design when the row had taken it.
+    AlreadyOpen,
+    /// A Solve is running: look again shortly.
+    WaitForSolve,
+    /// Show the row view-only, for this `ViewportModel.view_only_reason`.
+    HoldBack(i32),
+    /// A guide step locks file actions: the guide decides.
+    LeaveToGuide,
+}
+
+/// What the editor is busy with, as far as a click on a library row cares.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Running {
+    /// Nothing runs.
+    #[default]
+    Nothing,
+    /// A plain Solve runs.
+    Solve,
+    /// A Deep Solve, Optimize or Angle Sweep runs (also while a Solve runs).
+    Action,
+}
+
+/// What the editor looks like to a click: the inputs of [`click_outcome`].
+#[derive(Clone, Copy, Debug, Default)]
+struct EditorSituation {
+    /// The open design has unsaved changes.
+    dirty: bool,
+    /// What runs in the editor.
+    running: Running,
+    /// A guide step locks file actions.
+    file_ops_locked: bool,
+    /// The selected row is the local library row the editor's design was loaded from, whether or
+    /// not that design has unsaved changes and whichever design is on the picture.
+    selection_is_open_design: bool,
+}
+
+/// The decision of a click, in the order of its conditions: the row the editor's design came from
+/// (always [`ClickOutcome::AlreadyOpen`], whatever else holds), unsaved changes, a running action,
+/// a guide lock, a running Solve. Any other row opens.
+///
+/// The row the open design was loaded from never covers that design, so it is decided first: the
+/// design is open already, and a load, a hold-back or a wait would only put the row over it.
+const fn click_outcome(situation: EditorSituation) -> ClickOutcome {
+    if situation.selection_is_open_design {
+        ClickOutcome::AlreadyOpen
+    } else if situation.dirty {
+        ClickOutcome::HoldBack(REASON_UNSAVED_CHANGES)
+    } else if matches!(situation.running, Running::Action) {
+        ClickOutcome::HoldBack(REASON_ACTION_RUNNING)
+    } else if situation.file_ops_locked {
+        ClickOutcome::LeaveToGuide
+    } else if matches!(situation.running, Running::Solve) {
+        ClickOutcome::WaitForSolve
+    } else {
+        ClickOutcome::Open
+    }
+}
+
+/// Opens the selected library row for editing, when nothing can be lost by it.
+type OpenSelection = Rc<dyn Fn(&MainWindow)>;
+/// Whether the editor's design was loaded from the local library row with this id.
+type HoldsRow = Rc<dyn Fn(i64) -> bool>;
+
+thread_local! {
+    /// Opens the selected row for editing, over weak handles to the editor (set by
+    /// [`install_open_selection`]); `None` before that.
+    static OPEN_SELECTION: RefCell<Option<OpenSelection>> = const { RefCell::new(None) };
+    /// Whether the editor's design was loaded from a local library row, over weak handles to the
+    /// editor (set by [`install_open_selection`]); `None` before that.
+    static HOLDS_ROW: RefCell<Option<HoldsRow>> = const { RefCell::new(None) };
+    /// The look-again timer of a click that met a running Solve.
+    static SOLVE_RETRY: Timer = Timer::default();
+    /// How many looks a click has made while a Solve ran.
+    static SOLVE_RETRIES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Registers what [`open_selection_if_safe`] needs.
+///
+/// The handles of [`setup_load_selected_callback`] are held weakly, so the thread-local does not
+/// keep a closed window's database open. A listener ends the "unsaved changes" hold once a Save
+/// lands.
+fn install_open_selection(
+    state: &Rc<RefCell<EditorState>>,
+    render_ctx: &Arc<Mutex<RenderContext>>,
+    preview_state: &Arc<SolidPreviewState>,
+    solid_last_solved: &SolidLastSolved,
+    db: &Arc<Mutex<Database>>,
+    source: &Arc<Mutex<LibrarySource>>,
+) {
+    let state_weak = Rc::downgrade(state);
+    let render_ctx_weak = Arc::downgrade(render_ctx);
+    let preview_state_weak = Arc::downgrade(preview_state);
+    let solid_last_solved_weak = Arc::downgrade(solid_last_solved);
+    let db_weak = Arc::downgrade(db);
+    let source_weak = Arc::downgrade(source);
+    let holds_state = Rc::downgrade(state);
+    let holds_source = Arc::downgrade(source);
+    let holds: HoldsRow = Rc::new(move |entry_id: i64| {
+        let (Some(state), Some(source)) = (holds_state.upgrade(), holds_source.upgrade()) else {
+            return false;
+        };
+        let local = source
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .worker()
+            .is_none();
+        // A borrow that fails means the editor is in the middle of replacing its design: the
+        // row's planes then claim the picture as they always did.
+        let Ok(st) = state.try_borrow() else {
+            return false;
+        };
+        local && own_row(st.source_entry_id, entry_id)
+    });
+    HOLDS_ROW.with(|cell| *cell.borrow_mut() = Some(holds));
+    let open: OpenSelection = Rc::new(move |ui: &MainWindow| {
+        let (
+            Some(state),
+            Some(render_ctx),
+            Some(preview_state),
+            Some(solid_last_solved),
+            Some(db),
+            Some(source),
+        ) = (
+            state_weak.upgrade(),
+            render_ctx_weak.upgrade(),
+            preview_state_weak.upgrade(),
+            solid_last_solved_weak.upgrade(),
+            db_weak.upgrade(),
+            source_weak.upgrade(),
+        )
+        else {
+            return;
+        };
+        let situation = situation_of(ui, &state, &source);
+        match click_outcome(situation) {
+            ClickOutcome::Open => {
+                clear_view_only(ui);
+                do_load_selected(
+                    ui,
+                    &state,
+                    &RenderPreviewHandles {
+                        render_ctx: &render_ctx,
+                        preview_state: &preview_state,
+                        solid_last_solved: &solid_last_solved,
+                    },
+                    &db,
+                    &source,
+                    Landing::FromSelection,
+                );
+            }
+            ClickOutcome::AlreadyOpen => {
+                clear_view_only(ui);
+                // The row may have taken the picture (another row was on it, or this row's planes
+                // landed first): "Back to <name>" hands it back, and loads nothing.
+                if !ui.global::<ViewportModel>().get_shows_editor_design() {
+                    ui.invoke_edit_view_entered();
+                }
+            }
+            ClickOutcome::HoldBack(reason) => set_view_only(ui, reason, ""),
+            ClickOutcome::WaitForSolve => wait_for_solve(ui),
+            ClickOutcome::LeaveToGuide => {}
+        }
+    });
+    OPEN_SELECTION.with(|cell| *cell.borrow_mut() = Some(open));
+    // A saved design has nothing left that a click could lose: the line about unsaved changes
+    // goes, and the next click opens the row.
+    native_io::on_save_completed(|ui, _state| {
+        let viewport = ui.global::<ViewportModel>();
+        if viewport.get_view_only_reason() == REASON_UNSAVED_CHANGES {
+            clear_view_only(ui);
+        }
+    });
+}
+
+/// The editor as a click on the selected library row finds it.
+fn situation_of(
+    ui: &MainWindow,
+    state: &Rc<RefCell<EditorState>>,
+    source: &Arc<Mutex<LibrarySource>>,
+) -> EditorSituation {
+    let editor = ui.global::<EditorModel>();
+    let selected = i64::from(ui.global::<LibraryModel>().get_selected_entry_id());
+    let local = source
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .worker()
+        .is_none();
+    let st = state.borrow();
+    let running = if editor.get_deep_solve_running()
+        || editor.get_optimize_running()
+        || render_hold::is_held()
+    {
+        Running::Action
+    } else if editor.get_solve_running() {
+        Running::Solve
+    } else {
+        Running::Nothing
+    };
+    EditorSituation {
+        dirty: st.is_dirty(),
+        running,
+        file_ops_locked: !ui.global::<GuideModel>().invoke_allows_file_ops(),
+        selection_is_open_design: local && own_row(st.source_entry_id, selected),
+    }
+}
+
+/// Whether the design loaded from catalogue row `source_entry_id` (`None` for a design that came
+/// from no local row) is the design of row `selected`. The row a design came from is its own row,
+/// with or without unsaved changes.
+const fn own_row(source_entry_id: Option<i64>, selected: i64) -> bool {
+    matches!(source_entry_id, Some(source) if source == selected)
+}
+
+/// Shows the library row view-only for `reason`, with the loader's `text` for reason 3.
+fn set_view_only(ui: &MainWindow, reason: i32, text: &str) {
+    let viewport = ui.global::<ViewportModel>();
+    viewport.set_view_only_reason(reason);
+    viewport.set_view_only_text(SharedString::from(text));
+}
+
+/// Ends the reasons a click set (1 to 3). A render job's view (4) keeps its own.
+fn clear_view_only(ui: &MainWindow) {
+    let viewport = ui.global::<ViewportModel>();
+    if (REASON_UNSAVED_CHANGES..=REASON_CANNOT_OPEN).contains(&viewport.get_view_only_reason()) {
+        set_view_only(ui, 0, "");
+    }
+}
+
+/// Looks again shortly for a click that met a running Solve.
+///
+/// The row is held back as "an action is running" only when the Solve outlasts the retries.
+fn wait_for_solve(ui: &MainWindow) {
+    let tries = SOLVE_RETRIES.with(|cell| {
+        let tries = cell.get() + 1;
+        cell.set(tries);
+        tries
+    });
+    if tries > SOLVE_RETRY_LIMIT {
+        set_view_only(ui, REASON_ACTION_RUNNING, "");
+        return;
+    }
+    let ui_weak = ui.as_weak();
+    SOLVE_RETRY.with(|timer| {
+        timer.start(TimerMode::SingleShot, SOLVE_RETRY_INTERVAL, move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                try_open_selection(&ui);
+            }
+        });
+    });
+}
+
+/// Asks the registered opener whether to open the selected row, and opens it when so.
+fn try_open_selection(ui: &MainWindow) {
+    if ui.global::<LibraryModel>().get_selected_entry_id() < 0 {
+        return;
+    }
+    let open = OPEN_SELECTION.with(|cell| cell.borrow().clone());
+    if let Some(open) = open {
+        open(ui);
+    }
+}
+
+/// Opens the selected library design for editing, when nothing can be lost by it.
+///
+/// The library calls it once a selection has rested (see `gui::library::diagram_list`). The
+/// checks run in this order. First, the row the open design was loaded from (a local row): the
+/// design is open already, so nothing loads and nothing is held back, with or without unsaved
+/// changes, a running action, a guide lock or a Solve. The line that held a row back goes, and the
+/// picture goes back to the design when a library row had taken it ("Back to <name>"). For any
+/// other row, each check that holds it back sets `ViewportModel.view_only_reason` so the side panel
+/// can say why: the open design has unsaved changes (1), a Deep Solve, Optimize or Angle Sweep
+/// runs (2), a guide step locks file actions (no reason: the guide decides), a plain Solve runs
+/// (the click waits for it). Otherwise the load starts as Load Selected does, with
+/// [`Landing::FromSelection`], so neither the place nor the open tab changes. It never asks the
+/// Save / Discard / Cancel question: a design with unsaved changes is held back instead.
+pub(in crate::gui) fn open_selection_if_safe(ui: &MainWindow) {
+    stop_solve_retry();
+    try_open_selection(ui);
+}
+
+/// Ends the look-again wait of a click that met a running Solve.
+fn stop_solve_retry() {
+    SOLVE_RETRY.with(Timer::stop);
+    SOLVE_RETRIES.with(|cell| cell.set(0));
+}
+
+/// An explicit load (Load Selected, or any load that lands with [`Landing::ShowEditView`]) is the
+/// person's own answer about which design to open: a selection that has not rested yet and a click
+/// that waits for a Solve are not judged afterwards. Judged late, the selection made just before
+/// the load (the Rough Planner's "Open in Editor" selects the row and loads it) would be held back
+/// against the unsaved changes the load itself brings.
+fn stop_pending_selection() {
+    crate::gui::library::diagram_list::cancel_open_for_editing();
+    stop_solve_retry();
+}
+
+/// Whether the editor's design was loaded from local library row `entry_id`, with or without
+/// unsaved changes.
+///
+/// The library asks before a row's planes claim the picture. A click opens the row for editing,
+/// and the row's own planes can land after the opened design has: they must not put the
+/// view-only row back over the design that came from it. The row a design came from never covers
+/// that design, also after the design gained edits.
+pub(in crate::gui) fn editor_holds_row(entry_id: i64) -> bool {
+    let holds = HOLDS_ROW.with(|cell| cell.borrow().clone());
+    holds.is_some_and(|holds| holds(entry_id))
 }
 
 /// Whether replacing the design now would throw away edits made since `captured`, the
@@ -398,23 +752,74 @@ fn ask_again_before_load(ui: &MainWindow, state: &Rc<RefCell<EditorState>>) {
     model.set_unsaved_dialog_open(true);
 }
 
+/// Whether a finished download or read may replace the editor's design now.
+///
+/// `entry_id` is the row the load was started for, `requested_generation` the editor's
+/// generation at that moment. A load by click ([`Landing::FromSelection`]) applies only while that row is still selected,
+/// and never replaces edits: a design that became dirty while the load ran keeps the editor, and
+/// the row is shown view-only for unsaved changes. Load Selected asks the Save / Discard / Cancel
+/// question again instead ([`ask_again_before_load`]).
+fn ready_to_apply(
+    ui: &MainWindow,
+    state: &Rc<RefCell<EditorState>>,
+    requested_generation: u64,
+    entry_id: i32,
+    landing: Landing,
+) -> bool {
+    let edited = edited_since(state, requested_generation);
+    if landing == Landing::FromSelection {
+        if ui.global::<LibraryModel>().get_selected_entry_id() != entry_id {
+            return false;
+        }
+        if edited {
+            set_view_only(ui, REASON_UNSAVED_CHANGES, "");
+            return false;
+        }
+        return true;
+    }
+    if edited {
+        ask_again_before_load(ui, state);
+        return false;
+    }
+    true
+}
+
+/// Reports that the design of row `entry_id` could not be opened.
+///
+/// `sentence` is the loader's. Load Selected says it in a toast. A click shows it on the picture's line (reason 3), only
+/// while that row is still the selected one, so a late failure never labels another design.
+fn report_load_failure(ui: &MainWindow, sentence: &str, entry_id: i32, landing: Landing) {
+    if landing != Landing::FromSelection {
+        show_toast(ui, sentence, "error");
+        return;
+    }
+    if ui.global::<LibraryModel>().get_selected_entry_id() == entry_id {
+        set_view_only(ui, REASON_CANNOT_OPEN, sentence);
+    }
+}
+
 /// The actual "Load Selected" work. The dirty check runs before this is called (see
 /// [`setup_load_selected_callback`]). `entry_id` is read from
 /// [`LibraryModel::get_selected_entry_id`] rather than passed in: the guard dialog blocks other
-/// interaction while it is open, so the selection cannot have changed.
+/// interaction while it is open, so the selection cannot have changed. `landing` says whether
+/// the design takes the cutter to the Design place ([`Landing::ShowEditView`]) or is opened by a
+/// click and changes nothing on screen ([`Landing::FromSelection`]).
 fn do_load_selected(
     ui: &MainWindow,
     state: &Rc<RefCell<EditorState>>,
-    render_ctx: &Arc<Mutex<RenderContext>>,
-    preview_state: &Arc<SolidPreviewState>,
-    solid_last_solved: &SolidLastSolved,
+    handles: &RenderPreviewHandles<'_>,
     db: &Arc<Mutex<Database>>,
     source: &Arc<Mutex<LibrarySource>>,
+    landing: Landing,
 ) {
     let entry_id = ui.global::<LibraryModel>().get_selected_entry_id();
     if entry_id < 0 {
         show_toast(ui, "No diagram selected to load.", "error");
         return;
+    }
+    if landing != Landing::FromSelection {
+        // Also the load a Save or Discard answer resumes: the selection is settled now.
+        stop_pending_selection();
     }
 
     let current_source = source
@@ -425,9 +830,9 @@ fn do_load_selected(
         // Remote: fetch this entry's `.asc` text off the UI thread. The completion closure must
         // be `Send + 'static`, so it captures only `Arc` handles and reads the state through
         // `REMOTE_LOAD_TARGET`.
-        let render_ctx = Arc::clone(render_ctx);
-        let preview_state = Arc::clone(preview_state);
-        let solid_last_solved = Arc::clone(solid_last_solved);
+        let render_ctx = Arc::clone(handles.render_ctx);
+        let preview_state = Arc::clone(handles.preview_state);
+        let solid_last_solved = Arc::clone(handles.solid_last_solved);
         // The download is asynchronous and the editor stays interactive meanwhile:
         // the generation as of the dirty check (or the Save/Discard answer) is
         // compared again when the design arrives, before anything is replaced.
@@ -450,8 +855,13 @@ fn do_load_selected(
                         Ok(loaded) => REMOTE_LOAD_TARGET.with(|cell| {
                             let target = cell.borrow().clone();
                             if let Some(state) = target {
-                                if edited_since(&state, requested_generation) {
-                                    ask_again_before_load(ui, &state);
+                                if !ready_to_apply(
+                                    ui,
+                                    &state,
+                                    requested_generation,
+                                    entry_id,
+                                    landing,
+                                ) {
                                     return;
                                 }
                                 apply_loaded_design(
@@ -473,37 +883,29 @@ fn do_load_selected(
                                         // stored here.
                                         source_entry_id: None,
                                         catalogue_url: None,
+                                        landing,
                                     },
                                 );
                             }
                         }),
-                        Err(e) => show_toast(
+                        Err(e) => report_load_failure(
                             ui,
                             &format!(
                                 "'{}' failed to parse as a .asc cutting instructions: {e}",
                                 remote.file_name
                             ),
-                            "error",
+                            entry_id,
+                            landing,
                         ),
                     }
                 }
-                Err(e) => show_toast(ui, &e, "error"),
+                Err(e) => report_load_failure(ui, &e, entry_id, landing),
             },
         );
         return;
     }
 
-    load_local_entry(
-        ui,
-        state,
-        &RenderPreviewHandles {
-            render_ctx,
-            preview_state,
-            solid_last_solved,
-        },
-        db,
-        entry_id,
-    );
+    load_local_entry(ui, state, handles, db, entry_id, landing);
 }
 
 /// [`do_load_selected`]'s local branch. The full record (every angle row and file BLOB) and
@@ -516,6 +918,7 @@ fn load_local_entry(
     handles: &RenderPreviewHandles<'_>,
     db: &Arc<Mutex<Database>>,
     entry_id: i32,
+    landing: Landing,
 ) {
     let render_ctx = Arc::clone(handles.render_ctx);
     let preview_state = Arc::clone(handles.preview_state);
@@ -528,14 +931,17 @@ fn load_local_entry(
         .spawn(move || {
             // The entry's persisted material rides along with the record: the library shows
             // it, so the design opens carrying it (`apply_library_material`).
-            let (read, preview_material) =
-                Database::with_read_connection(&crate::gui::db_path(), &db, |database| {
+            let (read, preview_material) = Database::with_read_connection_for(
+                crate::gui::db_path().as_deref(),
+                &db,
+                |database| {
                     let id = i64::from(entry_id);
                     (
                         database.get_diagram_full(id),
                         database.get_preview_material(id).ok().flatten(),
                     )
-                });
+                },
+            );
             let parsed = match read {
                 Ok(Some(full)) => loading::design_from_full_record(&full).map(|loaded| {
                     let printed = loading::external_proportions_from_full_record(&full);
@@ -549,7 +955,7 @@ fn load_local_entry(
                     Err(e) => {
                         // No design lands, so a stone the planner asked for has nowhere to go.
                         planned_stone::clear();
-                        return show_toast(&ui, &e, "error");
+                        return report_load_failure(&ui, &e, entry_id, landing);
                     }
                 };
                 REMOTE_LOAD_TARGET.with(|cell| {
@@ -557,8 +963,7 @@ fn load_local_entry(
                     let Some(state) = target else {
                         return;
                     };
-                    if edited_since(&state, requested_generation) {
-                        ask_again_before_load(&ui, &state);
+                    if !ready_to_apply(&ui, &state, requested_generation, entry_id, landing) {
                         return;
                     }
                     apply_loaded_design(
@@ -574,6 +979,7 @@ fn load_local_entry(
                             label: &full.title,
                             source_entry_id: Some(full.entry_id),
                             catalogue_url: Some(&full.url),
+                            landing,
                         },
                     );
                 });
@@ -627,15 +1033,7 @@ fn run_pending_unsaved_action(
             );
         }
         Some(PendingUnsavedAction::LoadSelected) => {
-            do_load_selected(
-                ui,
-                state,
-                render_ctx,
-                preview_state,
-                solid_last_solved,
-                db,
-                source,
-            );
+            do_load_selected(ui, state, handles, db, source, Landing::ShowEditView);
         }
         Some(PendingUnsavedAction::OpenNative) => {
             do_open_native(ui, state, render_ctx, preview_state, solid_last_solved);
@@ -751,7 +1149,118 @@ fn setup_unsaved_guard_dispatch(
 
 #[cfg(test)]
 mod tests {
-    use super::discards_edits_since;
+    use super::{
+        ClickOutcome, EditorSituation, Running, click_outcome, discards_edits_since, own_row,
+    };
+
+    #[test]
+    fn a_click_on_a_clean_editor_opens_the_design() {
+        assert_eq!(
+            click_outcome(EditorSituation::default()),
+            ClickOutcome::Open
+        );
+    }
+
+    #[test]
+    fn unsaved_changes_hold_a_click_on_another_row_back_before_anything_else() {
+        let situation = EditorSituation {
+            dirty: true,
+            running: Running::Action,
+            file_ops_locked: true,
+            selection_is_open_design: false,
+        };
+        assert_eq!(click_outcome(situation), ClickOutcome::HoldBack(1));
+    }
+
+    #[test]
+    fn the_row_the_design_came_from_is_open_already_with_unsaved_changes() {
+        let situation = EditorSituation {
+            dirty: true,
+            selection_is_open_design: true,
+            ..EditorSituation::default()
+        };
+        assert_eq!(click_outcome(situation), ClickOutcome::AlreadyOpen);
+    }
+
+    #[test]
+    fn the_row_the_design_came_from_is_open_already_whatever_else_holds() {
+        let situation = EditorSituation {
+            dirty: true,
+            running: Running::Action,
+            file_ops_locked: true,
+            selection_is_open_design: true,
+        };
+        assert_eq!(click_outcome(situation), ClickOutcome::AlreadyOpen);
+    }
+
+    #[test]
+    fn a_guide_lock_leaves_the_own_row_open_already() {
+        let situation = EditorSituation {
+            file_ops_locked: true,
+            selection_is_open_design: true,
+            ..EditorSituation::default()
+        };
+        assert_eq!(click_outcome(situation), ClickOutcome::AlreadyOpen);
+    }
+
+    #[test]
+    fn a_running_solve_does_not_make_the_own_row_wait() {
+        let situation = EditorSituation {
+            running: Running::Solve,
+            selection_is_open_design: true,
+            ..EditorSituation::default()
+        };
+        assert_eq!(click_outcome(situation), ClickOutcome::AlreadyOpen);
+    }
+
+    #[test]
+    fn a_design_is_its_own_row_only_by_its_source_entry() {
+        assert!(own_row(Some(7), 7));
+        assert!(!own_row(Some(7), 8), "another row of the library");
+        assert!(
+            !own_row(None, 7),
+            "a design from a file, a remote row or New"
+        );
+        assert!(!own_row(None, -1), "no row selected");
+    }
+
+    #[test]
+    fn a_running_action_holds_a_click_back_as_reason_two() {
+        let situation = EditorSituation {
+            running: Running::Action,
+            file_ops_locked: true,
+            ..EditorSituation::default()
+        };
+        assert_eq!(click_outcome(situation), ClickOutcome::HoldBack(2));
+    }
+
+    #[test]
+    fn a_guide_lock_leaves_the_click_to_the_guide() {
+        let situation = EditorSituation {
+            file_ops_locked: true,
+            running: Running::Solve,
+            ..EditorSituation::default()
+        };
+        assert_eq!(click_outcome(situation), ClickOutcome::LeaveToGuide);
+    }
+
+    #[test]
+    fn a_plain_solve_makes_a_click_wait_instead_of_holding_it_back() {
+        let situation = EditorSituation {
+            running: Running::Solve,
+            ..EditorSituation::default()
+        };
+        assert_eq!(click_outcome(situation), ClickOutcome::WaitForSolve);
+    }
+
+    #[test]
+    fn the_design_that_is_open_and_unchanged_is_not_loaded_again() {
+        let situation = EditorSituation {
+            selection_is_open_design: true,
+            ..EditorSituation::default()
+        };
+        assert_eq!(click_outcome(situation), ClickOutcome::AlreadyOpen);
+    }
 
     #[test]
     fn edits_since_the_decision_are_not_discarded_silently() {

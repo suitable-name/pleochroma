@@ -58,18 +58,21 @@ mod tests_rig;
 pub use align::{
     AlignError, AlignOptions, AlignResult, OutlineView, ViewMisfit, align_mesh_to_rig,
 };
+#[cfg(test)]
+use calibrate::check_diagonal;
 pub use calibrate::{
     Calibrated, CalibrationError, CalibrationOptions, CalibrationResult, CubeSpec, DiagonalCheck,
-    DiagonalLine, EdgeDeviation, EdgeLine, ViewObservations, calibrate_edges, calibrate_rig,
-    check_diagonal,
+    DiagonalLine, EdgeDeviation, EdgeLine, ViewObservations, calibrate_rig,
 };
 pub use refract::{critical_angle_deg, reflect, refract};
 pub use reproject::{Ghost, MAX_GHOST_BOUNCES, Reprojection, predict_ghosts, reproject};
-pub use result::{DEFAULT_MARGIN_MM, InclusionShell, add_located_point, suggested_margin_mm};
+pub use result::{DEFAULT_MARGIN_MM, InclusionShell, suggested_margin_mm};
 pub use rig::{CameraBasis, Projection, RigError, RigProfile, Rigid, ViewPose};
 pub use shapes::{box_mesh, box_points, sphere_shell};
 pub use trace::{Leg, Path, Scene, TraceError, trace_pixel, trace_ray};
+#[cfg(test)]
+use triangulate::closest_point_to_lines;
 pub use triangulate::{
     InsideState, Line, LocateError, LocateOptions, Located, LocatedPolyline, Mark, ViewPolyline,
-    ViewReport, ViewStatus, closest_point_to_lines, locate_point, locate_polyline,
+    ViewReport, ViewStatus, locate_point, locate_polyline,
 };

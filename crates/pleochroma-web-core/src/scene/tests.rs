@@ -322,7 +322,7 @@ fn a_custom_material_wins_over_the_catalogue_like_the_desktop() {
         biaxial_delta_beta_alpha: None,
         absorption_ray_bands: None,
     };
-    let desktop_custom = vec![spec.to_gem_material()];
+    let desktop_custom = vec![spec.try_to_gem_material().expect("a usable snapshot")];
     let web_custom = desktop_custom.clone();
     check_parity(
         &DesktopSettings {
@@ -353,14 +353,15 @@ fn a_custom_material_spec_keeps_its_snapshots_body_color() {
         .with_absorption_rgb(Some([0.25, 0.5, 1.5]));
     let spec = CustomMaterialSpec::from_snapshot("Garnet 1.74", &snapshot);
     assert_eq!(spec.absorption_rgb, Some([0.25, 0.5, 1.5]));
-    let colored = spec.to_gem_material();
+    let colored = spec.try_to_gem_material().expect("a usable snapshot");
     let expected = GemMaterial::new_custom("Garnet 1.74", 1.74, 0.024, 0.0, [0.25, 0.5, 1.5]);
     assert_eq!(colored.absorption, expected.absorption);
     let clear = CustomMaterialSpec {
         absorption_rgb: None,
         ..spec
     }
-    .to_gem_material();
+    .try_to_gem_material()
+    .expect("a usable snapshot");
     assert_ne!(colored.absorption, clear.absorption);
 }
 
@@ -383,7 +384,7 @@ fn a_custom_material_spec_keeps_a_biaxial_snapshots_crystal_optics() {
     assert_eq!(back.biaxial_delta_beta_alpha, Some(0.004));
 
     // ... and the material built through the spec has the biaxial optics.
-    let material = spec.to_gem_material();
+    let material = spec.try_to_gem_material().expect("a usable snapshot");
     assert_eq!(material.crystal_system, CrystalSystem::Orthorhombic);
     assert_eq!(
         material.optical_character,
@@ -402,7 +403,8 @@ fn a_custom_material_spec_keeps_a_biaxial_snapshots_crystal_optics() {
         biaxial_delta_beta_alpha: None,
         ..spec
     }
-    .to_gem_material();
+    .try_to_gem_material()
+    .expect("a usable snapshot");
     assert_eq!(
         inferred.optical_character,
         OpticalCharacter::UniaxialPositive
@@ -428,11 +430,13 @@ fn a_custom_material_spec_keeps_a_per_ray_color_and_stays_pleochroic() {
     assert_eq!(rows.beta, None);
 
     // The material built through the spec colors each direction, like the desktop's.
-    let material = spec.to_gem_material();
+    let material = spec.try_to_gem_material().expect("a usable snapshot");
     assert!(material.absorption.is_pleochroic);
     assert_eq!(
         material.absorption,
-        gem_material_from_custom_snapshot("Pleo", &snapshot).absorption
+        try_gem_material_from_custom_snapshot("Pleo", &snapshot)
+            .expect("a usable snapshot")
+            .absorption
     );
 
     // The rows come back out of the spec's own snapshot, and over the wire.
@@ -446,7 +450,13 @@ fn a_custom_material_spec_keeps_a_per_ray_color_and_stays_pleochroic() {
         absorption_ray_bands: None,
         ..spec
     };
-    assert!(!plain.to_gem_material().absorption.is_pleochroic);
+    assert!(
+        !plain
+            .try_to_gem_material()
+            .expect("a usable snapshot")
+            .absorption
+            .is_pleochroic
+    );
     let mut expected = postcard::to_allocvec(&plain).expect("encodes");
     assert_eq!(expected.pop(), Some(0), "the last byte is the None tag");
     let shorter = postcard::to_allocvec(&(
@@ -754,12 +764,13 @@ fn a_custom_materials_bands_colour_the_restored_material() {
         biaxial_delta_beta_alpha: None,
         absorption_ray_bands: None,
     };
-    let banded = spec.to_gem_material();
+    let banded = spec.try_to_gem_material().expect("a usable snapshot");
     let triple_only = CustomMaterialSpec {
         absorption_bands: Vec::new(),
         ..spec
     }
-    .to_gem_material();
+    .try_to_gem_material()
+    .expect("a usable snapshot");
     assert_ne!(banded.absorption, triple_only.absorption);
 }
 

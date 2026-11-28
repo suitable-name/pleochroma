@@ -6,7 +6,7 @@
 //! pipeline itself only ever deals with resolved tier indices.
 
 use super::{
-    MeetConstraint, MeetTierInput,
+    MeetTierInput,
     anchors::explicit_table_or_culet,
     blocks::{Block, classify_blocks},
 };
@@ -108,7 +108,9 @@ const IGNORABLE_MEET_WORDS: &[&str] = &[
 /// 2. **Girdle references**: the girdle tier routinely carries no name at all,
 ///    while the text calls it `"girdle"`/`"Girdle"`, bare `"g"`/`"G"`, or
 ///    `"G1"`/`"g2"`. Falls back to the design's girdle tier -- unless a tier
-///    really bears that name (rule 1 catches those first).
+///    really bears that name (rule 1 catches those first), or the token is a bare
+///    letter that the design's `C`-numbered crown tiers reach (`"G"` with a `C7`,
+///    see rule 8).
 /// 3. **Culet / table references**: resolved to the design's explicit flat culet
 ///    or table tier when it has one. A `"culet"` reference on a pointed pavilion
 ///    names the pavilion's closing *point*, not a facet -- ignorable, same as
@@ -122,14 +124,15 @@ const IGNORABLE_MEET_WORDS: &[&str] = &[
 ///    facets joined by hyphens; each component is resolved by rules 1-6, only
 ///    after the whole token fails rule 1 (a handful of real names contain
 ///    hyphens, e.g. `"c4-m"`).
+/// 8. **Bare letters**: `"A"` for `C1`, `"B"` for `C2`, and so on, when the crown tier
+///    of that number exists.
 ///
 /// Deterministic: every lookup is a positional scan over the tier list in file
 /// order -- no hashing anywhere.
 pub struct MeetNameResolver<'a> {
     tiers: &'a [MeetTierInput],
     blocks: Vec<Block>,
-    /// The design's girdle tier: first tier at >= 85 degrees, else the first
-    /// scale-reference tier (same convention `solve_meet_points` has always used).
+    /// The design's girdle tier: the first tier at >= 85 degrees, `None` when there is none.
     girdle_tier: Option<usize>,
     /// Explicit flat culet tier ([`explicit_table_or_culet`]), if the design has
     /// one (most pavilions are pointed and have none).
@@ -148,14 +151,10 @@ impl<'a> MeetNameResolver<'a> {
         // near-girdle tiers that `classify_blocks`' exact-horizontal threshold
         // (`|cos theta| <= 1e-6`) and `girdle::GIRDLE_NORMAL_Y_EPSILON` (1e-3 on
         // `f32` normals) would both classify as crown or pavilion.
-        let girdle_tier = tiers
-            .iter()
-            .position(|t| t.angle_deg.abs() >= 85.0)
-            .or_else(|| {
-                tiers
-                    .iter()
-                    .position(|t| matches!(t.constraint, MeetConstraint::ScaleReference(_)))
-            });
+        // A tier `classify_blocks` calls girdle is always at >= 85 degrees, so no other
+        // tier (a table or crown tier that happens to be the first scale reference) can
+        // stand in for a missing girdle.
+        let girdle_tier = tiers.iter().position(|t| t.angle_deg.abs() >= 85.0);
         let culet_tier = explicit_table_or_culet(tiers, &blocks, Block::Pavilion);
         let table_tier = explicit_table_or_culet(tiers, &blocks, Block::Crown);
         Self {
@@ -192,7 +191,12 @@ impl<'a> MeetNameResolver<'a> {
         let girdleish = lower.contains("girdle")
             || (lower.as_bytes().first() == Some(&b'g')
                 && lower.as_bytes()[1..].iter().all(u8::is_ascii_digit));
-        if girdleish && let Some(g) = self.girdle_tier {
+        // A bare letter that the design's `C`-numbered crown tiers reach is a crown label
+        // ("G" for `C7`), read by the letter rule below, not the girdle.
+        if girdleish
+            && self.bare_letter_crown_tier(token).is_none()
+            && let Some(g) = self.girdle_tier
+        {
             return TokenResolution::Tiers(vec![g]);
         }
         if lower.contains("culet") {
@@ -250,19 +254,27 @@ impl<'a> MeetNameResolver<'a> {
                 return TokenResolution::Tiers(vec![i]);
             }
         }
-        if token.len() == 1
-            && let Some(c) = token.chars().next()
-            && c.is_ascii_alphabetic()
-        {
-            let letter_idx = (c.to_ascii_uppercase() as u8).saturating_sub(b'A') + 1;
-            let c_cand = format!("C{letter_idx}");
-            if let Some(i) = self.name_match(&c_cand)
-                && self.blocks[i] == Block::Crown
-            {
-                return TokenResolution::Tiers(vec![i]);
-            }
+        if let Some(i) = self.bare_letter_crown_tier(token) {
+            return TokenResolution::Tiers(vec![i]);
         }
         TokenResolution::Unresolved
+    }
+
+    /// The crown tier a bare letter token labels: `"A"` for `C1`, `"B"` for `C2`, and so
+    /// on. `None` for any other token and for a letter no crown tier of that number
+    /// bears.
+    fn bare_letter_crown_tier(&self, token: &str) -> Option<usize> {
+        if token.len() != 1 {
+            return None;
+        }
+        let c = token.chars().next()?;
+        if !c.is_ascii_alphabetic() {
+            return None;
+        }
+        let letter_idx = (c.to_ascii_uppercase() as u8).saturating_sub(b'A') + 1;
+        let c_cand = format!("C{letter_idx}");
+        self.name_match(&c_cand)
+            .filter(|&i| self.blocks[i] == Block::Crown)
     }
 
     /// Resolves one token, including compound `"1-2-G1"`-style vertex specs (split
@@ -332,6 +344,7 @@ impl<'a> MeetNameResolver<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geometry::meet_solver::MeetConstraint;
 
     /// Convenience: a `MeetExisting` tier with the given angle/indices/names.
     fn tier(angle_deg: f64, indices: &[f64], names: &[&str]) -> MeetTierInput {
@@ -465,5 +478,41 @@ mod tests {
         assert_eq!(r.resolve_token("a"), TokenResolution::Tiers(vec![3]));
         assert_eq!(r.resolve_token("B"), TokenResolution::Tiers(vec![4]));
         assert_eq!(r.resolve_token("b"), TokenResolution::Tiers(vec![4]));
+    }
+
+    /// With crown tiers `C1`..`C8` and a girdle, the bare letter `"G"` is the seventh
+    /// crown tier; `"girdle"` and `"G1"` still name the girdle.
+    #[test]
+    fn a_bare_letter_reached_by_the_crown_labels_is_not_the_girdle() {
+        let mut tiers = vec![tier(90.0, &[8.0, 24.0], &["G1"])];
+        for k in 1..=8u8 {
+            tiers.push(tier(20.0 + f64::from(k), &[16.0], &[&format!("C{k}")]));
+        }
+        let r = MeetNameResolver::new(&tiers);
+        assert_eq!(r.resolve_token("G"), TokenResolution::Tiers(vec![7]));
+        assert_eq!(r.resolve_token("g"), TokenResolution::Tiers(vec![7]));
+        assert_eq!(r.resolve_token("girdle"), TokenResolution::Tiers(vec![0]));
+        // Exact name match still wins for the girdle's own name.
+        assert_eq!(r.resolve_token("G1"), TokenResolution::Tiers(vec![0]));
+        // Without a crown tier `C7`, "G" is still the girdle.
+        tiers.truncate(7);
+        let r = MeetNameResolver::new(&tiers);
+        assert_eq!(r.resolve_token("G"), TokenResolution::Tiers(vec![0]));
+    }
+
+    /// A design without a tier at 85 degrees or more has no girdle for `"girdle"`,
+    /// `"G"` and `"G1"` to name; a scale-reference table or crown tier is not one.
+    #[test]
+    fn a_design_without_a_girdle_tier_has_no_girdle_name() {
+        let mut tiers = vec![
+            tier(0.0, &[], &["T"]),
+            tier(40.0, &[8.0, 24.0], &["C1"]),
+            tier(-41.0, &[8.0, 24.0], &["P1"]),
+        ];
+        tiers[0].constraint = MeetConstraint::ScaleReference(0.5);
+        let r = MeetNameResolver::new(&tiers);
+        assert_eq!(r.resolve_token("girdle"), TokenResolution::Unresolved);
+        assert_eq!(r.resolve_token("G1"), TokenResolution::Unresolved);
+        assert_eq!(r.resolve_token("G"), TokenResolution::Unresolved);
     }
 }

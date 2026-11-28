@@ -1,5 +1,5 @@
 //! The outer loops and the full pipeline [`fit_colour`]: trace, optional skin roughness search,
-//! optional alignment refinement, then [`fit_records`].
+//! optional alignment refinement, then the final fit ([`fit_records_with`]).
 //!
 //! # Skin roughness
 //!
@@ -8,8 +8,10 @@
 //! own disk cache, when a cache directory is given, makes a repeated value free) and fits the
 //! search model (the chromophore model when a host is set, else the smooth basis) from a warm
 //! start of the previous evaluation, except the first, which runs the full multi-start. The
-//! objective compared is the total fit objective. The best of the evaluated values wins (not
-//! necessarily the last bracket); only the best records and one working set are held.
+//! objective compared is the total fit objective plus the `ln sigma` of every residual, per
+//! residual (see `comparable_objective`): every roughness has its own records, with its own
+//! valid pixels and weights. The best of the evaluated values wins (not necessarily the last
+//! bracket); only the best records and one working set are held.
 //!
 //! # Alignment
 //!
@@ -21,17 +23,19 @@
 //! seven traces at the fitted model, solves `(J^T J + mu diag) d = -J^T r` for two values of
 //! `mu`, re-traces at the candidate and accepts the first that lowers the summed squared
 //! residual on the pixels valid in both traces. The model parameters of the Jacobian are held
-//! fixed within a step; the final [`fit_records`] refits everything at the refined alignment.
+//! fixed within a step; the final fit ([`fit_records_with`]) refits everything at the refined
+//! alignment, starting the search model from the solution at hand (the roughness search's, or the
+//! fit the refinement was made at).
 
 use std::sync::atomic::AtomicBool;
 
 use super::{
     AlignmentRefine, FitConfig, FitError, FitInputs, FitProgress, FitStage, RoughnessSearch,
-    fitter::{fit_model, fit_records},
+    fitter::{FitStarts, fit_model, fit_records_with},
     linalg::solve_spd,
     models::{ChromophoreModel, FitModel, SmoothBasisModel},
-    output::{AlignmentReport, ColourFit, RoughnessReport},
-    problem::Problem,
+    output::{AlignmentReport, ColourFit, ModelKind, RoughnessReport},
+    problem::{Normal, Problem},
 };
 use crate::rough_plan::{
     colour_fit::forward::{ForwardInput, ForwardRecords, SurfaceMap, trace_rig},
@@ -50,16 +54,35 @@ fn search_model(config: &FitConfig, zones: usize) -> Result<Box<dyn FitModel>, F
     }
 }
 
+/// The kind of [`search_model`]: the chromophore model when a host is set, else the smooth basis.
+const fn search_kind(config: &FitConfig) -> ModelKind {
+    if config.host_id.is_some() {
+        ModelKind::Chromophore
+    } else {
+        ModelKind::SmoothBasis
+    }
+}
+
+/// Traces the rig at `alignment`; `progress` gets the finished share of the trace.
 fn trace(
     forward: &ForwardInput<'_>,
     surfaces: &SurfaceMap,
     alignment: Rigid,
     cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32),
 ) -> Result<ForwardRecords, FitError> {
     let mut input = *forward;
     input.surfaces = surfaces;
     input.alignment = alignment;
-    trace_rig(&input, cancel, &mut |_| {}).map_err(FitError::from)
+    trace_rig(&input, cancel, progress).map_err(FitError::from)
+}
+
+/// The objective two fits of different records are compared by: the total objective plus the
+/// `ln sigma` of every residual (the normalisation of the likelihood), per residual. Records
+/// that drop other pixels or carry other Monte-Carlo variances give other residual counts and
+/// other weights, and the plain total would favor the trace with fewer or noisier pixels.
+fn comparable_objective(problem: &Problem<'_>, normal: &Normal) -> f64 {
+    (normal.cost + problem.log_sigma_sum()) / normal.n_data.max(1) as f64
 }
 
 /// One evaluated roughness.
@@ -100,12 +123,24 @@ fn golden_roughness(
         )]
         let alpha = roughness as f32;
         let surfaces = surfaces_for(alpha);
-        let records = trace(&inputs.forward, &surfaces, alignment, cancel)?;
+        let done = evaluations.len() as f32;
+        let records = trace(
+            &inputs.forward,
+            &surfaces,
+            alignment,
+            cancel,
+            &mut |share| {
+                progress(FitProgress {
+                    stage: FitStage::Roughness,
+                    fraction: (done + 0.5 * share) / total as f32,
+                });
+            },
+        )?;
         let model = search_model(config, records.n_zones)?;
         let (cost, x) = {
             let problem = Problem::new(&records, inputs.observed, config)?;
             let fitted = fit_model(&problem, &*model, config, cancel, warm.as_deref())?;
-            (fitted.normal.cost, fitted.x)
+            (comparable_objective(&problem, &fitted.normal), fitted.x)
         };
         evaluations.push((alpha, cost));
         if best.as_ref().is_none_or(|b| cost < b.cost) {
@@ -208,9 +243,14 @@ fn refine_alignment(
         let mut shifted = Vec::with_capacity(6);
         for k in 0..6 {
             let rigid = displaced(alignment, k, steps[k]);
-            let moved = trace(&inputs.forward, surfaces, rigid, cancel)?;
+            let moved = trace(&inputs.forward, surfaces, rigid, cancel, &mut |_| {})?;
             let problem = Problem::new(&moved, inputs.observed, config)?;
             shifted.push(problem.whitened_all(model, x)?);
+            // The base trace and the candidates take the rest of the step: 8 traces in all.
+            progress(FitProgress {
+                stage: FitStage::Alignment,
+                fraction: (step as f32 + (k + 1) as f32 / 8.0) / refine.steps.max(1) as f32,
+            });
         }
         let mut common: Vec<(usize, usize)> = Vec::new();
         for (slot, view) in base.iter().enumerate() {
@@ -256,7 +296,7 @@ fn refine_alignment(
             for k in 0..6 {
                 candidate = displaced(candidate, k, delta[k]);
             }
-            let moved = trace(&inputs.forward, surfaces, candidate, cancel)?;
+            let moved = trace(&inputs.forward, surfaces, candidate, cancel, &mut |_| {})?;
             let after = {
                 let problem = Problem::new(&moved, inputs.observed, config)?;
                 problem.whitened_all(model, x)?
@@ -309,6 +349,14 @@ fn refine_alignment(
 /// The full pipeline: traces the rig (searching the skin roughness when configured), refines the
 /// alignment when configured, and fits.
 ///
+/// The final fit starts from the solution of the search model that the pipeline already holds:
+/// the roughness search's best fit, or, without a search but with an alignment refinement, the
+/// fit that refinement needed. That start is used for the model of the same kind only (the
+/// chromophore model when a host is set, else the smooth basis); the other model is fitted from
+/// the seeds. A warm fit that did not converge is checked against a cold fit and the better is
+/// kept (see [`fit_records_with`]). Without a search and without a refinement the final fit is
+/// cold, as before.
+///
 /// # Errors
 ///
 /// [`FitError`] for unusable input, [`FitError::Cancelled`] when `cancel` is raised, and the
@@ -341,15 +389,25 @@ pub fn fit_colour(
                     stage: FitStage::Tracing,
                     fraction: 0.0,
                 });
-                (
-                    trace(&inputs.forward, &surfaces, alignment, cancel)?,
-                    None,
-                    None,
-                )
+                let records = trace(
+                    &inputs.forward,
+                    &surfaces,
+                    alignment,
+                    cancel,
+                    &mut |share| {
+                        progress(FitProgress {
+                            stage: FitStage::Tracing,
+                            fraction: share,
+                        });
+                    },
+                )?;
+                (records, None, None)
             }
         };
 
-    let alignment_report = if let Some(refine) = &config.alignment {
+    // The solution the final fit starts from: the roughness search's, or the fit the alignment
+    // refinement needed anyway. Without either the final fit is cold.
+    let (alignment_report, starts) = if let Some(refine) = &config.alignment {
         let model = search_model(config, records.n_zones)?;
         let x0 = if let Some(x) = warm.take() {
             x
@@ -361,12 +419,39 @@ pub fn fit_colour(
             inputs, refine, &surfaces, &*model, records, &x0, cancel, progress,
         )?;
         records = outcome.records;
-        Some(outcome.report)
+        let starts = FitStarts {
+            entries: vec![(model.kind(), x0)],
+            trusted: false,
+        };
+        (Some(outcome.report), Some(starts))
     } else {
-        None
+        let starts = warm.map(|x| FitStarts {
+            entries: vec![(search_kind(config), x)],
+            trusted: false,
+        });
+        (None, starts)
     };
 
-    let mut fit = fit_records(&records, inputs.observed, config, cancel, progress)?;
+    // Test builds can start the final fit cold, as it was before the warm start.
+    #[cfg(test)]
+    let starts = if super::seam::cold_final_fit() {
+        None
+    } else {
+        starts
+    };
+    #[cfg(test)]
+    let stage_started = std::time::Instant::now();
+    let (mut fit, _) = fit_records_with(
+        &records,
+        inputs.observed,
+        config,
+        cancel,
+        progress,
+        true,
+        starts.as_ref(),
+    )?;
+    #[cfg(test)]
+    super::seam::add_stage_time(stage_started.elapsed());
     fit.roughness = roughness;
     fit.alignment = alignment_report;
     Ok(fit)

@@ -66,6 +66,31 @@ impl AxisTiltCurves {
             windowing_pct: windowing_pct.to_vec(),
         }
     }
+
+    /// Checks what a peer chose: every curve has exactly [`TILT_CURVE_POINTS_PER_AXIS`] points
+    /// and every point is finite.
+    ///
+    /// # Errors
+    ///
+    /// A sentence naming the first curve that breaks a rule.
+    pub fn validate(&self) -> Result<(), String> {
+        for (name, curve) in [
+            ("brilliance", &self.brilliance_pct),
+            ("extinction", &self.extinction_pct),
+            ("windowing", &self.windowing_pct),
+        ] {
+            if curve.len() != TILT_CURVE_POINTS_PER_AXIS {
+                return Err(format!(
+                    "the {name} curve has {} points, not {TILT_CURVE_POINTS_PER_AXIS}",
+                    curve.len()
+                ));
+            }
+            if curve.iter().any(|value| !value.is_finite()) {
+                return Err(format!("the {name} curve holds a non-finite value"));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// `-> TILT_CURVES`: a request for one design's full tilt-performance sweep.
@@ -103,6 +128,22 @@ pub struct TiltCurvesResult {
     pub axes: [AxisTiltCurves; TILT_CURVE_AXIS_COUNT],
 }
 
+impl TiltCurvesResult {
+    /// Checks every axis ([`AxisTiltCurves::validate`]). A reader of a reply calls it before it
+    /// stores or shows a curve.
+    ///
+    /// # Errors
+    ///
+    /// A sentence naming the axis and the first rule it breaks.
+    pub fn validate(&self) -> Result<(), String> {
+        for (index, axis) in self.axes.iter().enumerate() {
+            axis.validate()
+                .map_err(|reason| format!("axis {index}: {reason}"))?;
+        }
+        Ok(())
+    }
+}
+
 /// `<- TILT_CURVES`'s single reply -- see the module doc comment for why this is its
 /// own small request/response family, never a [`super::stream::StreamEvent`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -136,41 +177,7 @@ mod tests {
     }
 
     fn sample_scene() -> SceneState {
-        use pleochroma::{
-            geometry::cuts::StandardGemCuts,
-            optics::{materials::GemMaterial, raytracer::LightingPreset},
-        };
-        SceneState {
-            engine: pleochroma::renderer::engine::EngineSpec::default(),
-            width: 4,
-            height: 4,
-            yaw: 0.4,
-            camera_roll: 0.0,
-            stone_shadow: false,
-            tray_reflection: 0.0,
-            hdr_orientation: pleochroma::renderer::env_map::HdrOrientation::default(),
-            estimator: pleochroma::optics::raytracer::Estimator::Branching,
-            pitch: 0.3,
-            distance: 3.0,
-            light_yaw: 0.85,
-            light_pitch: 0.95,
-            exposure: 1.0,
-            max_bounces: 4,
-            lighting_preset: LightingPreset::Daylight,
-            material: GemMaterial::diamond(),
-            planes: StandardGemCuts::standard_round_brilliant(),
-            girdle_frosted: false,
-            backdrop: 0.0,
-            environment: crate::scene::SceneEnvironment::Studio,
-            surface_glare: 1.0,
-            tools: Vec::new(),
-            fluorescence: pleochroma::optics::fluorescence::Fluorescence::default(),
-            head_shadow_deg: 16.0,
-            frosted_planes: Vec::new(),
-            effects: crate::scene::effects::SceneEffects::default(),
-            camera_pan: [0.0, 0.0],
-            stone_pose: [0.0, 0.0, 0.0],
-        }
+        crate::messages::test_scene::scene(4, 4)
     }
 
     #[test]
@@ -202,6 +209,59 @@ mod tests {
         let mut cursor = std::io::Cursor::new(buf);
         let decoded: TiltCurvesResponse = read_message(&mut cursor).unwrap();
         assert_eq!(decoded, response);
+    }
+
+    #[test]
+    fn a_reply_with_a_short_or_non_finite_curve_is_refused() {
+        let ok = TiltCurvesResult {
+            request_id: 7,
+            axes: [
+                sample_axis(0.0),
+                sample_axis(10.0),
+                sample_axis(20.0),
+                sample_axis(30.0),
+            ],
+        };
+        assert_eq!(ok.validate(), Ok(()));
+
+        let mut short = ok.clone();
+        short.axes[2].extinction_pct.pop();
+        assert!(short.validate().unwrap_err().contains("axis 2"));
+
+        let mut nan = ok.clone();
+        nan.axes[0].windowing_pct[5] = f32::NAN;
+        assert!(nan.validate().unwrap_err().contains("non-finite"));
+
+        let mut infinite = ok;
+        infinite.axes[3].brilliance_pct[0] = f32::INFINITY;
+        assert!(infinite.validate().is_err());
+    }
+
+    /// Variant order is the wire format: `Curves`, `Cancelled`, `Error`.
+    #[test]
+    fn the_response_variants_keep_their_indices() {
+        let first = |r: &TiltCurvesResponse| postcard::to_allocvec(r).unwrap()[0];
+        assert_eq!(
+            first(&TiltCurvesResponse::Curves(Box::new(TiltCurvesResult {
+                request_id: 1,
+                axes: [
+                    sample_axis(0.0),
+                    sample_axis(0.0),
+                    sample_axis(0.0),
+                    sample_axis(0.0)
+                ],
+            }))),
+            0
+        );
+        assert_eq!(first(&TiltCurvesResponse::Cancelled { request_id: 1 }), 1);
+        assert_eq!(
+            first(&TiltCurvesResponse::Error(ErrorMsg {
+                code: 2,
+                message: String::new(),
+                request_id: None
+            })),
+            2
+        );
     }
 
     #[test]

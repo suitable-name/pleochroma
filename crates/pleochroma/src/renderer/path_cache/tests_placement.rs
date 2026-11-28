@@ -106,6 +106,26 @@ fn reserved_video_memory_is_not_available_to_the_cache() {
 }
 
 #[test]
+fn video_memory_needs_the_host_copy_to_fit_system_ram_too() {
+    // 10 GiB cache (12 GiB with the margin) on a 24 GiB card, 8 GiB of RAM free: 4 GiB headroom
+    // leaves 4 GiB, so the build that fills RAM first cannot hold the cache.
+    let starved = budget(Some(24 * GIB), 0, Some(8 * GIB));
+    assert_eq!(
+        choose_placement(10 * GIB, &starved),
+        Placement::Off(OffReason::TooLarge {
+            required_bytes: with_margin(10 * GIB),
+            best_available_bytes: 4 * GIB,
+        })
+    );
+    // With enough RAM for the host copy it is placed in video memory; with unknown RAM it is
+    // judged by video memory alone.
+    let roomy = budget(Some(24 * GIB), 0, Some(32 * GIB));
+    assert_eq!(choose_placement(10 * GIB, &roomy), Placement::Vram);
+    let unknown_ram = budget(Some(24 * GIB), 0, None);
+    assert_eq!(choose_placement(10 * GIB, &unknown_ram), Placement::Vram);
+}
+
+#[test]
 fn nothing_to_cache_and_unknown_memory_are_outcomes_not_errors() {
     let memory = budget(Some(20 * GIB), 0, Some(64 * GIB));
     assert_eq!(

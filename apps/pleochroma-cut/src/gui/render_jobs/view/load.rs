@@ -13,7 +13,7 @@
 
 use super::session::{self, EndReason};
 use crate::{
-    GuideModel, MainWindow, RenderJobsModel, SettingsModel, ViewportModel,
+    GuideModel, MainWindow, RenderJobsModel, SettingsModel, SolidPreviewModel, ViewportModel,
     bridge::render_thread::{JobDesignNames, JobStone, PlanesOwner, RenderContext},
     gui::{
         commands,
@@ -26,7 +26,7 @@ use crate::{
         },
         show_toast,
         startup_settings::find_option_index,
-        view_modes::LiveViewMode,
+        view_modes::EditViewMode,
     },
     settings::{
         SettingsPersister,
@@ -303,9 +303,9 @@ pub(super) fn look_from_job(job: &RenderJobFile, id: i64) -> JobLook {
         girdle_frosted: scene.girdle_frosted,
         max_bounces: scene.max_bounces,
         view_mode: if engine.is_ray() {
-            LiveViewMode::RayTraced.raw()
+            EditViewMode::RayTraced.raw()
         } else {
-            LiveViewMode::PathTraced.raw()
+            EditViewMode::PathTraced.raw()
         },
         engine,
         title: format!("Showing the view of job {id}"),
@@ -366,7 +366,7 @@ pub(super) fn apply_to_context(
 
 /// Puts the frozen light pose, exposure and HDR turn in the context exactly (the lighting
 /// session's degrees would round them), and returns the owner for the viewport pill.
-pub(super) fn apply_exact_light(ctx: &mut RenderContext, look: &JobLook) -> PlanesOwner {
+pub(super) const fn apply_exact_light(ctx: &mut RenderContext, look: &JobLook) -> PlanesOwner {
     (ctx.light_yaw, ctx.light_pitch) = look.light_pose;
     ctx.exposure = look.exposure;
     ctx.hdr_yaw = look.hdr_yaw;
@@ -392,7 +392,8 @@ fn show_controls(ui: &MainWindow, look: &JobLook, material_name: &str) {
         viewport.set_selected_material_index(index);
     }
     // Setting the mode runs the view mode's own handler, which switches the engine.
-    viewport.set_live_view_mode(look.view_mode);
+    ui.global::<SolidPreviewModel>()
+        .set_view_mode(look.view_mode);
     viewport.invoke_render_color_refresh();
 }
 
@@ -419,8 +420,7 @@ fn start_hdr(ui: &MainWindow, job: &RenderJobFile, id: i64, generation: u64) {
     };
     let base = Path::new(&job.output)
         .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_default();
+        .map_or_default(Path::to_path_buf);
     let path: Option<PathBuf> = job.hdr_path(&base);
     let name = Path::new(&source.path).file_name().map_or_else(
         || source.path.clone(),
@@ -455,7 +455,7 @@ fn hdr_landed(ui: &MainWindow, id: i64, generation: u64, answer: HdrAnswer) {
     }
     match answer {
         HdrAnswer::Loaded { map, path } => {
-            design_lighting::show_job_env_map(ui, map, &path);
+            design_lighting::show_job_env_map(ui, &map, &path);
         }
         HdrAnswer::Missing { name } => session::add_note(
             ui,
@@ -474,9 +474,9 @@ fn hdr_landed(ui: &MainWindow, id: i64, generation: u64, answer: HdrAnswer) {
 /// The editor document and the library selection are untouched, and nothing is persisted. A job
 /// that cannot be read says so in a toast and changes nothing.
 ///
-/// The Live Render view is shown once the job is read and the live view is ready, so a load
-/// that fails leaves the cutter on the page they were on. While a guide step locks the view tabs the load
-/// is refused, from the Jobs window's buttons as from the palette (`JOBS_LOAD_VIEW`).
+/// The Design place is shown once the job is read and the live view is ready, so a load that fails
+/// leaves the cutter on the page they were on. While a guide step locks the view tabs the load is
+/// refused, from the Jobs window's buttons as from the palette (`JOBS_LOAD_VIEW`).
 pub(in crate::gui) fn load_job_view(ui: &MainWindow, id: i64) {
     if id <= 0 {
         return;
@@ -501,14 +501,20 @@ pub(in crate::gui) fn load_job_view(ui: &MainWindow, id: i64) {
         show_toast(ui, "The live view is not ready.", "error");
         return;
     }
-    // The job can be read and the live view is ready: show the Live Render, where the job's
-    // view appears. Before `session::begin` below, which remembers the cutter's own look as the
-    // Live Render shows it (the engine follows the view on screen), for Back to My View.
-    commands::show_live_render_view(ui);
+    // The job can be read and the live view is ready: show the Design place, where the job's
+    // view appears, and leave the picture's owner alone. Before `session::begin` below, which
+    // remembers the cutter's own look as the picture shows it (the engine follows the view on
+    // screen), for Back to My View.
+    commands::show_design_picture(ui);
+    // In the short one-pane layout a design shows its side panel, and the job's view is a
+    // picture: the picture's pane comes up.
+    commands::request_pane(ui, commands::PANE_3D);
     let (generation, claimed) = {
         let mut ctx = RenderContext::lock(&render_ctx);
         let generation = session::begin(ui, &mut ctx, id);
-        (generation, apply_to_context(&mut ctx, id, &job, &look))
+        let claimed = apply_to_context(&mut ctx, id, &job, &look);
+        drop(ctx);
+        (generation, claimed)
     };
     if !claimed {
         session::end(ui, EndReason::BackToMyView);

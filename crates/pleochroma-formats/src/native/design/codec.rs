@@ -5,10 +5,14 @@
 //! version gets its own typed error even when the rest of it would not parse.
 
 use super::{
-    attachment::{AttachmentsError, validate_attachments},
+    attachment::{
+        AttachmentBlob, AttachmentsError, attachment_blobs, check_attachments_encoded,
+        validate_attachments,
+    },
+    numbers::check_numbers,
     schema::{
-        CONCAVE_FRAME_V0, DESIGN_FORMAT, DESIGN_VERSION_MEET_PICKS, DesignFile, MAX_DESIGN_TIERS,
-        is_design_format,
+        CONCAVE_FRAME_V0, CONCAVE_FRAME_V1, DESIGN_FORMAT, DESIGN_VERSION_MEET_PICKS, DesignFile,
+        MAX_DESIGN_TIERS, is_design_format,
     },
 };
 use crate::asc::AscParseError;
@@ -16,6 +20,7 @@ use std::{collections::BTreeSet, fmt};
 
 /// Why a design file could not be written or read.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum DesignFileError {
     /// The document could not be serialised (in practice unreachable for the named
     /// fields; surfaced because the `unknown` tables can hold arbitrary values).
@@ -100,11 +105,11 @@ impl fmt::Display for DesignFileError {
             ),
             Self::UnsupportedConcaveFrame { frame } if frame.is_empty() => write!(
                 f,
-                "the design has concave tiers but no 'concave_frame'; this Pleochroma reads frame '{CONCAVE_FRAME_V0}'"
+                "the design has concave tiers but no 'concave_frame'; this Pleochroma reads frames '{CONCAVE_FRAME_V0}' and '{CONCAVE_FRAME_V1}'"
             ),
             Self::UnsupportedConcaveFrame { frame } => write!(
                 f,
-                "the design's concave frame '{frame}' is unknown; this Pleochroma reads frame '{CONCAVE_FRAME_V0}'; update Pleochroma to open it"
+                "the design's concave frame '{frame}' is unknown; this Pleochroma reads frames '{CONCAVE_FRAME_V0}' and '{CONCAVE_FRAME_V1}'; update Pleochroma to open it"
             ),
             Self::DuplicateTierId(id) => write!(f, "tier_id {id} is used by more than one tier"),
             Self::InvalidField { field, reason } => write!(f, "'{field}' is invalid: {reason}"),
@@ -212,6 +217,11 @@ pub fn validate_extras(file: &DesignFile) -> Result<(), DesignFileError> {
 
 /// Checks the parts of a parsed document no field type can express.
 ///
+/// That is the gear, the tier
+/// count, the concave frame, the tiers' geometry and ids, every number (finite, and within
+/// the `.asc` reader's ranges for the refractive index and the symmetry order), `[meta]` and
+/// `[[attachments]]` down to each entry's bytes.
+///
 /// # Errors
 ///
 /// [`DesignFileError::InvalidField`], [`DesignFileError::TierMissingGeometry`],
@@ -219,6 +229,13 @@ pub fn validate_extras(file: &DesignFile) -> Result<(), DesignFileError> {
 /// [`DesignFileError::UnsupportedConcaveFrame`], [`DesignFileError::DuplicateTierId`] or
 /// [`DesignFileError::Attachments`].
 pub fn validate(file: &DesignFile) -> Result<(), DesignFileError> {
+    validate_structure(file)?;
+    validate_attachments(&file.attachments).map_err(DesignFileError::Attachments)
+}
+
+/// Everything [`validate`] checks except the attachments: the document's own tables and
+/// `[meta]`.
+fn validate_structure(file: &DesignFile) -> Result<(), DesignFileError> {
     let teeth = file.schedule.gear_teeth.unsigned_abs();
     if teeth == 0 || teeth > AscParseError::MAX_GEAR_TEETH {
         return Err(DesignFileError::InvalidField {
@@ -237,7 +254,8 @@ pub fn validate(file: &DesignFile) -> Result<(), DesignFileError> {
             reason: format!("{tier_count} tiers; a design holds at most {MAX_DESIGN_TIERS}"),
         });
     }
-    let frame_known = file.concave_frame == CONCAVE_FRAME_V0;
+    let frame_known =
+        file.concave_frame == CONCAVE_FRAME_V0 || file.concave_frame == CONCAVE_FRAME_V1;
     if !frame_known && (!file.concave_tiers.is_empty() || !file.concave_frame.is_empty()) {
         return Err(DesignFileError::UnsupportedConcaveFrame {
             frame: file.concave_frame.clone(),
@@ -259,37 +277,100 @@ pub fn validate(file: &DesignFile) -> Result<(), DesignFileError> {
             return Err(DesignFileError::DuplicateTierId(id));
         }
     }
-    validate_extras(file)
+    check_numbers(file)?;
+    file.meta
+        .validate()
+        .map_err(|(field, reason)| DesignFileError::InvalidField { field, reason })
 }
 
-/// Parses and validates the text of a design file.
+/// Reads the header, the document and everything [`validate_structure`] checks, leaving
+/// the attachments' bytes to the caller.
 ///
 /// # Errors
 ///
-/// See [`DesignFileError`]; the header is judged first.
-pub fn parse(text: &str) -> Result<DesignFile, DesignFileError> {
+/// See [`DesignFileError`]; the header is judged first; the attachments are left undecoded and
+/// unchecked.
+pub fn parse_structure(text: &str) -> Result<DesignFile, DesignFileError> {
     let text = strip_bom(text);
     check_header(text)?;
     let mut file: DesignFile = toml::from_str(text).map_err(DesignFileError::Parse)?;
-    validate(&file)?;
+    validate_structure(&file)?;
     // A legacy `format` name is saved back under the current one.
     file.format = DESIGN_FORMAT.to_string();
     Ok(file)
 }
 
-/// Serialises a design file to deterministic TOML text (LF line endings, header first).
-///
-/// `[meta]` and `[[attachments]]` are checked first (see [`validate_extras`]), so a
-/// file this function writes always passes those checks when read back.
+/// Parses and validates the text of a design file. Every attachment is decoded and its
+/// SHA-256 checked once, and the bytes are dropped; a caller that wants them uses
+/// [`parse_verified`].
 ///
 /// # Errors
 ///
-/// [`DesignFileError::InvalidField`] or [`DesignFileError::Attachments`] for a `[meta]`
-/// or attachment the reader would refuse; [`DesignFileError::Serialize`], in practice
-/// unreachable for the named fields.
+/// See [`DesignFileError`]; the header is judged first.
+pub fn parse(text: &str) -> Result<DesignFile, DesignFileError> {
+    let file = parse_structure(text)?;
+    validate_attachments(&file.attachments).map_err(DesignFileError::Attachments)?;
+    Ok(file)
+}
+
+/// [`parse`] that also returns the decoded attachments, in file order.
+///
+/// Each entry is decoded
+/// and its SHA-256 checked once, and that pass produces the blobs. The file's own
+/// `attachments` tables stay as read.
+///
+/// # Errors
+///
+/// The same as [`parse`].
+pub fn parse_verified(text: &str) -> Result<(DesignFile, Vec<AttachmentBlob>), DesignFileError> {
+    let file = parse_structure(text)?;
+    let blobs = attachment_blobs(&file.attachments).map_err(DesignFileError::Attachments)?;
+    Ok((file, blobs))
+}
+
+/// Serialises a design file to deterministic TOML text (LF line endings, header first).
+///
+/// The document is checked first, so a file this function writes opens again: the tables
+/// and numbers [`validate`] checks, `[meta]`, and the `[[attachments]]` array without
+/// decoding it (see below), and `format` and `version` must be ones the reader accepts, the
+/// version no lower than [`DesignFile::needed_version`]. An attachment entry is held to its
+/// declared size and the shape of its hash, not decoded and hashed again: entries built by
+/// [`DesignFile::with_attachments`] are correct by construction, and [`validate`] checks
+/// the bytes of a table edited by hand.
+///
+/// # Errors
+///
+/// [`DesignFileError::InvalidField`] and the other validation variants for a document the
+/// reader would refuse, [`DesignFileError::Attachments`] for an attachment entry it would
+/// refuse; [`DesignFileError::Serialize`], in practice unreachable for the named fields.
 pub fn to_string(file: &DesignFile) -> Result<String, DesignFileError> {
-    validate_extras(file)?;
+    check_writable_header(file)?;
+    validate_structure(file)?;
+    check_attachments_encoded(&file.attachments).map_err(DesignFileError::Attachments)?;
     toml::to_string_pretty(file).map_err(DesignFileError::Serialize)
+}
+
+/// The `format` and `version` of a document about to be written: the format a reader knows,
+/// and a version from the lowest that can hold the content up to the newest this build reads.
+fn check_writable_header(file: &DesignFile) -> Result<(), DesignFileError> {
+    if !is_design_format(&file.format) {
+        return Err(DesignFileError::InvalidField {
+            field: "format",
+            reason: format!("'{}' is not a design file format", file.format),
+        });
+    }
+    let needed = file.needed_version();
+    if file.version < needed || file.version > DESIGN_VERSION_MEET_PICKS {
+        return Err(DesignFileError::InvalidField {
+            field: "version",
+            reason: format!(
+                "{} is not between {needed}, the lowest version that can hold this document, \
+                 and {DESIGN_VERSION_MEET_PICKS}, the newest this build reads",
+                file.version
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Tells a design file from anything else by its content.

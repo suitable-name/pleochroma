@@ -189,7 +189,10 @@ pub(super) fn solve_linear(n: usize, a: &mut [f64], b: &mut [f64]) -> bool {
 }
 
 /// The result of [`least_squares`].
-#[allow(dead_code, reason = "diagnostic fields, read by the tests")]
+#[allow(
+    dead_code,
+    reason = "`cost` and `iterations` are diagnostic fields that no caller reads; `x` and `converged` are read"
+)]
 pub(super) struct Lsq {
     /// The final parameters.
     pub x: Vec<f64>,

@@ -13,7 +13,7 @@ use pleochroma_editor::{
     view_model::ri_hint::hint_texts,
 };
 use slint::ComponentHandle;
-use std::sync::LazyLock;
+use std::{fmt::Write as _, sync::LazyLock};
 
 /// How many catalogue materials the chip's hover names before "and N more".
 const HOVER_MATERIALS: usize = 8;
@@ -93,9 +93,10 @@ pub(super) fn traced_texts(
         statement.low
     );
     if let Some(high) = statement.high {
-        hover.push_str(&format!(
+        let _ = write!(
+            hover,
             " Above RI {high:.2} the brilliance or the extinction falls short."
-        ));
+        );
     }
     let allowed: Vec<&(String, f64)> = catalogue
         .iter()
@@ -106,7 +107,7 @@ pub(super) fn traced_texts(
         |high| format!("from {:.2} to {high:.2}", statement.low),
     );
     if allowed.is_empty() {
-        hover.push_str(&format!("\n\nNo catalogue material lies {span}."));
+        let _ = write!(hover, "\n\nNo catalog material lies {span}.");
     } else {
         let names: Vec<String> = allowed
             .iter()
@@ -119,10 +120,11 @@ pub(super) fn traced_texts(
         } else {
             String::new()
         };
-        hover.push_str(&format!(
-            "\n\nCatalogue materials {span}: {}{more}.",
+        let _ = write!(
+            hover,
+            "\n\nCatalog materials {span}: {}{more}.",
             names.join(", ")
-        ));
+        );
     }
     hover.push_str("\n\nClick for the RI chart.");
     Some((chip, hover))
@@ -194,7 +196,7 @@ mod tests {
         ));
         assert!(hover.contains("Below RI 1.63 the windowing passes the limit."));
         // Thirteen materials are at or above 1.63; eight are named, five are counted.
-        assert!(hover.contains("Catalogue materials from 1.63 up: Peridot 1.654, Spinel 1.718"));
+        assert!(hover.contains("Catalog materials from 1.63 up: Peridot 1.654, Spinel 1.718"));
         assert!(hover.contains(" and 5 more."), "{hover}");
         assert!(!hover.contains("Quartz"));
         assert!(hover.ends_with("Click for the RI chart."));
@@ -208,7 +210,7 @@ mod tests {
         assert!(open.contains("Rutile") || open.contains(" more."));
         assert!(!both.contains("Rutile"));
         assert!(
-            both.contains("Catalogue materials from 1.63 to 2.00: "),
+            both.contains("Catalog materials from 1.63 to 2.00: "),
             "{both}"
         );
         assert!(both.contains("Above RI 2.00"));
@@ -225,7 +227,7 @@ mod tests {
     fn an_empty_catalogue_answer_is_said_plainly() {
         let (_, hover) =
             traced_texts(&range(Some(3.0), None), &catalogue(), false).expect("a low bound");
-        assert!(hover.contains("No catalogue material lies from 3.00 up."));
+        assert!(hover.contains("No catalog material lies from 3.00 up."));
         assert!(!hover.contains("more"));
     }
 

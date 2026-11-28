@@ -1,22 +1,24 @@
 //! Unified entry point for rough planning across plain block and shaped rough geometries.
 
+use std::cell::{Cell, RefCell};
+
 use glam::DVec3;
 
 use super::{
-    Axis, BarCut, CandidateDesign, CutOrder, CutPlan, DesignHull, FINAL_TOP, LayoutCaps,
+    Axis, BarCut, CandidateDesign, CutOrder, CutPlan, DesignHull, FINAL_TOP, FitInput, LayoutCaps,
     LayoutGroup, PlacedStone, PlanProgress, PlanSettings, REFINE_TOP, RoughBlock, RoughLayout,
-    RoughModel, SHAPED_UNIFORM_DESIGNS, SingleFit, SlabCut, fit_single_stones,
-    fit_single_stones_with, merge_and_rank_within,
-    orientation::apply_suggested_poses,
+    RoughModel, SHAPED_UNIFORM_DESIGNS, SINGLE_DESIGN_DPS, SingleFit, SlabCut,
+    fit_single_stones_by_rule,
+    orientation::{ResolvedRule, apply_suggested_poses},
     pareto::{pareto_front, sanitize},
     plan_rough,
-    rank::{best_layout, flatten_groups, rank_indices_within},
-    refine::{final_ranking_within, own_pool},
+    rank::{best_layout_valued, flatten_groups, merge_and_rank_valued, rank_indices_valued},
+    refine::{final_ranking_valued, own_pool},
     shape::RoughBase,
     shaped::{
         BuildClipParams, ShapedAltParams, ShapedCtx, build_clipped_table, plan_shaped_alternatives,
-        plan_shaped_design_cap, plan_shaped_for_order, refine_shaped_capped,
-        shaped_uniform_layouts,
+        plan_shaped_design_cap, plan_shaped_design_cap_branch, plan_shaped_for_order,
+        plan_shaped_single_designs, refine_shaped_capped_cancellable, shaped_uniform_layouts,
     },
 };
 
@@ -191,12 +193,44 @@ pub fn plan(
     input: &PlanInput<'_>,
     on_progress: &mut dyn FnMut(PlanProgress) -> bool,
 ) -> Option<Vec<RoughLayout>> {
+    plan_capped(
+        input,
+        #[cfg(test)]
+        None,
+        on_progress,
+    )
+}
+
+/// [`plan`] on a piece table of at most `piece_cap` entries, for tests that check properties of
+/// a plan and not its resolution.
+///
+/// The plain block path has no piece table of this kind and ignores the cap.
+#[cfg(test)]
+pub(crate) fn plan_with_piece_cap(
+    input: &PlanInput<'_>,
+    piece_cap: usize,
+    on_progress: &mut dyn FnMut(PlanProgress) -> bool,
+) -> Option<Vec<RoughLayout>> {
+    plan_capped(input, Some(piece_cap), on_progress)
+}
+
+/// [`plan`] with, in tests, an optional cap on the shaped piece table's entries.
+fn plan_capped(
+    input: &PlanInput<'_>,
+    #[cfg(test)] piece_cap: Option<usize>,
+    on_progress: &mut dyn FnMut(PlanProgress) -> bool,
+) -> Option<Vec<RoughLayout>> {
     if input.settings.validate().is_err() {
         return Some(Vec::new());
     }
     let mut layouts = match input.path() {
         PlanPath::PlainBlock => plan_plain_block(input, on_progress),
-        PlanPath::Shaped => plan_shaped(input, on_progress),
+        PlanPath::Shaped => plan_shaped(
+            input,
+            #[cfg(test)]
+            piece_cap,
+            on_progress,
+        ),
     }?;
     // The search valued each stone at the best box pose of its rule; take that pose.
     for layout in &mut layouts {
@@ -218,7 +252,8 @@ fn plan_plain_block(
     ) else {
         return Some(Vec::new());
     };
-    if sanitize(input.designs).is_empty() {
+    let clean = sanitize(input.designs);
+    if clean.is_empty() {
         return Some(Vec::new());
     }
 
@@ -232,12 +267,16 @@ fn plan_plain_block(
         return Some(Vec::new());
     }
     let mut layouts = plan_rough(&rough, input.settings, input.designs, on_progress)?;
-    let single_fits = fit_single_stones(
-        &region,
-        &coarse_region,
-        input.hulls,
-        input.settings,
-        PLAIN_SINGLE_FITS,
+    let single_fits = fit_single_stones_by_rule(
+        &FitInput {
+            region: &region,
+            coarse_region: &coarse_region,
+            hulls: input.hulls,
+            settings: input.settings,
+            keep: PLAIN_SINGLE_FITS,
+            mesh: None,
+        },
+        &rule_of(&clean),
         on_progress,
     )?;
     layouts.extend(single_fit_layouts(
@@ -246,16 +285,28 @@ fn plan_plain_block(
         PLAIN_SINGLE_FITS,
         rough.volume_mm3(),
     ));
-    Some(merge_and_rank_within(
+    Some(merge_and_rank_valued(
         layouts,
         FINAL_LAYOUTS,
         input.settings.caps(),
+        &clean,
     ))
+}
+
+/// The resolved orientation rule of each design of `designs`, by entry id: the rule the exact
+/// single-stone fit of that design is fitted under.
+fn rule_of(designs: &[CandidateDesign]) -> impl Fn(i64) -> Option<ResolvedRule> + '_ {
+    move |id| {
+        designs
+            .iter()
+            .find(|design| design.entry_id == id)
+            .and_then(|design| design.orientation)
+    }
 }
 
 /// The size table, clipped table, six DPs, design-cap chain and alternatives of a shaped
 /// rough, as refinement groups in the order of the plain planner (mixed, design cap,
-/// alternatives).
+/// alternatives, and with a design cap of one the single-design groups).
 fn run_shaped_dp(
     input: &PlanInput<'_>,
     ctx: &ShapedCtx,
@@ -265,6 +316,12 @@ fn run_shaped_dp(
 ) -> Option<Vec<LayoutGroup>> {
     let settings = input.settings;
     let grid = ctx.choose_grid(settings);
+    if grid.resolution_capped {
+        tracing::info!(
+            "Rough planner: the shaped grid {:?} has fewer cells than the rough's size asks for; the DP cuts at multiples of the cell and only the refinement moves a cut off the grid",
+            grid.cells
+        );
+    }
     let size_table = grid.size_table(settings, front, on_progress)?;
 
     let clip_params = BuildClipParams {
@@ -292,23 +349,31 @@ fn run_shaped_dp(
         )?);
     }
 
-    let (capped, alternatives) = match best_layout(&mixed) {
+    let classes = clipped.into_classes();
+    let (capped, alternatives, singles) = match best_layout_valued(&mixed, clean) {
         Some(best) => {
             let alt_params = ShapedAltParams {
                 grid: &grid,
-                table: &clipped,
+                classes: &classes,
                 ctx,
                 all_designs: clean,
                 best,
                 settings,
                 lanes: SEQUENTIAL_LANES,
             };
-            (
-                plan_shaped_design_cap(&alt_params, on_progress)?,
-                plan_shaped_alternatives(&alt_params, on_progress)?,
-            )
+            let mut capped = plan_shaped_design_cap(&alt_params, on_progress)?;
+            let alternatives = plan_shaped_alternatives(&alt_params, on_progress)?;
+            // A cap of one has the single-design pass for the designs the chain misses; a
+            // larger cap branches the chain on the second least contributing design.
+            let singles = if settings.max_designs_usize() == 1 {
+                plan_shaped_single_designs(&alt_params, SINGLE_DESIGN_DPS, on_progress)?
+            } else {
+                capped.extend(plan_shaped_design_cap_branch(&alt_params, on_progress)?);
+                Vec::new()
+            };
+            (capped, alternatives, singles)
         }
-        None => (Vec::new(), Vec::new()),
+        None => (Vec::new(), Vec::new(), Vec::new()),
     };
 
     let mut groups = vec![LayoutGroup {
@@ -317,6 +382,7 @@ fn run_shaped_dp(
     }];
     groups.extend(capped);
     groups.extend(alternatives);
+    groups.extend(singles);
     Some(groups)
 }
 
@@ -344,6 +410,7 @@ pub fn uniform_pool(
 
 fn plan_shaped(
     input: &PlanInput<'_>,
+    #[cfg(test)] piece_cap: Option<usize>,
     on_progress: &mut dyn FnMut(PlanProgress) -> bool,
 ) -> Option<Vec<RoughLayout>> {
     if !on_progress(PlanProgress::Pareto) {
@@ -363,15 +430,20 @@ fn plan_shaped(
     ) else {
         return Some(Vec::new());
     };
+    #[cfg(test)]
+    let ctx = ShapedCtx { piece_cap, ..ctx };
 
     let mut groups = run_shaped_dp(input, &ctx, &clean, &front, on_progress)?;
-    let single_fits = fit_single_stones_with(
-        &ctx.usable,
-        &coarse_region,
-        input.hulls,
-        input.settings,
-        SHAPED_SINGLE_FITS,
-        ctx.fit_mesh(),
+    let single_fits = fit_single_stones_by_rule(
+        &FitInput {
+            region: &ctx.usable,
+            coarse_region: &coarse_region,
+            hulls: input.hulls,
+            settings: input.settings,
+            keep: SHAPED_SINGLE_FITS,
+            mesh: ctx.fit_mesh(),
+        },
+        &rule_of(&clean),
         on_progress,
     )?;
 
@@ -400,10 +472,20 @@ fn finish_shaped(
 ) -> Option<Vec<RoughLayout>> {
     let (flat, group_of) = flatten_groups(groups);
     let caps = input.settings.caps();
-    let ranked = rank_indices_within(&flat, REFINE_TOP, caps);
+    let ranked = rank_indices_valued(&flat, REFINE_TOP, caps, clean);
     let mut refined = Vec::with_capacity(ranked.len() + SHAPED_SINGLE_LAYOUTS);
+    // The refinement asks the callback before every boundary, so a cancel is seen inside one
+    // layout's refinement and not only between layouts.
+    let progress = RefCell::new(on_progress);
+    let cancelled = Cell::new(false);
+    let should_stop = || {
+        if !cancelled.get() && !(*progress.borrow_mut())(PlanProgress::Refine) {
+            cancelled.set(true);
+        }
+        cancelled.get()
+    };
     for &idx in &ranked {
-        if !on_progress(PlanProgress::Refine) {
+        if should_stop() {
             return None;
         }
         let group = &groups[group_of[idx]];
@@ -412,13 +494,18 @@ fn finish_shaped(
         } else {
             sanitize(&group.pool)
         };
-        refined.push(refine_shaped_capped(
+        let layout = refine_shaped_capped_cancellable(
             ctx,
             flat[idx],
             &pool,
             clean,
             input.settings,
-        ));
+            &should_stop,
+        );
+        if cancelled.get() {
+            return None;
+        }
+        refined.push(layout);
     }
 
     refined.extend(single_fit_layouts(
@@ -427,39 +514,34 @@ fn finish_shaped(
         SHAPED_SINGLE_LAYOUTS,
         ctx.model_volume,
     ));
-    Some(final_ranking_within(refined, &flat, &ranked, caps))
+    Some(final_ranking_valued(refined, &flat, &ranked, caps, clean))
+}
+
+/// [`partial_ranking_valued`] without caps and without rules.
+#[cfg(test)]
+#[must_use]
+pub fn partial_ranking(groups: &[LayoutGroup], extra: Vec<RoughLayout>) -> Vec<RoughLayout> {
+    partial_ranking_valued(groups, extra, LayoutCaps::NONE, &[])
 }
 
 /// The layouts to show when a plan was stopped before its refinement ran.
 ///
 /// Every layout of `groups` and of `extra` (single-stone and uniform layouts), unrefined,
-/// ranked and cut to [`FINAL_LAYOUTS`] by [`merge_and_rank_within`]. Empty when none has a
+/// ranked and cut to [`FINAL_LAYOUTS`] by [`merge_and_rank_valued`]. Empty when none has a
 /// stone.
+///
+/// Only the layouts `caps` admits (a design cap and a stone cap) are kept, ranked by their value
+/// under the orientation rules of `designs` (see [`Valuer`](super::Valuer)), the order the final
+/// ranking of the plan uses.
 #[must_use]
-pub fn partial_ranking(groups: &[LayoutGroup], extra: Vec<RoughLayout>) -> Vec<RoughLayout> {
-    partial_ranking_within(groups, extra, LayoutCaps::NONE)
-}
-
-/// [`partial_ranking`] keeping only layouts of at most `max_designs` different designs.
-#[must_use]
-pub fn partial_ranking_capped(
-    groups: &[LayoutGroup],
-    extra: Vec<RoughLayout>,
-    max_designs: usize,
-) -> Vec<RoughLayout> {
-    partial_ranking_within(groups, extra, LayoutCaps::designs_only(max_designs))
-}
-
-/// [`partial_ranking`] keeping only the layouts `caps` admits: its design cap and its stone
-/// cap.
-#[must_use]
-pub fn partial_ranking_within(
+pub fn partial_ranking_valued(
     groups: &[LayoutGroup],
     extra: Vec<RoughLayout>,
     caps: LayoutCaps,
+    designs: &[CandidateDesign],
 ) -> Vec<RoughLayout> {
     let (flat, _) = flatten_groups(groups);
     let mut all: Vec<RoughLayout> = flat.into_iter().cloned().collect();
     all.extend(extra);
-    merge_and_rank_within(all, FINAL_LAYOUTS, caps)
+    merge_and_rank_valued(all, FINAL_LAYOUTS, caps, designs)
 }

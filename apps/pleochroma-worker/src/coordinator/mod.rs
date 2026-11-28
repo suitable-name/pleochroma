@@ -9,10 +9,12 @@
 //!   the own lane with `pleochroma-dispatch`'s `LanePool`; [`tilt`] routes
 //!   `TiltCurvesRequest`s; `live_pass` (`adaptive-sampling` builds) forwards an adaptive
 //!   `LivePassRequest` whole to one idle joined worker; [`viewer`] sends
-//!   `StreamEvent::CapabilityChanged` between requests.
+//!   `StreamEvent::CapabilityChanged` between requests, only on a connection that has made
+//!   a stream request.
 
 #[cfg(feature = "beam")]
 mod beam_tiles;
+mod forward;
 mod job;
 mod lanes;
 mod listener;
@@ -20,6 +22,7 @@ mod listener;
 mod live_pass;
 mod liveness;
 mod registry;
+mod ri_range;
 #[cfg(test)]
 mod tests;
 mod tilt;
@@ -38,6 +41,7 @@ pub use live_pass::serve_live_pass;
 pub use registry::{
     Capacity, LivenessConfig, Registry, WorkerConn, WorkerEvent, WorkerHandle, WorkerInfo,
 };
+pub use ri_range::serve_ri_range;
 pub use tilt::serve_tilt;
 pub use viewer::{CapabilityWatch, read_message_watching};
 

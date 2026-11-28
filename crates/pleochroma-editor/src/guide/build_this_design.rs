@@ -541,8 +541,7 @@ fn plan_tiers(target: &Design, facts: &TierFacts, order: &[usize]) -> Vec<Planne
         plan.push(PlannedTier {
             code: codes
                 .get(original)
-                .map(|label| label.code.clone())
-                .unwrap_or_default(),
+                .map_or_default(|label| label.code.clone()),
             block,
             role: facts.roles[original],
             angle_deg: tier.angle_deg,

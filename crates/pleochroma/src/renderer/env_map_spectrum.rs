@@ -82,6 +82,47 @@ fn row_dot(m: &[f32; 3], v: [f32; 3]) -> f32 {
 /// non-negative for finite, non-negative-clamped input.
 #[must_use]
 pub fn rgb_to_spectral_radiance(rgb: [f32; 3], lambda_nm: f32) -> f32 {
+    SpectralBasis::at(lambda_nm).radiance(rgb)
+}
+
+/// The six bump values of the reconstruction at one wavelength: the three wide bumps of the
+/// neutral part and the three narrow bumps of the chroma part.
+///
+/// They depend on the wavelength alone, so a caller that looks up several texels at the same
+/// wavelength builds this once and calls [`Self::radiance`] for each; the result is
+/// bit-identical to [`rgb_to_spectral_radiance`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpectralBasis {
+    wide: [f32; 3],
+    narrow: [f32; 3],
+}
+
+impl SpectralBasis {
+    /// The bump values at `lambda_nm` (nanometres).
+    #[must_use]
+    pub fn at(lambda_nm: f32) -> Self {
+        Self {
+            wide: [
+                asymmetric_gaussian(lambda_nm, 615.0, 45.0, 65.0),
+                asymmetric_gaussian(lambda_nm, 545.0, 45.0, 45.0),
+                asymmetric_gaussian(lambda_nm, 465.0, 40.0, 45.0),
+            ],
+            narrow: [
+                asymmetric_gaussian(lambda_nm, 635.0, 28.0, 39.2),
+                asymmetric_gaussian(lambda_nm, 540.0, 28.0, 28.0),
+                asymmetric_gaussian(lambda_nm, 450.0, 25.2, 28.0),
+            ],
+        }
+    }
+
+    /// [`rgb_to_spectral_radiance`] at the wavelength these bumps were built for.
+    #[must_use]
+    pub fn radiance(&self, rgb: [f32; 3]) -> f32 {
+        radiance_from_basis(self, rgb)
+    }
+}
+
+fn radiance_from_basis(basis: &SpectralBasis, rgb: [f32; 3]) -> f32 {
     let r = rgb[0].max(0.0);
     let g = rgb[1].max(0.0);
     let b = rgb[2].max(0.0);
@@ -93,22 +134,16 @@ pub fn rgb_to_spectral_radiance(rgb: [f32; 3], lambda_nm: f32) -> f32 {
     let n_g = row_dot(&NEUTRAL_TO_BUMP[1], grey);
     let n_b = row_dot(&NEUTRAL_TO_BUMP[2], grey);
     let neutral = n_r.mul_add(
-        asymmetric_gaussian(lambda_nm, 615.0, 45.0, 65.0),
-        n_g.mul_add(
-            asymmetric_gaussian(lambda_nm, 545.0, 45.0, 45.0),
-            n_b * asymmetric_gaussian(lambda_nm, 465.0, 40.0, 45.0),
-        ),
+        basis.wide[0],
+        n_g.mul_add(basis.wide[1], n_b * basis.wide[2]),
     );
 
     let k_r = row_dot(&CHROMA_TO_BUMP[0], chroma);
     let k_g = row_dot(&CHROMA_TO_BUMP[1], chroma);
     let k_b = row_dot(&CHROMA_TO_BUMP[2], chroma);
     let saturated = k_r.mul_add(
-        asymmetric_gaussian(lambda_nm, 635.0, 28.0, 39.2),
-        k_g.mul_add(
-            asymmetric_gaussian(lambda_nm, 540.0, 28.0, 28.0),
-            k_b * asymmetric_gaussian(lambda_nm, 450.0, 25.2, 28.0),
-        ),
+        basis.narrow[0],
+        k_g.mul_add(basis.narrow[1], k_b * basis.narrow[2]),
     );
 
     (neutral + saturated).max(0.0)
@@ -185,6 +220,25 @@ mod tests {
                     rgb_to_spectral_radiance([l, l, l], lambda).to_bits(),
                     reference(l, lambda).to_bits(),
                     "grey {l} at {lambda} nm"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_shared_basis_gives_the_same_bits_as_the_one_shot_function() {
+        for lambda in [380.0, 450.0, 540.0, 615.0, 700.0, 780.0] {
+            let basis = SpectralBasis::at(lambda);
+            for rgb in [
+                [0.2, 0.7, 0.1],
+                [3.0, 3.0, 3.0],
+                [1.0, 0.0, 0.5],
+                [-1.0, 2.0, 9.0],
+            ] {
+                assert_eq!(
+                    basis.radiance(rgb).to_bits(),
+                    rgb_to_spectral_radiance(rgb, lambda).to_bits(),
+                    "{rgb:?} at {lambda} nm"
                 );
             }
         }

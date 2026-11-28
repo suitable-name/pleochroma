@@ -4,6 +4,7 @@
 //! one entry there. This file only defines what an entry holds.
 
 use super::{
+    context::needs_editor_design,
     rules::{Check, first_failure},
     state::CommandState,
 };
@@ -72,9 +73,14 @@ impl Command {
     ///
     /// # Errors
     ///
-    /// Returns the reason of the first requirement that fails.
+    /// Returns the reason of the first requirement that fails. A designing command also needs
+    /// the editor's design on the picture ([`needs_editor_design`]), checked after its own list.
     pub fn availability(&self, state: &CommandState) -> Result<(), &'static str> {
-        first_failure(self.requires, state)
+        first_failure(self.requires, state)?;
+        if needs_editor_design(self) {
+            Check::EditorDesignShown.verdict(state)?;
+        }
+        Ok(())
     }
 }
 

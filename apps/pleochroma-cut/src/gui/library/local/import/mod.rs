@@ -23,6 +23,6 @@ mod wiring;
 #[cfg(test)]
 pub use foreign::test_gem;
 pub use foreign::{ForeignFormat, convert_foreign_design, converted_asc_file_name};
-pub use measure::{apply_measured_metadata, merge_reimport_metadata};
+pub use measure::apply_measured_metadata;
 pub use pipeline::catch_file_panic;
 pub use wiring::setup_import_callback;

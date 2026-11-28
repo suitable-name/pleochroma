@@ -125,6 +125,7 @@ type UntouchedDetailColumnsRow = (
     Option<String>,  // pdf_file
     Option<String>,  // gem_file
     Option<i64>,     // shape_category
+    (i64, i64),      // concave_tiers, concave_facets (a pair: a tuple holds 12 at most to compare)
 );
 
 /// `(hw_ratio, cw_ratio, pw_ratio, symmetry_order, mirror_symmetry)` spot-check row.
@@ -140,7 +141,8 @@ fn read_untouched_detail_columns(db: &Database, entry_id: i64) -> UntouchedDetai
     db.conn
         .query_row(
             "SELECT page_url, diagram_image_name, diagram_image_data, competition_diagram,
-                    tw_ratio, uw_ratio, designer, source_citation, pdf_file, gem_file, shape_category
+                    tw_ratio, uw_ratio, designer, source_citation, pdf_file, gem_file, shape_category,
+                    concave_tiers, concave_facets
              FROM diagram_details WHERE entry_id = ?1",
             params![entry_id],
             |r| {
@@ -156,6 +158,7 @@ fn read_untouched_detail_columns(db: &Database, entry_id: i64) -> UntouchedDetai
                     r.get(8)?,
                     r.get(9)?,
                     r.get(10)?,
+                    (r.get(11)?, r.get(12)?),
                 ))
             },
         )
@@ -225,13 +228,15 @@ fn update_diagram_metadata_touches_only_its_own_fields_and_nothing_else() {
         pdf_file: Some("2002SSCMasters.pdf".to_string()),
         gem_file: Some("utopia.gem".to_string()),
         shape_category: Some("5".to_string()),
-        concave_tiers: 0,
-        concave_facets: 0,
+        // Non-zero, so a narrow edit that reset them to their default 0 would be seen.
+        concave_tiers: 2,
+        concave_facets: 14,
     };
     db.save_diagram_detail(&original, entry_id)
         .expect("save original detail");
 
     let before = read_untouched_detail_columns(&db, entry_id);
+    assert_eq!(before.11, (2, 14), "the concave counts are stored");
     let detail_id: i64 = db
         .conn
         .query_row(
@@ -336,7 +341,7 @@ fn update_diagram_metadata_touches_only_its_own_fields_and_nothing_else() {
 fn update_diagram_metadata_rejects_unknown_entry_id() {
     let path = temp_db_path("metadata_update_unknown");
     let db = Database::new(Some(path.to_str().unwrap())).expect("create migrated db");
-    let result = db.update_diagram_metadata(999_999, &MetadataUpdate::default());
+    let result = db.update_diagram_metadata(999_999, &MetadataUpdate::clear_all());
     assert!(result.is_err());
     let _ = std::fs::remove_file(&path);
 }
@@ -362,7 +367,7 @@ fn update_diagram_metadata_rejects_unparsable_numeric_text_naming_the_field() {
 
     let update = MetadataUpdate {
         refractive_index: Some("1,76".to_string()),
-        ..MetadataUpdate::default()
+        ..MetadataUpdate::clear_all()
     };
     let err = db
         .update_diagram_metadata(entry_id, &update)
@@ -384,6 +389,192 @@ fn update_diagram_metadata_rejects_unparsable_numeric_text_naming_the_field() {
         stored, None,
         "the rejected edit must write nothing, not the raw text"
     );
+    let _ = std::fs::remove_file(&path);
+}
+
+/// `save_diagram_detail` binds the numeric fields as numbers: text that is not a plain
+/// number becomes NULL, never a TEXT value (which would compare greater than every number
+/// and pass every `>=` range filter), while a whole number written as `96.0` still lands as
+/// the integer 96.
+#[test]
+fn save_diagram_detail_stores_unparsable_numeric_text_as_null() {
+    let path = temp_db_path("detail_lenient_numeric");
+    let db = Database::new(Some(path.to_str().unwrap())).expect("create migrated db");
+    let entry_id = db
+        .save_diagram_entry(
+            &FacetingDiagramEntry {
+                title: "Messy numbers".to_string(),
+                url: "local://messy-numbers.asc".to_string(),
+                design_id: String::new(),
+            },
+            LEGACY_SOURCE_ID,
+        )
+        .expect("save entry");
+    db.save_diagram_detail(
+        &FacetingDiagramDetail {
+            lw_ratio: Some("1,76".to_string()),
+            refractive_index: Some("n/a".to_string()),
+            volume: Some(String::new()),
+            hw_ratio: Some(" 0.61 ".to_string()),
+            index_gear: Some("96.0".to_string()),
+            symmetry_order: Some("eight".to_string()),
+            shape_category: Some("5".to_string()),
+            ..Default::default()
+        },
+        entry_id,
+    )
+    .expect("save detail");
+
+    let types: Vec<String> = db
+        .conn
+        .query_row(
+            "SELECT typeof(lw_ratio), typeof(refractive_index), typeof(volume),
+                    typeof(hw_ratio), typeof(index_gear), typeof(symmetry_order),
+                    typeof(shape_category)
+             FROM diagram_details WHERE entry_id = ?1",
+            params![entry_id],
+            |r| (0..7).map(|i| r.get(i)).collect(),
+        )
+        .expect("read column types");
+    assert_eq!(
+        types,
+        ["null", "null", "null", "real", "integer", "null", "integer"]
+    );
+    let stored_gear: i64 = db
+        .conn
+        .query_row(
+            "SELECT index_gear FROM diagram_details WHERE entry_id = ?1",
+            params![entry_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_gear, 96);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Changing `designer_info` clears the machine split of it (`designer`,
+/// `source_citation`), so the search no longer finds the design under the old name; an edit
+/// that leaves `designer_info` alone keeps the split.
+#[test]
+fn changing_the_designer_info_clears_the_split_designer_and_the_old_name_stops_matching() {
+    let path = temp_db_path("metadata_update_designer");
+    let db = Database::new(Some(path.to_str().unwrap())).expect("create migrated db");
+    let entry_id = db
+        .save_diagram_entry(
+            &FacetingDiagramEntry {
+                title: "Mirrored".to_string(),
+                url: "https://example.test/mirrored".to_string(),
+                design_id: String::new(),
+            },
+            LEGACY_SOURCE_ID,
+        )
+        .expect("save entry");
+    db.save_diagram_detail(
+        &FacetingDiagramDetail {
+            designer_info: Some("Smith, Jo; Gems Quarterly, 1994".to_string()),
+            designer: Some("Smith, Jo".to_string()),
+            source_citation: Some("Gems Quarterly, 1994".to_string()),
+            ..Default::default()
+        },
+        entry_id,
+    )
+    .expect("save detail");
+    let found = |term: &str| {
+        db.search_diagrams(term, None, None, &RangeFilter::default())
+            .expect("search")
+            .len()
+    };
+    assert_eq!(found("Smith"), 1);
+
+    // Same designer_info: the split stays.
+    db.update_diagram_metadata(
+        entry_id,
+        &MetadataUpdate {
+            designer_info: Some("Smith, Jo; Gems Quarterly, 1994".to_string()),
+            shape: Some("Round".to_string()),
+            ..MetadataUpdate::clear_all()
+        },
+    )
+    .expect("update with the same designer_info");
+    assert_eq!(found("Smith"), 1);
+
+    db.update_diagram_metadata(
+        entry_id,
+        &MetadataUpdate {
+            designer_info: Some("Smyth, Jo; Gems Quarterly, 1994".to_string()),
+            ..MetadataUpdate::clear_all()
+        },
+    )
+    .expect("correct the designer");
+    assert_eq!(found("Smith"), 0, "the old name must not match any more");
+    assert_eq!(found("Smyth"), 1);
+    let (designer, citation): (Option<String>, Option<String>) = db
+        .conn
+        .query_row(
+            "SELECT designer, source_citation FROM diagram_details WHERE entry_id = ?1",
+            params![entry_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((designer, citation), (None, None));
+
+    let _ = std::fs::remove_file(&path);
+}
+
+/// The detail edit and the revision-stamp bump are one transaction: when the bump cannot be
+/// written the edit is rolled back and the error is returned.
+#[test]
+fn update_diagram_metadata_rolls_back_when_the_revision_stamp_cannot_advance() {
+    let path = temp_db_path("metadata_update_atomic");
+    let db = Database::new(Some(path.to_str().unwrap())).expect("create migrated db");
+    let entry_id = db
+        .save_diagram_entry(
+            &FacetingDiagramEntry {
+                title: "Atomic".to_string(),
+                url: "local://atomic.asc".to_string(),
+                design_id: String::new(),
+            },
+            LEGACY_SOURCE_ID,
+        )
+        .expect("save entry");
+    db.save_diagram_detail(
+        &FacetingDiagramDetail {
+            shape: Some("Round".to_string()),
+            ..Default::default()
+        },
+        entry_id,
+    )
+    .expect("save detail");
+    db.conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER refuse_stamp BEFORE UPDATE OF updated_at ON diagram_entries
+             BEGIN SELECT RAISE(ABORT, 'stamp refused'); END;",
+        )
+        .expect("create the trigger");
+
+    let result = db.update_diagram_metadata(
+        entry_id,
+        &MetadataUpdate {
+            shape: Some("Oval".to_string()),
+            ..MetadataUpdate::clear_all()
+        },
+    );
+    assert!(result.is_err(), "a refused stamp must fail the edit");
+    let shape: Option<String> = db
+        .conn
+        .query_row(
+            "SELECT shape FROM diagram_details WHERE entry_id = ?1",
+            params![entry_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        shape.as_deref(),
+        Some("Round"),
+        "the detail edit must roll back with the stamp"
+    );
+
     let _ = std::fs::remove_file(&path);
 }
 
@@ -414,7 +605,7 @@ fn update_diagram_metadata_treats_blank_numeric_text_as_clearing_the_value() {
 
     let update = MetadataUpdate {
         refractive_index: Some(String::new()),
-        ..MetadataUpdate::default()
+        ..MetadataUpdate::clear_all()
     };
     db.update_diagram_metadata(entry_id, &update)
         .expect("a blank field must clear the value, not error");

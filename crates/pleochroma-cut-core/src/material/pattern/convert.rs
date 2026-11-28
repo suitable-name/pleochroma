@@ -25,7 +25,7 @@ pub const EXACT_COLOR_LABEL: &str = "Current Color";
 /// A row is usable when every number is finite and its centre, width and amplitude are positive
 /// (the rule of `GemMaterial::with_body_color_bands` and `absorption_bands_from_json`; a centre
 /// of zero would divide by zero in an energy band's `1e7 / centre`).
-fn usable(row: &[f32; 3]) -> bool {
+pub fn usable_row(row: &[f32; 3]) -> bool {
     row.iter().all(|v| v.is_finite()) && row[0] > 0.0 && row[1] > 0.0 && row[2] > 0.0
 }
 
@@ -43,7 +43,7 @@ fn usable(row: &[f32; 3]) -> bool {
 #[must_use]
 pub fn bands_from_rows(rows: &[[f32; 3]]) -> Vec<AbsorptionBand> {
     rows.iter()
-        .filter(|row| usable(row))
+        .filter(|row| usable_row(row))
         .map(|row| {
             if row[1] > ENERGY_WIDTH_THRESHOLD {
                 AbsorptionBand {
@@ -74,14 +74,15 @@ pub fn rows_carry_bands(bands: &[AbsorptionBand]) -> bool {
     bands
         .iter()
         .filter(|band| band.peak != 0.0)
-        .all(|band| usable(&[band.center_nm, band.width_nm, band.peak]) && keeps_shape(band))
+        .all(|band| usable_row(&[band.center_nm, band.width_nm, band.peak]) && keeps_shape(band))
 }
 
 /// Whether the row form carries every band set of `tensor` ([`rows_carry_bands`]).
 ///
 /// A tensor the rows cannot carry (a measured energy band narrower than 500 cm^-1 sigma, say)
-/// becomes a [`PatternColor::Variant`] of exact rows when a pattern is made of it. It never
-/// becomes a picked color with bands left out.
+/// becomes a [`PatternColor::Variant`] of exact rows when a pattern is made of it. Only when
+/// the exact rows are unusable too (more bands per ray than a variant holds, say) does it become
+/// a picked color, with the bands the row form cannot carry left out.
 #[must_use]
 pub fn rows_carry_tensor(tensor: &AbsorptionTensor) -> bool {
     [&tensor.o_ray, &tensor.e_ray]
@@ -110,7 +111,7 @@ pub fn pattern_holds_tensor(tensor: &AbsorptionTensor) -> bool {
 pub fn rows_from_bands(bands: &[AbsorptionBand]) -> Vec<[f32; 3]> {
     bands
         .iter()
-        .filter(|band| usable(&[band.center_nm, band.width_nm, band.peak]))
+        .filter(|band| usable_row(&[band.center_nm, band.width_nm, band.peak]))
         .filter(|band| {
             let kept = keeps_shape(band);
             if !kept {
@@ -170,7 +171,8 @@ pub(super) fn zone_absorption(zone: &PatternZone) -> Result<ZoneAbsorption, Patt
 ///
 /// A tensor the row form cannot carry ([`rows_carry_tensor`]) is kept exactly instead, as a
 /// [`PatternColor::Variant`] of its shape-tagged rows (key [`EXACT_COLOR_KEY`]): the rows of a
-/// picked color would leave its narrow energy bands out and change the stone's color.
+/// picked color would leave its narrow energy bands out and change the stone's color. If the
+/// exact rows are unusable ([`PatternTensorRows::is_usable`]), the picked color is all there is.
 pub(super) fn pattern_color(
     absorption: &ZoneAbsorption,
     lch_of: &impl Fn(&[[f32; 3]]) -> [f64; 3],

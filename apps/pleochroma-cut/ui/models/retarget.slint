@@ -16,6 +16,9 @@ export struct RetargetCandidateItem {
     yield_loss: string,
     // "Valid" for every option the list offers.
     verdict: string,
+    // The option changes the design's look: a facet row's share of its zone moves by more than
+    // a fifth, or rows swap their order of steepness. The list marks it.
+    look_changed: bool,
 }
 
 // "Retarget for material": reviews a `gui::editor::retarget::RetargetProposal` before
@@ -45,8 +48,10 @@ export global RetargetModel {
     in-out property <bool> scale_crown_by_ratio: false;
     in-out property <bool> crown_follows_pavilion: true;
 
-    // Optimize, Advanced only: score every option with a penalty for drifting from the
-    // design's table size and crown-to-pavilion ratio (`SearchSettings::keep_look`).
+    // Optimize, Advanced only: search only stones that keep the design's look (every facet
+    // row's share of its zone within a fifth, the rows in their order) and score every option
+    // with a penalty for drifting from the design's table size and crown-to-pavilion ratio
+    // (`SearchSettings::keep_look`).
     in-out property <bool> keep_look: true;
 
     // Advanced: may the girdle band thicken (up to +10 %) when its corners would otherwise

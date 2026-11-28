@@ -10,7 +10,6 @@
 //! numbers agree bit for bit.
 
 use super::{
-    OP_CAP,
     shaped::parallel::{even_chunks, run_lanes},
     types::{CandidateDesign, PlanProgress, PlanSettings, RoughBlock},
 };
@@ -50,19 +49,35 @@ pub struct Norm {
     /// `V / W^3`.
     pub f: f64,
     /// The orientation factor of each assignment (`1` for every assignment when the design has no
-    /// rule; `0` marks an assignment a Required rule does not allow). Every value
-    /// [`stone_value`] and [`Norm::value_at`] return is multiplied by it, so the table, the
-    /// uniform pass, the refinement and the shaped scalers all see the rule.
+    /// rule; [`FORBIDDEN`], a negative number, marks an assignment a Required rule does not
+    /// allow; `0` is a feasible assignment whose stone is worth nothing, which a Preferred rule
+    /// gives far enough off its target). Every value [`stone_value`] and [`Norm::value_at`]
+    /// return is multiplied by it, so the table, the uniform pass, the refinement and the
+    /// shaped scalers all see the rule.
     pub factors: [f64; 6],
 }
+
+/// The factor of an assignment a Required rule does not allow: below every factor a stone can
+/// be worth, so [`Norm::value_at`] answers `-inf`.
+pub const FORBIDDEN: f64 = -1.0;
 
 impl Norm {
     /// Normalise `design` (its `width` must be positive), with the factors of its orientation
     /// rule.
+    ///
+    /// Under a Required rule an assignment outside the tolerance gets [`FORBIDDEN`]; under a
+    /// Preferred rule a factor that has fallen to `0` stays `0`, a feasible stone of no value.
     pub(crate) fn of(design: &CandidateDesign) -> Self {
         let mut norm = Self::plain(design);
         if let Some(rule) = &design.orientation {
             norm.factors = rule.assignment_factors();
+            if !rule.is_preferred() {
+                for factor in &mut norm.factors {
+                    if *factor <= 0.0 {
+                        *factor = FORBIDDEN;
+                    }
+                }
+            }
         }
         norm
     }
@@ -80,7 +95,9 @@ impl Norm {
     }
 
     /// The value of a stone of finished width `k` under assignment `orient`: its volume times
-    /// the assignment's orientation factor, `-inf` when the factor forbids the assignment.
+    /// the assignment's orientation factor, `-inf` when the factor forbids the assignment
+    /// (a negative factor, see [`FORBIDDEN`]); a factor of `0` gives a feasible stone of value
+    /// `0`.
     ///
     /// For a design without a rule this is `f * k^3`, bit for bit.
     ///
@@ -94,6 +111,8 @@ impl Norm {
             base
         } else if factor > 0.0 {
             base * factor
+        } else if factor >= 0.0 {
+            0.0
         } else {
             f64::NEG_INFINITY
         }
@@ -227,23 +246,13 @@ fn cube_root(x: f64) -> f64 {
 /// proportions.
 const UNITS_PER_AXIS: f64 = 30.0;
 
-/// The DP operation estimate summed over the six cut orders: per order the bars
-/// (`a * b * c^2`), the slabs (`a * b^2`) and the root (`a^2`).
-fn op_estimate(cells: [usize; 3]) -> f64 {
-    let mut total = 0.0;
-    for order in super::types::CutOrder::ALL {
-        let [a, b, c] = order.axes().map(|i| cells[i] as f64);
-        total += (a * b * c).mul_add(c, (a * b).mul_add(b, a * a));
-    }
-    total
-}
-
 /// Choose the unit grid: [`UNITS_PER_AXIS`] units scaled to the rough's proportions,
-/// `8..=48` per axis, shrunk until the DP operation estimate is at most `3e9`.
+/// `8..=48` per axis.
 ///
-/// The shrink works in 5 % steps on all axes together and may take an axis
-/// below the 8-unit floor (never below 2). The shaped planner starts its own grid from these
-/// cells and clamps them to its caps (`shaped::grid`).
+/// With at most 48 units on an axis the six DPs cost at most about 33 million operations
+/// (`6 * (48^4 + 48^3 + 48^2)`), so the grid needs no shrink to stay within `OP_CAP`. The
+/// shaped planner starts its own grid from these cells and clamps them to its caps
+/// (`shaped::grid`).
 ///
 /// The grid never depends on the settings' stone cap or design cap: a stone cap is solved on
 /// this same grid (by the count DP of `dp_capped`), so a cap that does not bind changes
@@ -258,18 +267,11 @@ pub fn choose_grid(rough: &RoughBlock, settings: &PlanSettings) -> Grid {
         clippy::cast_sign_loss,
         reason = "the rounded value is a non-negative length ratio and is clamped to 8..=48 immediately"
     )]
-    let mut cells = if geomean > 0.0 {
+    let cells = if geomean > 0.0 {
         usable.map(|r| ((per_axis * r / geomean).round() as usize).clamp(8, 48))
     } else {
         [8usize; 3]
     };
-    loop {
-        let next = cells.map(|g| (g * 19 / 20).max(2));
-        if op_estimate(cells) <= OP_CAP || next == cells {
-            break;
-        }
-        cells = next;
-    }
     Grid::with_cells(rough, settings, cells)
 }
 

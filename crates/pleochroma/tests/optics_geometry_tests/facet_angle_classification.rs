@@ -14,7 +14,8 @@ use pleochroma::{FacetSpec, geometry::cuts::StandardGemCuts};
 // ---------------------------------------------------------------------------
 #[test]
 fn from_database_angles_classifies_by_facet_name_prefix_not_position() {
-    // With 4 rows, a purely positional split would call indices 0-1 pavilion and 2-3 crown.
+    // With 4 rows, a purely positional split (`tier_idx > total / 2`) calls indices 0-2
+    // pavilion and only index 3 crown.
     // A C-prefixed (crown) facet sits at index 0 and a P-prefixed (pavilion) facet at index 3,
     // so the test shows the facet name decides. Indices 1-2 are neutral filler with no C, P
     // or G marker and use the positional guess (not tested here).
@@ -202,10 +203,12 @@ fn from_database_angles_expands_n_girdle_facets_form() {
 
 #[test]
 fn from_database_angles_bails_out_to_srb_when_mostly_unparseable() {
-    // 3 of 4 angle strings are garbage (75% unparseable, well over the bail-out
+    // 3 of 8 angle strings are garbage (37.5% unparseable, over the 10% bail-out
     // threshold) -- the function must refuse to build a solid out of fabricated
     // angles and fall back to the built-in standard_round_brilliant() table instead.
-    let angles = vec![
+    // The 5 good rows carry 2 indices each, so they alone would yield 10 planes, above the
+    // 4-plane floor: only the unparseable-fraction rule can produce the fallback here.
+    let mut angles = vec![
         FacetSpec {
             facet: "1".into(),
             angle: "not-a-number".into(),
@@ -224,19 +227,18 @@ fn from_database_angles_bails_out_to_srb_when_mostly_unparseable() {
             index: "30".into(),
             notes: String::new(),
         },
-        FacetSpec {
-            facet: "4".into(),
-            angle: "40.00\u{b0}".into(),
-            index: "40".into(),
-            notes: String::new(),
-        },
     ];
+    angles.extend((4..9).map(|i| FacetSpec {
+        facet: format!("{i}"),
+        angle: "40.00\u{b0}".into(),
+        index: "10-20".into(),
+        notes: String::new(),
+    }));
 
     let planes = StandardGemCuts::from_database_angles(&angles, 96);
     let srb = StandardGemCuts::standard_round_brilliant();
     assert_eq!(
-        planes.len(),
-        srb.len(),
+        planes, srb,
         "should bail out to standard_round_brilliant() when most angle values are unparseable"
     );
 }
@@ -269,5 +271,214 @@ fn from_database_angles_skips_single_bad_row_without_bailing_out() {
         planes.len(),
         10,
         "the single unparseable row should be skipped, not fabricated or bailed out on"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Signed angles. GemCad writes the pavilion angle with a minus sign: a negative angle votes
+// "pavilion" (after the explicit facet-name and index markers), then its magnitude is used for
+// the normal and the offset.
+// ---------------------------------------------------------------------------
+
+/// Builds one schedule row.
+fn spec(facet: &str, angle: &str, index: &str, notes: &str) -> FacetSpec {
+    FacetSpec {
+        facet: facet.into(),
+        angle: angle.into(),
+        index: index.into(),
+        notes: notes.into(),
+    }
+}
+
+/// Appends three filler rows of three indices each, so the schedule stays above the
+/// 4-plane floor and the rows under test (placed first) survive unchanged.
+fn with_filler(mut rows: Vec<FacetSpec>) -> Vec<FacetSpec> {
+    rows.extend((0..3).map(|i| spec(&format!("filler{i}"), "45.00\u{b0}", "1,2,3", "")));
+    rows
+}
+
+fn normal_of(plane: &pleochroma::geometry::GpuFacetPlane) -> Vec3 {
+    Vec3::from(plane.normal)
+}
+
+#[test]
+fn from_database_angles_reads_a_negative_angle_as_pavilion_using_its_magnitude() {
+    let theta = 41.0f32.to_radians();
+    // Pavilion taper: the plane passes through (r = 1, y = -0.02) of the girdle.
+    let want_offset = -0.02f32.mul_add(theta.cos(), theta.sin());
+    // Index 24 of 96 teeth is a quarter turn: azimuth +Z, so the horizontal part of the
+    // normal is (0, sin(theta)) and a reversed sign would put it at -Z.
+    let want_normal = Vec3::new(0.0, -theta.cos(), theta.sin());
+
+    // A P-named row, an unnamed row (the sign decides) and an unnamed row whose notes say
+    // "crown" (the sign still decides: it is checked before the notes).
+    for (facet, notes) in [("P1", ""), ("7", ""), ("7", "crown facets")] {
+        let rows = with_filler(vec![spec(facet, "-41.00\u{b0}", "24", notes)]);
+        let planes = StandardGemCuts::from_database_angles(&rows, 96);
+        assert_eq!(planes.len(), 10, "facet {facet:?}, notes {notes:?}");
+        let n = normal_of(&planes[0]);
+        assert!(
+            (n - want_normal).length() < 1e-4,
+            "facet {facet:?}, notes {notes:?}: normal {n:?}, want {want_normal:?}"
+        );
+        assert!(
+            (planes[0].d - want_offset).abs() < 1e-5,
+            "facet {facet:?}, notes {notes:?}: offset {}, want {want_offset} (not the culet \
+             flat -0.88)",
+            planes[0].d
+        );
+    }
+
+    // The signed row is the same plane as its P-named positive twin.
+    let signed = StandardGemCuts::from_database_angles(
+        &with_filler(vec![spec("7", "-41.00\u{b0}", "24", "")]),
+        96,
+    );
+    let named = StandardGemCuts::from_database_angles(
+        &with_filler(vec![spec("P1", "41.00\u{b0}", "24", "")]),
+        96,
+    );
+    assert_eq!(signed[0], named[0]);
+}
+
+#[test]
+fn from_database_angles_puts_a_signed_girdle_row_on_the_girdle() {
+    // "-90.00" and "90.00" are both girdle rows: offset -1 (the girdle at radius 1) and a
+    // horizontal normal, eight facets a 45 degree turn apart.
+    for angle in ["-90.00\u{b0}", "90.00\u{b0}"] {
+        let rows = with_filler(vec![spec("G1", angle, "8 girdle facets", "")]);
+        let planes = StandardGemCuts::from_database_angles(&rows, 96);
+        assert_eq!(planes.len(), 8 + 9, "angle {angle}");
+        for (i, p) in planes[..8].iter().enumerate() {
+            let n = normal_of(p);
+            let phi = std::f32::consts::FRAC_PI_4 * i as f32;
+            assert!(
+                n.y.abs() < 1e-5,
+                "angle {angle}, facet {i}: normal must be horizontal, got {n:?}"
+            );
+            assert!(
+                (n.x - phi.cos()).abs() < 1e-4 && (n.z - phi.sin()).abs() < 1e-4,
+                "angle {angle}, facet {i}: azimuth should be {i} x 45 degrees, got {n:?}"
+            );
+            assert!(
+                (p.d + 1.0).abs() < 1e-6,
+                "angle {angle}, facet {i}: girdle offset must be -1, got {}",
+                p.d
+            );
+        }
+    }
+}
+
+#[test]
+fn from_database_angles_handles_an_angle_above_90_degrees() {
+    // Above 90 degrees the row still lands on the girdle offset (-1) and the normal follows
+    // the side formula with the real angle: the crown row tilts to y = cos(120) = -0.5, the
+    // pavilion row to y = +0.5, both with horizontal part sin(120) along +Z. The side is
+    // decided by the facet name.
+    let theta = 120.0f32.to_radians();
+    let cases = [("C1", theta.cos()), ("P1", -theta.cos())];
+    for (facet, want_y) in cases {
+        let rows = with_filler(vec![spec(facet, "120.00\u{b0}", "24", "")]);
+        let planes = StandardGemCuts::from_database_angles(&rows, 96);
+        assert_eq!(planes.len(), 10, "facet {facet}");
+        let n = normal_of(&planes[0]);
+        let want = Vec3::new(0.0, want_y, theta.sin());
+        assert!(
+            (n - want).length() < 1e-4,
+            "facet {facet}: normal {n:?}, want {want:?}"
+        );
+        assert!(
+            (planes[0].d + 1.0).abs() < 1e-6,
+            "facet {facet}: offset {}, want -1",
+            planes[0].d
+        );
+    }
+}
+
+#[test]
+fn from_database_angles_uses_flat_offsets_below_5_degrees_by_side() {
+    // Crown table flat -0.32; pavilion culet flat -0.88, whether the pavilion side comes
+    // from the facet name or from the sign.
+    let cases = [
+        ("C1", "4.00\u{b0}", -0.32),
+        ("P1", "4.00\u{b0}", -0.88),
+        ("7", "-4.00\u{b0}", -0.88),
+    ];
+    for (facet, angle, want) in cases {
+        let rows = with_filler(vec![spec(facet, angle, "", "")]);
+        let planes = StandardGemCuts::from_database_angles(&rows, 96);
+        assert!(
+            (planes[0].d - want).abs() < 1e-6,
+            "facet {facet}, angle {angle}: offset {}, want {want}",
+            planes[0].d
+        );
+    }
+}
+
+#[test]
+fn from_database_angles_reads_the_remaining_markers_and_separators() {
+    // Rows: "T" at angle 0 (table), bare "C", lower-case "c2", lower-case "p2" at the last
+    // position (the positional guess would call it crown). Positions 0 to 2 are pavilion by
+    // position, so a crown result there comes from the marker.
+    let rows = vec![
+        spec("T", "0.00\u{b0}", "", ""),
+        spec("C", "30.00\u{b0}", "0", ""),
+        spec("c2", "30.00\u{b0}", "0", ""),
+        spec("p2", "30.00\u{b0}", "0", ""),
+    ];
+    let planes = StandardGemCuts::from_database_angles(&rows, 96);
+    assert_eq!(planes.len(), 4);
+    for (i, want_crown) in [true, true, true, false].into_iter().enumerate() {
+        let y = normal_of(&planes[i]).y;
+        assert_eq!(y > 0.0, want_crown, "row {i}: normal y = {y}");
+    }
+
+    // Positional fallback and the notes rule: four unnamed positive rows. Only the last is
+    // crown by position; the first says "crown" in its notes.
+    let rows = vec![
+        spec("5", "45.00\u{b0}", "0", "Crown main"),
+        spec("5", "45.00\u{b0}", "0", ""),
+        spec("5", "45.00\u{b0}", "0", ""),
+        spec("5", "45.00\u{b0}", "0", ""),
+    ];
+    let planes = StandardGemCuts::from_database_angles(&rows, 96);
+    assert_eq!(planes.len(), 4);
+    for (i, want_crown) in [true, false, false, true].into_iter().enumerate() {
+        let y = normal_of(&planes[i]).y;
+        assert_eq!(y > 0.0, want_crown, "positional row {i}: normal y = {y}");
+    }
+
+    // The index text splits on commas, dashes, spaces and semicolons.
+    let rows = with_filler(vec![spec("C1", "40.00\u{b0}", "10;20-30 40,50", "")]);
+    assert_eq!(
+        StandardGemCuts::from_database_angles(&rows, 96).len(),
+        5 + 9
+    );
+
+    // A gear of 0 teeth is read as 96.
+    let rows = with_filler(vec![spec("C1", "40.00\u{b0}", "12 girdle facets", "")]);
+    assert_eq!(
+        StandardGemCuts::from_database_angles(&rows, 0),
+        StandardGemCuts::from_database_angles(&rows, 96)
+    );
+}
+
+#[test]
+fn from_database_angles_bails_out_above_ten_percent_unparseable_not_at_ten_percent() {
+    let good = |i: usize| spec(&format!("{i}"), "30.00\u{b0}", "", "");
+    let bad = || spec("bad", "garbage", "", "");
+
+    // 1 of 10 rows is exactly 10 percent: kept, 9 planes.
+    let mut rows: Vec<FacetSpec> = (0..9).map(good).collect();
+    rows.push(bad());
+    assert_eq!(StandardGemCuts::from_database_angles(&rows, 96).len(), 9);
+
+    // 2 of 10 is above the threshold: the standard round brilliant.
+    let mut rows: Vec<FacetSpec> = (0..8).map(good).collect();
+    rows.push(bad());
+    rows.push(bad());
+    assert_eq!(
+        StandardGemCuts::from_database_angles(&rows, 96),
+        StandardGemCuts::standard_round_brilliant()
     );
 }

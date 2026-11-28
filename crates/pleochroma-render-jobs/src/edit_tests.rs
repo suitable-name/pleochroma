@@ -7,7 +7,7 @@ use crate::{
     },
     format_for,
     job::{
-        JOB_FORMAT_VERSION, JobKind, OverlaySelection, TiltVideoJob,
+        JOB_FORMAT_VERSION, JobKind, MetricCurvesData, OverlaySelection, TiltVideoJob,
         test_support::{curves, posed_still_job, still_job, video_job, zoned_still_job},
     },
     state::JobState,
@@ -317,7 +317,7 @@ fn switching_the_overlay_off_removes_the_curves() {
     let after = edit.apply(&before).expect("the overlay goes off");
     let v = video(&after);
     assert!(v.curves.is_none());
-    assert!(v.more_curves.is_empty());
+    assert_eq!(v.more_curves, [] as [MetricCurvesData; 0]);
     assert!(edit.changes_pixels(&before));
 }
 
@@ -486,7 +486,7 @@ fn locating_an_hdr_map_changes_the_path_only() {
     );
     assert_eq!(
         source.sha256_hex,
-        before.hdr.expect("the video has a map").sha256_hex
+        before.hdr.as_ref().expect("the video has a map").sha256_hex
     );
     assert!(!edit.changes_pixels(&before));
     assert!(matches!(

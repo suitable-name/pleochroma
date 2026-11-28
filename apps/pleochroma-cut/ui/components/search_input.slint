@@ -9,6 +9,9 @@ export component SearchInput inherits Rectangle {
     in property <string> placeholder-text;
     // Called on every change, with the new text (as `LineEdit.edited`).
     callback edited(string);
+    // The input has the keyboard focus (a click, Tab or `focus-input`). A host that reacts to
+    // the focus watches this property from outside any popup.
+    out property <bool> focused: input.has-focus;
 
     // Puts the caret here (the Ctrl+F shortcuts). Not `focus()`: every element has that one
     // and it cannot be overridden.
@@ -44,11 +47,9 @@ export component SearchInput inherits Rectangle {
         selection-foreground-color: Theme.text-primary;
         single-line: true;
         vertical-alignment: center;
-        // The typing part is a control of its own for a screen reader and the UI tests; the
-        // suffix keeps it apart from the box that carries the name.
-        accessible-role: text-input;
-        accessible-label: root.accessible-label + " Field";
-        accessible-placeholder-text: root.placeholder-text;
+        // The box around it carries the text-input role, name, value and placeholder for a
+        // screen reader and the UI tests; this element exposes none of them a second time.
+        accessible-role: none;
         edited => { root.edited(self.text); }
     }
 }

@@ -14,33 +14,45 @@
 //! structured starts from the best finalist (the flat component removed, one band at the most
 //! absorbed channel) are staged too, and the lowest total objective wins. A warm start is one
 //! plain run with every parameter free.
+//!
+//! # Warm starts of [`fit_records_with`]
+//!
+//! A caller that holds the solution of an earlier fit of nearly the same records (the roughness
+//! search of `fit_colour`, the base geometry of the zone refinement) hands it in as
+//! [`FitStarts`]: one solution vector per model kind. A start is used only for the model of its
+//! own kind and only when its length is `model.n_params() + view_count`; any other start is
+//! ignored and the model is fitted cold. A model without a start is fitted cold as before.
+//!
+//! The safety rule: a warm fit is taken as it is when it converged. When it did not (or failed),
+//! the model is fitted cold as well and the fit with the lower objective (`normal.cost`, a
+//! non-finite one after every finite one) is kept; on equal objectives the cold one. A start
+//! that helps nothing therefore costs time but never gives a worse result. The progress reports
+//! stay non-decreasing: the warm attempt reports nothing until it is accepted. `FitStarts::trusted`
+//! switches the rule off (the warm fit is taken as it is), for the zone refinement.
 
 use std::sync::atomic::AtomicBool;
 
-use pleochroma::{
-    color::body_color::{body_color, delta_e_2000},
-    optics::{
-        absorption::{AbsorptionTensor, BODY_COLOR_BASIS_NM},
-        zoning::ZoneAbsorption,
-    },
-};
+use pleochroma::optics::absorption::BODY_COLOR_BASIS_NM;
 
 use super::{
     FitConfig, FitError, FitProgress, FitStage, ObservedView,
     diagnostics::{SUGGEST_MORAN, SUGGEST_RMS, lovo, structure},
     extremes::{ExtremeInput, constrained_extremes},
-    linalg::{inverse_spd_ridged, trace_product},
-    lm::{LmOutcome, LmSettings, bounds, run_lm},
+    lm::{LmOutcome, LmSettings, LmStop, bounds, run_lm},
     models::{ChromophoreModel, FitModel, PriorContext, SmoothBasisModel},
-    output::{
-        BIRGE_THRESHOLD, ColourFit, FIT_VERSION, FitWarning, ModelFit, ModelKind, WarningKind,
-    },
-    par::{inner_threads, par_map_progress},
-    predict::{candidate_point, face_up_path_mm, metamer_steps, predictions, zone_lab},
+    output::{ColourFit, FIT_VERSION, FitWarning, ModelFit, ModelKind, WarningKind},
+    par::{collect_ok, inner_threads, par_map_progress},
+    predict::{candidate_point, metamer_steps, predictions},
     problem::{Normal, Problem},
     select::{Candidate, compare},
 };
-use crate::rough_plan::colour_fit::forward::{ForwardRecords, status};
+use crate::rough_plan::colour_fit::forward::ForwardRecords;
+
+mod posterior;
+mod warnings;
+
+use posterior::{EXPORT_DELTA_E_NOTICE, Posterior, export_misfit, posterior};
+use warnings::collect_warnings;
 
 /// A converged fit of one model.
 pub(super) struct Fitted {
@@ -52,20 +64,46 @@ pub(super) struct Fitted {
     /// round (one entry for a warm start).
     pub iterations_per_stage: Vec<usize>,
     pub converged: bool,
+    /// Why the last run stopped.
+    pub stop: LmStop,
     pub seed_costs: Vec<f64>,
     pub l1: Vec<f64>,
 }
 
-fn collect_ok<T>(results: Vec<Option<Result<T, FitError>>>) -> Result<Vec<T>, FitError> {
-    let mut out = Vec::with_capacity(results.len());
-    for result in results {
-        match result {
-            None => return Err(FitError::Cancelled),
-            Some(Err(e)) => return Err(e),
-            Some(Ok(value)) => out.push(value),
-        }
+/// The solutions of the fitted models: the start of a later fit of nearly the same records.
+///
+/// [`fit_records_with`] gives one entry per fitted model back (in model order) and takes them as
+/// the warm start of the next fit; see the module docs for when a start is used.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FitStarts {
+    /// The model kind and its solution vector (the model's parameters, then one log-gain per
+    /// view).
+    pub entries: Vec<(ModelKind, Vec<f64>)>,
+    /// Take a warm fit as it is, converged or not (default `false`: the safety rule of the module
+    /// docs applies). For a caller that compares fits of neighboring geometries and cannot afford
+    /// a cold fit per evaluation (the zone refinement).
+    pub trusted: bool,
+}
+
+impl FitStarts {
+    /// The solution stored for `kind`, if any.
+    #[must_use]
+    pub fn get(&self, kind: ModelKind) -> Option<&[f64]> {
+        self.entries
+            .iter()
+            .find(|(k, _)| *k == kind)
+            .map(|(_, x)| x.as_slice())
     }
-    Ok(out)
+}
+
+/// The key a start is ranked by: its objective, with a non-finite one after every finite one.
+/// `total_cmp` would order a NaN by its sign bit.
+const fn rank_key(cost: f64) -> f64 {
+    if cost.is_finite() {
+        cost
+    } else {
+        f64::INFINITY
+    }
 }
 
 /// Runs three stages from `x0` (its gains are reset to 1):
@@ -220,7 +258,11 @@ fn multi_start(
     let seed_costs: Vec<f64> = stage_one.iter().map(|o| o.normal.cost).collect();
 
     let mut order: Vec<usize> = (0..stage_one.len()).collect();
-    order.sort_by(|&a, &b| seed_costs[a].total_cmp(&seed_costs[b]).then(a.cmp(&b)));
+    order.sort_by(|&a, &b| {
+        rank_key(seed_costs[a])
+            .total_cmp(&rank_key(seed_costs[b]))
+            .then(a.cmp(&b))
+    });
     let finalists: Vec<usize> = order.into_iter().take(config.finalists.max(1)).collect();
 
     let staged = {
@@ -255,10 +297,8 @@ fn multi_start(
         .iter()
         .enumerate()
         .min_by(|(ia, a), (ib, b)| {
-            a.out
-                .normal
-                .cost
-                .total_cmp(&b.out.normal.cost)
+            rank_key(a.out.normal.cost)
+                .total_cmp(&rank_key(b.out.normal.cost))
                 .then(ia.cmp(ib))
         })
         .map(|(i, _)| i)
@@ -303,14 +343,17 @@ fn multi_start(
         .chain(extras)
         .enumerate()
         .min_by(|(ia, a), (ib, b)| {
-            a.out
-                .normal
-                .cost
-                .total_cmp(&b.out.normal.cost)
+            rank_key(a.out.normal.cost)
+                .total_cmp(&rank_key(b.out.normal.cost))
                 .then(ia.cmp(ib))
         })
         .map(|(_, s)| s)
         .ok_or(FitError::Numerical("no start produced a fit"))?;
+    if !best.out.normal.cost.is_finite() {
+        return Err(FitError::Numerical(
+            "every start ended with a non-finite objective",
+        ));
+    }
     progress(1.0);
     Ok((best.out, seed_costs, best.stages))
 }
@@ -380,126 +423,91 @@ pub(super) fn fit_model_reporting(
     Ok(Fitted {
         x: best.x,
         normal: best.normal,
-        iterations: best.iterations,
+        iterations: stages.iter().sum(),
         iterations_per_stage: stages,
         converged: best.converged,
+        stop: best.stop,
         seed_costs,
         l1,
     })
 }
 
-/// The face-up colour difference (CIEDE2000) from which the refit of the exported spectrum is
-/// reported as a warning.
-const EXPORT_DELTA_E_NOTICE: f64 = 0.5;
-
-/// `erf(x)` for `x >= 0` (Abramowitz and Stegun 7.1.26, absolute error below 1.5e-7).
-fn erf(x: f64) -> f64 {
-    let t = 1.0 / (1.0 + 0.327_591_1 * x);
-    let poly = t
-        * (0.254_829_592
-            + t * (-0.284_496_736
-                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
-    1.0 - poly * (-x * x).exp()
-}
-
-/// The expectation of the Huber-weighted square `min(u^2, k |u|)` of a standard normal `u`:
-/// `erf(k / sqrt 2)`. The Birge ratio of a Huber fit divides by it, so that it is 1 for honest
-/// noise.
-fn huber_expectation(k: f64) -> f64 {
-    erf(k / std::f64::consts::SQRT_2)
-}
-
-/// The largest absorption difference (per mm, 5 nm grid from 400 to 700 nm) and the largest
-/// face-up CIEDE2000 (every zone, size and illuminant of the prediction settings) between the
-/// fitted spectra of `model` at `params` and the exported `tensors`.
-fn export_misfit(
-    model: &dyn FitModel,
-    params: &[f64],
-    tensors: &[AbsorptionTensor],
-    config: &FitConfig,
-) -> (f64, f64) {
-    let (mut worst_alpha, mut worst_de) = (0.0_f64, 0.0_f64);
-    for (zone, tensor) in tensors.iter().enumerate() {
-        let exported = ZoneAbsorption::per_mm(tensor.clone());
-        for i in 0..=60 {
-            let lambda = 400.0 + 5.0 * f64::from(i);
-            let difference =
-                (model.alpha(zone, lambda, params) - exported.alpha(lambda, None)).abs();
-            worst_alpha = worst_alpha.max(difference);
-        }
-        for size_mm in config.prediction.sizes() {
-            let path_mm = face_up_path_mm(size_mm, config.prediction.model_width_units);
-            for &illuminant in &config.prediction.illuminants {
-                let fitted = zone_lab(model.as_spectral(), zone, params, path_mm, illuminant);
-                let refit = body_color(
-                    |lambda| exported.alpha(lambda, None).max(0.0),
-                    path_mm,
-                    illuminant,
-                )
-                .lab;
-                let de = delta_e_2000(fitted, refit);
-                if de.is_finite() {
-                    worst_de = worst_de.max(de);
-                }
-            }
-        }
-    }
-    (worst_alpha, worst_de)
-}
-
-/// The report of one fitted model (the information criterion is filled in by the comparison),
-/// and the warnings that belong to it.
+/// Fits `model` from the solution `start` when there is one that fits it, else cold.
 ///
-/// * The Birge ratio `R = chi2_robust / (erf(k / sqrt 2) (n_data - effective_params))` (the
-///   Huber-weighted chi-square, so that a few outliers the loss already down-weights do not
-///   widen the covariance) inflates the covariance by `R` when it exceeds [`BIRGE_THRESHOLD`]
-///   (the noise model was too small; protects real photos too).
-/// * The metamer spread comes from the constrained extremisation of `extremes` with `Delta`
-///   the Birge ratio when it exceeds [`BIRGE_THRESHOLD`], else 1.
+/// A start is used when its length is `model.n_params() + problem.view_count()`; any other start
+/// is ignored. A warm fit that converged (or any warm fit when `trusted`) is taken as it is.
+/// Otherwise (it did not converge, or it failed for another reason than cancellation) the model
+/// is fitted cold as well and the fit with the lower objective is kept, the cold one on equal
+/// objectives. `progress` gets nothing from the warm attempt until it is accepted, so the
+/// reports stay non-decreasing.
+fn fit_from_start(
+    problem: &Problem<'_>,
+    model: &dyn FitModel,
+    config: &FitConfig,
+    cancel: &AtomicBool,
+    start: Option<&[f64]>,
+    trusted: bool,
+    progress: &mut dyn FnMut(f32),
+) -> Result<Fitted, FitError> {
+    let usable = start.filter(|x| x.len() == model.n_params() + problem.view_count());
+    let Some(x) = usable else {
+        return fit_model_reporting(problem, model, config, cancel, None, progress);
+    };
+    let warm = match fit_model_reporting(problem, model, config, cancel, Some(x), &mut |_| {}) {
+        Ok(fitted) => Some(fitted),
+        Err(FitError::Cancelled) => return Err(FitError::Cancelled),
+        Err(_) => None,
+    };
+    if let Some(fitted) = warm {
+        if fitted.converged || trusted {
+            progress(1.0);
+            return Ok(fitted);
+        }
+        #[cfg(test)]
+        super::seam::count_fallback();
+        let cold = fit_model_reporting(problem, model, config, cancel, None, progress)?;
+        return Ok(
+            if rank_key(fitted.normal.cost) < rank_key(cold.normal.cost) {
+                fitted
+            } else {
+                cold
+            },
+        );
+    }
+    #[cfg(test)]
+    super::seam::count_fallback();
+    fit_model_reporting(problem, model, config, cancel, None, progress)
+}
+
+/// The report of one fitted model (the information criterion is filled in by the caller after
+/// the comparison), and the warnings that belong to it.
+///
+/// * The metamer spread comes from the constrained extremisation of `extremes` with `Delta` the
+///   Birge ratio when it exceeds [`BIRGE_THRESHOLD`](super::output::BIRGE_THRESHOLD), else 1. It is the long part of this
+///   function and runs only when `spread_progress` is given; without it the spread fields of the
+///   predictions are 0 (not computed), and every other figure is the same.
 /// * The exported tensors may differ from the fitted spectrum (the smooth basis is refitted onto
 ///   seven bands); a face-up colour change of [`EXPORT_DELTA_E_NOTICE`] or more is a
 ///   [`WarningKind::ExportRefit`] warning.
 ///
-/// `progress` gets the finished share of the constrained search in `0.0..=1.0` (the search is
-/// the long part of this function).
+/// `spread_progress` gets the finished share of the constrained search in `0.0..=1.0`.
 ///
 /// # Errors
 ///
 /// [`FitError::Cancelled`] and the forward evaluator's errors (the constrained search evaluates
 /// the data term).
-pub(super) fn build_model_fit(
+fn build_model_fit(
     problem: &Problem<'_>,
     model: &dyn FitModel,
     fitted: &Fitted,
+    posterior: &Posterior,
     config: &FitConfig,
     cancel: &AtomicBool,
-    progress: &mut dyn FnMut(f32),
+    spread_progress: Option<&mut dyn FnMut(f32)>,
 ) -> Result<(ModelFit, Vec<FitWarning>), FitError> {
     let np = model.n_params();
     let nv = problem.view_count();
     let n = np + nv;
-    let (mut covariance, _ridge) = inverse_spd_ridged(&fitted.normal.h, n);
-    let data_h: Vec<f64> = fitted
-        .normal
-        .h
-        .iter()
-        .zip(&fitted.normal.h_prior)
-        .map(|(h, p)| h - p)
-        .collect();
-    let effective_params = trace_product(&covariance, &data_h, n);
-    let dof = (fitted.normal.n_data as f64 - effective_params).max(1.0);
-    let birge_ratio = fitted.normal.chi2_robust / (huber_expectation(config.huber_k) * dof);
-    let inflate = birge_ratio.is_finite() && birge_ratio > BIRGE_THRESHOLD;
-    if inflate {
-        for value in &mut covariance {
-            *value *= birge_ratio;
-        }
-    }
-    let threshold = if inflate { birge_ratio } else { 1.0 };
-    // The metric of the unverified (ellipsoid) figure: the data alone plus the gain prior
-    // (calibration knowledge), without the model's smoothness and magnitude priors.
-    let gain_h = problem.gain_prior_hessian(np);
-    let metric: Vec<f64> = data_h.iter().zip(&gain_h).map(|(d, g)| d + g).collect();
     let names = model.param_names();
     let (lo, hi) = bounds(model, nv);
     let at_bound: Vec<String> = (0..np)
@@ -508,27 +516,48 @@ pub(super) fn build_model_fit(
         .filter(|&i| fitted.x[i] >= hi[i] - 1e-9)
         .map(|i| names[i].clone())
         .collect();
-    let steps = metamer_steps(&metric, n, np, threshold);
-    let unverified: Vec<Vec<f64>> = steps
-        .iter()
-        .map(|step| candidate_point(&fitted.x, step, 1.0, &lo, &hi))
-        .collect();
-    let verified = constrained_extremes(
-        &ExtremeInput {
-            problem,
-            model,
-            fit: &fitted.x,
-            delta: threshold,
-            // The semi-axes of the data ellipsoid point along the weakest data directions,
-            // which is where the metamers are.
-            extra_starts: &unverified,
-            config,
-            cancel,
-        },
-        progress,
-    )?;
+    let (verified, unverified) = if let Some(progress) = spread_progress {
+        // The metric of the unverified (ellipsoid) figure: the data alone plus the gain prior
+        // (calibration knowledge), without the model's smoothness and magnitude priors.
+        let gain_h = problem.gain_prior_hessian(np);
+        let metric: Vec<f64> = posterior
+            .data_h
+            .iter()
+            .zip(&gain_h)
+            .map(|(d, g)| d + g)
+            .collect();
+        let steps = metamer_steps(&metric, n, np, posterior.threshold);
+        let unverified: Vec<Vec<f64>> = steps
+            .iter()
+            .map(|step| candidate_point(&fitted.x, step, 1.0, &lo, &hi))
+            .collect();
+        let verified = constrained_extremes(
+            &ExtremeInput {
+                problem,
+                model,
+                fit: &fitted.x,
+                delta: posterior.threshold,
+                // The semi-axes of the data ellipsoid point along the weakest data directions,
+                // which is where the metamers are.
+                extra_starts: &unverified,
+                config,
+                cancel,
+            },
+            progress,
+        )?;
+        (verified, unverified)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let zone_tensors = model.tensors(&fitted.x[..np]);
-    let mut warnings = Vec::new();
+    let mut warnings = posterior.warnings.clone();
+    // What the model's resolver did not apply as given, once, at the fitted parameters.
+    for note in model.resolver_notes(&fitted.x[..np]) {
+        warnings.push(FitWarning {
+            kind: WarningKind::ResolverNote,
+            message: format!("the {} model: {note}", model.kind().name()),
+        });
+    }
     let (alpha_error, delta_e) = export_misfit(model, &fitted.x[..np], &zone_tensors, config);
     if delta_e >= EXPORT_DELTA_E_NOTICE {
         warnings.push(FitWarning {
@@ -553,10 +582,10 @@ pub(super) fn build_model_fit(
         cost: fitted.normal.cost,
         data_cost: fitted.normal.data_cost,
         prior_terms: fitted.normal.prior.named(),
-        birge_ratio,
+        birge_ratio: posterior.birge_ratio,
         chi2: fitted.normal.chi2,
         n_data: fitted.normal.n_data,
-        effective_params,
+        effective_params: posterior.effective_params,
         aic: 0.0,
         iterations: fitted.iterations,
         iterations_per_stage: fitted.iterations_per_stage.clone(),
@@ -566,19 +595,22 @@ pub(super) fn build_model_fit(
         predictions: predictions(
             model,
             &fitted.x[..np],
-            &covariance,
+            &posterior.covariance,
             n,
             config,
             &verified,
             &unverified,
         ),
-        covariance,
+        covariance: posterior.covariance.clone(),
     };
     Ok((fit, warnings))
 }
 
 /// Fits every available model to the records and the observations, compares them, and validates
 /// the chosen one (cross-validation, residual maps, zoning suggestion).
+///
+/// The metamer spread of the predictions is searched for the chosen model only; the other models
+/// of [`ColourFit::fits`] report 0 there.
 ///
 /// This does not trace: use [`fit_colour`](super::fit_colour) for the full pipeline with the
 /// roughness search and the alignment refinement.
@@ -593,6 +625,49 @@ pub fn fit_records(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(FitProgress),
 ) -> Result<ColourFit, FitError> {
+    fit_records_with(records, observed, config, cancel, progress, true, None).map(|(fit, _)| fit)
+}
+
+/// [`fit_records`] without the metamer search.
+///
+/// The spread of every prediction is 0 (not
+/// computed) and everything else is the same. The search is the long part of a fit; a caller
+/// that reads only the residuals or the chosen colors' uncertainty radii does not need it.
+///
+/// # Errors
+///
+/// As [`fit_records`].
+pub fn fit_records_without_spread(
+    records: &ForwardRecords,
+    observed: &[ObservedView],
+    config: &FitConfig,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(FitProgress),
+) -> Result<ColourFit, FitError> {
+    fit_records_with(records, observed, config, cancel, progress, false, None).map(|(fit, _)| fit)
+}
+
+/// The fit of [`fit_records`] (`with_spread`) or [`fit_records_without_spread`] (without), with
+/// an optional warm start per model, and the solution of every fitted model given back.
+///
+/// `starts` is the earlier solutions of nearly the same records: a model takes the start of its
+/// own kind when its length is `n_params() + view_count`, otherwise it is fitted cold; a warm fit
+/// that did not converge is checked against a cold fit and the better is kept (module docs). With
+/// `None` the result is the one `fit_records` / `fit_records_without_spread` give. The returned
+/// [`FitStarts`] holds the solution of every model of the fit, in model order.
+///
+/// # Errors
+///
+/// As [`fit_records`].
+pub fn fit_records_with(
+    records: &ForwardRecords,
+    observed: &[ObservedView],
+    config: &FitConfig,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(FitProgress),
+    with_spread: bool,
+    starts: Option<&FitStarts>,
+) -> Result<(ColourFit, FitStarts), FitError> {
     config.validate()?;
     let problem = Problem::new(records, observed, config)?;
     if problem.used_pixels() == 0 {
@@ -609,29 +684,38 @@ pub fn fit_records(
     }
     models.push(Box::new(SmoothBasisModel::new(zones)));
 
-    let mut fits: Vec<ModelFit> = Vec::new();
-    let mut fit_warnings: Vec<FitWarning> = Vec::new();
+    // The models take the first part of the fitting stage; the metamer search of the chosen
+    // model, when it runs, the second half.
+    let model_share = if with_spread { 0.5_f32 } else { 1.0 };
     let mut fitted_all: Vec<Fitted> = Vec::new();
+    let mut posteriors: Vec<Posterior> = Vec::new();
     for (i, model) in models.iter().enumerate() {
-        // Within the model's slot: the multi-start is the first half, the constrained spread
-        // search the second.
         let count = models.len() as f32;
         let mut report = |within: f32| {
             progress(FitProgress {
                 stage: FitStage::Fitting,
-                fraction: (i as f32 + within.clamp(0.0, 1.0)) / count,
+                fraction: model_share * (i as f32 + within.clamp(0.0, 1.0)) / count,
             });
         };
         report(0.0);
-        let fitted = fit_model_reporting(&problem, &**model, config, cancel, None, &mut |p| {
-            report(0.5 * p);
-        })?;
-        let (fit, warnings) =
-            build_model_fit(&problem, &**model, &fitted, config, cancel, &mut |q| {
-                report(0.5 + 0.5 * q);
-            })?;
-        fits.push(fit);
-        fit_warnings.extend(warnings);
+        let start = starts.and_then(|s| s.get(model.kind()));
+        let trusted = starts.is_some_and(|s| s.trusted);
+        #[cfg(test)]
+        let fit_started = std::time::Instant::now();
+        let fitted = fit_from_start(
+            &problem,
+            &**model,
+            config,
+            cancel,
+            start,
+            trusted,
+            &mut |p| {
+                report(p);
+            },
+        )?;
+        #[cfg(test)]
+        super::seam::add_fit_time(fit_started.elapsed());
+        posteriors.push(posterior(&**model, &fitted, config, problem.view_count())?);
         fitted_all.push(fitted);
     }
 
@@ -639,18 +723,44 @@ pub fn fit_records(
         stage: FitStage::Selection,
         fraction: 0.0,
     });
-    let candidates: Vec<Candidate> = fits
+    let candidates: Vec<Candidate> = models
         .iter()
-        .map(|f| Candidate {
-            kind: f.kind,
-            chi2: f.chi2,
-            effective_params: f.effective_params,
+        .zip(fitted_all.iter().zip(&posteriors))
+        .map(|(model, (fitted, post))| Candidate {
+            kind: model.kind(),
+            chi2: fitted.normal.chi2,
+            effective_params: post.effective_params,
         })
         .collect();
-    let n_data = fits.first().map_or(0, |f| f.n_data);
+    let n_data = fitted_all.first().map_or(0, |f| f.normal.n_data);
     let (comparison, chosen_index) = compare(&candidates, n_data, config.preferred_model);
-    for (fit, score) in fits.iter_mut().zip(&comparison.scores) {
-        fit.aic = score.aic;
+
+    let mut fits: Vec<ModelFit> = Vec::new();
+    let mut fit_warnings: Vec<FitWarning> = Vec::new();
+    for (i, model) in models.iter().enumerate() {
+        let mut search = |q: f32| {
+            progress(FitProgress {
+                stage: FitStage::Fitting,
+                fraction: (1.0 - model_share).mul_add(q.clamp(0.0, 1.0), model_share),
+            });
+        };
+        let spread: Option<&mut dyn FnMut(f32)> = if with_spread && i == chosen_index {
+            Some(&mut search)
+        } else {
+            None
+        };
+        let (mut fit, warnings) = build_model_fit(
+            &problem,
+            &**model,
+            &fitted_all[i],
+            &posteriors[i],
+            config,
+            cancel,
+            spread,
+        )?;
+        fit.aic = comparison.scores[i].aic;
+        fits.push(fit);
+        fit_warnings.extend(warnings);
     }
 
     let mut warnings = fit_warnings;
@@ -693,15 +803,24 @@ pub fn fit_records(
         None
     };
 
-    let scored = structure(&problem, chosen_model, &chosen_fitted.x)?;
+    let scored = structure(&problem, chosen_model, &chosen_fitted.x, cancel)?;
     let suggest_zoning = scored.score > SUGGEST_MORAN && scored.rms > SUGGEST_RMS;
 
-    collect_warnings(records, &problem, &fits, &mut warnings);
+    let stops: Vec<LmStop> = fitted_all.iter().map(|fitted| fitted.stop).collect();
+    collect_warnings(records, &problem, &fits, &stops, &mut warnings);
     progress(FitProgress {
         stage: FitStage::Done,
         fraction: 1.0,
     });
-    Ok(ColourFit {
+    let solutions = FitStarts {
+        entries: models
+            .iter()
+            .zip(&fitted_all)
+            .map(|(model, fitted)| (model.kind(), fitted.x.clone()))
+            .collect(),
+        trusted: false,
+    };
+    let fit = ColourFit {
         version: FIT_VERSION,
         n_zones: zones,
         fits,
@@ -715,124 +834,6 @@ pub fn fit_records(
         residual_rms: scored.rms,
         suggest_zoning,
         warnings,
-    })
-}
-
-fn collect_warnings(
-    records: &ForwardRecords,
-    problem: &Problem<'_>,
-    fits: &[ModelFit],
-    warnings: &mut Vec<FitWarning>,
-) {
-    let total: usize = records
-        .views
-        .iter()
-        .map(crate::rough_plan::colour_fit::forward::ViewRecords::pixel_count)
-        .sum();
-    let valid = records.valid_pixels();
-    let skipped_by_tracer: usize = records
-        .views
-        .iter()
-        .map(|v| {
-            v.status
-                .iter()
-                .filter(|s| **s & (status::FLAGGED_LIGHT | status::INCLUSION) != 0)
-                .count()
-        })
-        .sum();
-    if total > 0 && skipped_by_tracer as f64 > 0.2 * (valid + skipped_by_tracer) as f64 {
-        warnings.push(FitWarning {
-            kind: WarningKind::PixelsDropped,
-            message: format!(
-                "{skipped_by_tracer} pixels were dropped (unseen backlight or inclusions), \
-                 more than a fifth of the traced pixels"
-            ),
-        });
-    }
-    let depth = records.lost_depth_fraction();
-    if depth > 0.05 {
-        warnings.push(FitWarning {
-            kind: WarningKind::DepthLoss,
-            message: format!(
-                "paths cut off at the depth limit carry {:.1} % of the weight",
-                100.0 * depth
-            ),
-        });
-    }
-    if records.stats.max_cluster_range_mm > 0.5 {
-        warnings.push(FitWarning {
-            kind: WarningKind::CompressionCoarse,
-            message: format!(
-                "the record compression merged paths up to {:.2} mm apart; strongly absorbing \
-                 stones lose accuracy (raise max_records)",
-                records.stats.max_cluster_range_mm
-            ),
-        });
-    }
-    for (slot, view) in problem.views.iter().enumerate() {
-        if view.used_pixels == 0 {
-            warnings.push(FitWarning {
-                kind: WarningKind::EmptyView,
-                message: format!("view {} has no usable pixel", view.view + 1),
-            });
-        }
-        for fit in fits {
-            if let Some(g) = fit.log_gains.get(slot)
-                && g.abs() > 0.3
-            {
-                warnings.push(FitWarning {
-                    kind: WarningKind::LargeGain,
-                    message: format!(
-                        "the {} model needs a gain of {:.2} for view {}",
-                        fit.kind.name(),
-                        g.exp(),
-                        view.view + 1
-                    ),
-                });
-            }
-        }
-    }
-    for fit in fits {
-        if !fit.converged {
-            // The last stage is the one that stopped on its cap; the sum over the stages is
-            // not a cap.
-            let last = fit
-                .iterations_per_stage
-                .last()
-                .copied()
-                .unwrap_or(fit.iterations);
-            warnings.push(FitWarning {
-                kind: WarningKind::NotConverged,
-                message: format!(
-                    "the {} model's last stage stopped at the iteration limit after {last} \
-                     iterations without converging ({} in all stages); the colors may not be \
-                     the best fit",
-                    fit.kind.name(),
-                    fit.iterations
-                ),
-            });
-        }
-        if fit.birge_ratio > BIRGE_THRESHOLD {
-            warnings.push(FitWarning {
-                kind: WarningKind::NoiseUnderestimated,
-                message: format!(
-                    "the photos scatter {:.1} times more (in variance) than the noise model \
-                     expects; the uncertainties of the {} model were widened by that factor",
-                    fit.birge_ratio,
-                    fit.kind.name()
-                ),
-            });
-        }
-        if !fit.at_bound.is_empty() {
-            warnings.push(FitWarning {
-                kind: WarningKind::ParameterAtBound,
-                message: format!(
-                    "{} parameters of the {} model sit on a bound (for example {})",
-                    fit.at_bound.len(),
-                    fit.kind.name(),
-                    fit.at_bound[0]
-                ),
-            });
-        }
-    }
+    };
+    Ok((fit, solutions))
 }

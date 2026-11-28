@@ -25,8 +25,15 @@ pub const MAX_EDGE_ABRASION_WIDTH: f64 = 0.1;
 /// Largest polish roughness of the abraded edge's rim, in nanometres (the packed word's range).
 pub const MAX_EDGE_ABRASION_HALO_RQ_NM: f64 = 100.0;
 
-/// The shortest and longest wavelength a play-of-color range may name, in nanometres.
-const COLOR_RANGE_NM: (f64, f64) = (300.0, 1200.0);
+/// The shortest and longest wavelength a play-of-color range may name, in nanometres: the
+/// range the tracer's `BraggStructure` works over.
+const COLOR_RANGE_NM: (f64, f64) = (350.0, 900.0);
+
+/// The range of the relative bandwidth ("Color Purity") the tracer works over.
+const PURITY_RANGE: (f64, f64) = (0.01, 0.3);
+
+/// The range of the domain cell size, in model units, the tracer works over.
+const CELL_SIZE_RANGE: (f64, f64) = (0.01, 5.0);
 
 /// The catalogue's own spelling of the preset called `name` (ignoring case), or `None` when no
 /// material has such a preset.
@@ -59,6 +66,8 @@ pub fn sheen_from_word(word: &str) -> Option<Sheen> {
 #[must_use]
 pub const fn silk_color_word(color: SilkColor) -> &'static str {
     match color {
+        // A file-format word: it stays "Grey" so existing design files keep reading (the UI
+        // label is "Gray").
         SilkColor::Grey => "Grey",
         SilkColor::SlightlyBlue => "Slightly Blue",
         SilkColor::Blue => "Blue",
@@ -162,7 +171,7 @@ pub struct StructureEffects {
     pub color_low_nm: f64,
     /// The longest normal-incidence Bragg wavelength, nanometres.
     pub color_high_nm: f64,
-    /// The relative bandwidth ("Color Purity"), `0.005..=1.0`.
+    /// The relative bandwidth ("Color Purity"), `0.01..=0.3`.
     pub purity: f64,
     /// The fraction of domains that reflect ("Coverage"), `0.0..=1.0`.
     pub coverage: f64,
@@ -185,7 +194,8 @@ impl StructureEffects {
     }
 
     /// This choice with every value inside its legal range: finite numbers, the color range
-    /// ordered and inside 300 to 1200 nm, a positive cell size or none.
+    /// ordered and inside 350 to 900 nm, a purity of 0.01 to 0.3, a cell size of 0.01 to 5
+    /// or none: the ranges the tracer works over, so a stored value always has an effect.
     #[must_use]
     pub fn sanitised(self) -> Self {
         let clamp_nm = |nm: f64, fallback: f64| {
@@ -194,10 +204,13 @@ impl StructureEffects {
         let low = clamp_nm(self.color_low_nm, 440.0);
         let high = clamp_nm(self.color_high_nm, 680.0);
         Self {
-            size: self.size.filter(|size| size.is_finite() && *size > 0.0),
+            size: self
+                .size
+                .filter(|size| size.is_finite() && *size > 0.0)
+                .map(|size| size.clamp(CELL_SIZE_RANGE.0, CELL_SIZE_RANGE.1)),
             color_low_nm: low.min(high),
             color_high_nm: low.max(high),
-            purity: finite_or(self.purity, 0.05).clamp(0.005, 1.0),
+            purity: finite_or(self.purity, 0.05).clamp(PURITY_RANGE.0, PURITY_RANGE.1),
             coverage: finite_or(self.coverage, 0.8).clamp(0.0, 1.0),
             ..self
         }
@@ -323,11 +336,25 @@ mod tests {
         }
         .sanitised();
         assert!(structure.color_low_nm <= structure.color_high_nm);
-        assert_eq!(structure.color_low_nm.to_bits(), 300.0f64.to_bits());
+        assert_eq!(structure.color_low_nm.to_bits(), 350.0f64.to_bits());
         assert_eq!(structure.color_high_nm.to_bits(), 900.0f64.to_bits());
-        assert_eq!(structure.purity.to_bits(), 0.005f64.to_bits());
+        assert_eq!(structure.purity.to_bits(), 0.01f64.to_bits());
         assert_eq!(structure.coverage.to_bits(), 1.0f64.to_bits());
         assert_eq!(structure.size, None);
+
+        // The tracer's own ranges bound what is stored.
+        let wide = StructureEffects {
+            color_low_nm: 300.0,
+            color_high_nm: 1200.0,
+            purity: 1.0,
+            size: Some(50.0),
+            ..structure
+        }
+        .sanitised();
+        assert_eq!(wide.color_low_nm.to_bits(), 350.0f64.to_bits());
+        assert_eq!(wide.color_high_nm.to_bits(), 900.0f64.to_bits());
+        assert_eq!(wide.purity.to_bits(), 0.3f64.to_bits());
+        assert_eq!(wide.size, Some(5.0));
 
         let edge = EdgeAbrasionEffects {
             width: 5.0,

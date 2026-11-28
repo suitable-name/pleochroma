@@ -57,7 +57,7 @@ const CHANNEL_TRANSMISSION_ABS_FLOOR: f32 = 1e-6;
 
 fn build_channel_transmission_cases() -> Vec<ChannelTransmissionCase> {
     let mut cases = Vec::new();
-    let angles_deg = [10.0f32, 30.0, 50.0, 70.0, 80.0];
+    let angles_deg = [10.0f32, 30.0, 50.0, 70.0, 80.0, 85.0, 88.0, 89.0];
     let index_pairs = [
         (1.0f32, 1.5f32),
         (1.5, 1.0),
@@ -112,7 +112,45 @@ fn build_channel_transmission_cases() -> Vec<ChannelTransmissionCase> {
             }
         }
     }
+    push_total_internal_reflection_channel_cases(&mut cases, &stokes_samples);
     cases
+}
+
+/// Appends the channels that are totally internally reflected at an exit the hero channel
+/// passes: `sin2_t_k > 1`, so the caller hands `compute_channel_transmission` `cos_t_k = 0`.
+/// The hero's own reflectance `r_unpol` stays a physical value of its own (the hero transmits).
+fn push_total_internal_reflection_channel_cases(
+    cases: &mut Vec<ChannelTransmissionCase>,
+    stokes_samples: &[(f32, f32, f32, f32)],
+) {
+    for &ang in &[50.0f32, 70.0, 80.0, 85.0] {
+        let cos_i = ang.to_radians().cos();
+        for &(n1k, n2k) in &[(1.5f32, 1.0f32), (2.616, 1.0), (1.925, 1.0)] {
+            let sin2_t_k = (n1k / n2k) * (n1k / n2k) * cos_i.mul_add(-cos_i, 1.0);
+            if sin2_t_k <= 1.0 {
+                continue;
+            }
+            for entering_anisotropic in [false, true] {
+                for &(si, sq, su, sv) in stokes_samples {
+                    cases.push(ChannelTransmissionCase {
+                        n1k,
+                        n2k,
+                        cos_i,
+                        cos_t_k: 0.0,
+                        r_unpol: 0.3,
+                        cos_2psi_x: 0.6,
+                        sin_2psi_x: 0.8,
+                        entering_anisotropic: u32::from(entering_anisotropic),
+                        azimuth_valid: 1,
+                        stokes_i: si,
+                        stokes_q: sq,
+                        stokes_u: su,
+                        stokes_v: sv,
+                    });
+                }
+            }
+        }
+    }
 }
 
 /// Transcription of `refraction::compute_channel_transmission`; see the module doc for why.
@@ -469,15 +507,18 @@ fn build_narrow_compat_cases() -> Vec<NarrowCompatCase> {
     // 1 mrad off the hero, well inside the match tolerance, so CPU and kernel agree on it.
     let close = Vec3::new(0.001, 0.0, 1.0).normalize();
     let far = Vec3::new(0.6, 0.4, 0.6).normalize();
-    let variants = [hero_dir, close, far];
-    for pattern in 0..3usize.pow(7) {
+    // A second direction off the hero and off `far`: two channels that both left the hero do not
+    // all agree with each other (channel 7 included, as it is in every pattern of the grid).
+    let far_other = Vec3::new(-0.5, 0.7, 0.5).normalize();
+    let variants = [hero_dir, close, far, far_other];
+    for pattern in 0..variants.len().pow(7) {
         let mut p = pattern;
         let mut dirs = [[0.0f32; 4]; 8];
         dirs[0] = [hero_dir.x, hero_dir.y, hero_dir.z, 1.0];
         let mut hero_match_mask = 0u32;
         for (ch, slot) in dirs.iter_mut().enumerate().skip(1) {
-            let variant = p % 3;
-            p /= 3;
+            let variant = p % variants.len();
+            p /= variants.len();
             let valid = ch % 4 != 0; // channel 4 always invalid, exercising Option::None
             let d = variants[variant];
             *slot = [d.x, d.y, d.z, f32::from(u8::from(valid))];
@@ -492,10 +533,6 @@ fn build_narrow_compat_cases() -> Vec<NarrowCompatCase> {
             _pad1: 0,
             _pad2: 0,
         });
-        // 3^7 = 2187 cases is already a thorough sweep; cap it so this bank stays fast.
-        if cases.len() >= 512 {
-            break;
-        }
     }
     cases
 }
@@ -511,10 +548,9 @@ fn cpu_narrow_compat(case: &NarrowCompatCase) -> [u32; 8] {
     let mut compat = [0xFFu32; 8];
     for a in 0..8 {
         for b in (a + 1)..8 {
+            // `b > a`, so the hero (index 0) is only ever `a`.
             let matches = if a == 0 {
                 hero_match[b]
-            } else if b == 0 {
-                hero_match[a]
             } else if let (Some(da), Some(db)) = (dirs[a], dirs[b]) {
                 directions_match(da, db)
             } else {

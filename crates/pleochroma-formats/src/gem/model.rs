@@ -33,10 +33,17 @@ pub struct GemFacet {
 }
 
 impl GemFacet {
-    /// `|p|`, the plane vector's length.
+    /// `|p|`, the plane vector's length. Components so large or small that their squares
+    /// overflow or underflow (a norm outside `1e-150..=1e150` by the plain formula) take
+    /// the scaled `hypot` route, which stays exact there.
     fn plane_norm(&self) -> f64 {
         let [x, y, z] = self.plane;
-        z.mul_add(z, x.mul_add(x, y * y)).sqrt()
+        let norm = z.mul_add(z, x.mul_add(x, y * y)).sqrt();
+        if (1e-150..=1e150).contains(&norm) {
+            norm
+        } else {
+            x.hypot(y).hypot(z)
+        }
     }
 
     /// The unit outward normal `p/|p|`.
@@ -217,12 +224,16 @@ impl GemDesign {
         if dots.is_empty() {
             return 1.0;
         }
-        dots.sort_by(f64::total_cmp);
-        let mid = dots.len() / 2;
-        if dots.len().is_multiple_of(2) {
-            f64::midpoint(dots[mid - 1], dots[mid])
+        let count = dots.len();
+        let mid = count / 2;
+        // Only the middle element (and, for an even count, its lower neighbour) is
+        // needed, not the whole order.
+        let (lower, &mut upper, _) = dots.select_nth_unstable_by(mid, f64::total_cmp);
+        if count.is_multiple_of(2) {
+            let below = lower.iter().copied().max_by(f64::total_cmp);
+            below.map_or(upper, |below| f64::midpoint(below, upper))
         } else {
-            dots[mid]
+            upper
         }
     }
 }

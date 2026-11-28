@@ -65,15 +65,12 @@ impl FactsCache {
 
     /// Stores what was read for `id` (`None`: the snapshot could not be read).
     pub fn insert(&mut self, id: i64, facts: Option<JobFacts>) {
-        match facts {
-            Some(facts) => {
-                self.unreadable.remove(&id);
-                self.known.insert(id, facts);
-            }
-            None => {
-                self.known.remove(&id);
-                self.unreadable.insert(id);
-            }
+        if let Some(facts) = facts {
+            self.unreadable.remove(&id);
+            self.known.insert(id, facts);
+        } else {
+            self.known.remove(&id);
+            self.unreadable.insert(id);
         }
     }
 
@@ -169,7 +166,7 @@ mod tests {
         let mut cache = FactsCache::new();
         assert_eq!(cache.retain_listed(&[4]), [4]);
         cache.insert(4, None);
-        assert!(cache.retain_listed(&[4]).is_empty());
+        assert_eq!(cache.retain_listed(&[4]), [] as [i64; 0]);
         assert!(cache.map().is_empty());
         cache.forget(4);
         assert_eq!(cache.retain_listed(&[4]), [4]);

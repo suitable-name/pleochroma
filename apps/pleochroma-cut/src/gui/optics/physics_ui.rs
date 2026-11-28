@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
-use pleochroma::optics::chromophore::ChromophoreCatalogue;
+use pleochroma::optics::chromophore::{Atmosphere, ChromophoreCatalogue, Growth};
 use pleochroma_cut_core::material::color::nearest_legacy_rgb;
 
 use super::{
@@ -21,12 +21,13 @@ use super::{
     },
     physics_solver::{SolveOutcome, SolverWorker},
     physics_state::{
-        ModeSwatches, PHYSICS_COLOR_UI, PhysicsState, PhysicsView, Prefill, SolveJob,
+        GrowthView, ModeSwatches, PHYSICS_COLOR_UI, PhysicsState, PhysicsView, Prefill, SolveJob,
         color_section_view,
     },
 };
 use crate::{
-    MainWindow, PhysicsAddOption, PhysicsRow, PhysicsTreatment, PhysicscolorModel, ViewportModel,
+    MainWindow, PhysicsAddOption, PhysicsCheckReason, PhysicsFermiColumn, PhysicsFermiLevel,
+    PhysicsRow, PhysicsTreatment, PhysicscolorModel, ViewportModel,
     bridge::render_thread::RenderContext,
 };
 
@@ -187,6 +188,7 @@ fn push_view(ui: &MainWindow, view: &PhysicsView, prefill: Option<&Prefill>) {
     model.set_note_text(view.note_text.clone().into());
     push_swatches(&model, view);
     push_lists(&model, view);
+    push_growth(&model, view.growth.as_ref());
     if let Some(p) = prefill {
         model.set_prefill_ri(p.ri);
         model.set_prefill_dispersion(p.dispersion);
@@ -197,6 +199,84 @@ fn push_view(ui: &MainWindow, view: &PhysicsView, prefill: Option<&Prefill>) {
         model.set_prefill_biaxial_delta(p.biaxial_delta);
         model.set_prefill_serial(model.get_prefill_serial() + 1);
     }
+}
+
+/// An index for a Slint `int` (a small list position).
+fn index(i: usize) -> i32 {
+    i32::try_from(i).unwrap_or(0)
+}
+
+/// Pushes the Growth Chemistry section: the choices, the readout, the chart and the crystal
+/// check. `None` (a host without a Fermi model) hides the section and empties its lists.
+fn push_growth(model: &PhysicscolorModel<'_>, growth: Option<&GrowthView>) {
+    let empty = GrowthView::default();
+    let g = growth.unwrap_or(&empty);
+    model.set_growth_available(growth.is_some());
+    model.set_growth_on(g.on);
+    model.set_growth_index(index(g.growth));
+    model.set_atmosphere_index(index(g.atmosphere));
+    model.set_fermi_fixed(g.fixed);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Slint models hold f32; energies are a few eV"
+    )]
+    let (level, gap) = (g.fermi_ev as f32, g.band_gap_ev as f32);
+    model.set_fermi_level_ev(level);
+    if gap > 0.0 {
+        model.set_band_gap_ev(gap);
+    }
+    model.set_fermi_readout(g.readout.clone().into());
+    model.set_fermi_reach(g.reach.clone().into());
+    model.set_fermi_has_estimated(g.has_estimated);
+    model.set_check_verdict(index(g.verdict));
+    model.set_check_text(g.verdict_text.clone().into());
+    model.set_total_text(g.total_text.clone().into());
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Slint models hold f32; the slider position is in 0..=1"
+    )]
+    let total_slider = g.total_pos as f32;
+    model.set_total_slider(total_slider);
+    push_chart(model, g);
+}
+
+/// Pushes the Fermi chart's columns and levels and the crystal check's reasons.
+fn push_chart(model: &PhysicscolorModel<'_>, g: &GrowthView) {
+    let columns: Vec<PhysicsFermiColumn> = g
+        .columns
+        .iter()
+        .map(|c| PhysicsFermiColumn {
+            element: c.element.clone().into(),
+            caption: c.caption.clone().into(),
+            estimated: c.estimated,
+        })
+        .collect();
+    model.set_fermi_columns(ModelRc::new(VecModel::from(columns)));
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Slint models hold f32; energies are a few eV"
+    )]
+    let levels: Vec<PhysicsFermiLevel> = g
+        .levels
+        .iter()
+        .map(|l| PhysicsFermiLevel {
+            column: index(l.column),
+            ev: l.ev as f32,
+            label: l.label.clone().into(),
+            estimated: l.estimated,
+        })
+        .collect();
+    model.set_fermi_levels(ModelRc::new(VecModel::from(levels)));
+    let reasons: Vec<PhysicsCheckReason> = g
+        .reasons
+        .iter()
+        .map(|r| PhysicsCheckReason {
+            text: r.text.clone().into(),
+            source: r.source.clone().into(),
+            verdict: index(r.verdict),
+        })
+        .collect();
+    model.set_check_reasons(ModelRc::new(VecModel::from(reasons)));
 }
 
 /// Pushes the host names, component rows, add options and treatments of `view`.
@@ -223,6 +303,7 @@ fn push_lists(model: &PhysicscolorModel<'_>, view: &PhysicsView) {
             locked: r.locked,
             estimated: r.estimated,
             confidence: r.confidence.clone().into(),
+            tier: r.tier.clone().into(),
             sources: r.sources.clone().into(),
         })
         .collect();
@@ -639,6 +720,60 @@ fn register_recipe_callbacks(m: &PhysicscolorModel<'_>, ctrl: &Ctrl) {
     m.on_path_released(move || {
         c.edit(|s, _| {
             s.release();
+            None
+        });
+    });
+    register_growth_callbacks(m, ctrl);
+}
+
+/// The growth-chemistry callbacks: the switch, the growth and atmosphere choices, the Fermi
+/// level (from the dopants or fixed) and the total amount. Their slider drags end with
+/// `amount_released`, like the amounts'.
+fn register_growth_callbacks(m: &PhysicscolorModel<'_>, ctrl: &Ctrl) {
+    let c = ctrl.clone();
+    m.on_growth_chemistry_toggled(move |on| {
+        c.edit(|s, cat| {
+            s.set_growth_chemistry(on, cat);
+            None
+        });
+    });
+    let c = ctrl.clone();
+    m.on_growth_chosen(move |i| {
+        c.edit(|s, cat| {
+            s.set_growth(if i == 1 { Growth::Flux } else { Growth::Melt }, cat);
+            None
+        });
+    });
+    let c = ctrl.clone();
+    m.on_atmosphere_chosen(move |i| {
+        c.edit(|s, cat| {
+            let atmosphere = usize::try_from(i)
+                .ok()
+                .and_then(|i| Atmosphere::ALL.get(i).copied());
+            if let Some(atmosphere) = atmosphere {
+                s.set_atmosphere(atmosphere, cat);
+            }
+            None
+        });
+    });
+    let c = ctrl.clone();
+    m.on_fermi_mode_chosen(move |fixed| {
+        c.edit(|s, cat| {
+            s.set_fermi_fixed(fixed, cat);
+            None
+        });
+    });
+    let c = ctrl.clone();
+    m.on_fermi_level_changed(move |ev| {
+        c.edit(|s, cat| {
+            s.set_fermi_level(f64::from(ev), cat);
+            None
+        });
+    });
+    let c = ctrl.clone();
+    m.on_total_changed(move |pos| {
+        c.edit(|s, cat| {
+            s.set_total_pos(f64::from(pos), cat);
             None
         });
     });

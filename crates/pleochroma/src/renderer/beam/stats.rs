@@ -12,7 +12,9 @@ pub enum DropReason {
     DepthCap,
     /// An expansion mode fell below `MIN_PROBABILITY` (`expand_reporting`).
     MinProbability,
-    /// The fragment subdivision cap was reached without a smooth fit.
+    /// The fragment subdivision cap was reached without a smooth fit. Reserved: no engine records
+    /// it (a fragment at the cap is integrated by the 7-point rule and loses no energy), so its
+    /// count is always zero.
     FragmentCap,
     /// The interpolation check failed at the depth cap.
     Interpolation,
@@ -22,10 +24,13 @@ pub enum DropReason {
     BracketFailure,
     /// A beam came within `OPTIC_AXIS_GUARD_RAD` of an optic axis (§10.2).
     OpticAxis,
+    /// The tile's leaves were dropped because the batch's memory cap was reached: the tile is
+    /// residual-only and the path samples cover its whole beam part.
+    MemoryCap,
 }
 
 /// The number of [`DropReason`]s.
-pub const DROP_REASONS: usize = 9;
+pub const DROP_REASONS: usize = 10;
 
 impl DropReason {
     /// The counter slot of this reason.
@@ -41,6 +46,7 @@ impl DropReason {
             Self::Diverged => 6,
             Self::BracketFailure => 7,
             Self::OpticAxis => 8,
+            Self::MemoryCap => 9,
         }
     }
 }
@@ -59,9 +65,10 @@ pub struct BeamStats {
     pub leaves: u64,
     /// Fragments shaded (pixel pieces, before lighting subdivision).
     pub fragments: u64,
-    /// Fragment pieces after lighting subdivision.
+    /// Fragment pieces after lighting subdivision. Reserved: the engines do not count them (the
+    /// integrator's `FragmentWork` is dropped after each fragment), so it stays zero.
     pub fragment_pieces: u64,
-    /// Fragments that took the exact sun-disc path.
+    /// Fragments that took the exact sun-disc path. Reserved like `fragment_pieces`: always zero.
     pub sun_disc_fragments: u64,
     /// Leaves split for the GPU's vertex cap.
     pub gpu_presplits: u64,

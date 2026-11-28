@@ -15,7 +15,7 @@ use crate::rough_plan::{CandidateDesign, CutOrder, PlanProgress, RoughLayout};
 ///
 /// The pool holds the designs the round is planned with, each carrying its own resolved rule: the
 /// clipped table of `params` is re-valued for `pool`, then the DP of the order runs.
-/// `params.table` is the baseline whose classification is reused; the best layout
+/// `params.classes` is the baseline's classification, which is reused; the best layout
 /// and the design list of `params` are not read.
 ///
 /// `None` when `on_progress` cancels; the order's candidate layouts otherwise.

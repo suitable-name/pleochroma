@@ -8,7 +8,7 @@ use crate::optics::{
 use glam::Vec3;
 
 impl GemMaterial {
-    /// Continuation of [`Self::built_in_materials_aquamarine_through_citrine`] (split
+    /// Continuation of [`Self::built_in_materials_aquamarine_through_chrysoberyl`] (split
     /// purely to keep each part under clippy's function-length lint): Amethyst and
     /// Citrine, both quartz.
     pub(super) fn built_in_materials_amethyst_through_citrine() -> Vec<Self> {

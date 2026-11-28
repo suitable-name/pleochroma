@@ -19,7 +19,7 @@
 
 use super::{
     super::{Piece, existing_install},
-    overlay_states::{Base, NONE, State, edit_tab, live_tab, parameters, press},
+    overlay_states::{Base, NONE, State, design_tab, edit_tab, parameters, press},
     rows_color::{
         design_on, legacy_on_sapphire, library_sapphire, open_editor, zoned_library_sapphire,
         zoned_sapphire,
@@ -49,8 +49,8 @@ fn editor_solved(a: &HarnessApp) -> bool {
     })
 }
 
-/// The design on `material`, shown in the Live Render view with the Parameters dock on its Stone
-/// tab. A failed step leaves the state as far as it got; the pass then reports what is missing.
+/// The design on `material`, shown in the Design place with the side panel on its Stone tab. A
+/// failed step leaves the state as far as it got; the pass then reports what is missing.
 fn stone_tab(a: &HarnessApp, material: &str) {
     if let Err(message) = design_on(a.ui(), material) {
         println!("states_color: {message}");
@@ -67,8 +67,7 @@ fn custom_editor(a: &HarnessApp, material: &str) {
     let last = options.row_count().saturating_sub(1);
     let tile = options
         .row_data(last)
-        .map(|name| name.to_string())
-        .unwrap_or_default();
+        .map_or_default(|name| name.to_string());
     if !press(a, &tile, None) {
         println!("states_color: the Custom tile {tile:?} was not pressed");
     }
@@ -107,7 +106,7 @@ fn variants_section(a: &HarnessApp) {
     let _ = design_on(a.ui(), "sapphire");
     material_open(a);
     let colors = a.ui().global::<ColorVariantsModel>();
-    // The section opens on the material of the live render; make sure it is the sapphire.
+    // The section opens on the material of the picture; make sure it is the sapphire.
     colors.invoke_opened("Sapphire".into());
     pump(200);
     // Row 0 is the material's own color, row 1 the first variant of the data file.
@@ -117,10 +116,9 @@ fn variants_section(a: &HarnessApp) {
     scroll_scope(a, "MaterialEditorDialog", 0.0, -4000.0);
 }
 
-/// The Live Render view of the design on a sapphire with an old single color, with the Color
-/// pill's popup open. A design in the editor has the Body Color group on its Stone tab, not the
-/// pill: the press finds nothing and the state reports it (an old single color exists only on a
-/// design).
+/// The design on a sapphire with an old single color, with the Color pill's popup open. A design
+/// in the editor has the Body Color group on its Stone tab, not the pill: the press finds nothing
+/// and the state reports it (an old single color exists only on a design).
 fn legacy_popup(a: &HarnessApp) {
     edit_tab(a);
     if let Err(message) = legacy_on_sapphire(a.ui()) {
@@ -132,7 +130,7 @@ fn legacy_popup(a: &HarnessApp) {
 /// The Stone tab of a library design shown as a sapphire (zoned with its first typical pattern
 /// when `zoned`) with the Color pill's popup open. The pill is the Stone tab's color control of a
 /// library design (and of a material preview): a design in the editor has the Body Color group
-/// instead, so its Live Render view has no pill to press.
+/// instead, so the picture of such a design has no pill to press.
 fn library_popup(a: &HarnessApp, zoned: bool) {
     parameters(a, 0);
     let made = if zoned {
@@ -146,9 +144,9 @@ fn library_popup(a: &HarnessApp, zoned: bool) {
     open_color_pill(a);
 }
 
-/// The Live Render view of the design with the Color pill's popup open.
+/// The Design place with the Color pill's popup open.
 fn open_color_pill(a: &HarnessApp) {
-    live_tab(a);
+    design_tab(a);
     let viewport = a.ui().global::<ViewportModel>();
     viewport.invoke_render_color_refresh();
     pump(300);
@@ -250,7 +248,7 @@ fn stone_tab_states() -> Vec<State> {
     ]
 }
 
-/// The Gem Material Editor's Color Variants section and the Live Render color popup.
+/// The Gem Material Editor's Color Variants section and the picture's Color popup.
 fn editor_and_popup_states() -> Vec<State> {
     vec![
         State {
@@ -287,14 +285,14 @@ fn editor_and_popup_states() -> Vec<State> {
         State {
             // The popup's rows are not under a component the query can root at: the pass takes the
             // controls the open function added to the window.
-            name: "Live Render color popup of a sapphire",
+            name: "Picture color popup of a sapphire",
             base: Base::Library,
             scope: Some("RenderColorControl"),
             deny: NONE,
             open: |a| library_popup(a, false),
         },
         State {
-            name: "Live Render color popup, legacy color on a sapphire",
+            name: "Picture color popup, legacy color on a sapphire",
             base: Base::Design,
             scope: Some("RenderColorPopup"),
             deny: NONE,
@@ -303,7 +301,7 @@ fn editor_and_popup_states() -> Vec<State> {
         State {
             // Color Zoning of a zoned stone: the typical patterns, "Edit Zones..." and "Remove
             // Zoning" (offered only while the stone has a pattern of its own).
-            name: "Live Render color popup, sapphire with its own zoning",
+            name: "Picture color popup, sapphire with its own zoning",
             base: Base::Library,
             scope: Some("RenderColorControl"),
             deny: NONE,

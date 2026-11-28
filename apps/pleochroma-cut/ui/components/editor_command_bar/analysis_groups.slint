@@ -51,9 +51,8 @@ export component AnalysisGroup inherits HorizontalLayout {
         clicked => { EditorModel.compute_tilt_curves_for_open_design(); }
     }
 
-    // The Edit tab's own route to the tilt-performance chart (it was a toggle in the viewport's
-    // toolbar), so a cutter isn't forced to leave the Edit tab and use the Live Render tab's "Tilt
-    // Curve" button. Same open/close and stale-cache check as `GemViewportView`'s own button, shared
+    // The command bar's route to the tilt-performance chart, beside the viewport toolbar's "Tilt
+    // Curve" button. Same open/close and stale-cache check as that button, shared
     // via `TiltModel.toggle_dialog()`. Advanced only. Its name is "Tilt Curve", the chart; "Tilt
     // Curves" beside it works the figures out.
     if GuideModel.shows_advanced(): BarButton {
@@ -91,10 +90,11 @@ export component AnalysisGroup inherits HorizontalLayout {
 }
 
 // The Baseline menu: what the figures are read against. "Set as Baseline" keeps the design as it is
-// now; "Compare..." and "Measure Tilt" work on it. The design snapshot Retarget and its Compare use
-// is the second section ("Set Baseline", "Compare"; the names are the old buttons'). A button with a
-// chevron that opens a menu, so it reads as a menu and not as a status. Advanced only (the Simple
-// interface shows the figures without changes).
+// now; "Compare…" and "Measure Tilt" work on it and stay disabled until a Baseline exists (Compare…
+// says "Press Set Baseline first."). Set as Baseline and Compare… are also the guide's
+// Set Baseline and Compare targets and read out as "Set Baseline" and "Compare". A button
+// with a chevron that opens a menu, so it reads as a menu and not as a status. Advanced only (the
+// Simple interface shows the figures without changes).
 export component SnapshotGroup inherits HorizontalLayout {
     in property <bool> show_text: true;
 
@@ -144,15 +144,20 @@ export component SnapshotGroup inherits HorizontalLayout {
             BarMenuCaption { text: BaselineModel.has_baseline ? BaselineModel.label : "No Baseline yet"; }
             set_item := BarMenuItem {
                 text: "Set as Baseline";
+                label: "Set Baseline";
                 hint: "Keep the design as it is now as the Baseline. The figures then show every change from here. The Baseline lives only in this session and is not saved to disk.";
+                highlighted: GuideModel.highlight_target == "snapshot_button";
                 activated => { menu_anchor.close_menu(); BaselineModel.set_baseline(); }
                 dismissed => { menu_anchor.close_menu(); }
             }
             BarMenuItem {
                 text: "Compare…";
-                label: "Compare...";
-                hint: "Compare the design now with the Baseline, tier by tier.";
+                label: "Compare";
+                hint: BaselineModel.has_baseline
+                    ? "Compare the design now with the Baseline, tier by tier."
+                    : "Press Set Baseline first.";
                 enabled: BaselineModel.has_baseline;
+                highlighted: GuideModel.highlight_target == "compare_button";
                 activated => { menu_anchor.close_menu(); BaselineModel.compare(); }
                 dismissed => { menu_anchor.close_menu(); }
             }
@@ -165,32 +170,6 @@ export component SnapshotGroup inherits HorizontalLayout {
                     : "Measure the tilt averages of the Baseline and of the design now: four axes, tilted up " + TiltWindows.displayed_plain + " each way. Takes a few seconds.";
                 enabled: BaselineModel.has_baseline;
                 activated => { menu_anchor.close_menu(); BaselineModel.measure_tilt(); }
-                dismissed => { menu_anchor.close_menu(); }
-            }
-            BarMenuRule { }
-            BarMenuCaption { text: "DESIGN SNAPSHOT, FOR RETARGET"; }
-            // The set of the guide's Baseline lessons outlines these two.
-            BarMenuItem {
-                text: "Set Snapshot";
-                label: "Set Baseline";
-                detail: "Keep this design's tiers to compare later";
-                hint: "Set Baseline: keep the design as it is now as the Baseline, so the figures show every change from here and Compare can show what moved. The Baseline lives only in this session and is not saved to disk. See the glossary.";
-                highlighted: GuideModel.highlight_target == "snapshot_button";
-                activated => { menu_anchor.close_menu(); EditorModel.snapshot_design(); }
-                dismissed => { menu_anchor.close_menu(); }
-            }
-            // Gated on a snapshot existing (`EditorModel.has_snapshot`, pushed `true` the moment one
-            // is set); the hint explains the greyed state before that.
-            BarMenuItem {
-                text: "Compare with Snapshot…";
-                label: "Compare";
-                detail: "Side by side with the kept design";
-                hint: EditorModel.has_snapshot
-                    ? "Compare the current design with the Baseline, side by side."
-                    : "Compare the current design with the Baseline. Press Set Baseline first: no Baseline has been set this session.";
-                enabled: EditorModel.has_snapshot;
-                highlighted: GuideModel.highlight_target == "compare_button";
-                activated => { menu_anchor.close_menu(); EditorModel.compare_to_snapshot(); }
                 dismissed => { menu_anchor.close_menu(); }
             }
         }

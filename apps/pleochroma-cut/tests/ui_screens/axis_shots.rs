@@ -7,7 +7,7 @@
 //! (`gui::editor::cut_sheet`), not a window of the app, so the harness has nothing to photograph.
 
 use crate::{
-    kit::{Rect, Sc, click_first, find_inherits, rect_of, size_window},
+    kit::{Rect, Sc, click_first, find_inherits, panel_rect, rect_of, size_window},
     nav::{FVS, STUDIO},
     support::{WindowView, app::pump},
     window_shots::{planner_with_block, wait_planner_view},
@@ -133,15 +133,15 @@ pub fn section_into_view(sc: &Sc<'_, '_>, component: &str) -> Result<Rect, Strin
         area.scroll(0.0, -below);
         pump(300);
     }
-    rect_of(&sc.view(), "ParametersDock").or_else(|_| rect_of(&sc.view(), "ParametersPanel"))
+    panel_rect(&sc.view())
 }
 
-/// The Stone tab of a library design in `material`, scrolled to the Crystal Axis section, with
-/// the axis turned as `how` says.
+/// The Stone tab of a design in `material`, scrolled to the Crystal Axis section, with the axis
+/// turned as `how` says.
 fn stone_tab(sc: &mut Sc<'_, '_>, material: &str, how: Orient) -> Result<Shot, String> {
     sc.select_design(STUDIO)?;
+    sc.show_design();
     sc.choose_material(material)?;
-    sc.show_live_view();
     let ui = sc.ui();
     // The Crystal Axis card is folded until opened; the folds are read when the tab mounts, so the
     // bits are set first and the tab is mounted again through another one.
@@ -186,7 +186,7 @@ pub fn stone_tab_tanzanite(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     stone_tab(sc, "tanzanite", Orient::Color(0))
 }
 
-/// The Edit view in Solid shading, the design in `material`, the axis turned as `how` says and
+/// The Design place in Solid shading, the design in `material`, the axis turned as `how` says and
 /// Show Crystal Axis on; cropped to the viewport.
 fn overlay(sc: &Sc<'_, '_>, material: &str, how: Orient) -> Result<Shot, String> {
     sc.open_in_editor(FVS)?;
@@ -202,13 +202,11 @@ fn overlay(sc: &Sc<'_, '_>, material: &str, how: Orient) -> Result<Shot, String>
     }
     pump(1500);
     let shot = sc.snap_main()?;
-    let view = sc.view();
-    let viewport =
-        rect_of(&view, "SolidViewportView").or_else(|_| rect_of(&view, "GemViewportView"))?;
+    let viewport = rect_of(&sc.view(), "SolidViewportView")?;
     Ok(viewport.crop(&shot))
 }
 
-/// `crystal_axis_overlay.png`: a sapphire in the Edit view with the crystal axis drawn over it and
+/// `crystal_axis_overlay.png`: a sapphire in the Design place with the crystal axis drawn over it and
 /// its handle at the upper end.
 ///
 /// # Errors

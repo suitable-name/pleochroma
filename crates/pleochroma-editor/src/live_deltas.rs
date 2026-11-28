@@ -24,8 +24,8 @@ use crate::{
 /// The tooltip of a figure that moved less than its threshold.
 const SAME_TOOLTIP: &str = "Within the noise threshold, about the same.";
 
-/// The tooltip of a warning count that did not change.
-const SAME_WARNINGS_TOOLTIP: &str = "The same number of warnings.";
+/// The tooltip of a problem-facet count that did not change.
+const SAME_WARNINGS_TOOLTIP: &str = "The same number of problem facets.";
 
 /// One figure of a [`RowMetrics`] that a delta is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -42,7 +42,7 @@ pub enum DeltaFigure {
     Scintillation,
     /// The yield from the rough.
     Yield,
-    /// The manufacturability warning count.
+    /// The problem-facet count: vanishing and undersized facets (`sweep::count_warnings`).
     Warnings,
     /// Tilt-averaged brilliance.
     TiltBrilliance,
@@ -65,7 +65,7 @@ impl DeltaFigure {
             Self::Fire => "Fire",
             Self::Scintillation => "Scintillation",
             Self::Yield => "Yield",
-            Self::Warnings => "Warnings",
+            Self::Warnings => "Problem Facets",
             Self::TiltBrilliance => "Tilt Brilliance",
             Self::TiltWindowing => "Tilt Windowing",
             Self::TiltExtinction => "Tilt Extinction",
@@ -83,7 +83,7 @@ impl DeltaFigure {
             Self::Fire => "Fire",
             Self::Scintillation => "Scint.",
             Self::Yield => "Yield",
-            Self::Warnings => "Warn.",
+            Self::Warnings => "Prob. Facets",
             Self::TiltBrilliance => "Tilt Bril.",
             Self::TiltWindowing => "Tilt Wind.",
             Self::TiltExtinction => "Tilt Ext.",

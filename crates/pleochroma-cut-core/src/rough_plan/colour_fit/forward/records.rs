@@ -258,7 +258,9 @@ pub struct ViewRecords {
     pub samples: Vec<u16>,
     /// The Monte-Carlo estimate of the pixel's mean transmittance at the pixel's reference
     /// absorption `alpha_ref = 1 / mean path length` (optical depth 1 at the weighted mean path
-    /// of the pixel's first batch of samples), a scalar. Zero for dropped pixels.
+    /// of the pixel's first batch of samples), a scalar. Zero for masked (skipped) pixels. A
+    /// pixel dropped for inclusions or flagged light keeps its estimate, which is then not
+    /// renormalised for the paths that were removed; it has no records.
     pub mc_mean: Vec<f32>,
     /// The variance of that estimate (of the mean, not of one sample).
     pub mc_variance: Vec<f32>,

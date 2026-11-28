@@ -22,7 +22,7 @@ use super::{
 use pleochroma::geometry::meet_solver::{Block, MeetConstraint, classify_blocks};
 use pleochroma_cut_core::{
     ResolvedMaterial,
-    optics_hints::is_horizontal_angle_deg,
+    design::is_horizontal_angle,
     optimize::{MAX_SAFE_CANDIDATE_ANGLE_DEG, ObjectiveFidelity},
 };
 
@@ -41,7 +41,7 @@ pub(crate) struct PolicyCoordinate {
 
 fn policy_coordinate(angle: f64, free: bool, requested: Option<(f64, f64)>) -> PolicyCoordinate {
     let flat = !angle.is_finite()
-        || is_horizontal_angle_deg(angle)
+        || is_horizontal_angle(angle)
         || angle.abs() >= MAX_SAFE_CANDIDATE_ANGLE_DEG;
     let (min, max) = if flat {
         (0.0, 0.0)

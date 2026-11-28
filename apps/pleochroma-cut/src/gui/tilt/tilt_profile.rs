@@ -22,7 +22,7 @@
 //!
 //! All four axes are swept the same way, axis 0 included, rather than reusing the live render
 //! thread's positive-half value (`graph_brilliance` and friends, still computed every frame for
-//! the Parameters panel's mini tilt chart): that value cannot supply the negative half a
+//! the side panel's mini tilt chart): that value cannot supply the negative half a
 //! full-axis sweep needs. One code path, one cache key and one generation counter avoid reusing
 //! a value that may be mid-update, at the cost of one redundant positive-half sweep of axis 0
 //! (~12% of the ~724 raytrace evaluations per run).
@@ -262,6 +262,12 @@ fn request_axes_for_stone(
                 return;
             }
         };
+    if scene.active_planes.is_empty() {
+        // No geometry: a sweep would return the neutral placeholders, which are not curves of
+        // any stone, so the curves on screen are marked stale instead.
+        ui.global::<TiltModel>().set_curves_stale(true);
+        return;
+    }
     let planes = Arc::new(scene.active_planes);
     let tools = Arc::new(scene.tools);
     let facet_finishes = Arc::new(scene.facet_finishes);

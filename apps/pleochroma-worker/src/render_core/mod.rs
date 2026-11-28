@@ -265,6 +265,24 @@ impl Drop for PermitGuard {
     }
 }
 
+/// CPU thread permits held for the length of a computation that spawns threads of its own (the
+/// RI range trace): a live render's `trace_into` waits for them like for any other holder, so the
+/// two do not run on the same cores at once. Released on drop, also on unwind.
+pub(crate) struct CpuThreadHold {
+    _permits: PermitGuard,
+}
+
+/// Blocks until `wanted` of the process-wide CPU thread permits are free (clamped to the pool,
+/// see [`ThreadPermits::acquire`]) and holds them until the guard drops. `None` when `cancel` was
+/// raised first, with nothing held.
+pub(crate) fn hold_cpu_threads(wanted: usize, cancel: &AtomicBool) -> Option<CpuThreadHold> {
+    THREAD_PERMITS
+        .acquire(wanted, cancel)
+        .map(|held| CpuThreadHold {
+            _permits: PermitGuard(held),
+        })
+}
+
 /// Traces samples `[first_sample, first_sample + samples)` across the whole frame.
 ///
 /// Parallel across `threads` CPU threads (`0` for "all available cores" -- see

@@ -44,12 +44,13 @@
 //!
 //! Both readers -- the Tilt Performance dialog (the whole 2,172-value record at once) and
 //! `crate::model::performance`'s filters (decoded per candidate design in Rust, see
-//! [`Self::matches_performance_filter`]) -- never need individual samples. A row-per-sample
+//! [`TiltPerformanceCurves::matches_performance_filter`]) -- never need individual samples. A
+//! row-per-sample
 //! table would add 2,172 rows per design with no query either reader needs.
 
 use crate::model::performance::{
     GlobalExtremes, PerformanceAggregate, PerformanceBound, PerformanceFilter,
-    PerformanceGlobalExtremes,
+    PerformanceGlobalExtremes, PerformanceMetric,
 };
 use anyhow::{Result, bail, ensure};
 
@@ -60,8 +61,8 @@ pub const TILT_CURVE_POINTS_PER_AXIS: usize = 181;
 /// The tilt-away-from-table-up angle, in degrees, that sample `index` (0..=180) holds.
 ///
 /// `index - 90`, so `index 90` (table-up/face-up) is always exactly `0.0`.
-/// `matches_performance_filter` inlines this subtraction in its hot loop; this function is the
-/// named form of the same mapping for other code.
+/// Both window readers ([`TiltPerformanceCurves::matches_performance_filter`] and
+/// [`TiltPerformanceCurves::blob_matches_performance_filters`]) use this one mapping.
 ///
 /// # Panics
 ///
@@ -83,7 +84,7 @@ pub const TILT_CURVE_METRIC_COUNT: usize = 3;
 pub const TILT_CURVE_TOTAL_SAMPLES: usize =
     TILT_CURVE_AXIS_COUNT * TILT_CURVE_METRIC_COUNT * TILT_CURVE_POINTS_PER_AXIS;
 
-/// Total bytes of [`Self::to_bytes`]'s output (4-byte little-endian `f32` per sample) --
+/// Total bytes of [`TiltPerformanceCurves::to_bytes`]'s output (4-byte little-endian `f32` per sample) --
 /// the exact, fixed length [`TiltPerformanceCurves::from_bytes`] requires.
 pub const TILT_CURVE_BLOB_BYTES: usize = TILT_CURVE_TOTAL_SAMPLES * 4;
 
@@ -266,26 +267,112 @@ impl TiltPerformanceCurves {
     /// counted, summed or compared -- so the worst-case and mean tests treat it alike.
     #[must_use]
     pub fn matches_performance_filter(&self, filter: &PerformanceFilter) -> bool {
-        let radius = filter.tilt_radius_deg;
-        let mut min = f32::INFINITY;
-        let mut max = f32::NEG_INFINITY;
-        let mut sum = 0.0f64;
-        let mut count: u32 = 0;
-
+        let mut window = PerformanceWindow::new();
         for axis in &self.axes {
             let curve = filter.metric.select(axis);
             for (i, &v) in curve.iter().enumerate() {
-                let angle_deg = i as f32 - 90.0;
-                if angle_deg.abs() <= radius && v.is_finite() {
-                    min = min.min(v);
-                    max = max.max(v);
-                    sum += f64::from(v);
-                    count += 1;
+                if tilt_deg_for_index(i).abs() <= filter.tilt_radius_deg {
+                    window.add(v);
                 }
             }
         }
+        window.verdict(filter)
+    }
 
-        let Some(count) = std::num::NonZeroU32::new(count) else {
+    /// [`Self::matches_performance_filter`] for every one of `filters` (all must pass),
+    /// evaluated straight on a stored record's packed `bytes` without decoding them.
+    ///
+    /// The answer is the one the decoded record gives; only the samples inside each filter's
+    /// window are read, and a filter after the first that fails is not evaluated.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `bytes.len()` is not exactly [`TILT_CURVE_BLOB_BYTES`], or a sample
+    /// a filter reads is not finite (the record could not be decoded either, see
+    /// [`Self::from_bytes`]).
+    pub fn blob_matches_performance_filters(
+        bytes: &[u8],
+        filters: &[PerformanceFilter],
+    ) -> Result<bool> {
+        if bytes.len() != TILT_CURVE_BLOB_BYTES {
+            bail!(
+                "tilt-curve BLOB is {} bytes, expected exactly {TILT_CURVE_BLOB_BYTES}",
+                bytes.len()
+            );
+        }
+        for filter in filters {
+            let slot = blob_slot(filter.metric);
+            let mut window = PerformanceWindow::new();
+            for axis in 0..TILT_CURVE_AXIS_COUNT {
+                let curve_start =
+                    (axis * TILT_CURVE_METRIC_COUNT + slot) * TILT_CURVE_POINTS_PER_AXIS;
+                for i in 0..TILT_CURVE_POINTS_PER_AXIS {
+                    if tilt_deg_for_index(i).abs() > filter.tilt_radius_deg {
+                        continue;
+                    }
+                    let at = (curve_start + i) * 4;
+                    let sample: [u8; 4] = bytes
+                        .get(at..at + 4)
+                        .and_then(|chunk| chunk.try_into().ok())
+                        .ok_or_else(|| anyhow::anyhow!("tilt-curve BLOB ends inside a sample"))?;
+                    let value = f32::from_le_bytes(sample);
+                    ensure!(
+                        value.is_finite(),
+                        "tilt-curve BLOB sample {} is not finite",
+                        at / 4
+                    );
+                    window.add(value);
+                }
+            }
+            if !window.verdict(filter) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Which of an axis's three curves in the packed record `metric` is: the order
+/// [`TiltPerformanceCurves::to_bytes`] writes them in.
+const fn blob_slot(metric: PerformanceMetric) -> usize {
+    match metric {
+        PerformanceMetric::Brilliance => 0,
+        PerformanceMetric::Extinction => 1,
+        PerformanceMetric::Windowing => 2,
+    }
+}
+
+/// The samples of one filter's tilt window, gathered in the order the curves are stored in.
+struct PerformanceWindow {
+    min: f32,
+    max: f32,
+    sum: f64,
+    count: u32,
+}
+
+impl PerformanceWindow {
+    const fn new() -> Self {
+        Self {
+            min: f32::INFINITY,
+            max: f32::NEG_INFINITY,
+            sum: 0.0,
+            count: 0,
+        }
+    }
+
+    /// Takes in one sample; a non-finite one is left out altogether.
+    fn add(&mut self, v: f32) {
+        if v.is_finite() {
+            self.min = self.min.min(v);
+            self.max = self.max.max(v);
+            self.sum += f64::from(v);
+            self.count += 1;
+        }
+    }
+
+    /// Whether the window satisfies `filter`; an empty window never does.
+    fn verdict(&self, filter: &PerformanceFilter) -> bool {
+        let Some(count) = std::num::NonZeroU32::new(self.count) else {
             return false;
         };
 
@@ -293,10 +380,10 @@ impl TiltPerformanceCurves {
             clippy::cast_possible_truncation,
             reason = "f32 is the stored curve-metric precision the bound is compared in"
         )]
-        let mean = (sum / f64::from(count.get())) as f32;
+        let mean = (self.sum / f64::from(count.get())) as f32;
         match (filter.aggregate, filter.bound) {
-            (PerformanceAggregate::Worst, PerformanceBound::AtMost(t)) => max <= t,
-            (PerformanceAggregate::Worst, PerformanceBound::AtLeast(t)) => min >= t,
+            (PerformanceAggregate::Worst, PerformanceBound::AtMost(t)) => self.max <= t,
+            (PerformanceAggregate::Worst, PerformanceBound::AtLeast(t)) => self.min >= t,
             (PerformanceAggregate::Mean, PerformanceBound::AtMost(t)) => mean <= t,
             (PerformanceAggregate::Mean, PerformanceBound::AtLeast(t)) => mean >= t,
         }
@@ -387,7 +474,7 @@ mod tests {
         .unwrap();
         assert!(
             curves.matches_performance_filter(&tight_at_least_85),
-            "a +/-5deg window centred on table-up (index 90) must see values >= 85, \
+            "a +/-5deg window centered on table-up (index 90) must see values >= 85, \
              not values near an edge (which would be close to 0 or 180)"
         );
 
@@ -525,6 +612,79 @@ mod tests {
         )
         .unwrap();
         assert!(curves.matches_performance_filter(&filter));
+    }
+
+    /// The packed record answers every filter as the decoded one does.
+    #[test]
+    fn the_blob_check_gives_the_answer_of_the_decoded_record() {
+        let curves = sample_curves();
+        let bytes = curves.to_bytes();
+        for metric in PerformanceMetric::ALL {
+            for aggregate in [PerformanceAggregate::Worst, PerformanceAggregate::Mean] {
+                for radius in [0.0_f32, 1.5, 45.0, 90.0] {
+                    for threshold in [-1.0_f32, 0.25, 90.0, 95.5, 1000.5, 3200.0] {
+                        for bound in [
+                            PerformanceBound::AtMost(threshold),
+                            PerformanceBound::AtLeast(threshold),
+                        ] {
+                            let filter =
+                                PerformanceFilter::new(metric, bound, radius, aggregate).unwrap();
+                            assert_eq!(
+                                TiltPerformanceCurves::blob_matches_performance_filters(
+                                    &bytes,
+                                    &[filter]
+                                )
+                                .unwrap(),
+                                curves.matches_performance_filter(&filter),
+                                "{filter:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_blob_check_ands_its_filters_and_refuses_a_damaged_record() {
+        let curves = sample_curves();
+        let bytes = curves.to_bytes();
+        let at_least = |t: f32| {
+            PerformanceFilter::new(
+                PerformanceMetric::Brilliance,
+                PerformanceBound::AtLeast(t),
+                5.0,
+                PerformanceAggregate::Worst,
+            )
+            .unwrap()
+        };
+        // The window holds 0..=95 on axis 0, so "at least 85" fails on axis 0's 85.
+        let check = |filters: &[PerformanceFilter]| {
+            TiltPerformanceCurves::blob_matches_performance_filters(&bytes, filters).unwrap()
+        };
+        assert!(check(&[]));
+        assert!(!check(&[at_least(86.0)]));
+        assert!(check(&[at_least(85.0)]));
+        assert!(!check(&[at_least(85.0), at_least(86.0)]));
+
+        let short = &bytes[..bytes.len() - 4];
+        assert!(TiltPerformanceCurves::blob_matches_performance_filters(short, &[]).is_err());
+
+        // A bad sample outside every window the filter reads is not looked at; one inside is.
+        let mut damaged = bytes.clone();
+        let outside = (3 * TILT_CURVE_POINTS_PER_AXIS + 2) * 4;
+        damaged[outside..outside + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(
+            TiltPerformanceCurves::blob_matches_performance_filters(&damaged, &[at_least(85.0)])
+                .is_ok()
+        );
+        let inside = (TILT_CURVE_METRIC_COUNT * TILT_CURVE_POINTS_PER_AXIS + 90) * 4;
+        let mut damaged = bytes;
+        damaged[inside..inside + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(
+            TiltPerformanceCurves::blob_matches_performance_filters(&damaged, &[at_least(85.0)])
+                .is_err()
+        );
     }
 
     #[test]

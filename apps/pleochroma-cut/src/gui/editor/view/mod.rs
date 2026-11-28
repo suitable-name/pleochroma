@@ -13,6 +13,7 @@
 
 mod design_label;
 mod inspector;
+mod kept_findings;
 mod optimize_apply;
 mod panel;
 mod panel_stale;
@@ -33,6 +34,8 @@ pub(in crate::gui::editor) use inspector::{
 };
 // The Stone tab's Gem Data card, also pushed for the material a library design is shown in.
 pub(in crate::gui) use inspector::push_gem_card;
+// The worker's findings of the last solved generation, for a finish-only edit.
+pub(in crate::gui::editor) use kept_findings::remember as remember_worker_findings;
 pub(in crate::gui::editor) use optimize_apply::{
     optimize_result_rows, result_row, submit_design_ghost_preview,
     try_build_optimize_preview_design,
@@ -46,7 +49,10 @@ pub(in crate::gui::editor) use panel::{
     girdle_and_ratio_texts_from_solved, preform_mm_texts_from_solved,
     proportions_texts_from_solved, push_proportion_verdicts_from_solved, refresh_editor_panel,
 };
-pub(in crate::gui::editor) use panel_stale::refresh_editor_panel_stale;
+pub(in crate::gui::editor) use panel_stale::{
+    keep_solve_after_range_apply, push_warning_counts, refresh_editor_panel_finish_only,
+    refresh_editor_panel_stale,
+};
 pub(in crate::gui::editor) use solve_results::{
     deep_solve_tier_rows, facet_count_from_solved, format_deep_solve_report, optimize_change_rows,
 };

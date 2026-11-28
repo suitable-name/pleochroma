@@ -13,9 +13,13 @@ exports
 pleochroma*.log
 dist
 build
+# The tracer's build script modules are source, not a build output folder.
+!crates/pleochroma/build/
 videos
 benchmarks/render_accel/out
 *.rar
 .VSCodeCounter
 work
 *.msix
+msix_build/
+owner-run-logs/*

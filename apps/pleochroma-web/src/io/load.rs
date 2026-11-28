@@ -13,7 +13,7 @@ use crate::app::state::{DesignSource, DesignState, WebApp};
 use pleochroma_cut_core::{
     History,
     native::{
-        LoadedDesign, MaterialResolution, design_from_str, gem_material_from_custom_snapshot,
+        LoadedDesign, MaterialResolution, design_from_str, try_gem_material_from_custom_snapshot,
     },
 };
 use pleochroma_editor::{
@@ -106,9 +106,13 @@ fn restore_material(
 ) -> (Option<String>, bool) {
     let name = design.session.design.material.name.clone();
     if let (Some(snapshot), Some(name)) = (snapshot, name) {
-        // The color travels in the snapshot, so the restored material is the one saved.
-        let restored =
-            app.register_custom_material(gem_material_from_custom_snapshot(&name, &snapshot));
+        // The color travels in the snapshot, so the restored material is the one saved. A
+        // snapshot with a number this build cannot use is refused, and the note says why.
+        let restored = try_gem_material_from_custom_snapshot(&name, &snapshot)
+            .map_err(|error| {
+                format!("'{name}' could not be restored from this file's material data: {error}")
+            })
+            .and_then(|material| app.register_custom_material(material));
         match restored {
             Ok(()) => {
                 design.remember_custom_snapshot(&name, snapshot);

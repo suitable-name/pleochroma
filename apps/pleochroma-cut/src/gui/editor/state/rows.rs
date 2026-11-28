@@ -9,9 +9,9 @@ use pleochroma::geometry::meet_solver::SolvedTier;
 use pleochroma_cut_core::Design;
 use pleochroma_editor::view_model::{row_format::format_angle_cell, rows};
 
-pub(in crate::gui::editor) use pleochroma_editor::view_model::rows::{
-    manufacturability_warnings_tagged, manufacturability_warnings_tagged_with,
-};
+// Only the identity pins (a test module) still read the tagged findings.
+#[cfg(test)]
+pub(in crate::gui::editor) use pleochroma_editor::view_model::rows::manufacturability_warnings_tagged;
 
 /// [`rows::tier_items_stale_with_last_solved`] as Slint rows.
 #[must_use]

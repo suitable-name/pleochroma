@@ -1,15 +1,47 @@
 //! Boundary-matching linear algebra.
 //!
-//! Gauss-Jordan elimination for the 4x4 complex systems every entry/internal solve
-//! reduces to, and the tangential-field-continuity projection that builds each
-//! system's rows.
+//! The 2x2 complex systems every entry/internal solve reduces to once the isotropic-side
+//! amplitudes are eliminated, solved by Cramer's rule. The tests also keep the pivoted
+//! Gauss-Jordan elimination of the full 4x4 systems as a reference.
 
-use super::{complex::Cplx, frame::ModeFields};
-use glam::Vec3;
+use super::complex::Cplx;
+
+/// Solves `a11 x + a12 y = b1`, `a21 x + a22 y = b2` by Cramer's rule with one reciprocal.
+/// The reciprocal floors the squared magnitude of the determinant at `1e-20`
+/// ([`Cplx::div`]), so a singular system gives a finite result.
+pub(super) fn solve2(a: [[Cplx; 2]; 2], b: [Cplx; 2]) -> [Cplx; 2] {
+    let det = a[0][0].mul(a[1][1]).sub(a[0][1].mul(a[1][0]));
+    let inv = Cplx::re(1.0).div(det);
+    [
+        b[0].mul(a[1][1]).sub(a[0][1].mul(b[1])).mul(inv),
+        a[0][0].mul(b[1]).sub(b[0].mul(a[1][0])).mul(inv),
+    ]
+}
+
+/// [`solve2`] for two right-hand sides against the same matrix: one determinant, one
+/// reciprocal. Each solution equals the single [`solve2`] call on the same right-hand side.
+pub(super) fn solve2_two_rhs(
+    a: [[Cplx; 2]; 2],
+    b1: [Cplx; 2],
+    b2: [Cplx; 2],
+) -> ([Cplx; 2], [Cplx; 2]) {
+    let det = a[0][0].mul(a[1][1]).sub(a[0][1].mul(a[1][0]));
+    let inv = Cplx::re(1.0).div(det);
+    (
+        [
+            b1[0].mul(a[1][1]).sub(a[0][1].mul(b1[1])).mul(inv),
+            a[0][0].mul(b1[1]).sub(b1[0].mul(a[1][0])).mul(inv),
+        ],
+        [
+            b2[0].mul(a[1][1]).sub(a[0][1].mul(b2[1])).mul(inv),
+            a[0][0].mul(b2[1]).sub(b2[0].mul(a[1][0])).mul(inv),
+        ],
+    )
+}
 
 /// Solves a 4x4 complex linear system `A x = b` by Gauss-Jordan elimination with partial
-/// pivoting. Every boundary solve in this module has this shape: four tangential-continuity
-/// equations for four amplitudes.
+/// pivoting. The tests use it as the reference for the 2x2 form of the boundary solves.
+#[cfg(test)]
 pub(super) fn solve4(mut a: [[Cplx; 4]; 4], mut b: [Cplx; 4]) -> [Cplx; 4] {
     for col in 0..4 {
         let mut piv = col;
@@ -24,10 +56,11 @@ pub(super) fn solve4(mut a: [[Cplx; 4]; 4], mut b: [Cplx; 4]) -> [Cplx; 4] {
         a.swap(col, piv);
         b.swap(col, piv);
         let pivot = a[col][col];
+        let inv = Cplx::re(1.0).div(pivot);
         for x in &mut a[col][col..] {
-            *x = x.div(pivot);
+            *x = x.mul(inv);
         }
-        b[col] = b[col].div(pivot);
+        b[col] = b[col].mul(inv);
         for row in 0..4 {
             if row == col {
                 continue;
@@ -52,6 +85,7 @@ pub(super) fn solve4(mut a: [[Cplx; 4]; 4], mut b: [Cplx; 4]) -> [Cplx; 4] {
 /// [`solve4`] for two right-hand sides against the same matrix `a`, with one elimination.
 /// Bit-identical to two separate [`solve4`] calls: the elimination on `a` does not depend
 /// on `b`, so both right-hand sides follow the same operations in the same order.
+#[cfg(test)]
 pub(super) fn solve4_two_rhs(
     mut a: [[Cplx; 4]; 4],
     mut b1: [Cplx; 4],
@@ -71,11 +105,12 @@ pub(super) fn solve4_two_rhs(
         b1.swap(col, piv);
         b2.swap(col, piv);
         let pivot = a[col][col];
+        let inv = Cplx::re(1.0).div(pivot);
         for x in &mut a[col][col..] {
-            *x = x.div(pivot);
+            *x = x.mul(inv);
         }
-        b1[col] = b1[col].div(pivot);
-        b2[col] = b2[col].div(pivot);
+        b1[col] = b1[col].mul(inv);
+        b2[col] = b2[col].mul(inv);
         for row in 0..4 {
             if row == col {
                 continue;
@@ -96,14 +131,4 @@ pub(super) fn solve4_two_rhs(
         }
     }
     (b1, b2)
-}
-
-#[inline]
-pub(super) fn tangential_components(fields: &ModeFields, that: Vec3, s_axis: Vec3) -> [Cplx; 4] {
-    [
-        fields.e.dot_real(that),
-        fields.e.dot_real(s_axis),
-        fields.h.dot_real(that),
-        fields.h.dot_real(s_axis),
-    ]
 }

@@ -70,7 +70,11 @@ impl GemMaterial {
                 // Server San Carlos olivine spectra GRR 418 alpha/beta/gamma (G. R.
                 // Rossman; CSVs `crates/pleochroma/data/reference_spectra/
                 // caltech_olivine_grr418_{alpha,beta,gamma}.csv`, URLs in their
-                // headers), scaled to a 0.88 cm path. GIA's peridot characterisation [S4] places
+                // headers), scaled to a 0.88 cm path (the fits of the three CSVs give 8.66, 8.74
+                // and 8.88 mm). The per-model-unit tensor is that fit times 9.905 / 8.8 (the
+                // face-up path of one model unit over the fitted path), so the stone renders the
+                // measured density.
+                // GIA's peridot characterisation [S4] places
                 // the 473/490 nm Fe2+ bands, the total absorption below ~440 nm and a broad ~1050
                 // nm band. The 345/341/376 nm bands stand in for the UV edge; the
                 // 840/1000 nm bands for the Fe2+ NIR pair (their 650-780 nm tails matter
@@ -80,7 +84,7 @@ impl GemMaterial {
                 // Saturation at 0.6 of the crystal: the x 1 render read as oversaturated
                 // against the dealer and Commons photos.
                 // Calibration record: docs/chromophores/calibration-records.md#saturation-round-2026-11-04
-                absorption: peridot_absorption().scaled(0.6),
+                absorption: peridot_absorption().scaled(super::FACE_UP_PATH_OVER_FITTED_PATH * 0.6),
                 c_axis: Vec3::Y,
                 // Same fractional-position method as the other biaxial built-ins: real
                 // olivine/peridot principal indices are commonly tabulated (e.g. Deer, Howie &

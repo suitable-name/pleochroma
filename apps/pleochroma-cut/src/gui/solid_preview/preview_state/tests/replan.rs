@@ -606,7 +606,7 @@ fn survive_panic_turns_a_panic_into_none() {
     );
 }
 
-/// The Live Render tab's redraw is the committed design only: the Slice tool's planes
+/// A library design's redraw is the committed design only: the Slice tool's planes
 /// override applies to the editor's redraws and not to this one.
 #[test]
 fn a_committed_redraw_ignores_the_slice_override() {

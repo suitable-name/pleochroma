@@ -150,7 +150,9 @@ impl Film<'_> {
             self.wait_for_pick_surface()?;
             let viewport = self.viewport()?;
             let view = self.view();
-            let obstructions = crate::targets::viewport_obstructions(&view);
+            // Everything that lies over the picture, the figures card included: a click there
+            // lands on the card's own buttons, not on the stone.
+            let obstructions = super::viewport_overlays::overlay_spots(&view, &viewport);
             let covered =
                 |candidate: &Spot| obstructions.iter().any(|spot| intersects(spot, candidate));
             if diagram {
@@ -183,26 +185,18 @@ impl Film<'_> {
                         if covered(&candidate) {
                             continue;
                         }
-                        let before = pleochroma_cut::harness_support::hover_diagnostic_snapshot()
-                            .solid_invocations;
-                        self.pointer(x, y)?;
                         let hover = if diagram {
+                            self.pointer(x, y)?;
                             preview.get_diagram_hover_text().to_string()
                         } else {
-                            // The facet the callback resolved for this very move: the text
-                            // property keeps the clicked facet's label on a miss.
-                            let snapshot =
-                                pleochroma_cut::harness_support::hover_diagnostic_snapshot();
-                            if snapshot.solid_invocations > before {
-                                snapshot
-                                    .solid
-                                    .and_then(|seen| seen.resolved_label)
-                                    .unwrap_or_default()
-                            } else {
-                                String::new()
-                            }
+                            self.solid_hover_at(x, y)?
                         };
-                        if wanted(hover.as_str()) {
+                        // The pointer glides to the point across the stone, and the last move
+                        // the callback answered may be one on the way. A second move at the
+                        // point itself has to name a wanted facet too.
+                        if wanted(hover.as_str())
+                            && (diagram || wanted(self.solid_hover_at(x + 1.0, y)?.as_str()))
+                        {
                             return Ok(Spot {
                                 x: x - 2.0,
                                 y: y - 2.0,
@@ -215,14 +209,41 @@ impl Film<'_> {
                 }
             }
         }
+        Err(self.sweep_failure(what, diagram))
+    }
+
+    /// Moves the pointer to (`x`, `y`) and returns the facet label the Solid hover callback
+    /// resolved for a move made on the way there or at the point, or an empty text when it
+    /// resolved none or did not run. The hover text property is not read: it keeps the clicked
+    /// facet's label on a miss.
+    fn solid_hover_at(&mut self, x: f32, y: f32) -> Result<String, String> {
+        let before = pleochroma_cut::harness_support::hover_diagnostic_snapshot().solid_invocations;
+        self.pointer(x, y)?;
+        let snapshot = pleochroma_cut::harness_support::hover_diagnostic_snapshot();
+        Ok(if snapshot.solid_invocations > before {
+            snapshot
+                .solid
+                .and_then(|seen| seen.resolved_label)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        })
+    }
+
+    /// The error text of a hover sweep that found no facet: the picture's state and the hover
+    /// diagnostics. `diagram` is whether the sweep read the Diagram hover text.
+    fn sweep_failure(&self, what: &str, diagram: bool) -> String {
+        let preview = self.ui.global::<SolidPreviewModel>();
         let hover_diagnostics = pleochroma_cut::harness_support::hover_diagnostic_snapshot();
-        Err(format!(
-            "no {what} was found after visible viewport hover sweep: view_mode={}, has_solid={}, has_diagram={}, status={:?}, render_view_tab={}, solving={}, viewport=({}, {}); final hover: {}; callback pick diagnostics: {}{}{}",
+        format!(
+            "no {what} was found after visible viewport hover sweep: view_mode={}, has_solid={}, has_diagram={}, status={:?}, view_owner={}, solving={}, viewport=({}, {}); final hover: {}; callback pick diagnostics: {}{}{}",
             preview.get_view_mode(),
             preview.get_has_solid(),
             preview.get_has_diagram(),
             preview.get_status(),
-            self.ui.get_render_view_tab(),
+            self.ui
+                .global::<pleochroma_cut::ViewportModel>()
+                .get_view_owner(),
             self.ui.global::<EditorModel>().get_solve_running(),
             preview.get_viewport_width(),
             preview.get_viewport_height(),
@@ -238,7 +259,7 @@ impl Film<'_> {
             } else {
                 String::new()
             }
-        ))
+        )
     }
 
     /// Moves the pointer over the free part of the picture until the Solid hover callback has

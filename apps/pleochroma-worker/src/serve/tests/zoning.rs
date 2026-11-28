@@ -16,7 +16,7 @@ use pleochroma::{
 };
 use pleochroma_net::{
     SceneState,
-    client::{Accumulator, send_render_request},
+    client::{Accumulator, send_render_request_for_peer},
     framing, handshake,
     messages::{
         BatchItem, BatchRenderRequest, BatchReply, ClientMessage, RenderRequest, RequestIntent,
@@ -113,9 +113,14 @@ fn a_zoned_render_with_its_payload_equals_the_local_cpu_render() {
     let local = render_core::trace_samples(&local_scene, 0, samples, 2);
 
     let mut out = run(true, |input| {
-        // `send_render_request` writes the payload first, then the request; the scene on the
-        // wire carries no zones.
-        send_render_request(input, &render_request(31, local_scene.clone(), samples)).unwrap();
+        // `send_render_request_for_peer` writes the payload first, then the request; the scene
+        // on the wire carries no zones. The peer speaks zoning (it answers a zoning HELLO).
+        send_render_request_for_peer(
+            input,
+            &render_request(31, local_scene.clone(), samples),
+            true,
+        )
+        .unwrap();
     });
     let (welcome, tail) = read_welcome(&mut out);
     assert!(tail);
@@ -129,7 +134,7 @@ fn a_zoned_render_with_its_payload_equals_the_local_cpu_render() {
 
     let (w, h) = (local_scene.width, local_scene.height);
     let mut acc = Accumulator::new(w, h);
-    acc.begin_request_for_range(31, 0, samples);
+    acc.begin_request_contiguous(31, 0, samples);
     for (event, payload) in &events {
         acc.apply(event, payload.as_deref()).unwrap();
     }
@@ -182,7 +187,7 @@ fn a_payload_for_a_material_that_is_not_per_mm_is_refused() {
     assert_eq!(error.code, error_codes::VALIDATION_FAILED);
     assert_eq!(error.request_id, Some(41));
     assert!(
-        error.message.contains("per-millimetre"),
+        error.message.contains("per-millimeter"),
         "{}",
         error.message
     );
@@ -204,7 +209,7 @@ fn a_request_without_a_payload_renders_as_an_ordinary_scene() {
     assert!(!tail);
     let events = read_stream_until_done(&mut out);
     let mut acc = Accumulator::new(scene.width, scene.height);
-    acc.begin_request_for_range(5, 0, 4);
+    acc.begin_request_contiguous(5, 0, 4);
     for (event, payload) in &events {
         acc.apply(event, payload.as_deref()).unwrap();
     }

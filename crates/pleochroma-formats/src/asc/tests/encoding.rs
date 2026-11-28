@@ -52,6 +52,28 @@ fn bom_prefixed_file_parses() {
     assert_eq!(schedule.warnings, Vec::<String>::new());
 }
 
+/// A file saved as UTF-16 (a byte-order mark, then two bytes per character) reads
+/// the same as its UTF-8 twin, in either byte order.
+#[test]
+fn utf16_files_with_a_byte_order_mark_parse() {
+    let text = "GemCad 5.0\r\ng 96 0.0\r\ny 8 y\r\nI 1.54\r\nH Cut at 43\u{b0}.\r\na 41 0.5 0\r\n";
+    let little: Vec<u8> = [0xFF, 0xFE]
+        .into_iter()
+        .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
+        .collect();
+    let big: Vec<u8> = [0xFE, 0xFF]
+        .into_iter()
+        .chain(text.encode_utf16().flat_map(u16::to_be_bytes))
+        .collect();
+    for bytes in [little, big] {
+        assert_eq!(decode_asc_bytes(&bytes), text);
+        let schedule = parse_asc_bytes(&bytes).expect("a UTF-16 file must parse");
+        assert_eq!(schedule.headers, vec!["Cut at 43\u{b0}.".to_string()]);
+        assert_eq!(schedule.gear_teeth, 96);
+        assert_eq!(schedule.line_ending, AscLineEnding::CrLf);
+    }
+}
+
 /// CR-only (classic Mac) line endings parse once decoded, and count as LF.
 #[test]
 fn cr_only_line_endings_parse_through_parse_asc_bytes() {

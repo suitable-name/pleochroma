@@ -46,6 +46,27 @@ pub struct SolidResult {
     pub vertices: Vec<DVec3>,
 }
 
+/// The two lengths the optical fan scales to, in the planes' own units.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SolidExtent {
+    /// The width along the shorter model axis (`SolidMetrics::width_axis`).
+    pub width: f64,
+    /// The radius of the sphere around the model origin that holds every vertex.
+    pub radius: f64,
+}
+
+impl SolidExtent {
+    /// The extent of a measured arrangement: its axis width and the largest vertex distance
+    /// from the origin, as the tracer's fan measures it.
+    #[cfg(feature = "cuda")]
+    fn of(metrics: &SolidMetrics, vertices: &[DVec3]) -> Self {
+        Self {
+            width: metrics.width_axis,
+            radius: vertices.iter().map(|v| v.length()).fold(0.0, f64::max),
+        }
+    }
+}
+
 /// Cumulative workload, transfer, fallback and error counters for one run.
 #[derive(Debug, Default, Clone, serde::Serialize)]
 pub struct SolidDiagnostics {
@@ -111,7 +132,7 @@ pub struct GpuSolid {
 #[cfg(feature = "cuda")]
 struct WidthEntry {
     key: Vec<u64>,
-    width: Option<f64>,
+    extent: Option<SolidExtent>,
 }
 
 impl std::fmt::Debug for GpuSolid {
@@ -181,6 +202,15 @@ impl GpuSolid {
     /// # Errors
     /// Returns and latches native CUDA/capacity failures.
     pub fn measure_width(&self, planes: &[(DVec3, f64)]) -> Result<Option<f64>, String> {
+        Ok(self.measure_extent(planes)?.map(|extent| extent.width))
+    }
+
+    /// Axis width and bounding radius, measured together under the rules of
+    /// [`Self::measure_width`]. The radius is that of the sphere around the model origin
+    /// that holds every vertex of the arrangement.
+    /// # Errors
+    /// Returns and latches native CUDA/capacity failures.
+    pub fn measure_extent(&self, planes: &[(DVec3, f64)]) -> Result<Option<SolidExtent>, String> {
         self.check()?;
         #[cfg(feature = "cuda")]
         let result = self.width_inner(planes);
@@ -283,7 +313,7 @@ impl GpuSolid {
         planes: &[(DVec3, f64)],
     ) -> Result<Result<topology::Arrangement, SolidStatus>, String> {
         let deduped = normalize::dedup_planes(planes);
-        let origin = normalize::dedup_origin_indices(planes, &deduped);
+        let mut origin = normalize::dedup_origin_indices(planes, &deduped);
         let max = deduped
             .iter()
             .map(|&(_, m)| m.abs())
@@ -295,7 +325,8 @@ impl GpuSolid {
                 }
             });
         let scale = normalize::pow2_scale_norm(max);
-        let deduped: Vec<_> = deduped.into_iter().map(|(n, m)| (n, m / scale)).collect();
+        let mut deduped: Vec<_> = deduped.into_iter().map(|(n, m)| (n, m / scale)).collect();
+        normalize::merge_near_parallel(&mut deduped, &mut origin);
         let enumeration = self.runtime.enumerate(&deduped)?;
         let c = &self.counters;
         let w = &enumeration.work;
@@ -391,7 +422,7 @@ impl GpuSolid {
         let rings = topology::face_rings(&arr);
         let measured = topology::measure_from_arrangement(&arr, &rings);
         let (mut metrics, vertices) = measured.map_or((None, Vec::new()), |(m, v)| (Some(m), v));
-        let planar_width = metrics.as_ref().map(|m| m.width_axis);
+        let planar_extent = metrics.as_ref().map(|m| SolidExtent::of(m, &vertices));
         let mut status = topology::mesh_from_arrangement(&arr, &rings);
         if !tools.is_empty()
             && let SolidStatus::Closed(mesh) = &status
@@ -405,7 +436,7 @@ impl GpuSolid {
         if !matches!(status, SolidStatus::Closed(_)) {
             metrics = None;
         }
-        Self::cache_width(&self.build_widths, planes, planar_width);
+        Self::cache_width(&self.build_widths, planes, planar_extent);
         Ok(SolidResult {
             status,
             metrics,
@@ -414,7 +445,7 @@ impl GpuSolid {
     }
 
     #[cfg(feature = "cuda")]
-    fn width_inner(&self, planes: &[(DVec3, f64)]) -> Result<Option<f64>, String> {
+    fn width_inner(&self, planes: &[(DVec3, f64)]) -> Result<Option<SolidExtent>, String> {
         let key = plane_key(planes);
         // Optical widths have their own cache, so build results cannot evict them.
         for cache in [&self.widths, &self.build_widths] {
@@ -422,40 +453,41 @@ impl GpuSolid {
                 .lock()
                 .map_err(|e| e.to_string())?
                 .iter()
-                .find_map(|entry| (entry.key == key).then_some(entry.width));
-            if let Some(width) = hit {
+                .find_map(|entry| (entry.key == key).then_some(entry.extent));
+            if let Some(extent) = hit {
                 self.counters.width_hits.fetch_add(1, Ordering::Relaxed);
-                Self::cache_width(&self.widths, planes, width);
-                return Ok(width);
+                Self::cache_width(&self.widths, planes, extent);
+                return Ok(extent);
             }
         }
-        let width = match self.arrange(planes)? {
+        let extent = match self.arrange(planes)? {
             Err(_) => None,
             Ok(arr) => {
                 let rings = topology::face_rings(&arr);
-                topology::measure_from_arrangement(&arr, &rings).map(|(m, _)| m.width_axis)
+                topology::measure_from_arrangement(&arr, &rings)
+                    .map(|(m, vertices)| SolidExtent::of(&m, &vertices))
             }
         };
-        Self::cache_width(&self.widths, planes, width);
-        Ok(width)
+        Self::cache_width(&self.widths, planes, extent);
+        Ok(extent)
     }
 
     #[cfg(feature = "cuda")]
     fn cache_width(
         cache: &Mutex<VecDeque<WidthEntry>>,
         planes: &[(DVec3, f64)],
-        width: Option<f64>,
+        extent: Option<SolidExtent>,
     ) {
         if let Ok(mut cache) = cache.lock() {
             let key = plane_key(planes);
             if let Some(existing) = cache.iter_mut().find(|entry| entry.key == key) {
-                existing.width = width;
+                existing.extent = extent;
                 return;
             }
             if cache.len() == 64 {
                 cache.pop_front();
             }
-            cache.push_back(WidthEntry { key, width });
+            cache.push_back(WidthEntry { key, extent });
         }
     }
 }

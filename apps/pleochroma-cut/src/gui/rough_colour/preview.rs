@@ -27,7 +27,8 @@ use pleochroma::{
 use pleochroma_cut_core::rough_plan::{
     PlacedStone, RoughLayout,
     zoned_plan::{
-        DesignPlacement, PoseGoal, StonePlacement, face_up_prediction, stone_preview_material,
+        DesignPlacement, PoseGoal, StonePlacement, face_up_prediction_with_height,
+        stone_preview_material,
     },
 };
 use pleochroma_vault::{db::sqlite::Database, model::material::CustomMaterialRow};
@@ -72,12 +73,7 @@ impl OwnedHost {
 /// `None` for a name that is neither, or when the vault cannot be read.
 #[must_use]
 pub fn resolve_host(db: &Database, name: &str) -> Option<OwnedHost> {
-    let custom = db
-        .get_custom_materials()
-        .ok()?
-        .into_iter()
-        .find(|row| row.name.eq_ignore_ascii_case(name));
-    if let Some(row) = custom {
+    if let Some(row) = db.get_custom_material(name).ok()? {
         return Some(OwnedHost::Custom(row));
     }
     GemMaterial::by_name(name).map(OwnedHost::BuiltIn)
@@ -131,11 +127,17 @@ pub fn posed_layout(layout: &RoughLayout, layout_index: u32, choices: &PoseChoic
 ///
 /// Each zone's absorption weighted by its share of the face-up path (the predictor of the pose
 /// choice), seen under D65 over the face-up path length. `None` when the placement is unusable.
+///
+/// `design_height_units` is the design's own height from table to culet in model units. The stone
+/// is as high as that times its pose's millimetres per unit, which for a freely tilted stone is
+/// less than its bounding box along the nearest rough axis; without it (`None`, or a number that
+/// is not a positive height) the box height stands in.
 #[must_use]
 pub fn stone_colour(
     inputs: &PreviewInputs,
     stone: &PlacedStone,
     design: DesignPlacement,
+    design_height_units: Option<f64>,
 ) -> Option<[u8; 3]> {
     let placement = StonePlacement {
         pose: stone.pose,
@@ -143,7 +145,14 @@ pub fn stone_colour(
     };
     let material = stone_preview_material(&inputs.host, &inputs.rough_zoned, &placement)?;
     let zoning = material.zoning.as_ref()?;
-    let face_up = face_up_prediction(&inputs.rough_zoned, stone, &stone.pose);
+    let height_mm = design_height_units
+        .filter(|height| height.is_finite() && *height > 0.0)
+        .map_or_else(
+            || stone.stone_size_mm[stone.table_axis.index()],
+            |height| height * stone.pose.mm_per_unit,
+        );
+    let face_up =
+        face_up_prediction_with_height(&inputs.rough_zoned, stone, &stone.pose, height_mm);
     let mut bands: Vec<AbsorptionBand> = Vec::new();
     for (index, share) in face_up.fractions.iter().enumerate() {
         if *share <= 0.0 {
@@ -173,19 +182,21 @@ pub fn stone_colour(
 /// The colour of every stone of `layout` (already posed), in stone order.
 ///
 /// `None` for a stone whose design placement `placement_of` does not know, or whose placement
-/// is unusable (it keeps the palette colour).
+/// is unusable (it keeps the palette colour). `height_of` gives a design's height in model units
+/// (see [`stone_colour`]); a design it does not know is coloured with the box height.
 #[must_use]
 pub fn stone_colours(
     inputs: &PreviewInputs,
     layout: &RoughLayout,
     placement_of: &dyn Fn(i64) -> Option<DesignPlacement>,
+    height_of: &dyn Fn(i64) -> Option<f64>,
 ) -> Vec<Option<[u8; 3]>> {
     layout
         .stones
         .iter()
         .map(|stone| {
             let design = placement_of(stone.entry_id)?;
-            stone_colour(inputs, stone, design)
+            stone_colour(inputs, stone, design, height_of(stone.entry_id))
         })
         .collect()
 }
@@ -440,8 +451,8 @@ mod tests {
         let inputs = inputs(PoseChoices::new());
         // A stone in the core (the rod is at y = -3, the table normal is +y, the path runs from
         // the table down through the rod) against one in the pale rind far above it.
-        let in_core = stone_colour(&inputs, &stone(-3.0), DesignPlacement::IDENTITY).unwrap();
-        let in_rind = stone_colour(&inputs, &stone(30.0), DesignPlacement::IDENTITY).unwrap();
+        let in_core = stone_colour(&inputs, &stone(-3.0), DesignPlacement::IDENTITY, None).unwrap();
+        let in_rind = stone_colour(&inputs, &stone(30.0), DesignPlacement::IDENTITY, None).unwrap();
         // The 600 nm absorber of the core darkens the red and green channels, so the core is
         // darker than the rind and differs from it.
         let sum = |c: [u8; 3]| u32::from(c[0]) + u32::from(c[1]) + u32::from(c[2]);
@@ -456,8 +467,13 @@ mod tests {
             width_dir: [0.0, 0.0],
             centre_units: [0.0; 3],
         };
-        assert!(stone_colour(&inputs, &stone(0.0), bad).is_none());
-        let all = stone_colours(&inputs, &layout(vec![stone(0.0)], false), &|_| None);
+        assert!(stone_colour(&inputs, &stone(0.0), bad, None).is_none());
+        let all = stone_colours(
+            &inputs,
+            &layout(vec![stone(0.0)], false),
+            &|_| None,
+            &|_| None,
+        );
         assert_eq!(all, vec![None]);
     }
 
@@ -465,7 +481,12 @@ mod tests {
     fn colours_come_in_stone_order() {
         let inputs = inputs(PoseChoices::new());
         let layout = layout(vec![stone(-3.0), stone(30.0)], false);
-        let all = stone_colours(&inputs, &layout, &|_| Some(DesignPlacement::IDENTITY));
+        let all = stone_colours(
+            &inputs,
+            &layout,
+            &|_| Some(DesignPlacement::IDENTITY),
+            &|_| None,
+        );
         assert_eq!(all.len(), 2);
         assert_ne!(all[0], all[1]);
     }

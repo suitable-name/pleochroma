@@ -536,6 +536,6 @@ mod tests {
         state.forget(1);
         state.forget(2);
         assert!(state.entries.is_empty());
-        assert!(state.queue.is_empty());
+        assert_eq!(state.queue, VecDeque::new());
     }
 }

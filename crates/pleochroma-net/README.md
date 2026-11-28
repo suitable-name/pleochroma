@@ -6,12 +6,22 @@ ray-sample computation**, and **reading a remote design library**. Both run over
 authenticated connection, and a server may offer either or both — `WELCOME` says
 which.
 
-**Types, codec, and framing, plus one small client.** Every function in this crate
-operates on an in-memory buffer, a `[u8]` slice, or a generic `Read`/`Write` — with the
-single exception of `enroll::claim`, which opens a `TcpStream` to a worker's enrollment
-listener (with connect and read timeouts). The protocol itself is testable with nothing
-more than a `std::io::Cursor`, and its tests do exactly that. `apps/pleochroma-worker`
-(the coordinator, and a `join`ed worker's side of its connection) and
+**Types, codec, and framing, plus a few small pieces that touch the machine.** The
+protocol itself operates on an in-memory buffer, a `[u8]` slice, or a generic
+`Read`/`Write`, is testable with nothing more than a `std::io::Cursor`, and its tests do
+exactly that. The pieces that reach outside are named here:
+
+- `enroll::claim` and `enroll::claim_any` open outbound `TcpStream`s to an enrollment
+  listener (`claim_any` one per address, each on its own thread). The handshake and the
+  exchange of one connection together are bounded by `enroll::CLAIM_TOTAL_TIMEOUT`.
+- `tls::write_private_key_pem` writes a key file and, on Windows, starts `whoami` and
+  `icacls` to restrict it; the allowlist functions read and write the allowlist file and a
+  `<name>.lock` file beside it.
+- With the `pairing` feature, `discovery` runs an mDNS responder (`announce`) and browser
+  (`browse`), and `netinfo` binds a UDP socket to find the default route.
+
+The crate accepts no connections and runs no server. `apps/pleochroma-worker` (the
+coordinator, and a `join`ed worker's side of its connection) and
 `apps/pleochroma-cut`'s `bridge::remote::remote_render` / `bridge::library::client`
 (the viewer side) are what wire these functions to a real `TcpStream`/TLS connection.
 
@@ -26,6 +36,17 @@ more than a `std::io::Cursor`, and its tests do exactly that. `apps/pleochroma-w
 | `tls` | Mutual-TLS config, the fingerprint allowlist, restricted-permission key writes |
 | `enroll` / `token` | One-time enrollment tokens and the CA-pinning claim client |
 | `client` | Helpers for driving a connection from the viewer's side |
+| `admin` | The coordinator's status, events, settings patch, permission table and the remote-administration messages (`Monitor` and `Admin` roles) |
+| `hex` | Lower-case hex encoding and strict fixed-size decoding, used by every module that writes or reads a fingerprint, job id or build hash |
+| `pairing` / `netinfo` / `discovery` | `pairing` feature: the `pleochroma://pair` link, the LAN address list, coordinator discovery over mDNS |
+
+**Fixed-name verification (`pairing` feature).** `tls::client_config_fixed_name` builds the
+client config every dialer uses: the server is verified against
+`tls::COORDINATOR_TLS_NAME` whatever address was dialed, so a coordinator whose address
+changes keeps working. The chain, validity and signature checks are `rustls`'s own
+`webpki` verifier; a server certificate without the fixed name (a coordinator older than
+0.12.0) is checked against the dialed name instead. Trust still rests on the CA the client
+holds. `tls::client_config` is the plain variant, which checks the dialed name only.
 
 ## Why the split works
 
@@ -64,7 +85,9 @@ it.
 `messages::PROTOCOL_VERSION: u16 = 45` (see its doc comment for the history). Three protocols share one authenticated
 connection: **render** (offload sample tracing), **tilt curves** (offload one design's
 full tilt-performance sweep), and **library** (read a design catalogue). A peer may
-serve any subset, and — for a viewer — consume all three.
+serve any subset, and — for a viewer — consume all three. A fourth, the **admin**
+protocol (`admin::protocol`: `AdminRequest` and `AdminPush`), runs on a connection whose
+`HELLO` role is `Monitor` (read-only) or `Admin`.
 
 **Beam tiles.** `BEAM_TILE_REQUEST` and `BEAM_TILES` are part of every `render` build so
 that indices and decoding agree between builds; only builds with the apps' retired `beam`
@@ -77,7 +100,7 @@ worker or coordinator built without it answers a `LivePassRequest` with `UNSUPPO
 (code 5) and keeps the connection, and a viewer treats that as a refusal.
 
 ```text
--> HELLO    { protocol_version, build_hash, source_hash, role: Viewer | Worker,
+-> HELLO    { protocol_version, build_hash, source_hash, role: Viewer | Worker | Monitor | Admin,
               capability: Option<RenderCapability>, accept_encodings: Vec<PayloadEncoding> }
 <- WELCOME  { protocol_version, build_hash, source_hash, render: Option<RenderCapability>, library: bool,
               tilt_curves: bool, registration: Option<WorkerRegistration>, payload_encoding }
@@ -96,7 +119,11 @@ The first three fields of `HELLO` and `WELCOME` never change, so a peer on anoth
 protocol version is refused with a message naming both versions
 (`handshake::read_hello`, and the client's own check of the reply) rather than a
 decode error. **Every machine must run the same release** (the same version and protocol);
-builds of one release from different checkouts or machines pair normally.
+builds of one release from different checkouts or machines pair normally. When both
+`source_hash` values are known and differ — the same version built from different source —
+the pairing is still allowed, both sides log a warning (`handshake::verify_compatible`),
+and `handshake::source_hashes_differ` lets a front end show "same version, different
+source".
 
 **Payload encodings.** The viewer lists what it can decode
 (`accept_encodings`); the server picks the first entry of its own preference the viewer
@@ -113,21 +140,26 @@ encodings and the PNG display codec sit behind the default-on `compression` feat
 anything**: `render` is `None` on a library-only server (one built without
 `pleochroma-worker`'s `worker` feature), `tilt_curves` is `false` on that same server (it
 tracks `render.is_some()` -- see `messages::Welcome::tilt_curves`'s own
-doc comment), and `library` is `false` on a server that only renders. Discovering the
-absence by having a request rejected is the wrong shape — `bridge::remote_render`'s
-`NoRenderCapacity` and `bridge::library_client`'s `NoLibraryCapacity` are the
-client-side counterparts.
+doc comment), and `library` is `false` on a server that only renders. Render, library and
+tilt-curve capability are read from `WELCOME`, so a client does not need a rejected request
+to learn that one is missing — `bridge::remote_render`'s `NoRenderCapacity` and
+`bridge::library_client`'s `NoLibraryCapacity` are the client-side counterparts. Some
+features have no `WELCOME` field and are found out by the refusal itself: `UNSUPPORTED_REQUEST`
+(code 5) for beam tiles, live passes, final images, display-only transfers and jobs, and
+`NO_RENDER_CAPACITY` (code 16, "try again later") for a coordinator with no idle worker. The
+refractive-index range batch has no field of its own and uses `tilt_curves` as its bit. A
+client treats those codes as an answer, not as a broken connection.
 
 **Render** (gated behind this crate's `render` feature — see below):
 
 ```text
 -> RENDER   { request_id, scene: SceneState, first_sample, samples, stream: StreamConfig, intent }
-<- FRAME    { request_id, first_sample, samples, payload_len, encoding, raw_len } + payload        -- DELTA, full-res
+<- FRAME    { request_id, first_sample, samples, payload_len, encoding, raw_len, width, height } + payload -- DELTA, full-res
 <- PREVIEW  { request_id, width, height, samples_done, payload_len, encoding, raw_len } + payload -- CUMULATIVE, reduced-res
 <- PROGRESS { request_id, samples_done }
 -> CANCEL   { request_id }
 <- DONE     { request_id, cancelled, stats: Stats }             -- Stats.reclaimed_samples counts reclaimed samples
-<- ERROR    { code, message }                                 -- codes: messages::error_codes
+<- ERROR    { code, message, request_id: Option<u32> }        -- codes: messages::error_codes
 -> PING     { nonce }                    <- PONG { nonce }     -- liveness
 -> FINAL_IMAGE_REQUEST { request_id, scene, first_sample, samples, width, height, color_space, output,
                           viewer_samples }
@@ -143,8 +175,11 @@ client-side counterparts.
 
 A `FRAME`'s `samples` is exact and `[first_sample, first_sample + samples)` lies inside
 the request range; a coordinator's frame carries a *set* of samples from several lanes
-with `first_sample = request.first_sample`, so clients check containment, never
-contiguity. `FINAL_IMAGE_REQUEST` and `TransferMode::DisplayOnly` are served by the
+with `first_sample = request.first_sample`, so a client of a coordinator checks containment
+only. A client of a plain worker may ask the accumulator for the stricter contiguous rule
+(`Accumulator::begin_request_contiguous`): each frame starts where the previous one ended.
+A `FRAME`'s `width` and `height` state the picture it is a sum for, and the accumulator
+refuses a frame whose size differs from its own. `FINAL_IMAGE_REQUEST` and `TransferMode::DisplayOnly` are served by the
 coordinator (`pleochroma-worker serve`, with or without joined workers); a joined
 worker's own connection refuses them with `UNSUPPORTED_REQUEST`, since the coordinator
 only ever sends it radiance chunks. `DISPLAY_FRAME`s are averaged, denoised
@@ -174,22 +209,42 @@ comment.
      Error     { code, message }                          -- same ErrorMsg shape and codes RENDER's own validation/panic paths use
 ```
 
+**RI range** (`messages::ri_range`, `render` feature): one design's traced refractive-index range
+(about 350 poses in a flat material), one request and one reply like `TILT_CURVES`. The scene carries
+the stone (`planes`, `tools`, `frosted_planes`) and the design's own index (`material`); the request
+also carries the sender's `THRESHOLD_VERSION`, which a worker with other thresholds refuses.
+
+```text
+-> RI_RANGE     { request_id, scene: SceneState, threshold_version }
+<- <RiRangeResponse>
+     Range     { request_id, n_low: Option<f64>, n_high: Option<f64>, threshold_version }
+     Cancelled { request_id }
+     Error     { code, message }
+```
+
 **Library** (always available, `library::LibraryRequest`/`LibraryResponse`):
 
 ```text
--> Search       { filters }              <- SearchResults(Vec<DesignSummary>)
--> SearchPage   { filters, after_id }    <- SearchResultsPage { summaries, next_after_id }
+-> Search       { query, shape_filter, gear_filter, range, order, tag_filter }
+                                          <- SearchResults { items, excluded_for_missing_curves }
+-> SearchPage   { query, shape_filter, gear_filter, range, cursor, tag_filter }
+                                          <- SearchResultsPage { results, next_cursor, excluded_for_missing_curves }
 -> FilterOptions                          <- FilterOptions { shapes, gears, ranges }
 -> FetchDesign  { entry_id }             <- Design(DesignRecord)   -- metadata, not bytes
--> FetchAttachment { attachment_id }     <- Attachment { bytes }
+-> FetchAttachment { attachment_id }     <- Attachment { name, content }
+-> FetchDesignSource { entry_id }        <- DesignSource { .. } | DesignSourceNotAvailable
+-> FetchDesignNative { entry_id }        <- DesignNative { .. } | DesignNativeNotAvailable
                                           <- NotFound | Error
 ```
 
 `SearchPage` is the one to use for anything that must see the whole catalogue:
 `Search` caps at 1000 rows, so a mirror built on it silently stops there. Paging is
-a **keyset cursor** (`after_id`), not an offset — `diagram_entries.id` is
-`AUTOINCREMENT`, so `ORDER BY id ASC` is a total order and a walk cannot skip or
-duplicate rows when something is inserted mid-sync.
+a **keyset cursor** (`cursor`, the last row's entry id), not an offset —
+`diagram_entries.id` is `AUTOINCREMENT`, so `ORDER BY id ASC` is a total order and a walk
+cannot skip or duplicate rows when something is inserted mid-sync. A walk does not trust
+the server to end it: on every page the caller checks that the ids are above the cursor
+and ascend, that `next_cursor` equals the last row's id, and that the rows collected stay
+within a cap (`LibraryResponse::SearchResultsPage` states the rules).
 
 Both protocols run over one connection and one handshake. A client doing many
 requests should hold the stream open rather than reconnecting per request — a full
@@ -308,8 +363,9 @@ the next render" mechanical, rather than a race:
 resets the sample count, and clears any pending preview. Callers **must** call it
 before or immediately after sending the next `RenderRequest` — before any reply for
 it can possibly arrive — so that bytes for the old epoch still in flight see the
-new epoch already in place and get dropped by `apply`. `StreamEvent::Error` is the
-one message with no `request_id`; it is never epoch-gated.
+new epoch already in place and get dropped by `apply`. `StreamEvent::Error` carries an
+optional `request_id`: one that names a request is epoch-gated like every other message,
+and one without describes the connection's handshake or its current request.
 
 `send_cancel` itself does not touch the accumulator — it just writes the `CANCEL`
 message. The accumulator naturally stops accepting further payload for the
@@ -321,9 +377,11 @@ cancelled request the next time `begin_request` is called for a different id.
 refuses to pair a viewer and a worker whose `PROTOCOL_VERSION` or `build_hash` disagree.
 `build_hash` (`pleochroma::BUILD_ID`) is a hash of `pleochroma`'s crate *version*, a
 release-process promise, not of its source. The content hash is the separate
-`source_hash` (`pleochroma::SOURCE_HASH`): it travels in `HELLO`/`WELCOME`, but
-`verify_compatible` does not compare it (a test pins that a differing `source_hash` with a
-matching `build_hash` is compatible), so it is diagnostic only. There is no "close enough" tier for what is compared:
+`source_hash` (`pleochroma::SOURCE_HASH`): it travels in `HELLO`/`WELCOME` and never
+refuses a pairing (a test pins that a differing `source_hash` with a matching `build_hash`
+is compatible). When both are known and differ, `verify_compatible` logs a warning and
+`source_hashes_differ` (also `client::ConnectionInfo::source_hashes_differ`) tells a front end
+to show "same version, different source". There is no "close enough" tier for what is compared:
 a different protocol version or `build_hash` means refuse, including two peers that both
 report an `UNKNOWN_BUILD_HASH` (two unknown builds are never treated as compatible even
 with each other).
@@ -406,7 +464,8 @@ pub struct SceneState {
     pub tray_reflection: f32,             // 0.0..=1.0 head-on reflectance of the tray, 0.0 = off
     pub hdr_orientation: HdrOrientation,  // yaw in radians + turns-with-camera flag, default = map as decoded
     pub estimator: Estimator,             // Branching (0) | ExitCollection (1), the viewer's choice
-    pub camera_pan: [f32; 2],             // last wire field; where the stone sits in the picture, image half-heights (x right, y up), [0, 0] = centred
+    pub camera_pan: [f32; 2],             // where the stone sits in the picture, image half-heights (x right, y up), [0, 0] = centred
+    pub stone_pose: [f32; 3],             // last wire field; the stone's pose on the tray in degrees [tilt, turn, spin], [0, 0, 0] = as designed
 }
 ```
 
@@ -474,8 +533,10 @@ fn send_one_request<S: Read + Write>(
     accumulator: &mut client::Accumulator,
     scene: pleochroma_net::SceneState,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // 1. Handshake -- refuses to proceed on a protocol or BUILD_ID mismatch.
-    let welcome = client::handshake(stream)?;
+    // 1. Handshake -- refuses to proceed on a protocol or BUILD_ID mismatch. The `HELLO` is the
+    //    caller's: this build's own, with the zoning capability marker.
+    let local = pleochroma_net::handshake::local_hello_zoning();
+    let welcome = client::handshake_with_hello(stream, &local)?;
     println!("render capability: {:?}, build {:x?}", welcome.render, welcome.build_hash);
 
     // 2. Send a render request and start a new accumulation epoch for it.
@@ -491,14 +552,20 @@ fn send_one_request<S: Read + Write>(
         },
         intent: RequestIntent::Interactive, // a live view; exports use `Batch`
     };
-    client::send_render_request(stream, &request)?;
-    accumulator.begin_request(request.request_id); // before/immediately after sending
+    client::send_render_request_for_peer(stream, &request, welcome.zoning)?;
+    // A plain worker's frames are contiguous; a coordinator's are not (use `begin_request_for_range`).
+    accumulator.begin_request_contiguous(request.request_id, request.first_sample, request.samples);
 
-    // 3. Drain the reply stream, folding FRAME deltas and PREVIEW snapshots in.
-    client::run_client_session(stream, accumulator, |update| {
-        println!("{update:?}");
-    })?;
-    Ok(())
+    // 3. Drain the reply stream, folding FRAME deltas and PREVIEW snapshots in. The caller owns
+    //    this loop: the accumulator is usually shared with the sending thread.
+    loop {
+        let (event, payload) = pleochroma_net::messages::read_stream_event(stream)?;
+        let outcome = accumulator.apply(&event, payload.as_deref())?;
+        println!("{outcome:?}");
+        if matches!(event, pleochroma_net::messages::StreamEvent::Done(_)) {
+            return Ok(());
+        }
+    }
 }
 ```
 
@@ -541,14 +608,28 @@ additionally be byte-shuffled and zstd/LZ4-compressed (`radiance::payload`, see
 - **A payload's `request_id` must match the accumulator's current epoch** or it is
   dropped, unconditionally — this is the only defense against a stale, in-flight
   reply from a just-cancelled request being merged into the next one.
-- **A protocol or `build_hash` mismatch is refused.** The `source_hash` is carried but not
-  compared; a peer with no build at all may be paired library-only by the server, which
-  then serves it no render capacity.
+- **A protocol or `build_hash` mismatch is refused.** The `source_hash` is carried and
+  never refuses a pairing; when both are known and differ, `verify_compatible` logs a
+  warning and `source_hashes_differ` says so. A peer with no build at all may be paired
+  library-only by the server, which then serves it no render capacity.
 - **Reads are bounded and incremental.** A control message (anything but a radiance,
-  asset or contribution payload) is read with `framing::MAX_CONTROL_FRAME_LEN` (1 MiB),
-  and a frame's buffer grows as bytes arrive, so a length prefix alone never commits
-  memory. A connection that ends inside a frame is `FramingError::TruncatedFrame`, not a
-  clean close (`Io(UnexpectedEof)` at a frame boundary).
+  asset or contribution payload) is read with `framing::MAX_CONTROL_FRAME_LEN` (1 MiB), and
+  is written with `messages::write_control_message`, which refuses a message no reader would
+  accept before anything is sent. A length prefix alone commits at most 1 MiB up front: the frame's buffer grows as
+  bytes arrive, and the rest of the declared length is reserved only once an eighth of
+  it has arrived. A connection that ends inside a frame is `FramingError::TruncatedFrame`,
+  not a clean close (`Io(UnexpectedEof)` at a frame boundary) — also over TLS, where a
+  close without `close_notify` surfaces as `UnexpectedEof` from the stream. A read
+  timeout inside a frame drops the bytes already consumed, so the connection must be
+  closed; `framing::poll_frame` is the one helper that waits for the start of a frame
+  and treats a timeout before the first byte as "nothing arrived".
+- **Message readers are strict.** `messages::read_message`, `read_message_bounded`,
+  `read_control_message` and `decode_control_frame` refuse bytes left over after the
+  decoded value (`NetError::TrailingBytes`); only `handshake::decode_hello` ignores
+  trailing bytes, for the markers some peers append to a `HELLO`.
+- **One hex rule.** `hex::decode_array` takes exactly `2 * N` ASCII hex digits and nothing
+  else (no sign, no whitespace, no prefix); fingerprints, job ids, the operator secret,
+  allowlist lines and build hashes all go through it.
 - Every message from `RENDER` onward is tagged (`StreamEvent` / `ClientMessage`) —
   do not add a new untagged reply type; that reintroduces exactly the ambiguity the
   tagging exists to remove (see "Tagged envelopes, and why they exist" above).
@@ -559,14 +640,20 @@ additionally be byte-shuffled and zstd/LZ4-compressed (`radiance::payload`, see
 cargo test -p pleochroma-net
 ```
 
-No networking or sockets are exercised — every test runs against a `std::io::Cursor`
-or an in-memory `Vec<u8>` (the enrollment claim client's TCP path is exercised from
-`apps/pleochroma-worker`'s tests). This includes:
+Almost every test runs against a `std::io::Cursor` or an in-memory `Vec<u8>`. The
+exceptions use the loopback interface only: the enrollment tests (`enroll`) bind a
+listener on `127.0.0.1` and connect to it (a stub enrollment listener for `claim`, and a
+slow listener for `claim_any`'s deadline), and the TLS tests run handshakes between two
+in-memory connections with certificates from a private test CA built by `rcgen`
+(`tls::test_pki`, a dev-dependency). The tests include:
 
-- `tests/scene_roundtrip.rs` — `SceneState` round-trips exactly through `postcard`.
-- Extensive inline `#[cfg(test)]` unit tests in every `src/*.rs` module covering
-  round-trips, malformed-payload rejection, epoch-gating, and partial/dribbling
-  reads.
+- `tests/scene_roundtrip.rs` — `SceneState` round-trips exactly through `postcard`
+  (`render` feature only).
+- Inline `#[cfg(test)]` unit tests in the modules, covering round-trips, malformed-payload
+  rejection, epoch-gating, partial/dribbling reads, the CA-pin and fixed-name verifiers
+  and the TLS configs. A plain `cargo test -p pleochroma-net` does not compile `pairing`,
+  `netinfo`, `discovery` or the `render`-only modules and their tests; run the `pairing`
+  and `render` feature sets as well.
 
 The beam tile tests (`messages::beam_tiles`) compile only with `--cfg beam_tests`, never under
 `cargo test` or `--all-features`. Run them with `bash scripts/run_beam_tests.sh`, or by hand with:

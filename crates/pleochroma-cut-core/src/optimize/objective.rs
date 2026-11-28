@@ -150,22 +150,43 @@ impl Default for ObjectiveWeights {
     }
 }
 
+/// The largest weight a score reads. A sum of five of these stays finite in `f32`.
+const MAX_WEIGHT: f32 = f32::MAX / 8.0;
+
+/// A weight as the scores read it: `0.0` for a negative or non-finite weight, at most
+/// [`MAX_WEIGHT`] otherwise.
+const fn sane_weight(weight: f32) -> f32 {
+    if !weight.is_finite() || weight <= 0.0 {
+        0.0
+    } else if weight > MAX_WEIGHT {
+        MAX_WEIGHT
+    } else {
+        weight
+    }
+}
+
 impl ObjectiveWeights {
     /// Combines `components` into a single 0-100 loss (LOWER is better, matching
     /// every `_pct` field's polarity after `tilt_brilliance_pct` is flipped to a
     /// loss). This is the internal figure; what a person reads is
-    /// [`display_score`] of it. Weights are normalized by their own sum so `score` always stays in
-    /// `[0, 100]` regardless of the absolute weight values a user picks. Falls back
-    /// to equal weighting when all three are non-positive, rather than dividing by
-    /// zero.
+    /// [`display_score`] of it. Each weight is first made sane (a negative or non-finite
+    /// weight counts as zero, an absurdly large one is capped), then the weights are
+    /// normalized by their own sum so that, for components in `[0, 100]`, `score` stays in
+    /// `[0, 100]` regardless of the absolute weight values a user picks. Falls back to equal
+    /// weighting when the sum is at most `1e-6`, rather than dividing by zero.
     ///
     /// Purely optical: ignores [`Self::yield_weight`] even when it is non-zero. Use
     /// [`Self::score_with_yield`] or [`Self::score_with_tone`] to include the other terms.
     #[must_use]
     pub fn score(&self, components: &ObjectiveComponents) -> f32 {
-        let sum = self.windowing + self.extinction + self.tilt_brilliance;
+        let weights = [
+            sane_weight(self.windowing),
+            sane_weight(self.extinction),
+            sane_weight(self.tilt_brilliance),
+        ];
+        let sum: f32 = weights.iter().sum();
         let (w_win, w_ext, w_tilt) = if sum > 1e-6 {
-            (self.windowing, self.extinction, self.tilt_brilliance)
+            weights.into()
         } else {
             (1.0, 1.0, 1.0)
         };
@@ -184,14 +205,15 @@ impl ObjectiveWeights {
     /// zero-weight term changes neither the normalizing sum nor the weighted numerator.
     #[must_use]
     pub fn score_with_yield(&self, components: &ObjectiveComponents, yield_loss_pct: f32) -> f32 {
-        let sum = self.windowing + self.extinction + self.tilt_brilliance + self.yield_weight;
+        let weights = [
+            sane_weight(self.windowing),
+            sane_weight(self.extinction),
+            sane_weight(self.tilt_brilliance),
+            sane_weight(self.yield_weight),
+        ];
+        let sum: f32 = weights.iter().sum();
         let (w_win, w_ext, w_tilt, w_yield) = if sum > 1e-6 {
-            (
-                self.windowing,
-                self.extinction,
-                self.tilt_brilliance,
-                self.yield_weight,
-            )
+            weights.into()
         } else {
             (1.0, 1.0, 1.0, 0.0)
         };
@@ -216,19 +238,16 @@ impl ObjectiveWeights {
         yield_loss_pct: f32,
         tone_loss_pct: f32,
     ) -> f32 {
-        let sum = self.windowing
-            + self.extinction
-            + self.tilt_brilliance
-            + self.yield_weight
-            + self.tone_weight;
+        let weights = [
+            sane_weight(self.windowing),
+            sane_weight(self.extinction),
+            sane_weight(self.tilt_brilliance),
+            sane_weight(self.yield_weight),
+            sane_weight(self.tone_weight),
+        ];
+        let sum: f32 = weights.iter().sum();
         let (w_win, w_ext, w_tilt, w_yield, w_tone) = if sum > 1e-6 {
-            (
-                self.windowing,
-                self.extinction,
-                self.tilt_brilliance,
-                self.yield_weight,
-                self.tone_weight,
-            )
+            weights.into()
         } else {
             (1.0, 1.0, 1.0, 0.0, 0.0)
         };
@@ -312,119 +331,35 @@ pub(super) fn to_gpu_planes(planes: &[(DVec3, f64)]) -> Vec<GpuFacetPlane> {
 /// [`crate::manufacturability::check_manufacturability`] uses.
 ///
 /// Lit by [`CANONICAL_LIGHTING_PRESET`] at the canonical light pose; see
-/// [`evaluate_objective_under`] for another preset.
+/// [`evaluate_objective_under`] for another preset. `None` when `planes` is empty.
 #[must_use]
 pub fn evaluate_objective(
     planes: &[GpuFacetPlane],
     material: &GemMaterial,
     fidelity: ObjectiveFidelity,
-) -> ObjectiveComponents {
+) -> Option<ObjectiveComponents> {
     evaluate_objective_under(planes, material, fidelity, CANONICAL_LIGHTING_PRESET)
 }
 
-/// [`evaluate_objective`] with the `Full` sweep capped at `max_threads`.
-///
-/// `None` is the machine, `Some(1)` is serial. For a caller that runs several evaluations
-/// side by side; bit-identical to the uncapped call.
-#[must_use]
-pub fn evaluate_objective_threaded(
-    planes: &[GpuFacetPlane],
-    material: &GemMaterial,
-    fidelity: ObjectiveFidelity,
-    max_threads: Option<usize>,
-) -> ObjectiveComponents {
-    evaluate_objective_under_threaded(
-        planes,
-        material,
-        fidelity,
-        CANONICAL_LIGHTING_PRESET,
-        max_threads,
-    )
-}
-
-/// [`evaluate_objective`] plus the face-up tone, under [`CANONICAL_LIGHTING_PRESET`].
-/// See [`evaluate_objective_with_tone_under`].
-#[must_use]
-pub fn evaluate_objective_with_tone(
-    planes: &[GpuFacetPlane],
-    material: &GemMaterial,
-    fidelity: ObjectiveFidelity,
-) -> (ObjectiveComponents, FaceUpTone) {
-    evaluate_objective_with_tone_under(planes, material, fidelity, CANONICAL_LIGHTING_PRESET)
-}
-
-/// [`evaluate_objective_under`] plus the face-up tone ([`FaceUpTone`]).
+/// [`evaluate_objective_finished_under_threaded`] plus the face-up tone ([`FaceUpTone`]).
 ///
 /// The tone is always the table-up pose (`cam_yaw` 0, pitch 90 degrees) at both
 /// fidelities, under `preset`'s own light and white point (a UV lamp falls back to
 /// D65). `Fast` is one trace that yields the components and the tone together; `Full`
 /// runs the tilt sweep for the components and one more table-up trace for the tone (its
 /// metrics are discarded), so the components are bit-identical to
-/// [`evaluate_objective_under`]'s.
-#[must_use]
-pub fn evaluate_objective_with_tone_under(
-    planes: &[GpuFacetPlane],
-    material: &GemMaterial,
-    fidelity: ObjectiveFidelity,
-    preset: LightingPreset,
-) -> (ObjectiveComponents, FaceUpTone) {
-    evaluate_objective_with_tone_under_threaded(planes, material, fidelity, preset, None)
-}
-
-/// [`evaluate_objective_with_tone_under`] with the `Full` sweep capped at `max_threads`
-/// (`None` = the machine, `Some(1)` = serial on the calling thread).
+/// [`evaluate_objective_finished_under_threaded`]'s.
 ///
-/// For a caller that already runs several evaluations side by side (the AI trainer's
-/// environments) and must keep its threads times the sweep's inside the core count.
+/// `max_threads` caps the `Full` sweep (`None` = the machine, `Some(1)` = serial on the
+/// calling thread), for a caller that already runs several evaluations side by side (the AI
+/// trainer's environments) and must keep its threads times the sweep's inside the core count.
 /// `Fast` is one pose and ignores the cap. Bit-identical to the uncapped call: the cap only
 /// changes how the sweep's poses are spread over threads.
-#[must_use]
-pub fn evaluate_objective_with_tone_under_threaded(
-    planes: &[GpuFacetPlane],
-    material: &GemMaterial,
-    fidelity: ObjectiveFidelity,
-    preset: LightingPreset,
-    max_threads: Option<usize>,
-) -> (ObjectiveComponents, FaceUpTone) {
-    evaluate_objective_with_tone_geom_under_threaded(
-        StoneGeometry::planes_only(planes),
-        material,
-        fidelity,
-        preset,
-        max_threads,
-    )
-}
-
-/// [`evaluate_objective_with_tone_under_threaded`] for a stone that may carry concave tools.
 ///
-/// The tools are grooves and dimples: the tracer cuts them out of the planes, so the
-/// figures describe the stone the cutter holds.
-///
-/// With no tools this is the planes-only call, bit for bit (it is that call). Every facet is
-/// polished here; [`evaluate_objective_with_tone_finished_under_threaded`] takes the facet
-/// finishes too.
-#[must_use]
-pub fn evaluate_objective_with_tone_geom_under_threaded(
-    geom: StoneGeometry<'_>,
-    material: &GemMaterial,
-    fidelity: ObjectiveFidelity,
-    preset: LightingPreset,
-    max_threads: Option<usize>,
-) -> (ObjectiveComponents, FaceUpTone) {
-    evaluate_objective_with_tone_finished_under_threaded(
-        FinishedStone::polished(geom),
-        material,
-        fidelity,
-        preset,
-        max_threads,
-    )
-}
-
-/// [`evaluate_objective_with_tone_geom_under_threaded`] for a stone with facet finishes.
-///
-/// A frosted facet scatters the traced light the way the render does, so a frosted design's
-/// figures differ from its polished ones; without a frosted facet in `stone.finishes` this is
-/// the polished call, bit for bit.
+/// The stone may carry concave tools (grooves and dimples: the tracer cuts them out of the
+/// planes, so the figures describe the stone the cutter holds) and facet finishes (a frosted
+/// facet scatters the traced light the way the render does). Without tools and without a
+/// frosted facet this is the polished planes-only measurement, bit for bit.
 #[must_use]
 pub fn evaluate_objective_with_tone_finished_under_threaded(
     stone: FinishedStone<'_>,
@@ -471,57 +406,34 @@ fn mean_pct(sum: f64, n: f64) -> f32 {
 
 /// [`evaluate_objective`] lit by `preset` at the canonical light pose
 /// ([`CANONICAL_LIGHT_YAW`], [`CANONICAL_LIGHT_PITCH`]).
+///
+/// `None` when `planes` is empty: with no stone the tracer reports stand-in figures that are
+/// not measurements, and they would read as a real, poor stone.
 #[must_use]
 pub fn evaluate_objective_under(
     planes: &[GpuFacetPlane],
     material: &GemMaterial,
     fidelity: ObjectiveFidelity,
     preset: LightingPreset,
-) -> ObjectiveComponents {
-    evaluate_objective_under_threaded(planes, material, fidelity, preset, None)
-}
-
-/// [`evaluate_objective_under`] with the `Full` sweep capped at `max_threads` (`None` = the
-/// machine, `Some(1)` = serial). `Fast` is one pose and ignores the cap. Bit-identical to
-/// the uncapped call.
-#[must_use]
-pub fn evaluate_objective_under_threaded(
-    planes: &[GpuFacetPlane],
-    material: &GemMaterial,
-    fidelity: ObjectiveFidelity,
-    preset: LightingPreset,
-    max_threads: Option<usize>,
-) -> ObjectiveComponents {
-    evaluate_objective_geom_under_threaded(
-        StoneGeometry::planes_only(planes),
+) -> Option<ObjectiveComponents> {
+    if planes.is_empty() {
+        return None;
+    }
+    Some(evaluate_objective_finished_under(
+        FinishedStone::polished(StoneGeometry::planes_only(planes)),
         material,
         fidelity,
         preset,
-        max_threads,
-    )
+    ))
 }
 
-/// [`evaluate_objective_under`] for a stone that may carry concave tools.
-///
-/// This is what the optimizer, Retarget and the angle sweep score, so their figures
-/// describe the stone the Compare window draws. Bit-identical to the planes-only call when
-/// `geom` has no tools. Every facet is polished here; [`evaluate_objective_finished_under`]
-/// takes the facet finishes too.
-#[must_use]
-pub fn evaluate_objective_geom_under(
-    geom: StoneGeometry<'_>,
-    material: &GemMaterial,
-    fidelity: ObjectiveFidelity,
-    preset: LightingPreset,
-) -> ObjectiveComponents {
-    evaluate_objective_geom_under_threaded(geom, material, fidelity, preset, None)
-}
-
-/// [`evaluate_objective_geom_under`] for a stone with facet finishes.
+/// [`evaluate_objective_under`] for a stone that may carry concave tools and facet finishes.
 ///
 /// This is what the optimizer, Retarget and the angle sweep score once the design is frosted:
-/// the frosted facets and the frosted girdle scatter light as they do in the render. Without
-/// a frosted facet in `stone.finishes` it is the polished call, bit for bit.
+/// the tools are cut out of the planes, and the frosted facets and the frosted girdle scatter
+/// light as they do in the render, so the figures describe the stone the Compare window draws.
+/// Without a tool and without a frosted facet in `stone.finishes` it is the polished
+/// planes-only call, bit for bit.
 #[must_use]
 pub fn evaluate_objective_finished_under(
     stone: FinishedStone<'_>,
@@ -530,25 +442,6 @@ pub fn evaluate_objective_finished_under(
     preset: LightingPreset,
 ) -> ObjectiveComponents {
     evaluate_objective_finished_under_threaded(stone, material, fidelity, preset, None)
-}
-
-/// [`evaluate_objective_geom_under`] with the `Full` sweep capped at `max_threads`
-/// (`None` = the machine, `Some(1)` = serial). `Fast` is one pose and ignores the cap.
-#[must_use]
-pub fn evaluate_objective_geom_under_threaded(
-    geom: StoneGeometry<'_>,
-    material: &GemMaterial,
-    fidelity: ObjectiveFidelity,
-    preset: LightingPreset,
-    max_threads: Option<usize>,
-) -> ObjectiveComponents {
-    evaluate_objective_finished_under_threaded(
-        FinishedStone::polished(geom),
-        material,
-        fidelity,
-        preset,
-        max_threads,
-    )
 }
 
 /// [`evaluate_objective_finished_under`] with the `Full` sweep capped at `max_threads`

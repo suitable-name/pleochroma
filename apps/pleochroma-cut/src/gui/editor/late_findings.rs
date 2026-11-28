@@ -88,7 +88,9 @@ pub(in crate::gui) fn apply_late_findings(
         Decision::Moved => return LatePush::Settled,
         Decision::Show => {}
     }
-    let multi_selected = read.map(|(_, selected)| selected).unwrap_or_default();
+    // Kept for a finish-only edit, which moves no geometry and so keeps these findings.
+    view::remember_worker_findings(generation, findings);
+    let multi_selected = read.map_or_default(|(_, selected)| selected);
     let custom_materials = render_ctx
         .lock()
         .unwrap_or_else(PoisonError::into_inner)

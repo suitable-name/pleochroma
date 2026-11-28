@@ -356,13 +356,18 @@ mod tests {
     #[test]
     fn the_mirror_helpers_state_the_cpu_floor_operations_in_order() {
         let wgsl = TRAY_SHADOW_WGSL;
-        // The shadow lookup (`ts_plane_uv`) states the first two lines of `tm_floor` too.
-        for line in [
-            "if (!(dir.y < 0.0) || !(origin.y > plane_y)) {",
-            "let t = (plane_y - origin.y) / dir.y;",
-        ] {
-            assert_eq!(wgsl.matches(line).count(), 2, "{line}");
-        }
+        // The shadow lookup (`ts_plane_uv`) tests a ray against the plane with no downward
+        // minimum; `tm_floor` keeps the CPU's `MIN_DOWNWARD_Y`. Both state the same division.
+        assert_eq!(
+            wgsl.matches("if (!(dir.y < 0.0) || !(origin.y > plane_y)) {")
+                .count(),
+            1
+        );
+        assert_eq!(
+            wgsl.matches("let t = (plane_y - origin.y) / dir.y;")
+                .count(),
+            2
+        );
         assert_eq!(
             wgsl.matches(
                 "return params.env_mode == 1u && params.backdrop > 0.0 && tray_shadow[10] != 0.0;"
@@ -376,7 +381,7 @@ mod tests {
             ..wgsl.find("fn ts_environment(").expect("ts_environment")];
         let mut at = 0;
         for line in [
-            "if (!(dir.y < 0.0) || !(origin.y > plane_y)) {",
+            "if (!(dir.y < -1e-12) || !(origin.y > plane_y)) {",
             "let t = (plane_y - origin.y) / dir.y;",
             "f.point = vec3<f32>(origin.x + dir.x * t, plane_y, origin.z + dir.z * t);",
             "let c = clamp(-dir.y, 0.0, 1.0);",
@@ -395,6 +400,33 @@ mod tests {
             "the floor hit states no explicit fma"
         );
         assert!(body.contains("tray_shadow[11]") && body.contains("tray_shadow[12]"));
+    }
+
+    /// The Ray-Traced floor twin (`wt_floor`) states the same operations and the same downward
+    /// minimum as `tm_floor`.
+    #[test]
+    fn the_ray_traced_floor_states_the_cpu_downward_minimum() {
+        let wgsl = include_str!("../../shaders/whitted/30_environment.wgsl");
+        assert!(wgsl.contains("const WT_MIN_DOWNWARD_Y: f32 = 1.0e-12;"));
+        let body = &wgsl[wgsl.find("fn wt_floor(").expect("wt_floor")
+            ..wgsl.find("fn wt_leaf_at(").expect("wt_leaf_at")];
+        let mut at = 0;
+        for line in [
+            "if (!(dir.y < -WT_MIN_DOWNWARD_Y) || !(origin.y > plane_y)) { return none; }",
+            "let t = (plane_y - origin.y) / dir.y;",
+            "let point = vec3<f32>(origin.x + dir.x * t, plane_y, origin.z + dir.z * t);",
+            "let c = clamp(-dir.y, 0.0, 1.0);",
+            "let m = 1.0 - c;",
+            "let m2 = m * m;",
+            "let m5 = m2 * m2 * m;",
+            "let fresnel = reflectance + (1.0 - reflectance) * m5;",
+        ] {
+            let found = body[at..]
+                .find(line)
+                .unwrap_or_else(|| panic!("`{line}` is missing or out of order"));
+            at += found + line.len();
+        }
+        assert!(!body.contains("fma("));
     }
 
     /// Writes the four tray variants (tables x live) for a naga-cli check. The paths are

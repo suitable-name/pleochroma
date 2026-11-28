@@ -133,14 +133,24 @@ pub struct OpticalFigures {
     pub aset: Option<AsetAreaShares>,
 }
 
+/// A figure that was traced keeps its value; one that was not (the placeholder of a stone
+/// with no geometry, the neutral fire and scintillation of a Fire-less pass) becomes NaN, the
+/// "no value" that [`judge`] and the tables leave out.
 impl From<GemOpticalMetrics> for OpticalFigures {
     fn from(metrics: GemOpticalMetrics) -> Self {
+        let traced = |value: f32, measured: bool| if measured { value } else { f32::NAN };
         Self {
-            brilliance_pct: metrics.brilliance_pct,
-            windowing_pct: metrics.windowing_pct,
-            extinction_pct: metrics.extinction_pct,
-            fire_index: metrics.fire_index,
-            scintillation_pct: metrics.scintillation_pct,
+            brilliance_pct: traced(metrics.brilliance_pct, metrics.measured),
+            windowing_pct: traced(metrics.windowing_pct, metrics.measured),
+            extinction_pct: traced(metrics.extinction_pct, metrics.measured),
+            fire_index: traced(
+                metrics.fire_index,
+                metrics.measured && metrics.fire_and_scintillation_measured,
+            ),
+            scintillation_pct: traced(
+                metrics.scintillation_pct,
+                metrics.measured && metrics.fire_and_scintillation_measured,
+            ),
             aset: metrics.aset,
         }
     }

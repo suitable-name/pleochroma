@@ -5,8 +5,10 @@
 //! - amounts clamped to `[0, conc_max]`, non-finite input rejected;
 //! - explicit unit conversion between concentration bases through number densities;
 //! - valence splits, treatments and centre intensities from the catalogue data;
-//! - pairing law per pair: `clustered` / `clustered_min` give `min(cA, cB)`, and `random` /
-//!   `product` give `z * cA * cB * 1e-6` (both in `ppm_site`), with an optional data-driven
+//! - pairing law per pair: `clustered` / `clustered_min` give `min(cA, cB)`, `random` /
+//!   `product` give `z * cA * cB * 1e-6` (both in `ppm_site`), and `linear_first_partner` gives
+//!   `cA` (the second partner is a constituent of the host and is not a recipe input), with an
+//!   optional data-driven
 //!   compensator (`max(0, partner - compensator)`), active only when both partner elements are
 //!   present;
 //! - a data-driven quadratic term per band (`peak = k c + q c^2`, pair-enhanced Fe3+);
@@ -23,7 +25,8 @@ use std::collections::BTreeMap;
 
 use super::{
     catalogue::{
-        ChromophoreCatalogue, ChromophoreData, HostData, TreatmentEffectData, species_element,
+        ChromophoreCatalogue, ChromophoreData, HostData, PAIRING_LINEAR_FIRST_PARTNER,
+        TreatmentEffectData, species_element,
     },
     recipe::{ColorRecipe, ResolveError, ResolveWarning},
 };
@@ -184,7 +187,7 @@ fn relation_warnings(
     };
     let active = |c: &ChromophoreData| {
         c.is_offered() && !fully_removed(c) && {
-            let c_eff = effective_concentration(host, c, amounts, &treated.split, &treated.created);
+            let c_eff = effective_concentration(host, c, amounts, treated);
             c_eff.is_finite() && c_eff > 1e-12
         }
     };
@@ -238,22 +241,28 @@ pub(super) fn clamped_amounts(
     let selectable = catalogue.selectable_elements(&host.id);
     let present = |id: &str| recipe.entries.iter().any(|e| e.id == id && e.amount > 0.0);
     let split = host.treated_split(&recipe.treatments, &present);
-    let mut amounts: BTreeMap<String, f64> = BTreeMap::new();
+    // One id may appear in several entries (a recipe read from a file): the entries add up to
+    // one requested amount, which is clamped once.
+    let mut requested: BTreeMap<String, f64> = BTreeMap::new();
     for e in &recipe.entries {
         if !selectable.contains(&e.id) {
             warnings.push(ResolveWarning::UnknownEntry { id: e.id.clone() });
             continue;
         }
-        let max = host.element_conc_max_split(&e.id, &split);
-        let used = e.amount.clamp(0.0, max);
-        if used < e.amount {
+        *requested.entry(e.id.clone()).or_insert(0.0) += e.amount;
+    }
+    let mut amounts: BTreeMap<String, f64> = BTreeMap::new();
+    for (id, amount) in requested {
+        let max = host.element_conc_max_split(&id, &split);
+        let used = amount.clamp(0.0, max);
+        if used < amount {
             warnings.push(ResolveWarning::AmountClamped {
-                id: e.id.clone(),
-                requested: e.amount,
+                id: id.clone(),
+                requested: amount,
                 used,
             });
         }
-        *amounts.entry(e.id.clone()).or_insert(0.0) += used;
+        amounts.insert(id, used);
     }
     for (id, requested, used) in host.cap_summed_amounts(&mut amounts) {
         warnings.push(ResolveWarning::AmountClamped {
@@ -282,8 +291,7 @@ fn collect_bands(
         if !chromo.is_offered() {
             continue; // suspect or without a usable band
         }
-        let c_eff =
-            effective_concentration(host, chromo, amounts, &treated.split, &treated.created);
+        let c_eff = effective_concentration(host, chromo, amounts, treated);
         if !c_eff.is_finite() || c_eff <= 1e-12 {
             continue;
         }
@@ -372,6 +380,9 @@ pub(super) struct Treated {
     pub(super) created: BTreeMap<String, f64>,
     /// `remove_centre` multipliers keyed by chromophore id.
     pub(super) removals: BTreeMap<String, Vec<Removal>>,
+    /// Whether the split comes from the Fermi model (charge neutrality already accounts for the
+    /// compensators, so a pair's compensator is not subtracted again).
+    pub(super) charge_balanced: bool,
 }
 
 /// Applies the recipe's treatments in catalogue order; skips (with a warning) unknown ones and
@@ -382,6 +393,28 @@ pub(super) fn apply_treatments(
     amounts: &BTreeMap<String, f64>,
     warnings: &mut Vec<ResolveWarning>,
 ) -> Treated {
+    if let (Some(input), Some(_)) = (&recipe.fermi, &host.fermi) {
+        // Growth chemistry: the charge states come from the Fermi level; an anneal sets the
+        // conditions there instead of its fixed effects.
+        for id in &recipe.treatments {
+            if !host
+                .treatments
+                .iter()
+                .any(|t| &t.id == id && t.fermi.is_some())
+            {
+                warnings.push(ResolveWarning::TreatmentSkipped {
+                    id: id.clone(),
+                    reason: "has no growth-chemistry conditions for this host".to_string(),
+                });
+            }
+        }
+        return Treated {
+            split: super::fermi::split_for(host, amounts, input, &recipe.treatments),
+            created: BTreeMap::new(),
+            removals: BTreeMap::new(),
+            charge_balanced: true,
+        };
+    }
     let split = host.treated_split(&recipe.treatments, &|id| {
         amounts.get(id).copied().unwrap_or(0.0) > 0.0
     });
@@ -439,6 +472,7 @@ pub(super) fn apply_treatments(
         split,
         created,
         removals,
+        charge_balanced: false,
     }
 }
 
@@ -470,9 +504,9 @@ pub(super) fn effective_concentration(
     host: &HostData,
     chromo: &ChromophoreData,
     amounts: &BTreeMap<String, f64>,
-    split: &BTreeMap<String, BTreeMap<String, f64>>,
-    created: &BTreeMap<String, f64>,
+    treated: &Treated,
 ) -> f64 {
+    let (split, created) = (&treated.split, &treated.created);
     let n_own = host.n_site_for_unit(&chromo.conc_unit);
     // Sites per cm^3 of element `el` in species `species` (None: all of it).
     let n_species = |el: &str, species: Option<&str>| -> f64 {
@@ -494,9 +528,11 @@ pub(super) fn effective_concentration(
         "ivct_pair" => {
             let [pa, pb] = [&chromo.partners[0], &chromo.partners[1]];
             let (ea, eb) = (species_element(pa), species_element(pb));
-            // Active only when both elements are present in the recipe.
+            // Active only when the pair's elements are present in the recipe: both partners, or
+            // the first alone when the second is a constituent of the host.
+            let first_only = chromo.pairing.as_deref() == Some(PAIRING_LINEAR_FIRST_PARTNER);
             if amounts.get(ea).copied().unwrap_or(0.0) <= 0.0
-                || amounts.get(eb).copied().unwrap_or(0.0) <= 0.0
+                || (!first_only && amounts.get(eb).copied().unwrap_or(0.0) <= 0.0)
             {
                 return 0.0;
             }
@@ -508,7 +544,11 @@ pub(super) fn effective_concentration(
             let mut c_b = n_species(eb, Some(pb)) / ppm;
             // Data-driven compensator: the element binds the named partner into an inactive
             // complex, so only `max(0, partner - compensator)` pairs (same basis, via N).
-            if let Some(comp) = &chromo.compensator {
+            if let Some(comp) = chromo
+                .compensator
+                .as_ref()
+                .filter(|_| !treated.charge_balanced)
+            {
                 let bound = n_species(&comp.element, None) / ppm;
                 if &comp.subtract_from == pa {
                     c_a = (c_a - bound).max(0.0);
@@ -518,6 +558,7 @@ pub(super) fn effective_concentration(
             }
             let c_pair_ppm = match chromo.pairing.as_deref() {
                 Some("clustered" | "clustered_min") => c_a.min(c_b),
+                Some(PAIRING_LINEAR_FIRST_PARTNER) => c_a,
                 Some("random" | "product") => chromo.pair_z.unwrap_or(0.0) * c_a * c_b * 1e-6,
                 _ => 0.0,
             };
@@ -916,6 +957,19 @@ total_atom_density_cm3 = 5.0e22
         assert!(peak_near(&resolve_o(fe, 100.0, 250.0), o_nm).is_none());
     }
 
+    #[test]
+    fn duplicate_recipe_entries_are_clamped_as_one_amount() {
+        let mut single = ColorRecipe::new("corundum", cat().data_version);
+        single.set_amount("Cr", 1.0e9);
+        let mut doubled = single.clone();
+        let copy = doubled.entries[0].clone();
+        doubled.entries.push(copy);
+        let single_tensor = resolve(&single, cat()).expect("resolves").0;
+        assert!(!single_tensor.o_ray.is_empty(), "Cr colors corundum");
+        assert_eq!(resolve(&doubled, cat()).expect("resolves").0, single_tensor);
+        assert_eq!(doubled.amount("Cr"), 2.0e9);
+    }
+
     fn resolve_o(fe: f64, ti: f64, mg: f64) -> Vec<AbsorptionBand> {
         let mut r = ColorRecipe::new("corundum", cat().data_version);
         r.set_amount("Fe", fe);
@@ -939,6 +993,187 @@ total_atom_density_cm3 = 5.0e22
         r.set_amount("Fe", 100.0);
         let (t, _) = resolve(&r, &cat).expect("resolves");
         assert!(peak_near(&t.o_ray, 600.0).is_none());
+    }
+
+    /// The `linear_first_partner` law counts the first partner only: the second is a constituent
+    /// of the host and is not a recipe input.
+    #[test]
+    fn linear_first_partner_law_needs_the_first_partner_only() {
+        let toml = r#"
+data_version = 1
+
+[[host]]
+id = "toy"
+name = "Toy"
+formula = "X"
+optical = "uniaxial"
+materials = ["Toy"]
+density_g_cm3 = 4.0
+formula_weight_g_mol = 100.0
+sites_per_fu = 1.0
+cation_site_density_cm3 = 1.0e22
+total_atom_density_cm3 = 5.0e22
+valence_split = { Fe = { "Fe2+" = 0.5, "Fe3+" = 0.5 }, Ti = { "Ti4+" = 1.0 } }
+
+  [[host.chromophore]]
+  id = "pair"
+  kind = "ivct_pair"
+  elements = ["Fe"]
+  conc_unit = "ppm_site"
+  partners = ["Fe2+", "Ti4+"]
+  pairing = "linear_first_partner"
+    [[host.chromophore.band]]
+    centre_nm = 600.0
+    fwhm_cm1 = 3000.0
+    peak_coeff = 2.0
+    pol = { o = 1.0 }
+"#;
+        let cat = ChromophoreCatalogue::from_toml(toml).expect("fixture loads");
+        assert_eq!(cat.selectable_elements("toy"), vec!["Fe"], "Ti is no input");
+        let peak = |fe: f64| {
+            let mut r = ColorRecipe::new("toy", cat.data_version);
+            r.set_amount("Fe", fe);
+            let (t, _) = resolve(&r, &cat).expect("resolves");
+            f64::from(peak_near(&t.o_ray, 600.0).expect("pair band"))
+        };
+        // c_pair = Fe2+ = half the iron: 2.0 cm^-1 x 50 / 10 at 100 ppm.
+        assert!((peak(100.0) - 2.0 * 50.0 / 10.0).abs() < 1e-4);
+        assert!(
+            (peak(200.0) / peak(100.0) - 2.0).abs() < 1e-5,
+            "linear in Fe"
+        );
+    }
+
+    /// Benitoite: an iron-only recipe is blue, linear in the iron, with the band of the
+    /// measured fit (e-ray at 697.87 nm); titanium is not an input.
+    #[test]
+    fn benitoite_iron_alone_colors_linearly() {
+        let c = cat();
+        assert_eq!(c.selectable_elements("benitoite"), vec!["Fe"]);
+        let (nm, k) = data_band("benitoite", "Fe2+-Ti4+ IVCT", "e");
+        assert!((nm - 697.87).abs() < 0.01, "{nm}");
+        let fe2_share = c.host("benitoite").expect("benitoite").valence_split["Fe"]["Fe2+"];
+        let peak = |fe: f64| {
+            let mut r = ColorRecipe::new("benitoite", c.data_version);
+            r.set_amount("Fe", fe);
+            let (t, _) = resolve(&r, c).expect("resolves");
+            f64::from(peak_near(&t.e_ray, nm).expect("pair band"))
+        };
+        let (low, high) = (peak(0.1), peak(0.2));
+        // The amount is in wt% FeO, the pair's own unit: c_pair = the Fe2+ share of it.
+        assert!((low - k * 0.1 * fe2_share / 10.0).abs() < 1e-4, "{low}");
+        assert!((high / low - 2.0).abs() < 1e-5, "linear in Fe");
+    }
+
+    /// Beryl: the Fe2+-Fe3+ pair follows the clustered law, so the blue is visible from 0.1
+    /// wt% of iron oxide on; the product law gave about 0.005 cm^-1 there.
+    #[test]
+    fn beryl_iron_pair_is_visible_at_the_low_end_of_its_range() {
+        let c = cat();
+        let host = c.host("beryl").expect("beryl");
+        let (nm, k) = data_band("beryl", "Fe2+-Fe3+ IVCT", "e");
+        let fe3_share = host.valence_split["Fe"]["Fe3+"];
+        // Beryl takes its iron as wt% Fe2O3; the pair counts in wt% FeO.
+        let to_pair_unit =
+            host.n_site_for_unit("wt_pct_oxide:Fe2O3") / host.n_site_for_unit("wt_pct_oxide:FeO");
+        let peak_cm = |fe: f64| {
+            let mut r = ColorRecipe::new("beryl", c.data_version);
+            r.set_amount("Fe", fe);
+            let (t, _) = resolve(&r, c).expect("resolves");
+            f64::from(peak_near(&t.e_ray, nm).expect("pair band")) * 10.0
+        };
+        let low = peak_cm(0.1);
+        assert!(
+            (k * fe3_share * 0.1).mul_add(-to_pair_unit, low).abs() < 1e-3,
+            "{low}"
+        );
+        assert!(low > 0.3, "0.1 wt% iron oxide gives {low} cm^-1");
+        assert!((peak_cm(0.2) / low - 2.0).abs() < 1e-5, "linear in Fe");
+    }
+
+    /// Offered chromophores no recipe can switch on: an `intensity` centre that no treatment
+    /// creates, and an ion whose valence species is empty under every treatment and, for a host
+    /// with a Fermi model, at every Fermi level. They document measured or published spectra and
+    /// are listed here; a new one fails the test.
+    const REFERENCE_ONLY: [(&str, &str); 5] = [
+        ("beryl", "Maxixe centre (NO3 / CO3-)"),
+        ("diamond", "550 nm plastic-deformation band (pink/brown)"),
+        ("diamond", "Hydrogen-related 480 nm band (chameleon, olive)"),
+        ("topaz", "Brown centre (topaz)"),
+        ("zircon", "brown centre (natural / LWUV-induced)"),
+    ];
+
+    #[test]
+    fn every_offered_chromophore_is_reachable_except_the_listed_reference_entries() {
+        let c = cat();
+        let mut unreachable: Vec<(String, String)> = Vec::new();
+        for host in &c.hosts {
+            assert!(host.treatments.len() <= 10, "{}", host.id);
+            let elements = c.selectable_elements(&host.id);
+            let compensators: Vec<&str> = host
+                .chromophores
+                .iter()
+                .filter_map(|ch| ch.compensator.as_ref())
+                .map(|k| k.element.as_str())
+                .collect();
+            let mut reached: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+            // A host with a Fermi model also reaches every charge state at some Fermi level.
+            let fermi_levels: Vec<Option<f64>> = std::iter::once(None)
+                .chain(
+                    host.fermi
+                        .iter()
+                        .flat_map(|_| [0.3, 1.5, 2.2, 3.0, 4.0, 5.0, 6.5, 8.0].map(Some)),
+                )
+                .collect();
+            // Every subset of the host's treatments, with and without the compensating elements.
+            for (mask, ef) in (0_usize..(1 << host.treatments.len()))
+                .flat_map(|m| fermi_levels.iter().map(move |ef| (m, *ef)))
+            {
+                for with_compensators in [false, true] {
+                    let mut recipe = ColorRecipe::new(&host.id, c.data_version);
+                    recipe.fermi = ef.map(|ef_ev| crate::optics::chromophore::fermi::FermiInput {
+                        mode: crate::optics::chromophore::fermi::FermiMode::Fixed { ef_ev },
+                        ..Default::default()
+                    });
+                    for element in &elements {
+                        if with_compensators || !compensators.contains(&element.as_str()) {
+                            recipe.set_amount(element, 1.0);
+                        }
+                    }
+                    recipe.treatments = host
+                        .treatments
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| (mask >> i) & 1 == 1)
+                        .map(|(_, t)| t.id.clone())
+                        .collect();
+                    let mut warnings = Vec::new();
+                    let amounts = clamped_amounts(c, host, &recipe, &mut warnings);
+                    let treated = apply_treatments(host, &recipe, &amounts, &mut warnings);
+                    for chromo in host.chromophores.iter().filter(|ch| ch.is_offered()) {
+                        let c_eff = effective_concentration(host, chromo, &amounts, &treated);
+                        if c_eff.is_finite() && c_eff > 1e-12 {
+                            reached.insert(chromo.id.as_str());
+                        }
+                    }
+                }
+            }
+            for chromo in host.chromophores.iter().filter(|ch| ch.is_offered()) {
+                if !reached.contains(chromo.id.as_str()) {
+                    unreachable.push((host.id.clone(), chromo.id.clone()));
+                }
+            }
+        }
+        unreachable.sort();
+        let mut listed: Vec<(String, String)> = REFERENCE_ONLY
+            .iter()
+            .map(|(host, id)| ((*host).to_string(), (*id).to_string()))
+            .collect();
+        listed.sort();
+        assert_eq!(
+            unreachable, listed,
+            "offered chromophores no recipe switches on (left), against the reference-only list"
+        );
     }
 
     #[test]
@@ -1046,7 +1281,7 @@ total_atom_density_cm3 = 5.0e22
     fn treatments_come_from_data_and_reach_every_selectable_element() {
         // Quartz: Fe and Al only color through the gamma-irradiation centres.
         let c = cat();
-        assert!(c.selectable_elements("quartz").contains(&"Al".to_string()));
+        assert!(c.selectable_elements("quartz").iter().any(|i| i == "Al"));
         let mut r = ColorRecipe::new("quartz", c.data_version);
         r.set_amount("Al", 50.0);
         let (t, _) = resolve(&r, c).expect("resolves");
@@ -1076,11 +1311,18 @@ total_atom_density_cm3 = 5.0e22
                 .any(|w| matches!(w, ResolveWarning::TreatmentSkipped { .. }))
         );
 
-        // Diamond: nitrogen reaches the C-centre (the other N species are unpopulated).
+        // Diamond: nitrogen is aggregated by default (the Cape bands, no C centre); the isolated
+        // state moves all of it to the C centre (its 270 nm band, no Cape bands).
         let mut r = ColorRecipe::new("diamond", c.data_version);
         r.set_amount("N", 100.0);
         let (t, _) = resolve(&r, c).expect("resolves");
         assert!(!t.o_ray.is_empty(), "diamond N must color");
+        assert!(peak_near(&t.o_ray, 415.2).is_some(), "the N3 band");
+        assert!(peak_near(&t.o_ray, 270.0).is_none(), "no C centre");
+        r.treatments.push("isolated_nitrogen_type_ib".to_string());
+        let (t, _) = resolve(&r, c).expect("resolves");
+        assert!(peak_near(&t.o_ray, 270.0).is_some(), "the C centre");
+        assert!(peak_near(&t.o_ray, 415.2).is_none(), "no Cape bands");
 
         // Corundum reducing anneal shifts Fe3+ -> Fe2+: the Fe2+-Ti4+ blue gets stronger.
         let host = c.host("corundum").expect("corundum");
@@ -1137,9 +1379,9 @@ total_atom_density_cm3 = 5.0e22
     fn garnet_end_members_color_with_a_colorless_remainder() {
         let c = cat();
         let sel = c.selectable_elements("garnet_pyralspite");
-        assert!(sel.contains(&"almandine".to_string()) && sel.contains(&"spessartine".to_string()));
+        assert!(sel.iter().any(|i| i == "almandine") && sel.iter().any(|i| i == "spessartine"));
         assert!(
-            !sel.contains(&"pyrope".to_string()),
+            !sel.iter().any(|i| i == "pyrope"),
             "the remainder is not selectable"
         );
 
@@ -1169,7 +1411,7 @@ total_atom_density_cm3 = 5.0e22
         assert!((ri - 1.714).abs() < 1e-12 && (sg - 3.58).abs() < 1e-12);
         let (ri, sg) = super::super::garnet_optics(&[("almandine", 0.5)]);
         assert!((ri - 1.772).abs() < 1e-12);
-        assert!((sg - 3.885).abs() < 1e-12);
+        assert!((sg - 3.95).abs() < 1e-12);
         let (ri, _) = c
             .recipe_optics(&{
                 let mut r = ColorRecipe::new("garnet_pyralspite", c.data_version);
@@ -1211,6 +1453,9 @@ total_atom_density_cm3 = 5.0e22
         let mut both = ColorRecipe::new("diamond", c.data_version);
         both.set_amount("N", 200.0);
         both.set_amount("B", 0.5);
+        // The isolated state puts the nitrogen into the C centre, which boron excludes.
+        both.treatments
+            .push("isolated_nitrogen_type_ib".to_string());
         let (tensor, warnings) = resolve(&both, c).expect("resolves");
         assert!(
             warnings.iter().any(|w| matches!(

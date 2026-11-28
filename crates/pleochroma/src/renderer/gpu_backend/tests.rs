@@ -406,6 +406,45 @@ fn a_disabled_backend_declines_and_is_never_lost() {
     assert!(backend.adapter_label().is_none());
 }
 
+/// The reason of the latest decline is readable without a device: work limits, a missing
+/// adapter and an admitted request each leave their own answer.
+#[test]
+fn the_last_decline_reason_follows_the_latest_request() {
+    use super::GpuWorkLimits;
+    let backend = GpuBackend::disabled();
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let material = GemMaterial::by_name("Spinel").expect("Spinel is a built-in cubic material");
+    let scene = spinel_scene(&camera, &planes, &material, 8, 8);
+    let mut accum = vec![Vec3::ZERO; 64];
+    let never_cancel = AtomicBool::new(false);
+    assert_eq!(backend.last_decline_reason(), None);
+
+    // No work limits: the request is admitted, then the missing adapter declines it.
+    assert_eq!(
+        backend.try_accumulate_cancellable(&scene, 0, 1, &mut accum, &never_cancel),
+        GpuAccumulate::Declined
+    );
+    let no_adapter = backend.last_decline_reason().expect("a reason");
+    assert!(no_adapter.contains("adapter"), "{no_adapter}");
+
+    // More samples than a dispatch of the configured limits holds.
+    backend.set_work_limits(GpuWorkLimits::WHITTED);
+    assert_eq!(
+        backend.try_accumulate_cancellable(&scene, 0, 17, &mut accum, &never_cancel),
+        GpuAccumulate::Declined
+    );
+    let over_budget = backend.last_decline_reason().expect("a reason");
+    assert!(over_budget.contains("dispatch budget"), "{over_budget}");
+    assert_ne!(over_budget, no_adapter);
+
+    // An admitted request clears the record.
+    assert!(backend.work_admits(&scene, 1));
+    assert_eq!(backend.last_decline_reason(), None);
+    assert!(!backend.work_admits(&scene, 0));
+    assert_eq!(backend.last_decline_reason(), Some("No samples requested"));
+}
+
 /// Nothing may be attempted before the cool-down has run out, and nothing at all without
 /// a recorded loss.
 #[test]

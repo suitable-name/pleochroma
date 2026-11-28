@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 
 use super::{
     super::{
-        MAX_PLANES, MeetTierInput, SolveControl, SolveError, SolvedTier, first_non_finite_tier,
+        MAX_PLANES, MeetTierInput, SolveControl, SolveError, SolvedTier, SolvedTierFacts,
+        first_non_finite_tier,
     },
     context::SolveContext,
 };
@@ -33,15 +34,16 @@ use super::{
 /// Latency: `O(P^3)` per refinement sweep in the plane count `P`; see the
 /// module docs' "Cost envelope" section. Never
 /// cancels and reports no progress -- see [`solve_meet_points_with`] for
-/// that; this is a thin wrapper passing a no-op [`SolveControl`], and above
-/// [`MAX_PLANES`] it returns an all-
-/// [`SolveStrategy::Failed`](super::super::SolveStrategy::Failed) result instead of an error.
+/// that; this is a thin wrapper passing a no-op [`SolveControl`]. Above
+/// [`MAX_PLANES`], and for a tier carrying a non-finite angle, index or mast, it returns an
+/// all-[`SolveStrategy::Failed`](super::super::SolveStrategy::Failed) result (a finite
+/// anchor keeps its given mast) instead of an error; each tier's `detail` names the reason.
 #[must_use]
 pub fn solve_meet_points(gear_teeth_abs: u32, tiers: &[MeetTierInput]) -> Vec<SolvedTier> {
     match solve_meet_points_with(gear_teeth_abs, tiers, &SolveControl::default()) {
         Ok(solved) => solved,
-        Err(SolveError::TooManyPlanes { .. } | SolveError::NonFiniteInput { .. }) => {
-            SolveContext::new(gear_teeth_abs, tiers).failed_solved()
+        Err(err @ (SolveError::TooManyPlanes { .. } | SolveError::NonFiniteInput { .. })) => {
+            SolveContext::new(gear_teeth_abs, tiers).failed_solved(&err)
         }
         Err(SolveError::Cancelled) => {
             unreachable!("SolveControl::default() never sets cancel")
@@ -70,6 +72,20 @@ pub fn solve_meet_points_with(
     tiers: &[MeetTierInput],
     control: &SolveControl<'_>,
 ) -> Result<Vec<SolvedTier>, SolveError> {
+    solve_meet_points_with_facts(gear_teeth_abs, tiers, control).map(|(solved, _)| solved)
+}
+
+/// [`solve_meet_points_with`] plus, per tier, the facts behind the [`SolvedTier::detail`]
+/// prose as data ([`SolvedTierFacts`]). The solved tiers are the same bit for bit.
+///
+/// # Errors
+///
+/// Exactly those of [`solve_meet_points_with`].
+pub fn solve_meet_points_with_facts(
+    gear_teeth_abs: u32,
+    tiers: &[MeetTierInput],
+    control: &SolveControl<'_>,
+) -> Result<(Vec<SolvedTier>, Vec<SolvedTierFacts>), SolveError> {
     if let Some(err) = first_non_finite_tier(tiers) {
         return Err(err);
     }
@@ -84,5 +100,5 @@ pub fn solve_meet_points_with(
         return Err(SolveError::Cancelled);
     }
     let result = ctx.run_pipeline(&BTreeMap::new(), &BTreeMap::new(), control)?;
-    Ok(ctx.to_solved(&result))
+    Ok((ctx.to_solved(&result), SolveContext::to_facts(&result)))
 }

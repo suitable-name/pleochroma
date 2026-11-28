@@ -21,7 +21,7 @@ export global BodyColorEditorModel {
     in property <bool> has_solution: false;
 
     // Where "Apply colour" stores the solve: 0 = the open design's material (Design settings and
-    // the Live Render popup of a linked design), 1 = the material editor dialog's colour (kept
+    // the toolbar's color popup while the picture shows the open design), 1 = the material editor dialog's colour (kept
     // in the dialog until Save). The caller sets it just before `open_requested()`.
     in-out property <int> target: 0;
 

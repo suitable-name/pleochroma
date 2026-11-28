@@ -42,8 +42,8 @@ pub use observation::{
     CROWN_MAX_ANGLE_DEG, CROWN_MIN_ANGLE_DEG, GLOBAL_DIM, GemstoneObservation, GlobalFeature,
     IMMOBILE_INDEX, MOBILITY_INDEX, OBS_LAYOUT_VERSION, ObservationError,
     PAVILION_CRITICAL_MARGIN_DEG, PAVILION_MAX_ANGLE_DEG, TASK_KIND_INDEX, TIER_DIM, TierFeature,
-    WEIGHT_FRACTION_INDEX, angle_envelope, flat_len, is_observable_displacement, objective_coefficients, split_flat,
-    weight_fractions,
+    WEIGHT_FRACTION_INDEX, angle_envelope, flat_len, is_observable_displacement,
+    objective_coefficients, split_flat, weight_fractions,
 };
 pub use optimizer_env::{OptimizerEnv, OptimizerEnvConfig};
 pub use projection_benchmark::{
@@ -54,13 +54,12 @@ pub use projection_benchmark::{
 pub use retarget_env::{RetargetEnv, RetargetEnvConfig};
 pub use reward::{RewardConfig, RewardEvaluator, StepFlags};
 pub use stepping::StepWork;
-pub use teacher::TeacherLabelWork;
 pub use teacher::{
     COMPONENT_BRILLIANCE_LOSS, COMPONENT_DEEPER_TONE_LOSS, COMPONENT_EXTINCTION,
     COMPONENT_LIGHTER_TONE_LOSS, COMPONENT_SHAPE_DISTANCE, COMPONENT_WINDOWING,
     COMPONENT_YIELD_LOSS, CoordinateProbe, DEFAULT_LINE_SEARCH, MEAN_BOUND, N_COMPONENTS,
     OracleOutcome, SLOPE_EPS, SLOPE_NORM_FLOOR, TEACHER_SEARCH_RECOVERY_REVISION, TeacherLabel,
-    TeacherSearchSnapshot, TierProbe, TierProbeWork, TierSensitivity, action_from_direction,
-    assemble_label, direction_from_slopes, score_slopes,
+    TeacherLabelWork, TeacherSearchSnapshot, TierProbe, TierProbeWork, TierSensitivity,
+    action_from_direction, assemble_label, direction_from_slopes, score_slopes,
 };
 pub use traits::{GemstoneRlEnv, Step, StepInfo, StepRejection};

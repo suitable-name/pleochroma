@@ -16,10 +16,14 @@
 //!    `max_bounces`, so this inference is exact, not an approximation).
 //! 2. **Wall-time curve.** The SAME scene, rendered with the SAME per-pixel/per-sample
 //!    seeds, at every cap in [`CPU_CAP_LIST`], through the production (uninstrumented)
-//!    [`trace_spectral_ray_with_finish`] entry point -- so these numbers are exactly
-//!    what the GUI would measure, not an instrumented approximation of it.
+//!    [`trace_spectral_ray_prepared`] entry point with one plane arena and one
+//!    [`PreparedMaterial`] per frame, as the render loop uses it. The curve is run once per
+//!    estimator: `Branching` (the library default) and `ExitCollection` (what the
+//!    applications run for this studio scene). The termination histogram below is
+//!    `Branching`: the instrumented entry point has no collecting variant, so its path
+//!    lengths describe the branching estimator only.
 //! 3. **Convergence / truncation bias.** Every capped render is compared against the
-//!    [`HIST_CAP`]-bounce image: mean mean pixel luminance (energy-conservation view --
+//!    [`HIST_CAP`]-bounce image: mean pixel luminance (energy-conservation view --
 //!    truncating paths early always loses energy, never gains it, so this only climbs
 //!    then plateaus) and mean/max encoded-sRGB difference (the perceptual view: what a
 //!    viewer would actually see change).
@@ -39,14 +43,18 @@
 
 use glam::Vec3;
 use pleochroma::{
-    geometry::{GpuFacetPlane, cuts::StandardGemCuts},
+    geometry::{GpuFacetPlane, cuts::StandardGemCuts, tool::StoneGeometry},
     optics::{
+        fluorescence::Fluorescence,
         materials::GemMaterial,
         raytracer::{
-            Camera, FacetFinish, HERO_WAVELENGTH_ROTATION_STREAM, LightingPreset,
+            Camera, Estimator, FacetFinish, HERO_WAVELENGTH_ROTATION_STREAM, LightingPreset,
             PIXEL_JITTER_X_ROTATION_STREAM, PIXEL_JITTER_Y_ROTATION_STREAM, PathTermination,
-            cranley_patterson_rotate, hash_u32, low_discrepancy_base2, radical_inverse_base,
-            trace_spectral_ray_with_finish, trace_spectral_ray_with_finish_instrumented,
+            build_plane_soa, cranley_patterson_rotate, hash_u32, low_discrepancy_base2,
+            radical_inverse_base,
+            surface::SurfaceScene,
+            trace_spectral_ray_with_finish_instrumented,
+            transport::{PreparedMaterial, trace_spectral_ray_prepared},
             xyz_to_srgb_gamma,
         },
     },
@@ -137,6 +145,9 @@ impl TraceJob<'_> {
 struct TerminationStats {
     bounce_counts: Vec<u64>,
     reason_counts: [u64; 4],
+    /// Paths that escaped without a single bounce: the rays that miss the gem on their first
+    /// test (counted when recorded, not inferred from bucket 0).
+    first_test_misses: u64,
 }
 
 impl TerminationStats {
@@ -144,6 +155,7 @@ impl TerminationStats {
         Self {
             bounce_counts: vec![0u64; cap as usize + 1],
             reason_counts: [0; 4],
+            first_test_misses: 0,
         }
     }
 
@@ -151,6 +163,9 @@ impl TerminationStats {
         let idx = (bounces as usize).min(self.bounce_counts.len() - 1);
         self.bounce_counts[idx] += 1;
         self.reason_counts[reason_index(reason)] += 1;
+        if bounces == 0 && matches!(reason, PathTermination::Escaped) {
+            self.first_test_misses += 1;
+        }
     }
 
     fn merge(&mut self, other: &Self) {
@@ -160,6 +175,7 @@ impl TerminationStats {
         for (a, b) in self.reason_counts.iter_mut().zip(&other.reason_counts) {
             *a += b;
         }
+        self.first_test_misses += other.first_test_misses;
     }
 
     fn total(&self) -> u64 {
@@ -209,14 +225,16 @@ impl TerminationStats {
     }
 
     /// These stats without the paths that miss the gem on their first test (background or
-    /// margin pixels). Bucket 0 holds only [`PathTermination::Escaped`] paths, since no bounce
-    /// has run yet, so removing it is exact. A `max_bounces` change cannot affect those
-    /// misses, so keeping them would dilute every fraction below.
+    /// margin pixels), counted when each path was recorded: a path that escaped at bounce 0.
+    /// A `max_bounces` change cannot affect those misses, so keeping them would dilute every
+    /// fraction below.
     fn interior_only(&self) -> Self {
         let mut out = self.clone();
-        let misses = out.bounce_counts[0];
-        out.bounce_counts[0] = 0;
-        out.reason_counts[reason_index(PathTermination::Escaped)] -= misses;
+        let misses = out.first_test_misses;
+        out.bounce_counts[0] = out.bounce_counts[0].saturating_sub(misses);
+        let escaped = reason_index(PathTermination::Escaped);
+        out.reason_counts[escaped] = out.reason_counts[escaped].saturating_sub(misses);
+        out.first_test_misses = 0;
         out
     }
 }
@@ -278,10 +296,14 @@ fn sample_draw(pixel: u32, sample: u32, rng: &PixelRng) -> SampleDraw {
     }
 }
 
-/// Traces a full frame through the production (uninstrumented) entry point -- exactly
-/// what the GUI's own render loop calls, so these are the real wall-time numbers.
-fn trace_frame_plain(job: &TraceJob<'_>) -> Vec<Vec3> {
+/// Traces a full frame through the production (uninstrumented) entry point,
+/// `trace_spectral_ray_prepared`, with one plane arena and one prepared material for the whole
+/// frame under `estimator` -- what the render loop does, so these are the real wall-time numbers.
+fn trace_frame_plain(job: &TraceJob<'_>, estimator: Estimator) -> Vec<Vec3> {
     let environment = studio_environment();
+    let plane_soa = build_plane_soa(job.planes);
+    let prepared = PreparedMaterial::new(job.material).with_estimator(estimator);
+    let (plane_soa, prepared) = (&plane_soa, &prepared);
     let threads = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
     let next_row = AtomicUsize::new(0);
     let rows: Vec<(usize, Vec<Vec3>)> = std::thread::scope(|s| {
@@ -303,16 +325,22 @@ fn trace_frame_plain(job: &TraceJob<'_>) -> Vec<Vec3> {
                             for sample in 0..job.spp {
                                 let draw = sample_draw(pixel, sample, &rng);
                                 let ray = job.ray_for(x, row_index, draw.jx, draw.jy);
-                                row[x as usize] += trace_spectral_ray_with_finish(
+                                row[x as usize] += trace_spectral_ray_prepared(
                                     ray,
-                                    job.planes,
+                                    StoneGeometry {
+                                        planes: job.planes,
+                                        tools: &[],
+                                    },
+                                    plane_soa,
                                     &[] as &[FacetFinish],
-                                    job.material,
+                                    prepared,
+                                    Fluorescence::none(),
                                     job.max_bounces,
                                     environment,
                                     draw.seed,
                                     draw.hero,
                                     None,
+                                    SurfaceScene::IDEAL,
                                 );
                             }
                         }
@@ -468,7 +496,7 @@ fn run_material(name: &str, material: &GemMaterial, scene: &Scene) {
     let reference_avg = average(&reference_image, SPP);
 
     let total = stats.total();
-    let background = stats.bounce_counts[0];
+    let background = stats.first_test_misses;
     println!(
         "    {background} of {total} traced samples ({:.2}%) never hit the gem at all \
          (background/margin around the stone) -- excluded from everything below, since a \
@@ -496,15 +524,40 @@ fn run_material(name: &str, material: &GemMaterial, scene: &Scene) {
         100.0 * interior.fraction_hitting_cap(HIST_CAP)
     );
 
+    let reference_luminance = f64::from(mean_luminance(&reference_avg));
+    for estimator in [Estimator::Branching, Estimator::ExitCollection] {
+        run_cpu_curve(
+            material,
+            scene,
+            estimator,
+            (reference_avg.as_slice(), reference_luminance),
+        );
+    }
+
+    #[cfg(feature = "gpu")]
+    run_gpu_curve(name, material, scene);
+}
+
+/// The CPU wall-time curve and convergence bias of `material` under `estimator`, against the
+/// `reference` image and its mean luminance. The ratio to the cap-12 time is printed after the
+/// whole curve is measured, so every row has it.
+fn run_cpu_curve(
+    material: &GemMaterial,
+    scene: &Scene,
+    estimator: Estimator,
+    reference: (&[Vec3], f64),
+) {
+    let (reference_avg, reference_luminance) = reference;
     println!(
-        "\n[2] CPU wall-time curve + [3] convergence bias vs. the max_bounces={HIST_CAP} reference"
+        "\n[2] CPU wall-time curve ({estimator:?}) + [3] convergence bias vs. the \
+         max_bounces={HIST_CAP} Branching reference"
     );
     println!(
         "    {:>6}  {:>12}  {:>9}  {:>12}  {:>10}  {:>9}",
         "cap", "wall time", "x vs 12", "mean lum.", "% of ref", "sRGB MAD/max"
     );
-    let reference_luminance = f64::from(mean_luminance(&reference_avg));
-    let mut baseline_12_ms: Option<f64> = None;
+    // (cap, wall time, mean luminance, mean sRGB difference, max sRGB difference)
+    let mut rows: Vec<(u32, Duration, f64, f64, u8)> = Vec::with_capacity(CPU_CAP_LIST.len());
     for &cap in &CPU_CAP_LIST {
         let job = TraceJob {
             camera: &scene.camera,
@@ -516,16 +569,19 @@ fn run_material(name: &str, material: &GemMaterial, scene: &Scene) {
             max_bounces: cap,
         };
         let t0 = Instant::now();
-        let image = trace_frame_plain(&job);
+        let image = trace_frame_plain(&job, estimator);
         let elapsed = t0.elapsed();
-        let ms = elapsed.as_secs_f64() * 1000.0;
-        if cap == 12 {
-            baseline_12_ms = Some(ms);
-        }
         let avg = average(&image, SPP);
         let luminance = f64::from(mean_luminance(&avg));
-        let (mad, max_diff) = srgb_diff(&avg, &reference_avg);
-        let x_vs_12 = baseline_12_ms.map_or(f64::NAN, |b| ms / b);
+        let (mad, max_diff) = srgb_diff(&avg, reference_avg);
+        rows.push((cap, elapsed, luminance, mad, max_diff));
+    }
+    let baseline_12_ms = rows
+        .iter()
+        .find(|row| row.0 == 12)
+        .map(|row| row.1.as_secs_f64() * 1000.0);
+    for (cap, elapsed, luminance, mad, max_diff) in rows {
+        let x_vs_12 = baseline_12_ms.map_or(f64::NAN, |b| elapsed.as_secs_f64() * 1000.0 / b);
         println!(
             "    {cap:>6}  {}  {:>8.3}x  {luminance:>12.5}  {:>9.2}%  {mad:>5.2} / {max_diff:>3}",
             fmt_duration(elapsed),
@@ -533,9 +589,6 @@ fn run_material(name: &str, material: &GemMaterial, scene: &Scene) {
             100.0 * luminance / reference_luminance,
         );
     }
-
-    #[cfg(feature = "gpu")]
-    run_gpu_curve(name, material, scene);
 }
 
 #[cfg(feature = "gpu")]
@@ -552,7 +605,25 @@ fn run_gpu_curve(name: &str, material: &GemMaterial, scene: &Scene) {
     };
     println!("    adapter: {}", renderer.adapter_label());
     let environment = LightingPreset::RingLights.studio(1.0, 0.85, 0.95);
-    let mut baseline_12_ms: Option<f64> = None;
+    // One untimed dispatch first: the first frame of a renderer includes pipeline compilation.
+    let warm_up = GpuFrameScene {
+        camera: &scene.camera,
+        width: WIDTH,
+        height: HEIGHT,
+        planes: &scene.planes,
+        facet_finishes: &[],
+        material,
+        max_bounces: GPU_CAP_LIST[0],
+        environment,
+    };
+    let mut warm_up_accum = vec![Vec3::ZERO; (WIDTH * HEIGHT) as usize];
+    if let Err(e) = renderer.accumulate(&warm_up, 0, 1, &mut warm_up_accum) {
+        println!("    GPU warm-up dispatch error: {e} -- skipping for {name}.");
+        return;
+    }
+    // (cap, wall time) of every dispatch that succeeded; the ratio to cap 12 is printed after
+    // the whole curve is measured, so every row has it.
+    let mut rows: Vec<(u32, Duration)> = Vec::with_capacity(GPU_CAP_LIST.len());
     for &cap in &GPU_CAP_LIST {
         let scene_desc = GpuFrameScene {
             camera: &scene.camera,
@@ -570,16 +641,17 @@ fn run_gpu_curve(name: &str, material: &GemMaterial, scene: &Scene) {
             renderer.accumulate(&scene_desc, 0, SPP, &mut accum);
         let elapsed = t0.elapsed();
         match result {
-            Ok(()) => {
-                let ms = elapsed.as_secs_f64() * 1000.0;
-                if cap == 12 {
-                    baseline_12_ms = Some(ms);
-                }
-                let x_vs_12 = baseline_12_ms.map_or(f64::NAN, |b| ms / b);
-                println!("    {cap:>6}  {}  {:>8.3}x", fmt_duration(elapsed), x_vs_12);
-            }
+            Ok(()) => rows.push((cap, elapsed)),
             Err(e) => println!("    {cap:>6}  GPU dispatch error: {e}"),
         }
+    }
+    let baseline_12_ms = rows
+        .iter()
+        .find(|row| row.0 == 12)
+        .map(|row| row.1.as_secs_f64() * 1000.0);
+    for (cap, elapsed) in rows {
+        let x_vs_12 = baseline_12_ms.map_or(f64::NAN, |b| elapsed.as_secs_f64() * 1000.0 / b);
+        println!("    {cap:>6}  {}  {:>8.3}x", fmt_duration(elapsed), x_vs_12);
     }
 }
 

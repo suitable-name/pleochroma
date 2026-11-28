@@ -3,16 +3,20 @@
 
 use super::fixtures::{simple_design, unsolved_design};
 use crate::{
-    design::{ConcaveTier, ConcaveTool, Design, StoneRenderEffects, TierTarget, ToolMotion},
+    design::{
+        ConcaveFrame, ConcaveTier, ConcaveTool, Design, StoneRenderEffects, TierTarget, ToolMotion,
+    },
     native::{
-        DESIGN_HISTORY_LIMIT, DesignExtras, DesignFileError, DesignLoadError, FileKind,
-        catalogue_asc, design_from_file, design_from_str, design_to_file, design_to_string,
+        ConcaveTierLoadError, DESIGN_HISTORY_LIMIT, DesignExtras, DesignFileError, DesignLoadError,
+        FileKind, catalogue_asc, design_from_file, design_from_str, design_to_file,
+        design_to_string,
     },
     preform::PreformSpec,
 };
 use pleochroma::geometry::stone_metrics::ExternalProportions;
 use pleochroma_formats::native::design::{
-    CONCAVE_FRAME_V0, DESIGN_VERSION_MEET_PICKS, DESIGN_VERSION_PLANES, detect_kind,
+    CONCAVE_FRAME_V0, CONCAVE_FRAME_V1, DESIGN_VERSION_MEET_PICKS, DESIGN_VERSION_PLANES,
+    detect_kind,
 };
 
 fn proportions() -> ExternalProportions {
@@ -83,8 +87,15 @@ fn a_design_round_trips_bit_identically_through_the_file() {
 /// A design with every per-design stone effect on, and one value that is not a round number.
 fn hazy_design() -> Design {
     let mut design = simple_design();
-    design.render_effects =
-        StoneRenderEffects::from_render_values(0.5, true, 30.0, 120.0, None, true, 0.0125);
+    design.render_effects = StoneRenderEffects::from_render_values(crate::RenderValues {
+        inclusion_sigma_s: 0.5,
+        c_axis_override_enabled: true,
+        c_axis_tilt_deg: 30.0,
+        c_axis_azimuth_deg: 120.0,
+        c_axis_second_azimuth_deg: None,
+        girdle_frosted: true,
+        edge_rounding_radius: 0.0125,
+    });
     design
 }
 
@@ -390,10 +401,12 @@ fn native_round_trip_with_concave_tiers_preserves_every_field() {
     let design = concave_design();
     let text = design_to_string(&design, None, &DesignExtras::default()).expect("serializes");
     assert!(text.starts_with("format = \"pleochroma-design\"\nversion = 2\n"));
-    assert!(text.contains(&format!("concave_frame = \"{CONCAVE_FRAME_V0}\"")));
+    assert_eq!(design.concave_frame, ConcaveFrame::V1);
+    assert!(text.contains(&format!("concave_frame = \"{CONCAVE_FRAME_V1}\"")));
     let loaded = design_from_str(&text).expect("opens");
     // `Design` equality compares every concave field except the regenerated ids.
     assert_eq!(loaded.design, design);
+    assert_eq!(loaded.design.concave_frame, ConcaveFrame::V1);
     assert_eq!(loaded.design.concave_tiers, design.concave_tiers);
     assert_eq!(loaded.design.concave_tier_ids.len(), 2);
     let again =
@@ -404,6 +417,39 @@ fn native_round_trip_with_concave_tiers_preserves_every_field() {
     let planar = design_to_string(&rich_design(), None, &DesignExtras::default()).expect("ok");
     assert!(planar.starts_with("format = \"pleochroma-design\"\nversion = 1\n"));
     assert!(!planar.contains("concave"));
+}
+
+/// A file that says `v0` opens as `V0` and is saved as `v0` again; a frame string this
+/// build does not know is refused.
+#[test]
+fn a_v0_file_stays_v0_and_an_unknown_frame_is_refused() {
+    let design = concave_design();
+    let text = design_to_string(&design, None, &DesignExtras::default()).expect("serializes");
+    let old = text.replacen(
+        &format!("concave_frame = \"{CONCAVE_FRAME_V1}\""),
+        &format!("concave_frame = \"{CONCAVE_FRAME_V0}\""),
+        1,
+    );
+    assert_ne!(old, text);
+    let loaded = design_from_str(&old).expect("a v0 file opens").design;
+    assert_eq!(loaded.concave_frame, ConcaveFrame::V0);
+    assert_ne!(loaded, design, "the frame is part of the design's identity");
+    let mut as_v0 = design;
+    as_v0.concave_frame = ConcaveFrame::V0;
+    assert_eq!(
+        loaded, as_v0,
+        "nothing but the frame differs from the v1 design"
+    );
+    let again =
+        design_to_string(&loaded, None, &DesignExtras::default()).expect("serializes again");
+    assert_eq!(again, old);
+
+    let other = text.replacen("concave_frame = \"v1\"", "concave_frame = \"v7\"", 1);
+    assert!(matches!(
+        design_from_str(&other),
+        Err(DesignLoadError::File(DesignFileError::UnsupportedConcaveFrame { frame }))
+            if frame == "v7"
+    ));
 }
 
 /// The cutting-mode marks of a concave step hang on the tier's id, so the ids must
@@ -502,8 +548,27 @@ fn a_concave_tier_with_an_unknown_tool_is_refused_on_open() {
     let bad = text.replacen("tool = \"CON\"", "tool = \"XYZ\"", 1);
     assert!(matches!(
         design_from_str(&bad),
-        Err(DesignLoadError::ConcaveTier { index: 0, .. })
+        Err(DesignLoadError::ConcaveTier {
+            index: 0,
+            error: ConcaveTierLoadError::UnknownWord(_)
+        })
     ));
+}
+
+/// A concave tier that fails validation (an angle on the table) is refused on open with the
+/// typed validation error, not with a word the build does not know.
+#[test]
+fn a_concave_tier_out_of_range_is_refused_on_open_with_its_typed_error() {
+    use crate::design::ConcaveTierError;
+    let mut file = design_to_file(&concave_design(), None, &DesignExtras::default());
+    file.concave_tiers[0].angle_deg = 0.0;
+    match design_from_file(file) {
+        Err(DesignLoadError::ConcaveTier {
+            index: 0,
+            error: ConcaveTierLoadError::Invalid(ConcaveTierError::AngleOutOfRange { angle_deg }),
+        }) => assert!(angle_deg.abs() < f64::EPSILON),
+        other => panic!("expected the angle error, got {other:?}"),
+    }
 }
 
 /// The catalogue `.asc` a save stores carries each concave tier as two ASCII footnotes

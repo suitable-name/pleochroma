@@ -35,9 +35,10 @@ impl LightTable {
     }
     fn new(preset: LightingPreset, yaw: f32, pitch: f32, gather: bool) -> Self {
         let rig = StudioRig::new(yaw, pitch);
-        let sun = (preset.model() == LightingModel::DaylightSun)
-            .then_some((rig.key_dir, SUN_ONE_MINUS_COS));
-        let geometry = if sun.is_some() {
+        let has_sun = preset.model() == LightingModel::DaylightSun;
+        // A key at or below the horizon sends no photon onto the paper from under it.
+        let sun = (has_sun && rig.key_dir.y > 0.0).then_some((rig.key_dir, SUN_ONE_MINUS_COS));
+        let geometry = if has_sun {
             LightingPreset::DaylightDome
         } else {
             preset
@@ -104,6 +105,26 @@ impl LightTable {
         let (sin_phi, cos_phi) = phi.sin_cos();
         let (a, b) = axis.any_orthonormal_pair();
         axis * cos_t + (a * cos_phi + b * sin_phi) * sin_t
+    }
+}
+
+/// Elevation over the horizon, in radians, of the lowest discrete light that casts a shadow for
+/// this lighting: the key, fill and ring lights of the studio rig, or the sun's key light. `None`
+/// for lighting with no discrete light (its shadows are soft and the map keeps its minimum
+/// extent).
+pub(super) fn lowest_light_pitch(preset: LightingPreset, yaw: f32, pitch: f32) -> Option<f32> {
+    let rig = StudioRig::new(yaw, pitch);
+    let elevation = |dir: Vec3| dir.y.clamp(-1.0, 1.0).asin();
+    match preset.model() {
+        LightingModel::Studio | LightingModel::LightTent => Some(
+            rig.ring_dirs
+                .iter()
+                .chain([&rig.key_dir, &rig.fill_dir])
+                .map(|&dir| elevation(dir))
+                .fold(f32::INFINITY, f32::min),
+        ),
+        LightingModel::DaylightSun => Some(elevation(rig.key_dir)),
+        _ => None,
     }
 }
 

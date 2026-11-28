@@ -128,6 +128,57 @@ fn tool_primitive_validate_rejects_each_bad_field() {
 }
 
 #[test]
+fn validate_rejects_a_non_convex_bicone_and_radius_lanes_that_disagree() {
+    let mut hourglass = base_tool(ToolKind::Bicone);
+    hourglass.profile[0] = 0.5;
+    hourglass.profile[1] = 0.5;
+    assert_eq!(
+        hourglass.validate(),
+        Err(ToolPrimitiveError::InconsistentRadii)
+    );
+    let mut swept = with_sweep_kind(hourglass, ToolSweep::AlongAxis);
+    swept.profile[2] = 0.3;
+    assert_eq!(swept.validate(), Err(ToolPrimitiveError::InconsistentRadii));
+
+    let mut convex = base_tool(ToolKind::Bicone);
+    convex.profile[0] = 0.2;
+    convex.profile[1] = 0.6;
+    assert_eq!(convex.validate(), Ok(()));
+
+    for kind in [ToolKind::Ball, ToolKind::Cylinder] {
+        let mut t = base_tool(kind);
+        t.profile[1] = 0.9;
+        assert_eq!(t.validate(), Err(ToolPrimitiveError::InconsistentRadii));
+        t.profile = [0.0; 4];
+        assert_eq!(t.validate(), Ok(()), "a zero lane is accepted");
+    }
+    let mut frustum = base_tool(ToolKind::Frustum);
+    frustum.origin[3] = 0.9;
+    assert_eq!(
+        frustum.validate(),
+        Err(ToolPrimitiveError::InconsistentRadii)
+    );
+}
+
+#[test]
+fn a_ray_along_the_axis_of_a_cone_tool_crosses_it_cap_to_cap() {
+    let ray = Ray {
+        origin: Vec3::new(0.0, 0.0, -2.0),
+        dir: Vec3::Z,
+    };
+    for tool in [
+        ToolPrimitive::frustum(Vec3::ZERO, Vec3::Z, 0.2, 0.4, 0.5),
+        ToolPrimitive::bicone(Vec3::ZERO, Vec3::Z, 0.45, 0.5),
+    ] {
+        let (lo, hi) = tool.ray_interval(ray).expect("the axis ray is inside");
+        assert!(
+            (lo - 1.5).abs() < 1e-4 && (hi - 2.5).abs() < 1e-4,
+            "{lo} {hi}"
+        );
+    }
+}
+
+#[test]
 fn tool_interval_agrees_with_point_classification_on_seeded_rays() {
     let mut rng = Rng(0x9E37_79B9);
     for kind in [

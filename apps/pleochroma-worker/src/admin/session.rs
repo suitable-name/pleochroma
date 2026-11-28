@@ -67,7 +67,10 @@ use pleochroma_net::{
     },
     framing::IDLE_READ_TIMEOUT,
     handshake::UNKNOWN_BUILD_HASH,
-    messages::{NetError, PayloadEncoding, PeerRole, Welcome, error_codes, write_message},
+    messages::{
+        NetError, PayloadEncoding, PeerRole, Welcome, error_codes, write_control_message,
+        write_message,
+    },
     tls::{Allowlist, Fingerprint, fingerprint, fingerprint_from_hex, fingerprint_to_hex},
 };
 use std::{
@@ -306,8 +309,10 @@ impl<S: SessionIo> Session<'_, S> {
         }
     }
 
+    /// Writes one push, refusing one longer than the control bound (a status with a very long
+    /// list) before anything is written: the administrator's reader would close on it.
     fn send(&mut self, push: &AdminPush) -> Result<(), NetError> {
-        write_message(&mut *self.stream, push)
+        write_control_message(&mut *self.stream, push)
     }
 
     /// Answers one request.

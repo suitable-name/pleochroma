@@ -11,9 +11,8 @@
 //! sample), start the clock, run the caller's write closure and stop the clock when it
 //! returns. The closure must write straight to the socket (a `TcpStream`, or the TLS
 //! stream on top of one), so its duration is what the kernel send buffer let through. A
-//! sender that writes through a channel or a `BufWriter` must call
-//! [`PeerLink::record_write`] at the point that actually blocks on the socket (for a
-//! buffered writer: around the completed flush), not around the enqueue.
+//! write through a channel or a `BufWriter` would time the enqueue, not the socket, so the
+//! closure must not buffer.
 //!
 //! The wire bytes passed to the estimator are the encoded payload plus
 //! [`FRAME_OVERHEAD_BYTES`] for the header and the length prefixes.
@@ -182,11 +181,11 @@ impl PeerLink {
         let elapsed = started.elapsed();
         state.last_raw_len = raw.len();
         state.note_encoding(raw_fallback);
-        if result.is_ok() {
-            state.record(&self.peer, wire, elapsed);
-        }
+        let tier_changed = result.is_ok() && state.record(&self.peer, wire, elapsed);
         drop(guard);
-        self.remember_estimate_if_tracking();
+        if tier_changed {
+            self.remember_estimate_if_tracking();
+        }
         result
     }
 
@@ -223,38 +222,22 @@ impl PeerLink {
         let started = Instant::now();
         let result = write(encoding, &bytes);
         let elapsed = started.elapsed();
-        if result.is_ok() {
-            state.record(&self.peer, wire, elapsed);
-        }
+        let tier_changed = result.is_ok() && state.record(&self.peer, wire, elapsed);
         drop(guard);
-        self.remember_estimate_if_tracking();
+        if tier_changed {
+            self.remember_estimate_if_tracking();
+        }
         result.map(|()| true)
     }
 
     /// Feeds one blocking write measured by the caller (`wire_bytes` written to the
-    /// socket in `elapsed`); for senders that cannot use the `send_*` closures.
-    pub fn record_write(&self, wire_bytes: usize, elapsed: Duration) {
-        self.lock().record(&self.peer, wire_bytes, elapsed);
-        self.remember_estimate_if_tracking();
-    }
-
-    /// Runs `write` and records its duration as a write of `wire_bytes` (for payloads the
-    /// caller encoded itself); a failed write is not measured.
-    ///
-    /// # Errors
-    ///
-    /// Whatever `write` returns.
-    pub fn timed_write<T, E>(
-        &self,
-        wire_bytes: usize,
-        write: impl FnOnce() -> Result<T, E>,
-    ) -> Result<T, E> {
-        let started = Instant::now();
-        let result = write();
-        if result.is_ok() {
-            self.record_write(wire_bytes, started.elapsed());
+    /// socket in `elapsed`), as the `send_*` closures do.
+    #[cfg(test)]
+    pub(crate) fn record_write(&self, wire_bytes: usize, elapsed: Duration) {
+        let tier_changed = self.lock().record(&self.peer, wire_bytes, elapsed);
+        if tier_changed {
+            self.remember_estimate_if_tracking();
         }
-        result
     }
 
     /// Releases the encoder's scratch buffers; call when a request ends.
@@ -321,16 +304,16 @@ impl LinkState {
     }
 
     /// Feeds one measured write to the estimator (when this link measures), logging a
-    /// tier change.
-    fn record(&mut self, peer: &str, wire_bytes: usize, elapsed: Duration) {
+    /// tier change. Returns whether the tier changed.
+    fn record(&mut self, peer: &str, wire_bytes: usize, elapsed: Duration) -> bool {
         if !self.track {
-            return;
+            return false;
         }
         let Some(sample) = self.aggregate.add(wire_bytes, elapsed) else {
-            return;
+            return false;
         };
         if self.discard_flattering(&sample) {
-            return;
+            return false;
         }
         let before = self.adapter.tier();
         let after = self.adapter.observe(sample.bytes, sample.elapsed);
@@ -348,17 +331,18 @@ impl LinkState {
                 "payload compression: bandwidth tier switched"
             );
         }
+        after != before
     }
 
-    /// An aggregate of small writes can only lower the estimate: each part may have
-    /// fitted in the send buffer, so a fast result says nothing about the link, while a
-    /// slow one is real evidence.
+    /// An aggregate of small writes can only lower an existing estimate and never starts
+    /// one: each part may have fitted in the send buffer, so a fast result says nothing
+    /// about the link, while a slow one is real evidence against an estimate that is there.
     fn discard_flattering(&self, sample: &WriteSample) -> bool {
         if !sample.aggregated || sample.elapsed.is_zero() {
             return false;
         }
         let Some(estimate) = self.adapter.estimate() else {
-            return false;
+            return true;
         };
         let mbps = sample.bytes as f64 * 8.0 / 1.0e6 / sample.elapsed.as_secs_f64();
         mbps >= estimate
@@ -386,9 +370,30 @@ mod tests {
         assert_eq!(link.tier(), BandwidthTier::DEFAULT);
         link.record_write(BIG, Duration::from_millis(500)); // ~17 Mbit/s
         assert_eq!(link.tier(), BandwidthTier::LOWEST);
+        // 1 MiB in 200 microseconds is ~42 Gbit/s: far past the cap, and one such write
+        // is not proof of a fast link, so the first sample leaves the tier at the default.
         let fast = adaptive("link-test:tiers-fast");
-        fast.record_write(BIG, Duration::from_micros(200)); // ~42 Gbit/s, capped
-        assert_eq!(fast.tier(), BandwidthTier::HIGHEST);
+        fast.record_write(BIG, Duration::from_micros(200));
+        assert!(fast.tier() <= BandwidthTier::DEFAULT);
+    }
+
+    /// A 100 Mbit/s link whose send buffer absorbs each 1 MiB frame at memory speed: the
+    /// tier must not climb to the `Raw` tiers on those flattering writes.
+    #[test]
+    fn writes_the_send_buffer_absorbed_do_not_move_a_slow_link_to_raw() {
+        let seeded = adaptive("link-test:absorbed");
+        seeded.record_write(BIG, Duration::from_millis(84)); // ~100 Mbit/s
+        let before = seeded.tier();
+        for _ in 0..3 {
+            seeded.record_write(BIG, Duration::from_micros(400));
+        }
+        assert!(
+            seeded.tier().index() <= before.index() + 1,
+            "tier {} after three absorbed writes from {}",
+            seeded.tier().index(),
+            before.index()
+        );
+        assert!(seeded.tier().index() <= 2);
     }
 
     #[test]
@@ -437,22 +442,44 @@ mod tests {
     }
 
     #[test]
+    fn an_aggregate_of_small_writes_does_not_start_the_estimate() {
+        let link = adaptive("link-test:aggregate-seed");
+        for _ in 0..8 {
+            link.record_write(MIN_SAMPLE_BYTES / 8, Duration::from_micros(20));
+        }
+        assert_eq!(link.estimate(), None);
+        assert_eq!(link.tier(), BandwidthTier::DEFAULT);
+    }
+
+    #[test]
     fn send_payload_times_only_the_write_and_skips_failed_ones() {
         let link = adaptive("link-test:send");
-        let raw = vec![0_u8; 3 * BIG];
+        // Incompressible bytes: the encoded payload stays above the sample threshold.
+        let mut state = 0x9E37_79B9_u32;
+        let raw: Vec<u8> = (0..3 * BIG)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state.to_le_bytes()[0]
+            })
+            .collect();
         let mut seen = None;
         link.send_payload(&raw, |encoded| -> Result<(), ()> {
             seen = Some((encoded.encoding, encoded.raw_len));
-            std::thread::sleep(Duration::from_millis(30));
+            std::thread::sleep(Duration::from_millis(10));
             Ok(())
         })
         .unwrap();
         let (_, raw_len) = seen.unwrap();
         assert_eq!(raw_len as usize, raw.len());
-        // 3 MiB of zeros compresses to far under the threshold: the sample is small and
-        // held back, so the estimate is still empty.
-        assert_eq!(link.estimate(), None);
+        let measured = link.estimate().expect("the successful write was measured");
         let failed = link.send_payload(&raw, |_| Err::<(), _>("broken pipe"));
         assert_eq!(failed, Err("broken pipe"));
+        assert_eq!(
+            link.estimate(),
+            Some(measured),
+            "a failed write is not measured"
+        );
     }
 }

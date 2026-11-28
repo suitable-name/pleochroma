@@ -1,13 +1,16 @@
 //! Per-function ULP checks for the small pieces `shaders/spectral_transport.wgsl`'s
 //! megakernel inlines -- driven by `shaders/transport_functions.wgsl`.
 //!
-//! Every case bank is compared against the REAL CPU function it was translated from
-//! (never a hand-written parallel reimplementation): the four
+//! Every case bank is compared against the REAL CPU function it was translated from, except
+//! `p6_exit_splitting`, whose CPU originals are not reachable from the renderer tree and which
+//! compares against a transcription built on the real polarization primitives (its own module
+//! doc says which functions and why). The real functions are the four
 //! `optics::polarization::MuellerMatrix` constructors plus `StokesVector::apply_matrix`,
 //! `optics::raytracer::signed_frame_rotation_psi`, `optics::raytracer::tir_phase_delta`,
 //! `optics::dispersion::DispersionModel::evaluate`, `optics::raytracer::spectral_absorption`,
 //! `optics::birefringence::{BirefringenceParams::ordinary_eigen_polarization,
-//! BirefringenceParams::extraordinary_eigen_polarization, pleochroic_channel_alpha}`.
+//! BirefringenceParams::extraordinary_eigen_polarization}` and the
+//! `AbsorptionTensor3::quadratic_form` midpoint of the isotropic absorption.
 //!
 //! Not covered here: a standalone `r_s`/`r_p`/`t_s`/`t_p` check from physics. Those
 //! Fresnel-amplitude formulas are inlined at four call sites in `optics::raytracer` rather
@@ -27,7 +30,6 @@ use crate::renderer::gpu::{
 };
 
 mod absorption_pleochroism;
-mod bounce;
 mod bragg;
 mod dispersion;
 mod eigenmodes_biaxial;
@@ -47,30 +49,27 @@ pub use surface::{
 };
 
 pub use nee::{
-    BalanceHeuristicCase, Dist1dFindBucketCase, Dist2dPdfCase, Dist2dSampleCase,
-    NeeFrostedExteriorCase, NeeHgScatterCase, run_balance_heuristic, run_dist1d_find_bucket,
-    run_dist2d_pdf, run_dist2d_sample, run_nee_frosted_exterior, run_nee_hg_scatter,
+    BalanceHeuristicCase, Dist1dFindBucketCase, Dist2dPdfCase, Dist2dSampleCase, NeeHgScatterCase,
+    run_balance_heuristic, run_dist1d_find_bucket, run_dist2d_pdf, run_dist2d_sample,
+    run_nee_hg_scatter,
 };
 
 pub use absorption_pleochroism::{
     AbsorptionBandGpu, AbsorptionCase, AssignedModeAlphaUniaxialCase, PleochroicCase,
-    run_absorption, run_assigned_mode_alpha_uniaxial, run_pleochroic,
-};
-pub use bounce::{
-    CosineHemisphereCase, FrostedBounceCase, run_cosine_hemisphere, run_frosted_bounce,
+    run_absorption, run_assigned_mode_alpha_uniaxial, run_isotropic_alpha,
 };
 pub use bragg::{BraggCase, run_bragg};
 pub use dispersion::{DispersionCase, run_dispersion};
 pub use eigenmodes_biaxial::{
     AssignedModeAlphaBiaxialCase, BiaxialCurvesCase, BiaxialEigenPolarizationCase,
-    BiaxialModePoyntingCase, BiaxialPleochroicCase, BiaxialResolveEntryModeCase,
-    BiaxialWaveIndicesCase, run_assigned_mode_alpha_biaxial, run_biaxial_curves,
-    run_biaxial_eigen_polarization, run_biaxial_mode_poynting, run_biaxial_pleochroic,
-    run_biaxial_resolve_entry_mode, run_biaxial_wave_indices,
+    BiaxialModePoyntingCase, BiaxialResolveEntryModeCase, BiaxialWaveIndicesCase,
+    UniaxialAbsorptionBiaxialCase, run_assigned_mode_alpha_biaxial, run_biaxial_curves,
+    run_biaxial_eigen_polarization, run_biaxial_mode_poynting, run_biaxial_resolve_entry_mode,
+    run_biaxial_wave_indices, run_uniaxial_absorption_biaxial,
 };
 pub use eigenmodes_uniaxial::{
-    EigenPolarizationCase, PerModeIndexCase, ThetaCCase, WalkOffCase, run_eigen_polarization,
-    run_per_mode_index, run_theta_c, run_walk_off,
+    EigenPolarizationCase, ThetaCCase, WalkOffCase, run_eigen_polarization, run_theta_c,
+    run_walk_off,
 };
 pub use frame_and_tir::{
     FrameRotationCase, SignedPsiCase, TirPhaseDeltaCase, TirRetardationCase, run_frame_rotation,
@@ -149,10 +148,11 @@ pub struct UlpArgmax<Case: Clone> {
 }
 
 impl<Case: Clone> UlpCheckResult<Case> {
-    /// Whether every compared value stayed within its budget.
+    /// Whether the bank compared at least one value and every compared value stayed within its
+    /// budget. A bank that compared nothing (a case lookup that found no case) does not pass.
     #[must_use]
     pub const fn passed(&self) -> bool {
-        self.over_budget_count == 0
+        self.total_comparisons > 0 && self.over_budget_count == 0
     }
 }
 
@@ -324,6 +324,7 @@ fn run_stokes_case_bank<C: bytemuck::Pod + Clone + std::fmt::Debug>(
         (workgroups, 1, 1),
     );
     let gpu_out: Vec<f32> = compute::readback(&ctx.device, &ctx.queue, &out_buf, total * 4);
+    ctx.assert_no_failure(config.entry_point);
 
     let mut acc = UlpAccumulator::new(
         entry_point_label(config.entry_point),
@@ -346,5 +347,76 @@ const fn entry_point_label(entry_point: &str) -> &'static str {
         b"fresnel_transmission_main" => "fresnel_transmission",
         b"tir_retardation_main" => "tir_retardation",
         _ => "unknown",
+    }
+}
+
+/// One `#[test]` per case bank, so `cargo test` runs every bank, not only the harness example.
+///
+/// Each test runs its bank on a real adapter and requires every compared value inside the
+/// bank's budget. It skips with a printed note when no adapter exists (`PLEOCHROMA_REQUIRE_GPU=1`
+/// turns that into a failure), like the other hardware tests. A bank is one line of the table
+/// below; add or delete the line together with the bank.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod bank_tests {
+    use crate::renderer::gpu::merge_tests::renderer_or_skip;
+
+    /// Declares one test per `name => bank` line: `bank` is the bank's `run_*` function, which
+    /// takes the context and returns a result with `passed()`.
+    macro_rules! bank_tests {
+        ($($test:ident => $run:path,)+) => {
+            $(
+                #[test]
+                fn $test() {
+                    let Some(renderer) = renderer_or_skip(stringify!($test)) else {
+                        return;
+                    };
+                    let result = $run(renderer.context());
+                    assert!(result.passed(), "{}: {result:#?}", stringify!($run));
+                }
+            )+
+        };
+    }
+
+    bank_tests! {
+        absorption_bank_passes => super::run_absorption,
+        isotropic_alpha_bank_passes => super::run_isotropic_alpha,
+        assigned_mode_alpha_uniaxial_bank_passes => super::run_assigned_mode_alpha_uniaxial,
+        bragg_bank_passes => super::run_bragg,
+        dispersion_bank_passes => super::run_dispersion,
+        assigned_mode_alpha_biaxial_bank_passes => super::run_assigned_mode_alpha_biaxial,
+        biaxial_curves_bank_passes => super::run_biaxial_curves,
+        biaxial_eigen_polarization_bank_passes => super::run_biaxial_eigen_polarization,
+        biaxial_mode_poynting_bank_passes => super::run_biaxial_mode_poynting,
+        biaxial_resolve_entry_mode_bank_passes => super::run_biaxial_resolve_entry_mode,
+        uniaxial_absorption_biaxial_bank_passes => super::run_uniaxial_absorption_biaxial,
+        biaxial_wave_indices_bank_passes => super::run_biaxial_wave_indices,
+        eigen_polarization_bank_passes => super::run_eigen_polarization,
+        theta_c_bank_passes => super::run_theta_c,
+        walk_off_bank_passes => super::run_walk_off,
+        frame_rotation_bank_passes => super::run_frame_rotation,
+        tir_retardation_bank_passes => super::run_tir_retardation,
+        signed_psi_bank_passes => super::run_signed_psi,
+        tir_phase_delta_bank_passes => super::run_tir_phase_delta,
+        fresnel_reflection_bank_passes => super::run_fresnel_reflection,
+        fresnel_transmission_bank_passes => super::run_fresnel_transmission,
+        balance_heuristic_bank_passes => super::run_balance_heuristic,
+        dist1d_find_bucket_bank_passes => super::run_dist1d_find_bucket,
+        dist2d_pdf_bank_passes => super::run_dist2d_pdf,
+        dist2d_sample_bank_passes => super::run_dist2d_sample,
+        nee_hg_scatter_bank_passes => super::run_nee_hg_scatter,
+        oriented_bank_passes => super::run_oriented,
+        entry_solve_pair_bank_passes => super::run_entry_solve_pair,
+        internal_solve_bank_passes => super::run_internal_solve,
+        channel_transmission_bank_passes => super::run_channel_transmission,
+        uniaxial_exit_transmission_bank_passes => super::run_uniaxial_exit_transmission,
+        narrow_compat_bank_passes => super::run_narrow_compat,
+        hg_phase_bank_passes => super::run_hg_phase,
+        hg_sample_bank_passes => super::run_hg_sample,
+        scatter_or_extinguish_bank_passes => super::run_scatter_or_extinguish,
+        surface_lobe_bank_passes => super::run_surface_lobe,
+        surface_tis_bank_passes => super::run_surface_tis,
+        surface_word_bank_passes => super::run_surface_word,
+        surface_albedo_bank_passes => super::run_surface_albedo,
+        surface_ground_bank_passes => super::run_surface_ground,
     }
 }

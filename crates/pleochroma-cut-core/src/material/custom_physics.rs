@@ -170,7 +170,12 @@ pub fn structure_spec_to_json(spec: &StructureSpec) -> Option<String> {
 /// wavelength range, which no structure can be built from.
 #[must_use]
 pub fn structure_spec_from_json(text: &str) -> Option<StructureSpec> {
-    let spec: StructureSpec = serde_json::from_str(text.trim()).ok()?;
+    usable_structure_spec(serde_json::from_str(text.trim()).ok()?)
+}
+
+/// `spec` when a structure can be built from it: every number finite and a wavelength range that
+/// is not empty.
+fn usable_structure_spec(spec: StructureSpec) -> Option<StructureSpec> {
     let finite = [
         spec.color_low_nm,
         spec.color_high_nm,
@@ -226,15 +231,12 @@ pub fn custom_structure_to_json(structure: &CustomStructure) -> Option<String> {
 /// unknown `kind` reads as no kind.
 #[must_use]
 pub fn custom_structure_from_json(text: &str) -> Option<CustomStructure> {
-    let spec = structure_spec_from_json(text)?;
-    let kind = serde_json::from_str::<serde_json::Value>(text.trim())
-        .ok()
-        .and_then(|value| {
-            value
-                .get("kind")?
-                .as_str()
-                .and_then(StructureKind::from_name)
-        });
+    let value: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
+    let kind = value
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .and_then(StructureKind::from_name);
+    let spec = usable_structure_spec(serde_json::from_value(value).ok()?)?;
     Some(CustomStructure { kind, spec })
 }
 
@@ -274,6 +276,10 @@ pub fn biaxial_curves_are_ordered(
     const STEP_NM: f32 = 5.0;
     // 380, 385, ... 780: the edges are whole multiples of the step, so both are sampled exactly.
     const STEP_COUNT: u16 = 80;
+    #[expect(
+        clippy::suboptimal_flops,
+        reason = "the grid's last wavelength, compared exactly below: kept as a plain multiply and add"
+    )]
     const LAST_NM: f32 = STEP_COUNT as f32 * STEP_NM + DispersionModel::BAND_MIN_NM;
     const _: () = assert!(
         LAST_NM == DispersionModel::BAND_MAX_NM,

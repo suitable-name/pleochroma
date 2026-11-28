@@ -233,7 +233,7 @@ fn the_cube_in_a_corner_tetrahedron_has_the_hand_derived_scale_and_centre() {
     let (k, t) = max_scale(&tetrahedron_rows()).expect("the tetrahedron holds a cube");
     assert!((k - 4.0).abs() < 1e-9, "scale {k}");
     for (axis, &c) in t.iter().enumerate() {
-        assert!((c - 2.0).abs() < 1e-9, "centre {axis} is {c}");
+        assert!((c - 2.0).abs() < 1e-9, "center {axis} is {c}");
     }
 }
 

@@ -2,7 +2,11 @@
 //! [`mark_reconstructed`]: marks a schedule as derived rather than authored.
 
 use super::{schedule::AscSchedule, tier::AscTier};
-use std::{borrow::Cow, fmt};
+use std::{
+    borrow::Cow,
+    collections::HashSet,
+    fmt::{self, Write as _},
+};
 
 /// Everything that can go wrong serializing an [`AscSchedule`] to `.asc` text with
 /// [`to_asc_string`].
@@ -12,7 +16,14 @@ use std::{borrow::Cow, fmt};
 /// round trip: a line break would split a single-line field, and a `NaN` or infinite
 /// number is written as text that [`super::parse_asc`] rejects.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AscWriteError {
+    /// The schedule's [`AscSchedule::gemcad_version`] contains a newline or carriage
+    /// return, which would split the banner line.
+    VersionContainsNewline {
+        /// The offending version text.
+        text: String,
+    },
     /// An `H` (header) line's text contains a newline or carriage return, which would
     /// split the header across physical lines.
     HeaderContainsNewline {
@@ -53,6 +64,10 @@ pub enum AscWriteError {
 impl fmt::Display for AscWriteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::VersionContainsNewline { text } => write!(
+                f,
+                "the version {text:?} contains a line break, which would split the first line"
+            ),
             Self::HeaderContainsNewline { header_index, text } => write!(
                 f,
                 "header #{header_index} {text:?} contains a line break, which would split it \
@@ -149,23 +164,27 @@ pub fn asc_safe_tier_name(name: &str) -> Cow<'_, str> {
 /// semantically. The one exception: a culet with no index comes back with the gear
 /// tooth count as its index, which is the same azimuth-independent plane.
 ///
-/// Names are written at the positions in [`AscTier::index_names`]. Every line ends with
+/// Names are written at the positions in [`AscTier::index_names`], as long as they still
+/// agree with [`AscTier::name`]; a tier whose `name` was changed on its own is written
+/// under that name after its first index. Every line ends with
 /// [`AscSchedule::line_ending`]. Numbers use `Display`, which emits the shortest decimal
-/// that reads back to the same `f64`, so no precision is lost.
+/// that reads back to the same `f64`, so no precision is lost. A mast is written as its
+/// magnitude (the culet's sign is the documented `-<mast>`), and notes that are only
+/// whitespace are left out.
 ///
 /// A name is sanitised via [`asc_safe_tier_name`] before it becomes an `n` token. A
 /// name that sanitises to nothing would leave the marker bare, so it is written as an
 /// automatic label: the block letter (`C` crown, `G` girdle, `P` pavilion or culet)
-/// and the tier's 1-based ordinal within that block, e.g. `C3`. A table is `Table`.
+/// and the tier's 1-based ordinal within that block, e.g. `C3`. A table is `Table`. A
+/// label another tier really carries is skipped (the next ordinal is used), since meet
+/// instructions refer to tiers by name.
 ///
 /// # Errors
 ///
-/// [`AscWriteError`] when a header, footnote, or tier notes string contains a line
-/// break, or when a tier angle, mast or index, the gear reference angle, or the
+/// [`AscWriteError`] when the version, a header, a footnote, or tier notes string contains
+/// a line break, or when a tier angle, mast or index, the gear reference angle, or the
 /// refractive index is `NaN` or infinite.
 pub fn to_asc_string(schedule: &AscSchedule) -> Result<String, AscWriteError> {
-    use fmt::Write as _;
-
     validate_writable(schedule)?;
 
     let eol = schedule.line_ending.as_str();
@@ -195,6 +214,17 @@ pub fn to_asc_string(schedule: &AscSchedule) -> Result<String, AscWriteError> {
         let _ = write!(out, "H {header}{eol}");
     }
 
+    let mut used_names: HashSet<String> = schedule
+        .tiers
+        .iter()
+        .flat_map(|tier| {
+            written_names(tier)
+                .iter()
+                .map(|(_, name)| asc_safe_tier_name(name).into_owned())
+                .collect::<Vec<_>>()
+        })
+        .filter(|name| !name.is_empty())
+        .collect();
     let mut g_count = 0usize;
     let mut c_count = 0usize;
     let mut p_count = 0usize;
@@ -211,7 +241,13 @@ pub fn to_asc_string(schedule: &AscSchedule) -> Result<String, AscWriteError> {
         } else {
             1
         };
-        write_tier(&mut out, tier, block_ordinal, schedule.gear_teeth_abs());
+        write_tier(
+            &mut out,
+            tier,
+            block_ordinal,
+            schedule.gear_teeth_abs(),
+            &mut used_names,
+        );
         out.push_str(eol);
     }
 
@@ -248,6 +284,11 @@ fn require_finite(
 /// Checks everything [`to_asc_string`] cannot write faithfully: a line break in a
 /// header, footnote or tier note, and a `NaN` or infinite number anywhere.
 fn validate_writable(schedule: &AscSchedule) -> Result<(), AscWriteError> {
+    if has_line_break(&schedule.gemcad_version) {
+        return Err(AscWriteError::VersionContainsNewline {
+            text: schedule.gemcad_version.clone(),
+        });
+    }
     for (header_index, text) in schedule.headers.iter().enumerate() {
         if has_line_break(text) {
             return Err(AscWriteError::HeaderContainsNewline {
@@ -293,8 +334,10 @@ fn is_girdle(tier: &AscTier) -> bool {
 }
 
 /// The label written for a facet name that sanitises to nothing: the tier's block
-/// letter and `block_ordinal`, or `Table` for the table.
-fn auto_tier_name(tier: &AscTier, block_ordinal: usize) -> String {
+/// letter and `block_ordinal`, or `Table` for the table. A label already in `used` (a
+/// name some tier really carries, or a label given out before) is skipped by taking the
+/// next ordinal; the label returned is added to `used`.
+fn auto_tier_name(tier: &AscTier, block_ordinal: usize, used: &mut HashSet<String>) -> String {
     let letter = if is_girdle(tier) {
         'G'
     } else if tier.angle_deg > 0.0 {
@@ -304,11 +347,58 @@ fn auto_tier_name(tier: &AscTier, block_ordinal: usize) -> String {
     } else {
         'T'
     };
-    if letter == 'T' {
-        "Table".to_string()
-    } else {
-        format!("{letter}{block_ordinal}")
+    let mut ordinal = block_ordinal;
+    loop {
+        let label = match (letter, ordinal) {
+            ('T', 0 | 1) => "Table".to_string(),
+            ('T', _) => format!("Table{ordinal}"),
+            _ => format!("{letter}{ordinal}"),
+        };
+        if used.insert(label.clone()) {
+            return label;
+        }
+        ordinal += 1;
     }
+}
+
+/// The `(position, name)` pairs [`write_tier`] writes for `tier`: the recorded
+/// [`AscTier::index_names`] while they still fold into [`AscTier::name`] (or `name` is
+/// empty), otherwise the tier's `name` alone, after the first index. Two fields hold one
+/// fact, and a caller that renamed the tier through `name` means the new name.
+fn written_names(tier: &AscTier) -> Cow<'_, [(usize, String)]> {
+    if tier.name.is_empty() || folds_to(&tier.index_names, &tier.name) {
+        Cow::Borrowed(&tier.index_names)
+    } else {
+        Cow::Owned(vec![(0, tier.name.clone())])
+    }
+}
+
+/// Whether `index_names` fold into `name` the way [`super::parse_asc`] folds them: in
+/// order, consecutive repeats collapsed, joined with `/`.
+fn folds_to(index_names: &[(usize, String)], name: &str) -> bool {
+    let mut folded = String::new();
+    let mut last: Option<&str> = None;
+    for (_, part) in index_names {
+        if last != Some(part.as_str()) {
+            if !folded.is_empty() {
+                folded.push('/');
+            }
+            folded.push_str(part);
+            last = Some(part.as_str());
+        }
+    }
+    folded == name
+}
+
+/// Collapses every run of CR/LF (real `.gcs` `<info>` values end in `\r\r\n`, and `.gem`
+/// strings may hold any line break) into one space and trims, so the text fits on one
+/// `.asc` line.
+pub fn one_line(text: &str) -> String {
+    text.split(['\r', '\n'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Writes one `a` record (without its line terminator).
@@ -318,17 +408,21 @@ fn auto_tier_name(tier: &AscTier, block_ordinal: usize) -> String {
 /// gear tooth count is used, since a culet is azimuth-independent and readers need an
 /// index to create a facet.
 ///
-/// Names go where [`AscTier::index_names`] recorded them. A tier with a name but no
-/// recorded positions puts it after the first index. A name that sanitises to nothing
-/// is written as [`auto_tier_name`] of `ordinal`, so the `n` marker is never bare.
-fn write_tier(out: &mut String, tier: &AscTier, ordinal: usize, gear_teeth_abs: u32) {
-    use fmt::Write as _;
-
+/// Names go where [`written_names`] puts them. A name that sanitises to nothing is
+/// written as [`auto_tier_name`] of `ordinal`, so the `n` marker is never bare. Notes
+/// that are only whitespace are left out, since the reader would take them as empty.
+fn write_tier(
+    out: &mut String,
+    tier: &AscTier,
+    ordinal: usize,
+    gear_teeth_abs: u32,
+    used_names: &mut HashSet<String>,
+) {
     let culet = tier.is_culet();
     if culet {
         let _ = write!(out, "a -0 {}", -tier.mast.abs());
     } else {
-        let _ = write!(out, "a {} {}", tier.angle_deg, tier.mast);
+        let _ = write!(out, "a {} {}", tier.angle_deg, tier.mast.abs());
     }
     let gear_index = [f64::from(gear_teeth_abs)];
     let indices: &[f64] = if culet && tier.indices.is_empty() {
@@ -336,40 +430,35 @@ fn write_tier(out: &mut String, tier: &AscTier, ordinal: usize, gear_teeth_abs: 
     } else {
         &tier.indices
     };
-    let folded_name;
-    let names: &[(usize, String)] = if tier.index_names.is_empty() && !tier.name.is_empty() {
-        folded_name = [(0, tier.name.clone())];
-        &folded_name
-    } else {
-        &tier.index_names
-    };
-    let write_name = |out: &mut String, name: &str| {
+    let names = written_names(tier);
+    let mut write_name = |out: &mut String, name: &str| {
         let safe = asc_safe_tier_name(name);
         if safe.is_empty() {
-            let _ = write!(out, " n {}", auto_tier_name(tier, ordinal));
+            let _ = write!(out, " n {}", auto_tier_name(tier, ordinal, used_names));
         } else {
             let _ = write!(out, " n {safe}");
         }
     };
     if indices.is_empty() {
-        for (_, name) in names {
+        for (_, name) in names.iter() {
             write_name(out, name);
         }
     } else {
+        // A position past the end (indices removed after recording) stays on the last
+        // index rather than being dropped.
         let last = indices.len() - 1;
-        for (position, idx) in indices.iter().enumerate() {
+        let mut names_at: Vec<Vec<&str>> = vec![Vec::new(); indices.len()];
+        for (at, name) in names.iter() {
+            names_at[(*at).min(last)].push(name);
+        }
+        for (idx, names_here) in indices.iter().zip(&names_at) {
             let _ = write!(out, " {idx}");
-            // A position past the end (indices removed after recording) stays on the
-            // last index rather than being dropped.
-            for (_, name) in names
-                .iter()
-                .filter(|(at, _)| *at == position || (position == last && *at > last))
-            {
+            for name in names_here {
                 write_name(out, name);
             }
         }
     }
-    if !tier.notes.is_empty() {
+    if !tier.notes.trim().is_empty() {
         let _ = write!(out, " G {}", tier.notes);
     }
 }

@@ -10,7 +10,7 @@
 //! the index of the dop's index wheel: the facet index of the same direction,
 //! `azimuth / 360 * teeth - reference`, see `StandardGemCuts::index_to_azimuth`), the turn of the
 //! Second Axis of a biaxial stone, the sentence "Orient the rough so the crystal axis (c-axis)
-//! runs ..." (shared with the phone's Cutting Mode, `orientation_sentence`), and whether the
+//! runs ..." (shared with the phone's Cutting Mode, `orientation_sentence_for_character`), and whether the
 //! stone follows the orientation rule of its material. A Reason for an override goes with it.
 
 use std::fmt::Write as _;
@@ -21,17 +21,17 @@ use pleochroma::optics::{
     materials::{GemMaterial, OpticalCharacter},
 };
 
-use super::sheet::format_sheet_index;
+use super::sheet::format_sheet_index_on_gear;
 use crate::{
     crystal_axis::{
         CrystalAxis, CrystalOrientation, OrientationRule, default_rule,
-        orientation_sentence_with_index, stone_orientation,
+        orientation_sentence_for_character, stone_orientation,
     },
     design::Design,
 };
 
 /// Tilts within this many degrees of 0 have no azimuth to speak of (the axis runs straight
-/// through the table), as in `orientation_sentence`.
+/// through the table), as in `orientation_sentence_for_character`.
 const NO_AZIMUTH_DEG: f64 = 0.5;
 
 /// How the stone stands against the rule of its material.
@@ -76,7 +76,12 @@ impl SheetRuleCheck {
         let verdict = if self.followed {
             "followed".to_owned()
         } else {
-            format!("{:.0}\u{b0} off", self.deviation_deg)
+            // Rounded up, as the Rough Planner's rule column does: 15.4 off a tolerance of 15
+            // must not print as "15 off", which would read as exactly on the rule.
+            format!(
+                "{:.0}\u{b0} off",
+                (self.deviation_deg - 1e-6).ceil().max(0.0)
+            )
         };
         format!(
             "{} ({}, within {:.0}\u{b0}): {verdict}",
@@ -161,7 +166,8 @@ impl SheetOrientation {
 
     /// The axis as a sentence: `Orient the rough so the crystal axis (c-axis) leans 40 deg from
     /// the table normal, toward azimuth 120 deg (index 32).` The azimuth of a leaning or flat axis
-    /// carries its index; a biaxial stone with a Second Axis adds its turn.
+    /// carries its index; a biaxial stone names its axis as the gamma direction and, with a
+    /// Second Axis, adds its turn.
     #[must_use]
     pub fn sentence(&self) -> String {
         // The very words of the phone's Cutting Mode, plus the index of the azimuth.
@@ -169,8 +175,17 @@ impl SheetOrientation {
             second_turn_deg: self.second_turn_deg(),
             ..self.orientation
         };
-        let index = self.azimuth_index.map(format_sheet_index);
-        orientation_sentence_with_index(&shown, index.as_deref())
+        let index = self
+            .azimuth_index
+            .map(|index| format_sheet_index_on_gear(index, self.gear_teeth));
+        // The sentence names the axis by whether the stone is biaxial alone; the sign of the
+        // character does not change a word of it.
+        let character = if self.biaxial {
+            OpticalCharacter::BiaxialPositive
+        } else {
+            OpticalCharacter::UniaxialPositive
+        };
+        orientation_sentence_for_character(&shown, index.as_deref(), character)
     }
 
     /// The lines the sheet prints, in order: the axis figures, the Second Axis, the sentence, the
@@ -187,7 +202,7 @@ impl SheetOrientation {
                 figures,
                 ", azimuth {:.1}\u{b0} (index {} of {})",
                 axis.azimuth_deg(),
-                format_sheet_index(index),
+                format_sheet_index_on_gear(index, self.gear_teeth),
                 self.gear_teeth
             );
         }
@@ -247,7 +262,7 @@ impl Design {
     /// material, a material the sheet cannot resolve, and a stone whose Crystal Axis is not set
     /// (neither by the design's `[render_effects]` nor by a custom material's stored default).
     ///
-    /// `custom` is the caller's resolved catalogue, as for [`Self::cutting_sheet_with`]. The rule
+    /// `custom` is the caller's resolved catalogue, as for [`Self::try_cutting_sheet_with`]. The rule
     /// check is the rule the Rough Planner's hand-off stored on the design
     /// ([`Design::crystal_axis_plan`], with its Reason), else the material's own default rule.
     #[must_use]
@@ -343,13 +358,7 @@ mod tests {
         let mut design = plain_design();
         design.material = MaterialSelection {
             name: Some(name.to_owned()),
-            specific_gravity_override: None,
-            refractive_index_override: None,
-            body_color_override: None,
-            body_color_bands_override: None,
-            absorption_path_scale_override: None,
-            color_pattern_override: None,
-            color_variant_override: None,
+            ..MaterialSelection::none()
         };
         design.render_effects = effects;
         design
@@ -428,7 +437,14 @@ mod tests {
         assert!(
             block
                 .sentence()
-                .ends_with("(index 00). The second axis is turned 37\u{b0} about it.")
+                .ends_with("(index 96). The second axis is turned 37\u{b0} about it."),
+            "index 0 is written as the tooth count, as on the rows of the sheet"
+        );
+        assert!(
+            block
+                .sentence()
+                .contains("crystal axis (the gamma direction, largest refractive index)"),
+            "a biaxial stone has no c-axis to name"
         );
         // The rule is the color-named one, so a rule line is printed.
         assert!(
@@ -492,12 +508,16 @@ mod tests {
     fn the_sheet_text_gains_the_block_only_when_the_axis_is_set() {
         let plain = design_with("Sapphire", StoneRenderEffects::default());
         let solved = plain.solve().expect("the standard round brilliant solves");
-        let without = plain.cutting_sheet(&solved);
+        let without = plain
+            .try_cutting_sheet(&solved)
+            .expect("the solve has one entry per tier");
         assert!(without.orientation.is_none());
         assert!(!without.to_text().contains("Crystal axis"));
 
         let set = design_with("Sapphire", axis_on(0.0, 0.0, None));
-        let with = set.cutting_sheet(&solved);
+        let with = set
+            .try_cutting_sheet(&solved)
+            .expect("the solve has one entry per tier");
         let block = with.orientation.as_ref().expect("an axis is set");
         assert_eq!(
             with.header.len(),

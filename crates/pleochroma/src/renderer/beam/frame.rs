@@ -22,10 +22,10 @@ use super::{
     interact::{InteractKit, internal_hit},
     leaf::{
         ReflectionKit, node_count, peak_weight, reflection_interpolates, reflection_leaf,
-        split_retraced,
+        split_retraced_pieces,
     },
     lighting::LightingScene,
-    primary::{TileRect, image_polygon, primary_beams_counted, split_beam},
+    primary::{TileRect, image_polygon, primary_beams_counted, split_beam, vertex_state_area},
     propagate::{partition, project_to},
     raster::shade_tile,
     residual::KeptIndex,
@@ -51,7 +51,7 @@ use crate::{
     },
     renderer::{
         frame_scene::FrameScene,
-        path_cache::eligibility::{StoneTraits, check_eligibility},
+        path_cache::eligibility::{PathCacheOff, StoneTraits, check_eligibility},
     },
 };
 
@@ -94,9 +94,6 @@ struct Work {
     retries: u32,
 }
 
-/// What one reflection tile produces, `None` when the render was cancelled.
-type ReflectionTile = Option<(TileBuffer, BeamStats)>;
-
 /// What one tile of the full tree produces.
 type BeamTile = (TileBuffer, BeamStats, KeptIndex);
 
@@ -130,15 +127,19 @@ impl<'s, 'a> BeamFrame<'s, 'a> {
     ///
     /// # Errors
     ///
-    /// [`BeamOff::NotEligible`] when the stone fails a path-cache eligibility rule (the scene
-    /// carries no tools, fluorescence, surface roughness or depth of field, so the material and
-    /// the facet finishes decide), [`BeamOff::EdgeRounding`] for a material that rounds its edges,
+    /// [`BeamOff::Unavailable`] when `settings` fail `BeamSettings::validate`,
+    /// [`BeamOff::NotEligible`] when the material has color zones
+    /// (`PathCacheOff::ZonedColor`) or the stone fails a path-cache eligibility rule (the frame is
+    /// checked as if it had no tools, fluorescence, surface roughness or depth of field, so only
+    /// the material and the facet finishes decide; it cannot see those extras, and a caller that
+    /// has them checks them itself), [`BeamOff::EdgeRounding`] for a material that rounds its edges,
     /// [`BeamOff::OutOfScopeLighting`] for a UV lamp, [`BeamOff::StoneShadow`] when the
     /// environment carries a stone shadow on the paper (beam tracing has no per-landing
     /// lookup), [`BeamOff::TrayReflection`] when it carries a glossy tray (a floor bounce
     /// continues the path, which beams do not follow), and the errors of `BeamStone::new`
     /// ([`BeamOff::DegenerateStone`]).
     pub fn new(scene: &'s FrameScene<'a>, settings: &BeamSettings) -> Result<Self, BeamOff> {
+        Self::checked_settings(settings)?;
         let stone = Self::accepted_stone(scene)?;
         Ok(Self::assemble(
             scene,
@@ -162,8 +163,15 @@ impl<'s, 'a> BeamFrame<'s, 'a> {
         settings: &BeamSettings,
         prepared: PreparedMaterial<'a>,
     ) -> Result<Self, BeamOff> {
+        Self::checked_settings(settings)?;
         let stone = Self::accepted_stone(scene)?;
         Ok(Self::assemble(scene, settings, stone, prepared))
+    }
+
+    /// `Ok` when `settings` lie in the one range the engines accept: a zero or NaN tolerance would
+    /// send the root finders into endless loops.
+    fn checked_settings(settings: &BeamSettings) -> Result<(), BeamOff> {
+        settings.validate().map_err(|_| BeamOff::Unavailable)
     }
 
     /// Whether [`BeamFrame::new`] accepts `scene`, without building the frame (no material
@@ -190,6 +198,10 @@ impl<'s, 'a> BeamFrame<'s, 'a> {
         }
         if scene.environment.tray_mirror().is_some() {
             return Err(BeamOff::TrayReflection);
+        }
+        // No beam stage treats a zone boundary: a zoned stone has one absorption tensor per zone.
+        if scene.material.zoning.is_some() {
+            return Err(BeamOff::NotEligible(PathCacheOff::ZonedColor));
         }
         check_eligibility(&StoneTraits {
             material: scene.material,
@@ -311,52 +323,12 @@ impl<'s, 'a> BeamFrame<'s, 'a> {
         cancel: &AtomicBool,
     ) -> Option<(Vec<Vec3>, BeamStats)> {
         let size = (self.scene.width, self.scene.height);
-        let (columns, rows) = TileRect::grid(size, tile_size);
-        let tile_count = columns as usize * rows as usize;
-        let threads = threads.clamp(1, tile_count.max(1));
-        let mut tiles: Vec<Option<(TileBuffer, BeamStats)>> = Vec::new();
-        tiles.resize_with(tile_count, || None);
-        if threads == 1 {
-            for (index, slot) in tiles.iter_mut().enumerate() {
-                *slot = self.render_tile(index, tile_size, cancel);
-            }
-        } else {
-            let next = AtomicUsize::new(0);
-            let done: Vec<Vec<(usize, ReflectionTile)>> = std::thread::scope(|scope| {
-                let workers: Vec<_> = (0..threads)
-                    .map(|_| {
-                        scope.spawn(|| {
-                            let mut mine = Vec::new();
-                            loop {
-                                let index = next.fetch_add(1, Ordering::Relaxed);
-                                if index >= tile_count || cancel.load(Ordering::Relaxed) {
-                                    break;
-                                }
-                                mine.push((index, self.render_tile(index, tile_size, cancel)));
-                            }
-                            mine
-                        })
-                    })
-                    .collect();
-                workers
-                    .into_iter()
-                    .map(|worker| match worker.join() {
-                        Ok(mine) => mine,
-                        Err(payload) => std::panic::resume_unwind(payload),
-                    })
-                    .collect()
-            });
-            for (index, result) in done.into_iter().flatten() {
-                tiles[index] = result;
-            }
-        }
-        if cancel.load(Ordering::Relaxed) {
-            return None;
-        }
+        let tiles = self.run_tiles(tile_size, threads, cancel, |index| {
+            self.render_tile(index, tile_size, cancel)
+        })?;
         let mut image = vec![Vec3::ZERO; size.0 as usize * size.1 as usize];
         let mut stats = BeamStats::default();
-        for tile in tiles {
-            let (buffer, tile_stats) = tile?;
+        for (buffer, tile_stats) in tiles {
             stats.merge(&tile_stats);
             self.write_tile(&buffer, size.0, &mut image);
         }
@@ -444,7 +416,10 @@ impl<'s, 'a> BeamFrame<'s, 'a> {
         // Leaf attempts count against the tile allowance; reflection leaves are never dropped.
         stats.record_attempt();
         let Some(leaf) = reflection_leaf(beam, &self.stone, &self.kit, &self.settings) else {
-            stats.record_drop(DropReason::Sliver, 0.0);
+            stats.record_drop(
+                DropReason::Sliver,
+                vertex_state_area(beam) * peak_weight(beam),
+            );
             return Some(());
         };
         let splittable = depth < self.settings.max_split_depth
@@ -452,9 +427,11 @@ impl<'s, 'a> BeamFrame<'s, 'a> {
             && !reflection_interpolates(beam, &self.stone, &self.kit, &self.settings, &leaf);
         if splittable {
             let size = (self.scene.width, self.scene.height);
-            if let Some((first, second)) = split_beam(beam, &self.stone, self.scene.camera, size) {
-                self.collect_leaves(&first, depth + 1, leaves, stats, cancel)?;
-                return self.collect_leaves(&second, depth + 1, leaves, stats, cancel);
+            if let Some(pieces) = split_beam(beam, &self.stone, self.scene.camera, size) {
+                for piece in &pieces {
+                    self.collect_leaves(piece, depth + 1, leaves, stats, cancel)?;
+                }
+                return Some(());
             }
         }
         leaves.push(leaf);
@@ -701,9 +678,10 @@ impl BeamFrame<'_, '_> {
         let size = (self.scene.width, self.scene.height);
         let spectrum = SpectralInterval::all(self.n_lambda);
         let started = Instant::now();
-        // One seam store for the whole tile, so beams that share a seam or a tile edge snap the
-        // same endpoint (guide §7.4 steps 6-7). The TIR pair tag carries the branch prefix, so two
-        // branches never share a crossing.
+        // One snap store for the whole tile, so beams of the tile that share an edge crossing snap
+        // the same endpoint (guide §7.4 steps 6-7); the neighbours across a tile edge each have
+        // their own store and agree to the bisection stop, not bit for bit. The pair tag carries
+        // the branch prefix, so two branches never share a crossing.
         let mut seams = SeamStore::default();
         let primaries =
             primary_beams_counted(&self.stone, self.scene.camera, size, rect, spectrum, stats);
@@ -784,6 +762,7 @@ impl BeamFrame<'_, '_> {
                     pending.push(first);
                 }
                 (Err(_), None) => {
+                    // A single node never fails a check, so this arm only guards the match.
                     stats.adopt_attempts(&local);
                     stats.record_drop(DropReason::BracketFailure, 0.0);
                 }
@@ -835,11 +814,11 @@ impl BeamFrame<'_, '_> {
                     return Some(Err(cause));
                 }
             }
-            let before = stats.clone();
+            let before = stats.drops[DropReason::Diverged.slot()];
             let first_new = leaves.len();
             match self.expand_beam(&work.beam, kit, seams, leaves, stats) {
                 Some(children) => {
-                    if multi && let Err(cause) = check_diverged(&before, stats) {
+                    if multi && let Err(cause) = check_diverged(before, stats) {
                         return Some(Err(cause));
                     }
                     let fresh = leaves.split_off(first_new);
@@ -966,8 +945,9 @@ impl BeamFrame<'_, '_> {
         Some(reflected)
     }
 
-    /// After a failed expansion: bisects the beam and queues both halves (at most
-    /// [`MAX_REPARTITIONS`] times down a branch), or drops its region.
+    /// After a failed expansion: bisects the beam and queues every piece (two, or more when a
+    /// side of the cut needs several polygons; at most [`MAX_REPARTITIONS`] times down a branch),
+    /// or drops its region. The first piece is popped first.
     fn retry_or_drop(
         work: &Work,
         kit: &InteractKit<'_, '_>,
@@ -975,23 +955,78 @@ impl BeamFrame<'_, '_> {
         stack: &mut Vec<Work>,
     ) {
         if work.retries < MAX_REPARTITIONS
-            && let Some((first, second)) = split_retraced(&work.beam, kit)
+            && let Some(pieces) = split_retraced_pieces(&work.beam, kit)
         {
             stats.repartitions += 1;
-            stats.record_beam(first.bounces);
-            stats.record_beam(second.bounces);
             let retries = work.retries + 1;
-            stack.push(Work {
-                beam: second,
-                retries,
-            });
-            stack.push(Work {
-                beam: first,
-                retries,
-            });
+            for piece in pieces.into_iter().rev() {
+                stats.record_beam(piece.bounces);
+                stack.push(Work {
+                    beam: piece,
+                    retries,
+                });
+            }
             return;
         }
         let area = image_polygon(&work.beam).map_or(0.0, |image| image.area());
         stats.record_drop(DropReason::DepthCap, area * peak_weight(&work.beam));
+    }
+}
+
+#[cfg(test)]
+#[cfg(beam_tests)]
+mod tests {
+    use super::*;
+
+    /// A zero or NaN chord tolerance would send the root finders into endless loops: the frame
+    /// refuses such settings before it builds anything.
+    #[test]
+    fn settings_with_a_degenerate_chord_tolerance_are_refused() {
+        for chord_tolerance_px in [0.0, f64::NAN, -1.0, f64::INFINITY] {
+            let settings = BeamSettings {
+                chord_tolerance_px,
+                ..BeamSettings::default()
+            };
+            assert_eq!(
+                BeamFrame::checked_settings(&settings),
+                Err(BeamOff::Unavailable),
+                "chord tolerance {chord_tolerance_px}"
+            );
+        }
+        assert_eq!(
+            BeamFrame::checked_settings(&BeamSettings::default()),
+            Ok(())
+        );
+    }
+
+    /// No beam stage treats a zone boundary: a zoned material is refused by both constructors and
+    /// by `accepts`, the same stone without zones is accepted.
+    #[test]
+    fn a_zoned_material_is_refused() {
+        use crate::{
+            optics::materials::ametrine_zoning,
+            renderer::beam::tests_support::{BeamRig, glass},
+        };
+
+        let plain = BeamRig::cube(glass());
+        assert_eq!(BeamFrame::accepts(&plain.scene(16, 4)), Ok(()));
+
+        let zoned = BeamRig::cube(glass().with_zoning(ametrine_zoning()));
+        let scene = zoned.scene(16, 4);
+        let off = BeamOff::NotEligible(PathCacheOff::ZonedColor);
+        assert_eq!(BeamFrame::accepts(&scene), Err(off));
+        assert_eq!(
+            BeamFrame::new(&scene, &BeamSettings::default()).err(),
+            Some(off)
+        );
+        assert_eq!(
+            BeamFrame::with_prepared(
+                &scene,
+                &BeamSettings::default(),
+                PreparedMaterial::new(scene.material)
+            )
+            .err(),
+            Some(off)
+        );
     }
 }

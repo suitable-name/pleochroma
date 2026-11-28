@@ -5,7 +5,7 @@
 
 use glam::DVec3;
 
-use super::{BLANK_HALF_EXTENT, EPS_FEAS, MIN_TRIPLE_DET, VERTEX_DEDUP};
+use super::{BLANK_HALF_EXTENT, EPS_FACE, EPS_FEAS, MIN_TRIPLE_DET, VERTEX_DEDUP};
 use crate::geometry::cuts::normals_coincide;
 
 #[cfg(test)]
@@ -78,6 +78,34 @@ pub(super) fn dedup_planes(planes: &[(DVec3, f64)]) -> Vec<(DVec3, f64)> {
         }
     }
     out
+}
+
+/// Merges planes of normalised offsets whose normals coincide and whose offsets
+/// differ by less than [`EPS_FACE`], keeping the smaller offset (the binding
+/// one) at the position of the first. `origin[i]` is the caller's index of
+/// `planes[i]`; the merged plane takes the index of the plane it was kept from.
+///
+/// A face collects every vertex within [`EPS_FACE`] of its plane, so two such planes
+/// would own the same ring.
+pub(super) fn merge_near_parallel(planes: &mut Vec<(DVec3, f64)>, origin: &mut Vec<usize>) {
+    let mut kept: Vec<(DVec3, f64)> = Vec::with_capacity(planes.len());
+    let mut kept_origin: Vec<usize> = Vec::with_capacity(planes.len());
+    for (&(n, m), &o) in planes.iter().zip(origin.iter()) {
+        let twin = kept
+            .iter()
+            .position(|&(n2, m2)| normals_coincide(n, n2) && (m - m2).abs() < EPS_FACE);
+        if let Some(j) = twin {
+            if m < kept[j].1 {
+                kept[j] = (n, m);
+                kept_origin[j] = o;
+            }
+        } else {
+            kept.push((n, m));
+            kept_origin.push(o);
+        }
+    }
+    *planes = kept;
+    *origin = kept_origin;
 }
 
 /// Drains one full (or final partial) [`crate::simd::TripleBatch`] solve into

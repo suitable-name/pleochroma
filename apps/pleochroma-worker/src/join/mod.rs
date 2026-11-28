@@ -493,7 +493,7 @@ mod tests {
         let status = handle.status();
         assert!(handle.is_finished());
         assert_eq!(status.phase, JoinPhase::Stopped);
-        assert!(!status.error.is_empty());
+        assert_ne!(status.error, "");
     }
 
     #[test]

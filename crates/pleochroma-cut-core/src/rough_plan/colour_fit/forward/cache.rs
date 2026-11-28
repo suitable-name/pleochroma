@@ -1,18 +1,29 @@
 //! The disk cache of forward records: the key, and a versioned binary format.
 //!
 //! The key is an FNV-1a hash over everything the records depend on (mesh, alignment, rig,
-//! lighting, surface classes, zone geometry, inclusions, views and masks, camera and backlight
-//! spectra, sample counts, bins, record budget, roughness through the surface map, seed).
-//! Re-fits that only change the absorption never change it, so they never trace again.
+//! lighting, surface classes, the zone GEOMETRY (frame, shapes and boundary softness), inclusions,
+//! views and masks, camera and backlight spectra, sample counts, bins, record budget, roughness
+//! through the surface map, seed) and over [`FORMAT_VERSION`] and [`TRACER_REVISION`]. The
+//! absorption of the zones is not part of it: re-fits that only change the absorption never
+//! change the key, so they never trace again.
+//!
+//! The file name holds the key, and the key holds the versions, so a file written by another
+//! version of the format or the tracer is never opened: it is orphaned, not overwritten, and the
+//! library never deletes anything (the caller sweeps its cache directory by age).
 //!
 //! File layout (all little endian): the magic `ZFWD`, the format version (`u32`), the key
-//! (`u64`), the payload, and an FNV-1a checksum (`u64`) of everything before it. A file with the
-//! wrong magic, version, key or checksum, or with inconsistent lengths, is ignored (the caller
-//! traces afresh and overwrites it).
+//! (`u64`), the payload, and an FNV-1a checksum (`u64`) of everything before it. A file of the
+//! right name with the wrong magic, version, key or checksum, or with inconsistent lengths, is
+//! ignored (the caller traces afresh and overwrites it). Both directions stream: the records are
+//! written and read in blocks, never as one more copy of the whole file.
 
-use std::path::{Path, PathBuf};
+use std::{
+    io::{self, BufReader, BufWriter, Read, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
-use pleochroma::optics::zoning::ZonedAbsorption;
+use pleochroma::optics::zoning::{MAX_ZONES, ZonedAbsorption};
 
 use super::{
     ForwardInput, StoneIndex,
@@ -31,7 +42,15 @@ use crate::rough_plan::{
 
 /// The version of the binary format and of the key. Bump it when the layout or the set of
 /// keyed inputs changes.
-pub const FORMAT_VERSION: u32 = 3;
+pub const FORMAT_VERSION: u32 = 4;
+
+/// The revision of everything that decides what a trace stores for the same inputs.
+///
+/// That is the tracer
+/// itself, the Fresnel and microfacet code, the zone kernels of `pleochroma`, the BVH, the light
+/// model. Bump it with any change to those that can change a record; the key then changes and
+/// old files are no longer found.
+pub const TRACER_REVISION: u32 = 1;
 
 const MAGIC: [u8; 4] = *b"ZFWD";
 
@@ -206,12 +225,20 @@ fn hash_index(h: &mut Fnv, index: &StoneIndex) {
     }
 }
 
+/// The geometry of the zones: what the tracer reads (the `ZoneKernel` takes the frame, the
+/// shapes and the boundary softness), and nothing of the absorption they carry or the axis flag.
 fn hash_zones(h: &mut Fnv, zones: Option<&ZonedAbsorption>) {
     match zones {
         None => h.u64(0),
         Some(z) => {
             h.u64(1);
-            h.str(&format!("{z:?}"));
+            h.str(&format!("{:?}", z.frame));
+            h.f32(z.boundary_softness_mm);
+            let used = z.zones.len().min(MAX_ZONES);
+            h.usize(used);
+            for zone in &z.zones[..used] {
+                h.str(&format!("{:?}", zone.shape));
+            }
         }
     }
 }
@@ -240,6 +267,7 @@ fn hash_alignment(h: &mut Fnv, alignment: &Rigid) {
 pub fn cache_key(input: &ForwardInput<'_>) -> u64 {
     let mut h = Fnv::new();
     h.u64(u64::from(FORMAT_VERSION));
+    h.u64(u64::from(TRACER_REVISION));
     hash_mesh(&mut h, input.mesh);
     hash_alignment(&mut h, &input.alignment);
     hash_rig(&mut h, &input.rig.rig);
@@ -312,96 +340,154 @@ pub fn cache_path(dir: &Path, key: u64) -> PathBuf {
 // Encoding
 // ---------------------------------------------------------------------------------------------
 
-fn put_u32(out: &mut Vec<u8>, v: u32) {
-    out.extend_from_slice(&v.to_le_bytes());
+/// A writer that hashes everything written through it.
+struct HashWriter<W> {
+    inner: W,
+    hash: Fnv,
 }
 
-/// A count or index as the format's `u32`; records hold far fewer than `u32::MAX` items.
-fn put_len(out: &mut Vec<u8>, n: usize) {
-    put_u32(
-        out,
-        u32::try_from(n).expect("a record count or index fits the u32 cache format"),
-    );
+impl<W: Write> HashWriter<W> {
+    fn put(&mut self, data: &[u8]) -> io::Result<()> {
+        self.hash.bytes(data);
+        self.inner.write_all(data)
+    }
+
+    fn put_u32(&mut self, v: u32) -> io::Result<()> {
+        self.put(&v.to_le_bytes())
+    }
+
+    /// A count or index as the format's `u32`.
+    fn put_len(&mut self, n: usize) -> io::Result<()> {
+        let value = u32::try_from(n).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a record count or index does not fit the u32 cache format",
+            )
+        })?;
+        self.put_u32(value)
+    }
+
+    fn put_u64(&mut self, v: u64) -> io::Result<()> {
+        self.put(&v.to_le_bytes())
+    }
+
+    fn put_f64(&mut self, v: f64) -> io::Result<()> {
+        self.put(&v.to_bits().to_le_bytes())
+    }
+
+    fn put_f32(&mut self, v: f32) -> io::Result<()> {
+        self.put(&v.to_bits().to_le_bytes())
+    }
+
+    /// Floats in blocks, so the bytes of a long list are never held at once.
+    fn put_f32s(&mut self, values: &[f32]) -> io::Result<()> {
+        let mut block = [0_u8; 4096];
+        for part in values.chunks(block.len() / 4) {
+            for (slot, &v) in block.as_chunks_mut::<4>().0.iter_mut().zip(part) {
+                slot.copy_from_slice(&v.to_bits().to_le_bytes());
+            }
+            self.put(&block[..part.len() * 4])?;
+        }
+        Ok(())
+    }
+
+    fn put_u32s(&mut self, values: &[u32]) -> io::Result<()> {
+        let mut block = [0_u8; 4096];
+        for part in values.chunks(block.len() / 4) {
+            for (slot, &v) in block.as_chunks_mut::<4>().0.iter_mut().zip(part) {
+                slot.copy_from_slice(&v.to_le_bytes());
+            }
+            self.put(&block[..part.len() * 4])?;
+        }
+        Ok(())
+    }
+
+    fn put_u16s(&mut self, values: &[u16]) -> io::Result<()> {
+        let mut block = [0_u8; 4096];
+        for part in values.chunks(block.len() / 2) {
+            for (slot, &v) in block.as_chunks_mut::<2>().0.iter_mut().zip(part) {
+                slot.copy_from_slice(&v.to_le_bytes());
+            }
+            self.put(&block[..part.len() * 2])?;
+        }
+        Ok(())
+    }
 }
 
-fn put_u64(out: &mut Vec<u8>, v: u64) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-
-fn put_f64(out: &mut Vec<u8>, v: f64) {
-    out.extend_from_slice(&v.to_bits().to_le_bytes());
-}
-
-fn put_f32(out: &mut Vec<u8>, v: f32) {
-    out.extend_from_slice(&v.to_bits().to_le_bytes());
+/// Writes `records` for `key` to `writer`: the body, then the checksum of the body.
+///
+/// # Errors
+///
+/// The writer's errors, and [`io::ErrorKind::InvalidInput`] for a count that does not fit the
+/// format's `u32`.
+pub fn write_records<W: Write>(
+    writer: &mut W,
+    records: &ForwardRecords,
+    key: u64,
+) -> io::Result<()> {
+    let mut out = HashWriter {
+        inner: writer,
+        hash: Fnv::new(),
+    };
+    out.put(&MAGIC)?;
+    out.put_u32(FORMAT_VERSION)?;
+    out.put_u64(key)?;
+    let spectral = &records.spectral;
+    out.put_f64(spectral.lambda_min_nm)?;
+    out.put_f64(spectral.lambda_max_nm)?;
+    out.put_len(spectral.bins)?;
+    out.put_len(spectral.traced_bins)?;
+    out.put_len(spectral.eval_points.len())?;
+    for point in &spectral.eval_points {
+        out.put_len(point.bin)?;
+        out.put_f64(point.lambda_nm)?;
+        for w in point.weight {
+            out.put_f64(w)?;
+        }
+    }
+    out.put_len(records.n_zones)?;
+    out.put_u64(records.stats.samples)?;
+    out.put_f32(records.stats.max_cluster_range_mm)?;
+    out.put_len(records.views.len())?;
+    for view in &records.views {
+        out.put_len(view.view)?;
+        out.put_u64(view.grid.width as u64)?;
+        out.put_u64(view.grid.height as u64)?;
+        out.put_f64(view.grid.origin[0])?;
+        out.put_f64(view.grid.origin[1])?;
+        out.put_f64(view.grid.scale)?;
+        out.put(&view.status)?;
+        out.put_u16s(&view.samples)?;
+        out.put_f32s(&view.mc_mean)?;
+        out.put_f32s(&view.mc_variance)?;
+        out.put_f32s(&view.mc_mean_clear)?;
+        out.put_f32s(&view.mc_variance_clear)?;
+        for loss in &view.loss {
+            out.put_f32(loss.depth)?;
+            out.put_f32(loss.invalid)?;
+            out.put_f32(loss.inclusion)?;
+            out.put_f32(loss.flagged)?;
+        }
+        out.put_u32s(&view.offsets)?;
+        out.put_u64(view.record_count() as u64)?;
+        out.put_f32s(&view.records)?;
+        out.put_u64(view.chroma.len() as u64)?;
+        out.put(&view.chroma)?;
+    }
+    let sum = out.hash.finish();
+    out.inner.write_all(&sum.to_le_bytes())
 }
 
 /// Serialises `records` for `key`.
+///
+/// # Panics
+///
+/// When a record count or index does not fit the format's `u32` (records hold far fewer items).
 #[must_use]
 pub fn encode(records: &ForwardRecords, key: u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(records.memory_bytes() + 1024);
-    out.extend_from_slice(&MAGIC);
-    put_u32(&mut out, FORMAT_VERSION);
-    put_u64(&mut out, key);
-    let spectral = &records.spectral;
-    put_f64(&mut out, spectral.lambda_min_nm);
-    put_f64(&mut out, spectral.lambda_max_nm);
-    put_len(&mut out, spectral.bins);
-    put_len(&mut out, spectral.traced_bins);
-    put_len(&mut out, spectral.eval_points.len());
-    for point in &spectral.eval_points {
-        put_len(&mut out, point.bin);
-        put_f64(&mut out, point.lambda_nm);
-        for w in point.weight {
-            put_f64(&mut out, w);
-        }
-    }
-    put_len(&mut out, records.n_zones);
-    put_u64(&mut out, records.stats.samples);
-    put_f32(&mut out, records.stats.max_cluster_range_mm);
-    put_len(&mut out, records.views.len());
-    for view in &records.views {
-        put_len(&mut out, view.view);
-        put_u64(&mut out, view.grid.width as u64);
-        put_u64(&mut out, view.grid.height as u64);
-        put_f64(&mut out, view.grid.origin[0]);
-        put_f64(&mut out, view.grid.origin[1]);
-        put_f64(&mut out, view.grid.scale);
-        out.extend_from_slice(&view.status);
-        for &s in &view.samples {
-            out.extend_from_slice(&s.to_le_bytes());
-        }
-        for &v in &view.mc_mean {
-            put_f32(&mut out, v);
-        }
-        for &v in &view.mc_variance {
-            put_f32(&mut out, v);
-        }
-        for &v in &view.mc_mean_clear {
-            put_f32(&mut out, v);
-        }
-        for &v in &view.mc_variance_clear {
-            put_f32(&mut out, v);
-        }
-        for loss in &view.loss {
-            put_f32(&mut out, loss.depth);
-            put_f32(&mut out, loss.invalid);
-            put_f32(&mut out, loss.inclusion);
-            put_f32(&mut out, loss.flagged);
-        }
-        for &o in &view.offsets {
-            put_u32(&mut out, o);
-        }
-        put_u64(&mut out, view.record_count() as u64);
-        for &value in &view.records {
-            put_f32(&mut out, value);
-        }
-        put_u64(&mut out, view.chroma.len() as u64);
-        out.extend_from_slice(&view.chroma);
-    }
-    let mut sum = Fnv::new();
-    sum.bytes(&out);
-    put_u64(&mut out, sum.finish());
+    write_records(&mut out, records, key)
+        .expect("a record count or index fits the u32 cache format");
     out
 }
 
@@ -409,33 +495,50 @@ pub fn encode(records: &ForwardRecords, key: u64) -> Vec<u8> {
 // Decoding
 // ---------------------------------------------------------------------------------------------
 
-struct Reader<'a> {
-    data: &'a [u8],
-    pos: usize,
+/// A reader of the body of a cache file that hashes what it reads and never reads more than the
+/// body holds, so a damaged length cannot ask for more memory than the file has bytes.
+struct Reader<R> {
+    inner: R,
+    hash: Fnv,
+    /// Bytes of the body not yet read.
+    left: u64,
 }
 
-impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        let end = self.pos.checked_add(n)?;
-        let slice = self.data.get(self.pos..end)?;
-        self.pos = end;
-        Some(slice)
+impl<R: Read> Reader<R> {
+    /// Takes `n` bytes out of the body's budget.
+    fn claim(&mut self, n: usize) -> Option<()> {
+        let n = u64::try_from(n).ok()?;
+        self.left = self.left.checked_sub(n)?;
+        Some(())
+    }
+
+    /// Fills `buf` from the file and hashes it; the budget was claimed by the caller.
+    fn fill(&mut self, buf: &mut [u8]) -> Option<()> {
+        self.inner.read_exact(buf).ok()?;
+        self.hash.bytes(buf);
+        Some(())
+    }
+
+    fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
+        self.claim(N)?;
+        let mut bytes = [0_u8; N];
+        self.fill(&mut bytes)?;
+        Some(bytes)
     }
 
     fn u8s(&mut self, n: usize) -> Option<Vec<u8>> {
-        self.take(n).map(<[u8]>::to_vec)
+        self.claim(n)?;
+        let mut out = vec![0_u8; n];
+        self.fill(&mut out)?;
+        Some(out)
     }
 
     fn u32(&mut self) -> Option<u32> {
-        let b = self.take(4)?;
-        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        self.array().map(u32::from_le_bytes)
     }
 
     fn u64(&mut self) -> Option<u64> {
-        let b = self.take(8)?;
-        Some(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
+        self.array().map(u64::from_le_bytes)
     }
 
     fn f64(&mut self) -> Option<f64> {
@@ -450,32 +553,41 @@ impl<'a> Reader<'a> {
         usize::try_from(self.u64()?).ok()
     }
 
+    /// `n` values of `WIDTH` bytes each, read in blocks and converted by `convert`.
+    fn values<T, const WIDTH: usize>(
+        &mut self,
+        n: usize,
+        convert: impl Fn([u8; WIDTH]) -> T,
+    ) -> Option<Vec<T>> {
+        self.claim(n.checked_mul(WIDTH)?)?;
+        let mut out = Vec::with_capacity(n);
+        let mut block = [0_u8; 4096];
+        let mut remaining = n;
+        while remaining > 0 {
+            let take = remaining.min(block.len() / WIDTH);
+            self.fill(&mut block[..take * WIDTH])?;
+            out.extend(
+                block[..take * WIDTH]
+                    .as_chunks::<WIDTH>()
+                    .0
+                    .iter()
+                    .map(|c| convert(*c)),
+            );
+            remaining -= take;
+        }
+        Some(out)
+    }
+
     fn u16s(&mut self, n: usize) -> Option<Vec<u16>> {
-        let bytes = self.take(n.checked_mul(2)?)?;
-        Some(
-            bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect(),
-        )
+        self.values(n, u16::from_le_bytes)
     }
 
     fn u32s(&mut self, n: usize) -> Option<Vec<u32>> {
-        let bytes = self.take(n.checked_mul(4)?)?;
-        Some(
-            bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect(),
-        )
+        self.values(n, u32::from_le_bytes)
     }
 
     fn f32s(&mut self, n: usize) -> Option<Vec<f32>> {
-        Some(self.u32s(n)?.into_iter().map(f32::from_bits).collect())
+        self.values(n, |bytes| f32::from_bits(u32::from_le_bytes(bytes)))
     }
 
     /// One view's records (the body of the per-view loop of [`decode`]); `None` when truncated
@@ -546,19 +658,16 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Parses a cache file; `None` for anything that is not a valid file of this version and `key`.
-#[must_use]
-pub fn decode(bytes: &[u8], key: u64) -> Option<ForwardRecords> {
-    let body_len = bytes.len().checked_sub(8)?;
-    let (body, tail) = bytes.split_at(body_len);
-    let stored = u64::from_le_bytes(tail.try_into().ok()?);
-    let mut sum = Fnv::new();
-    sum.bytes(body);
-    if sum.finish() != stored {
-        return None;
-    }
-    let mut r = Reader { data: body, pos: 0 };
-    if r.take(4)? != MAGIC || r.u32()? != FORMAT_VERSION || r.u64()? != key {
+/// Reads a cache file of `length` bytes from `reader`; `None` for anything that is not a valid
+/// file of this version and `key`.
+fn decode_from<R: Read>(reader: R, length: u64, key: u64) -> Option<ForwardRecords> {
+    let body_len = length.checked_sub(8)?;
+    let mut r = Reader {
+        inner: reader,
+        hash: Fnv::new(),
+        left: body_len,
+    };
+    if r.array::<4>()? != MAGIC || r.u32()? != FORMAT_VERSION || r.u64()? != key {
         return None;
     }
     let lambda_min_nm = r.f64()?;
@@ -594,7 +703,14 @@ pub fn decode(bytes: &[u8], key: u64) -> Option<ForwardRecords> {
     for _ in 0..view_count {
         views.push(r.view_records(traced_bins, n_zones)?);
     }
-    if r.pos != body.len() {
+    // The body must be read to its end, then the checksum of it, then nothing.
+    if r.left != 0 {
+        return None;
+    }
+    let computed = r.hash.finish();
+    let mut tail = [0_u8; 8];
+    r.inner.read_exact(&mut tail).ok()?;
+    if u64::from_le_bytes(tail) != computed || r.inner.read(&mut [0_u8; 1]).ok()? != 0 {
         return None;
     }
     Some(ForwardRecords {
@@ -615,12 +731,23 @@ pub fn decode(bytes: &[u8], key: u64) -> Option<ForwardRecords> {
     })
 }
 
-/// Reads the records for `key` from `dir`; `None` when there is no usable file.
+/// Parses a cache file; `None` for anything that is not a valid file of this version and `key`.
+#[must_use]
+pub fn decode(bytes: &[u8], key: u64) -> Option<ForwardRecords> {
+    decode_from(bytes, u64::try_from(bytes.len()).ok()?, key)
+}
+
+/// Reads the records for `key` from `dir`; `None` when there is no usable file. The file is read
+/// in blocks into the vectors of the records.
 #[must_use]
 pub fn load(dir: &Path, key: u64) -> Option<ForwardRecords> {
-    let bytes = std::fs::read(cache_path(dir, key)).ok()?;
-    decode(&bytes, key)
+    let file = std::fs::File::open(cache_path(dir, key)).ok()?;
+    let length = file.metadata().ok()?.len();
+    decode_from(BufReader::new(file), length, key)
 }
+
+/// A counter that keeps the temporary names of two stores of one key in one process apart.
+static STORE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Writes the records for `key` to `dir` (created if needed), through a temporary file and a
 /// rename so a crash never leaves a half file. Returns whether it worked.
@@ -630,8 +757,18 @@ pub fn store(dir: &Path, key: u64, records: &ForwardRecords) -> bool {
         return false;
     }
     let path = cache_path(dir, key);
-    let temp = path.with_extension(format!("tmp{}", std::process::id()));
-    if std::fs::write(&temp, encode(records, key)).is_err() {
+    let temp = path.with_extension(format!(
+        "tmp{}-{}",
+        std::process::id(),
+        STORE_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = std::fs::File::create(&temp).and_then(|file| {
+        let mut writer = BufWriter::new(file);
+        write_records(&mut writer, records, key)?;
+        writer.flush()
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
         return false;
     }
     if std::fs::rename(&temp, &path).is_err() {

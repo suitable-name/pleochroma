@@ -3,7 +3,7 @@
 ## What You Will Do
 
 This chapter covers the editor's four more advanced tools: verifying a
-solve against the catalogue's own printed proportions (Deep Solve),
+solve against the catalog's own printed proportions (Deep Solve),
 searching for better tier angles (Optimize), converting an imported tier
 back to real meet geometry (Adopt), and committing an Optimize result
 (Apply). It also covers why an imported tier's "mast error" blocks
@@ -29,13 +29,16 @@ tick **Vary Anchored Tiers**; see "Optimize," below.)
 
 The **Adopt** button in the ACTIONS group at the end of a tier's row
 (Chapter 3) appears whenever
-the source file's meet instruction is still recoverable. The app keeps that
+the source file's meet instruction is still recoverable and the tier is not
+the last one of its block that is pinned to a depth (see "One Fixed Depth
+for Every Block" below). The app keeps that
 instruction (internally `imported_meet`) next to the pinned value, so it can
 be offered back one tier at a time. Click it to convert that one tier from
 "pinned depth" back to the file's actual geometric intent (for example,
 "meets P1, P2" instead of an exact number). Its tooltip reads: "File says
 this tier ‹meets ...›. Click Adopt to switch to it so the solver and
-Optimize can move this facet."
+Optimize can move this facet. A message then says how far the meet lands
+from the pinned depth."
 
 Two more buttons adopt several tiers at once, both as a single Undo step:
 
@@ -46,13 +49,54 @@ Two more buttons adopt several tiers at once, both as a single Undo step:
   Shift-click, Chapter 4). Tooltip: "Adopt the imported meet of every
   selected tier, as one Undo step."
 
-**Adopt re-solves immediately.** Unlike every other tier edit in this app,
-clicking any of the three Adopt actions does not leave the panel stale —
-each one runs a full solve right away and keeps the status strip showing
-the design's real, current state. This is deliberate: the value being
-adopted is exactly what the tier already showed after the design's last
-real solve, so re-solving here pays the same whole-schedule cost a normal
-Solve always pays, not a new one.
+**Adopt solves the design again.** Every adopted tier gets its depth from
+its meet instead of from the pinned number, so each of the three Adopt
+actions starts a solve right away, in the background for a design too large
+to solve at once. The status strip shows the result.
+
+### One Fixed Depth for Every Block
+
+The solver needs one tier with an exact depth in each block (crown,
+pavilion and girdle) to hang the other depths on; a block without one does
+not solve (Chapter 5). Adopt trades pinned depths for meets, so it never
+takes the last one:
+
+- A row offers **Adopt** only while another tier of its block is still
+  pinned. The last pinned tier of a block has no Adopt button, and a block
+  with a single tier never has one.
+- **Adopt All** and **Adopt Sel.** leave the first tier of a block pinned
+  where they would otherwise switch every pinned tier of that block. The
+  message after adopting names the tiers that stayed pinned.
+
+To adopt the meet of a tier that stayed pinned, pin another tier of the
+same block first (**Pin**, Chapter 3): its Adopt button comes back.
+
+### The Message After Adopting
+
+When that solve is in, a message says how far each adopted tier's meet
+lands from the depth the tier was pinned to:
+
+- One tier: "P3's meet lands on its pinned depth." or "P3's meet lands
+  0.31 mm deeper than its pinned depth."
+- Several tiers, after "Adopted 12 imported meets.": "All 12 meets land on
+  their pinned depths." or "2 of 12 meets land off their pinned depths: P3
+  0.31 mm deeper, C2 0.050 mm shallower." At most three tiers are named,
+  the largest move first; the rest are counted.
+- Tiers that stayed pinned as the fixed depth of their block: "P1, G1 and
+  C1 stay pinned, because every block needs one fixed depth."
+
+Lengths are in millimetres when the design has a girdle diameter, otherwise
+a percentage of the stone's size. A move within the tolerance of a meet
+(0.005 % of the stone's size, half a micrometre at 10 mm) counts as "on":
+the five decimals of a file's depths round within it. The message is amber
+when a tier moved by more than 0.1 % of the stone's size (0.01 mm at
+10 mm), or when an adopted tier has no exact solve.
+
+A tier that lands off its pinned depth means the file's meet text and the
+file's depth do not describe the same stone, or the solver chose another
+corner than the designer did. Nothing is corrected silently: Undo brings
+the pinned depth back, and Pick Meet lets you choose the corner the tier is
+cut to.
 
 ### Why a Mast May Differ from the File's After Adopting
 
@@ -61,8 +105,12 @@ the file, byte for byte. The moment you adopt it, that number stops being
 authoritative: the tier's constraint becomes a real meet ("meets P1, P2"
 or an unspecified vertex), so the solver derives its mast
 from where that facet's plane actually meets its neighbours,
-the same as any other free tier. Two things follow from that:
+the same as any other free tier. Three things follow from that:
 
+- **Another meet point.** A meet instruction names facets, not a point.
+  Where several corners fit it, the solver takes the shallowest one, which
+  need not be the corner the file's depth was cut to. The message after
+  adopting gives the difference.
 - **Floating-point differences.** A freshly solved meet-vertex value is a
   different numeric pathway than reading the file's own recorded mast
   field verbatim, so the two can differ at the level of rounding even when
@@ -109,10 +157,10 @@ To fix an uncertain tier:
 
 **Deep Solve** is a separate, much slower, external verification pass — it
 answers "does this design's geometry actually reproduce the proportions
-printed in the catalogue?" rather than "does this design close?"
+printed in the catalog?" rather than "does this design close?"
 
 - It compares candidate mast solutions against the design's own printed
-  proportions from the catalogue: **Vol/W³** (volume over width cubed),
+  proportions from the catalog: **Vol/W³** (volume over width cubed),
   **L/W** (length/width), **C/W** (crown/width), **P/W** (pavilion/width),
   and **H/W** (height/width) — the same five figures a Deep Solve run's
   own log prints, e.g. "Vol/W3 0.6013".
@@ -142,12 +190,15 @@ printed in the catalogue?" rather than "does this design close?"
 - **Clicking Cancel abandons only the on-screen wait.** The background
   computation keeps running to completion regardless; you simply stop
   waiting for its result, which is then discarded rather than shown.
+- **The traced picture holds still while it runs.** The status pill of a
+  Path-Traced or Ray-Traced picture reads "Paused while Deep Solve runs" and the
+  render goes on when the run ends.
 
-Deep Solve greys itself out, with the specific reason shown right on the
+Deep Solve grays itself out, with the specific reason shown right on the
 button when you hover it, in these four cases:
 
 1. **No printed proportions to check against** — a brand-new design, or
-   one loaded from a reconstructed schedule with no catalogue proportions:
+   one loaded from a reconstructed schedule with no catalog proportions:
    "Deep Solve needs this design's printed proportions. Enter the figures
    from its published source."
 2. **No usable figure** — the printed proportions are all empty, or one of
@@ -196,7 +247,7 @@ shows you each one next to the design you started with. Nothing changes in
 your design until you click **Apply**.
 
 Everything is on the inspector's own **Optimize** tab, from top to bottom:
-choose what to favour, say what may change, run, and pick a result. A small
+choose what to favor, say what may change, run, and pick a result. A small
 **?** button at the right of the tab row opens this section.
 
 **In the Simple interface** (Chapter 17) the tab shows only what most designs
@@ -208,13 +259,39 @@ Budget, Starts, Seed and Candidates fields and Polish are hidden, not removed: t
 keep their values, the search uses them, and nothing about a run changes. When
 any of them is not at its default, the tab says "Some advanced settings are in
 use. Switch to Advanced to see them." The rest of this section describes the
-Advanced tab.
+Advanced tab. The switch **Keep the Design's Look (Angles Only)**, described
+next, is shown in both interfaces: in Simple it is a row of its own above the
+**Optimize** button.
+
+### Keep the Design's Look
+
+**Keep the Design's Look** makes Optimize fine-tune the angles only. Every
+facet keeps its place and its size within a fifth, the rows keep their order,
+and the table, the crown and the pavilion stay close to the design. The search
+may still turn a tier a little, but it never reshapes the stone. Turn the
+switch off to let Optimize reshape the design.
+
+- **Share** is how much of the stone's surface one tier covers: its facets'
+  area as a fraction of the crown, the pavilion or the girdle zone it belongs
+  to. The crown and the pavilion are measured as seen from the top, the way the
+  stone looks face-up; the girdle uses its true area. A tier's share may change
+  by at most a fifth of itself, with a small allowance for tiers that cover very
+  little.
+- **Row order** is which of two tiers of a zone is the steeper. Two tiers that
+  differ by more than a twentieth of a degree must stay in the same order;
+  tiers that are equal must stay equal.
+
+The switch starts **on** in the Simple interface and **off** in the Advanced
+interface, and it is **on** in the browser and on Android. It keeps its setting
+for the rest of the session. With it on, a candidate that breaks any of these
+limits is thrown away before it can be ranked, and the search does not relax a
+meet to find one.
 
 ### Objective
 
-The **Objective** list picks what the search should favour. Each choice sets
+The **Objective** list picks what the search should favor. Each choice sets
 the same four weights; they only differ in which one counts most. One line
-under the list says what the chosen entry favours.
+under the list says what the chosen entry favors.
 
 | Objective | Windowing | Extinction | Tilt Brilliance | Yield | Tone |
 |---|---|---|---|---|---|
@@ -248,7 +325,7 @@ The face-up **tone** is the color of the light that comes back out of the
 table, looking straight down at the stone. It is worked out from the body
 color in the Stone tab and how far the light travels through it, under the
 **Grading tray**, the light every optimization rates with (whatever rig the
-Live Render shows). The swatch is that light's color as your screen shows it.
+picture shows). The swatch is that light's color as your screen shows it.
 
 - **Lighten Dark Rough** looks for the angles that return the lightest color
   (higher `L*`). Pick it when the rough is so dark that the stone looks black.
@@ -258,8 +335,8 @@ Live Render shows). The swatch is that light's color as your screen shows it.
   weights.
 
 A stone's color depends on its size, so set the **girdle diameter** in
-Design settings: the search sizes the body color by it, like the Live Render
-does. A line under the objective says which size is used, or that none is set
+Design settings: the search sizes the body color by it, like the traced
+picture does. A line under the objective says which size is used, or that none is set
 (the color is then worked out for a 7 mm stone).
 A material with no body color gives the objective nothing to do, and the same
 line says so. Tone does not see color zones yet (Chapter 24): on a stone with a
@@ -274,8 +351,11 @@ recipes work the same way but are not needed.
 
 ### What May Change
 
-Three tick boxes decide which tiers the search may move.
+Four tick boxes decide what the search may move and how far.
 
+- **Keep the Design's Look (Angles Only)** — the first tick; see "Keep the
+  Design's Look," above. With it on, the search fine-tunes the angles and
+  leaves the shape of the stone alone.
 - **Vary Anchored Tiers (Keeps Each Facet's Girdle Edge)** — a tier pinned
   to a scale value normally stays put (Chapter 3). With this ticked, the
   search may turn a pinned tier too, about the edge where that facet meets
@@ -375,7 +455,7 @@ figures can disagree with what you see until you re-run Optimize).
 Every optimization rates under the same light: the **Grading tray** (the
 evenly lit hemisphere with a head shadow), the standard light-return definition:
 brilliance counts every direction the sky lights, whatever the design. Optimize,
-Retarget and Angle Sweep all use it, whatever lighting rig the Live Render shows,
+Retarget and Angle Sweep all use it, whatever lighting rig the picture shows,
 so their figures compare directly. Some
 designs have a ridge where two angles (a crown break and a pavilion main,
 say) have to move *together* to hold a critical-angle relation — a search
@@ -444,7 +524,10 @@ proper begins, "screening starting points" while a several-start run chooses
 its starts, "N of ~M evaluations" during the coordinate search (with "start
 K of S, best X" in front when there are several starts),
 "(polish) N of ~M evaluations" during the polish pass, and "scoring the
-result at full fidelity" at the very end.
+result at full fidelity" at the very end. The traced picture holds still while the run
+lasts, so the search has the processor: its status pill reads "Paused while Optimize
+runs", and the render goes on when the run ends. The Angle Sweep holds the render
+the same way ("Paused while the Angle Sweep runs").
 
 ### Why Optimize Can Be Disabled Outright, and What "Nothing Free to Move" Means
 
@@ -522,9 +605,30 @@ keyboard is on, and a screen reader announces each row as "Starting stone" or
 
 If nothing could be improved, the status line says so plainly ("No better
 arrangement found ... nothing was changed"), the list shows only the **Start**
-row, and there is nothing to apply. A run that was cancelled still lists the
-best candidates found up to that point, and the status line says the result
-is partial.
+row, and there is nothing to apply. With **Keep the Design's Look** on, the line
+reads "No better design keeps this look" instead, with the number of
+evaluations, and says to turn the switch off to let Optimize reshape the
+design; no meets were relaxed. When it does find something, the line ends
+"The best changes 3 tiers and keeps the design's look." A run that was
+cancelled still lists the best candidates found up to that point, and the
+status line says the result is partial.
+
+**The look badge.** A run with the switch off judges every candidate against
+the same limits and marks it with a small badge in its row. **Look kept** means
+every facet keeps its share within a fifth and the rows keep their order.
+**Look changed** means something moved further; hover the badge for the
+largest changes, at most three, the worst first:
+
+- a tier whose share changed, for example "Girdle Main: share +46 %";
+- two tiers that swapped order, "Rows reordered: Break and Main";
+- the table, the crown, the pavilion or the girdle moved more than the
+  limit, for example "Table +9 points" or "Crown height +6.1 % of width";
+- the length-to-width ratio, "Length/width ratio +0.08", or the meets moving,
+  "Meets moved 8 % of the stone".
+
+The badge is a report, not a rule: a candidate marked **Look changed** can
+still be picked, previewed and applied. A run with the switch on shows no
+badges, because every candidate in it already keeps the look.
 
 ### A Result Is Only a Report Until You Click Apply
 
@@ -565,7 +669,7 @@ for you; every change is yours, and every change is a normal, undoable edit.
 The top of the Tune view shows the same **Baseline** label and **Set as Baseline**
 button as the strip under the tabs (Chapter 5), so you can see what the figures are
 measured against and set a new starting point where you work. Watch the strip under
-the tabs while you tune: it shows the change of every figure, in grey when the
+the tabs while you tune: it shows the change of every figure, in gray when the
 change is within the noise threshold.
 
 <!-- figure: optimizer_tune -->
@@ -576,7 +680,7 @@ crown tiers, then the other pavilion tiers, then the girdle tiers. Each row show
 tier's code and name, its angle, and, when it differs from the Baseline, the change
 ("40.75 -> 41.25"). A tick marks a tier you have accepted this session. A tier whose
 angle follows another one (a relation such as P2 = P1 - 2) and a girdle tier are listed
-greyed with a note and cannot be picked; change the tier they follow instead. In the
+grayed with a note and cannot be picked; change the tier they follow instead. In the
 Advanced interface **Up** and **Dn** on a row change the tuning order; the order is
 kept for the session.
 
@@ -634,7 +738,7 @@ tray lighting, so their numbers agree.
 
 ## Putting It Together
 
-A typical improvement workflow after loading a catalogue design:
+A typical improvement workflow after loading a catalog design:
 
 1. **Load** the design (Chapter 3) — everything starts pinned.
 2. **Adopt** the tiers you want the solver (and Optimize) to be free to
@@ -642,7 +746,7 @@ A typical improvement workflow after loading a catalogue design:
    All** or **Adopt Sel.** if you want several at once.
 3. **Solve** to confirm it still closes with those tiers meet-derived.
 4. Optionally run **Deep Solve** to check the result still matches the
-   catalogue's printed proportions, and **Pin** any tier it corrects.
+   catalog's printed proportions, and **Pin** any tier it corrects.
 5. Run **Optimize** with the Objective that reflects what you care about
    most.
 6. Compare the candidates with the **Start** row, then **Apply** the one

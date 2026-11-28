@@ -8,24 +8,88 @@
 //! by `n^2` at the interfaces is omitted because every path starts and ends in the same medium,
 //! where it cancels exactly.
 
-use glam::{DVec2, DVec3};
+use glam::{DQuat, DVec2, DVec3};
 use pleochroma::optics::zoning::ZoneKernel;
 
 use super::{
     ForwardOptions, StoneIndex,
-    compress::compress,
-    lighting::RigLighting,
+    compress::{CompressScratch, compress},
+    lighting::{RigLighting, ViewFrame},
     records::{
         CHROMA_LIMIT, LENGTHS, PathRecord, PixelLoss, chroma_encode, chroma_in_range, status,
     },
     rng::{PixelSequence, Rng},
     surface::{Scatter, SurfaceMap, scatter},
 };
-use crate::rough_plan::{locate::Scene, photometry::WorkingGrid, shape::RoughMesh};
+use crate::rough_plan::{
+    locate::{RigProfile, Rigid, Scene},
+    photometry::WorkingGrid,
+    shape::RoughMesh,
+};
+
+/// The mesh-to-rig transform with its quaternion and the inverse built once; the same
+/// arithmetic as [`Rigid::to_rig`] and its siblings, which rebuild the quaternion at every call.
+#[derive(Debug, Clone, Copy)]
+pub struct Transform {
+    quat: DQuat,
+    inverse: DQuat,
+    translation: DVec3,
+}
+
+impl Transform {
+    /// The transform of `rigid`.
+    pub fn new(rigid: &Rigid) -> Self {
+        let quat = rigid.quat();
+        Self {
+            quat,
+            inverse: quat.inverse(),
+            translation: DVec3::from_array(rigid.translation),
+        }
+    }
+
+    /// A point of the mesh in the rig frame.
+    fn to_rig(self, point: DVec3) -> DVec3 {
+        self.quat * point + self.translation
+    }
+
+    /// A direction of the mesh frame in the rig frame.
+    fn dir_to_rig(&self, dir: DVec3) -> DVec3 {
+        self.quat * dir
+    }
+
+    /// A point of the rig in the mesh frame.
+    fn to_mesh(self, point: DVec3) -> DVec3 {
+        self.inverse * (point - self.translation)
+    }
+
+    /// A direction of the rig in the mesh frame.
+    fn dir_to_mesh(&self, dir: DVec3) -> DVec3 {
+        self.inverse * dir
+    }
+}
+
+/// The constants of every rig view in `views`, built once for the whole trace.
+pub fn view_frames(
+    rig: &RigProfile,
+    lighting: &RigLighting,
+    views: &[usize],
+) -> Vec<Option<ViewFrame>> {
+    let count = views.iter().map(|&v| v + 1).max().unwrap_or(0);
+    let mut frames = vec![None; count];
+    for &view in views {
+        frames[view] = ViewFrame::new(rig, lighting, view);
+    }
+    frames
+}
 
 /// Everything a trace needs, shared by all threads.
 pub struct TraceCtx<'a> {
     pub scene: Scene<'a>,
+    /// The scene's alignment, with its quaternion built once.
+    pub transform: Transform,
+    /// Per rig view (index into the profile), its camera basis and panel axes; `None` for a view
+    /// that is not traced.
+    pub frames: Vec<Option<ViewFrame>>,
     pub lighting: &'a RigLighting,
     pub surfaces: &'a SurfaceMap,
     pub index: &'a StoneIndex,
@@ -45,6 +109,28 @@ pub struct TraceCtx<'a> {
 const D_LINE_NM: f64 = 587.56;
 
 impl TraceCtx<'_> {
+    /// The ray of `pixel` in view `view`, in the mesh frame: origin and unit direction (as
+    /// `Scene::camera_ray`, from the constants built once). `None` when the view is not traced.
+    fn camera_ray(&self, view: usize, pixel: DVec2) -> Option<(DVec3, DVec3)> {
+        let frame = self.frames.get(view)?.as_ref()?;
+        let (origin, dir) = frame.pixel_ray(pixel);
+        Some((
+            self.transform.to_mesh(origin),
+            self.transform.dir_to_mesh(dir).normalize(),
+        ))
+    }
+
+    /// Whether the holder stands in the way of the leg `pos + t dir` for `t` below `max_t`
+    /// (mesh frame, `dir` a unit vector).
+    fn holder_blocks(&self, pos: DVec3, dir: DVec3, max_t: f64) -> bool {
+        self.lighting.holder.is_some()
+            && self.lighting.blocked(
+                self.transform.to_rig(pos),
+                self.transform.dir_to_rig(dir).normalize(),
+                max_t,
+            )
+    }
+
     /// The wavelength of bin `bin` at the in-bin position `fraction`.
     fn sample_lambda(&self, bin: usize, fraction: f64) -> f64 {
         let [lo, hi] = self.opts.lambda_range_nm;
@@ -83,17 +169,18 @@ pub enum Terminal {
     Inclusion(f64),
 }
 
-/// Traces one path of view `view` starting at the full-resolution photo position `pixel`, at
-/// wavelength `lambda_nm`.
+/// Traces one path of view `view` along the camera ray `ray` (mesh frame: origin and unit
+/// direction; `None` for a view that does not exist) at wavelength `lambda_nm`. The ray of a
+/// sample is the same for every wavelength bin, so the caller builds it once.
 pub fn trace_sample(
     ctx: &TraceCtx<'_>,
     view: usize,
-    pixel: DVec2,
+    ray: Option<(DVec3, DVec3)>,
     own_level: [f64; 3],
     lambda_nm: f64,
     rng: &mut Rng,
 ) -> Terminal {
-    let Some((mut pos, mut dir)) = ctx.scene.camera_ray(view, pixel) else {
+    let Some((mut pos, mut dir)) = ray else {
         return Terminal::LostInvalid(1.0);
     };
     let n_surround = ctx.scene.rig.surround_n;
@@ -111,6 +198,11 @@ pub fn trace_sample(
         };
         let point = pos + dir * hit.t;
         let entering = dir.dot(hit.normal) < 0.0;
+        // The camera ray and every leg outside the stone end at the holder when it stands in
+        // front of the next surface hit: the camera sees the holder there, not the stone.
+        if !inside && ctx.holder_blocks(pos, dir, hit.t) {
+            return Terminal::Dark;
+        }
         if inside {
             if entering {
                 return Terminal::LostInvalid(weight);
@@ -173,12 +265,11 @@ fn escape(
     lengths: &[f64; LENGTHS],
     own_level: [f64; 3],
 ) -> Terminal {
-    let alignment = &ctx.scene.alignment;
-    let light = ctx.lighting.exit_light(
-        ctx.scene.rig,
+    let light = ctx.lighting.exit_light_in(
+        ctx.frames.get(view).and_then(Option::as_ref),
         view,
-        alignment.to_rig(pos),
-        alignment.dir_to_rig(dir).normalize(),
+        ctx.transform.to_rig(pos),
+        ctx.transform.dir_to_rig(dir).normalize(),
         own_level,
     );
     // The scalar weight carries the channel mean of the light ratio (the quantity the adaptive
@@ -187,7 +278,7 @@ fn escape(
     let ratio = light.ratio;
     #[expect(
         clippy::float_cmp,
-        reason = "a grey ratio is detected by bit-equal channels, which makes the mean and the factors exactly 1"
+        reason = "a gray ratio is detected by bit-equal channels, which makes the mean and the factors exactly 1"
     )]
     let grey_ratio = ratio[0] == ratio[1] && ratio[1] == ratio[2];
     let mean = if grey_ratio {
@@ -236,6 +327,8 @@ pub struct PixelScratch {
     raw: Vec<Vec<PathRecord>>,
     /// The compressed records of the bin being finished.
     compressed: Vec<PathRecord>,
+    /// The buffers of the compression of one (pixel, bin).
+    compression: CompressScratch,
     /// `(weight, total length)` of the exit paths of the sample being traced, all bins.
     sample_paths: Vec<(f64, f64)>,
     /// The same for all samples of the first batch, and where each sample's paths end: the
@@ -246,11 +339,12 @@ pub struct PixelScratch {
 
 impl PixelScratch {
     /// Empty scratch for a pixel traced in `traced_bins` bins: one raw record list per bin,
-    /// reused across the pixel's samples so tracing a pixel does not reallocate.
+    /// reused across the pixel's samples so tracing a pixel does not reallocate its raw lists.
     pub fn new(traced_bins: usize) -> Self {
         Self {
             raw: vec![Vec::new(); traced_bins],
             compressed: Vec::new(),
+            compression: CompressScratch::default(),
             sample_paths: Vec::new(),
             first_paths: Vec::new(),
             first_ends: Vec::new(),
@@ -377,6 +471,7 @@ pub fn trace_working_pixel(
             let [fx, fy, fl] = sequence.point(s as u64);
             let pixel = DVec2::new(fx.mul_add(u1 - u0, u0), fy.mul_add(v1 - v0, v0));
             let own_level = ctx.lighting.own_level(view, pixel);
+            let ray = ctx.camera_ray(view, pixel);
             scratch.sample_paths.clear();
             for (b, raw) in scratch.raw.iter_mut().enumerate() {
                 let lambda = ctx.sample_lambda(b, fl);
@@ -387,7 +482,7 @@ pub fn trace_working_pixel(
                     s as u64,
                     b as u64,
                 );
-                match trace_sample(ctx, view, pixel, own_level, lambda, &mut rng) {
+                match trace_sample(ctx, view, ray, own_level, lambda, &mut rng) {
                     Terminal::Record {
                         lengths,
                         weight,
@@ -558,6 +653,7 @@ fn finish_pixel(
                 tolerance,
                 zones,
                 &mut scratch.compressed,
+                &mut scratch.compression,
             );
             max_range = max_range.max(range);
             // Flat layout of `ViewRecords`: the `n_zones` lengths, then the weight.

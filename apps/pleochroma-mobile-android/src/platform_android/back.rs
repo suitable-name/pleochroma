@@ -10,7 +10,7 @@ use std::cell::RefCell;
 
 thread_local! { static WINDOW: RefCell<Option<slint::Weak<AppWindow>>> = const { RefCell::new(None) }; }
 
-pub(crate) fn install(window: &AppWindow) {
+pub fn install(window: &AppWindow) {
     WINDOW.with(|value| *value.borrow_mut() = Some(window.as_weak()));
 }
 

@@ -194,7 +194,7 @@ fn an_invisible_tab_alone_does_not_suspend_metrics() {
             material_unresolved: false,
         }
         .metrics_suspended(),
-        "an invisible 3D tab must not freeze the HUD/tilt-dialog metrics -- \
+        "an invisible picture must not freeze the HUD/tilt-dialog metrics -- \
              only tracing_suspended (the full trace) should see !tab_visible"
     );
 }

@@ -50,15 +50,16 @@ pub use env_map_hdr::{
     HdrHeaderInfo, HdrLimits, environment_from_hdr_bytes, environment_from_hdr_bytes_with_info,
 };
 
-// Re-exported so `renderer::env_map_gpu` can name the types that `Distribution2D::marginal`
+// Re-exported so the GPU self-test banks can name the types that `Distribution2D::marginal`
 // and `conditional` return. `env_map_distribution` stays a private submodule, so these types
-// have one module path. `Distribution1D` is named only under `feature = "gpu"`; `Distribution2D`
-// is the type of the `distribution` field, so it is always needed.
-#[cfg(feature = "gpu")]
+// have one module path. `Distribution1D` is named only by the banks (`feature = "gpu"` with
+// `cfg(test)` or `feature = "gpu-self-test"`); `Distribution2D` is the type of the
+// `distribution` field, so it is always needed.
+#[cfg(all(feature = "gpu", any(test, feature = "gpu-self-test")))]
 pub(crate) use env_map_distribution::Distribution1D;
 pub(crate) use env_map_distribution::Distribution2D;
 pub use env_map_rotation::{EnvRotation, HdrOrientation};
-pub use env_map_spectrum::rgb_to_spectral_radiance;
+pub use env_map_spectrum::{SpectralBasis, rgb_to_spectral_radiance};
 
 /// Errors constructing an [`EnvironmentMap`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,7 +96,7 @@ impl std::fmt::Display for EnvMapError {
                 write!(
                     f,
                     "environment map pixel buffer has {len} texels, expected width*height = {width}*{height} = {}",
-                    width * height
+                    width.saturating_mul(*height)
                 )
             }
             Self::ZeroSized => write!(f, "environment map width and height must both be non-zero"),
@@ -135,7 +136,12 @@ pub struct EnvironmentMap {
     /// Row-major linear RGB radiance, one texel per `[r, g, b]`.
     pixels: Vec<[f32; 3]>,
     distribution: Distribution2D,
+    /// Process-unique id assigned at construction; a clone keeps it (the map is immutable).
+    id: u64,
 }
+
+/// Source of [`EnvironmentMap::id`] values.
+static NEXT_ENV_MAP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl EnvironmentMap {
     /// Builds an environment map from an already-decoded row-major RGB radiance buffer.
@@ -145,21 +151,32 @@ impl EnvironmentMap {
     /// # Errors
     ///
     /// Returns [`EnvMapError::ZeroSized`] if `width == 0 || height == 0`, or
-    /// [`EnvMapError::DimensionMismatch`] if `pixels.len() != width * height`.
+    /// [`EnvMapError::DimensionMismatch`] if `pixels.len() != width * height` (also when the
+    /// product overflows `usize`).
+    ///
+    /// Every texel channel is made finite and bounded: NaN becomes `0.0` and values outside
+    /// `[-MAX_TEXEL_RADIANCE, MAX_TEXEL_RADIANCE]` (including infinities) are clamped to
+    /// that range, so one bad texel cannot make the importance integral non-finite. Texels
+    /// already inside the range are untouched, bit for bit.
     pub fn from_rgb(
         width: usize,
         height: usize,
-        pixels: Vec<[f32; 3]>,
+        mut pixels: Vec<[f32; 3]>,
     ) -> Result<Self, EnvMapError> {
         if width == 0 || height == 0 {
             return Err(EnvMapError::ZeroSized);
         }
-        if pixels.len() != width * height {
+        if width.checked_mul(height) != Some(pixels.len()) {
             return Err(EnvMapError::DimensionMismatch {
                 width,
                 height,
                 len: pixels.len(),
             });
+        }
+        for texel in &mut pixels {
+            for channel in texel {
+                *channel = bounded_radiance(*channel);
+            }
         }
 
         let distribution = build_distribution(&pixels, width, height);
@@ -168,7 +185,17 @@ impl EnvironmentMap {
             height,
             pixels,
             distribution,
+            id: NEXT_ENV_MAP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         })
+    }
+
+    /// A process-unique id of this map, assigned when it was constructed. Two maps built
+    /// separately never share an id, even when one is allocated at the address of a dropped
+    /// other; a clone shares its source's id because it holds the same texels. Cache keys that
+    /// must tell maps apart use this, never the address.
+    #[must_use]
+    pub const fn id(&self) -> u64 {
+        self.id
     }
 
     /// Builds a constant environment map (every direction returns `radiance`). Useful as
@@ -473,10 +500,26 @@ fn pdf_uv_to_solid_angle_from_sin(pdf_uv: f32, sin_theta: f32) -> f32 {
     pdf_uv / (2.0 * PI * PI * sin_theta)
 }
 
+/// Largest texel channel magnitude an [`EnvironmentMap`] keeps.
+///
+/// Far above any physical radiance (the sun is about `1e5` in scene-linear units), and low enough that the mean of
+/// a 16384 x 8192 texel map stays finite in `f32`.
+pub const MAX_TEXEL_RADIANCE: f32 = 1.0e9;
+
+/// `value` with NaN replaced by `0.0` and the range limited to `[-MAX_TEXEL_RADIANCE,
+/// MAX_TEXEL_RADIANCE]`; an in-range value is returned unchanged.
+fn bounded_radiance(value: f32) -> f32 {
+    if value.is_nan() {
+        0.0
+    } else {
+        value.clamp(-MAX_TEXEL_RADIANCE, MAX_TEXEL_RADIANCE)
+    }
+}
+
 /// Rec.709 relative luminance -- used only to weight texels for the importance-sampling
 /// distribution, not for any colorimetric output.
 fn luminance(rgb: [f32; 3]) -> f32 {
-    0.0722f32.mul_add(rgb[2], 0.7152f32.mul_add(rgb[1], 0.2126 * rgb[0]))
+    rgb[2].mul_add(0.0722, rgb[1].mul_add(0.7152, 0.2126 * rgb[0]))
 }
 
 /// Builds the [`Distribution2D`] for an equirectangular image, weighting each row by
@@ -555,6 +598,66 @@ mod nee_sample_pdf_tests {
             checked > 900,
             "sanity: should have checked ~1000 (u0,u1) pairs"
         );
+    }
+}
+
+/// The process-unique id the GPU upload caches key on.
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    #[test]
+    fn every_constructed_map_has_its_own_id_and_a_clone_keeps_it() {
+        let first = EnvironmentMap::uniform(4, 2, [1.0, 1.0, 1.0]);
+        let second = EnvironmentMap::uniform(4, 2, [1.0, 1.0, 1.0]);
+        assert_ne!(first.id(), second.id());
+        assert!(first.bitwise_eq(&second), "equal texels, still two maps");
+        assert_eq!(first.clone().id(), first.id());
+    }
+}
+
+/// Non-finite texels and an overflowing size product at construction.
+#[cfg(test)]
+mod construction_guard_tests {
+    use super::*;
+
+    /// One texel of `inf`, NaN and `-inf` in an otherwise ordinary map must leave a map whose
+    /// texels are finite and whose importance sampling still reports a finite, positive pdf.
+    #[test]
+    fn a_non_finite_texel_is_bounded_and_sampling_stays_finite() {
+        let (width, height) = (8usize, 4usize);
+        let mut pixels = vec![[1.0f32, 0.5, 0.25]; width * height];
+        pixels[11] = [f32::INFINITY, f32::NAN, f32::NEG_INFINITY];
+        let map = EnvironmentMap::from_rgb(width, height, pixels).expect("sizes match");
+        assert_eq!(
+            map.texels()[11],
+            [MAX_TEXEL_RADIANCE, 0.0, -MAX_TEXEL_RADIANCE]
+        );
+        assert!(map.texels().iter().flatten().all(|c| c.is_finite()));
+        assert_eq!(map.texels()[0], [1.0, 0.5, 0.25]);
+        for i in 0..16u16 {
+            for j in 0..16u16 {
+                let (u0, u1) = ((f32::from(i) + 0.5) / 16.0, (f32::from(j) + 0.5) / 16.0);
+                let (dir, _rgb, pdf) = map.sample(u0, u1);
+                assert!(pdf.is_finite() && pdf > 0.0, "pdf {pdf} at ({u0}, {u1})");
+                let evaluated = map.pdf(dir);
+                assert!(
+                    evaluated.is_finite(),
+                    "pdf(dir) {evaluated} at ({u0}, {u1})"
+                );
+            }
+        }
+    }
+
+    /// A `width * height` that overflows `usize` is a dimension error, not a wrapped size.
+    #[test]
+    fn an_overflowing_size_product_is_a_dimension_error() {
+        let err = EnvironmentMap::from_rgb(usize::MAX, 2, Vec::new()).unwrap_err();
+        assert!(
+            matches!(err, EnvMapError::DimensionMismatch { .. }),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("expected"));
     }
 }
 

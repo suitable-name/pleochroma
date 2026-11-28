@@ -711,7 +711,7 @@ pub fn spawn_render_thread<T, F, M, S, R, N>(
                 publication_pending = true;
             }
 
-            // Suspended by an explicit user pause, an invisible 3D tab, a remote worker
+            // Suspended by an explicit user pause, an invisible picture, a remote worker
             // owning the displayed image (`remote_active`), or a running high-res export
             // (`export_active`). Skips raytracing entirely -- the accumulation buffer
             // stays in sync with `dirty`, so resuming continues converging. The sleep is
@@ -1080,7 +1080,7 @@ pub fn spawn_render_thread<T, F, M, S, R, N>(
                 &scene_effects
             };
             let traced_mat = effects.apply_to_material(&current_mat);
-            // The stone as it stands on the tray (Live Render tab only): everything traced from
+            // The stone as it stands on the tray (both tabs): everything traced from
             // here on reads the posed planes, tools and material, and the scratch directions of
             // the surface finish turn with it. The metrics above keep the stone as designed.
             let posed = traced_pose.get(
@@ -1222,10 +1222,11 @@ pub fn spawn_render_thread<T, F, M, S, R, N>(
                     continue;
                 }
                 // One ordinary-accumulation pass shaded from the cache, when there is one.
-                let cached_pass = if !adaptive_on && viewport_cache.is_built() {
-                    match viewport_cache.accumulate_on(
+                let cached_pass = !adaptive_on
+                    && viewport_cache.is_built()
+                    && match viewport_cache.accumulate_on(
                         &mut gpu_backend,
-                        phase.compute(local_compute_target),
+                        local_compute_target,
                         &backend_frame,
                         (accum_buffer.as_mut_slice(), &mut cache_scratch),
                         &cancel,
@@ -1233,10 +1234,7 @@ pub fn spawn_render_thread<T, F, M, S, R, N>(
                         CacheOutcome::Cancelled => continue,
                         CacheOutcome::Done => true,
                         CacheOutcome::Unavailable => false,
-                    }
-                } else {
-                    false
-                };
+                    };
                 if relit {
                     // The picture is in the accumulator already: the stone from the stored light
                     // paths, the rest from the Ray-Traced engine, summed over all the taps.
@@ -1260,11 +1258,10 @@ pub fn spawn_render_thread<T, F, M, S, R, N>(
                         // ordinary sum and sample count are left alone: the display reads
                         // the run's per-pixel means instead. With a path cache the stone
                         // pixels shade from it.
-                        let compute = phase.compute(local_compute_target);
                         let outcome = viewport_cache.with_pass_frame(&backend_frame, |cache| {
                             adaptive_view.trace_pass_cached(
                                 &mut gpu_backend,
-                                compute,
+                                local_compute_target,
                                 &backend_frame,
                                 cache,
                                 &cancel,
@@ -1312,7 +1309,7 @@ pub fn spawn_render_thread<T, F, M, S, R, N>(
                         &backend_frame,
                         &mut pass_budget.begin(accum_buffer.len()),
                         &mut hybrid_pacing,
-                        phase.compute(local_compute_target),
+                        local_compute_target,
                         &cancel,
                     );
                     match completed {

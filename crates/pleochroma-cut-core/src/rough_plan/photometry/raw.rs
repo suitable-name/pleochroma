@@ -23,8 +23,9 @@ use rawler::{
     rawsource::RawSource,
 };
 
-use super::linear::{
-    CameraColour, CaptureMeta, ColourMatrix, LinearImage, PhotometryError, SourceKind,
+use super::{
+    demosaic::demosaic_bilinear,
+    linear::{CameraColour, CaptureMeta, ColourMatrix, LinearImage, PhotometryError, SourceKind},
 };
 
 fn rawler_error(error: impl std::fmt::Display) -> PhotometryError {
@@ -33,11 +34,22 @@ fn rawler_error(error: impl std::fmt::Display) -> PhotometryError {
 
 /// Decodes a camera RAW or DNG file.
 ///
+/// rawler's decoders have panicking paths for damaged files; a panic inside them comes back as
+/// [`PhotometryError::Decode`].
+///
 /// # Errors
 ///
 /// [`PhotometryError::Decode`] when rawler refuses the file, [`PhotometryError::Unsupported`]
 /// for a sensor layout this module does not demosaic.
 pub fn decode_raw_file(path: &Path) -> Result<LinearImage, PhotometryError> {
+    std::panic::catch_unwind(|| decode_raw_file_inner(path)).unwrap_or_else(|_| {
+        Err(PhotometryError::Decode(
+            "the RAW decoder failed on this file".to_owned(),
+        ))
+    })
+}
+
+fn decode_raw_file_inner(path: &Path) -> Result<LinearImage, PhotometryError> {
     let source = RawSource::new(path).map_err(rawler_error)?;
     let decoder = rawler::get_decoder(&source).map_err(rawler_error)?;
     let params = RawDecodeParams::default();
@@ -80,7 +92,7 @@ fn colour_of(raw: &RawImage) -> CameraColour {
         .iter()
         .map(|(illuminant, values)| ColourMatrix {
             illuminant: u16::from(*illuminant),
-            xyz_to_camera_or_forward: values.clone(),
+            xyz_to_camera: values.clone(),
         })
         .collect();
     color_matrices.sort_by_key(|m| m.illuminant);
@@ -89,7 +101,6 @@ fn colour_of(raw: &RawImage) -> CameraColour {
         xyz_to_cam: raw.xyz_to_cam,
         camera_to_xyz: raw.cam_to_xyz(),
         color_matrices,
-        forward_matrices: Vec::new(),
     }
 }
 
@@ -103,6 +114,16 @@ fn level_at(levels: &[f32], index: usize) -> f32 {
         .unwrap_or(0.0)
 }
 
+/// The four per-position levels of a 2 by 2 mosaic from a level list: the list itself when it
+/// has four entries, else its first entry for all four positions (0 for an empty list).
+fn bayer_levels(levels: &[f32]) -> [f32; 4] {
+    if let [a, b, c, d] = *levels {
+        [a, b, c, d]
+    } else {
+        [level_at(levels, 0); 4]
+    }
+}
+
 /// Linearises and demosaics a decoded RAW.
 ///
 /// # Errors
@@ -112,12 +133,16 @@ fn level_at(levels: &[f32], index: usize) -> f32 {
 pub fn linear_from_raw(raw: &RawImage) -> Result<LinearImage, PhotometryError> {
     let (width, height, cpp) = (raw.width, raw.height, raw.cpp);
     let data = raw.data.as_f32();
-    if width == 0 || height == 0 || data.len() != width * height * cpp {
+    let expected = width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(cpp));
+    if width == 0 || height == 0 || expected != Some(data.len()) {
         return Err(PhotometryError::Invalid(format!(
             "RAW data of {} samples for {width}x{height} with {cpp} per pixel",
             data.len()
         )));
     }
+    let demosaiced = matches!(&raw.photometric, RawPhotometricInterpretation::Cfa(_));
     let pixels = match &raw.photometric {
         RawPhotometricInterpretation::Cfa(config) => {
             if cpp != 1 {
@@ -141,8 +166,8 @@ pub fn linear_from_raw(raw: &RawImage) -> Result<LinearImage, PhotometryError> {
                     "a four-color sensor".to_owned(),
                 ));
             }
-            let black = raw.blacklevel.as_bayer_array();
-            let white = raw.whitelevel.as_bayer_array();
+            let black = bayer_levels(&raw.blacklevel.as_vec());
+            let white = bayer_levels(&raw.whitelevel.as_vec());
             let mut plane = Vec::with_capacity(width * height);
             for y in 0..height {
                 for x in 0..width {
@@ -176,6 +201,7 @@ pub fn linear_from_raw(raw: &RawImage) -> Result<LinearImage, PhotometryError> {
     };
     let mut image = LinearImage::from_pixels(width, height, pixels, SourceKind::Raw)?;
     image.non_linear_source = false;
+    image.demosaiced = demosaiced;
     image.colour = Some(colour_of(raw));
     Ok(crop_to_recommended_area(image, raw))
 }
@@ -201,45 +227,4 @@ fn crop_to_recommended_area(image: LinearImage, raw: &RawImage) -> LinearImage {
         pixels,
         ..image
     }
-}
-
-/// Bilinear demosaicing of a 2 by 2 mosaic. `colours[row % 2][col % 2]` is 0 for red, 1 for
-/// green, 2 for blue.
-///
-/// A channel missing at a pixel is the mean of that channel's samples in the
-/// 3 by 3 neighbourhood (inside the image), taken in a fixed scan order.
-#[must_use]
-pub fn demosaic_bilinear(
-    plane: &[f32],
-    width: usize,
-    height: usize,
-    colours: &[[usize; 2]; 2],
-) -> Vec<[f32; 3]> {
-    let mut out = Vec::with_capacity(width * height);
-    for y in 0..height {
-        for x in 0..width {
-            let own = colours[y & 1][x & 1];
-            let mut sum = [0.0_f32; 3];
-            let mut count = [0_u32; 3];
-            for ny in y.saturating_sub(1)..=(y + 1).min(height - 1) {
-                for nx in x.saturating_sub(1)..=(x + 1).min(width - 1) {
-                    let colour = colours[ny & 1][nx & 1];
-                    sum[colour] += plane[ny * width + nx];
-                    count[colour] += 1;
-                }
-            }
-            let mut rgb = [0.0_f32; 3];
-            for c in 0..3 {
-                rgb[c] = if c == own {
-                    plane[y * width + x]
-                } else if count[c] > 0 {
-                    sum[c] / count[c] as f32
-                } else {
-                    0.0
-                };
-            }
-            out.push(rgb);
-        }
-    }
-    out
 }

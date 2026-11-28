@@ -13,8 +13,8 @@ use tracing::warn;
 /// are called out.
 pub(super) enum CatalogueWriteBack {
     /// The known `source_entry_id` still named a real row, which was updated in place.
-    /// `stale_cache_invalidation_failed` is true when its cached previews, tilt curves or
-    /// solid extents could not be cleared. The cutter is told on screen, since stale cached
+    /// `stale_cache_invalidation_failed` is true when its cached previews, tilt curves,
+    /// solid extents or hull could not be cleared. The cutter is told on screen, since stale cached
     /// geometry would otherwise go unnoticed.
     UpdatedExisting {
         stale_cache_invalidation_failed: bool,
@@ -49,13 +49,13 @@ pub(super) enum CatalogueWriteBack {
 ///   files and every geometry-derived column (indices, facet count, symmetry, the measured
 ///   ratios, shape) are replaced with this save's values. Other fields such as
 ///   `designer_info`, a hand-corrected shape and the competition or citation columns are
-///   merged from the existing row ([`crate::gui::library::local::merge_reimport_metadata`]),
-///   as on a re-import. The title is never changed. Previews, tilt curves and solid extents
+///   merged from the existing row (`pleochroma_vault::local::reconcile_import`), as on a
+///   re-import. The title is never changed. Previews, tilt curves, solid extents and the hull
 ///   are deleted, since they describe the geometry from before this save.
 /// - `source_entry_id: Some(id)` but the row is gone (deleted while the design was open):
 ///   handled as `None`, so the save still lands in a new row.
-/// - `source_entry_id: None`: a new row is inserted with its entry and detail in one
-///   transaction (`Database::save_design`).
+/// - `source_entry_id: None`: a new row is inserted with its entry, detail and the row state of
+///   the design file in one transaction (`Database::save_design_with_extras`).
 /// - In either case, if the url (`local://<file name>`) belongs to a different row, nothing
 ///   is written and the outcome is [`CatalogueWriteBack::UrlCollision`]. Otherwise the
 ///   upsert would rename that design and replace its data. An explicit Import, which asks
@@ -83,8 +83,8 @@ pub(super) fn write_back_to_catalogue(
     // thread, which has no `catch_unwind`: an uncaught panic would kill that thread and the
     // completion would never run. An `Err` is reported by `spawn_native_save_write` instead.
     // The files on disk are already safe at this point.
-    let mut parsed = match crate::gui::library::local::catch_file_panic(
-        std::panic::AssertUnwindSafe(|| {
+    let mut parsed =
+        match crate::gui::library::local::catch_file_panic(std::panic::AssertUnwindSafe(|| {
             pleochroma_vault::local::import_asc(
                 asc_filename,
                 asc_text,
@@ -94,31 +94,30 @@ pub(super) fn write_back_to_catalogue(
                 // The design file just written carries the descriptive metadata and
                 // the attachments (PDF, `.gem`, diagram image, ...): the row gets them
                 // the way a re-import of the file would give them.
-                let file = pleochroma_formats::native::design::parse(design_text)
+                let (file, blobs) = pleochroma_formats::native::design::parse_verified(design_text)
                     .map_err(|e| e.to_string())?;
-                pleochroma_vault::local::apply_design_file_meta(&mut parsed, &file)?;
+                pleochroma_vault::local::apply_verified_design_file_meta(&mut parsed, &file, blobs);
                 crate::gui::library::local::apply_measured_metadata(&mut parsed.detail);
                 Ok(parsed)
             })
-        }),
-    ) {
-        Ok(Ok(parsed)) => parsed,
-        Ok(Err(e)) => {
-            return Err(format!(
-                "Saved to disk, but could not update the catalogue: {e}"
-            ));
-        }
-        Err(panic_msg) => {
-            warn!(
-                "Save: catalogue write-back panicked while measuring '{asc_filename}': \
+        })) {
+            Ok(Ok(parsed)) => parsed,
+            Ok(Err(e)) => {
+                return Err(format!(
+                    "Saved to disk, but could not update the catalog: {e}"
+                ));
+            }
+            Err(panic_msg) => {
+                warn!(
+                    "Save: catalog write-back panicked while measuring '{asc_filename}': \
                  {panic_msg}"
-            );
-            return Err(format!(
-                "Saved to disk, but updating the catalogue failed unexpectedly ({panic_msg}) -- \
-                 the file itself is safe; try Save again to retry the catalogue update."
-            ));
-        }
-    };
+                );
+                return Err(format!(
+                    "Saved to disk, but updating the catalog failed unexpectedly ({panic_msg}) -- \
+                 the file itself is safe; try Save again to retry the catalog update."
+                ));
+            }
+        };
 
     // The lock covers the database work and nothing else: the caller goes on to
     // toast and refresh the library list, and holding the catalogue mutex across
@@ -127,71 +126,49 @@ pub(super) fn write_back_to_catalogue(
     write_back_locked(&db, source_entry_id, &mut parsed)
 }
 
-/// Deletes `existing_id`'s cached previews, tilt curves and solid extents, which describe
-/// the design this save just overwrote. Each failure is logged and not propagated. Returns
-/// whether any deletion failed, for `CatalogueWriteBack::UpdatedExisting`.
+/// Deletes `existing_id`'s cached previews, tilt curves, solid extents and hull, which
+/// describe the design this save just overwrote, in one transaction. A failure is logged and
+/// not propagated. Returns whether the deletion failed, for
+/// `CatalogueWriteBack::UpdatedExisting`.
 fn invalidate_stale_caches(db: &Database, existing_id: i64) -> bool {
-    let preview_failed = db
-        .delete_preview_images(existing_id)
+    db.invalidate_design_caches(existing_id)
         .inspect_err(|e| {
-            warn!(
-                "Save: failed to invalidate stale preview cache for entry \
-                 #{existing_id}: {e}"
-            );
+            warn!("Save: failed to invalidate the stale caches for entry #{existing_id}: {e}");
         })
-        .is_err();
-    let tilt_curves_failed = db
-        .delete_tilt_curves(existing_id)
-        .inspect_err(|e| {
-            warn!(
-                "Save: failed to invalidate stale tilt-curve cache for entry \
-                 #{existing_id}: {e}"
-            );
-        })
-        .is_err();
-    let solid_extents_failed = db
-        .delete_solid_extents(existing_id)
-        .inspect_err(|e| {
-            warn!(
-                "Save: failed to invalidate stale solid-extents cache for entry \
-                 #{existing_id}: {e}"
-            );
-        })
-        .is_err();
-    preview_failed || tilt_curves_failed || solid_extents_failed
+        .is_err()
 }
 
-/// Writes the tags, ignored mark and planner exclusion the saved design file carries
-/// onto `entry_id`'s row (they only ever set, never clear). Logged, not propagated: the
-/// design file and the row itself are already written.
-fn restore_extras(db: &Database, entry_id: i64, extras: &pleochroma_vault::local::ImportedExtras) {
-    if let Err(e) = pleochroma_vault::local::apply_imported_extras(db, entry_id, extras) {
-        warn!("Save: could not restore the tags/marks of entry #{entry_id}: {e}");
-    }
-}
-
-/// The catalogue row that owns `url` when that row is not `own_id`, already shaped as
-/// the write-back outcome that declines to touch it. `None` when `url` is free or is
-/// `own_id`'s own url.
+/// The catalogue row that owns the file name of `url` when that row is not `own_id`, already
+/// shaped as the write-back outcome that declines to touch it. `None` when the name is free
+/// or is `own_id`'s own. A name that differs from a stored one only in letter case or in the
+/// Unicode form of an accented letter is the same name
+/// (`Database::local_entry_id_for_file_name`).
 fn url_owned_by_another(
     db: &Database,
     url: &str,
     own_id: Option<i64>,
 ) -> Result<Option<(i64, CatalogueWriteBack)>, String> {
-    let owner = db.diagram_entry_for_url(url).map_err(|e| {
+    let file_name = url.strip_prefix("local://").unwrap_or(url);
+    let check_failed = |e: anyhow::Error| {
         format!(
-            "Saved to disk, but could not check the catalogue for a design with the same \
+            "Saved to disk, but could not check the catalog for a design with the same \
              file name: {e}"
         )
-    })?;
-    Ok(owner
-        .filter(|(id, _)| Some(*id) != own_id)
-        .map(|(existing_id, title)| {
-            (
-                existing_id,
-                CatalogueWriteBack::UrlCollision { existing_id, title },
-            )
-        }))
+    };
+    let owner = db
+        .local_entry_id_for_file_name(file_name)
+        .map_err(check_failed)?;
+    let Some(existing_id) = owner.filter(|id| Some(*id) != own_id) else {
+        return Ok(None);
+    };
+    let title = db
+        .get_diagram_full(existing_id)
+        .map_err(check_failed)?
+        .map_or_else(String::new, |owner| owner.title);
+    Ok(Some((
+        existing_id,
+        CatalogueWriteBack::UrlCollision { existing_id, title },
+    )))
 }
 
 /// [`write_back_to_catalogue`]'s database half, with the lock already taken --
@@ -207,6 +184,8 @@ fn write_back_locked(
     source_entry_id: Option<i64>,
     parsed: &mut pleochroma_vault::local::ImportedAsc,
 ) -> Result<(i64, CatalogueWriteBack), String> {
+    // What the saved file itself states, before it is settled against a stored row.
+    let supplied = pleochroma_vault::local::supplied_fields(&parsed.entry, &parsed.detail);
     if let Some(existing_id) = source_entry_id {
         match db.get_diagram_full(existing_id) {
             Ok(Some(existing)) => {
@@ -217,12 +196,34 @@ fn write_back_locked(
                 {
                     return Ok(collision);
                 }
-                crate::gui::library::local::merge_reimport_metadata(&mut parsed.detail, &existing);
+                // The hand-entered fields of the row are kept, as on a re-import. The saved file
+                // stamps this row's id, so it is this row's design; a file that is not leaves the
+                // row alone.
+                if pleochroma_vault::local::reconcile_import(
+                    &mut parsed.entry,
+                    &mut parsed.detail,
+                    Some(&existing),
+                    false,
+                ) == pleochroma_vault::local::ImportTarget::OtherDesign
+                {
+                    return Err(
+                        "Saved to disk, but the catalog entry of this design holds a different \
+                         design, so it was left as it is."
+                            .to_owned(),
+                    );
+                }
+                // The title of the row is never changed by a save.
+                parsed.entry.title.clone_from(&existing.title);
                 db.update_diagram_entry_url(existing_id, &parsed.entry.url)
                     .map_err(|e| e.to_string())?;
-                db.save_diagram_detail(&parsed.detail, existing_id)
-                    .map_err(|e| e.to_string())?;
-                restore_extras(db, existing_id, &parsed.extras);
+                db.save_design_with_extras(
+                    &parsed.entry,
+                    &parsed.detail,
+                    &parsed.extras,
+                    supplied,
+                    pleochroma_vault::local::LOCAL_SOURCE_ID,
+                )
+                .map_err(|e| e.to_string())?;
                 let stale_cache_invalidation_failed = invalidate_stale_caches(db, existing_id);
                 return Ok((
                     existing_id,
@@ -237,7 +238,7 @@ fn write_back_locked(
             }
             Err(e) => {
                 return Err(format!(
-                    "Saved to disk, but could not read this design's catalogue row to \
+                    "Saved to disk, but could not read this design's catalog row to \
                      update it: {e}"
                 ));
             }
@@ -251,13 +252,14 @@ fn write_back_locked(
         return Ok(collision);
     }
     let new_id = db
-        .save_design(
+        .save_design_with_extras(
             &parsed.entry,
             &parsed.detail,
+            &parsed.extras,
+            supplied,
             pleochroma_vault::local::LOCAL_SOURCE_ID,
         )
         .map_err(|e| e.to_string())?;
-    restore_extras(db, new_id, &parsed.extras);
     let outcome = if source_entry_id.is_some() {
         CatalogueWriteBack::SourceRowGoneNewRowCreated
     } else {

@@ -1,7 +1,7 @@
 //! The Cut page's rows and its progress summary, built from the cutting plan and the
 //! done marks.
 
-use pleochroma_cut_core::{design::TierRef, format_sheet_indices};
+use pleochroma_cut_core::{design::TierRef, format_sheet_indices_on_gear};
 use pleochroma_editor::cutting_mode::{CuttingStep, progress::StepState};
 
 use super::{NotSolved, plan, sync_progress};
@@ -59,11 +59,21 @@ pub fn angle_text(step: &CuttingStep) -> String {
     format!("{:.2}\u{b0}", step.angle_deg)
 }
 
-/// The index positions of `step` in the cutting sheet's style: `96-08-16`.
+/// The row's notes: the step's own note, or a concave tier's tool line when it has none.
+fn row_notes(step: &CuttingStep) -> String {
+    if step.notes.is_empty() {
+        step.tool_line.clone().unwrap_or_default()
+    } else {
+        step.notes.clone()
+    }
+}
+
+/// The index positions of `step` in the cutting sheet's style: `96-08-16`. Position 0 is
+/// written as the tooth count `gear_teeth`, as the printed sheet writes it.
 #[must_use]
-pub fn index_text(step: &CuttingStep) -> String {
+pub fn index_text(step: &CuttingStep, gear_teeth: u32) -> String {
     let positions: Vec<f64> = step.indices.iter().map(|index| index.value).collect();
-    format_sheet_indices(&positions)
+    format_sheet_indices_on_gear(&positions, gear_teeth)
 }
 
 /// The instruction rows of the open design, in cutting order, with their done flags.
@@ -83,13 +93,9 @@ pub fn instruction_rows(state: &AppState) -> Result<Vec<CutRow>, NotSolved> {
             step: position,
             code: step.code.clone(),
             angle_text: angle_text(step),
-            index_text: index_text(step),
+            index_text: index_text(step, plan.gear_teeth),
             name: step.name.clone(),
-            notes: if step.notes.is_empty() {
-                step.tool_line.clone().unwrap_or_default()
-            } else {
-                step.notes.clone()
-            },
+            notes: row_notes(step),
             done: step_state == StepState::Done,
             changed: step_state == StepState::Changed,
             section,

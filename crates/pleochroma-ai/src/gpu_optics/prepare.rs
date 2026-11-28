@@ -60,7 +60,10 @@ pub(super) fn validate(
     Ok(())
 }
 
-pub(super) fn material_params(material: &GemMaterial) -> Vec<f32> {
+/// The kernels' parameter block of one candidate: the material (indices 0 to 29) followed by
+/// the stone's girdle half-width `fan.half_width()` (index 30), the scale of the interior
+/// ray offset.
+pub(super) fn material_params(material: &GemMaterial, fan: FanGeometry) -> Vec<f32> {
     let no = material.dispersion.evaluate(589.3).max(1.1);
     let ne = material
         .extraordinary_index_at(589.3, material.dispersion.evaluate(589.3))
@@ -88,6 +91,7 @@ pub(super) fn material_params(material: &GemMaterial) -> Vec<f32> {
     data.push(if principal.is_some() { 1.0 } else { 0.0 });
     data.push(if biaxial.is_some() { 2.0 } else { 1.0 });
     data.push(material.extraordinary_index_at(589.3, no) - no);
+    data.push(fan.half_width());
     data
 }
 
@@ -135,13 +139,17 @@ pub(super) fn pose_data(poses: &[(f32, f32)], fan: FanGeometry, faceup_first: bo
     out
 }
 
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "the grid cells are written as `a * b + c`, the expressions the CPU metrics evaluate (`evaluate.rs`), so every ray origin matches bit for bit"
+)]
 pub(super) fn cells() -> Vec<f32> {
     let mut out = Vec::new();
     for ix in 0..18 {
         for iz in 0..18 {
-            let u = ((ix as f32 + 0.5) / 18.0).mul_add(2.0, -1.0);
-            let v = ((iz as f32 + 0.5) / 18.0).mul_add(2.0, -1.0);
-            if v.mul_add(v, u * u) <= 0.70 {
+            let u = ((ix as f32 + 0.5) / 18.0) * 2.0 - 1.0;
+            let v = ((iz as f32 + 0.5) / 18.0) * 2.0 - 1.0;
+            if v * v + u * u <= 0.70 {
                 out.extend([u, v]);
             }
         }

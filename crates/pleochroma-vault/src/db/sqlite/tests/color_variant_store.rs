@@ -1,5 +1,5 @@
-//! The color variant table: creation, round trips, label rename, material move, deletes, the
-//! orphan prune and the read-only behaviour.
+//! The color variant table: creation, round trips, label rename, deletes and the read-only
+//! behaviour.
 
 use super::{super::*, fixtures::temp_db_path};
 use crate::model::zoning::MaterialColorVariantRow;
@@ -20,32 +20,9 @@ fn variant(key: &str, material: &str, label: &str, tag: &str) -> MaterialColorVa
     }
 }
 
-fn custom_material(name: &str) -> CustomMaterialParams<'_> {
-    CustomMaterialParams {
-        name,
-        refractive_index: 1.55,
-        dispersion: 0.01,
-        birefringence: 0.0,
-        absorption_rgb: [0.0; 3],
-        crystal_system: None,
-        optical_character: None,
-        biaxial_delta_beta_alpha: None,
-        per_axis_dispersion_json: None,
-        specific_gravity: None,
-        color_recipe_json: None,
-        dispersion_model_json: None,
-        absorption_bands_json: None,
-        c_axis_tilt_deg: None,
-        c_axis_azimuth_deg: None,
-        c_axis_second_azimuth_deg: None,
-        inclusion_families_json: None,
-        structure_json: None,
-        gem_data_json: None,
-    }
-}
-
 #[test]
 fn a_variant_can_be_created_read_updated_and_deleted() {
+    const LONG_AGO: &str = "2000-01-01T00:00:00Z";
     let db = in_memory_db();
     assert_eq!(db.load_color_variant("user.a").unwrap(), None);
     assert_eq!(
@@ -65,18 +42,42 @@ fn a_variant_can_be_created_read_updated_and_deleted() {
     assert!(stored.created_utc.ends_with('Z'));
     assert_eq!(stored.created_utc, stored.updated_utc);
 
-    // Updating keeps one row, keeps the creation time and replaces the content.
+    // Updating keeps one row, keeps the creation time, moves the update time and replaces the
+    // content. Both times are set far in the past first, so a save that overwrote the creation
+    // time or left the update time alone cannot pass within the same second.
+    db.conn
+        .execute(
+            "UPDATE material_color_variants SET created_utc = ?1, updated_utc = ?1
+             WHERE key = 'user.a'",
+            params![LONG_AGO],
+        )
+        .unwrap();
     db.save_color_variant(&variant("user.a", "sapphire", "Deep Teal", "two"))
         .unwrap();
     let all = db.load_color_variants_of_material("SAPPHIRE").unwrap();
     assert_eq!(all.len(), 1);
     assert_eq!(all[0].label, "Deep Teal");
     assert_eq!(all[0].variant_json, "{\"tag\":\"two\"}");
-    assert_eq!(all[0].created_utc, stored.created_utc);
+    assert_eq!(all[0].created_utc, LONG_AGO, "the creation time is kept");
+    assert_ne!(all[0].updated_utc, LONG_AGO, "the update time moves");
 
     assert_eq!(db.delete_color_variant("user.a").unwrap(), 1);
     assert_eq!(db.delete_color_variant("user.a").unwrap(), 0);
     assert_eq!(db.load_color_variant("user.a").unwrap(), None);
+}
+
+/// A stored format version outside the `u32` range is an error naming the variant, not a
+/// silently shortened list.
+#[test]
+fn a_version_out_of_range_is_an_error() {
+    let db = in_memory_db();
+    db.save_color_variant(&variant("user.a", "Sapphire", "Teal", "one"))
+        .unwrap();
+    db.conn
+        .execute("UPDATE material_color_variants SET version = -1", [])
+        .unwrap();
+    assert!(db.load_color_variant("user.a").is_err());
+    assert!(db.load_color_variants_of_material("Sapphire").is_err());
 }
 
 #[test]
@@ -114,41 +115,6 @@ fn the_label_can_be_renamed_by_key() {
 }
 
 #[test]
-fn renaming_a_material_moves_its_variants() {
-    let db = in_memory_db();
-    db.save_color_variant(&variant("user.1", "Old Name", "A", "a"))
-        .unwrap();
-    db.save_color_variant(&variant("user.2", "old name", "B", "b"))
-        .unwrap();
-    db.save_color_variant(&variant("user.3", "Other", "C", "c"))
-        .unwrap();
-    assert_eq!(
-        db.rename_color_variant_material("OLD NAME", "New Name")
-            .unwrap(),
-        2
-    );
-    assert_eq!(
-        db.load_color_variants_of_material("Old Name").unwrap(),
-        [] as [MaterialColorVariantRow; 0]
-    );
-    assert_eq!(
-        db.load_color_variants_of_material("New Name")
-            .unwrap()
-            .len(),
-        2
-    );
-    assert_eq!(
-        db.load_color_variants_of_material("Other").unwrap().len(),
-        1
-    );
-    assert_eq!(
-        db.rename_color_variant_material("Missing", "Nowhere")
-            .unwrap(),
-        0
-    );
-}
-
-#[test]
 fn deleting_a_material_removes_its_variants_only() {
     let db = in_memory_db();
     db.save_color_variant(&variant("user.1", "Gone", "A", "a"))
@@ -160,33 +126,6 @@ fn deleting_a_material_removes_its_variants_only() {
     assert_eq!(db.delete_color_variants_of_material("GONE").unwrap(), 2);
     assert_eq!(db.delete_color_variants_of_material("GONE").unwrap(), 0);
     assert!(db.load_color_variant("user.3").unwrap().is_some());
-}
-
-#[test]
-fn pruning_removes_the_variants_of_deleted_custom_materials_but_not_of_built_ins() {
-    let db = in_memory_db();
-    db.save_custom_material(&custom_material("Kept")).unwrap();
-    db.save_color_variant(&variant("user.1", "Kept", "A", "a"))
-        .unwrap();
-    db.save_color_variant(&variant("user.2", "Deleted", "B", "b"))
-        .unwrap();
-    db.save_color_variant(&variant("user.3", "sapphire", "C", "c"))
-        .unwrap();
-    let removed = db
-        .prune_color_variant_orphans(&["Sapphire", "Ruby"])
-        .unwrap();
-    assert_eq!(removed, 1);
-    assert!(db.load_color_variant("user.1").unwrap().is_some());
-    assert!(db.load_color_variant("user.2").unwrap().is_none());
-    assert!(
-        db.load_color_variant("user.3").unwrap().is_some(),
-        "a variant of a built-in material is not an orphan"
-    );
-    assert_eq!(
-        db.prune_color_variant_orphans(&["Sapphire", "Ruby"])
-            .unwrap(),
-        0
-    );
 }
 
 #[test]
@@ -219,34 +158,9 @@ fn a_read_only_connection_reads_nothing_and_refuses_writes() {
     assert_eq!(ro.delete_color_variant("user.ro").unwrap(), 0);
     assert_eq!(ro.delete_color_variants_of_material("Ro").unwrap(), 0);
     assert_eq!(ro.rename_color_variant_label("user.ro", "B").unwrap(), 0);
-    assert_eq!(ro.rename_color_variant_material("Ro", "No").unwrap(), 0);
-    assert_eq!(ro.prune_color_variant_orphans(&["Sapphire"]).unwrap(), 0);
     assert!(
         ro.save_color_variant(&variant("user.no", "No", "A", "a"))
             .is_err()
-    );
-    drop(ro);
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
-    let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
-}
-
-#[test]
-fn a_read_only_connection_with_the_table_prunes_nothing_when_there_are_no_orphans() {
-    let path = temp_db_path("color_variant_read_only_with_table");
-    let path_text = path.to_str().unwrap();
-    {
-        let db = Database::new(Some(path_text)).expect("create");
-        db.save_color_variant(&variant("user.ro", "Sapphire", "A", "a"))
-            .unwrap();
-    }
-    let ro = Database::open_read_only(path_text).expect("open read-only");
-    assert_eq!(ro.prune_color_variant_orphans(&["Sapphire"]).unwrap(), 0);
-    assert_eq!(
-        ro.load_color_variants_of_material("Sapphire")
-            .unwrap()
-            .len(),
-        1
     );
     drop(ro);
     let _ = std::fs::remove_file(&path);

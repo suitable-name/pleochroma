@@ -797,7 +797,7 @@ fn unknown_placeholders(template: &str) -> String {
 
 /// Flips one row's checkbox in `export_fanout_presets` in place -- `idx` is this list's
 /// OWN index (rebuilt fresh by `setup_populate_export_fanout_presets_callback` above
-/// every time the dialog opens), not the Parameters panel's full preset-list index.
+/// every time the dialog opens), not the Lighting tab's full preset-list index.
 fn setup_toggle_export_preset_selected_callback(ui: &MainWindow) {
     let ui_weak = ui.as_weak();
     ui.global::<ExportModel>()

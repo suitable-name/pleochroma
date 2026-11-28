@@ -2,15 +2,21 @@
 
 use super::{
     ctx::ShapedCtx,
+    dp::{ShapedAltParams, plan_shaped_for_order, plan_shaped_single_designs},
     grid::{
         SHAPED_MESH_PIECE_CAP, SHAPED_PIECE_CAP, choose_shaped_grid_at, choose_shaped_grid_capped,
         piece_count,
     },
     tests::corner_cut_model,
+    tests_common::TEST_PIECE_CAP,
+    tests_plan::clipped_for,
 };
 use crate::rough_plan::{
-    FINAL_LAYOUTS, LayoutGroup, PlanInput, PlanSettings, RoughModel, merge_and_rank,
-    partial_ranking, plan,
+    CandidateDesign, CutOrder, FINAL_LAYOUTS, LayoutCaps, LayoutGroup, PlanInput, PlanSettings,
+    RoughModel, merge_and_rank_valued,
+    pareto::sanitize,
+    pareto_front, partial_ranking_valued, plan_with_piece_cap,
+    rank::best_layout_valued,
     shape::mesh_fixture::{C_SHAPE_OBJ, box_hull, import_obj},
     tests::{box_design, settings_with},
 };
@@ -82,11 +88,27 @@ fn the_plain_chooser_is_the_capped_one_at_the_plain_cap() {
 
 #[test]
 fn a_convex_cube_keeps_its_16_cell_grid() {
-    // The base grid of 30 cells an axis clamps to 20 (`SHAPED_MAX_CELLS`), which shrinks
-    // by 5 % steps (20, 19, 18, 17, 16) until the 2.6 M entry cap holds (136^3 = 2,515,456
-    // entries).
+    // The base grid of 30 cells an axis clamps to 20 (`SHAPED_MAX_CELLS`), which loses one
+    // cell at a time (20, 19, 18, 17, 16 on every axis) until the 2.6 M entry cap holds
+    // (136^3 = 2,515,456 entries).
     let grid = choose_shaped_grid_at([0.0; 3], [20.0; 3], &settings(10));
     assert_eq!(grid.cells, [16; 3]);
+    assert!(grid.resolution_capped);
+}
+
+#[test]
+fn a_flat_rough_spends_the_cap_on_the_wide_axes() {
+    // A 60 x 60 x 24 mm rough starts at 20 x 20 cells wide and fewer along the thin axis. The
+    // axis with the finest cells gives one up first, so the thin axis shrinks until its cells
+    // are as coarse as the wide ones, instead of every axis losing the same number of cells.
+    let grid = choose_shaped_grid_at([0.0; 3], [60.0, 60.0, 24.0], &settings(10));
+    assert!(piece_count(grid.cells) <= SHAPED_PIECE_CAP);
+    assert!(
+        grid.cells[0] + grid.cells[1] > 34,
+        "the wide axes keep more than 17 cells: {:?}",
+        grid.cells
+    );
+    assert!(grid.unit[2] <= grid.unit[0], "{:?}", grid.unit);
 }
 
 #[test]
@@ -150,6 +172,63 @@ fn a_rough_with_a_mesh_is_planned_on_the_mesh_grid_and_a_convex_one_on_the_plain
 }
 
 #[test]
+fn a_design_cap_of_one_solves_the_best_designs_alone_on_a_shaped_rough() {
+    let settings = settings_with(1, 0.3, 0.2, 1.0);
+    let flat = CandidateDesign {
+        length: 1.6,
+        height: 0.6,
+        volume: 0.5,
+        ..box_design(2)
+    };
+    let designs = sanitize(&[box_design(1), flat]);
+    let model = corner_cut_model();
+    let mut ctx = ShapedCtx::new(&model, &settings).expect("ctx");
+    ctx.piece_cap = Some(2_000);
+    let grid = ctx.choose_grid(&settings);
+    let front = pareto_front(&designs);
+    let clipped = clipped_for(&ctx, &grid, &front, &settings);
+    let mut mixed = Vec::new();
+    for order in CutOrder::ALL {
+        mixed.extend(
+            plan_shaped_for_order(&grid, &clipped, &ctx, &front, order, &settings, &mut |_| {
+                true
+            })
+            .expect("not cancelled"),
+        );
+    }
+    let best = best_layout_valued(&mixed, &designs)
+        .expect("a layout")
+        .clone();
+    let params = ShapedAltParams {
+        grid: &grid,
+        classes: &clipped.classes,
+        ctx: &ctx,
+        all_designs: &designs,
+        best: &best,
+        settings: &settings,
+        lanes: 1,
+    };
+
+    let groups = plan_shaped_single_designs(&params, 3, &mut |_| true).expect("not cancelled");
+    assert!(!groups.is_empty() && groups.len() <= 3, "{}", groups.len());
+    assert!(groups.iter().any(|group| !group.layouts.is_empty()));
+    for group in &groups {
+        assert_eq!(group.pool.len(), 1);
+        let only = group.pool[0].entry_id;
+        for layout in &group.layouts {
+            assert!(layout.stones.iter().all(|stone| stone.entry_id == only));
+        }
+    }
+
+    let mut calls = 0;
+    let stopped = plan_shaped_single_designs(&params, 3, &mut |_| {
+        calls += 1;
+        calls < 2
+    });
+    assert!(stopped.is_none());
+}
+
+#[test]
 fn the_partial_ranking_is_the_ranking_of_everything_found() {
     let settings = settings_with(3, 0.3, 0.2, 1.0);
     let designs = vec![box_design(1)];
@@ -161,7 +240,10 @@ fn the_partial_ranking_is_the_ranking_of_everything_found() {
         designs: &designs,
         hulls: &hulls,
     };
-    let layouts = plan(&input, &mut |_| true).expect("not cancelled");
+    // The ranking is a property of the layouts, not of the resolution: a small table plans
+    // them quickly.
+    let layouts =
+        plan_with_piece_cap(&input, TEST_PIECE_CAP, &mut |_| true).expect("not cancelled");
     assert!(layouts.len() >= 2, "the fixture plans several layouts");
 
     let (first, second) = layouts.split_at(layouts.len() / 2);
@@ -169,8 +251,15 @@ fn the_partial_ranking_is_the_ranking_of_everything_found() {
         pool: Vec::new(),
         layouts: first.to_vec(),
     }];
-    let partial = partial_ranking(&groups, second.to_vec());
-    assert_eq!(partial, merge_and_rank(layouts.clone(), FINAL_LAYOUTS));
+    let caps = LayoutCaps::NONE;
+    let partial = partial_ranking_valued(&groups, second.to_vec(), caps, &designs);
+    assert_eq!(
+        partial,
+        merge_and_rank_valued(layouts.clone(), FINAL_LAYOUTS, caps, &designs)
+    );
     assert!(partial.len() <= FINAL_LAYOUTS);
-    assert_eq!(partial_ranking(&[], Vec::new()), Vec::new());
+    assert_eq!(
+        partial_ranking_valued(&[], Vec::new(), caps, &designs),
+        Vec::new()
+    );
 }

@@ -43,16 +43,14 @@ impl Film<'_> {
             !editor.get_solve_running() && !verdict.get_busy() && !verdict.get_stale()
         });
         let viewport = ui.global::<ViewportModel>();
-        let edit = ui.get_active_tab() == 0 && ui.get_render_view_tab() == 1;
-        let live = ui.get_active_tab() == 0 && ui.get_render_view_tab() != 1;
-        let traced = if edit {
-            matches!(
+        // One picture, one view mode. A render held for a running Optimize, Deep Solve or Angle
+        // Sweep traces nothing, so there is no first frame to wait for.
+        let traced = ui.get_active_tab() == 0
+            && matches!(
                 ui.global::<SolidPreviewModel>().get_view_mode(),
                 1 | 2 | 4 | 5
             )
-        } else {
-            live && matches!(viewport.get_live_view_mode(), 1 | 2)
-        };
+            && viewport.get_render_hold_reason().is_empty();
         if traced && editor.get_has_design() {
             let start = Instant::now();
             let mut seen_running = false;

@@ -29,7 +29,11 @@ pub use telemetry::SearchDiagnostics;
 
 use crate::design::Design;
 use glam::DVec3;
-pub use network::{BaselineStructure, BranchDiagnosis, MeetPreservationBaseline, ShapeDeltas};
+pub(crate) use network::CertifiedGeometry;
+pub use network::{
+    BaselineStructure, BranchDiagnosis, GateCheck, GateObjection, IDENTIFY_FRACTION, MeetMisses,
+    MeetPreservationBaseline, ShapeDeltas, SolvedGeometry,
+};
 use pleochroma::geometry::meet_solver::{SolveControl, SolveStrategy, SolvedTier};
 
 /// A hard geometric failure, independent of optical quality.
@@ -39,7 +43,9 @@ pub enum PreservationViolation {
     Cancelled,
     /// A geometry failure annotated with the original authored support names.
     AtSurfaces {
-        detail: String,
+        /// The failure that is annotated: a detached junction, a lost facet or a collapsed edge.
+        inner: Box<Self>,
+        /// The names of the authored surfaces the failure concerns.
         surfaces: Vec<String>,
     },
     /// The original network cannot be certified.
@@ -72,8 +78,8 @@ pub enum PreservationViolation {
 impl std::fmt::Display for PreservationViolation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::AtSurfaces { detail, surfaces } => {
-                write!(f, "{detail} Affected surfaces: {}.", surfaces.join(", "))
+            Self::AtSurfaces { inner, surfaces } => {
+                write!(f, "{inner} Affected surfaces: {}.", surfaces.join(", "))
             }
             Self::Cancelled => write!(f, "Meet-preserving search was cancelled."),
             Self::InvalidBaseline(reason) => {
@@ -93,7 +99,9 @@ impl std::fmt::Display for PreservationViolation {
                 f,
                 "The design changed since the original meets were captured."
             ),
-            Self::DetachedJunction(j) => write!(f, "Original junction #{} would separate.", j + 1),
+            Self::DetachedJunction(j) => {
+                write!(f, "Original junction #{} would separate.", j + 1)
+            }
             Self::LostFacet(p) => write!(f, "Original facet #{} would disappear.", p + 1),
             Self::CollapsedEdge(e) => {
                 write!(f, "Original edge #{} would collapse or disconnect.", e + 1)
@@ -124,22 +132,12 @@ impl PreservationViolation {
     ///
     /// A failure annotated with surface names ([`Self::AtSurfaces`]) reports the kind of the
     /// failure it annotates: the annotation wraps a detached junction, a lost facet or a
-    /// collapsed edge and keeps their text as its detail.
+    /// collapsed edge and keeps that violation as `inner`.
     #[must_use]
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Cancelled => "cancelled",
-            Self::AtSurfaces { detail, .. } => {
-                if detail.starts_with("Original junction") {
-                    "detached_junction"
-                } else if detail.starts_with("Original facet") {
-                    "lost_facet"
-                } else if detail.starts_with("Original edge") {
-                    "collapsed_edge"
-                } else {
-                    "at_surfaces"
-                }
-            }
+            Self::AtSurfaces { inner, .. } => inner.kind(),
             Self::InvalidBaseline(_) => "invalid_baseline",
             Self::Relation(_) => "relation",
             Self::CandidateTopology(_) => "candidate_topology",
@@ -176,10 +174,13 @@ pub struct PreservationPolicy {
     /// Hold the girdle gauge: the largest junction radius (the outline's reach) and the
     /// mean height of the junctions on it must stay within the incidence tolerance
     /// (`2e-6` of the stone, the reproduction bar; meets themselves are identified at
-    /// `5e-5` of the stone). Both presets hold it, so a design whose girdle planes
-    /// are derived from a moving tier's meet (and whose radius therefore changes with
-    /// that tier) is refused with [`PreservationViolation::GirdleGauge`] naming the
-    /// quantity. This is independent of `max_aspect_change`, which bounds the
+    /// `3e-4` of the stone), on top of the miss the design itself has at those junctions
+    /// when that miss is above the tolerance (a junction's position is only as exact as
+    /// its meet; an exact design has no such miss). Both presets hold it, so a design
+    /// whose girdle planes are derived from a moving tier's meet (and whose radius
+    /// therefore changes with that tier) is refused with
+    /// [`PreservationViolation::GirdleGauge`] naming the quantity. This is independent of
+    /// `max_aspect_change`, which bounds the
     /// length-to-width ratio and says nothing about the outline's absolute size. The
     /// projection's own residuals keep preferring the original gauge even when this
     /// is `false`; only the final acceptance test is relaxed.
@@ -249,6 +250,18 @@ impl PreservationPolicy {
         fixed_outline: false,
         lock_girdle_gauge: true,
         bounds_follow_turn: true,
+    };
+    /// The bound for an Optimize run that keeps the design's look: angles are fine-tuned,
+    /// and the proportions and junctions stay within a few percent of the original.
+    pub const KEEP_LOOK: Self = Self {
+        max_junction_displacement: 0.05,
+        max_aspect_change: 0.05,
+        max_table_percent_change: 5.0,
+        max_depth_change: 0.05,
+        max_girdle_change: 0.02,
+        fixed_outline: false,
+        lock_girdle_gauge: true,
+        bounds_follow_turn: false,
     };
     /// The wide policy the census measures raw deltas under. No stone reaches these limits,
     /// so a candidate is refused only for the topology and gauge reasons. Never a product

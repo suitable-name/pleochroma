@@ -29,7 +29,9 @@ tracing = { workspace = true }
 [features]
 default = ["sqlite"]
 # The SQLite store (`crate::db`) and the one importer helper that writes to it
-# (`local::apply_imported_extras`). Every native consumer keeps it on.
+# (`local::apply_imported_extras`). The readers of a stored design file
+# (`local::preview_axis_of_bytes`, `local::extras_of_bytes`) are not gated. Every native
+# consumer keeps it on.
 sqlite = ["dep:rusqlite"]
 
 [dev-dependencies]

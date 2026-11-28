@@ -1,4 +1,4 @@
-//! The Android entry point: `android_main`, called by the NativeActivity glue on the
+//! The Android entry point: `android_main`, called by the `NativeActivity` glue on the
 //! thread it creates for the app.
 //!
 //! It installs logging, starts Slint's Android backend with a listener that forwards the
@@ -22,22 +22,27 @@ use slint::android::{
 use crate::platform_android::{AndroidPlatform, init_logging};
 
 /// Called by the `android-activity` glue once the native activity exists.
+#[expect(
+    clippy::no_mangle_with_rust_abi,
+    clippy::needless_pass_by_value,
+    reason = "the android-activity crate looks up this exact symbol and calls it with the Rust ABI and an owned AndroidApp"
+)]
 #[unsafe(no_mangle)]
 fn android_main(app: AndroidApp) {
     init_logging();
     tracing::info!("Pleochroma starting (android_main)");
-    if catch_unwind(AssertUnwindSafe(|| start(app))).is_err() {
+    if catch_unwind(AssertUnwindSafe(|| start(&app))).is_err() {
         tracing::error!("android_main ended by a panic; the backtrace is in the log above");
     }
 }
 
 /// Starts the backend, the platform and the UI, and runs until the activity is destroyed.
-fn start(app: AndroidApp) {
+fn start(app: &AndroidApp) {
     if let Err(error) = slint::android::init_with_event_listener(app.clone(), forward_lifecycle) {
         tracing::error!(%error, "could not start Slint's Android backend");
         return;
     }
-    let platform = match AndroidPlatform::new(&app) {
+    let platform = match AndroidPlatform::new(app) {
         Ok(platform) => platform,
         Err(error) => {
             tracing::error!(%error, "could not set up the Android platform services");

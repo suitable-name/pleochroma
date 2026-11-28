@@ -216,7 +216,7 @@ fn the_centre_pixel_of_a_top_view_hits_the_table() {
     let facet = rig
         .viewport
         .facet_at(VIEW.0 / 2.0, VIEW.1 / 2.0)
-        .expect("a facet at the centre");
+        .expect("a facet at the center");
     let tier = rig
         .viewport
         .tier_of_facet(facet)

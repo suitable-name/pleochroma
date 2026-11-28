@@ -2,9 +2,11 @@ import { Theme } from "../../theme.slint";
 import { SolidPreviewModel } from "../../models/solid_preview.slint";
 import { ViewportModel } from "../../models/viewport.slint";
 import { EditorModel } from "../../models/editor.slint";
+import { OpticalModel } from "../../models/optical.slint";
 
-// The pictures of the Edit viewport and the notes drawn with them: the solid image, the traced
-// image, the combined view's layers, the Diagram image, the refusal card and the placeholder.
+// The pictures of the design viewport and the notes drawn with them: the solid image, the traced
+// image, the optical diagnostics layer, the combined view's layers, the Diagram image, the refusal
+// card and the placeholder.
 // Mounted by `SolidViewportView` (`components/solid_viewport.slint`) below its pointer handling:
 // it fills the viewport and handles no pointer event. `is_dragging`, `diagram_zoom`,
 // `diagram_pan_x` and `diagram_pan_y` are the viewport's own gesture state.
@@ -14,11 +16,17 @@ export component SolidViewportLayers inherits Rectangle {
     in property <length> diagram_pan_x: 0px;
     in property <length> diagram_pan_y: 0px;
 
-    // Before a real design is installed only the startup placeholder exists. The empty-state
-    // card grid (`EditorViewportOverlay`) starts below the toolbar, so none of the pictures is
-    // drawn: the placeholder's render would otherwise show through around the toolbar's pills.
-    property <bool> placeholder_only: EditorModel.enabled && !EditorModel.has_design;
+    // Before a real design is installed only the startup placeholder exists (the picture's owner
+    // is the placeholder, `ViewportModel.view_owner` 0). The empty-state card grid
+    // (`EditorViewportOverlay`) starts below the toolbar, so none of the pictures is drawn: the
+    // placeholder's render would otherwise show through around the toolbar's pills. A library
+    // design on the picture is drawn even while the editor has no design.
+    property <bool> placeholder_only: EditorModel.enabled && !EditorModel.has_design && ViewportModel.view_owner == 0;
     property <bool> ray_refused: !root.placeholder_only && SolidPreviewModel.ray_selected && ViewportModel.trace_refusal != "";
+    // The material is refused for a Path-Traced picture: the traced image is dimmed to a bare
+    // silhouette, a last good frame still orients better than a blank, and the banner
+    // (`ProblemBanner`) says why.
+    property <bool> path_refused: !root.placeholder_only && SolidPreviewModel.path_selected && ViewportModel.trace_refusal != "";
     // A combined view while the Cut slider has the design cut back and the traced image has
     // not caught up with the cut yet: the flat-shaded solid, which always shows the cut
     // stone, stands in for the stale render (with its edges on top) instead of a dimmed
@@ -38,7 +46,7 @@ export component SolidViewportLayers inherits Rectangle {
         height: 100%;
         source: ViewportModel.render_image;
         image-fit: contain;
-        opacity: root.ray_refused ? 0.15 : 1.0;
+        opacity: (root.ray_refused || root.path_refused) ? 0.15 : 1.0;
     }
 
     if root.ray_refused: Rectangle {
@@ -99,7 +107,7 @@ export component SolidViewportLayers inherits Rectangle {
         height: 100%;
         source: ViewportModel.render_image;
         image-fit: contain;
-        opacity: (SolidPreviewModel.trace_matches_solid || root.is_dragging) ? 1.0 : 0.5;
+        opacity: root.path_refused ? 0.15 : ((SolidPreviewModel.trace_matches_solid || root.is_dragging) ? 1.0 : 0.5);
     }
     if !root.placeholder_only && SolidPreviewModel.combined && !root.ray_refused && SolidPreviewModel.has_solid_edges && (SolidPreviewModel.trace_matches_solid || root.is_dragging || root.cut_shows_solid): Image {
         width: 100%;
@@ -126,8 +134,20 @@ export component SolidViewportLayers inherits Rectangle {
         wrap: word-wrap;
     }
 
-    // Both Ray-Traced choices show the base color only: the same note as the Live Render
-    // footnote (`gem_viewport.slint`), when the material has a color pattern.
+    // The optical diagnostics: a separate transparent image over the Path-Traced render, while the
+    // render is current and the diagnostics are on.
+    if !root.placeholder_only && SolidPreviewModel.path_selected && ViewportModel.has_render && ViewportModel.trace_refusal == "" && !ViewportModel.trace_stale && OpticalModel.enabled && OpticalModel.ready: Image {
+        width: min(root.width, root.height * OpticalModel.aspect);
+        height: self.width / OpticalModel.aspect;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        source: OpticalModel.image;
+        image-rendering: pixelated;
+        image-fit: fill;
+    }
+
+    // Both Ray-Traced choices show the base color only: the footnote says so when the material has
+    // a color pattern.
     if SolidPreviewModel.ray_selected && ViewportModel.render_color_zone_swatches.length > 0: Text {
         x: 8px;
         y: root.height - self.height - 8px;
@@ -177,7 +197,7 @@ export component SolidViewportLayers inherits Rectangle {
             // actions it names live in other panels this viewport cannot reach, so they are
             // named, not linked.
             text: EditorModel.tiers.length == 0
-                ? "Nothing to show yet -- start with New, Load Selected from the catalogue, or Open."
+                ? "Nothing to show yet -- start with New, a design from the library, or Open."
                 : ((SolidPreviewModel.view_mode == 0 || SolidPreviewModel.view_mode == 3) ? "Solve to preview" : "Nothing rendered yet");
             font-size: 13px;
             color: Theme.text-muted;

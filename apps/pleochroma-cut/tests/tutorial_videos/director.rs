@@ -124,7 +124,7 @@ pub fn film(ctx: &mut Ctx<'_>, cfg: &Config, id: &str) -> Result<(), String> {
     let catalog = GuideCatalog::new();
     let guide = catalog
         .get(id)
-        .ok_or_else(|| format!("the catalogue has no guide with the id {id:?}"))?;
+        .ok_or_else(|| format!("the catalog has no guide with the id {id:?}"))?;
     if cfg.allow_inject {
         return Err("PLEOCHROMA_VIDEOS_ALLOW_INJECT is forbidden for tutorial recordings".into());
     }

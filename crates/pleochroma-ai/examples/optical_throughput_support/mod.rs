@@ -9,12 +9,11 @@ use pleochroma::{
     geometry::{
         GpuFacetPlane, StoneGeometry,
         cuts::StandardGemCuts,
-        stone_metrics::{SolidStatus, build_solid_mesh},
+        stone_metrics::{SolidStatus, build_solid_mesh, measure_solid_with_vertices},
     },
     optics::materials::GemMaterial,
-    render_setup::measure_model_width,
 };
-use pleochroma_ai::gpu_optics::{OpticalDiagnostics, ScoredOptics};
+use pleochroma_ai::gpu_optics::{FanExtent, OpticalDiagnostics, ScoredOptics};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -80,7 +79,7 @@ pub struct Fixture {
     name: &'static str,
     planes: Vec<GpuFacetPlane>,
     pub material: GemMaterial,
-    pub half_width: f32,
+    pub extent: FanExtent,
 }
 
 impl Fixture {
@@ -121,18 +120,22 @@ impl Fixture {
         if !matches!(build_solid_mesh(&exact), SolidStatus::Closed(_)) {
             return Err(format!("builtin fixture is not a closed solid: {name}"));
         }
-        let width = measure_model_width(&planes)
-            .filter(|width| width.is_finite() && *width > 0.0)
+        let (metrics, vertices) = measure_solid_with_vertices(&exact)
+            .filter(|(metrics, _)| metrics.width_axis.is_finite() && metrics.width_axis > 0.0)
             .ok_or_else(|| format!("fixture width is not measurable: {name}"))?;
-        let half_width = (width * 0.5) as f32;
-        if !half_width.is_finite() || half_width <= 0.0 {
-            return Err(format!("invalid quantized fan half-width: {name}"));
+        let half_width = (metrics.width_axis * 0.5) as f32;
+        let bounding_radius = vertices.iter().map(|v| v.length()).fold(0.0, f64::max) as f32;
+        if !half_width.is_finite() || half_width <= 0.0 || !bounding_radius.is_finite() {
+            return Err(format!("invalid quantized fan extent: {name}"));
         }
         Ok(Self {
             name,
             planes,
             material,
-            half_width,
+            extent: FanExtent {
+                half_width,
+                bounding_radius,
+            },
         })
     }
 
@@ -142,7 +145,8 @@ impl Fixture {
 
     pub fn description(&self) -> Value {
         json!({"name": self.name, "planes": self.planes.len(),
-            "material": self.material.name, "half_width": self.half_width, "closed": true})
+            "material": self.material.name, "half_width": self.extent.half_width,
+            "bounding_radius": self.extent.bounding_radius, "closed": true})
     }
 }
 

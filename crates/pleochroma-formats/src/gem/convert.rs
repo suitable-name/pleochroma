@@ -1,7 +1,8 @@
 //! [`gem_to_asc_schedule`]: a decoded `.gem` design as `.asc` cutting instructions.
 
 use super::model::{GemDesign, GemFacet};
-use crate::asc::{AscLineEnding, AscParseError, AscSchedule, AscTier};
+use crate::asc::{AscLineEnding, AscParseError, AscSchedule, AscTier, one_line};
+use std::collections::HashMap;
 
 /// The refractive index (quartz) used when the file's is missing, not finite or not
 /// above 1, which [`crate::asc::parse_asc`] would reject. Mirrors the `.gcs`
@@ -12,8 +13,8 @@ const DEFAULT_REFRACTIVE_INDEX: f64 = 1.54;
 /// [`AscParseError::MAX_GEAR_TEETH`]. Mirrors the `.gcs` converter's default.
 const DEFAULT_GEAR: i32 = 96;
 
-/// The symmetry order used when the file's is zero or negative. Mirrors the `.gcs`
-/// converter's default.
+/// The symmetry order used when the file's is zero, negative or beyond
+/// [`AscParseError::MAX_GEAR_TEETH`]. Mirrors the `.gcs` converter's default.
 const DEFAULT_SYMMETRY: u32 = 1;
 
 /// A tooth position within this distance of a whole tooth is written as that
@@ -61,20 +62,40 @@ pub fn snap_index(raw: f64, teeth: f64) -> f64 {
 /// to `footnotes`; `gemcad_version` is `"5.0"`. A preform section is not
 /// converted; a warning records that it was present.
 ///
-/// The schedule always parses back through [`crate::asc::parse_asc`] once written:
-/// a gear of zero teeth or beyond [`AscParseError::MAX_GEAR_TEETH`] becomes 96, a
-/// symmetry order of zero or less becomes 1, a refractive index that is missing, not
-/// finite or not above 1 becomes 1.54, and a gear offset that is not finite becomes
-/// 0. Each substitution is named in `warnings`, and the tier indices are computed
-/// with the substituted gear.
+/// Headings, footnotes and instructions are collapsed onto one line (a `.gem` string
+/// may hold any line break).
+///
+/// The schedule parses back through [`crate::asc::parse_asc`] once written, as long as the
+/// design has a facet: a gear of zero teeth or beyond [`AscParseError::MAX_GEAR_TEETH`]
+/// becomes 96, a symmetry order of zero or less, or beyond the same bound, becomes 1, a
+/// refractive index that is missing, not finite or not above 1 becomes 1.54, a gear
+/// offset that is not finite becomes 0, and a tier angle, mast or index that is not
+/// finite becomes 0 (an index: tooth 0, written as the gear's tooth count). Each
+/// substitution is named in `warnings`, and the tier indices are computed with the
+/// substituted gear. A design without facets converts to a schedule without tiers, which
+/// `parse_asc` rejects; a warning says so.
 #[must_use]
 pub fn gem_to_asc_schedule(design: &GemDesign) -> AscSchedule {
     let mut warnings = Vec::new();
     let header = checked_header(design, &mut warnings);
-    let tiers = group_tiers(&design.facets)
+    let mut tiers: Vec<AscTier> = group_tiers(&design.facets)
         .iter()
         .map(|group| build_tier(&design.facets, &header, group))
         .collect();
+    for (k, tier) in tiers.iter_mut().enumerate() {
+        for field in tier.replace_non_finite(f64::from(header.gear.unsigned_abs())) {
+            warnings.push(format!(
+                "tier #{k} ({}): the {field} is not finite; 0 assumed",
+                tier.name
+            ));
+        }
+    }
+    if tiers.is_empty() {
+        warnings.push(
+            "the .gem file has no facets; the schedule has no tiers, so it cannot be read back"
+                .to_string(),
+        );
+    }
     if let Some(preform) = &design.preform {
         warnings.push(format!(
             "the .gem file embeds a preform design with {} facet(s); it is not part of these \
@@ -89,8 +110,8 @@ pub fn gem_to_asc_schedule(design: &GemDesign) -> AscSchedule {
         symmetry_order: header.symmetry,
         mirror: design.mirror,
         refractive_index: header.refractive_index,
-        headers: non_empty(&design.headings),
-        footnotes: non_empty(&design.footnotes),
+        headers: one_line_non_empty(&design.headings),
+        footnotes: one_line_non_empty(&design.footnotes),
         tiers,
         warnings,
         line_ending: AscLineEnding::default(),
@@ -126,11 +147,13 @@ fn checked_header(design: &GemDesign, warnings: &mut Vec<String>) -> CheckedHead
         0.0
     };
     let symmetry = match u32::try_from(design.symmetry) {
-        Ok(order) if order > 0 => order,
+        Ok(order) if (1..=AscParseError::MAX_GEAR_TEETH).contains(&order) => order,
         _ => {
             warnings.push(format!(
-                "the .gem file states a symmetry order of {}; {DEFAULT_SYMMETRY} assumed",
-                design.symmetry
+                "the .gem file states a symmetry order of {}, outside 1..={}; \
+                 {DEFAULT_SYMMETRY} assumed",
+                design.symmetry,
+                AscParseError::MAX_GEAR_TEETH
             ));
             DEFAULT_SYMMETRY
         }
@@ -153,31 +176,58 @@ fn checked_header(design: &GemDesign, warnings: &mut Vec<String>) -> CheckedHead
     }
 }
 
-/// The non-empty strings of `slots`, in order.
-fn non_empty(slots: &[String]) -> Vec<String> {
-    slots.iter().filter(|s| !s.is_empty()).cloned().collect()
+/// The strings of `slots` that are not empty, each on one line, in order.
+fn one_line_non_empty(slots: &[String]) -> Vec<String> {
+    slots
+        .iter()
+        .map(|s| one_line(s))
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
-/// `true` when `a` and `b` describe the same plane setting (angle and distance).
-fn same_setting(a: &GemFacet, b: &GemFacet) -> bool {
-    let (angle_a, angle_b) = (a.angle_deg(), b.angle_deg());
-    (angle_a - angle_b).abs() <= SAME_TIER_EPS
-        && angle_a.is_sign_negative() == angle_b.is_sign_negative()
-        && (a.distance() - b.distance()).abs() <= SAME_TIER_EPS
+/// A facet's plane setting: its signed angle and its distance from the centre.
+#[derive(Clone, Copy)]
+struct Setting {
+    angle: f64,
+    distance: f64,
+}
+
+impl Setting {
+    fn of(facet: &GemFacet) -> Self {
+        Self {
+            angle: facet.angle_deg(),
+            distance: facet.distance(),
+        }
+    }
+
+    /// `true` when `self` and `other` describe the same plane setting (angle and
+    /// distance).
+    fn matches(self, other: Self) -> bool {
+        (self.angle - other.angle).abs() <= SAME_TIER_EPS
+            && self.angle.is_sign_negative() == other.angle.is_sign_negative()
+            && (self.distance - other.distance).abs() <= SAME_TIER_EPS
+    }
 }
 
 /// Facet positions grouped by tier number (and plane setting), in order of first
-/// appearance. A linear search keeps the order deterministic.
+/// appearance. The groups of one tier number are found through a map from the number,
+/// each facet's setting is computed once, and a facet joins the first group of its tier
+/// number whose first facet has the same setting.
 fn group_tiers(facets: &[GemFacet]) -> Vec<Vec<usize>> {
+    let settings: Vec<Setting> = facets.iter().map(Setting::of).collect();
     let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut groups_of_tier: HashMap<i32, Vec<usize>> = HashMap::new();
     for (k, facet) in facets.iter().enumerate() {
-        let existing = groups.iter_mut().find(|group| {
-            let first = &facets[group[0]];
-            first.tier == facet.tier && same_setting(first, facet)
-        });
-        match existing {
-            Some(group) => group.push(k),
-            None => groups.push(vec![k]),
+        let of_this_tier = groups_of_tier.entry(facet.tier).or_default();
+        let existing = of_this_tier
+            .iter()
+            .copied()
+            .find(|&g| settings[groups[g][0]].matches(settings[k]));
+        if let Some(g) = existing {
+            groups[g].push(k);
+        } else {
+            of_this_tier.push(groups.len());
+            groups.push(vec![k]);
         }
     }
     groups
@@ -201,8 +251,8 @@ fn build_tier(facets: &[GemFacet], header: &CheckedHeader, group: &[usize]) -> A
                 name_parts.push(name);
             }
         }
-        if notes.is_empty() && !facet.instructions.is_empty() {
-            notes.clone_from(&facet.instructions);
+        if notes.is_empty() {
+            notes = one_line(&facet.instructions);
         }
     }
     AscTier {

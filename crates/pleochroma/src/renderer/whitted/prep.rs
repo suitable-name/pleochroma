@@ -13,6 +13,13 @@ use crate::{
 
 use super::{WhittedDecline, env::WhittedEnv, frost, tint::BinnedAbsorption};
 
+/// The deepest chain [`WhittedPrep::new`] prepares.
+///
+/// A larger `max_bounces` is clamped to it. A
+/// clear stone can trap a branch in total internal reflection with its weight intact, so only
+/// this depth ends the chain, on the CPU and in the shader that reads `max_depth`.
+pub const MAX_DEPTH: u32 = 128;
+
 /// A refractive-index chain and the RGB channels its radiance contributes to.
 #[derive(Clone, Copy, Debug)]
 pub struct Chain {
@@ -99,7 +106,7 @@ impl<'a> WhittedPrep<'a> {
             frost,
             rgb_to_xyz: rgb_to_xyz(),
             white_balance,
-            max_depth: scene.max_bounces,
+            max_depth: scene.max_bounces.min(MAX_DEPTH),
             taps: ray.sanitized().aa_taps,
         })
     }

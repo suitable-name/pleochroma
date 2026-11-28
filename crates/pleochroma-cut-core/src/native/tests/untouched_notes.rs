@@ -1,6 +1,7 @@
 //! An untouched import's own `G`-field notes survive a solve/export round
-//! trip verbatim.
+//! trip verbatim, also through the design file a save writes and an open reads.
 
+use super::fixtures::reopen;
 use crate::{design::Design, preform::PreformSpec};
 
 /// "PC 46.019 For Fun" (`pc46019.asc`) by Michiko Huyhn. Its G-field notes
@@ -35,22 +36,25 @@ F Leave #4 frosted\n";
 
 /// Imports `asc_text` untouched, solves and re-exports it, and asserts every tier's
 /// `G`-field text came back exactly as the file stated it, verbatim across the
-/// round trip.
+/// round trip. The same holds for the design after a save and an open.
 fn assert_untouched_import_preserves_notes_on_export(asc_text: &str) {
     let schedule = pleochroma_formats::asc::parse_asc(asc_text).expect("fixture must parse");
     let design = Design::from_asc_schedule(PreformSpec::block(2.0, 1.0, 2.0), &schedule);
-    let solved = design
-        .solve()
-        .expect("every tier is import-pinned to a ScaleReference, so this always solves");
-    let exported = design.to_asc_schedule_from_solved(&solved);
+    let reopened = reopen(&design).design;
+    for (label, design) in [("imported", &design), ("reopened", &reopened)] {
+        let solved = design
+            .solve()
+            .expect("every tier is import-pinned to a ScaleReference, so this always solves");
+        let exported = design.to_asc_schedule_from_solved(&solved);
 
-    assert_eq!(exported.tiers.len(), schedule.tiers.len());
-    for (original, exported_tier) in schedule.tiers.iter().zip(&exported.tiers) {
-        assert_eq!(
-            exported_tier.notes, original.notes,
-            "tier {:?}: an untouched import's G-field text must survive export verbatim",
-            original.name
-        );
+        assert_eq!(exported.tiers.len(), schedule.tiers.len(), "{label}");
+        for (original, exported_tier) in schedule.tiers.iter().zip(&exported.tiers) {
+            assert_eq!(
+                exported_tier.notes, original.notes,
+                "{label} tier {:?}: an untouched import's G-field text must survive export verbatim",
+                original.name
+            );
+        }
     }
 }
 

@@ -166,6 +166,74 @@ fn oversize_dimensions_are_refused_before_allocating() {
     );
 }
 
+/// Dimensions whose byte product wraps `u64` are `TooLarge` under every encoding, including
+/// the ones where the wrapped product is zero (2^31 x 2^31 x 12 is 3 x 2^64) or a small
+/// number a `Raw` payload could match (2147529989 x 2147437308 x 12 is 3 x 2^64 + 500 496).
+#[test]
+fn dimensions_whose_byte_product_wraps_are_too_large() {
+    for encoding in supported_encodings() {
+        for (width, height) in [(1_u32 << 31, 1_u32 << 31), (2_147_529_989, 2_147_437_308)] {
+            let err = decode_payload(encoding, 0, &[], width, height).unwrap_err();
+            assert_eq!(
+                err,
+                RadianceError::TooLarge { width, height },
+                "{encoding:?}"
+            );
+        }
+    }
+    let mut acc = vec![Vec3::ONE; 1];
+    assert_eq!(
+        PayloadDecoder::new()
+            .decode_and_add(RAW, 0, &[], 1 << 31, 1 << 31, &mut acc)
+            .unwrap_err(),
+        RadianceError::TooLarge {
+            width: 1 << 31,
+            height: 1 << 31
+        }
+    );
+}
+
+/// A raw payload in a byte buffer that is not 4-byte aligned is summed and decoded value by
+/// value instead of being refused.
+#[test]
+fn a_misaligned_raw_payload_is_read_value_by_value() {
+    let pixels = [Vec3::new(1.0, 2.0, 3.0), Vec3::new(0.5, 0.25, 4.0)];
+    let mut backing = vec![0_u8];
+    backing.extend_from_slice(super::as_bytes(&pixels));
+    let shifted = &backing[1..];
+    let raw_len = u32::try_from(shifted.len()).unwrap();
+
+    let mut decoder = PayloadDecoder::new();
+    let read_back = decoder.decode_to_vec(RAW, raw_len, shifted, 2, 1).unwrap();
+    assert_eq!(read_back, pixels);
+    let mut acc = vec![Vec3::ONE; 2];
+    let dropped = decoder
+        .decode_and_add(RAW, raw_len, shifted, 2, 1, &mut acc)
+        .unwrap();
+    assert_eq!(dropped, 0);
+    assert_eq!(acc, [Vec3::new(2.0, 3.0, 4.0), Vec3::new(1.5, 1.25, 5.0)]);
+}
+
+/// One encoder and one decoder serve a large payload and then a small one: the scratch keeps
+/// its high-water length, and the small payload still round-trips bit for bit.
+#[test]
+fn a_small_payload_after_a_large_one_round_trips_on_the_same_codecs() {
+    let large = smooth_payload(4096);
+    let small = to_bytes(&mixed_bits(3 * 5, 3));
+    for encoding in supported_encodings() {
+        let mut encoder = PayloadEncoder::new(encoding);
+        let mut decoder = PayloadDecoder::new();
+        for (raw, width, height) in [(&large, 64, 64), (&small, 5, 1), (&large, 64, 64)] {
+            let frame = encoder.encode(raw);
+            let output = decoder
+                .decode_to_vec(frame.encoding, frame.raw_len, frame.bytes, width, height)
+                .unwrap();
+            let decoded_bytes: Vec<u8> = bytemuck::cast_slice(&output).to_vec();
+            assert_eq!(&decoded_bytes, raw, "{encoding:?} {width}x{height}");
+        }
+    }
+}
+
 /// The exact boundary of check 1 (the module doc comment's ordered list) --
 /// `16 * 2_796_202 * 12 == 536_870_784`, 128 bytes under
 /// `framing::MAX_FRAME_LEN` (`536_870_912`). At this size the dimensions themselves pass,

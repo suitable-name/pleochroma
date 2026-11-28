@@ -1,4 +1,5 @@
 use super::*;
+use pleochroma_cut_core::TierId;
 
 /// [`Edit::RetargetAngles`], with one tier and with several.
 #[test]
@@ -27,10 +28,9 @@ fn retarget_angles_multi_tier_round_trips() {
         // Two DISTINCT indices -- the repeated-index case is covered separately
         // below; this is the ordinary multi-tier case.
         let first = rng.index(design.tiers.len());
+        // The fixture has five tiers, so the next one is never the first.
         let second = (first + 1) % design.tiers.len();
-        if first == second {
-            continue; // a one-tier fixture: nothing else to retarget alongside it.
-        }
+        assert_ne!(first, second, "the fixture holds more than one tier");
         let changes = vec![
             (
                 first,
@@ -89,13 +89,7 @@ fn batch_retarget_and_material_round_trips() {
             Edit::SetMaterial {
                 material: Box::new(MaterialSelection {
                     name: Some("Sapphire".to_string()),
-                    specific_gravity_override: None,
-                    refractive_index_override: None,
-                    body_color_override: None,
-                    body_color_bands_override: None,
-                    absorption_path_scale_override: None,
-                    color_pattern_override: None,
-                    color_variant_override: None,
+                    ..MaterialSelection::none()
                 }),
             },
         ]);
@@ -111,7 +105,14 @@ fn generated_concave_tier(rng: &mut Lcg) -> ConcaveTier {
     ConcaveTier {
         name: format!("Groove {}", rng.index(99)),
         angle_deg: rng.range_f64(-60.0, -10.0),
-        indices: (0..count).map(|_| f64::from(rng.index_u32(16))).collect(),
+        // One position in each quarter of the wheel, so no two repeat (a concave tier refuses a
+        // repeated position).
+        indices: (0..count)
+            .map(|quarter| {
+                let quarter = u32::try_from(quarter).unwrap_or(0);
+                f64::from(4 * quarter + rng.index_u32(4))
+            })
+            .collect(),
         instructions: String::new(),
         tool: ConcaveTool::Cylinder,
         tool_azimuth_deg: rng.range_f64(0.0, 90.0),
@@ -326,5 +327,55 @@ fn modify_concave_tier_rejects_an_invalid_tier_without_mutating() {
                 .is_err()
         );
         assert_eq!(design, before);
+    }
+}
+
+/// The concave edits that name an id: inserting a tier under its own id, restoring an id and
+/// restoring the indices all invert exactly, and the ids come back with them.
+#[test]
+fn insert_and_restore_concave_edits_round_trip_with_their_ids() {
+    for &seed in &SEEDS {
+        let mut rng = Lcg::new(seed);
+        let design = concave_fixture(&mut rng);
+        let count = design.concave_tiers.len();
+        let fresh = TierId(design.next_tier_id + 10);
+
+        let index = rng.index(count + 1);
+        let tier = generated_concave_tier(&mut rng);
+        assert_round_trips(
+            design.clone(),
+            &Edit::InsertConcaveTier {
+                index,
+                tier,
+                id: fresh,
+            },
+            "InsertConcaveTier",
+        );
+
+        let at = rng.index(count);
+        let mut restored = design.clone();
+        let inverse = restored
+            .apply_edit(Edit::RestoreConcaveTierId {
+                index: at,
+                id: fresh,
+            })
+            .expect("the concave tier exists");
+        assert_eq!(restored.concave_tier_ids[at], fresh, "seed {seed}");
+        restored.apply_edit(inverse).expect("the old id goes back");
+        assert_eq!(
+            restored.concave_tier_ids, design.concave_tier_ids,
+            "seed {seed}: the old id is back in its slot"
+        );
+
+        // A snapshot that differs from the tier's indices (one position more), since restoring
+        // what the tier already holds changes nothing and `assert_round_trips` refuses a no-op.
+        let mut snapshot = design.concave_tiers[at].indices.clone();
+        snapshot.push(snapshot.iter().copied().fold(0.0, f64::max) + 1.0);
+        let tiers = vec![(at, snapshot)];
+        assert_round_trips(
+            design,
+            &Edit::RestoreConcaveIndices { tiers },
+            "RestoreConcaveIndices",
+        );
     }
 }

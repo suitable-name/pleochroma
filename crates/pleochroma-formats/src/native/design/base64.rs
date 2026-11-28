@@ -4,21 +4,37 @@
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
+/// The character of the 6 bits of `word` that start `shift` bits from the bottom.
+fn sextet_char(word: u32, shift: u32) -> char {
+    char::from(ALPHABET[((word >> shift) & 0x3f) as usize])
+}
+
 /// Encodes `bytes` as padded standard base64 on a single line.
 pub(super) fn encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = u32::from(chunk.first().copied().unwrap_or(0));
-        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
-        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
-        let word = (b0 << 16) | (b1 << 8) | b2;
-        for shift in [18u32, 12, 6, 0].into_iter().take(chunk.len() + 1) {
-            let index = ((word >> shift) & 0x3f) as usize;
-            out.push(char::from(ALPHABET.get(index).copied().unwrap_or(b'A')));
+    let (triples, tail) = bytes.as_chunks::<3>();
+    for &[b0, b1, b2] in triples {
+        let word = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.push(sextet_char(word, 18));
+        out.push(sextet_char(word, 12));
+        out.push(sextet_char(word, 6));
+        out.push(sextet_char(word, 0));
+    }
+    match *tail {
+        [b0] => {
+            let word = u32::from(b0) << 16;
+            out.push(sextet_char(word, 18));
+            out.push(sextet_char(word, 12));
+            out.push_str("==");
         }
-        for _ in chunk.len()..3 {
+        [b0, b1] => {
+            let word = (u32::from(b0) << 16) | (u32::from(b1) << 8);
+            out.push(sextet_char(word, 18));
+            out.push(sextet_char(word, 12));
+            out.push(sextet_char(word, 6));
             out.push('=');
         }
+        _ => {}
     }
     out
 }
@@ -42,26 +58,34 @@ pub(super) fn decode(text: &str) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    let quads = bytes.len() / 4;
-    for (position, quad) in bytes.as_chunks::<4>().0.iter().enumerate() {
-        let padding = quad.iter().rev().take_while(|&&b| b == b'=').count();
-        if padding > 2 || (padding > 0 && position + 1 != quads) {
-            return None;
-        }
-        let mut word = 0u32;
-        for &byte in quad.iter().take(4 - padding) {
-            word = (word << 6) | sextet(byte)?;
-        }
-        let padding_count = u32::try_from(padding).expect("padding is at most 2");
-        word <<= 6 * padding_count;
-        // Non-zero bits under the padding would be dropped silently: refuse, so a
-        // decoded value always re-encodes to the exact text it came from.
-        if padding > 0 && word & ((1u32 << (8 * padding_count)) - 1) != 0 {
-            return None;
-        }
-        for shift in [16u32, 8, 0].into_iter().take(3 - padding) {
-            out.push(((word >> shift) & 0xff) as u8);
-        }
+    let (quads, _) = bytes.as_chunks::<4>();
+    let Some((last, body)) = quads.split_last() else {
+        return Some(out);
+    };
+    // Every quad but the last is full: a `=` among them is not a sextet and refuses the text.
+    for &[c0, c1, c2, c3] in body {
+        let word = (sextet(c0)? << 18) | (sextet(c1)? << 12) | (sextet(c2)? << 6) | sextet(c3)?;
+        out.push(((word >> 16) & 0xff) as u8);
+        out.push(((word >> 8) & 0xff) as u8);
+        out.push((word & 0xff) as u8);
+    }
+    let padding = last.iter().rev().take_while(|&&b| b == b'=').count();
+    if padding > 2 {
+        return None;
+    }
+    let mut word = 0u32;
+    for &byte in last.iter().take(4 - padding) {
+        word = (word << 6) | sextet(byte)?;
+    }
+    let padding_count = u32::try_from(padding).expect("padding is at most 2");
+    word <<= 6 * padding_count;
+    // Non-zero bits under the padding would be dropped silently: refuse, so a
+    // decoded value always re-encodes to the exact text it came from.
+    if padding > 0 && word & ((1u32 << (8 * padding_count)) - 1) != 0 {
+        return None;
+    }
+    for shift in [16u32, 8, 0].into_iter().take(3 - padding) {
+        out.push(((word >> shift) & 0xff) as u8);
     }
     Some(out)
 }

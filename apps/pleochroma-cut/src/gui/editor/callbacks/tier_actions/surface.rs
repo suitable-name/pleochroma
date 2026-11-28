@@ -15,7 +15,6 @@
 
 use std::{
     cell::RefCell,
-    collections::BTreeSet,
     rc::Rc,
     sync::{Arc, Mutex},
 };
@@ -30,7 +29,7 @@ use crate::{
     gui::{
         editor::{
             state::EditorState,
-            view::{SolidLastSolved, refresh_editor_panel_stale},
+            view::{SolidLastSolved, refresh_editor_panel_finish_only},
         },
         show_toast,
     },
@@ -118,22 +117,19 @@ fn tier_with_finish(current: Option<&TierSurface>, finish: SurfaceFinish) -> Opt
     .normalised()
 }
 
-/// Whether `surface` has an entry of its own for the facet at `position`.
-fn has_facet_entry(surface: &TierSurface, position: f64) -> bool {
-    surface
-        .facets
-        .iter()
-        .any(|(at, _)| (at - position).abs() < SAME_FACET_EPSILON)
-}
-
-/// The override list entry of the facet at `position`: `0` follows the tier, else `1` plus the
-/// menu position of the facet's grade.
-fn facet_option_of(surface: Option<&TierSurface>, position: f64) -> i32 {
-    surface
-        .filter(|surface| has_facet_entry(surface, position))
-        .map_or(0, |surface| {
-            grade_index(surface.finish_at(position).grade) + 1
-        })
+/// The override list entry of the facet at `position` on an index wheel of `gear` teeth (so `0`
+/// and the gear are one tooth): `0` follows the tier, else `1` plus the menu position of the
+/// facet's grade.
+fn facet_option_of(surface: Option<&TierSurface>, position: f64, gear: f64) -> i32 {
+    surface.map_or(0, |surface| {
+        let finish = surface.finish_at_on_gear(position, gear);
+        // A facet without an entry of its own answers with the tier's finish itself.
+        if std::ptr::eq(finish, &raw const surface.finish) {
+            0
+        } else {
+            grade_index(finish.grade) + 1
+        }
+    })
 }
 
 /// `current` with the facet at `position` set to override-list entry `option`: `0` follows the
@@ -196,6 +192,7 @@ fn inspector_state(design: &Design, tier: Option<usize>, facet_pick: i32) -> Ins
         .and_then(|position| indices.get(position))
         .copied();
     let custom = finish.grade == SurfaceGrade::Custom;
+    let gear = f64::from(design.meta.gear_teeth_abs().max(1));
     InspectorState {
         grade: grade_index(finish.grade),
         controls: Controls {
@@ -211,7 +208,7 @@ fn inspector_state(design: &Design, tier: Option<usize>, facet_pick: i32) -> Ins
         facet_labels: indices.iter().map(|&at| position_label(at)).collect(),
         facet_positions: indices.iter().map(|&at| at as f32).collect(),
         facet_pick: pick,
-        facet_option: picked.map_or(0, |at| facet_option_of(surface, at)),
+        facet_option: picked.map_or(0, |at| facet_option_of(surface, at, gear)),
     }
 }
 
@@ -269,7 +266,7 @@ impl Wiring {
                 show_toast(&ui, &e.to_string(), "error");
                 return;
             }
-            refresh_editor_panel_stale(&ui, &self.render_ctx, &st, &BTreeSet::new());
+            refresh_editor_panel_finish_only(&ui, &self.render_ctx, &mut st);
             push_frosted_planes(&ui, &self.render_ctx, &self.solid_last_solved, &st);
             publish_selected_tier(&ui, &st.design);
         }
@@ -531,12 +528,15 @@ mod tests {
     #[test]
     fn a_facet_override_is_set_read_and_cleared() {
         let tier = TierSurface::of_tier(SurfaceFinish::of_grade(SurfaceGrade::Fine));
-        assert_eq!(facet_option_of(Some(&tier), 24.0), 0);
+        assert_eq!(facet_option_of(Some(&tier), 24.0, 96.0), 0);
         // Option 1 + the menu position of Prepolish (4).
         let set = tier_with_facet_option(Some(&tier), 24.0, 5).expect("a surface");
-        assert_eq!(facet_option_of(Some(&set), 24.0), 5);
-        assert_eq!(set.finish_at(24.0).grade, SurfaceGrade::Prepolish);
-        assert_eq!(facet_option_of(Some(&set), 48.0), 0);
+        assert_eq!(facet_option_of(Some(&set), 24.0, 96.0), 5);
+        assert_eq!(
+            set.finish_at_on_gear(24.0, 96.0).grade,
+            SurfaceGrade::Prepolish
+        );
+        assert_eq!(facet_option_of(Some(&set), 48.0, 96.0), 0);
         // Follow Tier clears it, and an ideal tier with nothing left is a clear.
         let cleared = tier_with_facet_option(Some(&set), 24.0, 0).expect("the tier stays");
         assert_eq!(cleared.facets.len(), 0);

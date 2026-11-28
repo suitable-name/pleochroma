@@ -34,7 +34,9 @@ pub fn check_gear_quantization(design: &Design) -> Vec<ManufacturabilityWarning>
         for &requested in &tier.indices {
             let achievable = requested.round();
             let delta = requested - achievable;
-            if delta.abs() > GEAR_QUANTIZATION_EPS {
+            // A NaN or infinite index has no tooth either: `delta` is NaN there and would
+            // fail every comparison.
+            if !delta.is_finite() || delta.abs() > GEAR_QUANTIZATION_EPS {
                 warnings.push(ManufacturabilityWarning::FractionalIndex {
                     tier_index,
                     tier_id: design.tier_id_at_or_synthetic(tier_index),

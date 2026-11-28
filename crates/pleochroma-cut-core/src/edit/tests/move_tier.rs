@@ -87,25 +87,13 @@ fn move_tier_out_of_range_is_rejected_without_mutating_the_design() {
     let err = design
         .apply_edit(Edit::MoveTier { from: 1, to: 9 })
         .expect_err("to=9 is out of range for a 4-tier design");
-    assert_eq!(
-        err,
-        EditError {
-            index: 9,
-            tier_count: 4
-        }
-    );
+    assert_eq!(err, EditError::at(9, 4));
     assert_eq!(design, before);
 
     let err = design
         .apply_edit(Edit::MoveTier { from: 9, to: 1 })
         .expect_err("from=9 is out of range for a 4-tier design");
-    assert_eq!(
-        err,
-        EditError {
-            index: 9,
-            tier_count: 4
-        }
-    );
+    assert_eq!(err, EditError::at(9, 4));
     assert_eq!(design, before);
 }
 

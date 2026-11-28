@@ -38,4 +38,4 @@ pub use import::test_gem;
 /// Re-exported for `gui::editor::native_io`'s Open...: a picked `.gem`/`.gcs` file is
 /// converted to `.asc` cutting instructions exactly the way Import converts one.
 pub use import::{ForeignFormat, convert_foreign_design, converted_asc_file_name};
-pub use import::{apply_measured_metadata, catch_file_panic, merge_reimport_metadata};
+pub use import::{apply_measured_metadata, catch_file_panic};

@@ -67,7 +67,7 @@ fn a_plain_block_has_its_box_volume_and_a_centred_mesh() {
         low = low.min(p);
         high = high.max(p);
     }
-    assert!((low + high).length() < 1e-9, "the box centre is the origin");
+    assert!((low + high).length() < 1e-9, "the box center is the origin");
     assert!((high - low - DVec3::new(10.0, 8.0, 6.0)).length() < 1e-9);
 }
 

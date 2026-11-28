@@ -33,7 +33,7 @@
 //! hybrid passes (the tile split of the export thread) keep the host path.
 
 use std::sync::{
-    Mutex, PoisonError,
+    Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
@@ -520,8 +520,10 @@ impl Drop for GpuResidentRun<'_> {
         let Some(mutex) = &self.backend.renderer else {
             return;
         };
-        // Never recover a poisoned lock into a decision, only free what this run holds.
-        let mut renderer = mutex.lock().unwrap_or_else(PoisonError::into_inner);
-        renderer.release_resident(self.owner);
+        // A poisoned renderer is replaced on recovery and takes the run's buffers with it, so
+        // nothing is freed in a state a panic left unknown.
+        if let Ok(mut renderer) = mutex.lock() {
+            renderer.release_resident(self.owner);
+        }
     }
 }

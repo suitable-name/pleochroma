@@ -140,28 +140,22 @@ pub fn enforce_limit(
     Ok(evicted)
 }
 
-/// Deletes everything inside `root` (the "Clear path cache" button); returns the entries deleted.
+/// Deletes every cache folder under `root` (the "Clear path cache" button); returns the folders
+/// deleted.
 ///
-/// The root folder itself stays. A missing root is already clear.
+/// Only folders named like a [`CacheKey`] are deleted, as everywhere in this module: the root
+/// itself and any other file or folder in it stay. A missing root is already clear.
 ///
 /// # Errors
 ///
-/// Returns the first I/O error; entries deleted before it stay deleted.
+/// Returns the first I/O error; folders deleted before it stay deleted.
 pub fn clear(root: &Path) -> io::Result<usize> {
-    let entries = match fs::read_dir(root) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(error),
-    };
-    let mut paths: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
-    paths.sort();
     let mut removed = 0;
-    for path in paths {
-        if path.is_dir() {
-            fs::remove_dir_all(&path)?;
-        } else {
-            fs::remove_file(&path)?;
-        }
+    for entry in scan(root)? {
+        let Some(key) = CacheKey::from_hex(&entry.key) else {
+            continue;
+        };
+        fs::remove_dir_all(KeyFolder::folder_path(root, &key))?;
         removed += 1;
     }
     Ok(removed)

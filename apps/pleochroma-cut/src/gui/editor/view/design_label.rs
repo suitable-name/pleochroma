@@ -62,8 +62,8 @@ mod tests {
     #[test]
     fn a_remembered_file_of_another_design_is_never_shown() {
         assert_eq!(
-            design_label_for(Some("catalogue.asc"), Some(Path::new("/x/other.psdd"))),
-            "catalogue.asc"
+            design_label_for(Some("catalog.asc"), Some(Path::new("/x/other.psdd"))),
+            "catalog.asc"
         );
     }
 
@@ -72,7 +72,7 @@ mod tests {
         assert_eq!(
             design_label_for(Some("stone.asc"), None),
             "stone.asc",
-            "a catalogue or converted design"
+            "a catalog or converted design"
         );
         assert_eq!(design_label_for(None, None), "Untitled design");
         assert_eq!(

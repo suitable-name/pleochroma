@@ -9,7 +9,7 @@ use super::{
     MeetTarget,
 };
 use crate::{
-    design::{CutMeet, Design},
+    design::{CutMeet, Design, is_horizontal_angle},
     templates::TEMPLATES,
 };
 use pleochroma::geometry::{meet_solver::MeetConstraint, plane::tier_is_crown_side};
@@ -34,7 +34,7 @@ fn meetings(design: &Design) -> Vec<(usize, Vec<usize>)> {
 fn turned_flatter(design: &Design) -> Design {
     let mut turned = design.clone();
     for tier in &mut turned.tiers {
-        if tier.is_girdle() || tier.angle_deg == 0.0 {
+        if tier.is_girdle() || is_horizontal_angle(tier.angle_deg) {
             continue;
         }
         if tier_is_crown_side(tier.angle_deg) {

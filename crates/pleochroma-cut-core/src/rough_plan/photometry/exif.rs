@@ -1,5 +1,5 @@
-//! A small EXIF reader for JPEG files: exposure time, f-number, ISO, white-balance mode and
-//! the camera's make and model.
+//! A small EXIF reader for JPEG, PNG and TIFF files: exposure time, f-number, ISO,
+//! white-balance mode, the orientation and the camera's make and model.
 //!
 //! It reads only what the consistency check needs and never
 //! fails: a file it cannot parse gives an empty [`CaptureMeta`].
@@ -36,7 +36,7 @@ impl Tiff<'_> {
         let at = self.u32(field)? as usize;
         let numerator = f64::from(self.u32(at)?);
         let denominator = f64::from(self.u32(at.checked_add(4)?)?);
-        (denominator > 0.0).then(|| numerator / denominator)
+        (denominator > 0.0).then_some(numerator / denominator)
     }
 
     /// An ASCII value: inline when it fits the four bytes of the field, else at the offset.
@@ -57,21 +57,28 @@ impl Tiff<'_> {
         let Some(entries) = self.u16(ifd) else {
             return;
         };
+        let Some(first) = ifd.checked_add(2) else {
+            return;
+        };
         for i in 0..usize::from(entries) {
-            let at = ifd + 2 + 12 * i;
-            let (Some(tag), Some(kind), Some(count)) =
-                (self.u16(at), self.u16(at + 2), self.u32(at + 4))
-            else {
+            let Some(at) = first.checked_add(12 * i) else {
                 return;
             };
-            visit(tag, kind, count as usize, at + 8);
+            let (Some(tag), Some(kind), Some(count), Some(field)) = (
+                self.u16(at),
+                at.checked_add(2).and_then(|a| self.u16(a)),
+                at.checked_add(4).and_then(|a| self.u32(a)),
+                at.checked_add(8),
+            ) else {
+                return;
+            };
+            visit(tag, kind, count as usize, field);
         }
     }
 }
 
 /// The metadata of a TIFF-structured EXIF block (the bytes after `Exif\0\0`).
-#[must_use]
-pub fn parse_tiff_exif(block: &[u8]) -> CaptureMeta {
+fn parse_tiff_exif(block: &[u8]) -> CaptureMeta {
     let mut meta = CaptureMeta::default();
     let little = match block.get(0..2) {
         Some(b"II") => true,
@@ -89,9 +96,10 @@ pub fn parse_tiff_exif(block: &[u8]) -> CaptureMeta {
         return meta;
     };
     let mut exif_ifd = None;
-    tiff.each_entry(ifd0 as usize, |tag, _kind, count, field| match tag {
+    tiff.each_entry(ifd0 as usize, |tag, kind, count, field| match tag {
         0x010F => meta.camera_make = tiff.text(field, count),
         0x0110 => meta.camera_model = tiff.text(field, count),
+        0x0112 if kind == 3 => meta.orientation = tiff.u16(field),
         0x8769 => exif_ifd = tiff.u32(field),
         _ => {}
     });
@@ -105,6 +113,46 @@ pub fn parse_tiff_exif(block: &[u8]) -> CaptureMeta {
         });
     }
     meta
+}
+
+/// The metadata of the `eXIf` chunk of a PNG file; empty when there is none.
+fn parse_png_exif(bytes: &[u8]) -> CaptureMeta {
+    const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+    let Some(mut rest) = bytes.strip_prefix(SIGNATURE) else {
+        return CaptureMeta::default();
+    };
+    // Each chunk: length (4, big endian), type (4), data, CRC (4).
+    while let Some((header, after)) = rest.split_first_chunk::<8>() {
+        let length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let kind = &header[4..8];
+        let Some(data) = after.get(..length) else {
+            break;
+        };
+        if kind == b"eXIf" {
+            return parse_tiff_exif(data);
+        }
+        if kind == b"IEND" {
+            break;
+        }
+        let Some(next) = length.checked_add(4).and_then(|skip| after.get(skip..)) else {
+            break;
+        };
+        rest = next;
+    }
+    CaptureMeta::default()
+}
+
+/// The metadata of a JPEG, PNG or TIFF file; empty when it carries none. A TIFF file is its own
+/// EXIF block.
+#[must_use]
+pub fn parse_image_exif(bytes: &[u8]) -> CaptureMeta {
+    if bytes.starts_with(&[0xFF, 0xD8]) {
+        parse_jpeg_exif(bytes)
+    } else if bytes.starts_with(b"\x89PNG") {
+        parse_png_exif(bytes)
+    } else {
+        parse_tiff_exif(bytes)
+    }
 }
 
 /// The metadata of a JPEG file's APP1 EXIF segment; empty when there is none.

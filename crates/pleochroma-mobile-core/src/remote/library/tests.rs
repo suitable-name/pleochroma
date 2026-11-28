@@ -145,7 +145,7 @@ fn the_query_maps_to_one_search_request() {
     let options = filter_options_via(&transport).expect("options");
     assert_eq!(options.shapes, ["Round".to_owned()]);
     assert_eq!(options.gears, [96]);
-    assert!(options.tags.is_empty());
+    assert_eq!(options.tags, [] as [String; 0]);
 }
 
 #[test]
@@ -166,7 +166,7 @@ fn a_summary_becomes_a_remote_card() {
         ("Round", 96, 61)
     );
     assert_eq!(card.ri, Some(1.72));
-    assert!(card.tags.is_empty());
+    assert_eq!(card.tags, [] as [String; 0]);
     assert!(!card.mine && !card.synced && card.ignored);
 }
 
@@ -381,7 +381,7 @@ fn the_computer_has_a_name_and_every_failure_a_sentence() {
         RemoteLibraryError::Cancelled,
         RemoteLibraryError::Failed("x".to_owned()),
     ] {
-        assert!(!error.message().is_empty());
+        assert_ne!(error.message(), "");
         assert_eq!(error.to_string(), error.message());
     }
     let gone = from_browse(BrowseError::NotFound, "Studio PC");

@@ -17,6 +17,10 @@ use pleochroma_editor::loading::{
 };
 use tracing::warn;
 
+/// The refractive index a design rebuilt from an angle table carries when the diagram has none
+/// (the same stand-in the library's reconstructed export uses).
+const PLACEHOLDER_REFRACTIVE_INDEX: f64 = 1.54;
+
 /// Why [`design_from_attachment`] could not produce a design.
 ///
 /// `concave` marks a failure of the concave (fantasy-cut) tiers a file carries. It
@@ -300,14 +304,26 @@ pub(in crate::gui::editor) fn design_from_full_record(
         None => {}
     }
 
-    let schedule = pleochroma_vault::local::reconstruct_asc_schedule(
-        &full.title,
-        full.refractive_index.as_deref(),
-        full.index_gear.as_deref(),
-        &full.angle_settings,
+    let rebuilt = pleochroma_vault::local::reconstruct_asc_schedule_checked(
+        &pleochroma_vault::local::ReconstructInput {
+            title: &full.title,
+            refractive_index: full.refractive_index.as_deref(),
+            fallback_refractive_index: PLACEHOLDER_REFRACTIVE_INDEX,
+            index_gear: full.index_gear.as_deref(),
+            symmetry_order: full.symmetry_order.as_deref(),
+            mirror: full.mirror_symmetry,
+            angle_settings: &full.angle_settings,
+        },
     )
     .map_err(|e| format!("This diagram's cutting-instructions data could not be read: {e}"))?
     .ok_or_else(|| "This diagram has no cutting-instructions data to load.".to_string())?;
+    if rebuilt.refractive_index_missing {
+        warn!(
+            "Diagram #{} has no refractive index; the loaded design carries {PLACEHOLDER_REFRACTIVE_INDEX}.",
+            full.entry_id
+        );
+    }
+    let schedule = rebuilt.schedule;
     let preform = default_preform_for_schedule(&schedule, full.lw_ratio.as_deref());
     Ok(LoadedDesign {
         design: Design::from_asc_schedule(preform, &schedule),
@@ -392,6 +408,8 @@ mod tests {
             angle_settings: Vec::new(),
             attached_files: Vec::new(),
             frosting: Vec::new(),
+            hand_edits: pleochroma_vault::model::FieldSet::EMPTY,
+            file_fields: pleochroma_vault::model::FieldSet::EMPTY,
         }
     }
 

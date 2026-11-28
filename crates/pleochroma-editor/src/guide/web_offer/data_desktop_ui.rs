@@ -186,8 +186,8 @@ fn mirror_to_other_block() -> GuideOverlay {
 fn drag_handles() -> GuideOverlay {
     GuideOverlay::new("viewing-drag-handles")
         .edit(TextEdit::line(
-            "By default an angle snaps to 0.1 degrees and a depth to 0.01. Snap turns that off.",
-            "By default an angle snaps to 0.1 degrees and a depth to 0.01. The Snap pill turns that off.",
+            "By default an angle snaps to 0.1 degrees and a depth to 0.01. Snap turns that off, and a free angle still holds to 0.01 degrees.",
+            "By default an angle snaps to 0.1 degrees and a depth to 0.01. The Snap pill turns that off, and a free angle still holds to 0.01 degrees.",
         ))
         .edit(TextEdit::line(
             "Click Snap in the toolbar above the picture. In a narrow view it is in the Show menu under the view pills: click Show, then Snap.",

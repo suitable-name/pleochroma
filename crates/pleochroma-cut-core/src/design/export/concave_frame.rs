@@ -1,9 +1,19 @@
-//! The `v0` frame for concave tools.
+//! The frames `v0` and `v1` for concave tools.
 //!
 //! **Every convention of the frame lives in this one file**, and only
 //! [`super::Design::concave_tools_from_solved`] and its siblings read it. Changing a
-//! decision means editing this file plus a reader shim keyed on
-//! [`CONCAVE_FRAME_VERSION`], which the native file records next to its concave tiers.
+//! decision means a new [`ConcaveFrame`] variant keyed on a new string, which the native
+//! file records next to its concave tiers: a stored design keeps the frame it was saved
+//! with, so its tools never move.
+//!
+//! The two frames differ in one rule, the tie-break of the contact point ([`support_vertex_in`]).
+//! `v0` takes the lexicographically smallest `(x, y, z)` of the tied vertices, which is a
+//! rule in world coordinates: two placements that are the same facet turned about the
+//! girdle axis can tie on different corners. `v1` breaks the tie in the placement's own
+//! `(u, v, n)` frame, so a rotationally symmetric concave tier gets symmetric tools. Both
+//! rules are deterministic for the same vertices; neither is stable against a change of
+//! the vertices larger than the tie tolerance, and a corner within the tolerance of the
+//! best is a tie, not an exact comparison.
 //!
 //! The geometry is `f64` throughout; [`primitive_for`] narrows to `f32` exactly
 //! once, like `to_halfspace_f64` does for planes in the opposite direction. The one
@@ -16,22 +26,61 @@
     reason = "frame algebra (u, v, n, x, y, z) follows the derivation in plan §4.4; longer names would hide the formulas"
 )]
 
+use core::cmp::Ordering;
+
 use glam::{DVec3, Vec3};
 use pleochroma::geometry::{
     cuts::StandardGemCuts,
     plane::tier_is_crown_side,
-    stone_metrics::{SolidMetrics, measure_solid_with_vertices},
+    stone_metrics::SolidMetrics,
     tool::{ToolPrimitive, ToolSweep},
 };
 
 use crate::design::{ConcaveTier, ConcaveTool, ToolMotion};
 
-/// The frame this file implements.
+/// The frame a new design gets.
 ///
-/// Must equal `pleochroma_formats::native::CONCAVE_FRAME_V0`, which the native file
-/// writes next to concave tiers. A reader checks it before trusting a design, and an
-/// unknown frame string is refused, never reinterpreted.
-pub const CONCAVE_FRAME_VERSION: &str = "v0";
+/// Must equal `pleochroma_formats::native::CONCAVE_FRAME_V1`, which the native file
+/// writes next to concave tiers of a new design. A reader checks the string before
+/// trusting a design, and an unknown frame string is refused, never reinterpreted.
+pub const CONCAVE_FRAME_VERSION: &str = "v1";
+
+/// A concave frame: the set of conventions that turn a concave tier into tools.
+///
+/// A design carries the frame it was made with ([`crate::design::Design::concave_frame`]).
+/// A file that says `v0` is resolved by the `v0` rule for as long as it lives and is saved
+/// as `v0` again; a new design is [`Self::V1`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ConcaveFrame {
+    /// The first frame: the contact point's tie-break takes the lexicographically smallest
+    /// `(x, y, z)`.
+    V0,
+    /// The contact point's tie-break takes the smallest `p · u`, then the smallest `p · v`,
+    /// in the placement's dop frame.
+    #[default]
+    V1,
+}
+
+impl ConcaveFrame {
+    /// The string the native file records for this frame.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::V0 => "v0",
+            Self::V1 => "v1",
+        }
+    }
+
+    /// The frame a native file's `concave_frame` string names, `None` for any other string.
+    #[must_use]
+    pub const fn from_file_str(text: &str) -> Option<Self> {
+        match text.as_bytes() {
+            b"v0" => Some(Self::V0),
+            b"v1" => Some(Self::V1),
+            _ => None,
+        }
+    }
+}
 
 /// Reciprocation half-stroke for `CYL`, `CON`, `CIR` and `DSC`, times `W`.
 ///
@@ -76,8 +125,7 @@ pub const fn stone_width(metrics: &SolidMetrics) -> f64 {
 const FALLBACK_INCLUDED_ANGLE_DEG: f64 = 90.0;
 
 /// Vertices whose support value is within this fraction of the stone width `W` of the
-/// best count as tied, and ties go to the lexicographically smallest vertex, so float
-/// noise on a facet's own vertices cannot pick a different corner on a different platform.
+/// best count as tied; [`ConcaveFrame`] says which of the tied vertices a frame takes.
 ///
 /// The flat normals are `f32`, so the corners of one flat facet differ in `v · n`
 /// by about `1e-7 · W` along any direction that is not that facet's exact normal;
@@ -132,34 +180,72 @@ pub fn dop_frame(
     (u, n_unit.cross(u), n)
 }
 
-/// The vertex of `vertices` furthest along `n`; ties (within `1e-6 · width`)
-/// go to the lexicographically smallest `(x, y, z)` by `f64::total_cmp`.
+/// Orders two points by `x`, then `y`, then `z`, with `f64::total_cmp`.
+fn lexicographic(a: &DVec3, b: &DVec3) -> Ordering {
+    a.x.total_cmp(&b.x)
+        .then(a.y.total_cmp(&b.y))
+        .then(a.z.total_cmp(&b.z))
+}
+
+/// The vertex of `vertices` furthest along the frame normal `dop.2`, with the tie-break
+/// of `frame`.
+///
+/// Vertices within `1e-6 · width` of the best `p · n` are tied. `V0` takes the
+/// lexicographically smallest `(x, y, z)` of them (by `f64::total_cmp`); it reads only `n`.
+/// `V1` takes the smallest `p · u` of the tied vertices, then, among those within the same
+/// tolerance of that `p · u`, the smallest `p · v`, with `(u, v, n)` = `dop` ([`dop_frame`]);
+/// the rule depends only on the placement's own frame, so two placements that are the same
+/// facet turned about the girdle axis take the corresponding corner. A last tie goes to the
+/// lexicographically smallest `(x, y, z)`.
 ///
 /// `width` is the stone width `W`. Takes the vertices as given, so the resolver can
 /// enumerate them once for every placement.
 #[must_use]
-pub fn support_vertex(vertices: &[DVec3], n: DVec3, width: f64) -> Option<DVec3> {
-    let best = vertices.iter().map(|v| v.dot(n)).max_by(f64::total_cmp)?;
+pub fn support_vertex_in(
+    frame: ConcaveFrame,
+    vertices: &[DVec3],
+    dop: DopFrame,
+    width: f64,
+) -> Option<DVec3> {
+    let (u, v, n) = dop;
+    let best = vertices.iter().map(|p| p.dot(n)).max_by(f64::total_cmp)?;
     let eps = SUPPORT_TIE_REL_EPS * width.abs();
-    vertices
+    let tied: Vec<DVec3> = vertices
         .iter()
         .copied()
-        .filter(|v| v.dot(n) >= best - eps)
+        .filter(|p| p.dot(n) >= best - eps)
+        .collect();
+    if frame == ConcaveFrame::V0 {
+        return tied.into_iter().min_by(lexicographic);
+    }
+    let along_u = tied.iter().map(|p| p.dot(u)).min_by(f64::total_cmp)?;
+    tied.into_iter()
+        .filter(|p| p.dot(u) <= along_u + eps)
         .min_by(|a, b| {
-            a.x.total_cmp(&b.x)
-                .then(a.y.total_cmp(&b.y))
-                .then(a.z.total_cmp(&b.z))
+            a.dot(v)
+                .total_cmp(&b.dot(v))
+                .then_with(|| lexicographic(a, b))
         })
 }
 
-/// Support point of the convex polytope `planes` (`n · x ≤ m`) in direction `n`:
-/// the first point a tool pressed along `−n` would touch.
+/// Support point of the convex polytope `planes` (`n · x ≤ m`) under `frame`.
 ///
-/// `None` when the planes do not bound a solid.
+/// It is given in the dop frame `dop` ([`dop_frame`]), whose third vector is the direction
+/// pressed along: the first point a tool pressed along `−n` would touch.
+///
+/// `None` when the planes do not bound a solid. The resolver measures the stone once for every
+/// placement and calls [`support_vertex_in`] itself; this one-shot form is for the tests.
+#[cfg(test)]
 #[must_use]
-pub fn contact_point(planes: &[(DVec3, f64)], n: DVec3) -> Option<DVec3> {
+pub fn contact_point_in(
+    frame: ConcaveFrame,
+    planes: &[(DVec3, f64)],
+    dop: DopFrame,
+) -> Option<DVec3> {
+    use pleochroma::geometry::stone_metrics::measure_solid_with_vertices;
+
     let (metrics, vertices) = measure_solid_with_vertices(planes)?;
-    support_vertex(&vertices, n, stone_width(&metrics))
+    support_vertex_in(frame, &vertices, dop, stone_width(&metrics))
 }
 
 /// Tool centre: `c0 + W·(X·u + Y·v − Z·n)`, where `Z > 0` moves the tool **into** the

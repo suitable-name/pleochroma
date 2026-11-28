@@ -2,6 +2,10 @@
 
 use crate::renderer::engine::RayOptions;
 
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "the taps are fixed across all pixels and backends bit for bit: a plain multiply and add, not a fused one"
+)]
 const fn radical_inverse(mut index: u32, base: u32) -> f32 {
     let reciprocal = 1.0 / base as f32;
     let mut place = reciprocal;

@@ -71,7 +71,7 @@ fn embedded_custom_material_is_restored_and_missing_snapshot_is_not_diamond() {
     let loaded = load_design_data(&record(&design, Some(&snapshot)), 128).unwrap();
     assert_eq!(
         loaded.authored_material.unwrap().gem,
-        native::gem_material_from_custom_snapshot("Trainer Custom", &snapshot)
+        native::try_gem_material_from_custom_snapshot("Trainer Custom", &snapshot).unwrap()
     );
     assert!(
         load_design_data(&record(&design, None), 128)

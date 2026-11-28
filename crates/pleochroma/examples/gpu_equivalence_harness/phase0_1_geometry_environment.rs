@@ -1,6 +1,6 @@
 //! Phase 0 (GPU self-determinism, struct-layout echoes, RNG bit-exactness) and
 //! Phase 1 (geometry/environment: camera ray generation, `intersect_polyhedron`,
-//! studio environment sampling, CIE 1931 CMF integration, von Kries white balance,
+//! studio environment sampling, CIE 1931 CMF integration, the HDR environment lookup,
 //! and the furnace anchor) checks.
 
 use pleochroma::renderer::{
@@ -11,9 +11,11 @@ use pleochroma::renderer::{
     },
 };
 
+#[cfg(not(feature = "stone-shadow"))]
+use crate::summary::{NO_STONE_SHADOW, record_skipped};
 use crate::{
     common::{LayoutCheckFn, report_image_comparison_material},
-    summary::{UlpComparison, UlpTier, record_ulp},
+    summary::{UlpComparison, UlpTier, record_check, record_ulp},
 };
 
 // ~10^6 (pixel, sample, bounce) tuples: 4096 pixels * 64 samples * 4 bounces = 1,048,576.
@@ -30,7 +32,12 @@ fn report_layout_check(ctx: &GpuContext) -> bool {
         std::mem::size_of::<GpuGemMaterial>()
     );
     let result = layout_check::run(ctx);
-    if result.passed() {
+    let recorded = record_check(
+        "layout echo: GpuGemMaterial",
+        result.output_bytes.len(),
+        result.passed(),
+    );
+    if recorded {
         println!("PASS");
         return true;
     }
@@ -67,7 +74,12 @@ fn report_phase1_layout_checks(ctx: &GpuContext) -> bool {
     for (label, check_fn) in checks {
         print!("[Tier 1] Phase 1 struct-layout echo test ({label}) ... ");
         let result = check_fn(ctx);
-        if result.passed() {
+        let recorded = record_check(
+            &format!("layout echo: {label}"),
+            result.output_bytes.len(),
+            result.passed(),
+        );
+        if recorded {
             println!("PASS");
         } else {
             all_passed = false;
@@ -99,7 +111,11 @@ fn report_rng_check(ctx: &GpuContext) -> bool {
         rng_check::NUM_BOUNCES,
     );
     let result = rng_check::run(ctx, NUM_PIXELS, NUM_SAMPLES);
-    let tier1_passed = result.tier1_passed();
+    let tier1_passed = record_check(
+        "RNG Tier 1 bit-exactness",
+        result.total_records,
+        result.tier1_passed(),
+    );
     if tier1_passed {
         println!("PASS ({} records compared)", result.total_records);
     } else {
@@ -167,7 +183,12 @@ fn report_determinism_check(ctx: &GpuContext) -> bool {
         "[Tier 0] GPU self-determinism ({DET_PIXELS} pixels x {DET_SAMPLES} samples, two runs) ... "
     );
     let result = determinism_check::run(ctx, DET_PIXELS, DET_SAMPLES);
-    if result.passed() {
+    let recorded = record_check(
+        "GPU self-determinism, two runs",
+        result.num_pixels as usize,
+        result.passed(),
+    );
+    if recorded {
         println!("PASS (two runs byte-identical across {DET_PIXELS} pixels)");
         return true;
     }
@@ -242,7 +263,12 @@ fn report_camera_check(ctx: &GpuContext) -> bool {
 fn report_polyhedron_check(ctx: &GpuContext) -> bool {
     print!("[Tier 2] Phase 1 intersect_polyhedron case bank (57-facet round brilliant) ... ");
     let result = polyhedron_check::run(ctx);
-    if result.passed() {
+    let recorded = record_check(
+        "intersect_polyhedron case bank",
+        result.total_cases,
+        result.passed(),
+    );
+    if recorded {
         println!(
             "PASS ({} cases, {} whitelisted grazing ties)",
             result.total_cases, result.whitelisted_ties
@@ -268,7 +294,12 @@ fn report_polyhedron_check(ctx: &GpuContext) -> bool {
 fn report_tool_check(ctx: &GpuContext) -> bool {
     print!("[Tier 2] Concave tools: intersect / contains / shading normal vs CPU ... ");
     let result = tool_check::run(ctx);
-    if result.passed() {
+    let recorded = record_check(
+        "concave tools: intersect / contains / shading normal",
+        result.compared,
+        result.passed(),
+    );
+    if recorded {
         println!(
             "PASS ({} comparisons, {} on tool surfaces, {} knife-edge excluded)",
             result.compared, result.tool_hits, result.excluded_knife_edge
@@ -294,6 +325,8 @@ fn report_ulp_check<Case: Clone + std::fmt::Debug>(
     result: &environment_check::UlpCheckResult<Case>,
 ) -> bool {
     print!("[Tier 2] {label} ... ");
+    // A check that compared nothing (an empty readback) proves nothing.
+    let passed = result.passed() && result.total_comparisons > 0;
     record_ulp(&UlpComparison {
         tier: UlpTier::Tier2,
         label,
@@ -302,8 +335,12 @@ fn report_ulp_check<Case: Clone + std::fmt::Debug>(
         max_raw_ulp: result.max_raw_ulp,
         exempted: result.exempted_count,
         budget: Some(result.budget),
-        passed: result.passed(),
+        passed,
     });
+    if result.total_comparisons == 0 {
+        println!("FAIL (0 comparisons)");
+        return false;
+    }
     if result.passed() {
         println!(
             "PASS ({} comparisons, max genuine ULP = {}, max raw ULP = {}, {} exempted near-zero)",
@@ -337,7 +374,11 @@ fn report_furnace_check(ctx: &GpuContext) -> bool {
         NUM_PIXELS as usize * (NUM_SAMPLES as usize)
     );
     let result = furnace_check::run(ctx);
-    let passed = result.passed();
+    let passed = record_check(
+        "furnace anchor (Phase 1)",
+        result.total_tuples,
+        result.passed(),
+    );
     record_ulp(&UlpComparison {
         tier: UlpTier::Furnace,
         label: "furnace anchor per-tuple CPU vs GPU",
@@ -404,11 +445,13 @@ pub fn run_phase0_and_phase1_checks(ctx: &GpuContext) -> bool {
     let phase1_layout_passed = report_phase1_layout_checks(ctx);
     let camera_passed = report_camera_check(ctx);
     let polyhedron_passed = report_polyhedron_check(ctx);
-    let tool_passed = report_tool_check(ctx)
-        && report_image_comparison_material(
-            "Diamond, concave (table dimple + crown groove)",
-            &estimator_check::run_image_comparison_concave(ctx),
-        );
+    // Both operands run, so a failing tool check still prints and records the image comparison.
+    let tool_check_passed = report_tool_check(ctx);
+    let concave_passed = report_image_comparison_material(
+        "Diamond, concave (table dimple + crown groove)",
+        &estimator_check::run_image_comparison_concave(ctx),
+    );
+    let tool_passed = tool_check_passed && concave_passed;
     let cmf_result = environment_check::run_cmf(ctx);
     let cmf_passed = report_ulp_check("cie_1931_cmf", &cmf_result);
     let blackbody_result = environment_check::run_blackbody(ctx);
@@ -417,6 +460,8 @@ pub fn run_phase0_and_phase1_checks(ctx: &GpuContext) -> bool {
     let studio_env_passed = report_ulp_check("sample_studio_environment", &studio_env_result);
     let sun_nee_result = environment_check::run_sun_nee(ctx);
     let sun_nee_passed = report_ulp_check("daylight_sun_nee", &sun_nee_result);
+    let hdr_env_result = environment_check::run_hdr_env_radiance(ctx);
+    let hdr_env_passed = report_ulp_check("hdr_env_radiance_at", &hdr_env_result);
     #[cfg(feature = "stone-shadow")]
     let shadow_lookup_passed = report_ulp_check(
         "tray shadow lookup",
@@ -427,7 +472,7 @@ pub fn run_phase0_and_phase1_checks(ctx: &GpuContext) -> bool {
     );
     #[cfg(not(feature = "stone-shadow"))]
     let shadow_lookup_passed = {
-        println!("tray shadow lookup: skipped (built without stone-shadow)");
+        record_skipped("tray shadow lookup", NO_STONE_SHADOW);
         true
     };
     let mirror_floor_passed = report_ulp_check(
@@ -438,9 +483,6 @@ pub fn run_phase0_and_phase1_checks(ctx: &GpuContext) -> bool {
                 .expect("a finite plane and a positive reflectance"),
         ),
     );
-    let white_balance_result = environment_check::run_white_balance(ctx);
-    let white_balance_passed =
-        report_ulp_check("compute_illuminant_white_balance", &white_balance_result);
     let furnace_passed = report_furnace_check(ctx);
 
     layout_passed
@@ -454,8 +496,8 @@ pub fn run_phase0_and_phase1_checks(ctx: &GpuContext) -> bool {
         && blackbody_passed
         && studio_env_passed
         && sun_nee_passed
+        && hdr_env_passed
         && shadow_lookup_passed
         && mirror_floor_passed
-        && white_balance_passed
         && furnace_passed
 }

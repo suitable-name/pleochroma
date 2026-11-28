@@ -8,9 +8,9 @@
 //! (`pleochroma-cut`'s `gui::rough_colour::store`) reads and writes the vault tables with these
 //! codecs.
 //!
-//! * [`frame`]: the rough-to-stone rigid map ([`rough_to_stone_frame`], [`zones_in_stone_frame`])
-//!   and a stone's box-symmetric poses ([`pose_variant`], [`candidate_poses`]);
-//! * [`pose`]: the cheap face-up predictor and the pose choice ([`face_up_prediction`],
+//! * [`frame`]: the rough-to-stone rigid map and a stone's box-symmetric poses
+//!   ([`pose_variant`]);
+//! * [`pose`]: the cheap face-up predictor and the pose choice ([`face_up_prediction_with_height`],
 //!   [`choose_pose`], [`PoseGoal`]);
 //! * [`adopt`]: the preview and adopted materials ([`stone_preview_material`],
 //!   [`adopt_colour`], [`adopted_material`]) and the "relative to stone" scaling
@@ -25,22 +25,29 @@ pub mod photo;
 pub mod pose;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_photo;
 
 pub use adopt::{
-    ADOPTED_SUFFIX, AdoptedColour, StonePlacement, adopt_colour, adopted_material,
-    adopted_material_name, base_zone_bands, make_relative, resolve_relative,
-    stone_preview_material,
+    ADOPTED_SUFFIX, AdoptedColour, StonePlacement, adopt_colour, adopted_material, base_zone_bands,
+    make_relative, resolve_relative, stone_preview_material,
 };
+// Reached by the tests only (the crate's code uses them through their modules).
+#[cfg(test)]
+use adopt::adopted_material_name;
 pub use codec::{
-    CodecError, MAX_TEXT_BYTES, RoughColour, ZONING_FORMAT_VERSION, check_version, decode_fit,
-    decode_zoned, encode_fit, encode_zoned,
+    CodecError, RoughColour, ZONING_FORMAT_VERSION, check_version, decode_zoned, encode_zoned,
 };
-pub use frame::{
-    DesignPlacement, POSE_COUNT, candidate_poses, pose_variant, rough_to_stone_frame,
-    zones_in_stone_frame,
-};
+#[cfg(test)]
+pub(crate) use codec::{MAX_TEXT_BYTES, decode_fit, encode_fit};
+pub use frame::{DesignPlacement, POSE_COUNT, pose_variant};
+#[cfg(test)]
+use frame::{rough_to_stone_frame, zones_in_stone_frame};
+#[cfg(test)]
+use photo::MAX_CACHED_PIXELS;
 pub use photo::{
-    MAX_CACHED_PIXELS, PhotoBlob, PhotoCodecError, PhotoEncoding, blobs_from_resampled,
-    resampled_from_blobs,
+    PhotoBlob, PhotoCodecError, PhotoEncoding, blobs_from_resampled, resampled_from_blobs,
 };
-pub use pose::{CROWN_FRACTION, FaceUp, PoseGoal, choose_pose, choose_poses, face_up_prediction};
+pub use pose::{
+    CROWN_FRACTION, FaceUp, PoseGoal, choose_pose, choose_poses, face_up_prediction_with_height,
+};

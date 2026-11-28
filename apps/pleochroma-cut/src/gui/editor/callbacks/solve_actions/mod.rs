@@ -31,7 +31,10 @@ pub(in crate::gui::editor) use optimize_outcome::{
 pub(in crate::gui::editor) use optimize_run::setup_optimize_callback;
 
 use super::super::{auto_solve, deep_solve, state::EditorState};
-use crate::{EditorModel, MainWindow, OptimizeResultRow};
+use crate::{
+    EditorModel, MainWindow, OptimizeResultRow,
+    gui::render::render_hold::{self, HoldReason},
+};
 use slint::{ComponentHandle, ModelRc, VecModel};
 use std::{
     cell::RefCell,
@@ -137,6 +140,9 @@ pub(in crate::gui::editor) fn clear_analysis_results(ui: &MainWindow) {
     // disabled until the abandoned run reports back, which can take minutes.
     ui.global::<EditorModel>().set_deep_solve_running(false);
     ui.global::<EditorModel>().set_optimize_running(false);
+    // The abandoned run no longer holds the live render either.
+    render_hold::end_installed(ui, HoldReason::DeepSolve);
+    render_hold::end_installed(ui, HoldReason::Optimize);
     ui.global::<EditorModel>().set_deep_solve_status("".into());
     ui.global::<EditorModel>()
         .set_deep_solve_status_is_problem(false);

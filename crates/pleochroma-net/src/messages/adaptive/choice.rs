@@ -107,9 +107,30 @@ impl fmt::Display for PayloadChoice {
             Self::Auto => f.write_str("auto"),
             Self::Fixed(PayloadEncoding::Raw) => f.write_str("raw"),
             Self::Fixed(PayloadEncoding::ShuffleLz4) => f.write_str("lz4"),
-            Self::Fixed(PayloadEncoding::ShuffleZstd { level }) => write!(f, "zstd:{level}"),
+            // The spelling `FromStr` reads back: a level outside 1 to `MAX_ZSTD_LEVEL` is
+            // written as the nearest level that parses, never as one that loads as `auto`.
+            Self::Fixed(PayloadEncoding::ShuffleZstd { level }) => {
+                write!(f, "zstd:{}", (*level).clamp(1, MAX_ZSTD_LEVEL))
+            }
         }
     }
+}
+
+/// The encodings a sender may use on a connection where it sent the `HELLO`: `Raw` and the
+/// family of the `WELCOME`'s [`payload_encoding`](crate::messages::Welcome::payload_encoding).
+///
+/// `WELCOME` names one encoding the other side decodes and carries no accept list, so the
+/// side that sent `HELLO` knows nothing else about it. The list is meant as the `accepts`
+/// argument of [`PayloadChoice::policy`] and [`AdaptiveEncoderPolicy::adaptive`]. An
+/// encoding this build cannot produce is left out, and `Raw` is always last.
+#[must_use]
+pub fn encodings_after_welcome(negotiated: PayloadEncoding) -> Vec<PayloadEncoding> {
+    let mut list = Vec::with_capacity(2);
+    if negotiated != PayloadEncoding::Raw && negotiated.is_supported() {
+        list.push(negotiated);
+    }
+    list.push(PayloadEncoding::Raw);
+    list
 }
 
 #[cfg(test)]
@@ -157,6 +178,39 @@ mod tests {
     fn bad_spellings_and_levels_are_refused() {
         for bad in ["", "gzip", "zstd:", "zstd:0", "zstd:23", "zstd:x", "lz4:3"] {
             assert!(bad.parse::<PayloadChoice>().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_level_outside_the_spelling_range_displays_as_one_that_parses() {
+        for level in [0, 1, 22, 23, 200] {
+            let choice = PayloadChoice::Fixed(PayloadEncoding::ShuffleZstd { level });
+            let parsed: PayloadChoice = choice.to_string().parse().unwrap();
+            assert!(!parsed.is_auto(), "level {level} loaded as auto");
+        }
+    }
+
+    #[test]
+    fn a_hello_side_sender_is_limited_to_raw_and_the_welcome_family() {
+        use PayloadEncoding::{Raw, ShuffleLz4, ShuffleZstd};
+        assert_eq!(encodings_after_welcome(Raw), [Raw]);
+        let lz4 = encodings_after_welcome(ShuffleLz4);
+        let zstd = encodings_after_welcome(ShuffleZstd { level: 3 });
+        if cfg!(feature = "compression") {
+            assert_eq!(lz4, [ShuffleLz4, Raw]);
+            assert_eq!(zstd, [ShuffleZstd { level: 3 }, Raw]);
+        } else {
+            assert_eq!(lz4, [Raw]);
+            assert_eq!(zstd, [Raw]);
+        }
+        // Whatever the policy then picks is in the negotiated family or Raw.
+        let policy = AdaptiveEncoderPolicy::adaptive(&lz4, false);
+        for tier in crate::messages::adaptive::BandwidthTier::all() {
+            let chosen = policy.choose_payload(1 << 20, tier);
+            assert!(
+                chosen == Raw || chosen.same_family(ShuffleLz4),
+                "{chosen:?}"
+            );
         }
     }
 

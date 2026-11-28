@@ -6,7 +6,7 @@
 //! [`pleochroma_editor::material::color_entries_for_design`]. Choosing "Custom..." opens the
 //! color editor under the combo (one color row, or one per direction for a pleochroic stone,
 //! `render_color::setup_render_color_callbacks`). A design can also carry a color that matches no
-//! entry -- one picked from the Live Render toolbar, a variant that is no longer listed -- and
+//! entry -- one picked from the picture toolbar, a variant that is no longer listed -- and
 //! the combo then sits on "Custom...". Applying the panel must KEEP such a color rather than reset
 //! the design to the material's own color (the combo is authoritative on Apply), so "Custom..."
 //! means "leave the color as it is".

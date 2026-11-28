@@ -82,11 +82,11 @@ pub fn scroll_to_label(
     Err(format!("{label:?} did not come into view in {component}"))
 }
 
-/// Opens the Gem Material Editor over the library's Live Render view with `material` chosen.
+/// Opens the Gem Material Editor over the Design place with `material` chosen.
 pub fn open_material_editor(sc: &Sc<'_, '_>, material: &str) -> Result<(), String> {
     sc.select_design(STUDIO)?;
+    sc.show_design();
     let name = sc.choose_material(material)?;
-    sc.show_live_view();
     let ui = sc.ui();
     let viewport = ui.global::<ViewportModel>();
     // The dialog fills its fields (and the zone list) when the selected material changes: make
@@ -106,10 +106,10 @@ pub fn open_material_editor(sc: &Sc<'_, '_>, material: &str) -> Result<(), Strin
     pump(600);
     viewport.set_material_editor_open(true);
     wait_component(sc, "MaterialEditorDialog")?;
-    // The library row's planes load in the background and, when they land, put the design's
-    // own material back on the viewport, which can be after the pick above (the start-up Live
-    // Render view keeps the event loop busy). Keep re-picking until the choice holds for a
-    // while; the selection change refills the dialog's zone list.
+    // A library row's planes load in the background and, when they land, put the row's own
+    // material back on the viewport, which can be after the pick above. Keep re-picking until
+    // the choice holds for a while; the selection change refills the dialog's zone list. The
+    // editor's design keeps the material it was given, so only a library row is picked again.
     let mut held = 0;
     let _ = Sc::wait(10, || {
         pump(100);
@@ -117,9 +117,11 @@ pub fn open_material_editor(sc: &Sc<'_, '_>, material: &str) -> Result<(), Strin
             held += 1;
         } else {
             held = 0;
-            viewport.invoke_library_material_chosen(name.as_str().into());
-            if let Some(index) = index {
-                viewport.set_selected_material_index(index);
+            if viewport.get_view_owner() != 1 {
+                viewport.invoke_library_material_chosen(name.as_str().into());
+                if let Some(index) = index {
+                    viewport.set_selected_material_index(index);
+                }
             }
         }
         held >= 15
@@ -132,7 +134,7 @@ pub fn open_material_editor(sc: &Sc<'_, '_>, material: &str) -> Result<(), Strin
     }
 }
 
-/// `new_design_dialog.png`: the New Design dialog over the Edit view.
+/// `new_design_dialog.png`: the New Design dialog over the Design place.
 ///
 /// # Errors
 ///

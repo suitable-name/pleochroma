@@ -296,11 +296,18 @@ fn open_log(window: &AppWindow, state: &Shared, name: &str) {
 fn open_log_at(window: &AppWindow, state: &Shared, index: i32) {
     let name = name_at(index);
     if let Some(name) = name {
-        if name.ends_with(".pb") {
+        if is_snapshot(&name) {
             return;
         }
         open_log(window, state, &name);
     }
+}
+
+/// Whether a stored file name is a snapshot (extension `pb`, ignoring case).
+fn is_snapshot(name: &str) -> bool {
+    std::path::Path::new(name)
+        .extension()
+        .is_some_and(|found| found.eq_ignore_ascii_case("pb"))
 }
 
 fn name_at(index: i32) -> Option<String> {
@@ -386,7 +393,7 @@ fn ask_delete(window: &AppWindow, id: i32, names: Vec<String>, locked: &[String]
         push::toast::show(window, "Nothing to delete.");
         return;
     }
-    let snapshots = remove.iter().filter(|name| name.ends_with(".pb")).count();
+    let snapshots = remove.iter().filter(|name| is_snapshot(name)).count();
     let logs = remove.len() - snapshots;
     let tracer_kept = keep.iter().any(|name| name.starts_with("tracer-"));
     let probe_kept = keep.iter().any(|name| name.starts_with("probe-"));

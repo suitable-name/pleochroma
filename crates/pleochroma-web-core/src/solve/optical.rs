@@ -411,6 +411,7 @@ impl TiltAxisData {
             brilliance: self.brilliance.as_slice().try_into().ok()?,
             extinction: self.extinction.as_slice().try_into().ok()?,
             windowing: self.windowing.as_slice().try_into().ok()?,
+            measured: true,
         })
     }
 }

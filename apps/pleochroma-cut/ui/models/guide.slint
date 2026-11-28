@@ -37,10 +37,10 @@ export struct GuideAllow {
     preform_tab: bool,
     // Deep Solve, Optimize (button and tab), Retarget, Set Baseline/Compare to Baseline, Tilt Curves.
     advanced: bool,
-    // Live Render, the Cutting Instructions/Files tabs, Ctrl+2/3, Ctrl+E to Live
-    // Render. The Edit pill, the 3D tab and Ctrl+1 always stay usable.
+    // The Cutting Instructions/Files places and Ctrl+2/3. The Design place and Ctrl+1 always
+    // stay usable.
     view_tabs: bool,
-    // Load Selected, Open/Save/Export, Open Recent and their shortcuts.
+    // Opening a library design (a click or Load Selected), Open/Save/Export, Open Recent and their shortcuts.
     file_ops: bool,
     // Undo/Redo and Ctrl+Z/Ctrl+Y.
     history: bool,
@@ -187,7 +187,7 @@ export global GuideModel {
     /// Simple-mode `if` / `visible` uses this one function instead of reading
     /// `PreferencesModel.simple_mode` directly, so the rule lives in one place.
     public pure function shows_advanced() -> bool { return !PreferencesModel.simple_mode || (root.open && root.current.allow.advanced); }
-    /// Whether the Live Render/catalogue tabs are usable.
+    /// Whether the Cutting Instructions/Files places are usable.
     public pure function allows_view_tabs() -> bool { return !root.open || root.current.allow.view_tabs; }
     /// Whether file actions (load, open, save, export) are usable.
     public pure function allows_file_ops() -> bool { return !root.open || root.current.allow.file_ops; }

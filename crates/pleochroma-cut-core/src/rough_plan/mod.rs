@@ -20,15 +20,24 @@
 //! Two caps limit a layout. The number of DIFFERENT designs ([`PlanSettings::max_designs`]) is
 //! always capped: the DPs may mix any number, and the design-cap chain ([`plan_design_cap`],
 //! `shaped::plan_shaped_design_cap`) drops the least contributing design and solves again
-//! until the best layout is within the cap. The number of stones in all
+//! until the best layout is within the cap. The chain is greedy, so a cap of one design also
+//! solves the best few designs of the equal-cell scan each alone ([`plan_single_designs`]),
+//! because the chain's survivor need not be the best single design, and a larger cap also
+//! runs a second chain that starts by dropping the second least contributing design
+//! ([`plan_design_cap_branch`]). The number of stones in all
 //! ([`PlanSettings::max_stones`]) is free by default (`0`): a layout holds as many as fit
 //! best. A stone cap is part of the search, never a cut-down of a larger layout: the order
 //! DPs solve for the best layout of at most that many stones ([`plan_rough_for_order`]; the
 //! free optimum is used when it already fits, so a cap that does not bind changes nothing),
 //! the single-design pass only enumerates grids within it, and the chain and the alternatives
 //! work inside both caps. Every ranked list keeps only layouts within both
-//! ([`rank_indices_within`]), and the refinement never re-picks a design past the design cap
+//! ([`rank_indices_valued`]), and the refinement never re-picks a design past the design cap
 //! ([`refine_capped`]) nor adds a stone.
+//!
+//! Every stage that compares layouts, stones or fits values a stone at its volume times the
+//! factor of its design's orientation rule for the pose it has (`1` without a rule): the DPs,
+//! the equal-cell pass, the refinement, the exact fits and the rankings ([`Valuer`]). The rows
+//! of a plan still show the true volume and carat.
 //!
 //! # Entry point and paths
 //!
@@ -61,14 +70,14 @@
 //!   six orders are independent, so an application can run them on six threads
 //!   sharing `&Grid`, `&PieceTable` and `&[CandidateDesign]`.
 //! - [`plan_design_cap`]: the design-cap chain from the best mixed layout down to at most
-//!   [`PlanSettings::max_designs`] designs.
+//!   [`PlanSettings::max_designs`] designs; [`plan_design_cap_branch`] its second branch.
 //! - [`plan_alternatives`]: the leave-one-out mixed alternatives (best mixed
 //!   layout's most-used design removed from the full list, Pareto front
 //!   recomputed, DP re-run, up to three times).
 //! - [`uniform_layouts`]: every design in every fully filled `a x b x c`
 //!   grid of equal cells.
 //! - [`refine`] / [`finish_plan`]: continuous optimisation of the cut
-//!   positions, then the final ranking ([`merge_and_rank`]).
+//!   positions, then the final ranking ([`merge_and_rank_valued`]).
 //! - [`plan_rough`]: all of the above, sequentially.
 //! - [`orientation`]: the crystal axis in the planner: the rough's orientation, the rules (a
 //!   resolved rule on every `CandidateDesign` multiplies a stone's value by a factor per
@@ -99,6 +108,7 @@ mod dp_capped;
 pub mod fit;
 pub mod locate;
 mod lp;
+mod lp_dual;
 pub mod orientation;
 mod pareto;
 pub mod photometry;
@@ -125,13 +135,22 @@ mod tests_lanes;
 #[cfg(test)]
 mod tests_lp;
 #[cfg(test)]
+mod tests_lp_dual;
+#[cfg(test)]
+mod tests_lp_failure;
+#[cfg(test)]
+mod tests_rules;
+#[cfg(test)]
 mod tests_stone_cap;
 mod tree;
 mod types;
 mod uniform;
 pub mod zoned_plan;
 
-pub use dp::{plan_alternatives, plan_alternatives_lanes, plan_design_cap, plan_rough_for_order};
+pub use dp::{
+    SINGLE_DESIGN_DPS, plan_alternatives, plan_alternatives_lanes, plan_design_cap,
+    plan_design_cap_branch, plan_rough_for_order, plan_single_designs,
+};
 pub use fit::*;
 pub use pareto::pareto_front;
 pub use piece::{Grid, PieceTable, build_piece_table, build_piece_table_lanes, choose_grid};
@@ -140,24 +159,24 @@ pub use placement::{
 };
 pub use plan::*;
 pub use rank::{
-    best_layout, flatten_groups, merge_and_rank, merge_and_rank_capped, merge_and_rank_within,
-    rank_indices, rank_indices_capped, rank_indices_within,
+    Valuer, best_layout_valued, flatten_groups, merge_and_rank_valued, rank_indices_valued,
 };
+#[cfg(test)]
+pub use rank::{merge_and_rank, rank_indices};
+#[cfg(test)]
+pub use refine::final_ranking;
 pub use refine::{
-    final_ranking, final_ranking_capped, final_ranking_within, finish_plan, finish_plan_lanes,
-    own_pool, refine, refine_capped,
+    final_ranking_valued, finish_plan, finish_plan_lanes, own_pool, refine, refine_capped,
 };
 pub use shape::{
     BoxFace, HullError, InclusionFault, InclusionSet, MAX_HULL_PLANES, MAX_MESH_TRIANGLES,
     MeshError, PrimitivePose, PrimitiveShape, RoughBase, RoughCut, RoughMeasure, RoughMesh,
     RoughModel, ShapeError, import_hull, import_mesh, primitive_mesh,
 };
-pub use stone_preform::{
-    StonePreform, halfspace_to_design_frame, piece_box_halfspaces, stone_preform_planes,
-};
+pub use stone_preform::{StonePreform, piece_box_halfspaces, stone_preform_planes};
 pub use types::{
-    Axis, BarCut, CandidateDesign, CutOrder, CutPlan, LayoutCaps, LayoutGroup, PlacedStone,
-    PlanInputError, PlanProgress, PlanSettings, RoughBlock, RoughLayout, SlabCut,
+    Axis, BarCut, CandidateDesign, CutOrder, CutPlan, LayoutCaps, LayoutGroup, MAX_EXTENT_MM,
+    PlacedStone, PlanInputError, PlanProgress, PlanSettings, RoughBlock, RoughLayout, SlabCut,
 };
 pub use uniform::{uniform_layouts, uniform_layouts_lanes};
 
@@ -176,7 +195,8 @@ pub(crate) const SAME_SET_CAP: usize = 3;
 pub(crate) const PASSES: usize = 3;
 /// Relative improvement below which the refinement passes stop.
 pub(crate) const REL_TOL: f64 = 1e-9;
-/// Upper bound on the summed DP operation estimate before the unit grid shrinks.
+/// Upper bound on the summed DP operation estimate before the shaped planner's unit grid
+/// shrinks (`shaped::grid`). The plain grid never reaches it.
 pub(crate) const OP_CAP: f64 = 3.0e9;
 /// The value of an infeasible piece or an unreachable DP state.
 pub(crate) const NEG: f64 = f64::NEG_INFINITY;
@@ -184,8 +204,10 @@ pub(crate) const NEG: f64 = f64::NEG_INFINITY;
 /// Plan the rough: up to 10 ranked layouts ([`FINAL_TOP`]).
 ///
 /// Runs, in order, the Pareto prune, the grid and piece table, the six
-/// cut-order DPs, the design-cap chain, the leave-one-out alternatives, the single-design
-/// pass, the refinement of the best 20 and the final ranking. `on_progress` is called
+/// cut-order DPs, the design-cap chain, the leave-one-out alternatives, with a design cap of
+/// one the single-design DPs ([`plan_single_designs`]) and with a larger cap the chain's
+/// second branch ([`plan_design_cap_branch`]), the equal-cell single-design pass,
+/// the refinement of the best 20 and the final ranking. `on_progress` is called
 /// throughout with a [`PlanProgress`]; returning `false` cancels.
 ///
 /// The list holds distinct compositions only, and at most three layouts per design set
@@ -229,19 +251,29 @@ pub fn plan_rough(
             on_progress,
         )?);
     }
-    let (capped, alternatives) = match rank::best_layout(&mixed) {
-        Some(best) => (
-            plan_design_cap(
-                &grid,
-                &clean,
-                best,
-                settings.max_designs_usize(),
-                1,
-                on_progress,
-            )?,
-            plan_alternatives(&grid, &clean, best, on_progress)?,
-        ),
-        None => (Vec::new(), Vec::new()),
+    let max_designs = settings.max_designs_usize();
+    let (capped, alternatives, singles) = match rank::best_layout_valued(&mixed, &clean) {
+        Some(best) => {
+            let mut capped = plan_design_cap(&grid, &clean, best, max_designs, 1, on_progress)?;
+            let alternatives = plan_alternatives(&grid, &clean, best, on_progress)?;
+            // A cap of one has the single-design pass for the designs the chain misses; a
+            // larger cap branches the chain on the second least contributing design.
+            let singles = if max_designs == 1 {
+                plan_single_designs(&grid, &clean, SINGLE_DESIGN_DPS, 1, on_progress)?
+            } else {
+                capped.extend(plan_design_cap_branch(
+                    &grid,
+                    &clean,
+                    best,
+                    max_designs,
+                    1,
+                    on_progress,
+                )?);
+                Vec::new()
+            };
+            (capped, alternatives, singles)
+        }
+        None => (Vec::new(), Vec::new(), Vec::new()),
     };
     let mut groups = vec![LayoutGroup {
         pool: front,
@@ -249,6 +281,7 @@ pub fn plan_rough(
     }];
     groups.extend(capped);
     groups.extend(alternatives);
+    groups.extend(singles);
     groups.push(LayoutGroup {
         pool: Vec::new(),
         layouts: uniform_layouts(rough, settings, &clean, on_progress)?,

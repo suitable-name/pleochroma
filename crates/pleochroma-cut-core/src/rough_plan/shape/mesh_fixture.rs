@@ -350,6 +350,19 @@ pub fn stone_enters_box(
     region: ([f64; 3], [f64; 3]),
 ) -> bool {
     let (lo, hi) = (DVec3::from(region.0), DVec3::from(region.1));
+    let (centre, axes, half) = stone_box(layout, stone, hulls);
+    box_enters(centre, axes, half, lo, hi)
+}
+
+/// The centre, the axes and the half extents (mm) of the box of `stone`.
+///
+/// A box-model stone is its axis-aligned box; an exact fit is its design's box (from `hulls`)
+/// under its pose.
+fn stone_box(
+    layout: &RoughLayout,
+    stone: &PlacedStone,
+    hulls: &[DesignHull],
+) -> (DVec3, [DVec3; 3], DVec3) {
     let centre = DVec3::from(stone.pose.center_mm);
     if layout.exact_fit {
         let hull = hulls
@@ -361,9 +374,52 @@ pub fn stone_enters_box(
             half = half.max(DVec3::from(*v).abs());
         }
         let axes = stone.pose.axes.map(DVec3::from);
-        box_enters(centre, axes, half * stone.pose.mm_per_unit, lo, hi)
+        (centre, axes, half * stone.pose.mm_per_unit)
     } else {
         let half = DVec3::from(stone.stone_size_mm) * 0.5;
-        box_enters(centre, [DVec3::X, DVec3::Y, DVec3::Z], half, lo, hi)
+        (centre, [DVec3::X, DVec3::Y, DVec3::Z], half)
     }
+}
+
+/// How far inside its own surface the sample points of a stone lie, as a fraction of its half
+/// extents.
+const SAMPLE_SHRINK: f64 = 1.0e-4;
+
+/// The 27 points of a 3 x 3 x 3 lattice over the box of `stone` (see [`stone_enters_box`] for
+/// the box): the corners, the edge and face centres and the centre, pulled in by
+/// [`SAMPLE_SHRINK`] so that none lies on the stone's own surface.
+pub fn stone_sample_points(
+    layout: &RoughLayout,
+    stone: &PlacedStone,
+    hulls: &[DesignHull],
+) -> Vec<DVec3> {
+    let (centre, axes, half) = stone_box(layout, stone, hulls);
+    let reach = half * (1.0 - SAMPLE_SHRINK);
+    let steps = [-1.0, 0.0, 1.0];
+    let mut points = Vec::with_capacity(27);
+    for along_0 in steps {
+        for along_1 in steps {
+            for along_2 in steps {
+                points.push(
+                    centre
+                        + axes[0] * (reach.x * along_0)
+                        + axes[1] * (reach.y * along_1)
+                        + axes[2] * (reach.z * along_2),
+                );
+            }
+        }
+    }
+    points
+}
+
+/// The part of [`NOTCH`] that no wall of [`noisy_c_shape`] reaches with the jitter `jitter`.
+///
+/// The noise moves the back wall (`x = 10`) and the two side walls (`y = 5`, `y = 15`) by less
+/// than `jitter` either way, so beyond that band the notch is air whatever the noise.
+pub const fn notch_beyond_noise(jitter: f64) -> ([f64; 3], [f64; 3]) {
+    let (lo, hi) = NOTCH;
+    (
+        [lo[0] + jitter, lo[1] + jitter, lo[2]],
+        [hi[0], hi[1] - jitter, hi[2]],
+    )
 }

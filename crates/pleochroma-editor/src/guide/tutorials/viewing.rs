@@ -2,7 +2,7 @@
 //!
 //! - `solid`: picking facets in the Solid view, the drag handles, Slice, the Diagram view and the
 //!   Cut slider.
-//! - `render`: Live Render and its lighting presets, the lighting saved with one design, and
+//! - `render`: the traced picture and its lighting rigs, the lighting saved with one design, and
 //!   custom materials (simple and with coefficients).
 //! - `output`: cutting mode, the four exports (`.asc`, `.gcs`, the HTML cutting sheet, the
 //!   diagram PNG), Save and Open.
@@ -112,7 +112,7 @@ const VIEWPORT: &[Group] = &[Group::History];
 /// [`VIEWPORT`] with the tier table, for a lesson that also picks a row.
 const VIEWPORT_TABLE: &[Group] = &[Group::TierTable, Group::History];
 
-/// [`VIEWPORT`] with the view tabs (Live Render and the catalogue tabs).
+/// [`VIEWPORT`] with the view tabs (the Design place and the catalogue tabs).
 const VIEWPORT_TABS: &[Group] = &[Group::ViewTabs, Group::History];
 
 /// File operations (Save, Open, Load Selected, the export menu) and Undo.

@@ -1,9 +1,20 @@
-use super::{Plane, PreservationFacts, PreservationPolicy, PreservationViolation, provenance};
-use crate::design::Design;
+#![cfg_attr(
+    target_os = "android",
+    expect(
+        clippy::missing_const_for_thread_local,
+        reason = "clippy false alarm on Android: the thread-local initializer is const already; the desktop steps check this lint"
+    )
+)]
+
+use super::{
+    Plane, PreservationFacts, PreservationPolicy, PreservationViolation, provenance,
+    telemetry::PhaseSlot,
+};
+use crate::{design::Design, manufacturability::polygon_area};
 use glam::DVec3;
 use pleochroma::geometry::{
     meet_solver::SolvedTier,
-    stone_metrics::{SolidMesh, SolidStatus, build_solid_mesh},
+    stone_metrics::{SolidMesh, SolidMetrics, SolidStatus, build_solid_mesh_and_measure},
 };
 
 #[path = "network_topology.rs"]
@@ -12,10 +23,11 @@ use topology::Role;
 
 #[path = "census.rs"]
 mod census;
-pub use census::{BaselineStructure, ShapeDeltas};
+pub use census::{BaselineStructure, GateCheck, GateObjection, MeetMisses, ShapeDeltas};
 #[path = "branch.rs"]
 mod branch;
 pub use branch::BranchDiagnosis;
+mod checks;
 #[path = "network_validate.rs"]
 mod solve_gate;
 
@@ -36,6 +48,38 @@ pub struct Assessment {
     /// Valid only for the exact `candidate` passed to [`MeetPreservationBaseline::assess`]:
     /// consume it immediately, never carry it across a mutation of that design.
     pub(crate) solved: Option<Vec<SolvedTier>>,
+    /// The planes, closed mesh and metrics of that same solve, from the one arrangement walk
+    /// the gate made: `Some` exactly when [`Self::verdict`] is `Ok`. Same validity as
+    /// [`Self::solved`].
+    pub(crate) geometry: Option<CertifiedGeometry>,
+}
+
+/// The production planes of a certified candidate with the closed mesh and the metrics of
+/// the one arrangement walk that produced both.
+#[derive(Debug, Clone)]
+pub struct CertifiedGeometry {
+    pub(crate) planes: Vec<Plane>,
+    pub(crate) mesh: SolidMesh,
+    pub(crate) metrics: SolidMetrics,
+}
+
+/// A certified candidate with everything the gate measured of it, so the caller neither
+/// solves nor arranges it again.
+///
+/// Returned by [`MeetPreservationBaseline::validate_and_solve_with_geometry`].
+#[derive(Debug, Clone)]
+pub struct SolvedGeometry {
+    /// The facts of the gate's verdict.
+    pub facts: PreservationFacts,
+    /// The solved tiers of the candidate, exactly as the gate solved them.
+    pub solved: Vec<SolvedTier>,
+    /// The production planes of the candidate (`Design::planes_from_solved`): the rough's
+    /// planes first.
+    pub planes: Vec<(DVec3, f64)>,
+    /// The closed mesh of `planes`.
+    pub mesh: SolidMesh,
+    /// The metrics of `planes`, from the same arrangement walk as `mesh`.
+    pub metrics: SolidMetrics,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -51,11 +95,28 @@ struct Junction {
 /// The radius, as a fraction of the stone, at which meets are identified: plane-triple
 /// points within it are one junction and a plane within it belongs to the junction.
 ///
-/// The reproduction bar stays `2e-6` of the stone. `GemCad` 4.x files carry 5-decimal masts
-/// whose meets miss by `2e-6 .. 2e-5` of the stone; identifying at the reproduction bar
-/// split those meets or refused 54 of the first 100 library designs. `5e-5` is the meet
-/// solver's own incidence scale, 0.5 micrometres on a 10 mm stone.
-const IDENTIFY: f64 = 5e-5;
+/// The reproduction bar stays `2e-6` of the stone. `3e-4` is 3 micrometres on a 10 mm stone:
+/// an edge shorter than that can be neither cut nor seen, so corners that close are one meet
+/// to the cutter and a design is not held to an edge of that length. `GemCad` 4.x files carry
+/// 5-decimal masts whose meets miss by `2e-6 .. 2e-5` of the stone, far inside the radius;
+/// identifying at the reproduction bar split those meets or refused 54 of the first 100
+/// library designs.
+///
+/// Measured on the first 200 library designs (Shift to five materials, 889 rows,
+/// 2026-11-26): 537 rows valid at `3e-4` against 477 at `5e-5`, the meet solver's incidence
+/// scale, with 3 rows lost; `1e-3` gained 9 rows more and lost 20, because it fuses junctions
+/// that a design keeps 300 to 1000 millionths apart.
+///
+/// A facet smaller than the radius has all its corners in one junction: it is no live facet
+/// of the network, and its plane is held to that junction at the distance it has there.
+pub const IDENTIFY_FRACTION: f64 = 3e-4;
+
+thread_local! {
+    /// Another identification radius for the captures of this thread, as a fraction of the
+    /// stone, while the census runs an experiment
+    /// ([`MeetPreservationBaseline::with_identify_radius`]). The product never sets it.
+    static IDENTIFY_HERE: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
 
 /// Immutable, operation-start geometry. Uses production f32-converted planes and mesh rings.
 #[derive(Debug, Clone, PartialEq)]
@@ -68,7 +129,7 @@ pub struct MeetPreservationBaseline {
     live: Vec<usize>,
     scale: f64,
     tolerance: f64,
-    /// The identification radius, `IDENTIFY` of the stone (model units).
+    /// The identification radius, [`IDENTIFY_FRACTION`] of the stone (model units).
     identify: f64,
     /// Per junction, the original residual rows of [`Self::residuals`]; a row above the
     /// tolerance is the design's own slack, which a repair aims at instead of zero.
@@ -76,6 +137,18 @@ pub struct MeetPreservationBaseline {
     radial_extent: f64,
     gauge_junctions: Vec<usize>,
     girdle_height: f64,
+    /// The largest miss the design itself has at a gauge junction (model units). The gauge is
+    /// read off junction positions, and a position is only as exact as its meet, so the gate
+    /// grants a miss above the tolerance on top of it ([`Self::check_girdle_gauge`]).
+    gauge_slack: f64,
+    /// The two gauge rows of [`Self::residuals`] for the original itself. The rows read every
+    /// junction's basis point, the captured gauge its position; a row above the tolerance is
+    /// that difference in a design that misses its own meets, which a repair aims at instead
+    /// of zero.
+    gauge_targets: [f64; 2],
+    /// Every junction's basis point in the original (where its basis triple crosses), in
+    /// junction order: the reading of the projection's rows, kept for the census.
+    basis_points: Vec<DVec3>,
     cycles: Vec<(usize, Vec<usize>)>,
     shape: super::ShapeMeasures,
     width: f64,
@@ -99,16 +172,68 @@ fn boundary_edges(cycles: &[(usize, Vec<usize>)]) -> Vec<(usize, usize)> {
     edges
 }
 
-fn vertices(mesh: &SolidMesh, tolerance: f64) -> Vec<DVec3> {
-    let mut points: Vec<DVec3> = Vec::new();
-    for (_, ring) in &mesh.rings {
-        for &point in ring {
-            if !points.iter().any(|p| p.distance(point) <= tolerance) {
-                points.push(point);
-            }
+/// The two gauge rows of the projection: how far the largest radius of `points` and the mean
+/// height of the `gauge_junctions` among them are from the captured gauge, as fractions of
+/// the stone. `points` are the junctions' basis points, in junction order.
+fn gauge_rows(
+    points: &[DVec3],
+    gauge_junctions: &[usize],
+    radial_extent: f64,
+    girdle_height: f64,
+    scale: f64,
+) -> [f64; 2] {
+    let radial = points.iter().map(|p| p.x.hypot(p.z)).fold(0.0, f64::max);
+    let height = gauge_junctions.iter().map(|&i| points[i].y).sum::<f64>()
+        / gauge_junctions.len().max(1) as f64;
+    [
+        (radial - radial_extent) / scale,
+        (height - girdle_height) / scale,
+    ]
+}
+
+/// The girdle gauge of a captured stone.
+struct Gauge {
+    /// The largest junction radius: the outline's reach.
+    radial_extent: f64,
+    /// The junctions on it (within the identification radius of that reach).
+    junctions: Vec<usize>,
+    /// Their mean height.
+    height: f64,
+    /// The largest miss the design has at one of them (model units).
+    slack: f64,
+    /// The gauge rows of the original itself ([`gauge_rows`]).
+    targets: [f64; 2],
+}
+
+impl Gauge {
+    /// The gauge of `junctions`, identified at `identify`. `basis_points` are the junctions'
+    /// basis points, in junction order.
+    fn measure(junctions: &[Junction], basis_points: &[DVec3], identify: f64, scale: f64) -> Self {
+        let radial_extent = junctions
+            .iter()
+            .map(|j| j.point.x.hypot(j.point.z))
+            .fold(0.0, f64::max);
+        let on_it: Vec<_> = junctions
+            .iter()
+            .enumerate()
+            .filter(|(_, j)| (j.point.x.hypot(j.point.z) - radial_extent).abs() <= identify)
+            .map(|(i, _)| i)
+            .collect();
+        let height =
+            on_it.iter().map(|&i| junctions[i].point.y).sum::<f64>() / on_it.len().max(1) as f64;
+        let slack = on_it
+            .iter()
+            .map(|&i| junctions[i].slack)
+            .fold(0.0, f64::max);
+        let targets = gauge_rows(basis_points, &on_it, radial_extent, height, scale);
+        Self {
+            radial_extent,
+            junctions: on_it,
+            height,
+            slack,
+            targets,
         }
     }
-    points
 }
 
 /// A solve failure of a *candidate* is not a failure to establish the original meets.
@@ -119,18 +244,6 @@ fn blame_candidate(error: PreservationViolation) -> PreservationViolation {
         }
         other => other,
     }
-}
-
-fn polygon_area(ring: &[DVec3]) -> f64 {
-    let Some(&origin) = ring.first() else {
-        return 0.0;
-    };
-    ring.windows(2)
-        .skip(1)
-        .map(|p| (p[0] - origin).cross(p[1] - origin))
-        .sum::<DVec3>()
-        .length()
-        * 0.5
 }
 
 impl MeetPreservationBaseline {
@@ -170,26 +283,21 @@ impl MeetPreservationBaseline {
         control: &pleochroma::geometry::meet_solver::SolveControl<'_>,
     ) -> Result<Self, PreservationViolation> {
         let telemetry = std::sync::Arc::new(super::telemetry::Telemetry::default());
-        let _capture = telemetry.phase(0);
+        let _capture = telemetry.phase_slot(PhaseSlot::Baseline);
         let solved = {
-            let _solve = telemetry.phase(2);
+            let _solve = telemetry.phase_slot(PhaseSlot::Solve);
             super::solve_checked_controlled(design, control)?
         };
-        let planes = design.planes_from_solved(&solved);
-        let SolidStatus::Closed(mesh) = build_solid_mesh(&planes) else {
+        let (planes, schedule) = design.planes_and_schedule_from_solved(&solved);
+        let (status, metrics) = build_solid_mesh_and_measure(&planes);
+        let SolidStatus::Closed(mesh) = status else {
             return Err(PreservationViolation::InvalidBaseline(
                 "the stone is not closed".into(),
             ));
         };
-        let raw = vertices(&mesh, 0.0);
-        let low = raw
-            .iter()
-            .copied()
-            .fold(DVec3::splat(f64::INFINITY), DVec3::min);
-        let high = raw
-            .iter()
-            .copied()
-            .fold(DVec3::splat(f64::NEG_INFINITY), DVec3::max);
+        let ring_points = || mesh.rings.iter().flat_map(|(_, ring)| ring.iter().copied());
+        let low = ring_points().fold(DVec3::splat(f64::INFINITY), DVec3::min);
+        let high = ring_points().fold(DVec3::splat(f64::NEG_INFINITY), DVec3::max);
         let scale = (high - low).max_element();
         if !scale.is_finite() || scale <= 0.0 {
             return Err(PreservationViolation::InvalidBaseline(
@@ -198,8 +306,8 @@ impl MeetPreservationBaseline {
         }
         // Separate incidence accuracy from edge/area floors. No visual weld tolerance.
         let tolerance = scale * 2e-6;
-        let identify = scale * IDENTIFY;
-        let surfaces = provenance::surfaces(design, &solved, &planes)?;
+        let identify = scale * IDENTIFY_HERE.get().unwrap_or(IDENTIFY_FRACTION);
+        let surfaces = provenance::surfaces_of_schedule(design, &schedule, &planes)?;
         let all: Vec<Plane> = surfaces.iter().map(|(_, p)| *p).collect();
         if all.iter().any(|(n, d)| !n.is_finite() || !d.is_finite()) {
             return Err(PreservationViolation::InvalidBaseline(
@@ -211,13 +319,15 @@ impl MeetPreservationBaseline {
         let junctions =
             topology::arrangement_junctions(&all, scale, identify, Role::Baseline, control)?;
         let cycles = topology::face_cycles(&all, &junctions, scale, identify, Role::Baseline)?;
-        let row_targets = junctions
+        let (basis_points, row_targets): (Vec<DVec3>, Vec<Vec<f64>>) = junctions
             .iter()
-            .map(|j| topology::support_rows(&all, j, scale).map(|(_, rows)| rows))
+            .map(|j| topology::support_rows(&all, j, scale))
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| {
                 PreservationViolation::InvalidBaseline("rank-deficient junction".into())
-            })?;
+            })?
+            .into_iter()
+            .unzip();
         let edges = boundary_edges(&cycles);
         let points: Vec<_> = junctions.iter().map(|j| j.point).collect();
         let tier_reach = super::reach::tier_reaches(design, &surfaces, &points, &cycles);
@@ -228,22 +338,9 @@ impl MeetPreservationBaseline {
                     .any(|(_, cycle)| topology::supports_face(&junctions, cycle, surface))
             })
             .collect();
-        let radial_extent = junctions
-            .iter()
-            .map(|j| j.point.x.hypot(j.point.z))
-            .fold(0.0, f64::max);
-        let gauge_junctions: Vec<_> = junctions
-            .iter()
-            .enumerate()
-            .filter(|(_, j)| (j.point.x.hypot(j.point.z) - radial_extent).abs() <= identify)
-            .map(|(i, _)| i)
-            .collect();
-        let girdle_height = gauge_junctions
-            .iter()
-            .map(|&i| junctions[i].point.y)
-            .sum::<f64>()
-            / gauge_junctions.len().max(1) as f64;
-        let shape = super::ShapeMeasures::measure(&planes, &mesh)?;
+        let gauge = Gauge::measure(&junctions, &basis_points, identify, scale);
+        let metrics = metrics.ok_or(PreservationViolation::Unrepresentable)?;
+        let shape = super::ShapeMeasures::measure_with_metrics(&planes, &mesh, &metrics)?;
         let width = (high.x - low.x).min(high.z - low.z);
         Ok(Self {
             original: design.clone(),
@@ -256,9 +353,12 @@ impl MeetPreservationBaseline {
             tolerance,
             identify,
             row_targets,
-            radial_extent,
-            gauge_junctions,
-            girdle_height,
+            radial_extent: gauge.radial_extent,
+            gauge_junctions: gauge.junctions,
+            girdle_height: gauge.height,
+            gauge_slack: gauge.slack,
+            gauge_targets: gauge.targets,
+            basis_points,
             cycles,
             shape,
             width,
@@ -355,6 +455,7 @@ impl MeetPreservationBaseline {
             verdict: Err(self.annotate(error)),
             residuals: None,
             solved: None,
+            geometry: None,
         };
         if control.is_cancelled() {
             return refused(PreservationViolation::Cancelled);
@@ -362,9 +463,9 @@ impl MeetPreservationBaseline {
         if !provenance::same_authoring(&self.original, candidate) {
             return refused(PreservationViolation::StaleCandidate);
         }
-        let _validation = self.telemetry.phase(3);
+        let _validation = self.telemetry.phase_slot(PhaseSlot::Validation);
         let solved = {
-            let _solve = self.telemetry.phase(2);
+            let _solve = self.telemetry.phase_slot(PhaseSlot::Solve);
             match super::solve_checked_controlled(candidate, control) {
                 Ok(solved) => solved,
                 Err(error) => return refused(blame_candidate(error)),
@@ -373,19 +474,19 @@ impl MeetPreservationBaseline {
         let verdict = self
             .validate_solved(candidate, &solved, policy, control, requested_turn)
             .map_err(|error| self.annotate(error));
-        if verdict.is_err() {
-            let residuals = self.residuals_solved(candidate, &solved, control);
-            Assessment {
-                verdict,
-                residuals,
-                solved: None,
-            }
-        } else {
-            Assessment {
-                verdict,
+        match verdict {
+            Ok((facts, geometry)) => Assessment {
+                verdict: Ok(facts),
                 residuals: None,
                 solved: Some(solved),
-            }
+                geometry: Some(geometry),
+            },
+            Err(error) => Assessment {
+                verdict: Err(error),
+                residuals: self.residuals_solved(candidate, &solved, control),
+                solved: None,
+                geometry: None,
+            },
         }
     }
 
@@ -435,7 +536,7 @@ impl MeetPreservationBaseline {
         policy: PreservationPolicy,
         control: &pleochroma::geometry::meet_solver::SolveControl<'_>,
         requested_turn: Option<&[f64]>,
-    ) -> Result<PreservationFacts, PreservationViolation> {
+    ) -> Result<(PreservationFacts, CertifiedGeometry), PreservationViolation> {
         // A facet turned about the girdle outline carries the points it reaches with it; a
         // policy that follows the turn grants that travel on top of its constants
         // (`PreservationPolicy::for_turn`). The turn is the REQUEST's where the projection
@@ -450,38 +551,24 @@ impl MeetPreservationBaseline {
             0.0
         };
         let policy = policy.for_turn(travel / self.width, travel / self.scale);
-        let planes = candidate.planes_from_solved(solved);
-        let SolidStatus::Closed(mesh) = build_solid_mesh(&planes) else {
+        let (planes, schedule) = candidate.planes_and_schedule_from_solved(solved);
+        let (status, metrics) = build_solid_mesh_and_measure(&planes);
+        let SolidStatus::Closed(mesh) = status else {
             return Err(PreservationViolation::Unrepresentable);
         };
-        let surfaces = provenance::surfaces(candidate, solved, &planes)?;
+        let surfaces = provenance::surfaces_of_schedule(candidate, &schedule, &planes)?;
         if surfaces.iter().map(|(k, _)| k).ne(self.keys.iter()) {
             return Err(PreservationViolation::StaleCandidate);
         }
         let all: Vec<_> = surfaces.iter().map(|(_, p)| *p).collect();
-        let junctions = topology::arrangement_junctions(
-            &all,
-            self.scale,
-            self.identify,
-            Role::Candidate,
-            control,
-        )?;
-        let cycles =
-            topology::face_cycles(&all, &junctions, self.scale, self.identify, Role::Candidate)?;
-        let points: Vec<_> = junctions.iter().map(|j| j.point).collect();
-        for &facet in &self.live {
-            if !cycles
-                .iter()
-                .any(|(_, cycle)| topology::supports_face(&junctions, cycle, facet))
-            {
-                return Err(PreservationViolation::LostFacet(facet));
-            }
-        }
-        let (mapped, max_residual, distance) =
-            self.map_junctions(&all, &points, &planes, control)?;
-        self.check_edges(&all, &points, &mapped)?;
-        self.check_cycles(&cycles, &junctions, &mapped)?;
-        let shape = super::ShapeMeasures::measure(&planes, &mesh)?;
+        let checks::Correspondence {
+            points,
+            mapped,
+            max_residual,
+            distance,
+        } = self.correspond(&all, &planes, control)?;
+        let metrics = metrics.ok_or(PreservationViolation::Unrepresentable)?;
+        let shape = super::ShapeMeasures::measure_with_metrics(&planes, &mesh, &metrics)?;
         self.shape.validate(shape, policy)?;
         if policy.fixed_outline
             && self.junctions.iter().enumerate().any(|(j, original)| {
@@ -499,7 +586,7 @@ impl MeetPreservationBaseline {
         {
             return Err(PreservationViolation::ShapeLimit);
         }
-        Ok(PreservationFacts {
+        let facts = PreservationFacts {
             original_meets: self.junctions.len(),
             max_normalized_residual: max_residual,
             shape_distance: distance,
@@ -511,155 +598,19 @@ impl MeetPreservationBaseline {
                 .filter(|d| d.is_finite() && *d > 0.0)
                 .map(|mm| max_residual * self.scale * mm / self.width),
             shape,
-        })
+        };
+        Ok((
+            facts,
+            CertifiedGeometry {
+                planes,
+                mesh,
+                metrics,
+            },
+        ))
     }
 
-    /// Map every original junction to exactly one candidate point. Returns the candidate
-    /// point index per original junction, the largest plane residual and the largest
-    /// junction displacement (both normalised by the stone scale).
-    fn map_junctions(
-        &self,
-        all: &[Plane],
-        points: &[DVec3],
-        planes: &[Plane],
-        control: &pleochroma::geometry::meet_solver::SolveControl<'_>,
-    ) -> Result<(Vec<usize>, f64, f64), PreservationViolation> {
-        let mut mapped = Vec::new();
-        let mut max_residual: f64 = 0.0;
-        let mut distance: f64 = 0.0;
-        for (j, junction) in self.junctions.iter().enumerate() {
-            if control.is_cancelled() {
-                return Err(PreservationViolation::Cancelled);
-            }
-            // The original's own miss at this meet is not asked to close.
-            let bound = self.tolerance.max(junction.slack);
-            let matches: Vec<_> = points
-                .iter()
-                .enumerate()
-                .filter(|(_, p)| {
-                    junction
-                        .support
-                        .iter()
-                        .all(|&s| (all[s].0.dot(**p) - all[s].1).abs() <= bound)
-                        && planes.iter().all(|(n, d)| n.dot(**p) <= d + bound)
-                })
-                .collect();
-            if matches.len() != 1 || mapped.contains(&matches[0].0) {
-                return Err(PreservationViolation::DetachedJunction(j));
-            }
-            let (index, point) = matches[0];
-            mapped.push(index);
-            distance = distance.max(point.distance(junction.point) / self.scale);
-            for &s in &junction.support {
-                max_residual =
-                    max_residual.max((all[s].0.dot(*point) - all[s].1).abs() / self.scale);
-            }
-        }
-        Ok((mapped, max_residual, distance))
-    }
-
-    /// No original edge may collapse or lose two independent common boundary planes.
-    fn check_edges(
-        &self,
-        all: &[Plane],
-        points: &[DVec3],
-        mapped: &[usize],
-    ) -> Result<(), PreservationViolation> {
-        for (edge, &(a, b)) in self.edges.iter().enumerate() {
-            let (p, q) = (points[mapped[a]], points[mapped[b]]);
-            if p.distance(q) <= self.tolerance {
-                return Err(PreservationViolation::CollapsedEdge(edge));
-            }
-            // Both endpoints must still lie together on at least two independent boundary planes.
-            let common: Vec<_> = self.junctions[a]
-                .support
-                .iter()
-                .copied()
-                .filter(|s| self.junctions[b].support.contains(s))
-                .collect();
-            if !common.iter().any(|&s| {
-                common
-                    .iter()
-                    .any(|&t| all[s].0.cross(all[t].0).length() > 1e-6)
-            }) {
-                return Err(PreservationViolation::CollapsedEdge(edge));
-            }
-        }
-        Ok(())
-    }
-
-    /// Preserve each original face's oriented boundary cycle. Added edge subdivision
-    /// vertices are ignored, but original vertices may neither swap nor reverse order.
-    fn check_cycles(
-        &self,
-        cycles: &[(usize, Vec<usize>)],
-        junctions: &[Junction],
-        mapped: &[usize],
-    ) -> Result<(), PreservationViolation> {
-        for (surface, cycle) in &self.cycles {
-            let valid = cycles.iter().any(|(_, ring)| {
-                if !topology::supports_face(junctions, ring, *surface) {
-                    return false;
-                }
-                let mut observed = Vec::new();
-                for point in ring {
-                    if let Some(j) = cycle.iter().find(|&&j| *point == mapped[j])
-                        && observed.last() != Some(j)
-                    {
-                        observed.push(*j);
-                    }
-                }
-                if observed.len() > 1 && observed.first() == observed.last() {
-                    observed.pop();
-                }
-                observed.len() == cycle.len()
-                    && (0..cycle.len()).any(|offset| {
-                        (0..cycle.len()).all(|i| observed[i] == cycle[(i + offset) % cycle.len()])
-                    })
-            });
-            if !valid {
-                return Err(PreservationViolation::LostFacet(*surface));
-            }
-        }
-        Ok(())
-    }
-
-    /// The girdle radius and height must stay within the capture tolerance.
-    fn check_girdle_gauge(
-        &self,
-        points: &[DVec3],
-        mapped: &[usize],
-    ) -> Result<(), PreservationViolation> {
-        let radial = mapped
-            .iter()
-            .map(|&i| points[i].x.hypot(points[i].z))
-            .fold(0.0, f64::max);
-        let height = self
-            .gauge_junctions
-            .iter()
-            .map(|&i| points[mapped[i]].y)
-            .sum::<f64>()
-            / self.gauge_junctions.len().max(1) as f64;
-        if (radial - self.radial_extent).abs() > self.tolerance {
-            return Err(PreservationViolation::GirdleGauge {
-                reason: format!(
-                    "the girdle radius moved by {:.4} % of the stone",
-                    (radial - self.radial_extent).abs() / self.scale * 100.0
-                ),
-            });
-        }
-        if (height - self.girdle_height).abs() > self.tolerance {
-            return Err(PreservationViolation::GirdleGauge {
-                reason: format!(
-                    "the girdle height moved by {:.4} % of the stone",
-                    (height - self.girdle_height).abs() / self.scale * 100.0
-                ),
-            });
-        }
-        Ok(())
-    }
-
-    fn annotate(&self, error: PreservationViolation) -> PreservationViolation {
+    /// `error` with the names of the original surfaces it concerns, when it concerns any.
+    pub(super) fn annotate(&self, error: PreservationViolation) -> PreservationViolation {
         let indices = match &error {
             PreservationViolation::DetachedJunction(j) => {
                 self.junctions.get(*j).map(|j| j.support.clone())
@@ -695,7 +646,7 @@ impl MeetPreservationBaseline {
             })
             .collect();
         PreservationViolation::AtSurfaces {
-            detail: error.to_string(),
+            inner: Box::new(error),
             surfaces,
         }
     }
@@ -714,7 +665,7 @@ impl MeetPreservationBaseline {
         control: &pleochroma::geometry::meet_solver::SolveControl<'_>,
     ) -> Option<Vec<f64>> {
         let solved = {
-            let _solve = self.telemetry.phase(2);
+            let _solve = self.telemetry.phase_slot(PhaseSlot::Solve);
             super::solve_checked_controlled(candidate, control).ok()?
         };
         self.residuals_solved(candidate, &solved, control)
@@ -727,8 +678,8 @@ impl MeetPreservationBaseline {
         solved: &[SolvedTier],
         control: &pleochroma::geometry::meet_solver::SolveControl<'_>,
     ) -> Option<Vec<f64>> {
-        let planes = candidate.planes_from_solved(solved);
-        let surfaces = provenance::surfaces(candidate, solved, &planes).ok()?;
+        let (planes, schedule) = candidate.planes_and_schedule_from_solved(solved);
+        let surfaces = provenance::surfaces_of_schedule(candidate, &schedule, &planes).ok()?;
         if surfaces.iter().map(|(key, _)| key).ne(self.keys.iter()) {
             return None;
         }
@@ -765,15 +716,24 @@ impl MeetPreservationBaseline {
                 .fold(0.0, f64::max);
             residuals.push(outside);
         }
-        let radial = points.iter().map(|p| p.x.hypot(p.z)).fold(0.0, f64::max);
-        let height = self
-            .gauge_junctions
-            .iter()
-            .map(|&i| points[i].y)
-            .sum::<f64>()
-            / self.gauge_junctions.len().max(1) as f64;
-        residuals.push((radial - self.radial_extent) / self.scale);
-        residuals.push((height - self.girdle_height) / self.scale);
+        // The gauge rows read these basis points, the captured gauge the junctions' positions.
+        // In a design that misses its own meets the two differ by up to that miss, for the
+        // unchanged stone too: such a row aims at the original's own value, as the junction
+        // rows above do. Every other row aims at zero, bit for bit as before.
+        let rows = gauge_rows(
+            &points,
+            &self.gauge_junctions,
+            self.radial_extent,
+            self.girdle_height,
+            self.scale,
+        );
+        residuals.extend(rows.iter().zip(&self.gauge_targets).map(|(&row, &target)| {
+            if target.abs() * self.scale > self.tolerance {
+                row - target
+            } else {
+                row
+            }
+        }));
         Some(residuals)
     }
 }

@@ -33,6 +33,7 @@
 //! - the viewer (`viewer.rs`): the Slint wiring.
 
 pub mod context;
+mod figures;
 pub mod glossary;
 pub mod history;
 pub mod manual;

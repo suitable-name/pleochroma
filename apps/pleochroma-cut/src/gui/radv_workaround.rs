@@ -73,8 +73,9 @@ const ADAPTER_WATCH_TICKS: u32 = 600;
 /// which is only sound while the process is single-threaded.
 ///
 /// Reads the stored answer from the settings file (`store::peek_radv_choice`: no model, never
-/// fails) and, when it is `on` and the user did not set `ACO_DEBUG` themselves, sets
-/// `ACO_DEBUG` and the Mesa shader-cache folder. Returns what happened, for
+/// fails) and, when it is `on`, sets `ACO_DEBUG` and the Mesa shader-cache folder. An `ACO_DEBUG`
+/// the user set themselves keeps its value; when it names the workaround the Mesa shader-cache
+/// folder moves just the same, otherwise nothing else changes. Returns what happened, for
 /// [`log_startup_status`] once a subscriber exists.
 #[must_use]
 pub fn apply_at_startup() -> WorkaroundStatus {
@@ -91,7 +92,7 @@ pub fn log_startup_status(status: &WorkaroundStatus) {
         WorkaroundStatus::NotRequested | WorkaroundStatus::UnsupportedPlatform => {
             tracing::debug!("{}", status.log_line());
         }
-        WorkaroundStatus::UserAcoDebug(_) | WorkaroundStatus::Applied(_) => {
+        WorkaroundStatus::UserAcoDebug(..) | WorkaroundStatus::Applied(_) => {
             info!("{}", status.log_line());
         }
     }

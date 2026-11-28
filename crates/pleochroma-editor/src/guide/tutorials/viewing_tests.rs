@@ -352,6 +352,10 @@ fn play_action(id: &str, at: usize, step: &GuideStep, sim: &mut Sim, play: impl 
     );
 }
 
+/// Events the desktop reports although no viewing lesson waits for them: `show_design_picture`
+/// raises this one whenever the Design place is shown with the picture as it was.
+const REPORTED_FOR_NO_LESSON: &[&str] = &[viewing_events::LIVE_RENDER_OPENED];
+
 /// The event names every goal of `guides` waits for.
 fn waited_for(guides: &[Guide]) -> BTreeSet<String> {
     guides
@@ -381,7 +385,7 @@ fn the_viewing_tutorials_are_registered_in_order() {
                 .filter(|other| other.id == guide.id)
                 .count(),
             1,
-            "{} is in the catalogue exactly once",
+            "{} is in the catalog exactly once",
             guide.id
         );
     }
@@ -425,15 +429,24 @@ fn every_event_is_known_to_the_catalogue_and_waited_for_by_some_lesson() {
     }
     let waited = waited_for(&viewing::guides());
     for name in viewing_events::ALL {
+        if REPORTED_FOR_NO_LESSON.contains(name) {
+            continue;
+        }
         assert!(
             waited.contains(*name),
             "no viewing lesson waits for {name}: the desktop would report it to nobody"
         );
     }
+    for name in REPORTED_FOR_NO_LESSON {
+        assert!(
+            !waited.contains(*name),
+            "{name} is listed as waited for by no lesson, but a lesson waits for it"
+        );
+    }
     for name in &waited {
         assert!(
             EVENTS.contains(&name.as_str()),
-            "a lesson waits for {name}, which the catalogue does not know"
+            "a lesson waits for {name}, which the catalog does not know"
         );
     }
 }

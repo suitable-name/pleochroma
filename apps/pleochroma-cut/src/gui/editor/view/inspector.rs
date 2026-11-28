@@ -69,7 +69,7 @@ fn push_material_guess(ui: &MainWindow, design: &Design, n_d: f64, applied: Opti
         .set_material_guess_other_candidates_text(others.into());
 }
 
-/// The Live Render readout for a design's body color: the traced material's name with the
+/// The picture's readout for a design's body color: the traced material's name with the
 /// color's label (`Sapphire (Yellow)`), or `""` when the design sets no color or nothing traces
 /// (`traced_material_for`'s refusal). It names the same stone as
 /// `sync_viewport_material_link`, computed whether or not the viewport is linked. A custom
@@ -171,8 +171,7 @@ fn cleavage_text(facts: &GemFacts) -> String {
     let mut chars = cleavage.chars();
     chars
         .next()
-        .map(|c| c.to_lowercase().chain(chars).collect())
-        .unwrap_or_default()
+        .map_or_default(|c| c.to_lowercase().chain(chars).collect())
 }
 
 /// The specific gravity chip's figure (`3.53`): the representative value of a built-in material
@@ -750,9 +749,11 @@ fn selected_tier_chips(design: &Design, selected_tier_index: i32) -> Vec<IndexCh
     let mut chips = index_chip_items(&tier.indices, &tier.detached);
     if let Some(frosting) = frosting {
         // A chip's position is the tier's own `f64` rounded to `f32`, so match by position
-        // in the tier's index list rather than by value.
+        // in the tier's index list rather than by value. Positions are compared on the
+        // wheel, so 0 and the gear are one tooth.
+        let gear = f64::from(design.meta.gear_teeth_abs().max(1));
         for (chip, &stored) in chips.iter_mut().zip(&tier.indices) {
-            chip.frosted = frosting.covers(stored);
+            chip.frosted = frosting.covers_on_gear(stored, gear);
         }
     }
     chips
@@ -942,7 +943,15 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut design = EditorState::fresh().design.clone();
         design.render_effects = pleochroma_cut_core::StoneRenderEffects::from_render_values(
-            0.5, true, 30.0, 120.0, None, true, 0.01,
+            pleochroma_cut_core::RenderValues {
+                inclusion_sigma_s: 0.5,
+                c_axis_override_enabled: true,
+                c_axis_tilt_deg: 30.0,
+                c_axis_azimuth_deg: 120.0,
+                c_axis_second_azimuth_deg: None,
+                girdle_frosted: true,
+                edge_rounding_radius: 0.01,
+            },
         );
 
         stone_effects::mark_live_edit_pending();

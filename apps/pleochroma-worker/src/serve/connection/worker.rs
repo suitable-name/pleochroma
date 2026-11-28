@@ -24,8 +24,8 @@ use pleochroma_net::{
     handshake,
     messages::{
         Backend, ClientMessage, ErrorMsg, Hello, LOOPBACK_SERVER_PREFERENCE, NetError,
-        PayloadEncoding, PeerRole, RenderCapability, StreamEvent, TiltCurvesResponse, Welcome,
-        adaptive::PeerLink, negotiate,
+        PayloadEncoding, PeerRole, RenderCapability, RiRangeResponse, StreamEvent,
+        TiltCurvesResponse, Welcome, adaptive::PeerLink, negotiate,
     },
 };
 use std::{
@@ -430,6 +430,10 @@ fn serve_library_only_connection<S: Read + Write + TimeoutRead>(
             ClientMessage::TiltCurvesRequest(r) => pleochroma_net::messages::write_message(
                 stream,
                 &TiltCurvesResponse::Error(no_render_capacity("compute tilt curves", r.request_id)),
+            )?,
+            ClientMessage::RiRangeRequest(r) => pleochroma_net::messages::write_message(
+                stream,
+                &RiRangeResponse::Error(no_render_capacity("trace an RI range", r.request_id)),
             )?,
             ClientMessage::FinalImageRequest(r) => pleochroma_net::messages::write_stream_event(
                 stream,

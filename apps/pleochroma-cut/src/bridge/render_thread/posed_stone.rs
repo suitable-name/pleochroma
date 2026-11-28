@@ -1,9 +1,8 @@
-//! The stone pose in the live loop: what the loop traces, shadows and mirrors when the Live
-//! Render tab shows the stone posed on the tray.
+//! The stone pose in the live loop: what the loop traces, shadows and mirrors when the stone is
+//! posed on the tray, in every view mode of the Design picture.
 //!
-//! The pose reaches the loop already filtered by the tab (`RenderContext::effective_stone_pose`
-//! is the identity on the Edit tab), so every helper here takes the pose as it is and returns its
-//! inputs untouched for the identity. The optical metrics, the tilt paths and the overlay never
+//! The pose reaches the loop clamped (`RenderContext::effective_stone_pose`), so every helper here
+//! takes the pose as it is and returns its inputs untouched for the identity. The optical metrics, the tilt paths and the overlay never
 //! read these helpers: they keep the stone as designed.
 
 use pleochroma::{
@@ -121,7 +120,7 @@ impl PosedFrameCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bridge::render_thread::context::live_render_pose;
+    use crate::bridge::render_thread::context::RenderContext;
     use glam::Vec3;
     use pleochroma::geometry::cuts::StandardGemCuts;
 
@@ -140,24 +139,25 @@ mod tests {
         )
     }
 
-    /// The Live Render tab shows the pose (clamped), the Edit tab never does.
+    /// The loop gets the pose clamped, whichever tab is shown: the context knows no tab.
     #[test]
-    fn the_pose_applies_only_while_the_live_render_tab_is_shown() {
+    fn the_loop_gets_the_clamped_pose() {
         let pose = StonePose {
             tilt_deg: 40.0,
             turn_deg: 30.0,
             spin_deg: 5.0,
         };
-        assert_eq!(live_render_pose(true, pose), pose);
-        assert!(live_render_pose(false, pose).is_identity());
+        let held = |stone_pose| RenderContext {
+            stone_pose,
+            ..RenderContext::default()
+        };
+        assert_eq!(held(pose).effective_stone_pose(), pose);
         assert_eq!(
-            live_render_pose(
-                true,
-                StonePose {
-                    tilt_deg: 400.0,
-                    ..pose
-                }
-            )
+            held(StonePose {
+                tilt_deg: 400.0,
+                ..pose
+            })
+            .effective_stone_pose()
             .tilt_deg,
             180.0,
             "the pose is clamped on the way in"

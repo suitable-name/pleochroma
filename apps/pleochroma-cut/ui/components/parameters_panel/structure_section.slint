@@ -68,7 +68,7 @@ export component StructureSection inherits VerticalLayout {
                 hint: "Size: the width of one patch of color, in\nmodel units (the stone is about 1 across)." + root.saved_note;
                 value_text: Math.round(RenderEffectsModel.structure_size * 100.0) / 100.0 + "";
                 minimum: 0.01;
-                maximum: 1.0;
+                maximum: 5.0;
                 value <=> RenderEffectsModel.structure_size;
                 moved(val) => { RenderEffectsModel.structure_edited(); }
             }

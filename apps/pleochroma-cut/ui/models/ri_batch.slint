@@ -1,5 +1,6 @@
 // The Compute RI Ranges batch of the library (Library menu): the traced RI range of every
-// design in "Mine", with progress, Cancel and resume. Rust-driven: `gui::batch::ri_range`.
+// design in the library ("Mine" first, then the catalog), with progress, Cancel and resume.
+// Rust-driven: `gui::batch::ri_range`.
 //
 // The dialog has three states: the confirm step (`confirming`), the running step (`running`) and
 // the summary (`done`). Rust sets every `in` property; the dialog only reports clicks.
@@ -11,7 +12,7 @@ export global RiBatchModel {
 
     // The confirm step is showing.
     in property <bool> confirming: false;
-    // The designs in "Mine" the batch goes through; -1 while they are being counted.
+    // The designs of the library the batch goes through; -1 while they are being counted.
     in property <int> design_count: -1;
     // Of those, the designs with no current stored range; -1 while they are being counted.
     in property <int> missing_count: -1;

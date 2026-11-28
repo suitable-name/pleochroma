@@ -98,6 +98,7 @@ fn search_page_returns_no_next_cursor_when_the_page_is_not_full() {
             gear_filter: "All".to_string(),
             range: RangeFilterWire::default(),
             cursor: None,
+            tag_filter: None,
         },
         &db,
     );
@@ -149,6 +150,7 @@ fn search_page_cursor_excludes_rows_already_returned_by_an_earlier_page() {
             gear_filter: "All".to_string(),
             range: RangeFilterWire::default(),
             cursor: None,
+            tag_filter: None,
         },
         &ro,
     );
@@ -170,6 +172,7 @@ fn search_page_cursor_excludes_rows_already_returned_by_an_earlier_page() {
             gear_filter: "All".to_string(),
             range: RangeFilterWire::default(),
             cursor: Some(first_id),
+            tag_filter: None,
         },
         &ro,
     );
@@ -394,6 +397,60 @@ fn search_with_tag_filter_restricts_to_designs_carrying_that_tag() {
     );
     assert_eq!(items[0].entry_id, tagged_entry_id);
     assert_eq!(items[0].title, "Emerald Cut");
+
+    drop(ro);
+    std::fs::remove_file(&path).ok();
+}
+
+/// A `SearchPage` with a `tag_filter` walks only the designs carrying that tag: the untagged
+/// seeded design is not in any page, and a cursor above the tagged design ends the walk.
+#[test]
+fn search_page_with_tag_filter_walks_only_the_tagged_designs() {
+    let path = populated_temp_db();
+    let db = Database::new(Some(path.to_str().unwrap())).unwrap();
+    let tagged_entry_id = db
+        .save_diagram_entry(
+            &FacetingDiagramEntry {
+                title: "Emerald Cut".to_string(),
+                url: "https://example.test/diagram/2".to_string(),
+                design_id: "EC-1".to_string(),
+            },
+            "facetdiagrams.org",
+        )
+        .unwrap();
+    db.add_tag_to_entry(tagged_entry_id, "Favorites").unwrap();
+    drop(db);
+
+    let ro = Database::open_read_only(path.to_str().unwrap()).unwrap();
+    let page = |cursor: Option<i64>| {
+        handle_request(
+            &LibraryRequest::SearchPage {
+                query: String::new(),
+                shape_filter: "All".to_string(),
+                gear_filter: "All".to_string(),
+                range: RangeFilterWire::default(),
+                cursor,
+                tag_filter: Some("Favorites".to_string()),
+            },
+            &ro,
+        )
+    };
+    let LibraryResponse::SearchResultsPage {
+        results,
+        next_cursor,
+        ..
+    } = page(None)
+    else {
+        panic!("expected SearchResultsPage");
+    };
+    assert_eq!(results.len(), 1, "only the tagged design is in the walk");
+    assert_eq!(results[0].entry_id, tagged_entry_id);
+    assert_eq!(next_cursor, None);
+
+    let LibraryResponse::SearchResultsPage { results, .. } = page(Some(tagged_entry_id)) else {
+        panic!("expected SearchResultsPage");
+    };
+    assert!(results.is_empty(), "nothing tagged lies above the cursor");
 
     drop(ro);
     std::fs::remove_file(&path).ok();

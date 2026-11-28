@@ -6,7 +6,7 @@
 
 use super::{
     finished::FinishedStone,
-    pose_batch::{AxisCurves, sweep_axes, sweep_axes_gated},
+    pose_batch::{AxesSweep, sweep_axes, sweep_axes_gated},
     profile::{EVALUATIONS_PER_AXIS, PROFILE_AZIMUTHS_DEG},
 };
 use crate::{
@@ -23,14 +23,20 @@ pub struct AxisProfile {
     pub extinction: [f32; 181],
     /// Windowing %.
     pub windowing: [f32; 181],
+    /// `false` when the stone had no planes and the curves are the neutral placeholders
+    /// (a constant 85 / 5 / 5), not measurements. A filter that tests a curve against a limit
+    /// must skip a profile with this `false`.
+    pub measured: bool,
 }
 
 impl From<([f32; 181], [f32; 181], [f32; 181])> for AxisProfile {
+    /// A profile built from three curves counts as measured.
     fn from((brilliance, extinction, windowing): ([f32; 181], [f32; 181], [f32; 181])) -> Self {
         Self {
             brilliance,
             extinction,
             windowing,
+            measured: true,
         }
     }
 }
@@ -46,13 +52,20 @@ pub struct SweepProgress {
     pub total: usize,
 }
 
-impl From<AxisCurves> for AxisProfile {
-    fn from([brilliance, extinction, windowing]: AxisCurves) -> Self {
-        Self {
-            brilliance,
-            extinction,
-            windowing,
-        }
+impl AxisProfile {
+    /// The profiles of a finished sweep, each carrying the sweep's `measured` flag.
+    fn from_sweep(sweep: AxesSweep) -> Vec<Self> {
+        let measured = sweep.measured;
+        sweep
+            .axes
+            .into_iter()
+            .map(|[brilliance, extinction, windowing]| Self {
+                brilliance,
+                extinction,
+                windowing,
+                measured,
+            })
+            .collect()
     }
 }
 
@@ -126,16 +139,13 @@ pub fn evaluate_all_axes_profiles_finished_threaded(
     environment: EnvironmentSource<'_>,
     max_threads: Option<usize>,
 ) -> Vec<AxisProfile> {
-    sweep_axes(
+    AxisProfile::from_sweep(sweep_axes(
         stone,
         material,
         environment,
         &PROFILE_AZIMUTHS_DEG,
         max_threads,
-    )
-    .into_iter()
-    .map(AxisProfile::from)
-    .collect()
+    ))
 }
 
 /// [`evaluate_all_axes_profiles`] with a hook before every evaluation.
@@ -209,7 +219,7 @@ pub fn evaluate_all_axes_profiles_stepped_finished_threaded(
 ) -> Option<Vec<AxisProfile>> {
     let total = total_evaluations();
     let mut done = 0usize;
-    let axes = sweep_axes_gated(
+    let sweep = sweep_axes_gated(
         stone,
         material,
         environment,
@@ -221,7 +231,7 @@ pub fn evaluate_all_axes_profiles_stepped_finished_threaded(
             go
         },
     )?;
-    Some(axes.into_iter().map(AxisProfile::from).collect())
+    Some(AxisProfile::from_sweep(sweep))
 }
 
 #[cfg(test)]
@@ -287,6 +297,38 @@ mod tests {
         .expect("never stopped");
         assert_eq!(bits(&stepped), bits(&plain));
         assert_eq!(gate_calls, EVALUATIONS_PER_AXIS);
+    }
+
+    /// An empty plane set sweeps to constant placeholder curves that a "windowing below X"
+    /// filter would pass; every profile of it is marked not measured, the tuple functions'
+    /// stone check says the same, and a stepped sweep carries the flag too.
+    #[test]
+    fn an_empty_plane_set_is_not_a_measured_profile() {
+        let material = GemMaterial::diamond();
+        let profiles = evaluate_all_axes_profiles(&[], &material, studio());
+        assert_eq!(profiles.len(), PROFILE_AZIMUTHS_DEG.len());
+        for profile in &profiles {
+            assert!(profile.windowing.iter().all(|&w| w < 20.0));
+            assert!(!profile.measured);
+        }
+        let passing = profiles
+            .iter()
+            .filter(|profile| profile.measured && profile.windowing.iter().all(|&w| w < 20.0))
+            .count();
+        assert_eq!(
+            passing, 0,
+            "a filter that skips unmeasured results passes none"
+        );
+        let stepped = evaluate_all_axes_profiles_stepped(&[], &material, studio(), &mut |_| true)
+            .expect("never stopped");
+        assert!(stepped.iter().all(|profile| !profile.measured));
+        assert!(!crate::color::metrics::profile_is_measured(
+            StoneGeometry::planes_only(&[])
+        ));
+        let planes = StandardGemCuts::standard_round_brilliant();
+        assert!(crate::color::metrics::profile_is_measured(
+            StoneGeometry::planes_only(&planes)
+        ));
     }
 
     #[test]

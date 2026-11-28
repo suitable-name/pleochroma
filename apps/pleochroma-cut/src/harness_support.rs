@@ -224,6 +224,18 @@ pub fn seed_library_asc(files: &[(&str, &[u8])]) -> Result<usize, String> {
     Ok(files.len())
 }
 
+/// The design the editor opens for library record `full`, built by the same function a click on
+/// Load Selected uses (the design file first, the angle table as the fallback).
+///
+/// # Errors
+///
+/// The record has no readable cutting instructions, with the message the editor shows.
+pub fn design_from_library_record(
+    full: &pleochroma_vault::model::entry::FullDiagramRecord,
+) -> Result<pleochroma_cut_core::Design, String> {
+    crate::gui::harness_design_from_record(full)
+}
+
 /// The name of the plan [`seed_rough_color_plan`] stores, as the Saved Plans list shows it.
 pub const ROUGH_COLOR_SEED_PLAN_NAME: &str = crate::gui::HARNESS_SEED_PLAN_NAME;
 

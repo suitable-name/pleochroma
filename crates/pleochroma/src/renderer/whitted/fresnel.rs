@@ -8,6 +8,7 @@ pub fn fresnel_unpolarised_f32(cos_i: f32, eta: f32) -> f32 {
         return 0.0;
     }
     let cos_i = cos_i.abs().clamp(0.0, 1.0);
+    // The fused multiply-adds are the `fma` calls of the WGSL twin, in the same operand order.
     let sin2_i = (-cos_i).mul_add(cos_i, 1.0).max(0.0);
     let cos2_t = (-(eta * eta)).mul_add(sin2_i, 1.0);
     if cos2_t <= 0.0 {
@@ -21,15 +22,11 @@ pub fn fresnel_unpolarised_f32(cos_i: f32, eta: f32) -> f32 {
     (0.5 * rs.mul_add(rs, rp * rp)).clamp(0.0, 1.0)
 }
 
-pub fn dot(a: Vec3, b: Vec3) -> f32 {
+pub const fn dot(a: Vec3, b: Vec3) -> f32 {
     a.x.mul_add(b.x, a.y.mul_add(b.y, a.z * b.z))
 }
 
-#[expect(
-    clippy::missing_const_for_fn,
-    reason = "f32::mul_add is not const; clippy's const suggestion would not compile"
-)]
-pub fn scale_add(v: Vec3, scale: f32, add: Vec3) -> Vec3 {
+pub const fn scale_add(v: Vec3, scale: f32, add: Vec3) -> Vec3 {
     Vec3::new(
         v.x.mul_add(scale, add.x),
         v.y.mul_add(scale, add.y),
@@ -37,7 +34,7 @@ pub fn scale_add(v: Vec3, scale: f32, add: Vec3) -> Vec3 {
     )
 }
 
-pub fn reflect(dir: Vec3, normal: Vec3) -> Vec3 {
+pub const fn reflect(dir: Vec3, normal: Vec3) -> Vec3 {
     scale_add(normal, -2.0 * dot(dir, normal), dir)
 }
 

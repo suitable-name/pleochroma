@@ -12,7 +12,7 @@ import { TiltVideoExportSection } from "performance_graph/tilt_video_export_sect
 
 export component PerformanceGraphDialog inherits Rectangle {
     // Azimuth-0 sweep; the other three are in `graph_*_extra_axes`. Kept flat because the
-    // Parameters panel's mini tilt chart binds to this property too, so its meaning is fixed.
+    // Design panel's mini tilt chart binds to this property too, so its meaning is fixed.
     in property <[float]> graph_brilliance: TiltModel.graph_brilliance;
     in property <[float]> graph_extinction: TiltModel.graph_extinction;
     in property <[float]> graph_windowing: TiltModel.graph_windowing;

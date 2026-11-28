@@ -5,10 +5,23 @@
 
 use super::EwError;
 
+/// The byte length of the first `count` `f32`s of a staging buffer: the part a readback maps.
+const fn floats_bytes(count: usize) -> wgpu::BufferAddress {
+    (count * size_of::<f32>()) as wgpu::BufferAddress
+}
+
+/// The refusal of a readback of `count` floats from a buffer that holds fewer.
+fn staging_too_small(buffer: &wgpu::Buffer, count: usize) -> EwError {
+    EwError::DeviceLost(format!(
+        "staging buffer too small: expected {count} floats, found {}",
+        buffer.size() / size_of::<f32>() as wgpu::BufferAddress
+    ))
+}
+
 /// Copies the first `count` `f32`s out of the mapped staging buffer and unmaps it on every path.
 fn read_mapped(buffer: &wgpu::Buffer, count: usize) -> Result<Vec<f32>, EwError> {
     let result = {
-        match buffer.slice(..).get_mapped_range() {
+        match buffer.slice(..floats_bytes(count)).get_mapped_range() {
             Err(e) => Err(EwError::DeviceLost(format!(
                 "mapped buffer range could not be read: {e}"
             ))),
@@ -74,9 +87,15 @@ pub async fn map_read(
     buffer: &wgpu::Buffer,
     count: usize,
 ) -> Result<Vec<f32>, EwError> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    if floats_bytes(count) > buffer.size() {
+        return Err(staging_too_small(buffer, count));
+    }
     let (tx, rx) = std::sync::mpsc::channel();
     buffer
-        .slice(..)
+        .slice(..floats_bytes(count))
         .map_async(wgpu::MapMode::Read, move |result| {
             let _ = tx.send(result);
         });
@@ -115,9 +134,12 @@ pub async fn map_read(
                     note_timeout(Some(waited_ms(start)));
                     return Err(EwError::ChunkTimeout);
                 }
+                // The poll returned without the callback having fired: do not spin on it.
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 buffer.unmap();
+                note_map_failure("channel disconnect", &"callback dropped before firing");
                 return Err(EwError::DeviceLost(
                     "readback channel disconnected unexpectedly".to_string(),
                 ));
@@ -164,9 +186,15 @@ pub async fn map_read(
 ) -> Result<Vec<f32>, EwError> {
     use super::clock::{Raced, race_deadline, readback_deadline_ms};
 
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    if floats_bytes(count) > buffer.size() {
+        return Err(staging_too_small(buffer, count));
+    }
     let (tx, rx) = futures_channel::oneshot::channel();
     buffer
-        .slice(..)
+        .slice(..floats_bytes(count))
         .map_async(wgpu::MapMode::Read, move |result| {
             let _ = tx.send(result);
         });

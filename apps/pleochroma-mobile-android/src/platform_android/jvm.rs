@@ -1,6 +1,6 @@
 //! Attaching to the JVM and calling the Kotlin `MainActivity`.
 //!
-//! Rust holds one global reference to the activity (NativeActivity's Java object *is*
+//! Rust holds one global reference to the activity (`NativeActivity`'s Java object *is*
 //! our `MainActivity` instance) and calls its methods by name. Most Kotlin service methods
 //! return a `String?`: `null` on success, a sentence for the user on failure. The query
 //! methods (`thermalHeadroom`, `systemPowerSave`, `networkMetered`, `cacheDirPath`) return
@@ -118,10 +118,7 @@ fn describe(error: &JniError) -> String {
 }
 
 /// Reads the `String?` a Kotlin service method returned: `None` for `null`.
-pub(super) fn error_message(
-    env: &mut Env<'_>,
-    value: JValueOwned<'_>,
-) -> JniResult<Option<String>> {
+pub(super) fn error_message(env: &Env<'_>, value: JValueOwned<'_>) -> JniResult<Option<String>> {
     let object = value.l()?;
     if object.is_null() {
         return Ok(None);
@@ -135,10 +132,7 @@ pub(super) fn error_message(
 pub(super) fn into_unit(
     result: Result<Option<String>, PlatformError>,
 ) -> Result<(), PlatformError> {
-    match result? {
-        None => Ok(()),
-        Some(message) => Err(PlatformError::new(message)),
-    }
+    result?.map_or(Ok(()), |message| Err(PlatformError::new(message)))
 }
 
 /// The `key=value` lines of a Kotlin answer; a line without `=` is skipped.
@@ -152,15 +146,15 @@ pub(super) fn parse_device_facts(text: &str) -> DeviceFacts {
     let mut facts = DeviceFacts::default();
     for (key, value) in key_values(text) {
         match key {
-            "app_version" => facts.app_version = value.to_owned(),
-            "android_release" => facts.android_release = value.to_owned(),
+            "app_version" => value.clone_into(&mut facts.app_version),
+            "android_release" => value.clone_into(&mut facts.android_release),
             "sdk_int" => facts.sdk_int = value.parse().unwrap_or(0),
-            "manufacturer" => facts.manufacturer = value.to_owned(),
-            "model" => facts.model = value.to_owned(),
+            "manufacturer" => value.clone_into(&mut facts.manufacturer),
+            "model" => value.clone_into(&mut facts.model),
             "soc_model" => facts.soc_model = (!value.is_empty()).then(|| value.to_owned()),
-            "abi" => facts.abi = value.to_owned(),
+            "abi" => value.clone_into(&mut facts.abi),
             "total_ram_mb" => facts.total_ram_mb = value.parse().unwrap_or(0),
-            "fingerprint" => facts.fingerprint = value.to_owned(),
+            "fingerprint" => value.clone_into(&mut facts.fingerprint),
             _ => {}
         }
     }
@@ -187,7 +181,7 @@ pub(super) fn parse_exit_info(text: &str) -> Option<ExitInfo> {
                     _ => ExitReason::Other,
                 });
             }
-            "description" => description = value.to_owned(),
+            "description" => value.clone_into(&mut description),
             "timestamp_ms" => timestamp_ms = value.parse::<i64>().ok(),
             "pid" => pid = value.parse().unwrap_or(0),
             "trace_file" => trace_file = (!value.is_empty()).then(|| value.to_owned()),
@@ -203,6 +197,14 @@ pub(super) fn parse_exit_info(text: &str) -> Option<ExitInfo> {
     })
 }
 
+/// An offset into a Java array as the `int` JNI takes. A Java array never holds more than
+/// `i32::MAX` elements, so an offset into one always fits; a larger one is reported as a
+/// failure.
+fn to_jsize(offset: usize) -> JniResult<jsize> {
+    jsize::try_from(offset)
+        .map_err(|_| JniError::ParseFailed(format!("offset {offset} exceeds a Java array")))
+}
+
 /// Copies `bytes` into a new Java `byte[]`.
 pub(super) fn new_byte_array<'local>(
     env: &mut Env<'local>,
@@ -213,8 +215,8 @@ pub(super) fn new_byte_array<'local>(
     let mut start = 0_usize;
     for piece in bytes.chunks(CHUNK) {
         signed.clear();
-        signed.extend(piece.iter().map(|&byte| byte as i8));
-        array.set_region(env, start as jsize, &signed)?;
+        signed.extend(piece.iter().map(|&byte| byte.cast_signed()));
+        array.set_region(env, to_jsize(start)?, &signed)?;
         start += piece.len();
     }
     Ok(array)
@@ -228,8 +230,8 @@ pub(super) fn read_byte_array(env: &Env<'_>, array: &JByteArray<'_>) -> JniResul
     let mut start = 0_usize;
     while start < len {
         let count = CHUNK.min(len - start);
-        array.get_region(env, start as jsize, &mut signed[..count])?;
-        out.extend(signed[..count].iter().map(|&byte| byte as u8));
+        array.get_region(env, to_jsize(start)?, &mut signed[..count])?;
+        out.extend(signed[..count].iter().map(|&byte| byte.cast_unsigned()));
         start += count;
     }
     Ok(out)

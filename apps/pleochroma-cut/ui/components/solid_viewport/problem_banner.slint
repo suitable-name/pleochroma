@@ -1,12 +1,13 @@
 import { Theme } from "../../theme.slint";
 import { EditorModel } from "../../models/editor.slint";
 import { VerdictModel } from "../../models/verdict.slint";
-import { KitButton, KitGlass, KitIcon, KitIcons } from "../kit/kit.slint";
+import { KitButton, KitGlass, KitIcon, KitIconButton, KitIcons } from "../kit/kit.slint";
 
-// The one banner of the Edit viewport for a check that blocks the solid ("the solid is open"), top
-// centre under the toolbar. It says in words what is wrong and holds its fixes: "Select <tier>" when
-// the verdict names a tier, and "Undo Last Change". Checks that do not block the solid keep their
-// status chip (the verdict badge and the status line).
+// The one banner of the viewport for a Problem of the design ("the solid is open", "67 % of the
+// light is lost"), top centre under the toolbar. It says in words what is wrong and holds its
+// fixes: "Select <tier>" when the verdict names a tier, "Undo Last Change", and a cross that hides
+// it. Checks keep their status chip (the verdict badge and the status line), and so does a Problem
+// whose banner was hidden.
 //
 // The words come from the first Problem reason of `VerdictModel` (`reasons` are worst first), else
 // from the solve's own message (`EditorModel.status_text`). The toolbar never changes shape for it:
@@ -15,8 +16,9 @@ export global ProblemBannerState {
     // Shown while the solve failed (the solid cannot be built) or the verdict has a Problem. A
     // verdict marked out of date (an Undo or an edit since it was worked out) no longer describes
     // the design, so it does not hold the banner up; the next verdict brings it back if it still
-    // applies.
-    out property <bool> shown: EditorModel.enabled && !EditorModel.solve_running && (EditorModel.solve_state == "failed" || (VerdictModel.level == 2 && !VerdictModel.stale));
+    // applies. The cross hides it for the problem it shows (`VerdictModel.problem_banner_hidden`):
+    // a cutter who knows about a dark stone works on without the banner over the picture.
+    out property <bool> shown: EditorModel.enabled && !EditorModel.solve_running && !VerdictModel.problem_banner_hidden && (EditorModel.solve_state == "failed" || (VerdictModel.level == 2 && !VerdictModel.stale));
     // The tier row the first Problem reason is about, or -1.
     out property <int> tier: VerdictModel.reasons.length > 0 && VerdictModel.reasons[0].level >= 2 ? VerdictModel.reasons[0].tier : -1;
     out property <string> words: VerdictModel.reasons.length > 0 && VerdictModel.reasons[0].level >= 2 ? VerdictModel.reasons[0].text : EditorModel.status_text;
@@ -40,7 +42,7 @@ export component EditProblemBanner inherits KitGlass {
 
     lay := HorizontalLayout {
         padding-left: 12px;
-        padding-right: 8px;
+        padding-right: 6px;
         spacing: 10px;
         VerticalLayout { alignment: center; KitIcon { d: KitIcons.warn; size: 16px; ink: Theme.danger; } }
         Text {
@@ -71,8 +73,19 @@ export component EditProblemBanner inherits KitGlass {
                 kind: 1;
                 h: 28px;
                 enabled: EditorModel.can_undo;
-                hint: "Take back the last edit, which may be the one that opened the solid. Ctrl+Z does the same.";
+                hint: "Take back the last edit, which may be the one that caused this. Ctrl+Z does the same.";
                 clicked => { EditorModel.undo(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            KitIconButton {
+                d: KitIcons.close;
+                label: "Hide This Message";
+                hint: "Hide this message. The verdict in the status strip keeps showing the problem, and the message comes back for a different problem.";
+                size: 28px;
+                icon_size: 14px;
+                clicked => { VerdictModel.problem_banner_dismiss(); }
             }
         }
     }

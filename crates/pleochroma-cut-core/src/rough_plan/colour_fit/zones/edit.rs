@@ -14,10 +14,12 @@
 
 use std::{collections::BTreeSet, fmt};
 
-use glam::DVec3;
+use glam::{DQuat, DVec3};
 use pleochroma::optics::zoning::{
     MAX_ZONES, Zone, ZoneAbsorption, ZoneShape, ZonedAbsorption, ZoningError,
 };
+
+use super::geometry::{angle_in, axis_reference};
 
 /// One editable (and lockable) parameter of a zone shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -360,6 +362,56 @@ const fn set_direction(shape: &mut ZoneShape, direction: DVec3) -> bool {
     }
 }
 
+/// The angle, in the reference of `new` (see `axis_reference`), of the reference of `old` carried
+/// to `new` by the shortest turn: how far the zone's angles have to move for the zone to stay
+/// where it is relative to its axis when the axis changes.
+fn carried_turn(old: DVec3, new: DVec3) -> f64 {
+    let (u_old, _) = axis_reference(old);
+    let carried = DQuat::from_rotation_arc(old, new) * u_old;
+    let (u, v) = axis_reference(new);
+    // In (-pi, pi], so that a turn of zero stays zero instead of becoming a full turn.
+    let turn = angle_in(carried, u, v);
+    if turn > std::f64::consts::PI {
+        turn - std::f64::consts::TAU
+    } else {
+        turn
+    }
+}
+
+/// After the axis of `shape` turned from `old` to `new` (both unit), re-measures a sector's
+/// angles and a prism's phase in the new reference, so that the zone is turned with its axis
+/// and does not jump when the reference direction switches seed. A parameter that is locked
+/// (`is_locked`) keeps its number.
+fn carry_angles(
+    shape: &mut ZoneShape,
+    old: DVec3,
+    new: DVec3,
+    is_locked: impl Fn(ZoneParameter) -> bool,
+) {
+    let turn = carried_turn(old, new);
+    if !turn.is_finite() {
+        return;
+    }
+    match shape {
+        ZoneShape::Sector {
+            angle_from,
+            angle_to,
+            ..
+        } => {
+            if !is_locked(ZoneParameter::AngleFrom) {
+                *angle_from += turn;
+            }
+            if !is_locked(ZoneParameter::AngleTo) {
+                *angle_to += turn;
+            }
+        }
+        ZoneShape::CoaxialPrism { phase, .. } if !is_locked(ZoneParameter::Phase) => {
+            *phase += turn;
+        }
+        _ => {}
+    }
+}
+
 const fn set_axis_point(shape: &mut ZoneShape, point: DVec3) -> bool {
     match shape {
         ZoneShape::CoaxialCylinder { axis_point, .. }
@@ -413,6 +465,16 @@ fn zone_mut(zoned: &mut ZonedAbsorption, zone: usize) -> Result<&mut Zone, ZoneE
         .ok_or(ZoneEditError::NoSuchZone { zone })
 }
 
+fn zone_ref(zoned: &ZonedAbsorption, zone: usize) -> Result<&Zone, ZoneEditError> {
+    if zone == 0 {
+        return Err(ZoneEditError::BaseHasNoGeometry);
+    }
+    zoned
+        .zones
+        .get(zone - 1)
+        .ok_or(ZoneEditError::NoSuchZone { zone })
+}
+
 fn check_unlocked(
     locks: &ZoneLocks,
     zone: usize,
@@ -450,6 +512,20 @@ pub fn apply_with_locks(
     edit: &ZoneEdit,
 ) -> Result<(ZonedAbsorption, ZoneLocks), ZoneEditError> {
     let mut out = zoned.clone();
+    let mut new_locks = restack(&mut out, locks, edit)?;
+    set_value(&mut out, locks, edit)?;
+    change_locks(&out, &mut new_locks, edit)?;
+    out.validate()?;
+    Ok((out, new_locks))
+}
+
+/// The edits that change the stacking order of the zones (add, remove, reorder): the locks
+/// renumbered to follow the zones. Other edits leave `out` and the locks as they are.
+fn restack(
+    out: &mut ZonedAbsorption,
+    locks: &ZoneLocks,
+    edit: &ZoneEdit,
+) -> Result<ZoneLocks, ZoneEditError> {
     let mut new_locks = locks.clone();
     match edit {
         ZoneEdit::Add { zone, position } => {
@@ -467,7 +543,7 @@ pub fn apply_with_locks(
             new_locks = locks.remapped(|z| Some(if z >= at { z + 1 } else { z }));
         }
         ZoneEdit::Remove { zone } => {
-            let _ = zone_mut(&mut out, *zone)?;
+            let _ = zone_mut(out, *zone)?;
             out.zones.remove(zone - 1);
             let removed = *zone;
             new_locks = locks.remapped(|z| match z.cmp(&removed) {
@@ -499,8 +575,20 @@ pub fn apply_with_locks(
                 })
             });
         }
+        _ => {}
+    }
+    Ok(new_locks)
+}
+
+/// The edits that set a value of a zone or of the zoning. Other edits leave `out` as it is.
+fn set_value(
+    out: &mut ZonedAbsorption,
+    locks: &ZoneLocks,
+    edit: &ZoneEdit,
+) -> Result<(), ZoneEditError> {
+    match edit {
         ZoneEdit::SetShape { zone, shape } => {
-            let target = zone_mut(&mut out, *zone)?;
+            let target = zone_mut(out, *zone)?;
             if std::mem::discriminant(&target.shape) == std::mem::discriminant(shape) {
                 for parameter in differing_parameters(&target.shape, shape) {
                     check_unlocked(locks, *zone, parameter)?;
@@ -523,7 +611,19 @@ pub fn apply_with_locks(
                 return Err(ZoneEditError::NotFinite);
             }
             check_unlocked(locks, *zone, *parameter)?;
-            let target = zone_mut(&mut out, *zone)?;
+            let target = zone_mut(out, *zone)?;
+            if *parameter == ZoneParameter::NSides
+                && matches!(target.shape, ZoneShape::CoaxialPrism { .. })
+                && !(0.0..=1000.0).contains(&value.round())
+            {
+                // The parameter exists; the value is the kernels' bad side count.
+                let n_sides = if *value < 0.0 { 0 } else { u32::MAX };
+                return Err(ZoningError::BadSideCount {
+                    zone: *zone,
+                    n_sides,
+                }
+                .into());
+            }
             if !set_parameter_value(&mut target.shape, *parameter, *value) {
                 return Err(ZoneEditError::NoSuchParameter {
                     zone: *zone,
@@ -536,11 +636,17 @@ pub fn apply_with_locks(
                 return Err(ZoneEditError::NotFinite);
             };
             check_unlocked(locks, *zone, ZoneParameter::Direction)?;
-            let target = zone_mut(&mut out, *zone)?;
+            let target = zone_mut(out, *zone)?;
+            let old = direction_of(&target.shape);
             if !set_direction(&mut target.shape, unit) {
                 return Err(ZoneEditError::NoSuchParameter {
                     zone: *zone,
                     parameter: ZoneParameter::Direction,
+                });
+            }
+            if let Some(old) = old.and_then(DVec3::try_normalize) {
+                carry_angles(&mut target.shape, old, unit, |parameter| {
+                    locks.is_locked(*zone, parameter)
                 });
             }
         }
@@ -549,7 +655,7 @@ pub fn apply_with_locks(
                 return Err(ZoneEditError::NotFinite);
             }
             check_unlocked(locks, *zone, ZoneParameter::AxisPoint)?;
-            let target = zone_mut(&mut out, *zone)?;
+            let target = zone_mut(out, *zone)?;
             if !set_axis_point(&mut target.shape, *point) {
                 return Err(ZoneEditError::NoSuchParameter {
                     zone: *zone,
@@ -561,11 +667,29 @@ pub fn apply_with_locks(
             if *zone == 0 {
                 out.base = absorption.clone();
             } else {
-                zone_mut(&mut out, *zone)?.absorption = absorption.clone();
+                zone_mut(out, *zone)?.absorption = absorption.clone();
             }
         }
+        ZoneEdit::SetSoftness { millimetres } => {
+            if !millimetres.is_finite() {
+                return Err(ZoneEditError::NotFinite);
+            }
+            out.boundary_softness_mm = *millimetres;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The edits that lock or unlock a parameter. Other edits leave the locks as they are.
+fn change_locks(
+    zoned: &ZonedAbsorption,
+    locks: &mut ZoneLocks,
+    edit: &ZoneEdit,
+) -> Result<(), ZoneEditError> {
+    match edit {
         ZoneEdit::Lock { zone, parameter } => {
-            let target = zone_mut(&mut out, *zone)?;
+            let target = zone_ref(zoned, *zone)?;
             let present = match parameter {
                 ZoneParameter::Direction => direction_of(&target.shape).is_some(),
                 ZoneParameter::AxisPoint => axis_point_of(&target.shape).is_some(),
@@ -577,18 +701,12 @@ pub fn apply_with_locks(
                     parameter: *parameter,
                 });
             }
-            new_locks.locked.insert((*zone, *parameter));
+            locks.locked.insert((*zone, *parameter));
         }
         ZoneEdit::Unlock { zone, parameter } => {
-            new_locks.locked.remove(&(*zone, *parameter));
+            locks.locked.remove(&(*zone, *parameter));
         }
-        ZoneEdit::SetSoftness { millimetres } => {
-            if !millimetres.is_finite() {
-                return Err(ZoneEditError::NotFinite);
-            }
-            out.boundary_softness_mm = *millimetres;
-        }
+        _ => {}
     }
-    out.validate()?;
-    Ok((out, new_locks))
+    Ok(())
 }

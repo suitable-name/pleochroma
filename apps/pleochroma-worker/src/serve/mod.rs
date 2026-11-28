@@ -106,6 +106,8 @@ pub(crate) mod handshake;
 pub mod library;
 mod lifecycle;
 mod limiter;
+#[cfg(feature = "worker")]
+mod ri_range;
 mod socket;
 #[cfg(feature = "worker")]
 mod tilt;
@@ -157,6 +159,8 @@ pub(crate) use connection::{
 pub use connection::{handle_connection, handle_connection_with_gpu};
 #[cfg(feature = "worker")]
 pub(crate) use handshake::{HelloCheck, read_and_check_hello, send_refusal};
+#[cfg(feature = "worker")]
+pub(crate) use ri_range::handle_ri_range_request;
 #[cfg(feature = "worker")]
 pub(crate) use socket::payload_preference_for;
 #[cfg(feature = "worker")]

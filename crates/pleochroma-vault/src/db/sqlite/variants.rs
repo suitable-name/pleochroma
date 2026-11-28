@@ -8,7 +8,7 @@
 //! keys the preview and tilt-curve caches: a variant is a side copy, not an edit of the
 //! catalogued design.
 
-use super::Database;
+use super::{Database, preview_axis::tolerate_missing_table};
 use crate::model::{
     design_key::require_design_uuid,
     design_variant::{DesignVariant, NewVariant, VariantSummary},
@@ -118,19 +118,21 @@ impl Database {
     /// Returns an error if `design_uuid` is not a UUID or the query fails.
     pub fn list_variants(&self, design_uuid: &str) -> Result<Vec<VariantSummary>> {
         let key = require_design_uuid(design_uuid)?;
-        let mut stmt = self
-            .conn
-            .prepare(&format!(
-                "SELECT {SUMMARY_COLUMNS}
-                 FROM design_variants
-                 WHERE design_uuid = ?1
-                 ORDER BY created_at, variant_id"
-            ))
-            .context("Failed to prepare the variant list query")?;
-        stmt.query_map(params![key], summary_of)
-            .context("Failed to run the variant list query")?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .with_context(|| format!("Failed to read the variants of design {key}"))
+        tolerate_missing_table(
+            self.conn
+                .prepare_cached(&format!(
+                    "SELECT {SUMMARY_COLUMNS}
+                     FROM design_variants
+                     WHERE design_uuid = ?1
+                     ORDER BY created_at, variant_id"
+                ))
+                .and_then(|mut stmt| {
+                    stmt.query_map(params![key], summary_of)?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                }),
+            Vec::new(),
+        )
+        .with_context(|| format!("Failed to read the variants of design {key}"))
     }
 
     /// The variant `variant_id` with the design it keeps, or `None` when there is no such
@@ -140,23 +142,25 @@ impl Database {
     ///
     /// Returns an error if the query fails.
     pub fn load_variant(&self, variant_id: i64) -> Result<Option<DesignVariant>> {
-        self.conn
-            .query_row(
-                &format!(
+        tolerate_missing_table(
+            self.conn
+                .prepare_cached(&format!(
                     "SELECT {SUMMARY_COLUMNS}, design_text
                      FROM design_variants
                      WHERE variant_id = ?1"
-                ),
-                params![variant_id],
-                |row| {
-                    Ok(DesignVariant {
-                        summary: summary_of(row)?,
-                        design_text: row.get(6)?,
+                ))
+                .and_then(|mut stmt| {
+                    stmt.query_row(params![variant_id], |row| {
+                        Ok(DesignVariant {
+                            summary: summary_of(row)?,
+                            design_text: row.get(6)?,
+                        })
                     })
-                },
-            )
-            .optional()
-            .with_context(|| format!("Failed to load variant {variant_id}"))
+                    .optional()
+                }),
+            None,
+        )
+        .with_context(|| format!("Failed to load variant {variant_id}"))
     }
 
     /// Renames variant `variant_id`. Returns how many rows changed: 0 when no such

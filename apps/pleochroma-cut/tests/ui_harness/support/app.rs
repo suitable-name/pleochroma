@@ -13,7 +13,7 @@ use super::{
     profile::{Profile, ProfileExt, SettingsSeed},
     query::WindowView,
 };
-use pleochroma_cut::{MainWindow, gui::MainWindowHandle, harness_support};
+use pleochroma_cut::{EditorModel, MainWindow, gui::MainWindowHandle, harness_support};
 use slint::ComponentHandle;
 use std::time::Duration;
 use uiprobe::{backend::wait_until_labeled, timing};
@@ -91,6 +91,12 @@ impl HarnessApp {
             return;
         };
         timing::time("shutdown", || {
+            // A pass that pressed "Optimize" leaves its search running: the worker thread owns
+            // its copy of the design and stops only when asked, so it outlives the window, and
+            // it takes every core of the machine from the pieces that run beside and after it.
+            // The Cancel button's callback asks it to stop at its next checkpoint; with no
+            // search running the call only sets a status text on a window about to close.
+            handle.ui.global::<EditorModel>().invoke_optimize_cancel();
             // `close_all_windows` presses Discard on the close guard, so a dirty design cannot
             // keep the window (and its render thread) alive.
             let _ = harness_support::close_all_windows(&handle);

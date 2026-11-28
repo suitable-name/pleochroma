@@ -9,7 +9,7 @@ use super::{
     next_chunk_pixels,
 };
 use crate::{
-    geometry::cuts::StandardGemCuts,
+    geometry::{GpuFacetPlane, cuts::StandardGemCuts},
     optics::{
         materials::GemMaterial,
         raytracer::{Camera, LightingPreset},
@@ -190,6 +190,70 @@ fn ew_renderer_recovers_after_a_failed_call() {
     render_spinel(&mut renderer, 0, 1).expect("renderer must work after an error");
 }
 
+/// Renders `planes` as a square frame of `size` pixels at two samples per pixel.
+fn render_planes(
+    renderer: &mut EventWavefrontRenderer,
+    planes: &[GpuFacetPlane],
+    size: u32,
+) -> Vec<Vec3> {
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let material = GemMaterial::by_name("Spinel").expect("Spinel is a built-in material");
+    let scene = FrameScene {
+        camera: &camera,
+        width: size,
+        height: size,
+        planes,
+        facet_finishes: &[],
+        material: &material,
+        max_bounces: 4,
+        environment: LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
+    };
+    let mut accum = vec![Vec3::ZERO; (size * size) as usize];
+    pollster::block_on(renderer.accumulate(&scene, 0, 2, &mut accum))
+        .expect("accumulate should succeed for Spinel");
+    accum
+}
+
+/// A renderer that keeps its bind groups and scene uploads across calls renders every scene
+/// exactly as a renderer made for that call alone: scene A twice, then a larger stone and frame
+/// (every buffer grows), then a smaller stone, then A again. Compared bit for bit.
+#[test]
+fn a_reused_renderer_renders_what_a_fresh_one_renders() {
+    let test_name = "a_reused_renderer_renders_what_a_fresh_one_renders";
+    let Some(mut reused) = ew_renderer_or_skip(test_name) else {
+        return;
+    };
+    let stone_a = StandardGemCuts::standard_round_brilliant();
+    let mut stone_b = stone_a.clone();
+    stone_b.extend(StandardGemCuts::emerald_cut());
+    let stone_c = StandardGemCuts::emerald_cut();
+    assert!(stone_b.len() > stone_a.len());
+    assert!(stone_c.len() < stone_b.len());
+
+    let calls: [(&[GpuFacetPlane], u32); 5] = [
+        (stone_a.as_slice(), 16),
+        (stone_a.as_slice(), 16),
+        (stone_b.as_slice(), 24),
+        (stone_c.as_slice(), 16),
+        (stone_a.as_slice(), 16),
+    ];
+    for (index, (planes, size)) in calls.into_iter().enumerate() {
+        let got = render_planes(&mut reused, planes, size);
+        let Some(mut fresh) = ew_renderer_or_skip(test_name) else {
+            return;
+        };
+        let want = render_planes(&mut fresh, planes, size);
+        let same = got
+            .iter()
+            .zip(&want)
+            .all(|(g, w)| g.to_array().map(f32::to_bits) == w.to_array().map(f32::to_bits));
+        assert!(
+            same,
+            "call {index}: the reused renderer differs from a fresh one"
+        );
+    }
+}
+
 #[test]
 fn ew_uncaptured_validation_error_becomes_device_lost() {
     use std::sync::atomic::Ordering;
@@ -211,6 +275,56 @@ fn ew_uncaptured_validation_error_becomes_device_lost() {
         renderer.check_uncaptured_error(),
         Err(EwError::DeviceLost(_))
     ));
+}
+
+/// One small scene through both pipelines under the twin rule, in the default test set: the
+/// per-class comparison below is ignored for its run time, and without this test a default run
+/// would hold no check that the event wavefront agrees with the megakernel.
+#[test]
+fn ew_matches_megakernel_on_a_small_isotropic_scene() {
+    use crate::renderer::gpu::frame::GpuFrameRenderer;
+
+    let test_name = "ew_matches_megakernel_on_a_small_isotropic_scene";
+    let Some(mut renderer) = ew_renderer_or_skip(test_name) else {
+        return;
+    };
+    let Ok(mut megakernel) = GpuFrameRenderer::new() else {
+        assert!(
+            !gpu_required(),
+            "{test_name}: {REQUIRE_GPU_ENV}=1 was set, but the megakernel renderer could not be created"
+        );
+        println!("skipping {test_name}: no megakernel renderer");
+        return;
+    };
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let material = GemMaterial::by_name("Spinel").expect("Spinel is a built-in material");
+    let (width, height, spp) = (16u32, 16u32, 2u32);
+    let num_pixels = (width * height) as usize;
+    let scene = FrameScene {
+        camera: &camera,
+        width,
+        height,
+        planes: &planes,
+        facet_finishes: &[],
+        material: &material,
+        max_bounces: 4,
+        environment: LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
+    };
+
+    let mut mega_out = vec![Vec3::ZERO; num_pixels];
+    megakernel
+        .accumulate(&scene, 0, spp, &mut mega_out)
+        .expect("megakernel accumulation");
+    let mut ew_out = vec![Vec3::ZERO; num_pixels];
+    pollster::block_on(renderer.accumulate(&scene, 0, spp, &mut ew_out))
+        .expect("event wavefront accumulation");
+
+    let diff = compare_frames(&mega_out, &ew_out, spp);
+    assert!(
+        diff.twin_passed(num_pixels),
+        "the event wavefront differs from the megakernel: {diff:?}"
+    );
 }
 
 /// The event wavefront and the megakernel agree on every scene of every material class under the

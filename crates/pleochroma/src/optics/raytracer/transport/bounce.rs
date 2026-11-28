@@ -161,6 +161,7 @@ pub(super) fn dispatch_bounce(
             let (k_prime, exact_p_o) = apply_tir_bounce(
                 ctx,
                 geo,
+                cache.tables.as_deref(),
                 *is_extraordinary,
                 *current_k,
                 normal,
@@ -171,10 +172,10 @@ pub(super) fn dispatch_bounce(
                 // The collected chain is followed with probability one: no branch factor.
                 *path_pdf = densities_before;
             }
-            let s_prime = poynting_dir_for_mode(ctx, geo, k_prime, *inside_gem, *is_extraordinary);
             // TIR is an internal reflection, so the incoming carry has no competing NEE
-            // sample and is dropped.
-            (k_prime, s_prime, *inside_gem, None, exact_p_o, None)
+            // sample and is dropped. The energy direction is the wave normal here: it is
+            // derived from `k'` and the final mode below, once the re-coupling has run.
+            (k_prime, k_prime, *inside_gem, None, exact_p_o, None)
         } else {
             let bctx = BounceContext { ctx, cache, geo };
             let ray = BounceRay {
@@ -224,6 +225,14 @@ pub(super) fn dispatch_bounce(
         bounce,
         is_extraordinary,
     );
+    // An internal reflection of an anisotropic crystal propagates along the Poynting direction
+    // of `k'` for the mode the re-coupling left, not for the mode before it. A frosted bounce
+    // is diffuse: its `k' == S'` stays.
+    if was_internal_reflection && ctx.is_anisotropic && finish != FacetFinish::Frosted {
+        let s_prime = poynting_dir_for_mode(ctx, geo, *current_k, *inside_gem, *is_extraordinary);
+        current_ray.dir = s_prime;
+        current_ray.origin = hit_point + s_prime * 1e-4;
+    }
     bounce_light_mis
 }
 
@@ -456,9 +465,11 @@ pub(super) fn apply_internal_mode_coupling(
         }
         .map_or(0.5, |(p, ..)| p)
     });
+    // The integer-to-float conversion rounds the top 128 draws to exactly 1.0. A share of 1.0
+    // means the reflected extraordinary mode carries no flux, so no draw may pick it.
     let split_rand =
         (discrete_draw(rng_seed, bounce, MODE_COUPLING_STREAM) as f32) / 4_294_967_295.0;
-    split_rand >= p_o
+    p_o < 1.0 && split_rand >= p_o
 }
 
 /// Applies [`apply_internal_mode_coupling`] to `is_extraordinary` only when the bounce that

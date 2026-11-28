@@ -104,7 +104,9 @@ fn attributed_radiance_equals_plain_radiance() {
 /// effects at a facet edge. The loop restarts each ray `1e-4` past the facet it hit, and
 /// `intersect_polyhedron_soa` reports a miss when the exit lies within `1e-4` or the restart
 /// point already sits outside a neighbouring plane. Both need the hit to fall within about
-/// `1e-4` of an edge. Sample 2015 of this fixture is such a case; its geometry does not depend
+/// `1e-4` of an edge. An interior ray that finds no facet leaves through the nearest facet it
+/// faces, or ends without radiance; only the second case is a lost path, classified
+/// `Extinct(NoIntersection)`, and the test counts those. Sample 2015 of this fixture is such a case; its geometry does not depend
 /// on the lighting.
 ///
 /// Bound: the share of a facet within `delta = 1e-4` of an edge is

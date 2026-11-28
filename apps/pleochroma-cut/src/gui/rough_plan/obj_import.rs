@@ -128,7 +128,7 @@ fn units_hint(largest_mm: f64, unit: MeshUnit) -> String {
         return format!(
             "The planner read the numbers in the file as {}. If the file uses another unit \
              (mm, cm, m, inch or \u{b5}m), choose it in the unit box next to the mesh choice, \
-             or scale the file to millimetres in a mesh tool, and import it again.",
+             or scale the file to millimeters in a mesh tool, and import it again.",
             unit.plural()
         );
     };
@@ -632,7 +632,7 @@ f 1 2 3
         let message = size_refusal(&hull(0.001), mm).expect("0.02 mm is not a rough");
         assert!(message.contains("only 0.02 mm across"), "{message}");
         assert!(
-            message.contains("largest side is 0.02 units; read as metres that is 20 mm"),
+            message.contains("largest side is 0.02 units; read as meters that is 20 mm"),
             "{message}"
         );
         assert!(message.contains("Choose m in the unit box"), "{message}");
@@ -642,14 +642,14 @@ f 1 2 3
         assert!(message.contains("must not exceed 2000 mm"), "{message}");
         assert!(message.contains("20000 mm across"), "{message}");
         assert!(
-            message.contains("read as micrometres that is 20 mm"),
+            message.contains("read as micrometers that is 20 mm"),
             "{message}"
         );
 
         // No unit fixes a file that is far off in every one: the hint only explains.
         let message = size_refusal(&hull(1e7), mm).expect("far too large");
         assert!(
-            message.contains("read the numbers in the file as millimetres"),
+            message.contains("read the numbers in the file as millimeters"),
             "{message}"
         );
         assert!(message.ends_with("import it again."), "{message}");
@@ -693,11 +693,11 @@ f 1 2 3
         std::fs::write(&path, metres).expect("the test file is written");
         let message = base_from_file(&path, MeshUnit::Millimetre).expect_err("0.02 mm is refused");
         assert!(
-            message.contains("read as metres that is 20 mm"),
+            message.contains("read as meters that is 20 mm"),
             "{message}"
         );
         // The suggestion is only shown: choosing the unit is what imports it.
-        let (base, note) = base_from_file(&path, MeshUnit::Metre).expect("read as metres");
+        let (base, note) = base_from_file(&path, MeshUnit::Metre).expect("read as meters");
         assert_eq!(note, None);
         for side in base.bounding_box_extents() {
             assert!((side - 20.0).abs() < 1e-9, "{side}");

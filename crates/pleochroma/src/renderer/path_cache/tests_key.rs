@@ -4,8 +4,8 @@ use glam::{Mat4, Vec3};
 
 use super::{
     key::{
-        CACHE_FORMAT_VERSION, CacheKey, CacheKeyInputs, OPTICS_TABLES_REVISION, StableHasher,
-        canonical_bytes,
+        CACHE_FORMAT_VERSION, CODE_VERSION, CacheKey, CacheKeyInputs, OPTICS_TABLES_REVISION,
+        StableHasher, canonical_bytes,
     },
     positions::BuildSettings,
     tests_support::{Rig, glass, uniaxial_glass},
@@ -83,6 +83,32 @@ fn the_encoding_starts_with_the_documented_header_and_the_plane_list() {
     assert_eq!(bytes[26..30], (-1.0_f32).to_bits().to_le_bytes());
     // Six planes of 16 bytes, then the count of non-default finishes (none).
     assert_eq!(bytes[14 + 6 * 16..14 + 6 * 16 + 4], 0_u32.to_le_bytes());
+}
+
+/// A new release or any source change is a new key: the crate version and the source hash close
+/// the encoding (before any optics-table part), so a cache a former build left on disk is never
+/// read by this one.
+#[test]
+fn the_code_version_is_part_of_the_encoding() {
+    let rig = Rig::cube_from_above(glass());
+    let scene = rig.scene(SIZE, 8);
+    let settings = BuildSettings::default();
+    let bytes = canonical_bytes(
+        &CacheKeyInputs::from_scene(&scene, Mat4::IDENTITY, &settings)
+            .with_optics_tables(OpticsTables::Off),
+    );
+    let mut tail = u32::try_from(CODE_VERSION.len())
+        .expect("a short version")
+        .to_le_bytes()
+        .to_vec();
+    tail.extend_from_slice(CODE_VERSION.as_bytes());
+    assert_ne!(CODE_VERSION, "");
+    assert_eq!(
+        CODE_VERSION,
+        format!("{}+{}", env!("CARGO_PKG_VERSION"), crate::SOURCE_HASH),
+        "the code identity is the crate version and the source hash"
+    );
+    assert!(bytes.ends_with(&tail));
 }
 
 #[test]
@@ -300,6 +326,20 @@ fn the_build_settings_change_the_key() {
         base,
         key(BuildSettings {
             metric: NoiseMetric::AbsoluteDeltaE,
+            ..BuildSettings::default()
+        })
+    );
+    assert_ne!(
+        base,
+        key(BuildSettings {
+            dispersion_gate: BuildSettings::default().dispersion_gate * 2.0,
+            ..BuildSettings::default()
+        })
+    );
+    assert_ne!(
+        base,
+        key(BuildSettings {
+            target_noise: BuildSettings::default().target_noise * 2.0,
             ..BuildSettings::default()
         })
     );

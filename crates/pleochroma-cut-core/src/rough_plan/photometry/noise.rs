@@ -15,7 +15,7 @@
 //! chi-squared variable lying below its mean, and a straight line `a + b m` is fitted through
 //! the bins' (mean of means, median variance) points.
 
-use super::linear::{LinearImage, PhotometryError};
+use super::linear::{LinearImage, PhotometryError, SourceKind};
 
 /// A per-channel noise model, `variance = a + b * max(signal, 0)`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -105,6 +105,18 @@ fn block_statistics(
     Some((mean, residual / (n - 3.0)))
 }
 
+/// The smallest variance a source's coding can have in linear light: the uniform quantisation
+/// variance `step^2 / 12` of its finest step. An 8-bit sRGB code is finest at the dark end of
+/// the curve (a step of `1 / (255 * 12.92)` in linear light); a 16-bit file or a RAW (whose
+/// depth the decoded frame does not record) is bounded by `1 / 65535`.
+fn quantisation_floor(source: SourceKind) -> f64 {
+    let step = match source {
+        SourceKind::Rgb8 => 1.0 / (255.0 * 12.92),
+        SourceKind::Tiff16 | SourceKind::Raw => 1.0 / 65535.0,
+    };
+    step * step / 12.0
+}
+
 /// The median of an already sorted slice.
 const fn median_sorted(values: &[f64]) -> f64 {
     let n = values.len();
@@ -139,6 +151,10 @@ pub fn estimate_noise(
     let dof = (side * side) as f64 - 3.0;
     // The median of chi-squared(k)/k is about (1 - 2/(9k))^3.
     let median_bias = (1.0 - 2.0 / (9.0 * dof)).powi(3);
+    let floor = frames
+        .iter()
+        .map(|frame| quantisation_floor(frame.source))
+        .fold(f64::INFINITY, f64::min);
     let mut model = NoiseModel {
         a: [0.0; 3],
         b: [0.0; 3],
@@ -176,6 +192,9 @@ pub fn estimate_noise(
             points.push((mean, median_sorted(&variances) / median_bias));
         }
         let (a, b) = fit_line(&points);
+        // The signal-independent part never falls below the quantisation of the coded
+        // frames: a fit through the origin would otherwise give a zero variance at zero.
+        let a = a.max(floor);
         #[expect(
             clippy::cast_possible_truncation,
             reason = "f32 is the noise-model storage precision; the fitted coefficients are small"

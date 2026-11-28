@@ -2,23 +2,81 @@
 //!
 //! The capture side writes the file by hand (no JSON dependency), so this reads it back
 //! with a tiny key search. Two captures are only comparable when they were taken on the
-//! same adapter with the same scene parameters; when both used the same pipeline their
-//! shader hashes must also agree (a different hash means the shaders changed between the
-//! captures, which the owner needs to know before reading a TOL or EXACT verdict).
+//! same adapter and driver with the same scenes (names, materials, sizes, samples, bounces,
+//! sample offsets and estimators); when both used the same pipeline their stage ends and shader
+//! hashes must also agree (a different hash means the shaders changed between the captures, which the
+//! owner needs to know before reading a TOL or EXACT verdict). The scene list a comparison
+//! walks is the one in `meta.json`, not the one of the running binary.
 
 use std::path::Path;
+
+/// One scene of a capture, as its `meta.json` lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SceneMeta {
+    /// File stem of the scene's `.f32` file.
+    pub name: String,
+    /// Material name.
+    pub material: String,
+    /// Frame width in pixels, as written.
+    pub width: String,
+    /// Frame height in pixels, as written.
+    pub height: String,
+    /// Samples per pixel, as written.
+    pub spp: String,
+    /// Maximum bounces, as written.
+    pub max_bounces: String,
+    /// First sample index, as written.
+    pub sample_offset: String,
+    /// The estimator word (`branching` or `collect`); a capture that names none is branching.
+    pub estimator: String,
+}
+
+impl SceneMeta {
+    /// `(width, height, spp)` when all three parse.
+    #[must_use]
+    pub fn dimensions(&self) -> Option<(u32, u32, u32)> {
+        Some((
+            self.width.parse().ok()?,
+            self.height.parse().ok()?,
+            self.spp.parse().ok()?,
+        ))
+    }
+}
 
 /// The fields of one capture's `meta.json` that decide whether two captures compare.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaptureMeta {
-    /// Adapter name, vendor id, device id, backend and driver, joined for display.
+    /// Adapter name, vendor id, device id and backend, joined for display.
     pub adapter: String,
-    /// `megakernel` or `event`.
+    /// Driver name and driver info, joined for display.
+    pub driver: String,
+    /// `pleochroma::BUILD_ID` of the capturing binary (informational: it changes with every
+    /// source change).
+    pub build_id: String,
+    /// `megakernel` (one dispatch), `staged` (the default staged split) or `event`.
     pub pipeline: String,
+    /// The stage ends the frame renderer ran with, comma-joined (`8,16`; empty for one dispatch
+    /// or a pipeline without stages).
+    pub stage_ends: String,
     /// Shader hash text exactly as written (`0x...`).
     pub shader_hash: String,
-    /// Per-scene `(width, height, spp, max_bounces, sample_offset)` in file order.
-    pub scene_params: Vec<(String, String, String, String, String)>,
+    /// The scenes in file order.
+    pub scenes: Vec<SceneMeta>,
+}
+
+/// `text` escaped for a JSON string literal; control characters become spaces.
+#[must_use]
+pub fn json_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Every value of `"key":` in `json`, in file order (strings unquoted).
@@ -57,35 +115,48 @@ fn first(json: &str, key: &str) -> String {
 #[must_use]
 pub fn parse_meta(json: &str) -> CaptureMeta {
     let adapter = format!(
-        "{} vendor={} device={} backend={} driver={}",
+        "{} vendor={} device={} backend={}",
         first(json, "name"),
         first(json, "vendor"),
         first(json, "device"),
         first(json, "backend"),
-        first(json, "driver"),
     );
+    let driver = format!("{} {}", first(json, "driver"), first(json, "driver_info"));
+    // The first `name` is the adapter's; the scenes' names follow.
+    let names: Vec<String> = all_values(json, "name").into_iter().skip(1).collect();
+    let materials = all_values(json, "material");
     let widths = all_values(json, "width");
     let heights = all_values(json, "height");
     let spps = all_values(json, "spp");
     let bounces = all_values(json, "max_bounces");
     let offsets = all_values(json, "sample_offset");
-    let scene_params = (0..spps.len())
+    let estimators = all_values(json, "estimator");
+    let scenes = (0..spps.len())
         .map(|i| {
             let get = |v: &Vec<String>| v.get(i).cloned().unwrap_or_else(|| "?".to_string());
-            (
-                get(&widths),
-                get(&heights),
-                get(&spps),
-                get(&bounces),
-                get(&offsets),
-            )
+            SceneMeta {
+                name: get(&names),
+                material: get(&materials),
+                width: get(&widths),
+                height: get(&heights),
+                spp: get(&spps),
+                max_bounces: get(&bounces),
+                sample_offset: get(&offsets),
+                estimator: estimators
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| "branching".to_string()),
+            }
         })
         .collect();
     CaptureMeta {
         adapter,
+        driver,
+        build_id: first(json, "build_id"),
         pipeline: first(json, "pipeline"),
+        stage_ends: first(json, "stage_ends"),
         shader_hash: first(json, "shader_src_fnv1a64"),
-        scene_params,
+        scenes,
     }
 }
 
@@ -101,26 +172,96 @@ pub fn read_meta(dir: &Path) -> Result<CaptureMeta, String> {
         .map_err(|e| format!("cannot read {}: {e}", path.display()))
 }
 
-/// Everything that makes a comparison of `a` against `b` unreliable, as human-readable
-/// lines. Empty means the captures are comparable. Different pipelines legitimately have
-/// different shader hashes, so the hash is only compared within one pipeline.
+/// What kind of difference makes two captures unreliable to compare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MismatchKind {
+    /// A different adapter.
+    Adapter,
+    /// The same adapter with a different driver.
+    Driver,
+    /// Different scenes, sizes, samples, bounces, offsets or estimators. Never waived.
+    Scenes,
+    /// A different shader hash within one pipeline.
+    ShaderHash,
+    /// Different stage ends within one pipeline.
+    StageEnds,
+}
+
+/// One reason two captures do not compare.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mismatch {
+    /// The kind, which decides the flag that waives it.
+    pub kind: MismatchKind,
+    /// A human-readable line.
+    pub text: String,
+}
+
+/// Which mismatches the command line accepts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Waivers {
+    /// `--allow-shader-change`: the shaders or the stage ends differ between the captures, on
+    /// purpose.
+    pub shader_change: bool,
+    /// `--allow-adapter-mismatch`: the adapter or the driver differs.
+    pub adapter: bool,
+}
+
+impl Mismatch {
+    /// Whether `waivers` accept this mismatch. Scene differences are never accepted.
+    #[must_use]
+    pub const fn waived_by(&self, waivers: Waivers) -> bool {
+        match self.kind {
+            MismatchKind::Adapter | MismatchKind::Driver => waivers.adapter,
+            MismatchKind::ShaderHash | MismatchKind::StageEnds => waivers.shader_change,
+            MismatchKind::Scenes => false,
+        }
+    }
+}
+
+/// Everything that makes a comparison of `a` against `b` unreliable. Empty means the captures
+/// are comparable. Different pipelines legitimately have different shader hashes, so the hash
+/// is only compared within one pipeline.
 #[must_use]
-pub fn mismatches(a: &CaptureMeta, b: &CaptureMeta) -> Vec<String> {
+pub fn mismatches(a: &CaptureMeta, b: &CaptureMeta) -> Vec<Mismatch> {
     let mut out = Vec::new();
     if a.adapter != b.adapter {
-        out.push(format!(
-            "adapter differs:\n    a: {}\n    b: {}",
-            a.adapter, b.adapter
-        ));
+        out.push(Mismatch {
+            kind: MismatchKind::Adapter,
+            text: format!(
+                "adapter differs:\n    a: {}\n    b: {}",
+                a.adapter, b.adapter
+            ),
+        });
+    } else if a.driver != b.driver {
+        out.push(Mismatch {
+            kind: MismatchKind::Driver,
+            text: format!("driver differs:\n    a: {}\n    b: {}", a.driver, b.driver),
+        });
     }
-    if a.scene_params != b.scene_params {
-        out.push("scene parameters (size, spp, bounces, sample offset) differ".to_string());
+    if a.scenes != b.scenes {
+        out.push(Mismatch {
+            kind: MismatchKind::Scenes,
+            text: "scenes (names, materials, size, spp, bounces, sample offset, estimator) differ"
+                .to_string(),
+        });
     }
     if a.pipeline == b.pipeline && a.shader_hash != b.shader_hash {
-        out.push(format!(
-            "shader hash differs within pipeline '{}': a={} b={}",
-            a.pipeline, a.shader_hash, b.shader_hash
-        ));
+        out.push(Mismatch {
+            kind: MismatchKind::ShaderHash,
+            text: format!(
+                "shader hash differs within pipeline '{}': a={} b={}",
+                a.pipeline, a.shader_hash, b.shader_hash
+            ),
+        });
+    }
+    if a.pipeline == b.pipeline && a.stage_ends != b.stage_ends {
+        out.push(Mismatch {
+            kind: MismatchKind::StageEnds,
+            text: format!(
+                "stage ends differ within pipeline '{}': a=[{}] b=[{}]",
+                a.pipeline, a.stage_ends, b.stage_ends
+            ),
+        });
     }
     out
 }
@@ -144,14 +285,20 @@ mod tests {
         );
         assert_eq!(m.pipeline, "event");
         assert_eq!(m.shader_hash, "0xabc");
-        assert_eq!(m.scene_params.len(), 1);
-        assert_eq!(m.scene_params[0].2, "4");
+        assert_eq!(m.driver, "d i");
+        assert_eq!(m.scenes.len(), 1);
+        assert_eq!(m.scenes[0].name, "s1");
+        assert_eq!(m.scenes[0].material, "Spinel");
+        assert_eq!(m.scenes[0].spp, "4");
+        assert_eq!(m.scenes[0].dimensions(), Some((32, 32, 4)));
+        // A capture that names no estimator is a branching capture.
+        assert_eq!(m.scenes[0].estimator, "branching");
     }
 
     #[test]
     fn identical_captures_have_no_mismatch() {
         let a = parse_meta(&sample("RTX", "event", "0xabc", 4));
-        assert!(mismatches(&a, &a.clone()).is_empty());
+        assert_eq!(mismatches(&a, &a.clone()), [] as [Mismatch; 0]);
     }
 
     #[test]
@@ -163,6 +310,77 @@ mod tests {
         assert_eq!(mismatches(&a, &other_adapter).len(), 1);
         assert_eq!(mismatches(&a, &other_spp).len(), 1);
         assert_eq!(mismatches(&a, &other_hash).len(), 1);
+    }
+
+    #[test]
+    fn scene_name_material_and_estimator_are_compared() {
+        let a = parse_meta(&sample("RTX", "event", "0xabc", 4));
+        let mut renamed = a.clone();
+        renamed.scenes[0].name = "other".to_string();
+        let mut other_material = a.clone();
+        other_material.scenes[0].material = "Ruby".to_string();
+        let mut collecting = a.clone();
+        collecting.scenes[0].estimator = "collect".to_string();
+        for changed in [renamed, other_material, collecting] {
+            let found = mismatches(&a, &changed);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].kind, MismatchKind::Scenes);
+        }
+    }
+
+    #[test]
+    fn each_flag_waives_only_its_own_mismatches() {
+        let shader = Mismatch {
+            kind: MismatchKind::ShaderHash,
+            text: String::new(),
+        };
+        let adapter = Mismatch {
+            kind: MismatchKind::Adapter,
+            text: String::new(),
+        };
+        let scenes = Mismatch {
+            kind: MismatchKind::Scenes,
+            text: String::new(),
+        };
+        let shader_flag = Waivers {
+            shader_change: true,
+            adapter: false,
+        };
+        let adapter_flag = Waivers {
+            shader_change: false,
+            adapter: true,
+        };
+        assert!(shader.waived_by(shader_flag));
+        assert!(!adapter.waived_by(shader_flag));
+        assert!(adapter.waived_by(adapter_flag));
+        assert!(!shader.waived_by(adapter_flag));
+        let both = Waivers {
+            shader_change: true,
+            adapter: true,
+        };
+        assert!(!scenes.waived_by(both));
+    }
+
+    #[test]
+    fn json_strings_are_escaped() {
+        assert_eq!(json_escape("a\"b\\c\nd"), "a\\\"b\\\\c d");
+    }
+
+    #[test]
+    fn stage_ends_are_compared_within_one_pipeline_only() {
+        let staged = parse_meta(&sample("RTX", "staged", "0xabc", 4));
+        let mut other_ends = staged.clone();
+        other_ends.stage_ends = "8,16".to_string();
+        let found = mismatches(&staged, &other_ends);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].kind, MismatchKind::StageEnds);
+        assert!(found[0].waived_by(Waivers {
+            shader_change: true,
+            adapter: false,
+        }));
+        let mut other_pipeline = other_ends;
+        other_pipeline.pipeline = "megakernel".to_string();
+        assert_eq!(mismatches(&staged, &other_pipeline), [] as [Mismatch; 0]);
     }
 
     #[test]

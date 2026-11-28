@@ -1,7 +1,6 @@
 use std::sync::{Mutex, atomic::Ordering};
 
-use super::super::EvalCase;
-use super::*;
+use super::{super::EvalCase, *};
 
 fn case(index: usize, entry: usize, restored: bool) -> DesignResult {
     DesignResult::Failed(EvalCase {

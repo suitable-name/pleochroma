@@ -356,9 +356,7 @@ fn collect(host: &Host) -> Option<StepFacts> {
         shape: shape_of(&base),
         extents_mm: base.bounding_box_extents(),
         blank: is_blank(&session.model),
-        material: material
-            .map(|choice| choice.name.clone())
-            .unwrap_or_default(),
+        material: material.map_or_default(|choice| choice.name.clone()),
         carat,
         model_error: model.get_model_error().to_string(),
         reading: if model.get_mesh_busy() {

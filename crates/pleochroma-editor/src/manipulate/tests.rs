@@ -339,16 +339,21 @@ fn drag_angle_snaps_to_a_tenth_coarse_a_hundredth_fine_and_not_at_all_off() {
     let pointer = at(30.4, 0.0);
     assert_eq!(angle_of(drag_value(&s, pointer, SnapMode::Coarse)), 43.0);
     assert_eq!(angle_of(drag_value(&s, pointer, SnapMode::Fine)), 43.04);
-    let off = angle_of(drag_value(&s, pointer, SnapMode::Off));
-    #[expect(
-        clippy::float_cmp,
-        reason = "the unsnapped value must differ from the snapped 43.04 exactly"
-    )]
-    let differs_from_snapped = off != 43.04;
-    assert!(
-        (off - 43.04).abs() < 1e-4 && differs_from_snapped,
-        "unsnapped: {off}"
-    );
+    // A free angle still holds to 0.01 deg, so it equals the fine-snapped value here.
+    assert_eq!(angle_of(drag_value(&s, pointer, SnapMode::Off)), 43.04);
+}
+
+#[test]
+fn drag_angle_off_commits_an_exact_multiple_of_a_hundredth() {
+    let s = start(HandleKind::Angle, 40.0, 0.5);
+    for dx in [3.37_f32, 30.41, 12.349, -7.771, 0.004] {
+        let off = angle_of(drag_value(&s, at(dx, 0.0), SnapMode::Off));
+        let hundredths = (off * 100.0).round();
+        assert!(
+            (off - hundredths / 100.0).abs() < 1e-9,
+            "{dx} px gave {off}, not a multiple of 0.01"
+        );
+    }
 }
 
 #[test]

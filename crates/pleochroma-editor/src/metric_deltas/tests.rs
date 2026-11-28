@@ -260,11 +260,32 @@ fn a_figure_that_is_not_a_number_shows_as_not_available() {
 }
 
 #[test]
+fn a_stone_with_no_geometry_has_no_figures() {
+    let material = GemMaterial::new_custom("Flat", 1.7, 0.0, 0.0, [0.0; 3]);
+    let environment = LightingPreset::IsoHemisphere.studio(1.0, 0.85, 0.95);
+    let empty = measure_table_up(&[], &material, environment);
+    for metric in [
+        DeltaMetric::Brilliance,
+        DeltaMetric::Windowing,
+        DeltaMetric::Extinction,
+        DeltaMetric::Fire,
+        DeltaMetric::Scintillation,
+    ] {
+        assert!(
+            metric.value(&empty).is_nan(),
+            "{metric:?} of an empty stone is not a figure"
+        );
+        assert!(judge(metric, metric.value(&empty), 50.0, false).is_none());
+    }
+}
+
+#[test]
 fn the_tilt_average_is_the_mean_of_every_point_of_every_axis() {
     let axis = |b: f32, w: f32, e: f32| AxisProfile {
         brilliance: [b; 181],
         extinction: [e; 181],
         windowing: [w; 181],
+        measured: true,
     };
     let averages = average_axis_profiles(&[
         axis(40.0, 10.0, 30.0),
@@ -291,6 +312,7 @@ fn sloped_axes() -> [AxisProfile; 4] {
             brilliance: curve(0.004),
             extinction: curve(0.002),
             windowing: curve(0.001),
+            measured: true,
         }
     })
 }

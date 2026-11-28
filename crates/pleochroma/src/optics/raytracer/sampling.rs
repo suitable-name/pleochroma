@@ -93,7 +93,11 @@ pub const PIXEL_JITTER_Y_ROTATION_STREAM: u32 = 0x63D8_1B23;
 pub const HERO_WAVELENGTH_ROTATION_STREAM: u32 = 0x1B87_3593;
 
 /// Base-2 van der Corput radical-inverse sequence: `n` with its bits reversed,
-/// reinterpreted as a fraction of `2^32` in `[0, 1)`.
+/// reinterpreted as a fraction of `2^32` in `[0, 1]`.
+///
+/// The fraction is below 1 exactly, but the `f32` conversion rounds the 128 largest bit
+/// patterns up to exactly `1.0`. A consumer that needs `[0, 1)` wraps the value, as
+/// [`cranley_patterson_rotate`] does.
 ///
 /// Used for pixel-jitter-X (the fast bit-reversal path; see [`radical_inverse_base`]
 /// for bases 3 and 5).
@@ -110,12 +114,14 @@ pub fn low_discrepancy_base2(n: u32) -> f32 {
     (n.reverse_bits() as f32) / 4_294_967_296.0
 }
 
-/// Radical-inverse (van der Corput) sequence in an arbitrary prime `base`: writes `n`
-/// in base `base`, reflects its digits around the "radix point", giving a fraction in
-/// `[0, 1)`.
+/// Radical-inverse (van der Corput) sequence in an arbitrary prime `base`.
+///
+/// Writes `n` in base `base`, reflects its digits around the "radix point", giving a fraction in
+/// `[0, 1]` (a large `n` can round the `f32` sum up to `1.0`; see [`low_discrepancy_base2`]).
 ///
 /// `base = 2` is handled faster by [`low_discrepancy_base2`]; this general
-/// loop is for `base = 3` (pixel-jitter-Y) and `base = 5` (hero wavelength).
+/// loop is for `base = 3` (pixel-jitter-Y) and `base = 5` (hero wavelength). A `base`
+/// below 2 has no digits to reflect and returns `0.0`.
 ///
 /// Feeds `f32::mul_add` (true FMA), matching the WGSL `fma()` port in
 /// `shaders/{spectral_transport,rng_equivalence}.wgsl` -- budgeted at Tier 2 tolerance
@@ -123,6 +129,10 @@ pub fn low_discrepancy_base2(n: u32) -> f32 {
 #[must_use]
 #[inline]
 pub fn radical_inverse_base(n: u32, base: u32) -> f32 {
+    debug_assert!(base >= 2, "a radical inverse needs a base of at least 2");
+    if base < 2 {
+        return 0.0;
+    }
     let mut remaining = n;
     let mut val = 0.0f32;
     let mut inv_base = 1.0f32 / base as f32;
@@ -197,8 +207,8 @@ pub struct SampleDraws {
 /// Computes the RNG seed and stratified draws for one `(pixel, sample_num)` pair.
 ///
 /// `sample_num` must be the ABSOLUTE sample index, never a batch-relative offset --
-/// load-bearing for distributed rendering (see this module's "partition correctness"
-/// note). `rot` is `pixel`'s already-computed [`PixelRotations`].
+/// load-bearing for distributed rendering (every sequence term depends on the sample index
+/// alone, see [`low_discrepancy_base2`]). `rot` is `pixel`'s already-computed [`PixelRotations`].
 #[must_use]
 #[inline]
 pub fn sample_draws(pixel: u32, sample_num: u32, rot: &PixelRotations) -> SampleDraws {
@@ -474,38 +484,61 @@ mod rng_decorrelation_tests {
     /// diverge for the same (seed, bounce) pair across many samples.
     #[test]
     fn fresnel_and_russian_roulette_streams_are_decorrelated() {
-        let mut agreements = 0u32;
-        let trials = 2000u32;
-        for seed in 0..trials {
-            let fresnel = hash_u32(seed ^ hash_u32(3u32 ^ FRESNEL_BRANCH_STREAM));
-            let rr = hash_u32(seed ^ hash_u32(3u32 ^ RUSSIAN_ROULETTE_STREAM));
-            if fresnel == rr {
-                agreements += 1;
-            }
+        // The sample correlation of two independent uniform sequences of `n` draws has a
+        // standard deviation of `1 / sqrt(n)` (about 0.007 for `n = 20_000`); a shared or
+        // linearly related stream would give a value near 1.
+        let n = 20_000u32;
+        let (mut sum_x, mut sum_y, mut squares_x, mut squares_y, mut products) =
+            (0.0f64, 0.0, 0.0, 0.0, 0.0);
+        for seed in 0..n {
+            let x = f64::from(discrete_draw(seed, 3, FRESNEL_BRANCH_STREAM)) / 4_294_967_296.0;
+            let y = f64::from(discrete_draw(seed, 3, RUSSIAN_ROULETTE_STREAM)) / 4_294_967_296.0;
+            sum_x += x;
+            sum_y += y;
+            squares_x = x.mul_add(x, squares_x);
+            squares_y = y.mul_add(y, squares_y);
+            products = x.mul_add(y, products);
         }
+        let count = f64::from(n);
+        let covariance = (sum_x / count).mul_add(-(sum_y / count), products / count);
+        let variance_x = (sum_x / count).mul_add(-(sum_x / count), squares_x / count);
+        let variance_y = (sum_y / count).mul_add(-(sum_y / count), squares_y / count);
+        let correlation = covariance / (variance_x * variance_y).sqrt();
         assert!(
-            agreements == 0,
-            "the Fresnel-branch and Russian-roulette streams must not collide across {trials} trials (got {agreements} collisions)"
+            correlation.abs() < 0.05,
+            "the Fresnel-branch and Russian-roulette streams must be uncorrelated across {n} \
+             seeds (got correlation {correlation})"
         );
     }
 
     /// After bounce 4, survival must be a proper weighted Russian-roulette test
     /// (survive w.p. q, then divide by q), not a hard cutoff that discards energy.
-    /// Exercises the exact q/draw construction `trace_spectral_ray` uses and checks
-    /// the compensated estimator is unbiased: E[`survive_indicator` / q] == 1.
+    /// Runs the real [`apply_russian_roulette`] over many seeds on channels whose largest
+    /// intensity is `q` and checks the compensated estimator is unbiased:
+    /// E[`survive_indicator` / q] == 1, with every survivor rescaled by `1 / q`.
     #[test]
     fn russian_roulette_survival_is_unbiased_in_expectation() {
+        use super::super::{NUM_CHANNELS, transport::apply_russian_roulette};
+        use crate::optics::polarization::StokesVector;
+
         let q = 0.3f32; // an arbitrary throughput level within the [0.05, 1.0] clamp range
         let trials = 200_000u32;
-        let mut total = 0.0f32;
-        for bounce in 0..trials {
-            let rr_rand = (hash_u32(bounce ^ hash_u32(bounce ^ RUSSIAN_ROULETTE_STREAM)) as f32)
-                / 4_294_967_295.0;
-            if rr_rand <= q {
-                total += 1.0 / q;
+        let mut survivors = 0u32;
+        for rng_seed in 0..trials {
+            let mut stokes = [StokesVector::unpolarized(q); NUM_CHANNELS];
+            let mut split_radiance = [q; NUM_CHANNELS];
+            if apply_russian_roulette(5, rng_seed, &mut stokes, &mut split_radiance) {
+                survivors += 1;
+                assert!(
+                    stokes.iter().all(|s| (s.i - 1.0).abs() < 1e-5)
+                        && split_radiance.iter().all(|r| (r - 1.0).abs() < 1e-5),
+                    "a survivor is rescaled by 1/q: {stokes:?} {split_radiance:?}"
+                );
             }
         }
-        let mean = total / trials as f32;
+        // E[survive / q] = survivors / (trials * q); the survival count is binomial with a
+        // standard deviation of about 205 in 60_000, so 0.02 is about six standard deviations.
+        let mean = f64::from(survivors) / (f64::from(trials) * f64::from(q));
         assert!(
             (mean - 1.0).abs() < 0.02,
             "weighted Russian-roulette survival should be unbiased (E[indicator/q] ~= 1.0), got {mean}"

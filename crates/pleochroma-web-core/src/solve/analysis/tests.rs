@@ -13,22 +13,22 @@ use std::cell::RefCell;
 use super::*;
 use crate::{
     protocol::{FromWorker, ToWorker, WorkerRole},
-    solve::{SolveRequest, design_to_toml, handle_solve},
+    solve::{SolveRequest, SolveResponse, design_to_toml, handle_solve},
     worker::WorkerHandler,
 };
-use pleochroma::geometry::meet_solver::{
-    Block, MeetConstraint, classify_blocks, meet_tier_inputs_from_asc,
-};
+use pleochroma::geometry::meet_solver::MeetConstraint;
 use pleochroma_cut_core::{
-    CANONICAL_LIGHTING_PRESET, ConstraintTier, FreshDesignSpec, History, PreformSpec, ScheduleMeta,
+    CANONICAL_LIGHTING_PRESET, ConstraintTier, Design, FreshDesignSpec, History, PreformSpec,
+    ScheduleMeta, SearchHooks, free_tier_indices,
     meet_preservation::{MeetPreservationBaseline, PreservationPolicy},
     templates::TEMPLATES,
 };
 use pleochroma_editor::{
     EditorSession,
-    material_lookup::resolved_gem_material,
+    material_lookup::{EditorMaterialLookup, resolved_gem_material},
+    optimize_view::default_optimize_material_ri,
     retarget::{
-        apply_with_anchors,
+        self, CrownShift, RetargetMode, apply_with_anchors,
         check::{CheckInputs, check_retarget},
         view::{resolved_material_from_selection, retarget_view},
     },
@@ -56,47 +56,7 @@ const RBC_445: &str = "GemCad 5.0\ng 96 0.0\ny 3 y\nI 1.54\n\
 /// other tier keeping its file's meet -- so three tiers are pinned and the rest free.
 fn rbc_445() -> Design {
     let schedule = pleochroma_formats::asc::parse_asc(RBC_445).expect("fixture parses");
-    let mut inputs = meet_tier_inputs_from_asc(&schedule);
-    let blocks = classify_blocks(&inputs);
-    for block in [Block::Crown, Block::Pavilion, Block::Girdle] {
-        let anchored = inputs
-            .iter()
-            .zip(&blocks)
-            .any(|(t, &b)| b == block && matches!(t.constraint, MeetConstraint::ScaleReference(_)));
-        if anchored {
-            continue;
-        }
-        if let Some(i) = (0..inputs.len()).find(|&i| blocks[i] == block) {
-            inputs[i].constraint = MeetConstraint::ScaleReference(schedule.tiers[i].mast);
-        }
-    }
-    let tiers = inputs
-        .into_iter()
-        .zip(&schedule.tiers)
-        .map(|(input, original)| ConstraintTier {
-            angle_deg: input.angle_deg,
-            name: original.name.clone(),
-            indices: input.indices,
-            constraint: input.constraint,
-            imported_meet: None,
-            original_notes: None,
-            detached: Vec::new(),
-        })
-        .collect();
-    Design::new(
-        PreformSpec::block(2.0, 1.0, 2.0),
-        ScheduleMeta {
-            gemcad_version: schedule.gemcad_version.clone(),
-            gear_teeth: schedule.gear_teeth,
-            gear_reference_angle: schedule.gear_reference_angle,
-            symmetry_order: schedule.symmetry_order,
-            mirror: schedule.mirror,
-            refractive_index: schedule.refractive_index,
-            headers: schedule.headers.clone(),
-            footnotes: schedule.footnotes,
-        },
-        tiers,
-    )
+    Design::from_asc_schedule_with_meets(PreformSpec::block(2.0, 1.0, 2.0), &schedule)
 }
 
 fn template_design(template_index: i32) -> Design {
@@ -321,7 +281,8 @@ fn pinned_brilliant_at_172() -> Design {
     design
 }
 
-/// 1.72 to 1.7681 with a third of the shift on the crown: valid by Shift alone.
+/// 1.72 to 1.7681: the critical angle gets smaller, so the Shift changes no angle (it moves
+/// the pavilion only as far as safety asks) and Apply would change the material only.
 fn sapphire_shift() -> RetargetParams {
     RetargetParams {
         target: MaterialSelectionData {
@@ -332,10 +293,48 @@ fn sapphire_shift() -> RetargetParams {
     }
 }
 
+/// 1.72 to quartz with the crown following the pavilion: the critical angle rises by 4.8
+/// degrees and the pavilion main (40.75 degrees, 5.2 over its critical angle) has to steepen by
+/// 1.6 to stay 2 degrees over the new one, so the Shift moves it by that part of the change.
+/// The census of 2026-11-26 has this stone valid at a quarter and at half of the whole change.
+fn quartz_shift() -> RetargetParams {
+    shift_params(0.0, false, true)
+}
+
+#[test]
+fn a_shift_that_has_nothing_to_move_answers_with_unchanged_rows_and_no_masts() {
+    let design = pinned_brilliant_at_172();
+    let params = sapphire_shift();
+    let got = retargeted(no_hooks(|hooks| run_retarget(&design, &params, &[], hooks)));
+    assert_eq!(got.solve_error, "");
+    assert_ne!(got.rows, Vec::new(), "the rows are listed all the same");
+    for row in &got.rows {
+        assert_eq!(
+            row.new_angle.to_bits(),
+            row.old_angle.to_bits(),
+            "{} keeps its angle",
+            row.name
+        );
+    }
+    assert_eq!(got.anchors, Vec::new(), "no mast moves either");
+    assert!(
+        got.validity_headline.starts_with("Valid"),
+        "{}",
+        got.validity_headline
+    );
+    assert!(
+        got.notes
+            .iter()
+            .any(|note| note.starts_with("No angle has to move")),
+        "{:?}",
+        got.notes
+    );
+}
+
 #[test]
 fn a_pinned_design_shifts_through_the_worker_and_keeps_its_meets() {
     let design = pinned_brilliant_at_172();
-    let params = sapphire_shift();
+    let params = quartz_shift();
     let toml = design_to_toml(&design).expect("encodes");
     let got = retargeted(handle_solve(
         &toml,
@@ -360,7 +359,7 @@ fn a_pinned_design_shifts_through_the_worker_and_keeps_its_meets() {
 
     // It is the desktop's own check, transported.
     let target = resolved_material_from_selection(&params.target.clone().into(), &[]);
-    let plan = retarget::build_plan(
+    let plan = retarget::build_shift_plan(
         &design,
         &target,
         CrownShift {
@@ -415,7 +414,7 @@ fn a_pinned_design_shifts_through_the_worker_and_keeps_its_meets() {
 fn the_same_rows_without_the_masts_are_refused_on_a_pinned_design() {
     // Why the answer carries the masts: the angles alone detach the meets of a pinned design.
     let design = pinned_brilliant_at_172();
-    let params = sapphire_shift();
+    let params = quartz_shift();
     let got = retargeted(no_hooks(|hooks| run_retarget(&design, &params, &[], hooks)));
     let target = resolved_material_from_selection(&params.target.into(), &[]);
     let rebuilt = got
@@ -530,6 +529,23 @@ fn selecting_tiers_restricts_variables_without_replacing_authored_meets() {
     assert_eq!(design, before);
 }
 
+#[test]
+fn keep_look_reaches_the_options() {
+    let on = optimize_options(&OptimizeParams {
+        keep_look: true,
+        ..OptimizeParams::default()
+    });
+    assert_eq!(on.preservation_policy, PreservationPolicy::KEEP_LOOK);
+    assert!(on.look_guard.is_some());
+    assert!(on.row_search.is_none(), "the row search is asked for");
+    assert!(!on.look_badges);
+    let off = optimize_options(&OptimizeParams::default());
+    assert!(off.look_guard.is_none());
+    assert!(off.row_search.is_none());
+    assert!(off.look_badges);
+    assert_ne!(off.preservation_policy, PreservationPolicy::KEEP_LOOK);
+}
+
 /// A real search through a Worker handler: streams progress, and its result equals the
 /// direct `optimize_design` call the desktop makes (same seed, same material).
 #[test]
@@ -588,7 +604,16 @@ fn an_optimize_search_through_the_worker_equals_a_direct_call() {
         &SearchHooks::default(),
     )
     .expect("the fixture solves");
-    assert_eq!(got, OptimizeResultData::from_outcome(&direct, defaulted));
+    // A free run also carries the look badge of its best candidate; the outcome is the same.
+    let got_outcome = OptimizeResultData {
+        look_label: None,
+        look_lines: Vec::new(),
+        ..got
+    };
+    assert_eq!(
+        got_outcome,
+        OptimizeResultData::from_outcome(&direct, defaulted)
+    );
 
     let streamed = streamed.into_inner();
     assert!(streamed.len() >= 2, "{streamed:?}");

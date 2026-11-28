@@ -28,11 +28,6 @@ pub(super) struct HdrState {
     id: u64,
 }
 
-/// Whether the Workers hold the uploaded map and the live scene is lit by it.
-pub(super) fn in_use() -> bool {
-    LIVE.with(|live| live.borrow().hdr.sent.is_some())
-}
-
 /// The HDR map id the live scene uses, uploading or dropping the map as the state
 /// asks. Upload results are reported as messages.
 pub(super) fn sync_hdr(ctx: &Ctx, pool: &WorkerPool) -> Option<u64> {

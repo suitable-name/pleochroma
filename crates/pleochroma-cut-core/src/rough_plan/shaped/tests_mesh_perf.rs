@@ -36,12 +36,13 @@ use glam::DVec3;
 
 use super::{
     clip::{
-        BuildClipParams, CLASS_EXTERIOR, CLASS_INTERIOR, CLASS_PARTIAL, ClippedTable, a_range_jobs,
-        build_clipped_a_range, build_clipped_table, build_clipped_table_jobs, classify_box_in,
+        BuildClipParams, ClippedTable, a_range_jobs, build_clipped_a_range, build_clipped_table,
+        build_clipped_table_jobs, classify_box_in,
     },
     ctx::ShapedCtx,
     dp::plan_shaped_for_order,
     grid::{ShapedGrid, piece_count},
+    tests_common::{class_counts, timed, two_designs as designs},
     tests_dp::grid_with_cells,
 };
 use crate::rough_plan::{
@@ -51,7 +52,7 @@ use crate::rough_plan::{
         hull::{OUTLINE_PLANES, hull_triangles, outline_note, simplified_outer_planes},
         mesh_fixture::{noisy_c_scan, pebble_scan},
     },
-    tests::{box_design, settings_with},
+    tests::settings_with,
 };
 
 /// The budget for import plus a K = 10 plan on the small grid, in seconds.
@@ -62,27 +63,6 @@ const SWEEP_BOXES: usize = 50_000;
 const SAMPLE_JOBS: usize = 12;
 /// The projection stops starting new sample jobs once the sample has taken this long.
 const SAMPLE_BUDGET: Duration = Duration::from_secs(20);
-
-/// The result of `work` and how long it took.
-fn timed<T>(work: impl FnOnce() -> T) -> (T, Duration) {
-    let start = Instant::now();
-    let value = work();
-    (value, start.elapsed())
-}
-
-fn designs() -> Vec<CandidateDesign> {
-    vec![
-        box_design(1),
-        CandidateDesign {
-            entry_id: 2,
-            width: 1.0,
-            length: 1.6,
-            height: 0.6,
-            volume: 0.5,
-            orientation: None,
-        },
-    ]
-}
 
 /// The lanes the run uses: every available core.
 fn lane_count() -> usize {
@@ -97,20 +77,6 @@ fn size_table_of(
 ) -> crate::rough_plan::PieceTable {
     grid.size_table(settings, front, &mut |_| true)
         .expect("size table")
-}
-
-/// How many entries of `table` have each class: `(interior, exterior, partial)`.
-fn class_counts(classes: &[u8]) -> (usize, usize, usize) {
-    let mut counts = (0, 0, 0);
-    for &class in classes {
-        match class {
-            CLASS_INTERIOR => counts.0 += 1,
-            CLASS_EXTERIOR => counts.1 += 1,
-            CLASS_PARTIAL => counts.2 += 1,
-            _ => {}
-        }
-    }
-    counts
 }
 
 /// One `classify_box_in` over a spread of the boxes of `grid`'s cells; the number of boxes

@@ -1,6 +1,6 @@
 //! The shots of the cutter-feedback screens: the geometric hint and the traced chip on the Stone
-//! tab, the RI range field of Design Settings, the RI chart, the material reference's "Your
-//! designs that work here", the Compute RI Ranges dialog, the tilt figures of Compare and
+//! tab, the RI range field of Design Settings, the RI chart, the material reference's
+//! "Designs that work here", the Compute RI Ranges dialog, the tilt figures of Compare and
 //! Baseline (at the default ±90° and at ±30°) and Preferences' "Figures" section.
 //!
 //! Each function takes `small`: the `_640` shots shrink the window before the state opens. The
@@ -9,14 +9,14 @@
 
 use crate::{
     dialog_shots::{card_shot, popup_in, scroll_to_label, wait_component},
-    kit::{Rect, Sc, click_first, find_inherits, rect_of, size_window, sized_shots},
+    kit::{Rect, Sc, click_first, find_inherits, panel_rect, rect_of, size_window, sized_shots},
     nav::{FVS, STUDIO},
     support::{WindowView, app::pump},
     window_shots::{open_compare, press_pill, settle_compare, snap_compare},
 };
 use pleochroma_cut::{
-    BaselineModel, CompareModel, MaterialReferenceModel, ParametersModel, PreferencesModel,
-    RiBatchModel, RiChartModel, RiFieldModel, RiRangeModel, harness_support,
+    BaselineModel, CompareModel, MaterialReferenceModel, PreferencesModel, RiBatchModel,
+    RiChartModel, RiFieldModel, RiRangeModel, harness_support,
 };
 use slint::{ComponentHandle, Model};
 use std::time::{Duration, Instant};
@@ -33,10 +33,9 @@ const RANGE_30: i32 = 2;
 /// The index of "±90° (all tilts)", the default.
 const RANGE_90: i32 = 5;
 
-/// The Parameters dock as a rectangle.
+/// The side panel as a rectangle.
 fn dock_rect(sc: &Sc<'_, '_>) -> Result<Rect, String> {
-    let view = sc.view();
-    rect_of(&view, "ParametersDock").or_else(|_| rect_of(&view, "ParametersPanel"))
+    panel_rect(&sc.view())
 }
 
 /// The state of the Stone tab's RI chip: 0 hidden, 1 hint, 2 traced.
@@ -56,24 +55,29 @@ fn wait_traced(sc: &mut Sc<'_, '_>) {
 
 /// `stone_ri_hint.png`: the Stone tab while the chip still shows the geometric hint.
 ///
-/// The hint shows until the trace lands. The design is loaded with the tab already open, and the
-/// window is captured the moment the chip leaves state 0; when the trace was faster than the
-/// poll, the shot shows the traced chip and says so.
+/// The hint shows until the trace lands. The design is opened by the click with the tab already
+/// open, and the window is captured the moment the chip leaves state 0; when the trace was faster
+/// than the poll, the shot shows the traced chip and says so.
 fn stone_ri_hint_at(sc: &mut Sc<'_, '_>, small: bool) -> Result<Shot, String> {
-    sc.select_design(FVS)?;
-    sc.show_live_view();
+    sc.select_row(FVS)?;
+    sc.show_tab(0);
     if small {
         sc.small();
     }
     let ui = sc.ui();
-    ui.global::<ParametersModel>().invoke_show_tab(0);
-    pump(600);
-    ui.global::<pleochroma_cut::EditorModel>()
-        .invoke_load_selected();
+    sc.show_panel(1);
+    let editor = ui.global::<pleochroma_cut::EditorModel>();
     let start = Instant::now();
+    let mut load_selected = false;
     while chip_state(sc) == 0 {
         if start.elapsed() > Duration::from_secs(180) {
             return Err("the Stone tab showed no RI hint within 180 s".to_owned());
+        }
+        // The click opens the design after its rest; Load Selected opens it when the click
+        // holds back.
+        if !load_selected && !editor.get_has_design() && start.elapsed() > Duration::from_secs(10) {
+            load_selected = true;
+            editor.invoke_load_selected();
         }
         pump(15);
     }
@@ -96,11 +100,10 @@ sized_shots!(
 /// `stone_ri_traced.png`: the Stone tab after the trace, with the chip "RI 1.63 and up".
 fn stone_ri_traced_at(sc: &mut Sc<'_, '_>, small: bool) -> Result<Shot, String> {
     sc.open_in_editor(FVS)?;
-    sc.show_live_view();
     if small {
         sc.small();
     }
-    sc.ui().global::<ParametersModel>().invoke_show_tab(0);
+    sc.show_panel(1);
     wait_traced(sc);
     let shot = sc.snap_main()?;
     Ok(dock_rect(sc)?.crop(&shot))
@@ -123,7 +126,7 @@ fn design_settings_ri_range_at(sc: &mut Sc<'_, '_>, small: bool) -> Result<Shot,
     }
     let before = sc.snap_main()?;
     if !click_first(&sc.view(), "Edit Design Settings") {
-        return Err("the Edit view has no Edit Design Settings button".to_owned());
+        return Err("the Tiers tab has no Edit Design Settings button".to_owned());
     }
     pump(800);
     let ui = sc.ui();
@@ -145,7 +148,7 @@ sized_shots!(
 );
 
 /// `ri_chart.png`: the RI chart of the open design.
-fn ri_chart_at(sc: &mut Sc<'_, '_>, small: bool) -> Result<Shot, String> {
+fn ri_chart_at(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, String> {
     sc.open_in_editor(FVS)?;
     if small {
         sc.small();
@@ -174,14 +177,13 @@ sized_shots!(
     ri_chart_at
 );
 
-/// `material_reference_designs.png`: the material reference's detail page scrolled to "Your
-/// designs that work here". The design is opened in the editor first, so its traced range is in
+/// `material_reference_designs.png`: the material reference's detail page scrolled to
+/// "Designs that work here". The design is opened in the editor first, so its traced range is in
 /// the library.
 fn material_reference_designs_at(sc: &mut Sc<'_, '_>, small: bool) -> Result<Shot, String> {
     sc.open_in_editor(FVS)?;
     wait_traced(sc);
-    sc.show_live_view();
-    sc.ui().global::<ParametersModel>().invoke_show_tab(0);
+    sc.show_panel(1);
     pump(600);
     let opener = sc
         .view()
@@ -302,7 +304,9 @@ fn compare_with_tilt(sc: &mut Sc<'_, '_>, small: bool) -> Result<(), String> {
         ));
     }
     if small {
-        sc.small();
+        // The comparison is drawn in the picture's place, and the small window shows the side
+        // panel of an open design until the picture's pane is asked for.
+        sc.small_on_picture();
     }
     pump(1000);
     // The tilt rows and their caption are the last of the table: at 640 x 480 they are below the
@@ -340,8 +344,8 @@ sized_shots!(
     compare_tilt_range_30_at
 );
 
-/// The Edit view's Baseline figures with the tilt averages measured.
-fn baseline_with_tilt(sc: &mut Sc<'_, '_>, small: bool) -> Result<(), String> {
+/// The Design place's Baseline figures with the tilt averages measured.
+fn baseline_with_tilt(sc: &Sc<'_, '_>, small: bool) -> Result<(), String> {
     sc.open_in_editor(FVS)?;
     let ui = sc.ui();
     let baseline = ui.global::<BaselineModel>();
@@ -366,7 +370,9 @@ fn baseline_with_tilt(sc: &mut Sc<'_, '_>, small: bool) -> Result<(), String> {
         ));
     }
     if small {
-        sc.small();
+        // The figures card is on the picture, and the small window shows the side panel of an
+        // open design until the picture's pane is asked for.
+        sc.small_on_picture();
     }
     pump(1000);
     Ok(())
@@ -379,7 +385,7 @@ fn snap_baseline(sc: &Sc<'_, '_>) -> Result<Shot, String> {
 }
 
 /// `baseline_tilt.png`: the Baseline card after Measure Tilt, caption "Tilt average to ±90°".
-fn baseline_tilt_at(sc: &mut Sc<'_, '_>, small: bool) -> Result<Shot, String> {
+fn baseline_tilt_at(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, String> {
     baseline_with_tilt(sc, small)?;
     snap_baseline(sc)
 }
@@ -392,7 +398,7 @@ sized_shots!(
 );
 
 /// `baseline_tilt_range_30.png`: the same card with the preference at ±30°.
-fn baseline_tilt_range_30_at(sc: &mut Sc<'_, '_>, small: bool) -> Result<Shot, String> {
+fn baseline_tilt_range_30_at(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, String> {
     baseline_with_tilt(sc, small)?;
     at_range_30(sc, || snap_baseline(sc))
 }
@@ -405,7 +411,7 @@ sized_shots!(
 );
 
 /// `preferences_figures.png`: Preferences scrolled to its "Figures" section.
-fn preferences_figures_at(sc: &mut Sc<'_, '_>, small: bool) -> Result<Shot, String> {
+fn preferences_figures_at(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, String> {
     sc.select_design(STUDIO)?;
     if small {
         sc.small();

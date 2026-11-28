@@ -62,6 +62,13 @@ pub use handlers::{LIBRARY_ERROR_CODE, LIBRARY_VALIDATION_ERROR_CODE};
 /// See the module doc comment.
 #[must_use]
 pub fn handle_request(request: &LibraryRequest, db: &Database) -> LibraryResponse {
+    if let Err(message) = request.validate() {
+        return LibraryResponse::Error(pleochroma_net::messages::ErrorMsg {
+            code: handlers::LIBRARY_VALIDATION_ERROR_CODE,
+            message,
+            request_id: None,
+        });
+    }
     match request {
         LibraryRequest::Search {
             query,
@@ -97,8 +104,17 @@ pub fn handle_request(request: &LibraryRequest, db: &Database) -> LibraryRespons
             gear_filter,
             range,
             cursor,
+            tag_filter,
         } => stamp_search_reply(
-            handlers::search_page(db, query, shape_filter, gear_filter, range, *cursor),
+            handlers::search_page(
+                db,
+                query,
+                shape_filter,
+                gear_filter,
+                range,
+                *cursor,
+                tag_filter.as_deref(),
+            ),
             db,
         ),
         LibraryRequest::FetchDesignSource { entry_id } => handlers::design_source(db, *entry_id),
@@ -124,6 +140,7 @@ fn fetch_design(db: &Database, entry_id: i64) -> LibraryResponse {
                 &meta,
                 preview_material,
                 revision,
+                convert::concave_counts(db, entry_id),
             )))
         }
         Ok(None) => LibraryResponse::NotFound,

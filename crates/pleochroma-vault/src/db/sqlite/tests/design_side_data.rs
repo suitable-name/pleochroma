@@ -562,3 +562,49 @@ fn the_readers_work_on_a_read_only_connection_and_the_writers_refuse() {
     let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
     let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
 }
+
+/// Every reader of the side stores answers "nothing stored" for a file that lacks its table
+/// (a read-only open of a file an older build wrote), the same for each store.
+#[test]
+fn every_reader_answers_nothing_when_its_table_is_missing() {
+    let db = in_memory_db();
+    db.conn
+        .execute_batch(
+            "DROP TABLE design_variants;
+             DROP TABLE design_cut_progress;
+             DROP TABLE design_lighting;
+             DROP TABLE render_jobs;
+             DROP TABLE ri_ranges;
+             DROP TABLE saved_rough_plans;
+             DROP TABLE diagram_planner_exclusions;",
+        )
+        .unwrap();
+    assert!(
+        db.list_variants(DESIGN_A).unwrap().is_empty(),
+        "no variant is listed"
+    );
+    assert!(db.load_variant(1).unwrap().is_none());
+    assert!(
+        db.cut_progress(DESIGN_A).unwrap().is_empty(),
+        "no cut progress is listed"
+    );
+    assert!(db.design_lighting(DESIGN_A).unwrap().is_none());
+    assert!(
+        db.list_render_jobs().unwrap().is_empty(),
+        "no render job is listed"
+    );
+    assert!(db.get_render_job(1).unwrap().is_none());
+    assert!(
+        db.render_job_output_paths().unwrap().is_empty(),
+        "no render job output path is listed"
+    );
+    assert_eq!(db.interrupt_running_render_jobs("closed", 1).unwrap(), 0);
+    assert!(db.ri_range(1).unwrap().is_none());
+    assert!(
+        db.list_saved_rough_plans().unwrap().is_empty(),
+        "no saved rough plan is listed"
+    );
+    assert!(db.get_saved_rough_plan(1).unwrap().is_none());
+    assert!(db.planner_excluded_ids().unwrap().is_empty());
+    assert!(db.planner_excluded_among(&[1, 2]).unwrap().is_empty());
+}

@@ -1,20 +1,13 @@
 // Self-test shader for the zone kernel, a standalone test target. The
-// `renderer::gpu::layout_check::run_zone_kernel_echo` host concatenates it with
-// `01_zone_table.wgsl` and `02_zone_kernel.wgsl` (the kernel under test, the file the transport
-// shaders are built from), uploads a `GpuZoneTable` and segments, and has each invocation
-// evaluate `zone_lengths(a, b)` for one segment. The host compares the five per-zone lengths
-// with `ZoneKernelF32::lengths`.
+// `build.rs` prepends the `AbsorptionBand` of `transport_physics/03`, `01_zone_table.wgsl` and
+// `02_zone_kernel.wgsl` (the kernel under test, the file the transport shaders are built from);
+// the `renderer::gpu::layout_check::run_zone_kernel_echo` host uploads a `GpuZoneTable` and
+// segments, and has each invocation evaluate `zone_lengths(a, b)` for one segment. The host
+// compares the five per-zone lengths with `ZoneKernelF32::lengths`.
 //
 // Bindings: 0 = the table, wrapped so that `material.zones` resolves exactly as it does in
 // the transport shaders (where `material: GpuGemMaterial` carries `zones`); 1 = the segments;
 // 2 = the lengths, eight floats per segment (five used, three zero padding).
-
-struct AbsorptionBand {
-    center_nm: f32,
-    width_nm: f32,
-    peak: f32,
-    shape: u32,
-}
 
 struct EchoMaterial {
     zones: GpuZoneTable,

@@ -5,7 +5,7 @@
 //! keyset pagination, attribute-range percentile bounds, and the combined
 //! display-plus-count query.
 
-use super::{super::*, fixtures::temp_db_path, performance::flat_tilt_curves};
+use super::{super::*, fixtures::temp_db_path};
 
 /// Builds a `Database` (fresh temp file, migrated schema) and inserts one diagram per
 /// `(title, shape, ri, lw, volume, facets_count)` tuple via the public save API, for
@@ -85,7 +85,7 @@ fn search_diagrams_matches_a_term_found_only_in_tier_notes() {
         .expect("save plain detail");
 
     let results = db
-        .search_diagrams("heirloom", "All", "All", &RangeFilter::default())
+        .search_diagrams("heirloom", None, None, &RangeFilter::default())
         .expect("search must succeed");
     assert_eq!(
         results.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(),
@@ -130,7 +130,7 @@ fn search_diagrams_treats_underscore_and_percent_as_literal_characters() {
         .expect("save plain detail");
 
     let underscore_results = db
-        .search_diagrams("_", "All", "All", &RangeFilter::default())
+        .search_diagrams("_", None, None, &RangeFilter::default())
         .expect("search must succeed");
     assert_eq!(
         underscore_results
@@ -155,7 +155,7 @@ fn search_diagrams_treats_underscore_and_percent_as_literal_characters() {
         .expect("save percent detail");
 
     let percent_results = db
-        .search_diagrams("50%", "All", "All", &RangeFilter::default())
+        .search_diagrams("50%", None, None, &RangeFilter::default())
         .expect("search must succeed");
     assert_eq!(
         percent_results
@@ -181,7 +181,7 @@ fn range_query_returns_only_rows_within_known_bounds() {
         ri_max: Some(2.0),
         ..Default::default()
     };
-    let results = db.search_diagrams("", "All", "All", &range).unwrap();
+    let results = db.search_diagrams("", None, None, &range).unwrap();
     assert_eq!(
         results.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(),
         vec!["Mid"]
@@ -193,7 +193,7 @@ fn range_query_returns_only_rows_within_known_bounds() {
         facets_max: Some(65),
         ..Default::default()
     };
-    let results = db.search_diagrams("", "All", "All", &range).unwrap();
+    let results = db.search_diagrams("", None, None, &range).unwrap();
     assert_eq!(
         results.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(),
         vec!["Mid"]
@@ -201,7 +201,7 @@ fn range_query_returns_only_rows_within_known_bounds() {
 
     // No range filter returns everything.
     let results = db
-        .search_diagrams("", "All", "All", &RangeFilter::default())
+        .search_diagrams("", None, None, &RangeFilter::default())
         .unwrap();
     assert_eq!(results.len(), 3);
 }
@@ -223,13 +223,13 @@ fn matching_entry_ids_agrees_with_search_diagrams_on_which_rows_match() {
     };
 
     let expected: Vec<i64> = db
-        .search_diagrams("", "All", "All", &range)
+        .search_diagrams("", None, None, &range)
         .unwrap()
         .into_iter()
         .map(|item| item.id)
         .collect();
     let ids = db
-        .matching_entry_ids("", "All", "All", &range, DisplayFilters::default())
+        .matching_entry_ids("", None, None, &range, DisplayFilters::default())
         .unwrap();
 
     assert_eq!(ids.len(), 1, "only Mid's RI (1.76) falls in [1.6, 2.0]");
@@ -245,7 +245,7 @@ fn matching_entry_ids_is_empty_for_a_range_no_row_satisfies() {
         ..Default::default()
     };
     let ids = db
-        .matching_entry_ids("", "All", "All", &range, DisplayFilters::default())
+        .matching_entry_ids("", None, None, &range, DisplayFilters::default())
         .unwrap();
     assert_eq!(ids, [] as [i64; 0]);
 }
@@ -264,7 +264,7 @@ fn inverted_range_bounds_return_nothing_not_everything() {
         ri_max: Some(1.0),
         ..Default::default()
     };
-    let results = db.search_diagrams("", "All", "All", &range).unwrap();
+    let results = db.search_diagrams("", None, None, &range).unwrap();
     assert!(
         results.is_empty(),
         "inverted RI bounds must return no rows, got {results:?}"
@@ -275,7 +275,7 @@ fn inverted_range_bounds_return_nothing_not_everything() {
         facets_max: Some(10),
         ..Default::default()
     };
-    let results = db.search_diagrams("", "All", "All", &range).unwrap();
+    let results = db.search_diagrams("", None, None, &range).unwrap();
     assert!(
         results.is_empty(),
         "inverted facets bounds must return no rows, got {results:?}"
@@ -296,7 +296,7 @@ fn search_diagrams_page_walks_the_whole_result_set_via_keyset_cursor() {
     let mut after_id = None;
     loop {
         let page = db
-            .search_diagrams_page("", "All", "All", &RangeFilter::default(), after_id, 2)
+            .search_diagrams_page("", None, None, &RangeFilter::default(), after_id, 2)
             .unwrap();
         if page.is_empty() {
             break;
@@ -325,7 +325,7 @@ fn search_diagrams_page_walks_the_whole_result_set_via_keyset_cursor() {
 
     // Pagination composes with, not changes, what search_diagrams already returns.
     let unpaged = db
-        .search_diagrams("", "All", "All", &RangeFilter::default())
+        .search_diagrams("", None, None, &RangeFilter::default())
         .unwrap();
     assert_eq!(
         collected.iter().map(|r| r.id).collect::<Vec<_>>(),
@@ -341,10 +341,10 @@ fn search_diagrams_delegates_to_the_first_unpaginated_page() {
     ]);
 
     let via_search = db
-        .search_diagrams("", "All", "All", &RangeFilter::default())
+        .search_diagrams("", None, None, &RangeFilter::default())
         .unwrap();
     let via_page = db
-        .search_diagrams_page("", "All", "All", &RangeFilter::default(), None, 1000)
+        .search_diagrams_page("", None, None, &RangeFilter::default(), None, 1000)
         .unwrap();
     assert_eq!(
         via_search.iter().map(|r| r.id).collect::<Vec<_>>(),
@@ -436,7 +436,7 @@ fn get_attribute_ranges_does_not_let_a_single_outlier_set_the_scale() {
 
     // Excluded from the slider's scale must not mean excluded from results.
     let results = db
-        .search_diagrams("", "All", "All", &RangeFilter::default())
+        .search_diagrams("", None, None, &RangeFilter::default())
         .unwrap();
     assert!(
         results.iter().any(|r| r.title == "Outlier"),
@@ -521,7 +521,7 @@ fn search_excludes_ignored_designs_by_default_and_includes_them_when_opted_in() 
     db.set_diagram_ignored(hidden_id, true).unwrap();
 
     let default_results = db
-        .search_diagrams("", "All", "All", &RangeFilter::default())
+        .search_diagrams("", None, None, &RangeFilter::default())
         .unwrap();
     assert!(default_results.iter().any(|r| r.id == visible_id));
     assert!(
@@ -533,7 +533,7 @@ fn search_excludes_ignored_designs_by_default_and_includes_them_when_opted_in() 
         include_ignored: true,
         ..Default::default()
     };
-    let with_ignored = db.search_diagrams("", "All", "All", &opted_in).unwrap();
+    let with_ignored = db.search_diagrams("", None, None, &opted_in).unwrap();
     assert!(
         with_ignored.iter().any(|r| r.id == hidden_id),
         "include_ignored: true must bring the ignored design back"
@@ -556,9 +556,7 @@ fn ri_tolerance_composes_with_ri_min_max_by_intersection() {
         ri_tolerance: Some((1.76, 0.05)),
         ..Default::default()
     };
-    let results = db
-        .search_diagrams("", "All", "All", &tolerance_only)
-        .unwrap();
+    let results = db.search_diagrams("", None, None, &tolerance_only).unwrap();
     assert_eq!(
         results.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(),
         vec!["Mid"]
@@ -571,216 +569,12 @@ fn ri_tolerance_composes_with_ri_min_max_by_intersection() {
         ri_max: Some(2.0),
         ..Default::default()
     };
-    let results = db.search_diagrams("", "All", "All", &intersected).unwrap();
+    let results = db.search_diagrams("", None, None, &intersected).unwrap();
     assert_eq!(
         results.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(),
         vec!["Mid"]
     );
 }
 
-/// [`Database::search_diagrams_display_with_count`] must agree, item-for-item and
-/// count-for-count, with calling [`Database::search_diagrams_display`] and
-/// [`Database::count_matching_diagrams`] separately. The check uses an active performance
-/// filter, the case the combined method exists to serve in a single pass.
-#[test]
-fn search_diagrams_display_with_count_agrees_with_the_two_separate_calls() {
-    let db = Database::new(Some(":memory:")).expect("create in-memory db");
-
-    // Five designs: three pass a `Windowing <= 20` filter, two don't; one has no
-    // curves at all and can never pass.
-    for (i, windowing) in [10.0, 15.0, 18.0, 55.0, 90.0].iter().enumerate() {
-        let entry_id = db
-            .save_diagram_entry(
-                &FacetingDiagramEntry {
-                    title: format!("Design {i}"),
-                    url: format!("local://design-{i}.asc"),
-                    design_id: String::new(),
-                },
-                "local-import",
-            )
-            .unwrap();
-        db.save_tilt_curves(
-            entry_id,
-            &flat_tilt_curves(*windowing),
-            1,
-            "test-fingerprint",
-            db.entry_updated_at(entry_id).unwrap(),
-        )
-        .unwrap();
-    }
-    db.save_diagram_entry(
-        &FacetingDiagramEntry {
-            title: "No Curves".to_string(),
-            url: "local://no-curves.asc".to_string(),
-            design_id: String::new(),
-        },
-        "local-import",
-    )
-    .unwrap();
-
-    let filter = RangeFilter {
-        performance: vec![crate::model::performance::PerformanceFilter {
-            metric: crate::model::performance::PerformanceMetric::Windowing,
-            bound: crate::model::performance::PerformanceBound::AtMost(20.0),
-            tilt_radius_deg: 45.0,
-            aggregate: crate::model::performance::PerformanceAggregate::Worst,
-        }],
-        ..Default::default()
-    };
-
-    let separate_display = db
-        .search_diagrams_display("", "All", "All", &filter, DisplayFilters::default())
-        .unwrap();
-    let separate_count = db
-        .count_matching_diagrams("", "All", "All", &filter, DisplayFilters::default())
-        .unwrap();
-
-    let (combined_display, combined_count) = db
-        .search_diagrams_display_with_count("", "All", "All", &filter, DisplayFilters::default())
-        .unwrap();
-
-    assert_eq!(
-        separate_count, 3,
-        "exactly the three windowing<=20 designs match"
-    );
-    assert_eq!(combined_count, separate_count);
-    assert_eq!(
-        combined_display
-            .items
-            .iter()
-            .map(|i| i.id)
-            .collect::<Vec<_>>(),
-        separate_display
-            .items
-            .iter()
-            .map(|i| i.id)
-            .collect::<Vec<_>>(),
-    );
-    assert_eq!(
-        combined_display.excluded_for_missing_curves,
-        separate_display.excluded_for_missing_curves
-    );
-}
-
-/// The search predicate's supporting indexes must exist on a fresh database, and the query
-/// planner must use the `angle_settings` one. Without it the notes `EXISTS` subquery scans
-/// a table with one row per tier. See `migrations::SEARCH_INDEXES_SQL`'s doc comment for the
-/// measurements.
-#[test]
-fn search_indexes_exist_and_the_planner_uses_them() {
-    let path = temp_db_path("search_indexes");
-    let db = Database::new(Some(path.to_str().unwrap())).expect("fresh database opens");
-
-    for index in [
-        "idx_angle_settings_detail_id",
-        "idx_diagram_tag_links_tag_id",
-    ] {
-        let found: i64 = db
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
-                [index],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(found, 1, "{index} must exist on a fresh database");
-    }
-
-    // An index the planner never uses does nothing. `SEARCH ... USING INDEX` is the plan
-    // line an index lookup produces, where a full scan shows `SCAN a`.
-    let plan: Vec<String> = db
-        .conn
-        .prepare(
-            "EXPLAIN QUERY PLAN
-             SELECT 1 FROM angle_settings a WHERE a.detail_id = 1 AND a.notes LIKE '%x%'",
-        )
-        .unwrap()
-        .query_map([], |r| r.get::<_, String>(3))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    assert!(
-        plan.iter()
-            .any(|line| line.contains("idx_angle_settings_detail_id")),
-        "the planner must use the detail_id index, got {plan:?}"
-    );
-
-    // Reopening runs the migration a second time: `CREATE INDEX IF NOT EXISTS` must be
-    // a no-op, not an error.
-    drop(db);
-    let db2 = Database::new(Some(path.to_str().unwrap())).expect("second open is idempotent");
-    drop(db2);
-}
-
-/// `has_concave` keys off `diagram_details.concave_tiers`: `Some(true)` keeps only
-/// designs with at least one concave tier, `Some(false)` only planar ones, `None`
-/// both. The tier's tool columns also round-trip through the angle table.
-#[test]
-fn has_concave_filter_matches_only_designs_with_concave_tiers() {
-    let path = temp_db_path("search_has_concave");
-    let db = Database::new(Some(path.to_str().unwrap())).expect("create migrated db");
-    let mut ids = Vec::new();
-    for (title, concave_tiers, concave_facets) in [("Planar", 0, 0), ("Scooped", 2, 12)] {
-        let entry_id = db
-            .save_diagram_entry(
-                &FacetingDiagramEntry {
-                    title: title.to_string(),
-                    url: format!("https://example.test/{title}"),
-                    design_id: String::new(),
-                },
-                LEGACY_SOURCE_ID,
-            )
-            .expect("save entry");
-        let concave = concave_tiers > 0;
-        db.save_diagram_detail(
-            &FacetingDiagramDetail {
-                concave_tiers,
-                concave_facets,
-                angle_settings_table: vec![crate::model::angle::AngleSetting {
-                    facet: "C1".to_string(),
-                    tool: concave.then(|| "Ball 6mm".to_string()),
-                    tool_line: concave.then(|| "depth 0.40".to_string()),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            },
-            entry_id,
-        )
-        .expect("save detail");
-        ids.push(entry_id);
-    }
-
-    let titles = |has_concave: Option<bool>| -> Vec<String> {
-        let range = RangeFilter {
-            has_concave,
-            ..Default::default()
-        };
-        let mut titles: Vec<String> = db
-            .search_diagrams("", "All", "All", &range)
-            .expect("search must succeed")
-            .into_iter()
-            .map(|r| r.title)
-            .collect();
-        titles.sort();
-        titles
-    };
-    assert_eq!(titles(Some(true)), vec!["Scooped"]);
-    assert_eq!(titles(Some(false)), vec!["Planar"]);
-    assert_eq!(titles(None), vec!["Planar", "Scooped"]);
-
-    let record = db
-        .get_diagram_full(ids[1])
-        .expect("read back")
-        .expect("record exists");
-    assert_eq!(
-        record.angle_settings[0].tool.as_deref(),
-        Some("Ball 6mm"),
-        "the tool column must round-trip"
-    );
-    assert_eq!(
-        record.angle_settings[0].tool_line.as_deref(),
-        Some("depth 0.40")
-    );
-
-    let _ = std::fs::remove_file(&path);
-}
+mod bulk;
+mod display;

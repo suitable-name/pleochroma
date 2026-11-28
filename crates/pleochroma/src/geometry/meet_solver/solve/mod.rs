@@ -21,5 +21,5 @@ mod reporting;
 mod tests;
 
 pub(super) use context::SolveContext;
-pub use entry::{solve_meet_points, solve_meet_points_with};
+pub use entry::{solve_meet_points, solve_meet_points_with, solve_meet_points_with_facts};
 pub(super) use pipeline::PipelineResult;

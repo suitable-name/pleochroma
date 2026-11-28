@@ -288,8 +288,7 @@ fn tick(ctx: &Ctx) {
     if let Ok(app) = ctx.state.try_borrow() {
         let reason = availability(&app)
             .err()
-            .map(|unavailable| unavailable.reason())
-            .unwrap_or_default();
+            .map_or_default(|unavailable| unavailable.reason());
         drop(app);
         model.set_unavailable_reason(reason.into());
     }

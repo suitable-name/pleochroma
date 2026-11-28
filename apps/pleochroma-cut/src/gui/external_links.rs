@@ -1,5 +1,5 @@
 //! Opening the user manual (in the in-app help window), the manual's folder, catalogue
-//! links and the Edit tab's last-saved folder through the platform's own file/URL opener.
+//! links and the editor's last-saved folder through the platform's own file/URL opener.
 //!
 //! Every launch goes through [`open_external_url`] or [`open_local_path`], which hand
 //! the target to the opener as ONE argument of a directly spawned program -- never
@@ -190,7 +190,7 @@ fn launch(target: &OsStr) -> io::Result<()> {
     Ok(())
 }
 
-/// Reveals the folder of the last file the Edit tab saved or exported.
+/// Reveals the folder of the last file the editor saved or exported.
 ///
 /// It opens the folder, not the file: opening a `.asc` would launch whatever text editor is
 /// registered for it. The path is recorded by `gui::editor::native_io::record_last_saved_path`.
@@ -218,7 +218,7 @@ pub(super) fn setup_reveal_last_saved_callback(ui: &MainWindow) {
 }
 
 /// The first folder that exists among the export folder the still-export dialog uses (`chosen`,
-/// empty until one is picked), the folder of the last file the Edit tab wrote, and `./exports/`.
+/// empty until one is picked), the folder of the last file the editor wrote, and `./exports/`.
 fn exports_folder_target(chosen: &str, last_saved: &str) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if !chosen.is_empty() {
@@ -389,8 +389,7 @@ mod tests {
 
         let program = Path::new(command.get_program())
             .file_stem()
-            .map(|stem| stem.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
+            .map_or_default(|stem| stem.to_string_lossy().to_ascii_lowercase());
         assert!(
             !matches!(
                 program.as_str(),

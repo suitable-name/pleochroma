@@ -1,18 +1,18 @@
-//! Live Render and its lighting rigs, the Parameters dock's tabs, a design's saved lighting, and
-//! custom materials: the two sliders, typed coefficients and a Color Pattern.
+//! The traced picture and its lighting rigs, the side panel's look tabs, a design's saved
+//! lighting, and custom materials: the two sliders, typed coefficients and a Color Pattern.
 
 #![allow(
     clippy::too_many_lines,
     reason = "a tutorial is its step text; splitting it would only scatter the wording"
 )]
 
-use super::{VIEWPORT, VIEWPORT_TABS, event, path_traced_view};
+use super::{ADVANCED, VIEWPORT, event, path_traced_view};
 use crate::guide::{
     Goal, Group, Guide, GuideCategory, GuideStep, Perform, StartingState,
     tutorials::viewing_events::{
         COEFFICIENT_MATERIAL_SAVED, CUSTOM_MATERIAL_SAVED, DESIGN_LIGHTING_FORGOTTEN,
-        DESIGN_LIGHTING_SAVED, LIGHTING_PRESET_CHOSEN, LIVE_RENDER_OPENED, PATTERN_EDITOR_OPENED,
-        PATTERN_SAVED, PATTERN_TEMPLATE_PICKED,
+        DESIGN_LIGHTING_SAVED, LIGHTING_PRESET_CHOSEN, PATTERN_EDITOR_OPENED, PATTERN_SAVED,
+        PATTERN_TEMPLATE_PICKED,
     },
 };
 
@@ -23,7 +23,7 @@ const MATERIALS: &[Group] = &[Group::DesignSettings, Group::History];
 /// The lessons of this file, in browser order.
 pub fn guides() -> Vec<Guide> {
     vec![
-        live_render(),
+        picture_and_lighting(),
         design_lighting(),
         custom_material(),
         material_coefficients(),
@@ -31,95 +31,95 @@ pub fn guides() -> Vec<Guide> {
     ]
 }
 
-/// The "open Live Render" step the first two lessons share.
-fn open_live_render() -> GuideStep {
-    GuideStep::new(
-        "Open Live Render",
-        "Live Render is the physically based picture of the stone: the light, the material and the dispersion as they really behave.",
-    )
-    .actions([
-        "Click the Live Render tab in the design header (Live Render, Edit, Cutting Instructions, Files & Downloads).",
-    ])
-    .check("The Live Render view opens with the mode segment (Solid, Path, Ray) at the top left, the Lighting chip and the view tools at the top right, the FACE-UP figures card on the left and the status pill at the bottom right. It starts on the flat Solid picture; click Path (Path-Traced) for the traced one.")
-    .why("The Edit tab's Solid view is quick and flat-shaded, and Live Render starts the same way. Path-Traced is slower and shows color play, so it settles after a moment.")
-    .goal(event(LIVE_RENDER_OPENED), "The Live Render view")
-    .highlight("live_render_tab")
-    .allow(VIEWPORT_TABS)
-}
-
-fn live_render() -> Guide {
+fn picture_and_lighting() -> Guide {
     Guide::new(
         "viewing-live-render",
-        "Live Render and Lighting",
+        "The Traced Picture and Lighting",
         "Look at the stone as light really treats it, and change the lighting rig.",
         GuideCategory::Rendering,
     )
     .starting(StartingState::Template(5))
-    .step(open_live_render())
+    .step(
+        GuideStep::new(
+            "Look at the traced picture",
+            "The picture shows the physically based stone when you ask for a traced view: the light, the material and the dispersion as they really behave.",
+        )
+        .actions([
+            "Click Path-Traced in the mode segment at the top left of the picture (it reads Path in a narrow window).",
+        ])
+        .check("The picture shows the stone lit with traced light and settles after a moment; the status pill at the bottom right shows the progress. The mode segment shows Path-Traced as chosen, with Solid chosen as well or on its own.")
+        .why("The Solid view is quick and flat-shaded. Path-Traced is slower and shows color play, so it settles after a moment. From Solid, the click gives Solid combined with Path-Traced; click Solid to turn the flat layer off.")
+        .goal(path_traced_view(), "The Path-Traced view")
+        .perform(Perform::ViewMode(1))
+        .highlight("view_modes")
+        .allow(VIEWPORT),
+    )
     .step(
         GuideStep::new(
             "Turn the stone and move the light",
-            "The picture answers to the mouse as the Solid view does.",
+            "The picture answers to the mouse in every view mode.",
         )
         .actions([
             "Drag to turn the stone, and scroll to zoom.",
-            "Right-drag, or Shift and left-drag, moves the light; a middle-drag pans.",
+            "In the traced views, right-drag, or Shift and left-drag, moves the light; a middle-drag pans.",
             "Click the mouse button at the bottom left to see all the gestures (Gestures); it opens by itself the first time and closes when you first drag in the view.",
-            "Front, Top and Turn 90\u{b0} snap the camera to the standard poses; Reset Camera next to them puts the camera and the light back. Below about 1000 px these tools fold into a View menu.",
+            "Front, Top and Turn 90\u{b0} snap the camera to the standard poses; Reset Camera next to them puts the camera and the light back. Below about 1040 px of picture width these tools fold into a View menu.",
         ])
-        .why("Turning the stone here turns it in the Solid view too, so the two always show the same pose.")
+        .why("Turning the stone turns it in every view mode, so Solid, Path-Traced and Ray-Traced always show the same pose.")
         .allow(VIEWPORT),
     )
     .step(
         GuideStep::new(
             "Choose a lighting rig",
-            "The Lighting chip changes the light the stone sits in.",
+            "The Lighting tab of the side panel changes the light the stone sits in.",
         )
         .actions([
-            "Click the Lighting chip in the toolbar (a rig picture and the short rig name). The rig menu lists SAVED lightings, then LIT MODELS, STUDIO and ANALYSIS rigs.",
-            "Choose a different rig, for example Gem Studio Ring Lights or Daylight sky + direct sun.",
+            "Open the Lighting tab in the tab row of the side panel (or press Ctrl+Alt+2). The rig card at the top shows the rig the picture is lit by.",
+            "Click Change on the rig card and choose a different rig in the gallery, for example Gem Studio Ring Lights or Daylight sky + direct sun.",
         ])
         .check("A toast names the rig, and the picture starts again under the new light.")
-        .why("The studio rigs give hard sparkle on a dark backdrop. The lit models (Grading tray, Light tent + black cards, Daylight sky + direct sun) show what the stone looks like in a real scene.")
+        .why("The gallery lists LIT MODELS, STUDIO and ANALYSIS rigs. The studio rigs give hard sparkle on a dark backdrop. The lit models (Grading tray, Light tent + black cards, Daylight sky + direct sun) show what the stone looks like in a real scene.")
         .goal(event(LIGHTING_PRESET_CHOSEN), "A lighting rig chosen")
-        .highlight("lighting_combo")
-        .allow(VIEWPORT),
-    )
-    .step(
-        GuideStep::new(
-            "The Parameters dock",
-            "Everything else about the light is in the Lighting tab, beside the picture.",
-        )
-        .actions([
-            "The bulb button in the toolbar (or Ctrl+Alt+2) opens the tab, and All Rigs and Settings... at the foot of the rig menu does too; the step has opened it for you.",
-            "From the top it holds the rig card (with Change, which opens the gallery of rigs), MAIN LIGHT (the dome, the azimuth and elevation fields, Exposure), SURROUNDINGS (the backdrop As Lit, Black, Grey, White, Stone Shadow, Tray Reflection and the HDR map), the Viewer card (Surface Glare and Head Shadow) and SAVED LIGHTINGS.",
-            "The gem button (Ctrl+Alt+1) opens the Stone tab, and the gear button (Ctrl+Alt+3) the Render tab. The same three buttons are in the Edit view.",
-        ])
-        .why("A saved lighting stores the whole look at once: the rig, the main light direction, the exposure, the glare, the backdrop, Stone Shadow, the head shadow and the HDR map. The camera pose is stored only when you switch on Include the camera pose.")
         .highlight("lighting_tab")
         .allow(VIEWPORT),
     )
     .step(
         GuideStep::new(
-            "The stone's material",
-            "The viewport shows the material of the picture as a small chip. The material itself belongs to the design and is changed in the Stone tab.",
+            "The Lighting tab",
+            "Everything else about the light is in the Lighting tab, beside the picture.",
         )
         .actions([
-            "Open the Stone tab (the gem button, or Ctrl+Alt+1). Its Material drop-down changes the design's own material, and you can undo it.",
-            "Preview As... shows the same stone in another material without changing the design. While it is on, an amber Previewing badge says so under the mode segment and in the export dialogs, and Back to Design ends it.",
+            "The Lighting button in the tab row of the side panel (or Ctrl+Alt+2) opens the tab; the step has opened it for you.",
+            "From the top it holds the rig card (with Change, which opens the gallery of rigs), MAIN LIGHT (the dome, the azimuth and elevation fields, Exposure), SURROUNDINGS (the backdrop As Lit, Black, Gray, White, Stone Shadow, Tray Reflection, STONE POSE and the HDR map), the Viewer card (Surface Glare and Head Shadow) and SAVED LIGHTINGS.",
+            "The Viewer card and the Tilt, Turn and Spin rows of STONE POSE are Advanced controls; the step shows them for you.",
+            "The Stone button (Ctrl+Alt+1) opens the Stone tab, the Render button (Ctrl+Alt+3) the Render tab, and Tiers brings back the tier editor.",
+        ])
+        .why("A saved lighting stores the whole look at once: the rig, the main light direction, the exposure, the glare, the backdrop, Stone Shadow, the head shadow and the HDR map. The camera pose is stored only when you switch on Include the camera pose.")
+        .highlight("lighting_tab")
+        .allow(ADVANCED),
+    )
+    .step(
+        GuideStep::new(
+            "The stone's material",
+            "The material belongs to the design and is changed in the Stone tab of the side panel.",
+        )
+        .actions([
+            "Open the Stone tab (the Stone button of the tab row, or Ctrl+Alt+1). Its Material drop-down changes the design's own material, and you can undo it.",
+            "Preview As... (an Advanced control; the step shows it for you) shows the same stone in another material without changing the design. While it is on, an amber Previewing badge says so under the mode segment and in the export dialogs, and Back to Design ends it.",
             "The Material Menu (the \u{2026} button on the material card) holds RI Override and New/Edit Material..., which opens the Material Editor (see the custom materials tutorial).",
         ])
         .why("A preview never starts by itself, so the picture, an export and the tilt video always use the design's material unless you can see the Previewing badge.")
         .highlight("stone_tab")
-        .allow(VIEWPORT),
+        .allow(ADVANCED),
     )
     .step(
         GuideStep::new(
-            "Back to the Edit tab",
-            "The Edit tab is where you change the design.",
+            "Back to the Tiers tab",
+            "The Tiers tab is where you change the design.",
         )
-        .actions(["Click the Edit tab in the design header."])
-        .why("Every control is unlocked again."),
+        .actions(["Click Tiers in the tab row of the side panel."])
+        .why("Every control is unlocked again.")
+        .highlight("tiers_tab"),
     )
 }
 
@@ -131,29 +131,28 @@ fn design_lighting() -> Guide {
         GuideCategory::Rendering,
     )
     .starting(StartingState::Template(5))
-    .step(open_live_render())
     .step(
         GuideStep::new(
             "Choose the lighting",
             "A design can remember the lighting you see on it, so it always opens under the light you chose.",
         )
         .actions([
-            "Click the Lighting chip in the toolbar.",
-            "Choose the rig you want this design to keep.",
+            "Open the Lighting tab in the tab row of the side panel (or press Ctrl+Alt+2).",
+            "Click Change on the rig card and choose the rig you want this design to keep.",
         ])
         .check("A toast names the rig.")
         .why("The main light, exposure, surface glare, head shadow, the backdrop, Stone Shadow and an environment map belong to the lighting too; the Lighting tab changes them.")
         .goal(event(LIGHTING_PRESET_CHOSEN), "A lighting rig chosen")
-        .highlight("lighting_combo")
+        .highlight("lighting_tab")
         .allow(VIEWPORT),
     )
     .step(
         GuideStep::new(
             "Save it for this design",
-            "Saving is one button in the Lighting tab, beside the picture. The rig menu of the Lighting chip has the same button.",
+            "Saving is one button in the Lighting tab, beside the picture.",
         )
         .actions([
-            "Open the Lighting tab (the bulb button in the toolbar, or Ctrl+Alt+2).",
+            "Keep the Lighting tab open (Ctrl+Alt+2 brings it back).",
             "Scroll to SAVED LIGHTINGS and look for the group called Lighting This Design Opens With under the chips.",
             "Click Use This Lighting for This Design.",
         ])
@@ -170,7 +169,7 @@ fn design_lighting() -> Guide {
         )
         .actions([
             "Keep the Lighting tab open.",
-            "Under Lighting This Design Opens With, click Forget for This Design (it appears once lighting is saved). The design's own saved lighting wears a star in the rig menu and among the saved chips.",
+            "Under Lighting This Design Opens With, click Forget for This Design (it appears once lighting is saved). The design's own saved lighting wears a star among the saved chips.",
         ])
         .check("A toast says This design now uses your normal lighting.")
         .goal(event(DESIGN_LIGHTING_FORGOTTEN), "Lighting forgotten for this design")
@@ -180,11 +179,11 @@ fn design_lighting() -> Guide {
     .step(
         GuideStep::new(
             "Where a design's lighting applies",
-            "A remembered lighting comes back when you open the design in the Edit tab.",
+            "A remembered lighting comes back when you open the design for editing.",
         )
         .actions([
             "Opening a design that has no saved lighting brings your normal lighting back.",
-            "A design you only browse in the catalog is previewed under your normal lighting, not its saved one.",
+            "A library design shown view-only is previewed under your normal lighting, not its saved one.",
         ])
         .why("Every control is unlocked again."),
     )
@@ -219,7 +218,7 @@ fn custom_material() -> Guide {
             "The Material Editor opens over the window, so this step carries everything you need.",
         )
         .actions([
-            "Open the Stone tab of the Parameters dock (View > Stone Properties, or Ctrl+Alt+1), open the Material Menu (the \u{2026} button on the material card) and click New/Edit Material... to open the Material Editor.",
+            "Open the Stone tab of the side panel (View > Stone Properties, or Ctrl+Alt+1), open the Material Menu (the \u{2026} button on the material card) and click New/Edit Material... to open the Material Editor.",
             "Optionally pick a Load Preset Template, for example Quartz.",
             "Type a Material Name that no built-in material uses, for example Tutorial glass.",
             "Move the Refractive Index (nd) and Dispersion sliders to values you like.",
@@ -274,7 +273,7 @@ fn material_coefficients() -> Guide {
             "The Material Editor opens over the window, so this step carries everything you need.",
         )
         .actions([
-            "Open the Stone tab of the Parameters dock (View > Stone Properties, or Ctrl+Alt+1), open the Material Menu (the \u{2026} button on the material card) and click New/Edit Material... to open the Material Editor.",
+            "Open the Stone tab of the side panel (View > Stone Properties, or Ctrl+Alt+1), open the Material Menu (the \u{2026} button on the material card) and click New/Edit Material... to open the Material Editor.",
             "Switch Refractive Index Curve from Simple to Coefficients.",
             "Choose the Sellmeier, 3 terms model, then pick Glass (N-BK7) in Copy From to fill the six fields.",
             "Change one number a little and watch the readout under the fields: nd, nF, nC, the spread and the Abbe number.",
@@ -328,7 +327,7 @@ fn color_pattern() -> Guide {
             "The Material Editor opens over the window, so this step carries everything you need.",
         )
         .actions([
-            "Open the Stone tab of the Parameters dock (View > Stone Properties, or Ctrl+Alt+1), open the Material Menu (the \u{2026} button on the material card) and click New/Edit Material... to open the Material Editor.",
+            "Open the Stone tab of the side panel (View > Stone Properties, or Ctrl+Alt+1), open the Material Menu (the \u{2026} button on the material card) and click New/Edit Material... to open the Material Editor.",
             "Pick a Load Preset Template, for example Quartz, and type a Material Name that no built-in material uses, for example Tutorial tourmaline.",
             "Under Color, click Pick..., set a color with Tone, Saturation and Hue (a Saturation of about 40 gives a visible color), wait for Matching... to end and click Apply Color.",
             "Click Save & Apply. The material becomes the design's material.",

@@ -96,10 +96,9 @@ fn push_selected_custom_material_fields(
     let row = db
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get_custom_materials()
-        .unwrap_or_default()
-        .into_iter()
-        .find(|r| r.name.eq_ignore_ascii_case(selected_name));
+        .get_custom_material(selected_name)
+        .ok()
+        .flatten();
 
     let model = ui.global::<ViewportModel>();
     let Some(row) = row else {
@@ -120,7 +119,12 @@ fn push_selected_custom_material_fields(
     // The per-axis curves, inclusion families and play-of-color structure of the row.
     inclusions::push_row(ui, Some(&row));
     // The gem data the user entered, for the Gem Data section.
-    GemDataForm::from_json(row.gem_data_json.as_deref()).push(ui);
+    // The row's name rides with it: a save under another name reads that row's unread keys.
+    GemDataForm {
+        origin: row.name.clone(),
+        ..GemDataForm::from_json(row.gem_data_json.as_deref())
+    }
+    .push(ui);
     let material = gem_material_from_row(&row);
     model.set_selected_custom_material_valid(true);
     model.set_selected_custom_material_ri(row.refractive_index);
@@ -266,12 +270,12 @@ fn handle_saved_custom_material(
     // The SG is read back from the carat-weight side channel, so the toast confirms it arrived.
     let sg_suffix = outcome
         .specific_gravity
-        .map(|sg| format!(" (SG {sg:.2})"))
-        .unwrap_or_default();
+        .map_or_default(|sg| format!(" (SG {sg:.2})"));
     // The editor floats over every page (the palette opens it anywhere), but the material it
-    // saved shows in the Parameters dock's Stone tab and on the stone. Saved from the Cutting
-    // Instructions or the Files tab, the 3D tab is brought forward with that Stone tab open.
-    // On the 3D tab nothing moves: the stone is on screen and the dock is as the cutter left it.
+    // saved shows in the side panel's Stone tab and on the stone. Saved from the Cutting
+    // Instructions or the Files tab, the Design place is brought forward with that Stone tab open.
+    // In the Design place nothing moves: the stone is on screen and the panel is as the cutter
+    // left it.
     if ui.get_active_tab() != crate::gui::commands::TAB_3D {
         crate::gui::commands::open_stone_properties(ui);
     }
@@ -327,15 +331,12 @@ pub(in crate::gui) fn setup_custom_material_callbacks(
             // dialog sets `DispersionEditorModel.save_json` right before invoking it (a
             // twelfth argument would change the shared `ViewportModel` signature). Read and
             // cleared here, so a stale model can never ride along with a later save.
-            let dispersion_model_json = ui_weak_save
-                .upgrade()
-                .map(|ui| {
-                    let section = ui.global::<DispersionEditorModel>();
-                    let json = section.get_save_json();
-                    section.set_save_json(SharedString::default());
-                    json
-                })
-                .unwrap_or_default();
+            let dispersion_model_json = ui_weak_save.upgrade().map_or_default(|ui| {
+                let section = ui.global::<DispersionEditorModel>();
+                let json = section.get_save_json();
+                section.set_save_json(SharedString::default());
+                json
+            });
             // Blank text is the plain two-slider path; anything else is a typed model.
             let typed_coefficients = !dispersion_model_json.trim().is_empty();
             // The zones the dialog showed and its "relative to stone" checkbox
@@ -367,8 +368,7 @@ pub(in crate::gui) fn setup_custom_material_callbacks(
                     body_rays: dialog_color::current().rays,
                     default_axis: ui_weak_save
                         .upgrade()
-                        .map(|ui| crystal_axis::read_form(&ui))
-                        .unwrap_or_default(),
+                        .map_or_default(|ui| crystal_axis::read_form(&ui)),
                     // The dialog's three render-physics sections; without the window nothing was
                     // authored, so the stored data stays.
                     physics: ui_weak_save.upgrade().map(|ui| inclusions::read_form(&ui)),

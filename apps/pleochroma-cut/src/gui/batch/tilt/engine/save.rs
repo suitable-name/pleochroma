@@ -70,7 +70,7 @@ pub(super) fn save_curves(
 
 /// [`save_curves`] for a caller outside this module.
 ///
-/// The Edit tab uses it to save a design's curves once the design has a catalogue `entry_id`.
+/// The editor uses it to save a design's curves once the design has a catalogue `entry_id`.
 ///
 /// The curves come from the editor's in-memory design, not from a record read, so the save
 /// is checked against the row's revision as of this call. That only fails for an entry that
@@ -141,7 +141,7 @@ mod tests {
     ) -> Vec<i64> {
         db.lock()
             .expect("the database lock is not poisoned")
-            .entry_ids_missing_tilt_curves(material_of)
+            .entry_ids_missing_tilt_curves_with(|_, state| material_of(state))
             .expect("the scan runs")
     }
 
@@ -240,7 +240,7 @@ mod tests {
                             .with_axis(design_axis),
                     )
                 },
-                |db, fingerprint| db.entry_ids_missing_tilt_curves(fingerprint),
+                |db, fingerprint| db.entry_ids_missing_tilt_curves_with(fingerprint),
             )
         };
         let updated_at = db

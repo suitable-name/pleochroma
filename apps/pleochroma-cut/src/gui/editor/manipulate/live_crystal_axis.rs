@@ -1,12 +1,13 @@
-//! Immediate axis projection over the Live Render image, independent of tracing.
+//! Immediate axis projection over the picture of a design the editor does not own, independent
+//! of tracing.
 
 use super::{Shared, crystal_axis_overlay::view_of};
 use crate::{
     CrystalAxisModel, MainWindow, SolidPreviewModel, ViewportModel,
     bridge::render_thread::RenderContext,
     gui::{
-        render::{crystal_axis_ui, pose_camera::inverse_pose_camera},
-        solid_preview::preview_state::CameraPose,
+        render::{crystal_axis_ui, pose_camera::solid_camera},
+        view_modes::EditViewMode,
     },
 };
 use glam::Vec3;
@@ -53,10 +54,7 @@ pub(super) fn refresh(ui: &MainWindow, shared: &Shared) {
         return;
     }
     let preview = ui.global::<SolidPreviewModel>();
-    let viewport = (
-        preview.get_live_viewport_width(),
-        preview.get_live_viewport_height(),
-    );
+    let viewport = (preview.get_viewport_width(), preview.get_viewport_height());
     if viewport.0 <= 0.0 || viewport.1 <= 0.0 {
         return;
     }
@@ -79,7 +77,7 @@ pub(super) fn refresh(ui: &MainWindow, shared: &Shared) {
     };
     let view = ui.global::<ViewportModel>();
     let image = view.get_render_image().size();
-    let traced = view.get_live_view_mode() != 0;
+    let traced = EditViewMode::from_raw(preview.get_view_mode()).is_traced();
     let image = if traced && image.width > 0 && image.height > 0 {
         (image.width as f32, image.height as f32)
     } else if traced {
@@ -91,19 +89,10 @@ pub(super) fn refresh(ui: &MainWindow, shared: &Shared) {
         return;
     }
     let (size, offset) = contain(viewport, image);
-    // The axes are in the stone's own frame and the marker lies over the picture the Live Render
-    // tab shows. With a Stone Pose that picture is the stone turned in front of the camera, which
+    // The axes are in the stone's own frame and the marker lies over the picture the design
+    // viewport shows. With a Stone Pose that picture is the stone turned in front of the camera, which
     // is the unrotated stone seen by the camera turned by the inverse pose.
-    let pose = inverse_pose_camera(
-        render.stone_pose,
-        CameraPose {
-            yaw: render.yaw,
-            pitch: render.pitch,
-            roll: render.camera_roll,
-            distance: render.distance,
-            pan: render.camera_pan,
-        },
-    );
+    let pose = solid_camera(&render);
     let camera = Camera::new(pose.yaw, pose.pitch, pose.distance, DEFAULT_FOV_DEG)
         .with_roll(pose.roll)
         .with_pan(pose.pan);
@@ -137,6 +126,9 @@ pub(super) fn refresh(ui: &MainWindow, shared: &Shared) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gui::{
+        render::pose_camera::inverse_pose_camera, solid_preview::preview_state::CameraPose,
+    };
 
     #[test]
     fn traced_marker_stays_inside_the_letterboxed_image_and_survives_end_on_projection() {

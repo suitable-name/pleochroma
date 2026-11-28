@@ -47,8 +47,8 @@ pub use uiprobe::{
 /// The sweeps are the main window, the secondary windows and every scenario sweep. The
 /// thresholds are the crate defaults plus the floating layers the UI draws above the
 /// content on purpose. A control inside a layer never overlaps a control outside it or in
-/// another layer; overlaps inside one layer are still reported. The docked `ParametersPanel`
-/// mount shares the type name, so docked controls are exempt against outside controls too
+/// another layer; overlaps inside one layer are still reported. The side panel mounts its look
+/// tabs as a `ParametersPanel`, so their controls are exempt against outside controls too
 /// (accepted).
 #[must_use]
 pub fn sweep_options() -> SweepOptions {

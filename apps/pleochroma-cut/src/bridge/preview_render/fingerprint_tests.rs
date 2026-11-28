@@ -301,7 +301,7 @@ fn the_band_hash_changes_with_the_material_bands_and_with_nothing_else() {
 
     let mut shifted = ruby.clone();
     shifted.absorption.e_ray[0].center_nm += 5.0;
-    assert_ne!(material_bands_hash(&shifted), base, "one band centre");
+    assert_ne!(material_bands_hash(&shifted), base, "one band center");
 
     let mut fewer = ruby.clone();
     fewer.absorption.o_ray.pop();

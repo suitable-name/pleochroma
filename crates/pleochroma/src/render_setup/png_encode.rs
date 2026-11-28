@@ -28,7 +28,10 @@ pub fn encode_png_with_icc(
     height: u32,
     color_space: ColorSpace,
 ) -> Result<Vec<u8>, String> {
-    if rgba.len() != (width as usize) * (height as usize) * 4 {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4));
+    if expected != Some(rgba.len()) {
         return Err("Internal error: pixel buffer size did not match dimensions.".to_string());
     }
 
@@ -59,7 +62,7 @@ pub fn encode_preview_png(
     accum: &[glam::Vec3],
     samples: u32,
 ) -> Option<Vec<u8>> {
-    if accum.len() != (width as usize) * (height as usize) {
+    if (width as usize).checked_mul(height as usize) != Some(accum.len()) {
         return None;
     }
     let rgba = crate::renderer::tonemap::tonemap_to_rgba(accum, 1.0 / samples.max(1) as f32);

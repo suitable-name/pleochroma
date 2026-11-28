@@ -52,8 +52,8 @@ pub use caliper::{CaliperFrame, caliper_frame};
 pub use concave::ToolBounds;
 pub use measure::{measure_solid, measure_solid_with_vertices};
 pub use mesh::{
-    TOOL_ICOSPHERE_LEVEL, TOOL_SEGMENTS, build_solid_mesh, build_solid_mesh_geom, mesh_volume,
-    tessellate_tool, tool_bounds,
+    TOOL_ICOSPHERE_LEVEL, TOOL_SEGMENTS, build_solid_mesh, build_solid_mesh_geom,
+    build_solid_mesh_geom_from_flat, mesh_volume, tessellate_tool, tool_bounds,
 };
 pub use proportions::StoneProportions;
 pub use types::{ExternalProportions, SolidMesh, SolidMetrics, SolidStatus};

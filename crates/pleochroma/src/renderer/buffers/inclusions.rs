@@ -13,9 +13,9 @@
 //! | `header` | 0 | `[family_count, structure_flag, domain_seed, lattice_posed]` |
 //! | `fam_dir` | 16 | per family: needle axis or platelet normal in `.xyz`, kind in `.w` |
 //! | `fam_params` | 80 | per family: `[sigma, p, lobe, rho]` |
-//! | `haze` | 144 | `[sigma_HG, g, 0, 0]`: the Henyey-Greenstein haze, set only with inclusions |
+//! | `haze` | 144 | `[sigma_HG, g, a, b]`: the Henyey-Greenstein haze, set only with inclusions; `a` and `b` are the machine sweep of the abraded-edge band (`SurfaceUpload::apply_to_material`) |
 //! | `structure` | 160 | three rows for the domain structure; zero when off |
-//! | `edge` | 208 | `[width, alpha, 0, 0]`: the abraded-edge band; zero when off |
+//! | `edge` | 208 | `[width, alpha, halo_rq_nm, arm_offset_deg]`: the abraded-edge band; zero when off |
 //! | `lattice` | 224 | three `[x, y, z, 0]` columns of the structure's `lattice_from_world`; zero unless posed |
 //! | `scratch_up` | 272 | `[up.x, up.y, up.z, posed]`: the up direction of a turned stone's scratches; zero as designed |
 //! | `scratch_side` | 288 | `[side.x, side.y, side.z, 0]`: the fallback direction on a facet facing along `up` |
@@ -29,6 +29,7 @@ use core::mem::offset_of;
 use crate::optics::{
     inclusions::{FamilyKind, MAX_FAMILIES, bragg::BraggStructure},
     materials::GemMaterial,
+    raytracer::scattering::hg::{clamped_asymmetry, clamped_sigma_s},
 };
 
 /// The `kind` stored in `fam_dir[i].w`, as the float the shader switches on.
@@ -147,7 +148,7 @@ impl GpuInclusionBlock {
         let Some(set) = material.oriented_inclusions() else {
             return block;
         };
-        for (slot, family) in set.families().iter().take(MAX_FAMILIES).enumerate() {
+        for (slot, family) in set.families().iter().enumerate() {
             let kind = match family.kind {
                 FamilyKind::Needle => family_kind::NEEDLE,
                 FamilyKind::Platelet => family_kind::PLATELET,
@@ -157,7 +158,12 @@ impl GpuInclusionBlock {
             block.fam_params[slot] = [family.sigma, f32::from(family.p), family.lobe, family.rho];
             block.header[0] += 1;
         }
-        block.haze = [material.scattering_sigma_s, material.scattering_g, 0.0, 0.0];
+        block.haze = [
+            clamped_sigma_s(material.scattering_sigma_s),
+            clamped_asymmetry(material.scattering_g),
+            0.0,
+            0.0,
+        ];
         if let Some(structure) = set.structure() {
             block = block.with_structure(1, structure.seed, structure_rows(structure));
             if structure.is_posed() {

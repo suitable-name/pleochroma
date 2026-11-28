@@ -10,9 +10,20 @@ use std::time::Duration;
 /// swallows a small write at memory speed, so its duration says nothing about the link.
 pub const MIN_SAMPLE_BYTES: usize = 256 * 1024;
 
-/// Samples are clamped to this many Mbit/s so a write the clock resolution made look
-/// instantaneous cannot push the estimate to infinity.
-pub const MAX_PLAUSIBLE_MBPS: f64 = 100_000.0;
+/// Samples are clamped to this many Mbit/s (twice the fastest tier of the ladder) so a
+/// write the clock resolution made look instantaneous cannot push the estimate to infinity.
+pub const MAX_PLAUSIBLE_MBPS: f64 = 20_000.0;
+
+/// The bandwidth a connection with no estimate yet is taken to have when it clamps its first
+/// sample: the default tier of the ladder (300 Mbit/s).
+const UNSEEDED_REFERENCE_MBPS: f64 = 300.0;
+
+/// The most a single sample may count, as a multiple of the current estimate.
+///
+/// Before there is an estimate the multiple applies to [`UNSEEDED_REFERENCE_MBPS`]. A write
+/// the kernel send buffer absorbed returns at memory speed; one such sample must not move the estimate by orders of
+/// magnitude, so a link that really is faster has to show it over several writes.
+pub const MAX_SAMPLE_OVER_ESTIMATE: f64 = 2.0;
 
 /// Smoothing of a [`BandwidthEstimator`].
 ///
@@ -91,12 +102,17 @@ impl BandwidthEstimator {
 
     /// Feeds one measured write: `bytes` written to the socket and how long the blocking
     /// write took. Returns whether the sample was used; writes under
-    /// [`MIN_SAMPLE_BYTES`] and zero durations are ignored.
+    /// [`MIN_SAMPLE_BYTES`] and zero durations are ignored. The sample is limited to
+    /// [`MAX_SAMPLE_OVER_ESTIMATE`] times the current estimate (the default tier's speed when
+    /// there is none), so one write that fitted the send buffer cannot place a slow link on
+    /// the fast tiers.
     pub fn record(&mut self, bytes: usize, elapsed: Duration) -> bool {
         if bytes < MIN_SAMPLE_BYTES || elapsed.is_zero() {
             return false;
         }
-        let sample = (bytes as f64 * 8.0 / 1.0e6 / elapsed.as_secs_f64()).min(MAX_PLAUSIBLE_MBPS);
+        let measured = (bytes as f64 * 8.0 / 1.0e6 / elapsed.as_secs_f64()).min(MAX_PLAUSIBLE_MBPS);
+        let reference = self.estimate.unwrap_or(UNSEEDED_REFERENCE_MBPS);
+        let sample = measured.min(reference * MAX_SAMPLE_OVER_ESTIMATE);
         let next = match self.estimate {
             None => sample,
             Some(current) => {

@@ -43,7 +43,7 @@ fn w800_nd0(bencher: divan::Bencher) {
     run(bencher, 800, 600, 0.0);
 }
 
-/// 800x600, path signature (diamond-like index).
+/// 800x600, path signature (index 1.76, a typical coloured corundum or garnet).
 #[divan::bench(sample_count = 20)]
 fn w800_nd176(bencher: divan::Bencher) {
     run(bencher, 800, 600, 1.76);

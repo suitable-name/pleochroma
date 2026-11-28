@@ -40,11 +40,27 @@ pub struct SceneBuffers {
     pub facet_finishes: wgpu::Buffer,
     pub facet_finishes_capacity: usize,
     pub hdr_env: HdrEnvGpuData,
-    pub hdr_env_identity: Option<usize>,
+    /// Map id and dimensions of the uploaded map (`EnvironmentMap::id`, width, height); `None`
+    /// while the dummy is bound.
+    pub hdr_env_identity: Option<(u64, usize, usize)>,
     /// The optics lookup table buffer of the material being rendered, bound at
     /// `OPTICS_TABLES_BINDING` of the kernels compiled for a class with
     /// `material_class::OPTICS_TABLES`. Empty (nothing built) otherwise.
     pub optics_tables: OpticsTablesGpu,
+    /// The bytes last written to `camera`, `material`, `planes` and `facet_finishes`.
+    uploaded: UploadedScene,
+}
+
+/// The contents of the scene buffers that [`SceneBuffers::update`] writes only on a change.
+struct UploadedScene {
+    /// The bytes of the [`GpuCameraParams`].
+    camera: Vec<u8>,
+    /// The bytes of the [`GpuGemMaterial`].
+    material: Vec<u8>,
+    /// The packed planes binding.
+    planes: Vec<GpuFacetPlane>,
+    /// The facet finishes, one per packed plane.
+    facet_finishes: Vec<u32>,
 }
 
 impl SceneBuffers {
@@ -63,7 +79,7 @@ impl SceneBuffers {
                 if !HdrEnvGpuData::fits_storage_binding(device, map) {
                     return Err(EwError::UnsupportedEnvironment);
                 }
-                let id = std::ptr::from_ref(map) as usize;
+                let id = (map.id(), map.width(), map.height());
                 (HdrEnvGpuData::upload(device, map), Some(id))
             }
             EnvironmentSource::Studio { .. } => (HdrEnvGpuData::dummy(device), None),
@@ -106,10 +122,20 @@ impl SceneBuffers {
             hdr_env,
             hdr_env_identity,
             optics_tables: OpticsTablesGpu::default(),
+            uploaded: UploadedScene {
+                camera: bytemuck::bytes_of(camera_params).to_vec(),
+                material: bytemuck::bytes_of(material).to_vec(),
+                planes: planes.to_vec(),
+                facet_finishes: facet_finishes.to_vec(),
+            },
         })
     }
 
     /// Updates scene buffers in place, reallocating only if capacity must grow.
+    ///
+    /// The camera, material, planes and facet finishes are written only when they differ from
+    /// what the buffers hold. The transport params buffer is not written here: every dispatch
+    /// writes it before its first pass.
     ///
     /// # Errors
     ///
@@ -124,15 +150,21 @@ impl SceneBuffers {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         camera_params: &GpuCameraParams,
-        params: &GpuTransportParams,
         material: &GpuGemMaterial,
         planes: &[GpuFacetPlane],
         facet_finishes: &[u32],
         environment: EnvironmentSource<'_>,
     ) -> Result<(), EwError> {
-        queue.write_buffer(&self.camera, 0, bytemuck::bytes_of(camera_params));
-        queue.write_buffer(&self.params, 0, bytemuck::bytes_of(params));
-        queue.write_buffer(&self.material, 0, bytemuck::bytes_of(material));
+        let camera_bytes = bytemuck::bytes_of(camera_params);
+        if camera_bytes != self.uploaded.camera.as_slice() {
+            queue.write_buffer(&self.camera, 0, camera_bytes);
+            self.uploaded.camera = camera_bytes.to_vec();
+        }
+        let material_bytes = bytemuck::bytes_of(material);
+        if material_bytes != self.uploaded.material.as_slice() {
+            queue.write_buffer(&self.material, 0, material_bytes);
+            self.uploaded.material = material_bytes.to_vec();
+        }
 
         self.planes_len = planes.len();
         if planes.len() > self.planes_capacity {
@@ -143,8 +175,12 @@ impl SceneBuffers {
                 BufferUsages::STORAGE | BufferUsages::COPY_DST,
             );
             self.planes_capacity = planes.len();
-        } else {
+            self.uploaded.planes = planes.to_vec();
+        } else if bytemuck::cast_slice::<_, u8>(planes)
+            != bytemuck::cast_slice::<_, u8>(&self.uploaded.planes)
+        {
             queue.write_buffer(&self.planes, 0, bytemuck::cast_slice(planes));
+            self.uploaded.planes = planes.to_vec();
         }
 
         if facet_finishes.len() > self.facet_finishes_capacity {
@@ -155,16 +191,18 @@ impl SceneBuffers {
                 BufferUsages::STORAGE | BufferUsages::COPY_DST,
             );
             self.facet_finishes_capacity = facet_finishes.len();
-        } else {
+            self.uploaded.facet_finishes = facet_finishes.to_vec();
+        } else if facet_finishes != self.uploaded.facet_finishes.as_slice() {
             queue.write_buffer(
                 &self.facet_finishes,
                 0,
                 bytemuck::cast_slice(facet_finishes),
             );
+            self.uploaded.facet_finishes = facet_finishes.to_vec();
         }
 
         let new_identity = match environment {
-            EnvironmentSource::HdrMap { map, .. } => Some(std::ptr::from_ref(map) as usize),
+            EnvironmentSource::HdrMap { map, .. } => Some((map.id(), map.width(), map.height())),
             EnvironmentSource::Studio { .. } => None,
         };
         if new_identity != self.hdr_env_identity {
@@ -173,7 +211,7 @@ impl SceneBuffers {
                     if !HdrEnvGpuData::fits_storage_binding(device, map) {
                         return Err(EwError::UnsupportedEnvironment);
                     }
-                    let id = std::ptr::from_ref(map) as usize;
+                    let id = (map.id(), map.width(), map.height());
                     (HdrEnvGpuData::upload(device, map), Some(id))
                 }
                 EnvironmentSource::Studio { .. } => (HdrEnvGpuData::dummy(device), None),

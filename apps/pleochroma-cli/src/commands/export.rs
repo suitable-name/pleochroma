@@ -105,13 +105,15 @@ fn export_contents(
         }
         // The library material's stored default axis rides along, so a custom material's default
         // prints the sheet's Orientation block as the desktop's sheet does.
-        ExportFormat::Html => Ok(Exported::Text(cutting_sheet_document_with_default(
+        ExportFormat::Html => cutting_sheet_document_with_default(
             design,
             solved,
             catalogue.custom(),
             catalogue.stored_default(design),
             &loaded.sheet_details(date_text),
-        ))),
+        )
+        .map(Exported::Text)
+        .map_err(|error| CliError::design(format!("cannot write the design as .html: {error}"))),
         ExportFormat::Pdf => cutting_sheet_pdf_with_default(
             design,
             solved,

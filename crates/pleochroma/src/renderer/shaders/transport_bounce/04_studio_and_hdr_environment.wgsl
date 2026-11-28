@@ -207,8 +207,9 @@ fn hdr_texel(x: u32, y: u32, width: u32) -> vec3<f32> {
 // `EnvironmentMap::sample_bilinear`: same half-texel offset, wrap/clamp neighbour selection and
 // interpolation order.
 fn hdr_env_sample_bilinear(u_in: f32, v_in: f32) -> vec3<f32> {
-    let width = hdr_env_dims.width;
-    let height = hdr_env_dims.height;
+    // A bound map is never empty; the floor keeps the wrap's `%` away from a zero width.
+    let width = max(hdr_env_dims.width, 1u);
+    let height = max(hdr_env_dims.height, 1u);
     let width_i = i32(width);
     let height_i = i32(height);
 
@@ -281,6 +282,6 @@ fn sample_environment_with_rig(
 }
 
 // The dispersion, absorption and polarization helpers (`spectral_absorption`,
-// `electric_field_direction`, `pleochroic_channel_alpha`, ...) are in `transport_physics/`, which
+// `electric_field_direction`, `isotropic_channel_alpha`, ...) are in `transport_physics/`, which
 // `build.rs` concatenates ahead of this file.
 

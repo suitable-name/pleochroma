@@ -43,9 +43,9 @@
 //!
 //! Tentative collision `i` draws its distance and its decision from [`BRAGG_STEP_STREAM`] and
 //! [`BRAGG_ACCEPT_STREAM`] at index `i`; the mosaic perturbation uses [`BRAGG_MOSAIC_U_STREAM`]
-//! and [`BRAGG_MOSAIC_V_STREAM`]. At most [`MAX_TENTATIVE_COLLISIONS`] collisions are followed; a
-//! segment that would need more is treated as passed (the cap is far above the expected count
-//! `sigma_bar * L` of any preset).
+//! and [`BRAGG_MOSAIC_V_STREAM`]. At most [`MAX_TENTATIVE_COLLISIONS`] collisions are followed,
+//! or twice the expected count `sigma_bar * L` plus a margin where that is more; a segment that
+//! would need more still is treated as passed.
 
 use super::{
     super::{
@@ -58,7 +58,7 @@ use super::{
 use crate::optics::{
     inclusions::{
         bragg::{BraggStructure, bragg_reflect},
-        domains::{Domain, domain_at},
+        domains::{Domain, active_domain_at},
     },
     polarization::StokesVector,
 };
@@ -75,6 +75,27 @@ pub(crate) const BRAGG_MOSAIC_V_STREAM: u32 = 0x8CC7_0208;
 
 /// Most tentative collisions followed along one segment.
 pub(crate) const MAX_TENTATIVE_COLLISIONS: u32 = 1024;
+
+/// Most tentative collisions followed along a segment of length `t_max_model` under the
+/// majorant `sigma_bar`: [`MAX_TENTATIVE_COLLISIONS`], or, where the expected count
+/// `sigma_bar * t_max_model` makes that too few, twice the expected count plus a margin (at most
+/// `1 << 20`).
+pub(crate) fn tentative_collision_cap(sigma_bar: f32, t_max_model: f32) -> u32 {
+    let expected = sigma_bar * t_max_model;
+    if expected.is_finite() && expected > 0.0 {
+        let wanted = 2.0f32.mul_add(expected, 64.0).min(1_048_576.0);
+        // `wanted` is in 64 ..= 2^20 here, so the conversion is exact in range.
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "in range"
+        )]
+        let wanted = wanted as u32;
+        MAX_TENTATIVE_COLLISIONS.max(wanted)
+    } else {
+        MAX_TENTATIVE_COLLISIONS
+    }
+}
 
 /// The unit random of `stream` at `(rng_seed, bounce)` and tentative-collision index `index`,
 /// limited to `[0, 1)`.
@@ -132,19 +153,28 @@ pub(crate) struct TrackSegment<'a> {
 #[must_use]
 pub(crate) fn track_bragg(structure: &BraggStructure, segment: &TrackSegment<'_>) -> BraggTrack {
     let sigma_bar = structure.majorant();
+    let kappa = structure.kappa();
     let hero = segment.hero_idx;
     let mut weight = [1.0f32; NUM_CHANNELS];
     let mut t = 0.0f32;
-    for i in 0..MAX_TENTATIVE_COLLISIONS {
+    for i in 0..tentative_collision_cap(sigma_bar, segment.t_max_model) {
         let step = draw(segment.rng_seed, segment.bounce, BRAGG_STEP_STREAM, i);
         t += -(1.0 - step).ln() / sigma_bar;
         if t >= segment.t_max_model {
             break;
         }
-        let domain = domain_at(structure, segment.origin + segment.dir * t);
+        // A clear gap has no extinction: the accept draw cannot fire and every null ratio is
+        // exactly one, so the collision changes nothing.
+        let Some(domain) = active_domain_at(structure, segment.origin + segment.dir * t) else {
+            continue;
+        };
         let cos_theta = segment.dir.dot(domain.normal).abs();
         let sigma: [f32; NUM_CHANNELS] =
-            std::array::from_fn(|k| structure.sigma(&domain, cos_theta, segment.lambdas[k]));
+            structure.sigma_x8_with_kappa(kappa, &domain, cos_theta, segment.lambdas);
+        debug_assert!(
+            sigma.iter().all(|&s| s <= sigma_bar * (1.0 + 1e-3)),
+            "the majorant must bound every channel's sigma"
+        );
         let p_hero = (sigma[hero] / sigma_bar).clamp(0.0, 1.0);
         if draw(segment.rng_seed, segment.bounce, BRAGG_ACCEPT_STREAM, i) < p_hero {
             weight[hero] = 1.0;
@@ -203,6 +233,13 @@ pub(crate) struct BraggScatter {
     pub(crate) scatter: OrientedScatter,
     /// Whether the event is a Bragg reflection (no scattering-point NEE, no phase MIS) rather
     /// than a homogeneous scatter.
+    #[cfg_attr(
+        not(any(test, feature = "gpu-self-test")),
+        expect(
+            dead_code,
+            reason = "read by the tests and the GPU transport checks only"
+        )
+    )]
     pub(crate) bragg: bool,
 }
 
@@ -231,8 +268,7 @@ pub(crate) fn maybe_scatter_oriented_bragg(
     let path_scale = medium.path_scale;
     // The homogeneous extinction per channel, per absorption-length unit, and the hero's free
     // flight with the very draw `maybe_scatter_oriented` makes.
-    let sigma_s: [f32; NUM_CHANNELS] =
-        std::array::from_fn(|k| medium.sigma_s(ray.dir, medium.lambdas[k]) / path_scale);
+    let sigma_s: [f32; NUM_CHANNELS] = medium.sigma_s_channels(ray.dir).map(|s| s / path_scale);
     let sigma_t_hero = (alphas[hero] + sigma_s[hero]).max(1e-12);
     let dist_rand =
         (hash_u32(rng_seed ^ hash_u32(bounce ^ DISTANCE_SAMPLE_STREAM)) as f32) / 4_294_967_295.0;

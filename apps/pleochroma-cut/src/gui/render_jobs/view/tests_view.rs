@@ -362,7 +362,6 @@ fn the_one_disk_pin_keeps_the_lighting_the_camera_and_the_material_out_of_the_fi
         stone_pose: [10.0, 20.0, 30.0],
         selected_material: "Ruby".to_owned(),
         max_bounces: 24,
-        live_view_mode: 1,
         exposure: 1.5,
         light_yaw_deg: 100.0,
         ..AppSettings::default()
@@ -381,7 +380,6 @@ fn the_one_disk_pin_keeps_the_lighting_the_camera_and_the_material_out_of_the_fi
             stone_pose: [0.0, 0.0, 0.0],
             selected_material: "Diamond".to_owned(),
             max_bounces: 128,
-            live_view_mode: 2,
             girdle_frosted: true,
             stone_width_mm: 11.0,
             edge_rounding_radius: 0.02,
@@ -399,7 +397,6 @@ fn the_one_disk_pin_keeps_the_lighting_the_camera_and_the_material_out_of_the_fi
     assert_eq!(kept.stone_pose, [10.0, 20.0, 30.0]);
     assert_eq!(kept.selected_material, "Ruby");
     assert_eq!(kept.max_bounces, 24);
-    assert_eq!(kept.live_view_mode, 1);
     assert!(!kept.girdle_frosted);
     assert_eq!(kept.stone_width_mm.to_bits(), app.stone_width_mm.to_bits());
     assert_eq!(
@@ -423,7 +420,7 @@ fn a_pin_keeps_the_settings_it_was_made_from() {
         camera_yaw: 3.0,
         ..AppSettings::default()
     };
-    let mut written = later.clone();
+    let mut written = later;
     pins.write_into(&mut written);
     assert_eq!(written.camera_yaw.to_bits(), 0.4f32.to_bits());
 }

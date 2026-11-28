@@ -6,7 +6,7 @@ use naga::{
     valid::{Capabilities, ValidationFlags, Validator},
 };
 
-use super::TRANSPORT_BOUNCE_PIECE_SOURCES;
+use super::copies::TRANSPORT_BOUNCE_PIECE_SOURCES;
 
 /// One generated unit per kernel: the unit name is also the entry point name.
 macro_rules! ew_unit {
@@ -58,7 +58,7 @@ const EXPECTED_STORAGE: &[(&str, &[&str])] = &[
     ),
     (
         "ew_scatter",
-        &["material", "planes", "ray_core", "ray_chan", "ray_hit"],
+        &["material", "ray_core", "ray_chan", "ray_hit"],
     ),
     (
         "ew_scatter_oriented",

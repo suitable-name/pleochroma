@@ -27,7 +27,8 @@ pub enum SnapMode {
     Coarse,
     /// Angle to 0.01 deg, mast to 0.001.
     Fine,
-    /// No snapping of angle or mast.
+    /// No snapping of angle or mast; a free angle still holds to 0.01 deg (what the cutting
+    /// sheet prints) and a free mast to four decimals.
     Off,
 }
 
@@ -99,9 +100,18 @@ pub fn snap_to_step(value: f64, step: f64) -> f64 {
     }
 }
 
-/// A free (unsnapped) drag value held to four decimals, the precision every field shows. The
-/// pointer travel is an `f32`, so without this a value reads `34.70000000298023` in the form.
-fn round_free_drag(value: f64) -> f64 {
+/// The finest angle a cutting sheet prints, in degrees (`{:.2}`).
+const FREE_ANGLE_STEP_DEG: f64 = 0.01;
+
+/// A free (unsnapped) drag angle held to 0.01 deg, the precision the cutting sheet prints, so
+/// the meets solved here match what gets cut. The pointer travel is an `f32`, so without this
+/// a value reads `34.70000000298023` in the form.
+fn round_free_angle(value: f64) -> f64 {
+    snap_to_step(value, FREE_ANGLE_STEP_DEG)
+}
+
+/// A free (unsnapped) drag mast held to four decimals, the precision every field shows.
+fn round_free_mast(value: f64) -> f64 {
     (value * 1e4).round() / 1e4
 }
 
@@ -129,7 +139,7 @@ fn angle_value(start: &DragStart, pointer: ScreenPoint, snap: SnapMode) -> DragV
     let raw = side.mul_add(degrees, start.start_angle_deg);
     let snapped = snap
         .angle_step_deg()
-        .map_or_else(|| round_free_drag(raw), |step| snap_to_step(raw, step));
+        .map_or_else(|| round_free_angle(raw), |step| snap_to_step(raw, step));
     let capped = if snapped.abs() > MAX_ANGLE_DEG {
         MAX_ANGLE_DEG.copysign(snapped)
     } else {
@@ -149,7 +159,7 @@ fn mast_value(start: &DragStart, pointer: ScreenPoint, snap: SnapMode) -> DragVa
     let raw = (start.start_mast.abs() + units).max(0.0);
     let magnitude = snap
         .mast_step()
-        .map_or_else(|| round_free_drag(raw), |step| snap_to_step(raw, step))
+        .map_or_else(|| round_free_mast(raw), |step| snap_to_step(raw, step))
         .max(0.0);
     DragValue::Mast(magnitude.copysign(start.start_mast))
 }

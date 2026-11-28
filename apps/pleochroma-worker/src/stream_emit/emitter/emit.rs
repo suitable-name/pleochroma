@@ -173,8 +173,13 @@ pub(in crate::stream_emit) fn emit_tick<S: Write>(
         // view over `emitter`'s own delta buffer, not a fresh per-tick `Vec<u8>`
         // allocation+copy (see `radiance::as_bytes`).
         emitter.send_delta(|encoded| {
-            let header =
-                FrameHeader::for_encoded(request.request_id, first_sample, samples, encoded);
+            let header = FrameHeader::for_encoded_sized(
+                request.request_id,
+                first_sample,
+                samples,
+                (request.scene.width, request.scene.height),
+                encoded,
+            );
             pleochroma_net::messages::write_stream_event(
                 stream,
                 &StreamEvent::Frame(header),
@@ -384,10 +389,11 @@ fn emit_final_payload<S: Write>(
     match request.stream.transfer_mode {
         TransferMode::FinalOnly => {
             let write = |encoded: &EncodedPayload<'_>| {
-                let header = FrameHeader::for_encoded(
+                let header = FrameHeader::for_encoded_sized(
                     request.request_id,
                     request.first_sample,
                     request.samples,
+                    (request.scene.width, request.scene.height),
                     encoded,
                 );
                 pleochroma_net::messages::write_stream_event(
@@ -405,10 +411,11 @@ fn emit_final_payload<S: Write>(
         TransferMode::LiveProgressive => {
             if let Some((first_sample, samples)) = range {
                 emitter.send_delta(|encoded| {
-                    let header = FrameHeader::for_encoded(
+                    let header = FrameHeader::for_encoded_sized(
                         request.request_id,
                         first_sample,
                         samples,
+                        (request.scene.width, request.scene.height),
                         encoded,
                     );
                     pleochroma_net::messages::write_stream_event(

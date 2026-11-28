@@ -37,7 +37,7 @@ desktop-preview = [
 ]
 
 [dependencies]
-zeroize = "1.9.1"
+zeroize = "1.9.2"
 pleochroma-mobile-core = { workspace = true }
 pleochroma = { workspace = true, features = ["hdr", "serde"] }
 pleochroma-cut-core = { workspace = true }

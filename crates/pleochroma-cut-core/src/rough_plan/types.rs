@@ -24,7 +24,7 @@ pub enum PlanInputError {
         /// Its value.
         value: f64,
     },
-    /// A rough extent is not finite and positive.
+    /// A rough extent is not finite and positive, or is above [`MAX_EXTENT_MM`].
     Extent {
         /// The offending axis.
         axis: Axis,
@@ -48,7 +48,7 @@ impl fmt::Display for PlanInputError {
             Self::Extent { axis, value } => {
                 write!(
                     f,
-                    "the rough extent along {axis} = {value} must be finite and positive"
+                    "the rough extent along {axis} = {value} must be finite, positive and at most {MAX_EXTENT_MM} mm"
                 )
             }
         }
@@ -56,6 +56,11 @@ impl fmt::Display for PlanInputError {
 }
 
 impl std::error::Error for PlanInputError {}
+
+/// The largest rough extent the planner accepts, in mm: the limit of the rough model
+/// (`shape::RoughModel`), so a block given to [`plan_rough`](super::plan_rough) directly has the
+/// same bound as one that comes through [`plan`](super::plan::plan).
+pub const MAX_EXTENT_MM: f64 = 2000.0;
 
 /// The rough: an axis-aligned block, in millimetres.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -81,14 +86,14 @@ impl RoughBlock {
         self.x_mm * self.y_mm * self.z_mm
     }
 
-    /// Checks that every extent is finite and positive.
+    /// Checks that every extent is finite, positive and at most [`MAX_EXTENT_MM`].
     ///
     /// # Errors
     ///
     /// [`PlanInputError::Extent`] naming the first axis (x, y, z) that is not.
     pub fn validate(&self) -> Result<(), PlanInputError> {
         for (index, value) in self.sizes().into_iter().enumerate() {
-            if !value.is_finite() || value <= 0.0 {
+            if !value.is_finite() || value <= 0.0 || value > MAX_EXTENT_MM {
                 return Err(PlanInputError::Extent {
                     axis: Axis::from_index(index),
                     value,
@@ -232,6 +237,7 @@ impl LayoutCaps {
     };
 
     /// The design cap `max_designs` alone: any number of stones is admitted.
+    #[cfg(test)]
     #[must_use]
     pub const fn designs_only(max_designs: usize) -> Self {
         Self {
@@ -240,11 +246,13 @@ impl LayoutCaps {
         }
     }
 
-    /// Whether `layout` holds a stone, at most [`Self::max_designs`] different designs and at
-    /// most [`Self::max_stones`] stones. A cap of `0` counts as `1`.
+    /// Whether `layout` holds a stone, has a finite total volume, and uses at most
+    /// [`Self::max_designs`] different designs and at most [`Self::max_stones`] stones. A cap of
+    /// `0` counts as `1`.
     #[must_use]
     pub fn admits(&self, layout: &RoughLayout) -> bool {
         !layout.stones.is_empty()
+            && layout.total_volume_mm3.is_finite()
             && layout.design_count() <= self.max_designs.max(1)
             && layout.stone_count() <= self.max_stones.max(1)
     }

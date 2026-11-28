@@ -6,16 +6,12 @@ use pleochroma::optics::materials::GemMaterial;
 
 use super::{
     PlanSettingsOverrides, ResolveContext, ResolvedRule, RuleChoice, RuleSetting, RuleSource,
-    StoneChoice,
+    StoneChoice, tests::sapphire,
 };
 use crate::{
     crystal_axis::{CrystalOrientation, OrientationRule, OrientationRuleKind, RuleStrength},
     rough_plan::{CandidateDesign, pareto::pareto_front},
 };
-
-fn sapphire() -> GemMaterial {
-    GemMaterial::by_name("Sapphire").expect("sapphire is a built-in material")
-}
 
 fn own_rule() -> OrientationRule {
     OrientationRule {

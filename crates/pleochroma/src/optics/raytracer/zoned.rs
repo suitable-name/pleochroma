@@ -45,20 +45,18 @@
 //! # Fluorescence
 //!
 //! Emitters are not supported on a zoned material (the fluorescence vertex sampler assumes a
-//! homogeneous medium): `trace_spectral_ray_core` asserts that no zoned trace is fluorescent.
+//! homogeneous medium): a zoned trace runs without fluorescence.
 
 use super::{
     NUM_CHANNELS,
-    absorption::spectral_absorption,
+    absorption::{AbsorptionAxes, spectral_absorption_x8},
     camera::Ray,
     refraction::{RayMaterialContext, RayWavelengthCache},
 };
 use crate::optics::{
-    birefringence::{
-        AbsorptionTensor3, BirefringenceParams, assigned_mode_alpha, assigned_mode_e_field_uniaxial,
-    },
+    birefringence::AbsorptionTensor3,
     materials::AbsorptionUnit,
-    zoning::{MAX_ZONES, ZoneAbsorption, ZoneKernel, ZoneKernelF32, ZonedAbsorption},
+    zoning::{MAX_ZONES, ZoneAbsorption, ZoneKernel, ZoneKernelF32, ZonedAbsorption, ZoningError},
 };
 use glam::Vec3;
 use std::sync::Arc;
@@ -107,25 +105,22 @@ impl PreparedZoneKernels {
     /// Builds the kernels of `zoned`: [`ZoneKernelF32`] when it supports the zones, else the
     /// f64 [`ZoneKernel`] (mesh shells).
     ///
-    /// The zones are assumed valid (`ZonedAbsorption::validate`, checked by whoever installs
-    /// them); a debug build asserts it.
-    #[must_use]
-    pub fn new(zoned: &ZonedAbsorption) -> Self {
-        debug_assert!(
-            zoned.validate().is_ok(),
-            "invalid zoning installed on a material: {:?}",
-            zoned.validate()
-        );
+    /// # Errors
+    ///
+    /// The zoning's own [`ZonedAbsorption::validate`] error: a material whose public `zoning`
+    /// field was set without validation gets no kernels (and the tracer no zones).
+    pub fn new(zoned: &ZonedAbsorption) -> Result<Self, ZoningError> {
+        zoned.validate()?;
         #[cfg(test)]
         KERNEL_BUILDS.with(|builds| builds.set(builds.get() + 1));
         let inner = ZoneKernelF32::new(zoned).map_or_else(
             || ZoneKernels::Double(Box::new(ZoneKernel::new(zoned))),
             |kernel| ZoneKernels::Single(Box::new(kernel)),
         );
-        Self {
+        Ok(Self {
             inner,
             zone_count: zoned.zones.len().min(MAX_ZONES),
-        }
+        })
     }
 }
 
@@ -134,8 +129,11 @@ impl PreparedZoneKernels {
 /// [`AbsorptionTensor3`] (the base zone first), at the sample's wavelength comb.
 pub struct ZonedCache {
     kernels: Arc<PreparedZoneKernels>,
-    /// `tensors[z][k]`: zone `z`'s tensor at channel `k`'s wavelength. Zone 0 is the base.
-    tensors: Vec<[AbsorptionTensor3; NUM_CHANNELS]>,
+    /// `tensors[z][k]`: zone `z`'s tensor at channel `k`'s wavelength. Zone 0 is the base. Slots
+    /// from `zone_slots` on repeat the base zone and are never read.
+    tensors: [[AbsorptionTensor3; NUM_CHANNELS]; ZONE_SLOTS],
+    /// The base zone plus the shaped zones: the slots of `tensors` in use.
+    zone_slots: usize,
 }
 
 /// One zone's per-channel tensors, built like `build_ray_wavelength_cache` builds the
@@ -148,72 +146,79 @@ fn channel_tensors(
     is_biaxial: bool,
 ) -> [AbsorptionTensor3; NUM_CHANNELS] {
     let t = &zone.tensor;
+    let alpha_o = spectral_absorption_x8(&t.o_ray, lambdas);
+    let alpha_e = spectral_absorption_x8(&t.e_ray, lambdas);
+    let alpha_beta = if is_biaxial {
+        t.beta_ray
+            .as_deref()
+            .map(|bands| spectral_absorption_x8(bands, lambdas))
+    } else {
+        None
+    };
+    let frame = alpha_beta.map_or_else(
+        || AbsorptionTensor3::uniaxial(0.0, 0.0, c_axis),
+        |_| AbsorptionTensor3::biaxial_oriented(0.0, 0.0, 0.0, c_axis, alpha_axis),
+    );
     std::array::from_fn(|k| {
-        let alpha_o = spectral_absorption(&t.o_ray, lambdas[k]);
-        let alpha_e = spectral_absorption(&t.e_ray, lambdas[k]);
-        let alpha_beta = if is_biaxial {
-            t.beta_ray
-                .as_deref()
-                .map(|bands| spectral_absorption(bands, lambdas[k]))
-        } else {
-            None
-        };
-        alpha_beta.map_or_else(
-            || AbsorptionTensor3::uniaxial(alpha_o, alpha_e, c_axis),
-            |beta| AbsorptionTensor3::biaxial_oriented(alpha_o, beta, alpha_e, c_axis, alpha_axis),
-        )
+        frame.with_alpha(alpha_beta.map_or_else(
+            || Vec3::new(alpha_o[k], alpha_o[k], alpha_e[k]),
+            |beta| Vec3::new(alpha_o[k], beta[k], alpha_e[k]),
+        ))
     })
 }
 
 /// Builds the [`ZonedCache`] of a sample, or `None` for a material without zones.
 ///
-/// The zones are assumed valid (`ZonedAbsorption::validate`, checked by whoever installs them);
-/// a debug build asserts it.
+/// A material whose zoning is invalid (`ZonedAbsorption::validate`) or whose absorption unit is
+/// not per-millimetre (the zones are in millimetres) gets no zones: the tracer treats it as
+/// unzoned, so a material set up without the installers' checks cannot panic a release build.
 ///
-/// `prepared` is the frame's shared [`PreparedZoneKernels`] (it must have been built from this
-/// material's zones); with `None` the kernels are built here, once for this one cache.
+/// `prepared` is the frame's shared [`PreparedZoneKernels`]. One built from another zoning (a
+/// different shaped-zone count) is not used; the kernels are built here, once for this one cache.
 pub(super) fn build_zoned_cache(
     ctx: &RayMaterialContext,
     is_biaxial: bool,
     prepared: Option<&Arc<PreparedZoneKernels>>,
 ) -> Option<ZonedCache> {
     let zoned = ctx.material.zoning.as_ref()?;
-    debug_assert!(
-        ctx.material.absorption_unit == AbsorptionUnit::PerMm,
-        "a zoned material must be PerMm (its zones are in millimetres)"
-    );
-    let kernels = prepared.map_or_else(
-        || Arc::new(PreparedZoneKernels::new(zoned)),
-        |shared| {
-            debug_assert_eq!(
-                shared.zone_count,
-                zoned.zones.len().min(MAX_ZONES),
-                "prepared zone kernels were built from a different zoning"
-            );
-            Arc::clone(shared)
-        },
-    );
-    let tensors = (0..=zoned.zones.len().min(MAX_ZONES))
-        .filter_map(|i| zoned.zone_absorption(i))
-        .map(|zone| {
-            channel_tensors(
-                zone,
-                &ctx.lambdas,
-                ctx.c_axis,
-                ctx.material.alpha_axis,
-                is_biaxial,
-            )
-        })
-        .collect();
-    Some(ZonedCache { kernels, tensors })
+    if ctx.material.absorption_unit != AbsorptionUnit::PerMm {
+        return None;
+    }
+    let zone_slots = zoned.zones.len().min(MAX_ZONES) + 1;
+    let kernels = match prepared.filter(|shared| shared.zone_count + 1 == zone_slots) {
+        Some(shared) => Arc::clone(shared),
+        None => Arc::new(PreparedZoneKernels::new(zoned).ok()?),
+    };
+    let tensors_of = |zone: &ZoneAbsorption| {
+        channel_tensors(
+            zone,
+            &ctx.lambdas,
+            ctx.c_axis,
+            ctx.material.alpha_axis,
+            is_biaxial,
+        )
+    };
+    let base = tensors_of(&zoned.base);
+    let tensors = std::array::from_fn(|i| {
+        if (1..zone_slots).contains(&i) {
+            zoned.zone_absorption(i).map_or(base, tensors_of)
+        } else {
+            base
+        }
+    });
+    Some(ZonedCache {
+        kernels,
+        tensors,
+        zone_slots,
+    })
 }
 
 impl ZonedCache {
     /// Each zone's per-channel absorption coefficient for a ray of wave normal `k_hat`, assigned
     /// to eigenmode `is_extraordinary`. Unused zone slots are zero.
     ///
-    /// The mode selection mirrors `absorption::channel_absorption_alphas_assigned`; only the
-    /// tensor differs per zone.
+    /// The axes the tensors are read along are the material's own
+    /// (`absorption::AbsorptionAxes`); only the tensor differs per zone.
     pub(crate) fn zone_alphas(
         &self,
         ctx: &RayMaterialContext,
@@ -221,47 +226,11 @@ impl ZonedCache {
         k_hat: Vec3,
         is_extraordinary: bool,
     ) -> ZoneAlphas {
-        let c_axis = ctx.c_axis;
+        let axes = AbsorptionAxes::of(ctx, cache, k_hat, is_extraordinary);
         let mut out = [[0.0f32; NUM_CHANNELS]; ZONE_SLOTS];
-        if !ctx.is_anisotropic {
-            let (eigen_a, eigen_b) = cache.hero_indicatrix.map_or_else(
-                || {
-                    (
-                        BirefringenceParams::ordinary_eigen_polarization(k_hat, c_axis),
-                        BirefringenceParams::extraordinary_eigen_polarization(k_hat, c_axis),
-                    )
-                },
-                |ind| ind.eigen_polarizations(k_hat),
-            );
-            for (slot, tensors) in out.iter_mut().zip(&self.tensors) {
-                for (alpha, tensor) in slot.iter_mut().zip(tensors) {
-                    *alpha = f32::midpoint(
-                        tensor.quadratic_form(eigen_a),
-                        tensor.quadratic_form(eigen_b),
-                    );
-                }
-            }
-            return out;
-        }
-        let e_mode_hat = cache.hero_indicatrix.map_or_else(
-            || {
-                let ordinary_hero = cache.n_o_ch[ctx.hero_idx];
-                let extraordinary_hero = ctx
-                    .material
-                    .extraordinary_index_at(ctx.lambdas[ctx.hero_idx], ordinary_hero);
-                assigned_mode_e_field_uniaxial(
-                    k_hat,
-                    c_axis,
-                    is_extraordinary,
-                    ordinary_hero,
-                    extraordinary_hero,
-                )
-            },
-            |ind| ind.assigned_mode_e_field(k_hat, is_extraordinary),
-        );
-        for (slot, tensors) in out.iter_mut().zip(&self.tensors) {
+        for (slot, tensors) in out.iter_mut().zip(&self.tensors[..self.zone_slots]) {
             for (alpha, tensor) in slot.iter_mut().zip(tensors) {
-                *alpha = assigned_mode_alpha(tensor, e_mode_hat);
+                *alpha = axes.alpha(tensor);
             }
         }
         out
@@ -371,8 +340,9 @@ pub(super) fn segment_optical_depths(
 }
 
 /// The local extinction `sigma_t[k] = alpha_z(x)[k] + sigma_s` at the point `t` along the ray,
-/// read off a short interval centred on it (a zone boundary inside the interval blends the two
-/// zones; that has measure zero for a sampled `t`). `hit_t` bounds the interval.
+/// read off a short interval centred on it (a zone boundary inside the interval, `2e-4 * hit_t`
+/// wide, blends the two zones: a small share of the samples near a boundary). `hit_t` bounds the
+/// interval.
 pub fn local_extinction(
     zoned: &ZonedCache,
     alphas: &ZoneAlphas,
@@ -382,11 +352,7 @@ pub fn local_extinction(
     path_scale: f32,
     sigma_s: f32,
 ) -> [f32; NUM_CHANNELS] {
-    let delta = (1e-4 * hit_t).max(1e-7);
-    let t_a = (t - delta).max(0.0);
-    let t_b = (t + delta).min(hit_t);
-    let lengths = zoned.lengths_mm(ray.origin, ray.dir, t_a, t_b, path_scale);
-    let total: f32 = lengths.iter().sum();
+    let (lengths, total) = extinction_interval(zoned, ray, t, hit_t, path_scale);
     let depth = optical_depths(alphas, &lengths, sigma_s);
     if total > 0.0 {
         depth.map(|d| d / total)
@@ -407,15 +373,28 @@ pub fn local_extinction_spectral(
     path_scale: f32,
     sigma_s: &[f32; NUM_CHANNELS],
 ) -> [f32; NUM_CHANNELS] {
-    let delta = (1e-4 * hit_t).max(1e-7);
-    let t_a = (t - delta).max(0.0);
-    let t_b = (t + delta).min(hit_t);
-    let lengths = zoned.lengths_mm(ray.origin, ray.dir, t_a, t_b, path_scale);
-    let total: f32 = lengths.iter().sum();
+    let (lengths, total) = extinction_interval(zoned, ray, t, hit_t, path_scale);
     let depth = optical_depths_spectral(alphas, &lengths, sigma_s);
     if total > 0.0 {
         depth.map(|d| d / total)
     } else {
         std::array::from_fn(|k| alphas[0][k] + sigma_s[k])
     }
+}
+
+/// The per-zone lengths of the short interval centred on `t` that [`local_extinction`] averages
+/// over, and their total.
+fn extinction_interval(
+    zoned: &ZonedCache,
+    ray: Ray,
+    t: f32,
+    hit_t: f32,
+    path_scale: f32,
+) -> (ZoneLengthsMm, f32) {
+    let delta = (1e-4 * hit_t).max(1e-7);
+    let t_a = (t - delta).max(0.0);
+    let t_b = (t + delta).min(hit_t);
+    let lengths = zoned.lengths_mm(ray.origin, ray.dir, t_a, t_b, path_scale);
+    let total: f32 = lengths.iter().sum();
+    (lengths, total)
 }

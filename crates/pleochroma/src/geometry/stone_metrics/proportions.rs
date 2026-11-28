@@ -114,9 +114,9 @@ impl StoneProportions {
 /// Finds the ring in `mesh.rings` whose originating plane (looked up in
 /// `planes`) has an outward normal within [`TABLE_NY`] of straight up
 /// (`+Y`); among any that match (there should be exactly one on a normal
-/// faceted stone), picks the one whose vertices sit highest, breaking a tie
-/// by plane order for determinism. Measures that ring's own horizontal
-/// extent with the same axis convention
+/// faceted stone), picks the facet whose ring sits highest, breaking a tie
+/// by ring order for determinism. Measures the horizontal extent of every
+/// ring of that facet (a table cut by a tool is several) with the same axis convention
 /// [`measure_solid`](super::measure_solid) uses for the whole stone's
 /// `width_axis` (the smaller of the two axis-aligned extents), so
 /// `table_percent` and `width_axis` are always directly comparable.
@@ -124,7 +124,7 @@ fn table_percent(metrics: &SolidMetrics, mesh: &SolidMesh, planes: &[(DVec3, f64
     if metrics.width_axis <= 1e-9 {
         return None;
     }
-    let mut best: Option<(f64, &Vec<DVec3>)> = None;
+    let mut best: Option<(f64, usize)> = None;
     for (plane_idx, ring) in &mesh.rings {
         let Some(&(normal, _)) = planes.get(*plane_idx) else {
             continue;
@@ -134,14 +134,24 @@ fn table_percent(metrics: &SolidMetrics, mesh: &SolidMesh, planes: &[(DVec3, f64
         }
         let top = ring.iter().map(|v| v.y).fold(f64::NEG_INFINITY, f64::max);
         if best.is_none_or(|(best_top, _)| top > best_top) {
-            best = Some((top, ring));
+            best = Some((top, *plane_idx));
         }
     }
-    let (_, ring) = best?;
-    let x_max = ring.iter().map(|v| v.x).fold(f64::NEG_INFINITY, f64::max);
-    let x_min = ring.iter().map(|v| v.x).fold(f64::INFINITY, f64::min);
-    let z_max = ring.iter().map(|v| v.z).fold(f64::NEG_INFINITY, f64::max);
-    let z_min = ring.iter().map(|v| v.z).fold(f64::INFINITY, f64::min);
+    let (_, table_plane) = best?;
+    // A table cut by a tool is several rings with the same facet id: the extent is
+    // that of all of them.
+    let mut x_max = f64::NEG_INFINITY;
+    let mut x_min = f64::INFINITY;
+    let mut z_max = f64::NEG_INFINITY;
+    let mut z_min = f64::INFINITY;
+    for (_, ring) in mesh.rings.iter().filter(|(idx, _)| *idx == table_plane) {
+        for v in ring {
+            x_max = x_max.max(v.x);
+            x_min = x_min.min(v.x);
+            z_max = z_max.max(v.z);
+            z_min = z_min.min(v.z);
+        }
+    }
     let table_width = (x_max - x_min).min(z_max - z_min);
     Some(100.0 * table_width / metrics.width_axis)
 }

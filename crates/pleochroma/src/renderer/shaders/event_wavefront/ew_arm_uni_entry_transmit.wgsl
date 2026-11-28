@@ -61,7 +61,7 @@ fn ew_uni_entry_transmit(
     // Interior dispersive event (air -> crystal entry): a mismatched channel keeps `path_pdf`
     // accumulating through this event's own `t_unpol_k` and narrows `compat` below, with no split.
     // See `bounce_arm_uni_entry_core` and the CPU `apply_uniaxial_entry_transmit_channels`.
-    var entry_dirs: array<vec3<f32>, 8>;
+    var entry_dirs: array<vec3<f32>, 8> = array<vec3<f32>, 8>();
     // Bit k: channel k refracted (`entry_dirs[k]` holds its direction); that direction matches
     // the hero's.
     var entry_dirs_valid: u32 = 0u;
@@ -194,5 +194,5 @@ fn ew_arm_uni_entry_transmit(@builtin(global_invocation_id) gid: vec3<u32>) {
     ew_store(i, s);
     ew_hit_store(i, h);
     // `ew_arm_uni_entry_finish` applies the surface-finish correction and routes the ray.
-    ray_core[i].ray_meta.z = TAG_UNI_ENTRY_FINISH;
+    ew_set_tag(i, TAG_UNI_ENTRY_FINISH);
 }

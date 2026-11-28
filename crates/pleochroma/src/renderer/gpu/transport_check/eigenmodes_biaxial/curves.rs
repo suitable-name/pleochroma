@@ -44,6 +44,17 @@ const LAMBDAS_NM: [f32; 9] = [
     380.0, 430.8, 486.1, 532.0, 589.3, 656.3, 700.0, 750.0, 780.0,
 ];
 
+/// The built-in material called `name`.
+///
+/// # Panics
+///
+/// Panics when there is none: a renamed material must not drop its cases from the bank.
+fn built_in<'a>(all: &'a [GemMaterial], name: &str) -> &'a GemMaterial {
+    all.iter()
+        .find(|m| m.name == name)
+        .unwrap_or_else(|| panic!("the curves bank needs the built-in material {name}"))
+}
+
 /// The materials under test: every built-in with per-axis curves, two built-ins without
 /// (the achromatic branch), and two synthetic Topaz variants whose curves are reversed
 /// against the base index and cross it inside the band (the sort).
@@ -55,11 +66,10 @@ fn curve_test_materials() -> Vec<GemMaterial> {
         .cloned()
         .collect();
     for name in ["Topaz", "Tanzanite"] {
-        if let Some(material) = all.iter().find(|m| m.name == name) {
-            out.push(material.clone());
-        }
+        out.push(built_in(&all, name).clone());
     }
-    if let Some(topaz) = all.iter().find(|m| m.name == "Topaz") {
+    {
+        let topaz = built_in(&all, "Topaz");
         let mut reversed = topaz.clone();
         reversed.biaxial_principal_dispersion = Some([
             DispersionModel::Cauchy {
@@ -128,7 +138,8 @@ fn build_biaxial_curves_cases() -> Vec<(BiaxialCurvesCase, [f32; 3])> {
 ///
 /// # Panics
 ///
-/// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches.
+/// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches,
+/// or if a built-in material the bank is built from no longer exists.
 #[must_use]
 pub fn run_biaxial_curves(
     ctx: &crate::renderer::gpu::GpuContext,

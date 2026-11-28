@@ -64,6 +64,52 @@ fn apply_coalescing_merges_consecutive_calls_with_the_same_key_into_one_undo_ste
     assert!(!history.can_undo());
 }
 
+/// A call in the same run that writes something the first did not (a second tier) is a step of
+/// its own, so undoing the run restores every tier it touched.
+#[test]
+fn apply_coalescing_does_not_merge_an_edit_that_reaches_more_than_the_kept_one() {
+    let mut design = fresh_design();
+    for name in ["P1", "P2"] {
+        design
+            .tiers
+            .push(tier(name, -40.0, MeetConstraint::ScaleReference(0.5), &[]));
+    }
+    let before = design.clone();
+    let mut history = History::new();
+    history
+        .apply_coalescing(
+            &mut design,
+            Edit::RetargetAngles {
+                changes: vec![(0, -40.0, -40.5)],
+            },
+            1,
+            ORIGIN,
+        )
+        .expect("first nudge must apply");
+    history
+        .apply_coalescing(
+            &mut design,
+            Edit::Batch(vec![
+                Edit::RetargetAngles {
+                    changes: vec![(0, -40.5, -41.0)],
+                },
+                Edit::RetargetAngles {
+                    changes: vec![(1, -40.0, -41.0)],
+                },
+            ]),
+            1,
+            ORIGIN + Duration::from_millis(100),
+        )
+        .expect("second nudge must apply");
+    assert_eq!(
+        history.len_total(),
+        2,
+        "the wider edit is a step of its own"
+    );
+    while history.undo(&mut design).unwrap() {}
+    assert_eq!(design, before);
+}
+
 #[test]
 fn apply_coalescing_starts_a_new_undo_step_once_the_window_elapses() {
     let mut design = fresh_design();

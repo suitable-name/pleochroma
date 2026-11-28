@@ -1,8 +1,7 @@
 //! [`SolveMismatch`] -- the fallible counterpart to the `previous`/`solved`
 //! length-alignment `panic!`s [`super::Design::resolve_dirty`],
 //! [`super::Design::to_asc_schedule_from_solved`],
-//! [`crate::cutting_sheet`]'s `Design::cutting_sheet` and
-//! [`super::Design::planes_through_tier`] raise directly -- and
+//! and [`super::Design::planes_through_tier`] raise directly -- and
 //! [`DesignSolveError`], the combined error [`super::Design::solve_with`] and
 //! [`super::Design::resolve_dirty_with`] return.
 //!
@@ -16,8 +15,8 @@ use pleochroma::geometry::meet_solver::SolveError;
 ///
 /// The length mismatch that [`super::Design::resolve_dirty`],
 /// [`super::Design::to_asc_schedule_from_solved`],
-/// [`super::Design::planes_through_tier`] and `Design::cutting_sheet`
-/// (`crate::cutting_sheet`) `panic!` on directly.
+/// [`super::Design::planes_through_tier`] `panic!` on directly, and that
+/// [`super::Design::try_cutting_sheet`] returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SolveMismatch {
     /// `design.tiers.len()` at the time of the call -- what the tier list
@@ -75,7 +74,17 @@ impl std::fmt::Display for DesignSolveError {
     }
 }
 
-impl std::error::Error for DesignSolveError {}
+impl std::error::Error for DesignSolveError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Preservation(e) => Some(e),
+            Self::MissingAnchor(e) => Some(e),
+            Self::Mismatch(e) => Some(e),
+            Self::Solve(e) => Some(e),
+            Self::Target(e) => Some(e),
+        }
+    }
+}
 
 impl From<MissingAnchor> for DesignSolveError {
     fn from(e: MissingAnchor) -> Self {
@@ -95,8 +104,16 @@ impl From<SolveError> for DesignSolveError {
     }
 }
 
+/// A target resolution that failed because the design itself does not solve (a missing anchor,
+/// the plane cap) or was cancelled is that solve's own error, not a target error: a caller
+/// that matches [`DesignSolveError::MissingAnchor`] or
+/// [`DesignSolveError::Solve`] sees it whether the design authors targets or not.
 impl From<TargetResolveError> for DesignSolveError {
     fn from(e: TargetResolveError) -> Self {
-        Self::Target(e)
+        match e {
+            TargetResolveError::Cancelled => Self::Solve(SolveError::Cancelled),
+            TargetResolveError::Anchor(inner) => *inner,
+            other => Self::Target(other),
+        }
     }
 }

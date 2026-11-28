@@ -10,7 +10,6 @@ use super::{
     GemOpticalMetrics,
     evaluate::evaluate_gem_optical_metrics_finished,
     finished::FinishedStone,
-    lighting::{HEMISPHERE_DIRECTIONS, hemisphere_direction},
     profile::{evaluate_angular_profile_finished, evaluate_angular_profile_finished_stepped},
     visibility::head_shadow_cone_cos,
 };
@@ -21,7 +20,6 @@ use crate::{
         raytracer::{EnvironmentSource, FacetFinish, LightingModel, LightingPreset},
     },
     render_setup::hash_geometry,
-    renderer::env_map::EnvironmentMap,
 };
 use std::{
     collections::hash_map::DefaultHasher,
@@ -46,11 +44,12 @@ enum EnvironmentKey {
         /// Bits of `head_shadow_cone_cos` for this preset and head-shadow size.
         head_shadow_cos_bits: u32,
     },
-    /// A loaded HDR panorama, by [`map_fingerprint`], turned by the bits of its
+    /// A loaded HDR panorama, by [`EnvironmentMap::id`](crate::renderer::env_map::EnvironmentMap::id) (the map is immutable, so one id is
+    /// one set of texels), turned by the bits of its
     /// [`EnvRotation`](crate::renderer::env_map::EnvRotation) (`[cos, sin]`; an unturned map
     /// carries the identity's bits), because the metrics look the map up along rotated directions.
     Hdr {
-        fingerprint: u64,
+        map_id: u64,
         rotation_bits: [u32; 2],
     },
 }
@@ -74,26 +73,11 @@ impl EnvironmentKey {
                 .to_bits(),
             },
             EnvironmentSource::HdrMap { map, rotation, .. } => Self::Hdr {
-                fingerprint: map_fingerprint(map),
+                map_id: map.id(),
                 rotation_bits: rotation.bits(),
             },
         }
     }
-}
-
-/// A 64-bit fingerprint of an HDR map: its size and the radiance it returns along the
-/// upper-hemisphere directions the metrics probe it with, which is all of the map the
-/// metrics read. Two maps differing only away from those directions would collide.
-fn map_fingerprint(map: &EnvironmentMap) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    map.width().hash(&mut hasher);
-    map.height().hash(&mut hasher);
-    for index in 0..HEMISPHERE_DIRECTIONS {
-        for channel in map.radiance_rgb(hemisphere_direction(index)) {
-            channel.to_bits().hash(&mut hasher);
-        }
-    }
-    hasher.finish()
 }
 
 /// A 64-bit fingerprint of which facets are frosted; `0` when none is.
@@ -449,6 +433,7 @@ mod tests {
     use crate::{
         color::metrics::{evaluate_angular_profile, evaluate_gem_optical_metrics},
         geometry::cuts::StandardGemCuts,
+        renderer::env_map::EnvironmentMap,
     };
 
     /// The environment the cache tests score under unless a test varies it.
@@ -505,7 +490,8 @@ mod tests {
         );
     }
 
-    /// An HDR map is part of the key by content, and is not mistaken for a studio rig.
+    /// An HDR map is part of the key by identity, and is not mistaken for a studio rig. Two maps
+    /// of one size that agree on most texels (one small light moved) are two keys.
     #[test]
     fn metrics_cache_key_follows_the_hdr_map() {
         let planes = StandardGemCuts::standard_round_brilliant();
@@ -513,6 +499,15 @@ mod tests {
         let dim = EnvironmentMap::uniform(8, 4, [0.1, 0.1, 0.1]);
         let bright = EnvironmentMap::uniform(8, 4, [2.0, 2.0, 2.0]);
         let key = |environment| MetricsCacheKey::new(&planes, &diamond, 0.60, 0.45, environment);
+
+        let mut texels = vec![[0.1_f32; 3]; 32];
+        let plain = EnvironmentMap::from_rgb(8, 4, texels.clone()).expect("a valid map");
+        texels[5] = [40.0; 3];
+        let with_light = EnvironmentMap::from_rgb(8, 4, texels).expect("a valid map");
+        assert_ne!(
+            key(EnvironmentSource::hdr(&plain)),
+            key(EnvironmentSource::hdr(&with_light))
+        );
 
         let same_content = dim.clone();
         assert_eq!(

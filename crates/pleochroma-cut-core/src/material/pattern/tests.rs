@@ -2,16 +2,17 @@
 
 use super::{
     ColorPattern, ColorRef, ColorSlot, PATTERN_BASE_FORMAT_VERSION, PATTERN_FORMAT_VERSION,
-    PatternAxis, PatternCodecError, PatternColor, PatternError, PatternZone, TemplateId, ZoneColor,
-    ZoneProblem, apply_color_pattern, bands_from_rows, decode_pattern, encode_pattern,
-    rows_from_bands, template,
+    PatternAxis, PatternCodecError, PatternColor, PatternError, PatternInvalid, PatternZone,
+    TemplateId, ZoneColor, ZoneProblem, apply_color_pattern, bands_from_rows, decode_pattern,
+    encode_pattern, rows_from_bands, template,
+    test_support::{OTHER_ROWS, filled_with},
 };
 use crate::rough_plan::zoned_plan::{decode_zoned, encode_zoned, resolve_relative};
 use glam::DVec3;
 use pleochroma::optics::{
     absorption::{AbsorptionBand, BandShape},
-    materials::GemMaterial,
-    zoning::{MAX_ZONES, ZoneShape},
+    materials::{GemMaterial, variants::MAX_VARIANT_BANDS},
+    zoning::{MAX_ZONES, ZoneKernel, ZoneShape},
 };
 
 /// Seven-band style rows: two energy bands (width above 500) and one wavelength band.
@@ -20,18 +21,10 @@ const ROWS: [[f32; 3]; 3] = [
     [560.0, 1500.0, 0.11],
     [620.0, 38.0, 0.05],
 ];
-const OTHER_ROWS: [[f32; 3]; 2] = [[430.0, 2600.0, 0.4], [520.0, 1800.0, 0.07]];
 
 /// Gives every unsolved color of `pattern` the rows `ROWS`.
-fn filled(mut pattern: ColorPattern) -> ColorPattern {
-    for at in pattern.unsolved_colors() {
-        assert!(pattern.set_color_bands(at, ROWS.to_vec()));
-    }
-    assert_eq!(
-        pattern.unsolved_colors(),
-        [] as [crate::material::pattern::ColorRef; 0]
-    );
-    pattern
+fn filled(pattern: ColorPattern) -> ColorPattern {
+    filled_with(pattern, &ROWS)
 }
 
 fn zone_count(id: TemplateId) -> usize {
@@ -224,16 +217,23 @@ fn decoding_refuses_newer_versions_garbage_and_bad_structure() {
     for _ in 0..MAX_ZONES {
         crowded.zones.push(crowded.zones[0].clone());
     }
-    assert!(matches!(
+    assert_eq!(
         encode_pattern(&crowded),
-        Err(PatternCodecError::Invalid(_))
-    ));
+        Err(PatternCodecError::Invalid(PatternInvalid::TooManyZones))
+    );
     let mut negative = pattern;
     negative.softness = -1.0;
-    assert!(matches!(
+    assert_eq!(
         encode_pattern(&negative),
-        Err(PatternCodecError::Invalid(_))
-    ));
+        Err(PatternCodecError::Invalid(PatternInvalid::Softness))
+    );
+    let mut nan_color = filled(template(TemplateId::Split, PatternAxis::TABLE_NORMAL));
+    nan_color.zones[0].color =
+        PatternColor::Single(ZoneColor::solved([f64::NAN, 30.0, 100.0], ROWS.to_vec()));
+    assert_eq!(
+        encode_pattern(&nan_color),
+        Err(PatternCodecError::Invalid(PatternInvalid::NotANumber))
+    );
 }
 
 #[test]
@@ -353,15 +353,21 @@ fn relative_geometry_scaled_to_a_width_equals_the_millimeter_form() {
         // The same scaling the stored-zones path applies (`resolve_relative`).
         let resolved = resolve_relative(&from_relative, width).expect("valid");
         assert_eq!(resolved, from_fixed, "{}", id.label());
-        // And back.
-        assert_eq!(
-            fixed
-                .to_relative(width)
-                .expect("positive width")
-                .zones
-                .len(),
-            relative.zones.len()
-        );
+        // And back: the same zones in the same order, of the same kind of shape.
+        let back = fixed.to_relative(width).expect("positive width");
+        assert_eq!(back.zones.len(), relative.zones.len(), "{}", id.label());
+        for (a, b) in back.zones.iter().zip(&relative.zones) {
+            assert_eq!(a.name, b.name, "{}", id.label());
+            assert_eq!(
+                std::mem::discriminant(&a.shape),
+                std::mem::discriminant(&b.shape),
+                "{}: {}",
+                id.label(),
+                a.name
+            );
+        }
+        assert_eq!(back.axis, relative.axis, "{}", id.label());
+        assert!(back.relative_to_stone);
     }
     let relative = filled(template(TemplateId::Banded, PatternAxis::TABLE_NORMAL));
     let back = relative
@@ -388,6 +394,114 @@ fn relative_geometry_scaled_to_a_width_equals_the_millimeter_form() {
     }
     assert!(relative.to_fixed_mm(0.0).is_none());
     assert!(relative.to_relative(f64::NAN).is_none());
+}
+
+#[test]
+fn converting_to_millimeters_and_back_gives_the_same_pattern() {
+    // A power of two scales exactly, so the round trip must be bit for bit.
+    let width = 8.0;
+    for id in TemplateId::ALL {
+        let mut relative = filled(template(id, PatternAxis::ACROSS_TURNED));
+        relative.softness = 0.03125;
+        let fixed = relative.to_fixed_mm(width).expect("positive width");
+        let back = fixed.to_relative(width).expect("positive width");
+        assert_eq!(back, relative, "{}", id.label());
+    }
+}
+
+#[test]
+fn an_imported_frames_translation_scales_with_the_zones() {
+    let mut relative = filled(template(TemplateId::Split, PatternAxis::TABLE_NORMAL));
+    relative.axis = PatternAxis::Frame {
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        translation: [0.25, -0.125, 0.5],
+    };
+    let width = 8.0;
+    let fixed = relative.to_fixed_mm(width).expect("positive width");
+    assert_eq!(
+        fixed.axis,
+        PatternAxis::Frame {
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            translation: [2.0, -1.0, 4.0],
+        }
+    );
+    assert_eq!(fixed.to_relative(width).expect("positive width"), relative);
+
+    // The two forms put the same zones in the same places.
+    let from_relative = relative.to_zoned().expect("valid").expect("zones");
+    let resolved = resolve_relative(&from_relative, width).expect("valid");
+    assert_eq!(fixed.to_zoned().expect("valid"), Some(resolved));
+}
+
+#[test]
+fn the_outer_layers_of_a_tricolor_run_to_the_tips_of_a_long_stone() {
+    let width = 6.0;
+    let zoned = filled(template(TemplateId::Tricolor, PatternAxis::TABLE_NORMAL))
+        .to_zoned()
+        .expect("valid")
+        .expect("zones");
+    let resolved = resolve_relative(&zoned, width).expect("valid");
+    let kernel = ZoneKernel::new(&resolved);
+    // A stone three widths long reaches 1.5 widths from the center along the pattern axis.
+    let at = |widths: f64| kernel.zone_index_at(DVec3::new(0.0, widths * width, 0.0));
+    assert_eq!(at(0.0), 0, "the middle");
+    assert_eq!(at(1.25), 1, "top tip");
+    assert_eq!(at(-1.25), 2, "bottom tip");
+    assert_eq!(at(0.1), 0);
+    assert_eq!(at(0.2), 1);
+    assert_eq!(at(-0.2), 2);
+}
+
+#[test]
+fn a_color_with_too_many_band_rows_is_refused() {
+    let mut pattern = filled(template(TemplateId::Split, PatternAxis::TABLE_NORMAL));
+    let rows = vec![[520.0, 30.0, 0.1]; MAX_VARIANT_BANDS + 1];
+    assert!(pattern.set_color_bands(
+        ColorRef {
+            zone: 1,
+            slot: ColorSlot::Single
+        },
+        rows.clone()
+    ));
+    assert_eq!(
+        encode_pattern(&pattern),
+        Err(PatternCodecError::Invalid(PatternInvalid::TooManyBandRows))
+    );
+    assert_eq!(
+        apply_color_pattern(GemMaterial::sapphire(), &pattern, 7.0).err(),
+        Some(PatternError::BadZone {
+            zone: Some("Right Half".to_owned()),
+            problem: ZoneProblem::BadBands
+        })
+    );
+    // The limit itself is fine.
+    pattern.zones[0].color = PatternColor::Single(ZoneColor::solved(
+        [50.0, 30.0, 100.0],
+        rows[..MAX_VARIANT_BANDS].to_vec(),
+    ));
+    assert!(encode_pattern(&pattern).is_ok());
+    assert!(apply_color_pattern(GemMaterial::sapphire(), &pattern, 7.0).is_ok());
+
+    // A stored text with too many rows is refused when it is read.
+    let mut stored = filled(template(TemplateId::Split, PatternAxis::TABLE_NORMAL));
+    stored.zones[0].color = PatternColor::Single(ZoneColor::solved([50.0, 30.0, 100.0], rows));
+    let text = serde_json::to_string(&stored).expect("serializes");
+    assert_eq!(
+        decode_pattern(&text),
+        Err(PatternCodecError::Invalid(PatternInvalid::TooManyBandRows))
+    );
+}
+
+#[test]
+fn version_zero_is_not_a_pattern_version() {
+    let pattern = filled(template(TemplateId::Split, PatternAxis::TABLE_NORMAL));
+    let text = encode_pattern(&pattern).expect("encodes");
+    let zero = text.replacen("\"version\":1", "\"version\":0", 1);
+    assert_ne!(zero, text);
+    assert_eq!(
+        decode_pattern(&zero),
+        Err(PatternCodecError::Invalid(PatternInvalid::FormatVersion(0)))
+    );
 }
 
 #[test]
@@ -589,7 +703,7 @@ fn rows_from_bands_refuses_bands_that_would_change_shape() {
     // A non-positive or non-finite centre is dropped like any other unusable band.
     for centre in [0.0, -10.0, f32::NAN, f32::INFINITY] {
         let bad = band(BandShape::GaussianEnergy, centre, 2000.0);
-        assert!(rows_from_bands(&[bad]).is_empty(), "centre {centre}");
+        assert!(rows_from_bands(&[bad]).is_empty(), "center {centre}");
     }
 }
 

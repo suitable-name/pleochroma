@@ -367,7 +367,7 @@ fn apply_batch_tilt_result(
             ui,
             run.in_dialog,
             "Computed tilt-performance curves -- save this design to the \
-             catalogue to keep them.",
+             catalog to keep them.",
             "info",
         ),
     }

@@ -39,6 +39,28 @@ macro_rules! note {
     };
 }
 
+/// The cleavage note of the quartz varieties (Quartz, Amethyst, Citrine, Ametrine).
+macro_rules! quartz_cleavage_notes {
+    () => {
+        &[note!(
+            Cleavage,
+            "Rarely seen in practice. The Handbook of Mineralogy lists {10-11}, {01-11}, {10-10} and others; the first is shown.",
+            [hom("quartz")]
+        )]
+    };
+}
+
+/// The hardness note of the garnets that the GIA care guide covers only as a family.
+macro_rules! garnet_family_hardness_notes {
+    () => {
+        &[note!(
+            Hardness,
+            "The GIA care guide gives only the garnet family range of 6.5 to 7.5; the species range is from the GIA chart and the Handbook of Mineralogy.",
+            [gia_c("garnet")]
+        )]
+    };
+}
+
 /// One care note: `care!(Topic, High, "text", [source, ...])`.
 macro_rules! care {
     ($topic:ident, $confidence:ident, $text:expr, [$($source:expr),+ $(,)?]) => {
@@ -632,11 +654,7 @@ pub(super) static TABLE: &[(&str, GemData)] = &[
                     [gia_c("amethyst")]
                 ),
             ],
-            notes: &[note!(
-                Cleavage,
-                "Rarely seen in practice. The Handbook of Mineralogy lists {10-11}, {01-11}, {10-10} and others; the first is shown.",
-                [hom("quartz")]
-            )],
+            notes: quartz_cleavage_notes!(),
             basis: GemBasis::Species,
         },
     ),
@@ -740,13 +758,15 @@ pub(super) static TABLE: &[(&str, GemData)] = &[
             mohs: cited!(High, (9.25, 9.25), [GG97]),
             knoop: None,
             toughness: Some(cited!(High, grade(Toughness::Excellent), [GG97])),
+            // The Handbook describes the natural mineral, not the synthetic: Medium, as the
+            // Rutile row.
             cleavage: Some(cited!(
-                High,
+                Medium,
                 &[cleave(CleavageQuality::Poor, "{0001}", None)],
                 [hom("Moissanite")]
             )),
             parting: None,
-            fracture: Some(cited!(High, CONCHOIDAL, [hom("Moissanite")])),
+            fracture: Some(cited!(Medium, CONCHOIDAL, [hom("Moissanite")])),
             care: &[
                 care!(
                     Heat,
@@ -850,7 +870,9 @@ pub(super) static TABLE: &[(&str, GemData)] = &[
                 [gia_c("alexandrite")]
             )],
             notes: &[],
-            basis: GemBasis::Inferred("Values of the chrysoberyl species (from alexandrite)."),
+            basis: GemBasis::Inferred(
+                "Values of the chrysoberyl species; only the care note is taken from alexandrite.",
+            ),
         },
     ),
     (
@@ -865,11 +887,7 @@ pub(super) static TABLE: &[(&str, GemData)] = &[
             parting: Some(cited!(High, QUARTZ_PARTING, [hom("quartz")])),
             fracture: Some(cited!(High, CONCHOIDAL, [hom("quartz")])),
             care: quartz_care!("amethyst"),
-            notes: &[note!(
-                Cleavage,
-                "Rarely seen in practice. The Handbook of Mineralogy lists {10-11}, {01-11}, {10-10} and others; the first is shown.",
-                [hom("quartz")]
-            )],
+            notes: quartz_cleavage_notes!(),
             basis: GemBasis::Species,
         },
     ),
@@ -885,11 +903,7 @@ pub(super) static TABLE: &[(&str, GemData)] = &[
             parting: Some(cited!(High, QUARTZ_PARTING, [hom("quartz")])),
             fracture: Some(cited!(High, CONCHOIDAL, [hom("quartz")])),
             care: quartz_care!("citrine"),
-            notes: &[note!(
-                Cleavage,
-                "Rarely seen in practice. The Handbook of Mineralogy lists {10-11}, {01-11}, {10-10} and others; the first is shown.",
-                [hom("quartz")]
-            )],
+            notes: quartz_cleavage_notes!(),
             basis: GemBasis::Species,
         },
     ),
@@ -905,11 +919,7 @@ pub(super) static TABLE: &[(&str, GemData)] = &[
             parting: Some(cited!(High, QUARTZ_PARTING, [hom("quartz")])),
             fracture: Some(cited!(High, CONCHOIDAL, [hom("quartz")])),
             care: quartz_care!("ametrine"),
-            notes: &[note!(
-                Cleavage,
-                "Rarely seen in practice. The Handbook of Mineralogy lists {10-11}, {01-11}, {10-10} and others; the first is shown.",
-                [hom("quartz")]
-            )],
+            notes: quartz_cleavage_notes!(),
             basis: GemBasis::Species,
         },
     ),
@@ -929,11 +939,7 @@ pub(super) static TABLE: &[(&str, GemData)] = &[
             parting: None,
             fracture: Some(cited!(High, CONCHOIDAL, [hom("Pyrope")])),
             care: garnet_care!(High),
-            notes: &[note!(
-                Hardness,
-                "The GIA care guide gives only the garnet family range of 6.5 to 7.5; the species range is from the GIA chart and the Handbook of Mineralogy.",
-                [gia_c("garnet")]
-            )],
+            notes: garnet_family_hardness_notes!(),
             basis: GemBasis::Species,
         },
     ),
@@ -953,11 +959,7 @@ pub(super) static TABLE: &[(&str, GemData)] = &[
             parting: Some(cited!(High, &[form("{110}", None)], [hom("almandine")])),
             fracture: Some(cited!(High, &[Fracture::Subconchoidal], [hom("almandine")])),
             care: garnet_care!(High),
-            notes: &[note!(
-                Hardness,
-                "The GIA care guide gives only the garnet family range of 6.5 to 7.5; the species range is from the GIA chart and the Handbook of Mineralogy.",
-                [gia_c("garnet")]
-            )],
+            notes: garnet_family_hardness_notes!(),
             basis: GemBasis::Species,
         },
     ),
@@ -977,11 +979,7 @@ pub(super) static TABLE: &[(&str, GemData)] = &[
             parting: None,
             fracture: Some(cited!(High, UNEVEN_CONCHOIDAL, [hom("spessartine")])),
             care: garnet_care!(High),
-            notes: &[note!(
-                Hardness,
-                "The GIA care guide gives only the garnet family range of 6.5 to 7.5; the species range is from the GIA chart and the Handbook of Mineralogy.",
-                [gia_c("garnet")]
-            )],
+            notes: garnet_family_hardness_notes!(),
             basis: GemBasis::Species,
         },
     ),

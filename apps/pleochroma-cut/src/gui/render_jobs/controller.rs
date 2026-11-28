@@ -13,23 +13,26 @@
 //! are tested without a window.
 
 use super::{
-    execute::{ExecContext, execute_job_catching},
+    convert::vault_state,
     rows::{LiveProgress, queue_view},
     view::session::{EndReason, active_job, end},
     wiring,
 };
 use crate::{
-    ActivityModel, MainWindow, RenderJobsModel,
+    MainWindow, RenderJobsModel,
     bridge::render_thread::RenderContext,
     gui::{external_links::open_local_path, show_toast},
     settings::SettingsPersister,
 };
 use pleochroma_render_jobs::{
-    ComputeChoice, FailureKind, JobOutcome, JobProgress, JobSink, RenderJobFile, codec,
+    ComputeChoice, JobProgress, JobSink,
     order::{moved, moved_to_front},
     state::{APP_CLOSING_NOTE, CommandEffect, JobCommand, JobState, StopReason, command_effect},
 };
-use pleochroma_vault::{db::sqlite::Database, model::render_job::RenderJobMeta};
+use pleochroma_vault::{
+    db::sqlite::{Database, RenderJobClaim, RenderJobState},
+    model::render_job::RenderJobMeta,
+};
 use slint::{ComponentHandle, Weak};
 use std::{
     cell::RefCell,
@@ -49,6 +52,9 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 /// The close guard's sentence while a job renders.
 const WORK_AT_RISK: &str = "A render job is running. It stops now and waits in the queue as Paused; a tilt video keeps its finished frames.";
 
+/// The row's words for a job another Pleochroma window renders.
+const ELSEWHERE_NOTE: &str = "Another Pleochroma window is rendering this job";
+
 /// Whole seconds since the Unix epoch.
 pub(super) fn unix_now() -> i64 {
     SystemTime::now()
@@ -61,6 +67,7 @@ pub(super) fn unix_now() -> i64 {
 mod bulk;
 mod facts;
 mod plan;
+mod start;
 mod stop_after;
 
 pub use plan::{after_finish, next_job};
@@ -82,6 +89,9 @@ struct Running {
     /// Whether this run holds a live-viewport pause (`export_active_count`): false for a
     /// Remote-only job, which traces nothing on this computer.
     pausing: bool,
+    /// The hold on the job's row: while it lives, no other Pleochroma window can start the
+    /// job or pause it as a leftover. Released with the run, after the run's final write.
+    _claim: RenderJobClaim,
 }
 
 struct ControllerState {
@@ -105,6 +115,9 @@ pub struct JobController {
     metas: RefCell<Vec<RenderJobMeta>>,
     /// Where each job computes and whether it is Ray-Traced, read once per job id.
     facts: RefCell<FactsCache>,
+    /// The waiting jobs another Pleochroma window holds (a start was refused): their rows say
+    /// so, and the queue passes them by.
+    elsewhere: RefCell<Vec<i64>>,
 }
 
 thread_local! {
@@ -197,6 +210,7 @@ impl JobController {
             live: RefCell::new(None),
             metas: RefCell::new(Vec::new()),
             facts: RefCell::new(FactsCache::new()),
+            elsewhere: RefCell::new(Vec::new()),
         }
     }
 
@@ -237,24 +251,6 @@ impl JobController {
         }
     }
 
-    /// Drops the color zones stored beside the deleted job `id`. A failure is only logged: the
-    /// startup prune removes the leftover rows later.
-    fn forget_job_zoning(&self, id: i64) {
-        let outcome = crate::gui::rough_colour::store::delete_job_zoning(&self.db(), id);
-        if let Err(error) = outcome {
-            tracing::warn!("The colour zones of render job {id} were not removed: {error:#}");
-        }
-    }
-
-    /// The ids of the Done and Cancelled jobs, read before they are deleted.
-    fn finished_job_ids(&self) -> Vec<i64> {
-        self.load_metas()
-            .iter()
-            .filter(|meta| matches!(meta.state.as_str(), "done" | "cancelled"))
-            .map(|meta| meta.job_id)
-            .collect()
-    }
-
     // ---- What the window shows -------------------------------------------------------
 
     /// Reads the jobs again and shows them.
@@ -265,6 +261,16 @@ impl JobController {
             .filter(|meta| JobState::parse(&meta.state).is_none_or(|state| !state.is_terminal()))
             .count();
         self.sync_facts(&metas);
+        // A refused start is remembered while the job still waits or runs.
+        self.elsewhere.borrow_mut().retain(|id| {
+            metas.iter().any(|meta| {
+                meta.job_id == *id
+                    && matches!(
+                        JobState::parse(&meta.state),
+                        Some(JobState::Queued | JobState::Running)
+                    )
+            })
+        });
         *self.metas.borrow_mut() = metas;
         self.end_view_of_unlisted_job();
         self.apply_view();
@@ -321,10 +327,13 @@ impl JobController {
             let live = self.live.borrow();
             let state = self.state.borrow();
             let facts = self.facts.borrow();
-            (
-                queue_view(&metas, state.queue_running, live.as_ref(), facts.map()),
-                state.current.is_some(),
-            )
+            let mut view = queue_view(&metas, state.queue_running, live.as_ref(), facts.map());
+            for row in &mut view.rows {
+                if self.elsewhere.borrow().contains(&i64::from(row.id)) {
+                    ELSEWHERE_NOTE.clone_into(&mut row.progress_text);
+                }
+            }
+            (view, state.current.is_some())
         };
         if let Some(ui) = self.ui.upgrade() {
             wiring::publish(&ui, &view);
@@ -335,307 +344,8 @@ impl JobController {
         }
     }
 
-    // ---- Starting and following a job ------------------------------------------------
-
-    /// Starts the first waiting job. Returns whether one is now running. A job that cannot
-    /// be started is marked Failed and the next one is tried.
-    fn start_next(&self) -> bool {
-        let attempts = self.load_metas().len() + 1;
-        for _ in 0..attempts {
-            let metas = self.load_metas();
-            let Some(id) = next_job(&metas) else {
-                return false;
-            };
-            if self.start_job(id) {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn fail_before_start(&self, id: i64, label: &str, message: &str) {
-        let result = self
-            .db()
-            .set_render_job_state(id, "failed", Some(message), unix_now());
-        self.checked("The render job list could not be updated", result);
-        let name = if label.is_empty() {
-            "A render job".to_string()
-        } else {
-            format!("Render job \"{label}\"")
-        };
-        self.toast(&format!("{name} failed: {message}"), "error");
-    }
-
-    /// Starts job `id`. Returns whether a render is now running.
-    fn start_job(&self, id: i64) -> bool {
-        let Some(ui) = self.ui.upgrade() else {
-            return false;
-        };
-        let Some((meta, job)) = self.read_job_for_start(id) else {
-            return false;
-        };
-        let label = meta.label.clone();
-        let marked = self
-            .db()
-            .set_render_job_state(id, "running", None, unix_now());
-        if !self.checked("The render job could not be started", marked) {
-            return false;
-        }
-
-        // Pauses the live viewport like every export, except a Remote-only job (nothing is
-        // traced here, so the person keeps working); `on_finished` is the one decrement.
-        let pausing = job.compute.target != ComputeChoice::Remote;
-        let local_compute = {
-            let mut guard = RenderContext::lock(&self.render_ctx);
-            if pausing {
-                guard.export_active_count += 1;
-            }
-            guard.local_compute_target
-        };
-        // Not cancellable from the status strip, whose cancel is handled by the tilt video
-        // export. Pause and Cancel are in the Jobs window.
-        let activity_id = ui.global::<ActivityModel>().invoke_start_external(
-            "render_job".into(),
-            label.as_str().into(),
-            false,
-        );
-        let cancel = Arc::new(AtomicBool::new(false));
-        let ctx = ExecContext {
-            base_dir: Path::new(&job.output)
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_default(),
-            local_compute,
-            // Machine configuration, read now and not frozen with the job.
-            worker: self.settings_store.snapshot().settings.remote_worker(),
-            compute_override: None,
-            transfer_override: None,
-            contribute_local_override: None,
-            output_override: None,
-            // A job with no finished frame starts clean (its own earlier frames, if any,
-            // are cleared); a paused one goes on where it stopped.
-            restart_frames: meta.frames_done == 0,
-        };
-        {
-            let mut state = self.state.borrow_mut();
-            state.current = Some(Running {
-                job_id: id,
-                cancel: Arc::clone(&cancel),
-                stop: None,
-                activity_id,
-                frames_total: meta.frames_total,
-                pausing,
-            });
-            state.last_note = None;
-        }
-        *self.live.borrow_mut() = None;
-
-        self.spawn_render_thread(id, job, ctx, cancel);
-        self.refresh();
-        true
-    }
-
-    /// Reads job `id` and its frozen scene for a start. A job that cannot be read, decoded or
-    /// completed is failed (with a toast) and `None` comes back; a deleted one is just `None`.
-    fn read_job_for_start(&self, id: i64) -> Option<(RenderJobMeta, RenderJobFile)> {
-        let read = self.db().get_render_job(id);
-        let row = match read {
-            Ok(Some(row)) => row,
-            // Deleted since the list was read.
-            Ok(None) => return None,
-            Err(error) => {
-                self.fail_before_start(id, "", &format!("The job could not be read: {error}"));
-                return None;
-            }
-        };
-        let label = row.meta.label.clone();
-        let job = match codec::from_text(&row.snapshot) {
-            Ok(job) => job,
-            Err(error) => {
-                self.fail_before_start(id, &label, &error.to_string());
-                return None;
-            }
-        };
-        // Format 5 job files hold their color zones. Older rows keep them in a side table, which
-        // is moved into the job here. Unreadable zones fail the job rather than render the stone
-        // in its base color.
-        let job = {
-            let mut job = job;
-            let attached =
-                crate::gui::rough_colour::store::complete_job_zoning(&self.db(), id, &mut job);
-            if let Err(error) = attached {
-                self.fail_before_start(id, &label, &format!("{error:#}"));
-                return None;
-            }
-            job
-        };
-        Some((row.meta, job))
-    }
-
-    /// Runs the job on its own thread; a thread that cannot be spawned finishes the job as
-    /// failed.
-    fn spawn_render_thread(
-        &self,
-        id: i64,
-        job: RenderJobFile,
-        ctx: ExecContext,
-        cancel: Arc<AtomicBool>,
-    ) {
-        let ui_weak = self.ui.clone();
-        let spawned = std::thread::Builder::new()
-            .name("render-job".to_string())
-            .spawn(move || {
-                let mut sink = UiSink {
-                    ui: ui_weak.clone(),
-                    job_id: id,
-                    last_progress: None,
-                };
-                let outcome = execute_job_catching(&job, &ctx, &cancel, &mut sink);
-                // Always delivered: `execute_job_catching` turns a panic into an outcome.
-                let _ = ui_weak.upgrade_in_event_loop(move |_| {
-                    with_controller(|controller| controller.on_finished(id, &outcome));
-                });
-            });
-        if let Err(error) = spawned {
-            self.on_finished(
-                id,
-                &JobOutcome::Failed {
-                    kind: FailureKind::Render,
-                    message: format!("The render could not be started: {error}"),
-                    frames_done: 0,
-                },
-            );
-        }
-    }
-
-    /// A progress tick of job `job_id` (already throttled by the sink).
-    fn on_progress(&self, job_id: i64, progress: JobProgress) {
-        let activity_id = {
-            let state = self.state.borrow();
-            match &state.current {
-                Some(run) if run.job_id == job_id => run.activity_id,
-                _ => return,
-            }
-        };
-        let fraction = progress.fraction;
-        let note = progress.note.clone();
-        *self.live.borrow_mut() = Some(LiveProgress { job_id, progress });
-        self.apply_view();
-        let Some(ui) = self.ui.upgrade() else {
-            return;
-        };
-        ui.global::<ActivityModel>()
-            .invoke_progress_external(activity_id, fraction);
-        if let Some(note) = note {
-            let new_note = {
-                let mut state = self.state.borrow_mut();
-                let new_note = state.last_note.as_deref() != Some(note.as_str());
-                state.last_note = Some(note.clone());
-                new_note
-            };
-            if new_note {
-                show_toast(&ui, &note, "info");
-            }
-        }
-    }
-
-    /// A video frame of job `job_id` is on disk: keep the count, so a crash resumes there.
-    fn on_frame(&self, job_id: i64, frames_done: u32) {
-        let result = self
-            .db()
-            .set_render_job_progress(job_id, frames_done, unix_now());
-        if let Err(error) = result {
-            tracing::warn!("The progress of render job {job_id} could not be stored: {error}");
-        }
-        if let Some(meta) = self
-            .metas
-            .borrow_mut()
-            .iter_mut()
-            .find(|meta| meta.job_id == job_id)
-        {
-            meta.frames_done = frames_done;
-        }
-    }
-
-    /// A run ended. The single place that releases the live viewport and the status chip.
-    fn on_finished(&self, job_id: i64, outcome: &JobOutcome) {
-        let (running, queue_running) = {
-            let mut state = self.state.borrow_mut();
-            // Stop After This Job ends the queue here, whatever this run's outcome.
-            let stop_after = std::mem::take(&mut state.stop_after_current);
-            state.queue_running &= !stop_after;
-            let ours = state
-                .current
-                .as_ref()
-                .is_some_and(|run| run.job_id == job_id);
-            let running = if ours { state.current.take() } else { None };
-            (running, state.queue_running)
-        };
-        if running.as_ref().is_none_or(|run| run.pausing) {
-            let mut guard = RenderContext::lock(&self.render_ctx);
-            guard.export_active_count = guard.export_active_count.saturating_sub(1);
-        }
-        let label = self
-            .metas
-            .borrow()
-            .iter()
-            .find(|meta| meta.job_id == job_id)
-            .map(|meta| meta.label.clone())
-            .unwrap_or_default();
-        let (stop, frames_total) = running
-            .as_ref()
-            .map_or((None, 1), |run| (run.stop, run.frames_total));
-        if let (Some(run), Some(ui)) = (&running, self.ui.upgrade()) {
-            ui.global::<ActivityModel>()
-                .invoke_finish_external(run.activity_id);
-        }
-
-        let plan = after_finish(outcome, stop, queue_running, frames_total);
-        let now = unix_now();
-        let wrote = {
-            let db = self.db();
-            db.set_render_job_state(
-                job_id,
-                plan.new_state.as_str(),
-                plan.error_text.as_deref(),
-                now,
-            )
-            .and_then(|_| db.set_render_job_progress(job_id, plan.frames_done, now))
-            .and_then(|_| db.set_render_job_result(job_id, plan.result_path.as_deref(), now))
-        };
-        self.checked("The render job could not be updated", wrote);
-        *self.live.borrow_mut() = None;
-        self.state.borrow_mut().queue_running = plan.queue_running;
-
-        self.toast_outcome(&label, outcome);
-
-        if plan.start_next && !self.start_next() {
-            self.state.borrow_mut().queue_running = false;
-            self.toast("All render jobs are done.", "success");
-        }
-        self.refresh();
-    }
-
-    fn toast_outcome(&self, label: &str, outcome: &JobOutcome) {
-        match outcome {
-            JobOutcome::Done { result, note } => {
-                let shown = result.display();
-                match note {
-                    Some(note) => {
-                        self.toast(&format!("Render job finished: {shown}. {note}"), "info");
-                    }
-                    None => self.toast(&format!("Render job finished: {shown}"), "success"),
-                }
-            }
-            JobOutcome::Failed { message, .. } => {
-                self.toast(
-                    &format!("Render job \"{label}\" failed: {message}"),
-                    "error",
-                );
-            }
-            JobOutcome::Stopped { .. } => {}
-        }
-    }
+    // Starting a job and following it to its end (`start_next`, `on_progress`, `on_frame`,
+    // `on_finished`) lives in `start`.
 
     // ---- The window's commands -------------------------------------------------------
 
@@ -653,9 +363,7 @@ impl JobController {
             // A state this version does not know: only Delete is offered.
             if command == JobCommand::Delete {
                 let result = self.db().delete_render_job(id);
-                if self.checked("The render job could not be deleted", result) {
-                    self.forget_job_zoning(id);
-                }
+                self.checked("The render job could not be deleted", result);
             }
             self.refresh();
             return;
@@ -670,22 +378,22 @@ impl JobController {
                     self.db().reset_render_job(id, now)
                 } else {
                     self.db()
-                        .set_render_job_state(id, new_state.as_str(), None, now)
+                        .set_render_job_state(id, vault_state(new_state), None, now)
                 };
                 self.checked("The render job could not be updated", result);
             }
             CommandEffect::StopRunning(reason) => self.stop_running(id, reason),
             CommandEffect::Delete => {
                 let result = self.db().delete_render_job(id);
-                if self.checked("The render job could not be deleted", result) {
-                    self.forget_job_zoning(id);
-                }
+                self.checked("The render job could not be deleted", result);
             }
             CommandEffect::MoveToFront { requeue } => {
                 let ids: Vec<i64> = metas.iter().map(|meta| meta.job_id).collect();
                 let result = self.db().reorder_render_jobs(&moved_to_front(&ids, id));
                 if self.checked("The render jobs could not be reordered", result) && requeue {
-                    let result = self.db().set_render_job_state(id, "queued", None, now);
+                    let result =
+                        self.db()
+                            .set_render_job_state(id, RenderJobState::Queued, None, now);
                     self.checked("The render job could not be updated", result);
                 }
             }
@@ -715,9 +423,9 @@ impl JobController {
         };
         if !signalled {
             let word = if reason == StopReason::Cancel {
-                "cancelled"
+                RenderJobState::Cancelled
             } else {
-                "paused"
+                RenderJobState::Paused
             };
             let result = self.db().set_render_job_state(id, word, None, unix_now());
             self.checked("The render job could not be updated", result);
@@ -818,14 +526,8 @@ impl JobController {
 
     /// Clear Finished: remove the Done and Cancelled jobs.
     pub fn clear_finished(&self) {
-        // The ids are read first: after the delete the jobs (and their ids) are gone.
-        let finished = self.finished_job_ids();
         let result = self.db().delete_finished_render_jobs();
-        if self.checked("The finished jobs could not be removed", result) {
-            for id in finished {
-                self.forget_job_zoning(id);
-            }
-        }
+        self.checked("The finished jobs could not be removed", result);
         self.refresh();
     }
 
@@ -866,9 +568,12 @@ impl JobController {
             })
         };
         if let Some(id) = job_id {
-            let _ =
-                self.db()
-                    .set_render_job_state(id, "paused", Some(APP_CLOSING_NOTE), unix_now());
+            let _ = self.db().set_render_job_state(
+                id,
+                RenderJobState::Paused,
+                Some(APP_CLOSING_NOTE),
+                unix_now(),
+            );
         }
     }
 }

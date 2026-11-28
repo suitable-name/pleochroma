@@ -29,7 +29,7 @@ use pleochroma_mobile_core::{
     app_state::AppState,
     design_state::{
         Installed, SolveResponse, StatusKind, begin_solve, install, install_failure, run_solve,
-        should_auto_solve, should_solve_synchronously, status_line,
+        should_auto_solve, should_solve_synchronously, status_line, take_adoption_notice,
     },
     tasks::BackgroundQueue,
 };
@@ -261,9 +261,9 @@ fn finish(
     response: Option<SolveResponse>,
     took: Duration,
 ) {
-    let installed = {
+    let (installed, adoption) = {
         let mut app = state.borrow_mut();
-        match response {
+        let installed = match response {
             Some(response) => install(&mut app, generation, response, took),
             None => install_failure(
                 &mut app,
@@ -272,7 +272,14 @@ fn finish(
                     .to_owned(),
                 took,
             ),
-        }
+        };
+        // After an Adopt: how far the meets land from the depths the tiers were pinned to.
+        let adoption = if installed == Installed::Applied {
+            take_adoption_notice(&mut app)
+        } else {
+            None
+        };
+        (installed, adoption)
     };
     if !state.borrow().solve.is_solving() {
         TICK.with(Timer::stop);
@@ -283,6 +290,9 @@ fn finish(
         schedule_auto(window, state);
     }
     super::refresh(window, state);
+    if let Some(text) = adoption {
+        toast::show(window, &text);
+    }
 }
 
 /// Repaints the status line every `SOLVING_TICK_INTERVAL` while a job runs.

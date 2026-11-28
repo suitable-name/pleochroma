@@ -45,18 +45,27 @@ const BIAXIAL_RESOLVE_ENTRY_MODE_ABS_FLOOR: f32 = 1e-5;
 
 fn build_biaxial_resolve_entry_mode_cases() -> Vec<BiaxialResolveEntryModeCase> {
     let mut cases = Vec::new();
-    // Representative (incident_dir, normal) pairs spanning a range of incidence
-    // angles, mirroring the geometric setup `theta_c_for_bounce`'s own iteration is
-    // exercised against.
-    let incidences: Vec<(Vec3, Vec3, f32)> = (1..10)
-        .map(|i| {
-            let cos_i = i as f32 / 10.0;
+    // Representative (incident_dir, normal) pairs spanning a range of incidence angles, from
+    // grazing (`cos_i` 0.02) to normal incidence (`cos_i` 1), on the +Y normal and on two other
+    // normals (the facet normals of a stone are never all +Y), mirroring the geometric setup
+    // `theta_c_for_bounce`'s own iteration is exercised against.
+    let normals = [
+        Vec3::Y,
+        Vec3::new(0.6, 0.0, 0.8),
+        Vec3::new(-0.3, 0.5, -0.81).normalize(),
+    ];
+    let cos_values = [
+        0.02f32, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 0.99, 1.0,
+    ];
+    let mut incidences: Vec<(Vec3, Vec3, f32)> = Vec::new();
+    for normal in normals {
+        let tangent = normal.any_orthonormal_vector();
+        for cos_i in cos_values {
             let sin_i = cos_i.mul_add(-cos_i, 1.0).max(0.0).sqrt();
-            let normal = Vec3::Y;
-            let incident_dir = Vec3::new(sin_i, -cos_i, 0.0).normalize();
-            (incident_dir, normal, cos_i)
-        })
-        .collect();
+            let incident_dir = (tangent * sin_i - normal * cos_i).normalize();
+            incidences.push((incident_dir, normal, cos_i));
+        }
+    }
     for (_, n_alpha, n_beta, n_gamma, gamma_axis) in biaxial_test_indicatrices() {
         for &(incident_dir, normal, cos_i) in &incidences {
             for want_slow in [false, true] {

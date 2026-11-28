@@ -29,9 +29,11 @@
 //! [`design::DesignFile`], [`PreformTable`], [`MaterialTable`], and [`TierTable`] each
 //! carry a `#[serde(flatten)]` `unknown: toml::Table` field: keys a newer build wrote
 //! that this build doesn't claim land there and are written back unchanged rather than
-//! dropped. `toml::Table` is an ordered map, never a `HashMap`, so re-serializing a
-//! value this build only reads reproduces its exact key order -- what keeps a
-//! save-without-editing round trip byte-identical (see the determinism test).
+//! dropped. `toml::Table` is an ordered map, never a `HashMap`: its key order is the same
+//! for the same keys in a given build (sorted by key, or in source order when some crate of
+//! the build turns on toml's `preserve_order`), so re-serializing a value this build only
+//! reads gives the same bytes again -- what keeps a save-without-editing round trip
+//! byte-identical (see the determinism test). Nothing here depends on which of the two it is.
 //!
 //! # The self-contained design file
 //!
@@ -55,7 +57,7 @@ mod tests;
 
 pub use custom_material::{
     ColorRecipeDto, CustomGemDataTable, CustomMaterialSnapshot, DispersionModelDto,
-    GEM_TOUGHNESS_WORDS, RayBandsTable, gem_toughness_rank,
+    GEM_TOUGHNESS_WORDS, RayBandsTable, gem_toughness_rank, stored_f64,
 };
 pub use fingerprint::sha256_hex;
 pub use schema::{

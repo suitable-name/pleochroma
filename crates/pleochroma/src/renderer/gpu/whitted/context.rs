@@ -6,10 +6,12 @@ use crate::{
         context::{note_call_done, request_adapter_logged, request_device_logged, start_failed},
     },
 };
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+#[cfg(feature = "beam")]
+use std::sync::Arc;
+
+/// The largest storage binding and buffer the device asks for: 1 GiB holds an 8192 x 8192 HDR
+/// map at 16 bytes a texel.
+const REQUESTED_STORAGE_BYTES: u64 = 1 << 30;
 
 /// Request an adapter and a device limited to the four-storage-buffer kernel.
 ///
@@ -47,10 +49,22 @@ pub(in crate::renderer::gpu) async fn acquire() -> Result<GpuContext, GpuAcquire
             ),
         ));
     }
+    let baseline = wgpu::Limits::downlevel_defaults().using_resolution(available.clone());
+    // The environment map is one storage binding, so the downlevel 128 MiB would decline every
+    // HDR map above 4096 x 2048. Ask for what the adapter offers up to the request cap.
+    let max_buffer_size = available
+        .max_buffer_size
+        .min(REQUESTED_STORAGE_BYTES)
+        .max(baseline.max_buffer_size);
+    let max_storage_buffer_binding_size = available
+        .max_storage_buffer_binding_size
+        .clamp(baseline.max_storage_buffer_binding_size, max_buffer_size);
     let limits = wgpu::Limits {
         max_storage_buffers_per_shader_stage: 4,
         max_buffers_and_acceleration_structures_per_shader_stage: 7,
-        ..wgpu::Limits::downlevel_defaults().using_resolution(available)
+        max_buffer_size,
+        max_storage_buffer_binding_size,
+        ..baseline
     };
     let (device, queue) = request_device_logged(
         &adapter,
@@ -63,27 +77,8 @@ pub(in crate::renderer::gpu) async fn acquire() -> Result<GpuContext, GpuAcquire
         },
     )
     .await?;
-    let validation_error_seen = Arc::new(AtomicBool::new(false));
-    let last_uncaptured_error = Arc::new(Mutex::new(None));
-    let flag = Arc::clone(&validation_error_seen);
-    let text = Arc::clone(&last_uncaptured_error);
-    device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
-        tracing::error!(target: diag::TRACER_TARGET, engine = "Ray-Traced", %error, "uncaptured device error");
-        flag.store(true, Ordering::Relaxed);
-        *text
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error.to_string());
-    }));
-    let flag = Arc::clone(&validation_error_seen);
-    let text = Arc::clone(&last_uncaptured_error);
-    device.set_device_lost_callback(move |reason, message| {
-        tracing::warn!(target: diag::TRACER_TARGET, engine = "Ray-Traced", ?reason, %message, "device lost");
-        flag.store(true, Ordering::Relaxed);
-        *text
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(format!("device lost ({reason:?}): {message}"));
-    });
+    let (validation_error_seen, last_uncaptured_error) =
+        crate::renderer::gpu::context::install_failure_handlers(&device);
     // The turn ends before the teardown fields exist: dropping them takes the turn again.
     #[cfg(not(target_arch = "wasm32"))]
     let (teardown_begin, teardown_end) = {

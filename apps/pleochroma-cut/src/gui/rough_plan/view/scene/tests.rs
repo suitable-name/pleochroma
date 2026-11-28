@@ -318,7 +318,7 @@ fn a_stone_of_a_matched_design_draws_the_resolved_mesh() {
     );
     assert_eq!(
         scene.facet_colors[0], PALETTE[0],
-        "a real design, not the grey box"
+        "a real design, not the gray box"
     );
     assert!(scene.info[0].note.starts_with(NOTE_MATCHED));
 }

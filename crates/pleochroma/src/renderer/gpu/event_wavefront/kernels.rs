@@ -80,6 +80,39 @@ impl EwKernel {
         Self::Finalize,
     ];
 
+    /// The number of flag records after a chunk's rays: one per tag value (`TAG_DONE` to
+    /// `TAG_UNI_INTERNAL_TRANSMIT` in `00_common.wgsl`).
+    pub const FLAG_RECORDS: usize = 18;
+
+    /// The event tag whose rays this kernel takes (the guard of its entry point), or `None` for
+    /// [`Self::Generate`], which takes every ray.
+    ///
+    /// The host dispatches a kernel over the count its flag record holds: the record
+    /// `chunk_rays + tag` of the ray buffer.
+    #[must_use]
+    pub const fn tag(self) -> Option<u32> {
+        match self {
+            Self::Generate => None,
+            Self::Extend => Some(1),
+            Self::Scatter => Some(2),
+            Self::Surface => Some(3),
+            Self::ArmFrosted => Some(4),
+            Self::ArmTir => Some(5),
+            Self::ArmUniEntry => Some(6),
+            Self::ArmUniInternal => Some(7),
+            Self::ArmGeneric => Some(8),
+            Self::SplitResolve => Some(9),
+            Self::Tail => Some(10),
+            Self::Finalize => Some(11),
+            Self::NeeHg => Some(12),
+            Self::ScatterOriented => Some(13),
+            Self::ZonedAbsorb => Some(14),
+            Self::ArmUniEntryTransmit => Some(15),
+            Self::ArmUniEntryFinish => Some(16),
+            Self::ArmUniInternalTransmit => Some(17),
+        }
+    }
+
     /// WGSL entry point function name.
     #[must_use]
     pub const fn entry_point(self) -> &'static str {
@@ -486,6 +519,131 @@ mod tests {
                     true
                 )
             );
+        }
+    }
+
+    /// The tag constants of the shaders (`00_common.wgsl`, `07b_bounce_phases_types.wgsl`).
+    const TAG_SOURCES: [&str; 2] = [
+        include_str!("../../shaders/event_wavefront/00_common.wgsl"),
+        include_str!("../../shaders/transport_bounce/07b_bounce_phases_types.wgsl"),
+    ];
+
+    /// The WGSL file of the entry point of `kernel`.
+    fn entry_source(kernel: EwKernel) -> &'static str {
+        match kernel {
+            EwKernel::Generate => include_str!("../../shaders/event_wavefront/ew_generate.wgsl"),
+            EwKernel::Extend => include_str!("../../shaders/event_wavefront/ew_extend.wgsl"),
+            EwKernel::Scatter => include_str!("../../shaders/event_wavefront/ew_scatter.wgsl"),
+            EwKernel::ScatterOriented => {
+                include_str!("../../shaders/event_wavefront/ew_scatter_oriented.wgsl")
+            }
+            EwKernel::NeeHg => include_str!("../../shaders/event_wavefront/ew_nee_hg.wgsl"),
+            EwKernel::Surface => include_str!("../../shaders/event_wavefront/ew_surface.wgsl"),
+            EwKernel::ZonedAbsorb => {
+                include_str!("../../shaders/event_wavefront/ew_zoned_absorb.wgsl")
+            }
+            EwKernel::ArmFrosted => {
+                include_str!("../../shaders/event_wavefront/ew_arm_frosted.wgsl")
+            }
+            EwKernel::ArmTir => include_str!("../../shaders/event_wavefront/ew_arm_tir.wgsl"),
+            EwKernel::ArmUniEntry => {
+                include_str!("../../shaders/event_wavefront/ew_arm_uni_entry.wgsl")
+            }
+            EwKernel::ArmUniEntryTransmit => {
+                include_str!("../../shaders/event_wavefront/ew_arm_uni_entry_transmit.wgsl")
+            }
+            EwKernel::ArmUniEntryFinish => {
+                include_str!("../../shaders/event_wavefront/ew_arm_uni_entry_finish.wgsl")
+            }
+            EwKernel::ArmUniInternal => {
+                include_str!("../../shaders/event_wavefront/ew_arm_uni_internal.wgsl")
+            }
+            EwKernel::ArmUniInternalTransmit => {
+                include_str!("../../shaders/event_wavefront/ew_arm_uni_internal_transmit.wgsl")
+            }
+            EwKernel::ArmGeneric => {
+                include_str!("../../shaders/event_wavefront/ew_arm_generic.wgsl")
+            }
+            EwKernel::SplitResolve => {
+                include_str!("../../shaders/event_wavefront/ew_split_resolve.wgsl")
+            }
+            EwKernel::Tail => include_str!("../../shaders/event_wavefront/ew_tail.wgsl"),
+            EwKernel::Finalize => include_str!("../../shaders/event_wavefront/ew_finalize.wgsl"),
+        }
+    }
+
+    /// The value of `const NAME: u32 = Nu;` in the tag sources.
+    fn tag_constant(name: &str) -> u32 {
+        let prefix = format!("const {name}: u32 = ");
+        let tail = TAG_SOURCES
+            .iter()
+            .find_map(|source| source.find(&prefix).map(|at| &source[at + prefix.len()..]))
+            .unwrap_or_else(|| panic!("no constant {name} in the tag sources"));
+        let digits = tail.split('u').next().expect("split yields one piece");
+        digits
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| panic!("constant {name} is not a plain `Nu` literal"))
+    }
+
+    /// The value of a tag expression: terms joined by `+`, each a literal `Nu` or a constant.
+    fn tag_expression(expression: &str) -> u32 {
+        expression
+            .split('+')
+            .map(|term| {
+                let term = term.trim();
+                let literal = term.strip_suffix('u').unwrap_or(term);
+                if !literal.is_empty() && literal.chars().all(|c| c.is_ascii_digit()) {
+                    literal.parse::<u32>().expect("a literal that fits u32")
+                } else {
+                    tag_constant(term)
+                }
+            })
+            .sum()
+    }
+
+    /// The expression of the tag guard of `kernel`'s entry point.
+    fn guard_expression(kernel: EwKernel) -> String {
+        let source = entry_source(kernel);
+        if kernel == EwKernel::Finalize {
+            // The finalize kernel also takes every unfinished ray in the survivor pass, so its
+            // guard is a `should_finalize` condition on the tag.
+            assert!(source.contains("(tag == TAG_FINALIZE)"), "{kernel:?}");
+            return "TAG_FINALIZE".to_string();
+        }
+        let guard = "if (core.ray_meta.z != ";
+        let at = source
+            .find(guard)
+            .unwrap_or_else(|| panic!("{kernel:?}: no tag guard in its shader"));
+        let rest = &source[at + guard.len()..];
+        let end = rest
+            .find(") {")
+            .unwrap_or_else(|| panic!("{kernel:?}: the tag guard does not end in `) {{`"));
+        rest[..end].to_string()
+    }
+
+    #[test]
+    fn each_kernel_takes_the_tag_the_host_dispatches_it_by() {
+        let flag_records = u32::try_from(EwKernel::FLAG_RECORDS).expect("a small count");
+        assert_eq!(EwKernel::Generate.tag(), None);
+        let mut seen = Vec::new();
+        for kernel in EwKernel::ALL
+            .into_iter()
+            .filter(|k| *k != EwKernel::Generate)
+        {
+            let tag = kernel.tag().expect("every kernel but generate has a tag");
+            let expression = guard_expression(kernel);
+            assert_eq!(
+                tag_expression(&expression),
+                tag,
+                "{kernel:?} guards `{expression}`"
+            );
+            assert!(
+                tag < flag_records,
+                "{kernel:?}: tag {tag} has no flag record"
+            );
+            assert!(!seen.contains(&tag), "{kernel:?}: tag {tag} is taken twice");
+            seen.push(tag);
         }
     }
 

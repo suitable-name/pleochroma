@@ -206,6 +206,8 @@ pub struct SupportWorkspace {
     /// The stone's planes in the rough frame, rebuilt per mesh check.
     world: Vec<(DVec3, f64)>,
     blockers: Vec<u32>,
+    /// How far the stone passes each of `blockers`' planes, in the same order.
+    violations: Vec<f64>,
 }
 
 impl SupportWorkspace {
@@ -218,6 +220,7 @@ impl SupportWorkspace {
             lp_scratch: LpScratch::new(),
             world: Vec::new(),
             blockers: Vec::new(),
+            violations: Vec::new(),
         }
     }
 
@@ -258,7 +261,7 @@ impl SupportWorkspace {
     /// The stone is its outline at scale `k`, rotated by `axes`, centred at `t`. It is
     /// valid when no triangle of the mesh meets it (kept `inset_mm` clear) and its centre
     /// lies in the material. Otherwise the plane of the blocking triangle the pose passes
-    /// least far (see `RoughMesh::blocker_rows`, which adds the planes of the same wall
+    /// least far (see `RoughMesh::blocker_rows_scored`, which adds the planes of the same wall
     /// along with it), its outward side kept `inset_mm` clear, is added as a row and the LP
     /// solved again, at most [`MESH_ROUNDS`] times. Rows only shrink the feasible set, so every
     /// pose returned is
@@ -275,6 +278,7 @@ impl SupportWorkspace {
         let (mesh, inset) = (guard.mesh.mesh, guard.mesh.inset_mm);
         let frame = axes.map(DVec3::from);
         let mut known: Vec<(DVec3, f64)> = Vec::new();
+        let mut added: Vec<(DVec3, f64)> = Vec::new();
         let mut solution = first;
         for round in 0..=MESH_ROUNDS {
             let (k, t) = solution;
@@ -292,7 +296,8 @@ impl SupportWorkspace {
                 let row = support_row(axes, vertices, n, d - inset);
                 k.mul_add(row.support, n.dot(centre)) - row.offset
             };
-            mesh.drop_cleared(&mut self.blockers, violation);
+            // Each blocker's violation is measured once and read by the choice of rows below.
+            mesh.drop_cleared_scored(&mut self.blockers, &mut self.violations, violation);
             if self.blockers.is_empty() {
                 let inside = guard.inside;
                 let probe =
@@ -302,16 +307,17 @@ impl SupportWorkspace {
             if round == MESH_ROUNDS {
                 return None;
             }
-            let added = mesh.blocker_rows(
+            mesh.blocker_rows_scored(
                 &self.blockers,
+                &self.violations,
                 &known,
                 |n, d| n.dot(centre) <= d - inset,
-                violation,
+                &mut added,
             );
             if added.is_empty() {
                 return None;
             }
-            for (n, d) in added {
+            for &(n, d) in &added {
                 known.push((n, d));
                 self.scale_rows
                     .push(support_row(axes, vertices, n, d - inset));

@@ -28,9 +28,9 @@ use super::{
     traits::{GemstoneRlEnv, Step},
 };
 use pleochroma::optics::raytracer::LightingPreset;
-use pleochroma_cut_core::ShapeTarget;
 use pleochroma_cut_core::{
-    Design, ObjectiveComponents, ObjectiveWeights, ResolvedMaterial, optimize::ObjectiveFidelity,
+    Design, ObjectiveComponents, ObjectiveWeights, ResolvedMaterial, ShapeTarget,
+    optimize::ObjectiveFidelity,
 };
 use std::collections::{BTreeMap, BTreeSet};
 

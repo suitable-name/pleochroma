@@ -8,9 +8,11 @@ use pleochroma_cut::{CompareWindow, HelpWindow, MainWindow, RoughPlannerWindow};
 pub enum Setup {
     /// The freshly started app: no design, an empty library.
     Startup,
-    /// The four fixture designs in the library, the first one selected.
+    /// The four fixture designs in the library, the first one selected (the click has opened it
+    /// for editing: see `setups::wait_click_open`).
     Library,
-    /// `Library`, plus the first design loaded into the editor.
+    /// `Library`, plus the first design in the editor (opened by the click; Load Selected when the
+    /// click held back).
     Editor,
     /// `Library`, plus the Rough Planner window open.
     Planner,

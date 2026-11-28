@@ -38,7 +38,7 @@ use std::{
     cell::RefCell,
     rc::{Rc, Weak as RcWeak},
     sync::mpsc::{self, Receiver, Sender},
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
 
@@ -332,9 +332,8 @@ impl Ctx {
             expires_at,
             ..
         } = issued;
-        let remaining = expires_at
-            .duration_since(SystemTime::now())
-            .unwrap_or(Duration::ZERO);
+        let remaining =
+            Duration::from_secs(expires_at.saturating_sub(crate::control::status::unix_now()));
         let mode = self.state.borrow().mode;
         let st = win.global::<PairState>();
 
@@ -499,8 +498,7 @@ impl Ctx {
             let s = self.state.borrow();
             s.events
                 .as_ref()
-                .map(|rx| rx.try_iter().collect())
-                .unwrap_or_default()
+                .map_or_default(|rx| rx.try_iter().collect())
         };
         for event in events {
             match event {
@@ -746,7 +744,7 @@ mod tests {
     #[test]
     fn the_addresses_of_a_link_lose_their_ports() {
         assert_eq!(link_ips(LINK), vec!["192.168.178.20", "10.0.0.5"]);
-        assert!(link_ips("pleochroma://pair?v=1").is_empty());
+        assert_eq!(link_ips("pleochroma://pair?v=1"), [] as [String; 0]);
     }
 
     #[test]

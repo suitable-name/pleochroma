@@ -16,7 +16,8 @@ use crate::settings::WorkerSettings;
 use pleochroma_net::{
     client::{Accumulator, ApplyOutcome},
     messages::{
-        FinalImageRequest, FinalOutput, RenderCapability, RenderRequest, StreamEvent, Welcome,
+        Backend, FinalImageRequest, FinalOutput, PayloadEncoding, RenderCapability, RenderRequest,
+        StreamEvent, Welcome,
     },
 };
 use std::{
@@ -67,11 +68,14 @@ impl OneShotRequest {
         }
     }
 
-    /// Writes the request on `stream` against the server's advertised `capability`.
+    /// Writes the request on `stream` against the server's advertised `capability`;
+    /// `peer_zoning` is the `WELCOME`'s zoning flag, so a zoned scene's zones go first
+    /// only to a peer that decodes them.
     fn send(
         &self,
         stream: &mut RemoteStream,
         capability: &RenderCapability,
+        peer_zoning: bool,
     ) -> Result<(), RemoteError> {
         match self {
             Self::Render(request) => {
@@ -90,7 +94,11 @@ impl OneShotRequest {
                         .export_stream_config(capability.min_cadence_ms),
                     intent: request.intent,
                 };
-                pleochroma_net::client::send_render_request(stream, &render_request)?;
+                pleochroma_net::client::send_render_request_for_peer(
+                    stream,
+                    &render_request,
+                    peer_zoning,
+                )?;
             }
             Self::FinalImage(request) => {
                 let final_request = FinalImageRequest {
@@ -104,7 +112,11 @@ impl OneShotRequest {
                     output: FinalOutput::PngRgba8,
                     viewer_samples: request.viewer_samples,
                 };
-                pleochroma_net::client::send_final_image_request(stream, &final_request)?;
+                pleochroma_net::client::send_final_image_request_for_peer(
+                    stream,
+                    &final_request,
+                    peer_zoning,
+                )?;
             }
         }
         Ok(())
@@ -257,6 +269,7 @@ fn send_viewer_contribution(
     stream: &mut RemoteStream,
     request: &OneShotRequest,
     sum: &[glam::Vec3],
+    negotiated: PayloadEncoding,
     last_event: &mut Instant,
 ) -> Result<(), RemoteError> {
     let OneShotRequest::FinalImage(final_request) = request else {
@@ -267,7 +280,7 @@ fn send_viewer_contribution(
     // the upload is encoded for the link speed measured last time and its
     // own blocking write (straight on the TLS socket, no buffering in
     // between) is timed for the next connection.
-    let link = super::payload_setting::open_link(&request.worker().address);
+    let link = super::payload_setting::open_link(&request.worker().address, negotiated);
     pleochroma_net::client::send_contribution_with_link(
         stream,
         request.request_id(),
@@ -315,8 +328,15 @@ fn run_on(
         let (first_sample, samples) = request.range();
         let mut acc = accumulator.lock().unwrap_or_else(PoisonError::into_inner);
         // Declares the requested range too: a FRAME outside it is a protocol
-        // bug and is never summed -- see `Accumulator::begin_request_for_range`.
-        acc.begin_request_for_range(request_id, first_sample, samples);
+        // bug and is never summed -- see `Accumulator::begin_request_for_range`. A plain
+        // worker's frames are contiguous sub-ranges, so a repeated or reordered one is
+        // refused too; a coordinator merges several workers' frames and keeps the plain
+        // range check.
+        if matches!(capability.backend, Backend::Coordinator { .. }) {
+            acc.begin_request_for_range(request_id, first_sample, samples);
+        } else {
+            acc.begin_request_contiguous(request_id, first_sample, samples);
+        }
     }
     // HDR guard: never send an HDR scene to a remote whose WELCOME says it cannot render
     // one -- it would be refused at best, studio-lit at worst.
@@ -332,7 +352,7 @@ fn run_on(
     {
         return Err(RemoteError::ZoningUnsupported);
     }
-    request.send(&mut stream, capability)?;
+    request.send(&mut stream, capability, welcome.zoning)?;
 
     // Reset right after the request is actually on the wire -- see `LIVENESS_TIMEOUT`'s
     // own doc comment for why the countdown starts from the most recent sign of life,
@@ -358,7 +378,13 @@ fn run_on(
             // `FinalImageRequest` gets one; for a `RenderRequest` this is a no-op.
             Ok(RemoteCommand::Contribute(sum)) => {
                 attempt.command_taken = true;
-                send_viewer_contribution(&mut stream, request, &sum, &mut last_event)?;
+                send_viewer_contribution(
+                    &mut stream,
+                    request,
+                    &sum,
+                    welcome.payload_encoding,
+                    &mut last_event,
+                )?;
             }
             Err(TryRecvError::Empty | TryRecvError::Disconnected) => {
                 // `Disconnected` means the handle was dropped -- nobody can ever

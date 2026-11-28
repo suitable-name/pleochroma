@@ -48,8 +48,9 @@ impl fmt::Display for GpuAcquireError {
         match self {
             Self::NoAdapter(msg) => write!(
                 f,
-                "no wgpu adapter is available on this system (backends tried: Vulkan, DX12, \
-                 Metal; set WGPU_BACKEND=gl to try OpenGL at your own risk): {msg}"
+                "no wgpu adapter is available on this system (the backends tried depend on the \
+                 platform and on WGPU_BACKEND; desktop builds try Vulkan, DX12 and Metal, and \
+                 WGPU_BACKEND=gl tries OpenGL at your own risk): {msg}"
             ),
             Self::RequestDevice(msg) => write!(f, "failed to acquire a wgpu device: {msg}"),
         }
@@ -71,17 +72,17 @@ pub const WAVEFRONT_STORAGE_BUFFERS: u32 = 27;
 /// Total uniform + storage buffer bindings `wavefront_bounce`'s auto-derived pipeline
 /// layout reaches in one stage (`wavefront_transport.wgsl`).
 ///
-/// Every scene binding (0-15, `camera` through `wf_params`; see
-/// [`super::frame::wavefront_bounce_bind_group`] for why `camera` is included), the 14 per-ray
+/// The scene bindings 1-15 (`params` through `wf_params`; `camera`, binding 0, is read by ray
+/// generation only, see `wavefront_bounce_bind_group` in `frame/bind_groups.rs`), the 14 per-ray
 /// `SoA` arrays (16-29), `ray_pending_light_mis_dir` (34, the light-MIS interior-direction
 /// hand-off) and `ray_nee_xyz` (35, the running Henyey-Greenstein scattering-point NEE total):
-/// 32 in all. This is not [`WAVEFRONT_STORAGE_BUFFERS`]: `wgpu` counts uniform and storage
+/// 31 in all. This is not [`WAVEFRONT_STORAGE_BUFFERS`]: `wgpu` counts uniform and storage
 /// bindings alike against `max_buffers_and_acceleration_structures_per_shader_stage`, and under
 /// the WebGPU baseline the implicit layout derivation fails with "Too many bindings" instead of
-/// declining. [`Self::acquire_async`] requests this many (clamped), and
+/// declining. [`GpuContext::acquire_async`] requests this many (clamped), and
 /// [`super::frame::GpuFrameRenderer::set_pipeline_kind`] checks the device granted them before
 /// switching to [`super::frame::GpuPipelineKind::Wavefront`].
-pub const WAVEFRONT_BOUNCE_TOTAL_BUFFERS: u32 = 32;
+pub const WAVEFRONT_BOUNCE_TOTAL_BUFFERS: u32 = 31;
 
 /// Upper bound on the per-stage storage-buffer limit requested from an adapter.
 const MAX_REQUESTED_STORAGE_BUFFERS_PER_STAGE: u32 = 32;
@@ -172,12 +173,58 @@ impl GpuContext {
         )
     }
 
+    /// The text of the recorded failure when it is only a validation or out-of-memory error
+    /// (no device loss followed it): the request that caused it is to be declined and the
+    /// device kept. `None` when there is no failure or the failure is a real loss.
+    pub(crate) fn declined_failure(&self) -> Option<String> {
+        if !self.validation_error_seen.load(Ordering::Acquire) {
+            return None;
+        }
+        let detail = self
+            .last_uncaptured_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        declined_text(detail.as_deref()).map(str::to_owned)
+    }
+
+    /// Forgets a failure [`Self::declined_failure`] reported, so the device serves the next
+    /// request. Does nothing when the recorded failure is a loss, or has become one meanwhile.
+    pub(crate) fn clear_declined_failure(&self) {
+        let mut detail = self
+            .last_uncaptured_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if declined_text(detail.as_deref()).is_some() {
+            *detail = None;
+            drop(detail);
+            self.validation_error_seen.store(false, Ordering::Release);
+        }
+    }
+
     /// Keeps the root error when a rejected submission produces a later polling error.
     pub(crate) fn failure_with_symptom(&self, symptom: &str) -> String {
         self.failure().map_or_else(
             || symptom.to_owned(),
             |first| format!("{first}; subsequent operation failed: {symptom}"),
         )
+    }
+
+    /// Panics, naming `check`, when the device has recorded a failure.
+    ///
+    /// [`Self::acquire_async`] replaces wgpu's panic on a rejected dispatch with a sticky flag, so
+    /// a self-test whose pass rule compares two GPU outputs sees zeros on both sides after a
+    /// validation error or an out-of-memory. Each such check ends with this call.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`Self::failure`] is `Some`.
+    #[cfg(any(test, feature = "gpu-self-test"))]
+    pub(crate) fn assert_no_failure(&self, check: &str) {
+        if let Some(failure) = self.failure() {
+            panic!(
+                "{check}: the GPU recorded a failure, so its output is not a measurement: {failure}"
+            );
+        }
     }
 
     /// Synchronously acquires a `wgpu` adapter/device/queue via [`pollster::block_on`].
@@ -315,8 +362,9 @@ fn requested_limits(adapter_limits: &wgpu::Limits) -> wgpu::Limits {
 
 /// Registers the device-lost and uncaptured-error handlers of an acquired device.
 ///
-/// Returns the sticky failure flag and the first failure text they fill.
-fn install_failure_handlers(
+/// Returns the sticky failure flag and the first failure text they fill. Every acquisition path
+/// installs these, so [`GpuContext::failure`] means the same for all of them.
+pub(in crate::renderer::gpu) fn install_failure_handlers(
     device: &wgpu::Device,
 ) -> (Arc<AtomicBool>, Arc<Mutex<Option<String>>>) {
     let validation_error_seen = Arc::new(AtomicBool::new(false));
@@ -337,7 +385,16 @@ fn install_failure_handlers(
     let error_detail = Arc::clone(&last_uncaptured_error);
     device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
         tracing::error!(%error, "wgpu uncaptured device error");
-        record_failure(&error_flag, &error_detail, error.to_string(), false);
+        // A validation or out-of-memory error rejects one request; the device stays usable.
+        let message = if matches!(
+            error,
+            wgpu::Error::Validation { .. } | wgpu::Error::OutOfMemory { .. }
+        ) {
+            format!("{DECLINED_PREFIX}{error}")
+        } else {
+            error.to_string()
+        };
+        record_failure(&error_flag, &error_detail, message, false);
     }));
     (validation_error_seen, last_uncaptured_error)
 }
@@ -486,6 +543,19 @@ pub(crate) fn lifecycle_busy_for(wait: std::time::Duration) -> bool {
     super::lifecycle::busy_for(wait)
 }
 
+/// Starts the text of a failure that rejects one request without losing the device.
+const DECLINED_PREFIX: &str = "request rejected: ";
+
+/// Starts the text a device-loss callback appends to the failure it follows.
+const LOST_MARKER: &str = "device lost (";
+
+/// The failure text without its prefix when it is a validation or out-of-memory error that no
+/// device loss followed; `None` for a loss or for no failure.
+fn declined_text(detail: Option<&str>) -> Option<&str> {
+    let text = detail?.strip_prefix(DECLINED_PREFIX)?;
+    (!text.contains(LOST_MARKER)).then_some(text)
+}
+
 /// Publish the diagnostic before the flag. Never replace the first error with a
 /// cascading submission rejection; a genuine device-loss callback adds its reason.
 fn record_failure(
@@ -558,6 +628,35 @@ mod tests {
         );
         let odd = adapter_with(u64::MAX, 1 << 30);
         assert_eq!(requested_buffer_sizes(&odd, true), (1 << 30, 1 << 30));
+    }
+
+    #[test]
+    fn a_validation_failure_is_declined_until_a_device_loss_follows_it() {
+        use super::{DECLINED_PREFIX, declined_text};
+        let flag = AtomicBool::new(false);
+        let detail = Mutex::new(None);
+        assert_eq!(declined_text(None), None);
+        record_failure(
+            &flag,
+            &detail,
+            format!("{DECLINED_PREFIX}invalid bind group"),
+            false,
+        );
+        assert_eq!(
+            declined_text(detail.lock().expect("not poisoned").as_deref()),
+            Some("invalid bind group")
+        );
+        record_failure(
+            &flag,
+            &detail,
+            "device lost (Unknown): reset".to_string(),
+            true,
+        );
+        assert_eq!(
+            declined_text(detail.lock().expect("not poisoned").as_deref()),
+            None
+        );
+        assert_eq!(declined_text(Some("device lost (Unknown): reset")), None);
     }
 
     #[test]

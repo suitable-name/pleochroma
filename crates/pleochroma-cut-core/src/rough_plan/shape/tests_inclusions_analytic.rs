@@ -3,20 +3,22 @@
 //! mesh-level behaviour is in `mesh/tests.rs`; inclusions of an imported mesh are in
 //! `tests_inclusion.rs`.
 
+use std::{
+    io::Write,
+    time::{Duration, Instant},
+};
+
 use glam::DVec3;
 
 use super::{
-    BoxFace, BoxState, HullError, InclusionFault, InclusionSet, MeshError, PrimitivePose,
-    PrimitiveShape, RoughBase, RoughCut, RoughMesh, RoughModel, ShapeError,
-    hull::{add_inclusion_mesh, import_hull, inclusion_list, remove_inclusion},
+    BoxFace, BoxState, HullError, InclusionFault, InclusionSet, PrimitivePose, PrimitiveShape,
+    RoughBase, RoughCut, RoughMesh, RoughModel, ShapeError,
     inclusions::cached_meshes,
-    mesh_fixture::{CUBE_OBJ, box_hull, parse_obj, stone_enters_box},
+    mesh_fixture::{box_hull, stone_enters_box},
     primitive_mesh,
 };
 use crate::rough_plan::{
-    Axis, CandidateDesign, DesignHull, PlanInput, PlanPath, RoughLayout,
-    orientation::fit_to_crystal_length_of,
-    plan,
+    Axis, CandidateDesign, DesignHull, PlanInput, PlanPath, RoughLayout, plan_with_piece_cap,
     tests::{box_design, settings_with},
 };
 
@@ -24,7 +26,7 @@ use crate::rough_plan::{
 const INCLUSION_BOX: ([f64; 3], [f64; 3]) = ([6.0; 3], [14.0; 3]);
 
 /// The three kinds of rough that keep their inclusions on the model, each in a 20 mm cube.
-fn kinds() -> [(&'static str, RoughBase); 3] {
+pub(super) fn kinds() -> [(&'static str, RoughBase); 3] {
     [
         (
             "block",
@@ -54,7 +56,7 @@ fn kinds() -> [(&'static str, RoughBase); 3] {
 }
 
 /// The box `size_mm` centred at `centre_mm` as a closed shell.
-fn shell(centre_mm: [f64; 3], size_mm: f64) -> RoughMesh {
+pub(super) fn shell(centre_mm: [f64; 3], size_mm: f64) -> RoughMesh {
     primitive_mesh(
         PrimitiveShape::Box {
             size_mm: [size_mm; 3],
@@ -72,11 +74,11 @@ fn with_box_cut(base: RoughBase, cuts: Vec<RoughCut>) -> RoughModel {
 }
 
 /// `base` with an 8 mm cube of inclusion in the middle (no margin).
-fn with_box(base: RoughBase) -> RoughModel {
+pub(super) fn with_box(base: RoughBase) -> RoughModel {
     with_box_cut(base, Vec::new())
 }
 
-fn plain(base: RoughBase) -> RoughModel {
+pub(super) fn plain(base: RoughBase) -> RoughModel {
     RoughModel::new(base, Vec::new())
 }
 
@@ -102,7 +104,75 @@ fn hulls() -> Vec<DesignHull> {
     vec![box_hull(1, 1.0, 1.0, 1.0), box_hull(2, 1.0, 0.6, 1.6)]
 }
 
+/// Writes one progress line to stderr at most every 20 seconds, straight to the handle so the
+/// test harness does not hold it back until the test ends.
+struct Heartbeat {
+    label: &'static str,
+    start: Instant,
+    last: Instant,
+}
+
+impl Heartbeat {
+    /// A heartbeat for the test `label`, counting from now.
+    fn new(label: &'static str) -> Self {
+        let now = Instant::now();
+        Self {
+            label,
+            start: now,
+            last: now,
+        }
+    }
+
+    /// Prints the label, the seconds since the start and `progress` when 20 seconds have passed
+    /// since the last line.
+    fn beat(&mut self, progress: &impl std::fmt::Debug) {
+        if self.last.elapsed() < Duration::from_secs(20) {
+            return;
+        }
+        self.last = Instant::now();
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "{}: {} s, {progress:?}",
+            self.label,
+            self.start.elapsed().as_secs()
+        );
+    }
+}
+
+/// The heartbeat label of `no_stone_enters_the_inclusion_of_any_kind`.
+const HEARTBEAT_NO_STONE: &str = "no_stone_enters_the_inclusion_of_any_kind";
+/// The heartbeat label of
+/// `every_stone_of_a_cylinder_or_pebble_with_an_inclusion_stays_in_the_material`.
+const HEARTBEAT_IN_MATERIAL: &str =
+    "every_stone_of_a_cylinder_or_pebble_with_an_inclusion_stays_in_the_material";
+/// The heartbeat label of `a_plan_around_an_inclusion_is_the_same_twice`.
+const HEARTBEAT_TWICE: &str = "a_plan_around_an_inclusion_is_the_same_twice";
+
+/// The cap on the piece table's entries of the slow plans of this file: seven cells per axis
+/// for a cube (21,952 entries) against sixteen (2.5 million) on the default grid. The properties
+/// these tests check do not depend on the resolution.
+const TEST_PIECE_CAP: usize = 25_000;
+
+/// The cap of the plans that run by default: four cells per axis for a cube (10 x 10 x 10 =
+/// 1,000 entries), about a twenty-second of the slow plans' table, so a plan runs in a few
+/// seconds. A piece is then 5 mm wide at the least, and the cube holds corner and slab pieces
+/// clear of the 8 mm inclusion in its middle, so a plan still places stones around it.
+const SMALL_PIECE_CAP: usize = 1_000;
+
+/// [`run_with`] on the default plans' small table.
 fn run(model: &RoughModel) -> Vec<RoughLayout> {
+    run_with(model, SMALL_PIECE_CAP, None)
+}
+
+/// [`run_with`] on the slow plans' table that prints a heartbeat line under `label` while the
+/// planner works.
+fn run_with_heartbeat(model: &RoughModel, label: &'static str) -> Vec<RoughLayout> {
+    run_with(model, TEST_PIECE_CAP, Some(label))
+}
+
+/// The plan of `model` on a piece table of at most `piece_cap` entries.
+fn run_with(model: &RoughModel, piece_cap: usize, label: Option<&'static str>) -> Vec<RoughLayout> {
+    let mut heartbeat = label.map(Heartbeat::new);
     let settings = settings_with(3, 0.3, 0.2, 1.0);
     let designs = designs();
     let hulls = hulls();
@@ -112,7 +182,13 @@ fn run(model: &RoughModel) -> Vec<RoughLayout> {
         designs: &designs,
         hulls: &hulls,
     };
-    plan(&input, &mut |_| true).expect("not cancelled")
+    plan_with_piece_cap(&input, piece_cap, &mut |progress| {
+        if let Some(heartbeat) = heartbeat.as_mut() {
+            heartbeat.beat(&progress);
+        }
+        true
+    })
+    .expect("not cancelled")
 }
 
 fn stones_in_inclusion(layouts: &[RoughLayout]) -> usize {
@@ -230,17 +306,34 @@ fn an_uncut_block_with_an_inclusion_plans_on_the_shaped_path() {
     }
 }
 
+/// A plan of a model for the property checks below, given the label of its heartbeat.
+type Planner = fn(&RoughModel, &'static str) -> Vec<RoughLayout>;
+
+/// The plan on the small table, which needs no heartbeat.
+fn small_plan(model: &RoughModel, _label: &'static str) -> Vec<RoughLayout> {
+    run(model)
+}
+
+#[test]
+fn no_stone_enters_the_inclusion_of_any_kind_on_a_small_table() {
+    check_no_stone_enters(small_plan);
+}
+
 #[test]
 #[ignore = "slow rough-planner test (over 60 s); run with --ignored"]
 fn no_stone_enters_the_inclusion_of_any_kind() {
+    check_no_stone_enters(run_with_heartbeat);
+}
+
+fn check_no_stone_enters(plan: Planner) {
     for (name, base) in kinds() {
         // The control: the plain rough is filled right through the middle.
         assert!(
-            stones_in_inclusion(&run(&plain(base))) > 0,
+            stones_in_inclusion(&plan(&plain(base), HEARTBEAT_NO_STONE)) > 0,
             "{name}: the plain rough's plan never uses the middle"
         );
         let model = with_box(base);
-        let layouts = run(&model);
+        let layouts = plan(&model, HEARTBEAT_NO_STONE);
         assert!(
             layouts.iter().any(|layout| layout.stone_count() > 0),
             "{name}: the rough holds stones around the inclusion"
@@ -264,14 +357,23 @@ fn no_stone_enters_the_inclusion_of_any_kind() {
 }
 
 #[test]
+fn every_stone_of_a_cylinder_or_pebble_with_an_inclusion_stays_in_the_material_on_a_small_table() {
+    check_stones_stay_in_the_material(small_plan);
+}
+
+#[test]
 #[ignore = "slow rough-planner test (over 60 s); run with --ignored"]
 fn every_stone_of_a_cylinder_or_pebble_with_an_inclusion_stays_in_the_material() {
+    check_stones_stay_in_the_material(run_with_heartbeat);
+}
+
+fn check_stones_stay_in_the_material(plan: Planner) {
     // The outer mesh coincides with the planes of the polytope, so a stone rests on both: the
     // plan must still place stones, and each one must be clear of the mesh.
     for (name, base) in &kinds()[1..] {
         let model = with_box(*base);
         let mesh = model.mesh().expect("mesh");
-        let layouts = run(&model);
+        let layouts = plan(&model, HEARTBEAT_IN_MATERIAL);
         assert!(
             layouts.iter().any(|layout| layout.stone_count() > 0),
             "{name}: no layout holds a stone"
@@ -295,17 +397,27 @@ fn every_stone_of_a_cylinder_or_pebble_with_an_inclusion_stays_in_the_material()
 }
 
 #[test]
+fn a_plan_around_an_inclusion_is_the_same_twice_on_a_small_table() {
+    check_plan_is_the_same_twice(small_plan);
+}
+
+#[test]
 #[ignore = "slow rough-planner test (over 60 s); run with --ignored"]
 fn a_plan_around_an_inclusion_is_the_same_twice() {
+    check_plan_is_the_same_twice(run_with_heartbeat);
+}
+
+fn check_plan_is_the_same_twice(plan: Planner) {
     for (name, base) in kinds() {
         let model = with_box(base);
-        assert_eq!(run(&model), run(&model), "{name}");
+        let first = plan(&model, HEARTBEAT_TWICE);
+        assert_eq!(first, plan(&model, HEARTBEAT_TWICE), "{name}");
         // A model built from the same shells by another route plans the same.
         let rebuilt = plain(base).with_inclusion_set(
             InclusionSet::from_parts(&model.inclusions.to_parts()).expect("reads back"),
         );
         assert_eq!(rebuilt, model, "{name}");
-        assert_eq!(run(&rebuilt), run(&model), "{name}");
+        assert_eq!(plan(&rebuilt, HEARTBEAT_TWICE), first, "{name}");
     }
 }
 
@@ -538,9 +650,13 @@ fn the_registry_of_derived_meshes_stays_small() {
 fn inclusions_scale_with_the_rough() {
     for (name, base) in kinds() {
         let model = with_box(base);
-        let scaled = model.scaled(1.5);
+        let scaled = model.try_scaled(1.5).expect("scales");
         let (p, w) = (
-            plain(base).scaled(1.5).measure().expect("measures"),
+            plain(base)
+                .try_scaled(1.5)
+                .expect("scales")
+                .measure()
+                .expect("measures"),
             scaled.measure().expect("measures"),
         );
         assert!(relative(w.volume_mm3, p.volume_mm3) < 1e-9, "{name}: {w:?}");
@@ -556,13 +672,9 @@ fn inclusions_scale_with_the_rough() {
             "{name}"
         );
         // Scaling by one changes nothing, the set included.
-        assert_eq!(model.scaled(1.0), model, "{name}");
-        // A factor that cannot scale a mesh leaves the set as it was.
-        assert_eq!(
-            model.scaled(f64::NAN).inclusions,
-            model.inclusions,
-            "{name}"
-        );
+        assert_eq!(model.try_scaled(1.0).as_ref(), Some(&model), "{name}");
+        // A factor that cannot scale a mesh scales nothing.
+        assert_eq!(model.try_scaled(f64::NAN), None, "{name}");
     }
 }
 
@@ -636,117 +748,4 @@ fn inclusions_are_added_in_order_and_removed_by_number() {
     );
     // Adding nothing changes nothing.
     assert_eq!(one.with_inclusions_added(&[], 0.5), Ok(one));
-}
-
-#[test]
-fn an_inclusion_that_does_not_fit_is_refused_as_for_a_mesh_rough() {
-    let (_, block) = kinds()[0];
-    let model = plain(block);
-    // Through the surface.
-    assert_eq!(
-        model.with_inclusions_added(&[shell([18.0, 10.0, 10.0], 8.0)], 0.0),
-        Err(HullError::Inclusion(MeshError::InclusionReachesSurface(0)))
-    );
-    // Wholly outside.
-    assert_eq!(
-        model.with_inclusions_added(&[shell([40.0, 10.0, 10.0], 8.0)], 0.0),
-        Err(HullError::Inclusion(MeshError::InclusionOutside(0)))
-    );
-    // 0.1 mm from the surface: fine as it is, too close for 0.3 mm of margin.
-    let near = shell([4.1, 10.0, 10.0], 8.0);
-    assert!(
-        model
-            .with_inclusions_added(std::slice::from_ref(&near), 0.0)
-            .is_ok()
-    );
-    assert_eq!(
-        model.with_inclusions_added(std::slice::from_ref(&near), 0.3),
-        Err(HullError::InclusionTooClose)
-    );
-    // The margin pads it, and the weight is still the whole.
-    let padded = model
-        .with_inclusions_added(&[shell([10.0; 3], 4.0)], 0.3)
-        .expect("fits with its margin");
-    let measure = padded.measure().expect("measures");
-    assert!((measure.volume_mm3 - 8000.0).abs() < 1e-6);
-    assert!((measure.inclusion_mm3 - 4.6_f64.powi(3)).abs() < 1e-5);
-    // One that crosses an inclusion the rough already has.
-    let one = with_box(block);
-    assert_eq!(
-        one.with_inclusions_added(&[shell([12.0, 10.0, 10.0], 8.0)], 0.0),
-        Err(HullError::Inclusion(MeshError::InclusionsOverlap))
-    );
-    // Wrapping an existing inclusion is refused on add, not when the model is built (the
-    // 8 mm cube of `with_box` lies inside this 12 mm one).
-    assert_eq!(
-        one.with_inclusions_added(&[shell([10.0; 3], 12.0)], 0.0),
-        Err(HullError::Inclusion(MeshError::InclusionsOverlap))
-    );
-    // Whatever Add accepts, the model builds.
-    assert!(one.solid().is_ok());
-    // Too many.
-    let many = vec![shell([10.0; 3], 1.0); 65];
-    assert_eq!(
-        model.with_inclusions_added(&many, 0.0),
-        Err(HullError::TooManyInclusions)
-    );
-    // A model whose inclusions no longer fit takes no more, and says why.
-    let mut edited = one;
-    edited.base = RoughBase::Block {
-        x_mm: 4.0,
-        y_mm: 20.0,
-        z_mm: 20.0,
-    };
-    assert!(matches!(
-        edited.with_inclusions_added(&[shell([2.0, 10.0, 10.0], 1.0)], 0.0),
-        Err(HullError::Inclusion(_))
-    ));
-}
-
-#[test]
-fn an_imported_mesh_keeps_its_inclusions_in_its_own_mesh() {
-    let (points, _) = parse_obj(CUBE_OBJ);
-    let base = import_hull(&points).expect("a cube");
-    let model = RoughModel::new(base, Vec::new());
-    let body = shell([10.0; 3], 4.0);
-    let with = model
-        .with_inclusions_added(std::slice::from_ref(&body), 0.0)
-        .expect("fits");
-    // The same base the hull route gives, and the set stays empty.
-    assert_eq!(Ok(with.base), add_inclusion_mesh(&base, &body, 0.0));
-    assert!(with.inclusions.is_empty());
-    assert_eq!(with.inclusion_count(), 1);
-    let RoughBase::Hull { id, .. } = with.base else {
-        panic!("not a hull");
-    };
-    assert_eq!(with.inclusion_infos(), inclusion_list(id));
-    assert!(with.mesh().is_some());
-    assert_eq!(with.with_inclusion_removed(0).map(|m| m.base), Ok(base));
-    assert_eq!(remove_inclusion(&with.base, 0), Ok(base));
-    // A set beside a hull is not a thing: it is an error, not a silent drop.
-    let both = with.with_inclusion_set(InclusionSet::from_meshes(vec![body]).expect("a set"));
-    assert_eq!(
-        both.mesh_checked().map(|_| ()),
-        Err(ShapeError::Inclusion {
-            index: 0,
-            reason: InclusionFault::NotForBase,
-        })
-    );
-    assert!(both.solid().is_err());
-}
-
-#[test]
-fn the_crystal_length_fit_ignores_inclusions() {
-    let base = RoughBase::Block {
-        x_mm: 24.0,
-        y_mm: 12.0,
-        z_mm: 8.0,
-    };
-    let before = plain(base);
-    let after = before
-        .with_inclusions_added(&[shell([12.0, 6.0, 4.0], 2.0)], 0.0)
-        .expect("fits");
-    let fit = fit_to_crystal_length_of(&before, None);
-    assert!(fit.is_some());
-    assert_eq!(fit_to_crystal_length_of(&after, None), fit);
 }

@@ -51,6 +51,29 @@ fn hg_phase_integrates_to_one_over_the_sphere() {
     }
 }
 
+/// The medium reads `g` and `sigma_s` through the clamps: a NaN, an infinite or an out-of-range
+/// value never reaches the sampler, whose direction at `|g| == 1` is `0/0`.
+#[test]
+fn hostile_haze_values_are_clamped_where_the_medium_reads_them() {
+    use super::hg::{clamped_asymmetry, clamped_sigma_s};
+    assert_eq!(clamped_asymmetry(f32::NAN), 0.0);
+    assert_eq!(clamped_asymmetry(1.0), 0.999);
+    assert_eq!(clamped_asymmetry(-3.0), -0.999);
+    assert_eq!(clamped_asymmetry(f32::INFINITY), 0.999);
+    assert_eq!(clamped_asymmetry(0.6), 0.6);
+    assert_eq!(clamped_sigma_s(f32::NAN), 0.0);
+    assert_eq!(clamped_sigma_s(-1.0), 0.0);
+    assert_eq!(clamped_sigma_s(0.4), 0.4);
+    assert!(clamped_sigma_s(f32::INFINITY).is_finite());
+    // The draws that give `0/0` at `|g| == 1` give a unit direction at the clamped value.
+    for (u1, g) in [(0.0f32, 1.0f32), (1.0, -1.0)] {
+        let dir = sample_henyey_greenstein_direction(u1, 0.3, clamped_asymmetry(g), Vec3::Z);
+        assert!((dir.length() - 1.0).abs() < 1e-3, "g={g} u1={u1}: {dir:?}");
+    }
+    let phase = henyey_greenstein_phase(1.0, clamped_asymmetry(1.0));
+    assert!(phase.is_finite() && phase > 0.0);
+}
+
 /// `henyey_greenstein_phase(1.0, g)` (exact forward direction) must strictly
 /// increase with `g` for `g > 0` -- pins the sign convention ("positive g
 /// forward-scatters") against the phase function itself, independent of the sampler.
@@ -863,12 +886,13 @@ fn scattering_statistics_do_not_depend_on_the_stone_size() {
     let run = |path_scale: f32| {
         let alphas = [0.0f32; NUM_CHANNELS];
         let mut scattered = 0u32;
-        let mut free_paths = Vec::new();
+        // The free path of every seed, `None` for a survivor: compared seed by seed.
+        let mut free_paths: Vec<Option<f32>> = Vec::new();
         let mut survivor_weight = 0.0f64;
         for seed in 0..3000u32 {
             let mut stokes = [StokesVector::unpolarized(1.0); NUM_CHANNELS];
             let mut path_pdf = [1.0f32; NUM_CHANNELS];
-            match maybe_scatter_or_extinguish(
+            if let Some((t_free, _)) = maybe_scatter_or_extinguish(
                 &alphas,
                 sigma_s,
                 0.0,
@@ -881,11 +905,11 @@ fn scattering_statistics_do_not_depend_on_the_stone_size() {
                 &mut stokes,
                 &mut path_pdf,
             ) {
-                Some((t_free, _)) => {
-                    scattered += 1;
-                    free_paths.push(t_free);
-                }
-                None => survivor_weight += f64::from(path_pdf[0]),
+                scattered += 1;
+                free_paths.push(Some(t_free));
+            } else {
+                survivor_weight += f64::from(path_pdf[0]);
+                free_paths.push(None);
             }
         }
         (scattered, free_paths, survivor_weight)
@@ -895,22 +919,30 @@ fn scattering_statistics_do_not_depend_on_the_stone_size() {
         base_count > 0 && base_count < 3000,
         "a mixed outcome: {base_count}"
     );
+    // Survivors carry exp(-sigma_s * hit_t) in model units, whatever the scale.
+    let expected = f64::from(-(sigma_s * hit_t)).exp();
+    let base_per_survivor = base_weight / f64::from(3000 - base_count);
+    assert!(
+        (base_per_survivor - expected).abs() < 1e-3,
+        "scale 1: {base_per_survivor} vs {expected}"
+    );
     for path_scale in [10.87_f32 / 7.0, 3.5, 0.4] {
         let (count, paths, weight) = run(path_scale);
         assert!(
             count.abs_diff(base_count) <= 2,
             "scale {path_scale}: {count} scatters vs {base_count}"
         );
+        // A seed whose outcome flips at the boundary is skipped; every other seed has the same
+        // free path.
         for (a, b) in paths.iter().zip(&base_paths) {
-            assert!((a - b).abs() <= 1e-3 * b.abs().max(1.0), "{a} vs {b}");
+            if let (Some(a), Some(b)) = (a, b) {
+                assert!((a - b).abs() <= 1e-3 * b.abs().max(1.0), "{a} vs {b}");
+            }
         }
-        // Survivors carry exp(-sigma_s * hit_t) in model units, whatever the scale.
         let per_survivor = weight / f64::from(3000 - count);
-        let expected = f64::from(-(sigma_s * hit_t)).exp();
         assert!(
             (per_survivor - expected).abs() < 1e-3,
             "scale {path_scale}: {per_survivor} vs {expected}"
         );
-        let _ = base_weight;
     }
 }

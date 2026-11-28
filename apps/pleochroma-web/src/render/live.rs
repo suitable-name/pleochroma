@@ -118,11 +118,6 @@ thread_local! {
     static LIVE: RefCell<Live> = RefCell::new(Live::default());
 }
 
-/// Whether an HDR map lights the live view (the Workers hold it and the scene names it).
-pub fn hdr_lights_viewport() -> bool {
-    hdr::in_use()
-}
-
 /// Records that the pool must get the live scene again (after an export or a Worker
 /// restart replaced it).
 pub(super) fn forget_scene() {

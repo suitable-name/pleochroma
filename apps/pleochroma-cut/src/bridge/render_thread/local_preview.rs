@@ -6,7 +6,7 @@
 //! keep that scene identity and continue its final samples. Remote epochs always
 //! retain their configured dimensions and sample ranges.
 
-use crate::settings::model::{LiveComputeTarget, LocalComputeTarget, LocalPreviewScale};
+use crate::settings::model::{LiveComputeTarget, LocalPreviewScale};
 
 /// Preview radiance is disposable and never belongs to the final sample epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,16 +19,6 @@ pub(super) enum RenderPhase {
 impl RenderPhase {
     pub(super) const fn is_preview(self) -> bool {
         !matches!(self, Self::Final)
-    }
-
-    /// Combined compute can show its first image without waiting for a shader.
-    /// An explicit GPU choice continues to use the GPU for every phase.
-    pub(super) const fn compute(self, configured: LocalComputeTarget) -> LocalComputeTarget {
-        if self.is_preview() && matches!(configured, LocalComputeTarget::CpuGpu) {
-            LocalComputeTarget::Cpu
-        } else {
-            configured
-        }
     }
 }
 
@@ -307,7 +297,7 @@ mod tests {
     }
 
     #[test]
-    fn moving_preview_settles_once_and_respects_explicit_compute_modes() {
+    fn moving_preview_settles_once() {
         let mut state = PreviewState::default();
         assert_eq!(
             state
@@ -317,18 +307,6 @@ mod tests {
         );
         state.published();
         assert_eq!(local_phase(&mut state, 3, true), (RenderPhase::Final, true));
-        assert_eq!(
-            RenderPhase::Bootstrap.compute(LocalComputeTarget::CpuGpu),
-            LocalComputeTarget::Cpu
-        );
-        assert_eq!(
-            RenderPhase::Bootstrap.compute(LocalComputeTarget::Gpu),
-            LocalComputeTarget::Gpu
-        );
-        assert_eq!(
-            RenderPhase::Final.compute(LocalComputeTarget::CpuGpu),
-            LocalComputeTarget::CpuGpu
-        );
         assert_eq!(
             phase_dimensions(1280, 720, LocalPreviewScale::Off, RenderPhase::Bootstrap),
             (320, 180)

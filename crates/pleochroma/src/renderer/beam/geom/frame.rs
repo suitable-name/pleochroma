@@ -32,14 +32,27 @@ impl Frame2 {
     /// The frame of the plane through `origin` with the given normal, which need not be unit.
     ///
     /// The axis choice is deterministic: `u` is built from the coordinate axis least aligned with
-    /// the normal. Returns `None` when the normal is zero or not finite.
+    /// the normal. Returns `None` when the normal is zero or not finite, or the origin is not
+    /// finite. A very short or very long normal, whose squared length is subnormal or overflows,
+    /// is scaled by its largest component before the length is taken (as `PlaneBasis::new` does),
+    /// so it gives the frame of its direction.
     #[must_use]
     pub fn from_normal(origin: DVec3, normal: DVec3) -> Option<Self> {
-        let len = normal.length();
-        if !(len.is_finite() && len > 0.0 && origin.is_finite()) {
+        if !origin.is_finite() {
             return None;
         }
-        let normal = normal / len;
+        let len = normal.length();
+        let normal = if len.is_finite() && len > 0.0 && (len * len).is_normal() {
+            normal / len
+        } else if normal.is_finite() && normal != DVec3::ZERO {
+            // `length()` squares the components: for a very short or very long normal the
+            // square underflows or overflows. Scaling by the largest component first keeps
+            // the length between 1 and sqrt 3.
+            let scaled = normal / normal.abs().max_element();
+            scaled / scaled.length()
+        } else {
+            return None;
+        };
         let a = normal.abs();
         let axis = if a.x <= a.y && a.x <= a.z {
             DVec3::X

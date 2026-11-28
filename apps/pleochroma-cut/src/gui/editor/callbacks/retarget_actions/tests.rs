@@ -324,11 +324,20 @@ fn tier_for_diff(name: &str, angle_deg: f64) -> ConstraintTier {
     }
 }
 
+/// The design that holds exactly `tiers`, for [`diff_tiers`].
+fn design_of(tiers: &[ConstraintTier]) -> Design {
+    Design::new(
+        PreformSpec::block(2.0, 1.0, 2.0),
+        ScheduleMeta::default(),
+        tiers.to_vec(),
+    )
+}
+
 #[test]
 fn diff_row_view_labels_an_unchanged_position_same() {
     let before = vec![tier_for_diff("Table", 0.0)];
     let after = before.clone();
-    let deltas = diff_tiers(&before, None, &after, None);
+    let deltas = diff_tiers(&design_of(&before), None, &design_of(&after), None);
     let row = diff_row_view(&deltas[0]);
     assert_eq!(row.status_label, "Same");
     assert_eq!(row.mast_delta, "-");
@@ -339,7 +348,7 @@ fn diff_row_view_labels_a_moved_angle_changed() {
     let before = vec![tier_for_diff("Star", 15.0)];
     let mut after = before.clone();
     after[0].angle_deg = 16.0;
-    let deltas = diff_tiers(&before, None, &after, None);
+    let deltas = diff_tiers(&design_of(&before), None, &design_of(&after), None);
     let row = diff_row_view(&deltas[0]);
     assert_eq!(row.status_label, "Changed");
     assert_eq!(row.old_angle, "15.00\u{b0}");
@@ -361,7 +370,12 @@ fn diff_row_view_reports_a_signed_mast_delta_when_both_masts_are_known() {
         strategy: SolveStrategy::ScaleReference,
         detail: String::new(),
     }];
-    let deltas = diff_tiers(&before, Some(&before_solved), &after, Some(&after_solved));
+    let deltas = diff_tiers(
+        &design_of(&before),
+        Some(&before_solved),
+        &design_of(&after),
+        Some(&after_solved),
+    );
     let row = diff_row_view(&deltas[0]);
     assert_eq!(row.mast_delta, "+0.0500");
 }
@@ -370,11 +384,11 @@ fn diff_row_view_reports_a_signed_mast_delta_when_both_masts_are_known() {
 fn diff_row_view_labels_added_and_removed_positions() {
     let before = vec![tier_for_diff("Table", 0.0)];
     let after = vec![tier_for_diff("Table", 0.0), tier_for_diff("Star", 15.0)];
-    let deltas = diff_tiers(&before, None, &after, None);
+    let deltas = diff_tiers(&design_of(&before), None, &design_of(&after), None);
     assert_eq!(diff_row_view(&deltas[0]).status_label, "Same");
     assert_eq!(diff_row_view(&deltas[1]).status_label, "Added");
 
-    let deltas_reverse = diff_tiers(&after, None, &before, None);
+    let deltas_reverse = diff_tiers(&design_of(&after), None, &design_of(&before), None);
     assert_eq!(diff_row_view(&deltas_reverse[1]).status_label, "Removed");
 }
 
@@ -383,7 +397,7 @@ fn diff_rows_from_deltas_carries_the_tier_index_and_name_through() {
     let before = vec![tier_for_diff("Table", 0.0), tier_for_diff("Star", 15.0)];
     let mut after = before.clone();
     after[1].angle_deg = 16.0;
-    let deltas = diff_tiers(&before, None, &after, None);
+    let deltas = diff_tiers(&design_of(&before), None, &design_of(&after), None);
     let rows = diff_rows_from_deltas(&deltas);
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[1].tier_index, 1);
@@ -432,6 +446,8 @@ fn report_with(candidates: Vec<SearchCandidate>, evaluations: usize) -> SearchRe
         evaluations,
         free_tiers: 4,
         keep_look: false,
+        look_fallback: false,
+        look_start: false,
         baseline: None,
     }
 }
@@ -559,6 +575,53 @@ fn the_search_summary_counts_the_options_and_the_steps() {
     assert_eq!(
         search_summary_line(&report_with(Vec::new(), 40)),
         "No valid option was found."
+    );
+}
+
+/// A candidate whose look was read: kept, or changed by a pair of rows that swapped.
+fn candidate_with_look(kind: CandidateKind, score: f32, kept: bool) -> SearchCandidate {
+    let mut candidate = candidate_with(kind, score);
+    candidate.validity.look = Some(pleochroma_cut_core::LookReport {
+        kept,
+        largest_share_change: None,
+        order_swaps: if kept {
+            Vec::new()
+        } else {
+            vec![pleochroma_cut_core::OrderSwap {
+                steeper: 0,
+                shallower: 1,
+                inversion_deg: 0.5,
+            }]
+        },
+        shape_limit: None,
+    });
+    candidate
+}
+
+#[test]
+fn an_option_that_changes_the_look_is_marked_and_the_summary_says_how_the_list_is_ordered() {
+    let kept = || candidate_with_look(CandidateKind::Shift, 9.5, true);
+    let changed = || candidate_with_look(CandidateKind::Optimized, 8.0, false);
+    let rows = candidate_row_views(&[kept(), changed()]);
+    assert!(!rows[0].look_changed && rows[1].look_changed);
+    // An option whose look was not read is not marked.
+    assert!(!candidate_row_views(&[candidate_with(CandidateKind::Shift, 9.5)])[0].look_changed);
+
+    assert_eq!(
+        search_summary_line(&report_with(vec![kept(), changed()], 120)),
+        "2 valid options, the ones that keep the design's look first, each group best score first (higher is better). The search used 120 steps."
+    );
+    assert_eq!(
+        search_summary_line(&report_with(vec![changed()], 40)),
+        "1 valid option, with a changed look. The search used 40 steps."
+    );
+    assert_eq!(
+        search_summary_line(&report_with(vec![changed(), changed()], 40)),
+        "2 valid options, best score first (higher is better), each with a changed look. The search used 40 steps."
+    );
+    assert_eq!(
+        search_summary_line(&report_with(vec![kept(), kept()], 40)),
+        "2 valid options, best score first (higher is better). The search used 40 steps."
     );
 }
 

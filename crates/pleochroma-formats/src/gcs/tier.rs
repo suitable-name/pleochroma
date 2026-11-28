@@ -97,7 +97,9 @@ impl GcsFacet {
     /// For a non-flat facet the tooth comes from the normal through
     /// [`side_rule_index_angle`] (it equals the stored `index_angle` on every
     /// corpus facet); a flat facet has no azimuth and uses the stored
-    /// [`Self::index_angle_deg`]. Returns `0.0` for a zero gear.
+    /// [`Self::index_angle_deg`]. Returns `0.0` for a zero gear. The angle is reduced
+    /// into `[0, 360)` first, so a huge stored `index_angle` cannot overflow the
+    /// product with the tooth count.
     #[must_use]
     pub fn index(&self, gear: u32) -> f64 {
         if gear == 0 {
@@ -105,7 +107,7 @@ impl GcsFacet {
         }
         let teeth = f64::from(gear);
         let angle = side_rule_index_angle(self.normal).unwrap_or(self.index_angle_deg);
-        let r = (angle * teeth / 360.0).rem_euclid(teeth);
+        let r = (angle.rem_euclid(360.0) * teeth / 360.0).rem_euclid(teeth);
         if r < TOOTH_EPS || teeth - r < TOOTH_EPS {
             teeth
         } else {

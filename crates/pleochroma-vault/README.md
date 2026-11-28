@@ -6,7 +6,8 @@ faceting-design library.
 Entirely local and offline: the whole dependency list is `anyhow`, `rusqlite`,
 `serde`, `tracing`, and `pleochroma-formats` (for reading and writing `.asc` files). There is
 no network client here and nothing that reaches outside the process. A library is
-built by importing your own `.asc` files, which is the only way rows get into it.
+built by importing your own `.asc` files and by the callers that save into it (the desktop
+app's Save write-back and its mirror sync both write designs through this crate).
 
 ## Quick start
 
@@ -19,7 +20,7 @@ let db = Database::new(Some("facet_diagrams.sqlite"))?;
 let total = db.get_total_count()?;
 let shapes = db.get_unique_shapes()?;
 
-let results = db.search_diagrams("emerald", "", "", &RangeFilter::default())?;
+let results = db.search_diagrams("emerald", None, None, &RangeFilter::default())?;
 for item in results {
     println!("{}: {}", item.id, item.title);
 }
@@ -36,12 +37,16 @@ SQLite via `rusqlite` (the workspace-pinned version with the `bundled` feature, 
 there is no system SQLite dependency, plus the `functions` feature for the `fold()`
 search function below). `Database` (`db::sqlite::Database`) wraps one
 `rusqlite::Connection`, opened with `PRAGMA foreign_keys = ON`, WAL journal mode, a 5s
-`busy_timeout`, and -- only when WAL was actually obtained, since `NORMAL` is crash-safe
-only under WAL -- `synchronous = NORMAL`. Tables:
+`busy_timeout`, every transaction started with `BEGIN IMMEDIATE`, and -- only when WAL was
+actually obtained, since `NORMAL` is crash-safe only under WAL -- `synchronous = NORMAL`.
+`Database::path()` names the file a handle opened (`None` for `:memory:`);
+`Database::with_read_connection_for(path, &shared, read)` runs a read on a second read-only
+connection to that file, and falls back to the shared handle when there is no file or it cannot be
+opened. Tables:
 
 | Table | Purpose |
 |---|---|
-| `diagram_entries` | One row per design: `title`, `url` (**unique** — the dedup key within one source), `design_id`, `source_id`, `ignored`, `created_at`/`updated_at` (a revision stamp: every write strictly advances it, even within one second), `derived_from_entry_id` |
+| `diagram_entries` | One row per design: `title`, `url` (**unique** — the dedup key within one source), `design_id`, `source_id`, `ignored`, `created_at`/`updated_at` (a revision stamp: every write strictly advances it, even within one second), `derived_from_entry_id`, `hand_edits` and `file_fields` (two `FieldSet` bit sets a re-import reads: the fields edited by hand, and the fields the last imported file supplied) |
 | `diagram_details` | One row per entry (1:1, cascade-deleted with it): shape, refractive index, gear, ratios, volume, facet counts, symmetry, designer split, PDF/GEM attachment names, `concave_tiers`/`concave_facets` counts (`0` for a planar design; `facets_count` keeps its two-component `"55+6"` text), etc. Blob column (`diagram_image_data`) declared last — see "Blob columns last" below |
 | `angle_settings` | The cutting-instructions rows for one detail: facet, angle, index, notes, plus nullable `tool`/`tool_line` (the concave tool and its formatted second line; `NULL` for a flat tier) — ordered |
 | `attached_files` | Raw file bytes attached to one detail (an original `.asc`, an image, a PDF) — indexed on `detail_id` |
@@ -58,6 +63,16 @@ only under WAL -- `synchronous = NORMAL`. Tables:
 | `design_lighting` | At most one row per design: `preset_name`, an opaque `settings_json` text the application writes (this crate does not know the lighting model) and `updated_at`. `set_design_lighting`, `design_lighting`, `clear_design_lighting` |
 | `tags` / `diagram_tag_links` | A flat, case-insensitive tag set and its many-to-many join table |
 | `library_mirror_state` | Pull-mirror sync bookkeeping, keyed by `url`, including the `deleted_locally` tombstone — see "Mirror-state semantics" below |
+| `library_writer` | One row (`id = 1`): the lowest writer generation a build must have to write this library — see "Writer generation" below |
+| `diagram_frosting` | The frosted tiers and facets of a library design: one row per frosted tier (`entry_id`, `tier`, `facet_slots`); cascade-deleted with the entry |
+| `diagram_preview_axes` | The crystal axis a design's own file sets, for the cached-render fingerprints; cascade-deleted with the entry |
+| `diagram_surface_finish` / `diagram_edge_abrasion` | The surface finish of a tier (or single facets) and the edge abrasion a design's own file states, for the cached renders and the batch views; cascade-deleted with the entry |
+| `diagram_inclusion_effects` | The inclusion and play-of-color choice a design's own file states; cascade-deleted with the entry |
+| `ri_ranges` | The traced refractive-index range per design, with the `threshold_version`, a hash of the facet planes and the index it was traced at; cascade-deleted with the entry |
+| `render_jobs` | The desktop render queue: a frozen copy of what to render (`snapshot`), its state and progress, and `revision`, the count of edits (last, so a migrated table has the same columns). No foreign key: a job outlives its design |
+| `stone_pose_choice` / `material_zoning` / `render_job_zoning` | The cutter's stone choice of a saved rough plan (pose, free pose, lock, Reason), the resolved color zones of a material, and the zones of a render job. Plain keyed rows without foreign keys, so an older build opens the file unchanged |
+| `material_pattern` / `color_pattern_presets` | The Color Pattern of a custom material and the saved pattern presets (application-owned JSON) |
+| `material_color_variants` | The color variants a cutter saved for a material (application-owned JSON) |
 
 ### Per-design side data
 
@@ -84,45 +99,67 @@ All of it is local to the computer holding the database file.
 `diagram_details`/`diagram_previews`/`diagram_tilt_curves` all declare their BLOB
 column(s) after every other column, both in `create_tables_if_not_exist` and (for a
 database created before this convention existed) via the idempotent
-`migrate_blob_columns_last` rebuild. SQLite reads a row's columns in physical storage
+`migrate_blob_columns_last` rebuild of `diagram_details` and `diagram_tilt_curves`, which runs
+whenever a BLOB column is not behind every other column (a column added later by
+`ALTER TABLE ... ADD COLUMN` lands behind the BLOB, so a migration that adds a column to one of
+these tables runs before that rebuild and the table definition lists it before the BLOB).
+`diagram_previews` reaches its final order through the rebuilds that add `params_fingerprint`
+and the material provenance pair. SQLite reads a row's columns in physical storage
 order, so a query that never touches a BLOB still pays to skip its bytes if it sits
 earlier — measured: a `diagram_details` text search took 40.9 ms with `diagram_image_data` at
 column 5 and 16.5 ms with it last.
 
 ### Search indexes
 
-`idx_angle_settings_detail_id`, `idx_diagram_tag_links_tag_id`, and
-`idx_attached_files_detail_id` back the library search predicate's notes/tag-chip/
-attachment lookups — see `SEARCH_INDEXES_SQL`'s own doc comment for the measurements
-that motivated each. `idx_diagram_details_designer` is dropped by `migrate_drop_unused_designer_index`, since
-nothing in this workspace calls the lookup it served.
+`idx_angle_settings_detail_id`, `idx_angle_settings_detail_notes` (a partial index over the
+rows whose `notes` are not empty, which the notes match's `a.notes <> ''` lets the planner use),
+`idx_diagram_tag_links_tag_id`, and `idx_attached_files_detail_id` back the library search
+predicate's notes/tag-chip/attachment lookups — see `SEARCH_INDEXES_SQL`'s own doc comment for
+why each exists. `create_tables_if_not_exist` and `migrate_search_indexes` run the same
+`CREATE INDEX IF NOT EXISTS` text, so a second open creates nothing. `idx_diagram_details_designer`
+is dropped by `migrate_drop_unused_designer_index`, since nothing in this workspace calls the
+lookup it served.
 
 ## Migrations
 
-There is no separate schema-version table and no external migration framework.
-`Database::new` runs a fixed, ordered sequence of private migration methods on every
-open — `create_tables_if_not_exist`, then (in order) `migrate_numeric_columns`,
-`migrate_source_id_column`, `migrate_proportions_columns`,
-`migrate_designer_and_attachment_columns`, `migrate_drop_unused_designer_index`,
-`migrate_crystal_optics_columns`, `migrate_per_axis_dispersion_column`,
-`migrate_custom_material_specific_gravity`, `migrate_shape_vocabulary`,
-`migrate_ignored_column`, `migrate_diagram_entries_timestamps`,
+There is no separate schema-version table and no external migration framework: the
+`library_writer` row below is the one stored marker, and it says which builds may write the
+file, not which migrations ran. `Database::new` first reads that row, then runs a fixed,
+ordered sequence of private migration methods on every open — `create_tables_if_not_exist`,
+then (in order) `migrate_numeric_columns`, `migrate_source_id_column`,
+`migrate_proportions_columns`, `migrate_designer_and_attachment_columns`,
+`migrate_drop_unused_designer_index`, `migrate_crystal_optics_columns`,
+`migrate_per_axis_dispersion_column`, the six `migrate_custom_material_*` column migrations
+(specific gravity, color recipe, dispersion model, absorption bands, crystal axis, inclusions)
+and `migrate_custom_material_gem_data`, `migrate_custom_material_name_nocase`,
+`migrate_shape_vocabulary`, `migrate_ignored_column`, `migrate_diagram_entries_timestamps`,
 `migrate_diagram_entries_provenance`, `migrate_diagram_previews_table`,
-`migrate_diagram_tilt_curves_table`, `migrate_diagram_solid_extents_table`,
-`migrate_diagram_solid_hull_table`, `migrate_saved_rough_plans_table`,
-`migrate_planner_exclusion_table`, `migrate_design_variants_table`,
-`migrate_design_cut_progress_table`, `migrate_design_lighting_table`,
+`migrate_diagram_tilt_curves_table`, `migrate_preview_material_provenance`,
+`migrate_diagram_solid_extents_table`, `migrate_diagram_solid_hull_table`,
+`migrate_saved_rough_plans_table`, `migrate_planner_exclusion_table`,
+`migrate_diagram_frosting_table`, `migrate_preview_axis_table`,
+`migrate_surface_finish_tables`, `migrate_inclusion_effects_table`,
+`migrate_design_variants_table`, `migrate_design_cut_progress_table`,
+`migrate_design_lighting_table`, `migrate_render_jobs_table` (which also runs
+`add_render_job_revision`, gated on the column), `migrate_ri_ranges_table`,
+`migrate_zoning_tables`, `migrate_pattern_tables`, `migrate_color_variant_tables`,
 `migrate_mirror_state_tombstone_column`, `migrate_prune_tilt_curve_aggregate_columns`,
-`migrate_concave_columns` (the four concave columns above, each gated on its own `column_exists`, one transaction; it must precede the rebuild, which names `diagram_details`' columns),
-`migrate_blob_columns_last`, `migrate_tag_tables`, and finally
-`migrate_search_indexes` (see `db/sqlite/migrations/mod.rs` for the full list and
-why the order matters — e.g. `migrate_search_indexes` must run after
-`migrate_tag_tables` since one of its indexes targets `diagram_tag_links`). Most are
+`migrate_concave_columns` (the four concave columns above, each gated on its own
+`column_exists`, one transaction; it precedes the rebuild so that the rebuild puts the
+columns ahead of the image BLOB in the same pass), `migrate_blob_columns_last`,
+`migrate_tag_tables` and finally `migrate_search_indexes` (see
+`db/sqlite/migrations/mod.rs` and `db/sqlite/mod.rs` for the list in code and why the order
+matters). After them, the `library_writer` row is recorded. Most are
 self-gating: they check `PRAGMA table_info` for a column that would already exist if
 they had already run, and return immediately if so. On a brand-new database,
-`create_tables_if_not_exist` already creates every column (and table) the later
-migrations would add, so each of them is a no-op the very first time; on an older
-database file, each migration actually runs its `ALTER TABLE`/backfill exactly once.
+`create_tables_if_not_exist` creates the base tables and every side table whose SQL
+text is shared with its migration (previews, tilt curves, the solid caches, saved plans,
+planner exclusions, frosting, per-design variants/progress/lighting, render jobs, RI ranges,
+tags and the search indexes) in its final shape, so each of those migrations is a no-op the
+very first time. The other side tables (crystal axis, surface finish, inclusion effects, the
+zoning, pattern and color-variant tables) exist only because their own migration creates
+them, on a fresh database and an old one alike. On an older database file, each migration
+actually runs its `ALTER TABLE`/backfill exactly once.
 Which migrations are transactional:
 
 - One transaction each, so a crash partway through rolls back cleanly: the numeric
@@ -142,7 +179,8 @@ Which migrations are transactional:
   saved plans, planner exclusions, the per-design variants/progress/lighting tables, tags),
   `migrate_search_indexes` and
   `migrate_drop_unused_designer_index` (`CREATE/DROP INDEX IF EXISTS`), and
-  `migrate_shape_vocabulary` (`CREATE TABLE IF NOT EXISTS` + `INSERT OR IGNORE`) — see
+  `migrate_shape_vocabulary` (creates the table when it is missing, then seeds the names
+  it lacks in one transaction, and writes nothing when none is missing) — see
   "Shape vocabulary" below.
 
 `migrate_planner_exclusion_table` creates `diagram_planner_exclusions` for a database that
@@ -159,18 +197,46 @@ cascade-drop a child table (e.g. `diagram_details` is the FK parent of
 `angle_settings`/`attached_files`) follows SQLite's documented 12-step procedure:
 `PRAGMA foreign_keys = OFF` OUTSIDE any transaction, then inside one transaction —
 create a `__reordered` staging table, `INSERT INTO ... SELECT` naming every column
-explicitly, `DROP TABLE`, `ALTER TABLE ... RENAME TO`, and a closing
-`PRAGMA foreign_key_check` before committing — with `foreign_keys` restored
-unconditionally afterward, even on failure.
+explicitly (the columns the staging table and the old table share), `DROP TABLE`,
+`ALTER TABLE ... RENAME TO`, and a closing `PRAGMA foreign_key_check` before committing —
+with `foreign_keys` restored unconditionally afterward, even on failure. SQLite ignores
+`PRAGMA foreign_keys = OFF` inside a transaction without an error, so the rebuild reads the
+pragma back before it drops the parent table, and it compares the number of
+`angle_settings` and `attached_files` rows before and after (the foreign-key check reports
+orphans, not rows that vanished). The check refuses only a violation the rebuild made: an
+orphan row that was in the file before (made by a tool that ran with foreign keys off) does
+not stop the migration. The rebuilds that give `diagram_previews`/`diagram_tilt_curves` a
+column copy only the rows whose design still exists.
 
 **Adding a new migration**: write a new `migrate_*` method following the same
 "check the last new column via `column_exists`, then add the missing columns in one
-transaction" pattern (`Database::add_missing_columns`), and call it at the end of
-`Database::new`'s migration chain (order
-matters if a later migration depends on an earlier one's columns existing).
+transaction" pattern (`Database::add_missing_columns`). A migration that adds a column to
+`diagram_details`, `diagram_previews` or `diagram_tilt_curves` goes in the chain BEFORE
+`migrate_blob_columns_last` (and the new column is listed before the BLOB in the table
+definition in `base_schema.rs` or `migrations/schema.rs`); any other migration goes after the
+migrations whose tables or columns it depends on. A change after which an older build would
+lose data by saving a design again (a new column on `diagram_details` or `angle_settings`)
+also raises `WRITER_GENERATION`, see below.
 `migrate_shape_vocabulary` (below) is the one exception to the `column_exists`
 gate — a data-seeding migration rather than a schema-altering one, so it's
-idempotent by `CREATE TABLE IF NOT EXISTS` + `INSERT OR IGNORE` instead.
+idempotent by comparing the names the table holds with `DEFAULT_SHAPES`.
+
+### Writer generation
+
+`library_writer` holds one row, `min_generation`: the lowest `WRITER_GENERATION` a build must
+have to write the library without losing data. `Database::new` reads it right after it
+configures the connection and before any schema statement; a value above the build's own makes
+it return a `LibraryTooNew { file_generation, own_generation }` error (an `anyhow::Error` that
+`downcast_ref::<LibraryTooNew>()` finds) and leave the file untouched, and its message tells the
+user to update the app. Refusing is chosen over opening read-only: a half-working library is
+worse than a clear message. After the migrations the row is created if it is missing and raised
+if it is lower; a library without the table (written before it existed) and an in-memory
+database pass. The constant is raised, in the same change, whenever an older build would lose
+data by saving a design again — `save_diagram_detail` deletes the detail row and inserts it
+again with the columns the running build names, so a new column on `diagram_details` or
+`angle_settings` is the standing case. A change an older build ignores harmlessly (a new side
+table, a new index) does not raise it. Builds released before the table existed cannot be
+protected.
 
 ### Shape vocabulary
 
@@ -223,12 +289,9 @@ pub fn import_asc(
     design_file: Option<(&str, &[u8])>,
 ) -> Result<ImportedAsc, String>;
 
-pub fn reconstruct_asc_schedule(
-    title: &str,
-    refractive_index: Option<&str>,
-    index_gear: Option<&str>,
-    angle_settings: &[AngleSetting],
-) -> Result<Option<AscSchedule>, String>;
+pub fn reconstruct_asc_schedule_checked(
+    input: &ReconstructInput<'_>,
+) -> Result<Option<ReconstructedSchedule>, String>;
 ```
 
 `import_asc` parses raw `.asc` text via `pleochroma_formats::asc::parse_asc`, derives a title
@@ -251,18 +314,21 @@ unrelated duplicate — the caller is responsible for verifying that id still na
 real row before recording it via `Database::set_derived_from_entry_id`; this crate
 never guesses provenance from a title/filename match.
 
-`reconstruct_asc_schedule` is the inverse: for a design that has an
+`reconstruct_asc_schedule_checked` is the inverse: for a design that has an
 `angle_settings` table but no attached original `.asc` file, it rebuilds an
-`AscSchedule` from those stored rows alone. Mast (depth) distances are left at
-`0.0` — that
+`AscSchedule` from those stored rows alone (`ReconstructInput` carries the row's columns,
+including its symmetry order and mirror flag; `ReconstructedSchedule` carries the schedule).
+Mast (depth) distances are left at `0.0` — that
 information genuinely does not exist anywhere except a real `.asc` file — and the
 result always gets `pleochroma_formats::asc::mark_reconstructed` called on it before being
 returned, so a reconstructed export can never be mistaken for original,
 mast-accurate data. Returns `Ok(None)` if there are no angle-settings rows to
 work with; returns `Err` naming the offending tier if a tier's angle text fails to
 parse, or naming the offending text if a *present* refractive index fails to parse
-(never a silent `0.0` for either) — a *missing* refractive index still defaults to
-`0.0`, since that's a genuinely unknown value on some designs, not unparsable text.
+(never a silent `0.0` for either). It refuses a gear outside 1 to 720 and a refractive index
+that is not finite and above 1. A *missing* refractive index is a genuinely unknown value on
+some designs, not unparsable text: the schedule takes the caller's stand-in index and says so
+(`refractive_index_missing`), so the caller can tell the user.
 The index-wheel text separator set includes `-` alongside `,`/` `/`;`, matching the
 real catalogue's scraped format (`"96-08-16-24-32-40-48-56-64-72-80-88"`).
 
@@ -276,6 +342,7 @@ pub struct RangeFilter {
     pub facets_min: Option<i64>, pub facets_max: Option<i64>,
     pub ri_tolerance: Option<(f64, f64)>,     // (center, tolerance) band, ANDed with the above
     pub include_ignored: bool,                // false: ignored designs are excluded
+    pub has_concave: Option<bool>,            // Some(true): only designs with a concave tier
     pub performance: Vec<PerformanceFilter>,  // tilt-performance predicates, ANDed
 }
 ```
@@ -283,8 +350,14 @@ pub struct RangeFilter {
 `Database::search_diagrams(query, shape_filter, gear_filter, range)` builds one
 dynamic, parameterized SQL query: free-text `LIKE` match against title/designer/
 design-id/notes, optional exact shape/gear equality, and the numeric range bounds
-below — all filtering happens in that one query, capped at `SEARCH_RESULT_CAP` rows,
-nothing is filtered back in application code. A caller that needs every matching
+below — the query is capped at `SEARCH_RESULT_CAP` rows. `shape_filter` and `gear_filter`
+are `Option<&str>`: `None` is "no filter". A front end that holds the text of a choice
+(where the empty text and the literal "All" mean no filter) passes `filter_text(text)`, the
+one function that maps them to `None`. Everything but the tilt-performance
+filters is decided in that one query; a performance filter is narrowed in SQL (the
+precomputed global min/max columns) and then decided per design in Rust from the stored
+curves, which is why a search with performance filters pages through the query until a page
+is full. A caller that needs every matching
 row, not just the first page — e.g. `apps/pleochroma-cut`'s `bridge::library_mirror` —
 uses `Database::search_diagrams_page(.., after_id, limit)` instead: the same
 filters plus a keyset cursor (`id > after_id`, over `diagram_entries.id`'s unique,
@@ -309,11 +382,12 @@ query that only appears in the split column doesn't silently return nothing. Eve
 `LIKE` pattern is also escaped (`\`, `%`, `_`) with `ESCAPE '\'`, so a literal `%`/`_`
 typed by a user is matched as text, not read as a SQL wildcard.
 
-`entry_ids_missing_previews`/`entry_ids_missing_tilt_curves` return every
+`entry_ids_missing_previews`/`entry_ids_missing_tilt_curves_with` return every
 non-ignored entry id with no cached preview render / tilt curve yet, via a
 `LEFT JOIN` that never selects a BLOB column, so a startup batch pass does not load both
 cached images for every entry just to test one timestamp. Each takes a
-fingerprint closure (material in, current `params_fingerprint` out) and also lists a row
+fingerprint closure (material in, current `params_fingerprint` out; the `_with` forms also
+hand the entry id to it) and also lists a row
 whose stored fingerprint differs, so a changed renderer or setting marks old results
 outdated.
 
@@ -354,13 +428,14 @@ pub struct MetadataUpdate {
 db.update_diagram_metadata(entry_id, &update)?;
 ```
 
-`Database::get_diagram_full` returns a `FullDiagramRecord`, which is a strict subset of
-`FacetingDiagramDetail` — it has no `hw_ratio`/`tw_ratio`/`uw_ratio`/`pw_ratio`/`cw_ratio`/
-`symmetry_order`/`mirror_symmetry`/`designer`/`source_citation`/`pdf_file`/`gem_file`/
-`shape_category` fields at all. `save_diagram_detail` fully *replaces* a design's detail
+`Database::get_diagram_full` returns a `FullDiagramRecord`, which carries nearly every
+`FacetingDiagramDetail` field (the proportion ratios, symmetry, designer split, file names and
+shape category included) but not `concave_tiers`/`concave_facets`, and it adds the frosting.
+`save_diagram_detail` fully *replaces* a design's detail
 row (delete, then reinsert, including every `angle_settings`/`attached_files` child
-row), so building a fresh `FacetingDiagramDetail` from a `FullDiagramRecord` and saving it
-back would silently zero every one of those fields on every edit — for a locally
+row), so building a fresh `FacetingDiagramDetail` from a record and saving it
+back would start every field the record does not carry at its default on every edit, and any
+conversion that drops one more field would erase it — for a locally
 imported design that means erasing the very proportions its own import step measured.
 
 `update_diagram_metadata` is the real fix for editing metadata a user might legitimately
@@ -386,6 +461,12 @@ saved `diagram_entries.id`. Calling the two separately risked leaving a new entr
 row with no matching detail row if the process died in between; `save_design` is the atomic replacement for that pattern, and the
 desktop app's three catalogue writers (Save's write-back, the mirror sync and
 the `.asc` import) all use it.
+
+The tilt curves of a design are computed from its angle table, so `save_diagram_detail` deletes
+them in the same transaction when the table it stores differs from the one it replaces (a change
+of the notes alone keeps them). The other caches keyed by the entry (preview images, solid
+extents and hull) are removed by `Database::invalidate_design_caches`, which the caller runs
+after a geometry change.
 
 `save_diagram_entry` is a `url`-keyed upsert: a different design saved under a taken
 `url` lands on the owner's row and renames it, and the detail save then replaces that
@@ -425,11 +506,14 @@ cargo test -p pleochroma-vault
 ```
 
 No `tests/` directory — everything is inline `#[cfg(test)]` coverage, concentrated
-in `db/sqlite/` (schema creation, every migration's correctness *and* idempotency
-across two opens, using hand-seeded "pre-migration" fixture schemas; entry/detail
+in `db/sqlite/` (schema creation; the main migrations' correctness *and* idempotency
+across two opens, using hand-seeded "pre-migration" fixture schemas, a comparison of a
+fresh schema with a migrated one, and the orphan-row, rollback and half-applied cases of the
+rebuilds; the writer generation and the read connections; entry/detail
 save-and-search round trips; custom-material CRUD; `update_diagram_metadata` proven, column by column, to leave every field
 outside `MetadataUpdate` — including every field `FullDiagramRecord` can't even see —
-byte-for-byte unchanged), plus `local/` (`import_asc`/`reconstruct_asc_schedule`), and `model/facets.rs` (parsing a packed `"55+6"`-style
-facet-count string). Every test opens its own temporary SQLite file — none of them
-touch the real `facet_diagrams.sqlite` working database that lives at the
+byte-for-byte unchanged), plus `local/` (`import_asc`/`reconstruct_asc_schedule_checked`), and `model/facets.rs` (parsing a packed `"55+6"`-style
+facet-count string). Most tests open their own temporary SQLite file in the operating
+system's temp folder (a failed assertion leaves it there), and some use `:memory:`; none of
+them touch the real `facet_diagrams.sqlite` working database that lives at the
 workspace root.

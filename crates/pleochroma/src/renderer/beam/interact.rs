@@ -29,8 +29,8 @@ use glam::{DVec2, DVec3, Vec3};
 
 use super::{
     beam::{
-        Beam, BoundaryKind, BranchPrefix, Classifier, GROUP, Leaf, SampleState, SampleStates,
-        SeamStore, SpectralInterval, SpectralNode,
+        Beam, BoundaryKind, BranchPrefix, Classifier, GROUP, Leaf, MAX_PREFIX, SampleState,
+        SampleStates, SeamStore, SpectralInterval, SpectralNode,
     },
     birefringence::{
         beam_near_axis, is_anisotropic, mode_index, mode_of, ray_is_total_reflection, refit_apex,
@@ -42,8 +42,8 @@ use super::{
         polygon::{ConvexPolygon, MAX_VERTICES},
         polyline::orient2,
     },
-    leaf::{GROUP_HERO, SPLIT_FLOOR_PX2, WEIGHT_ABS_TOLERANCE, exit_leaves},
-    primary::{TileRect, image_polygon},
+    leaf::{GROUP_HERO, SPLIT_FLOOR_PX2, WEIGHT_ABS_TOLERANCE, exit_leaves, sample_points},
+    primary::{TileRect, image_polygon, vertex_state_area},
     propagate::retrace_state,
     retrace::{RetraceKit, exact_ray_at, is_total_reflection},
     snap::{SnapRequest, snap_boundary, split_snapped},
@@ -318,27 +318,28 @@ pub struct InternalHit {
 
 // ---- small helpers ----
 
-/// An `f64` as `f32`, the precision of the tracer's states.
+/// An `f64` as `f32`, the precision of the tracer's states, weights, lengths and image-space
+/// camera and environment inputs (all far inside the `f32` range).
 #[expect(
     clippy::cast_possible_truncation,
     reason = "the sample states are f32 by design"
 )]
-const fn to_f32(v: f64) -> f32 {
+pub(super) const fn to_f32(v: f64) -> f32 {
     v as f32
 }
 
 /// A count as `f64` (counts here are tiny).
-fn count_f64(n: usize) -> f64 {
+pub(super) fn count_f64(n: usize) -> f64 {
     f64::from(u32::try_from(n).unwrap_or(u32::MAX))
 }
 
 /// The number of nodes of group `g` of an interval of `nodes` nodes.
-fn group_nodes(nodes: usize, g: usize) -> usize {
+pub(super) fn group_nodes(nodes: usize, g: usize) -> usize {
     nodes.saturating_sub(g * GROUP).min(GROUP)
 }
 
 /// The group that supplies a beam's shared geometry: the one holding the interval's centre node.
-fn geometry_group(beam: &Beam) -> usize {
+pub(super) fn geometry_group(beam: &Beam) -> usize {
     usize::from(beam.spectrum.centre() - beam.spectrum.first) / GROUP
 }
 
@@ -359,15 +360,6 @@ fn incoming_peak(beam: &Beam) -> f64 {
         }
     }
     best
-}
-
-/// The image points of the sample states of `image`: vertices, centroid, edge midpoints.
-fn sample_points(image: &ConvexPolygon) -> (Vec<DVec2>, usize) {
-    let (v, n) = image.points_2d();
-    let mut points: Vec<DVec2> = v[..n].to_vec();
-    points.push(image.centroid().truncate());
-    points.extend((0..n).map(|i| (v[i] + v[(i + 1) % n]) * 0.5));
-    (points, n)
 }
 
 // ---- the model of the critical curve (§8.5) ----
@@ -444,7 +436,7 @@ fn inside_ring(ring: &[DVec2], q: DVec2) -> bool {
 #[must_use]
 pub fn image_fraction(along: f64, wa: f64, wb: f64) -> Option<f64> {
     let denominator = (1.0 - along).mul_add(wb, along * wa);
-    (denominator.abs() > f64::EPSILON * (wa.abs() + wb.abs())).then(|| along * wa / denominator)
+    (denominator.abs() > f64::EPSILON * (wa.abs() + wb.abs())).then_some(along * wa / denominator)
 }
 
 /// The crossings of the plane circle (`centre`, `radius`) with the edges of `ring`, using the
@@ -676,13 +668,15 @@ fn piece_beam(parent: &Beam, image: &ConvexPolygon, kit: &InteractKit<'_, '_>) -
     })
 }
 
-/// Bisects `beam` across the longest edge of its image polygon into two beams with fresh states.
-fn bisect(beam: &Beam, kit: &InteractKit<'_, '_>) -> Option<(Beam, Beam)> {
-    let (first, second) = image_polygon(beam)?.split_longest_edge()?;
-    Some((
-        piece_beam(beam, &first, kit)?,
-        piece_beam(beam, &second, kit)?,
-    ))
+/// Bisects `beam` across the longest edge of its image polygon into beams with fresh states: two,
+/// or more when a side of the cut needs several polygons (see `ConvexPolygon::bisect`). The near
+/// side comes first.
+fn bisect(beam: &Beam, kit: &InteractKit<'_, '_>) -> Option<Vec<Beam>> {
+    let (near, far) = image_polygon(beam)?.bisect()?;
+    near.iter()
+        .chain(&far)
+        .map(|piece| piece_beam(beam, piece, kit))
+        .collect()
 }
 
 /// The snapped image polygons of the critical curve cut, each with its class (`true` = TIR).
@@ -811,10 +805,11 @@ fn split_into(
         return;
     }
     if retry < MAX_TIR_RETRIES
-        && let Some((first, second)) = bisect(beam, kit)
+        && let Some(pieces) = bisect(beam, kit)
     {
-        split_into(&first, kit, seams, stats, retry + 1, out);
-        split_into(&second, kit, seams, stats, retry + 1, out);
+        for piece in &pieces {
+            split_into(piece, kit, seams, stats, retry + 1, out);
+        }
         return;
     }
     stats.record_drop(DropReason::BracketFailure, area * incoming_peak(beam));
@@ -1076,7 +1071,9 @@ fn interpolates(
                 for (w, v) in weights.iter().zip(&corner) {
                     interpolated = w.mul_add(*v, interpolated);
                 }
-                if (exact - interpolated).abs() > tolerance {
+                let error = (exact - interpolated).abs();
+                // A NaN value fails the check.
+                if error.is_nan() || error > tolerance {
                     return false;
                 }
             }
@@ -1085,13 +1082,13 @@ fn interpolates(
     true
 }
 
-/// The largest per-point spectral-mean intensity `expand` dropped below `MIN_PROBABILITY`.
-fn dropped_intensity(points: &[PointExp]) -> f64 {
+/// The largest per-point spectral-mean intensity `expand` dropped below `MIN_PROBABILITY`;
+/// `points` yields the per-group expansions of every sample point.
+pub(super) fn dropped_intensity<'e>(points: impl Iterator<Item = &'e [Expansion]>) -> f64 {
     points
-        .iter()
-        .map(|p| {
-            let sum: f32 = p.groups.iter().map(|e| e.dropped).sum();
-            f64::from(sum) / count_f64(p.groups.len().max(1))
+        .map(|groups| {
+            let sum: f32 = groups.iter().map(|e| e.dropped).sum();
+            f64::from(sum) / count_f64(groups.len().max(1))
         })
         .fold(0.0, f64::max)
 }
@@ -1323,6 +1320,11 @@ impl Run<'_, '_, '_> {
 
     /// Judges `piece`: its child beams and drops, or the reason it must be subdivided.
     fn judge(&self, piece: &Beam, image: &ConvexPolygon, tir: bool) -> Result<Accepted, Failure> {
+        // Every child extends the prefix; a full prefix cannot be cured by splitting, so the piece
+        // is dropped at once.
+        if usize::from(piece.prefix.len) >= MAX_PREFIX {
+            return Err(Failure::Drop(DropReason::DepthCap));
+        }
         let split = Failure::Split(DropReason::DepthCap);
         let points = piece
             .state
@@ -1340,7 +1342,7 @@ impl Run<'_, '_, '_> {
             drops: Vec::new(),
             refits: 0,
         };
-        let dropped = dropped_intensity(&points);
+        let dropped = dropped_intensity(points.iter().map(|p| p.groups.as_slice()));
         if dropped > 0.0 {
             accepted
                 .drops
@@ -1418,9 +1420,10 @@ impl Run<'_, '_, '_> {
         let halves = (depth < self.kit.settings.max_split_depth && image.area() > SPLIT_FLOOR_PX2)
             .then(|| bisect(piece, self.kit))
             .flatten();
-        if let Some((first, second)) = halves {
-            self.piece(&first, tir, depth + 1);
-            self.piece(&second, tir, depth + 1);
+        if let Some(pieces) = halves {
+            for half in &pieces {
+                self.piece(half, tir, depth + 1);
+            }
         } else {
             self.stats
                 .record_drop(reason, image.area() * incoming_peak(piece));
@@ -1436,7 +1439,10 @@ impl Run<'_, '_, '_> {
             return;
         }
         let Some(image) = image_polygon(piece) else {
-            self.stats.record_drop(DropReason::Sliver, 0.0);
+            self.stats.record_drop(
+                DropReason::Sliver,
+                vertex_state_area(piece) * incoming_peak(piece),
+            );
             return;
         };
         self.stats.record_attempt();
@@ -1469,9 +1475,11 @@ impl Run<'_, '_, '_> {
 ///   point with `expand_at` at the exact hit. A piece is subdivided (up to `max_split_depth`, then
 ///   dropped as `Interpolation` or `DepthCap`) when its points disagree on the child set or a
 ///   reflected child fails the weight interpolation check (§8.4, `τ_w`, `τ_abs = 1e-6`).
-/// - **Children.** A reflected child per mode has the mirror apex, `sig = branch_step(.., Reflect,
-///   is_ext)` (partial reflection and TIR share one code), the prefix plus the step word,
-///   `bounces + 1` and the exact states of the expansion. A partial piece also gives a transmitted
+/// - **Children.** A reflected child per mode has the mirror apex (refitted from the exact `S` for
+///   the extraordinary and biaxial modes), `sig = branch_step(.., Reflect, is_ext)` (partial
+///   reflection and TIR share one code), the prefix plus the step word, `bounces + 1` and states
+///   retraced along its branch; the child set and the drops come from the expansion. A partial
+///   piece also gives a transmitted
 ///   beam per mode (outside, the transmitted children as its states) that [`exit_leaves`] turns
 ///   into leaves. Children come in canonical order: ordinary mode first, then extraordinary, each
 ///   in piece order (partial pieces before TIR pieces).

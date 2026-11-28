@@ -9,7 +9,7 @@ use super::{
     dispatch::{SurfaceOutcome, SurfaceQuery, begin_facet_surface, finish_facet_surface},
     edge::in_edge_band,
     micro::reflect_about,
-    tis::tis_reflection,
+    tis::{tis_reflection, tis_transmission},
 };
 use crate::{
     geometry::plane::GpuFacetPlane,
@@ -268,7 +268,7 @@ fn an_ideal_scene_passes_the_event_through_bit_for_bit() {
     assert_eq!(event.finish, FacetFinish::Polished);
 }
 
-/// The halo branch is taken with the hero's scatter fraction, draws visible micro-normals, and
+/// The halo branch is taken with the larger of the hero's two scatter fractions, draws visible micro-normals, and
 /// the throughput corrections leave the mean at one up to the masking loss.
 #[test]
 fn the_polished_halo_is_drawn_with_the_scatter_fraction_and_stays_unbiased() {
@@ -282,7 +282,9 @@ fn the_polished_halo_is_drawn_with_the_scatter_fraction_and_stays_unbiased() {
     };
     let k = Vec3::new(0.3, -1.0, 0.1).normalize();
     let cos_i = (-k).dot(Vec3::Y);
-    let expected = tis_reflection(25.0, 1.0, cos_i, LAMBDAS[0]);
+    let n_hero = material.dispersion.evaluate(LAMBDAS[0]);
+    let expected = tis_reflection(25.0, 1.0, cos_i, LAMBDAS[0])
+        .max(tis_transmission(25.0, 1.0, n_hero, cos_i, LAMBDAS[0]));
     let seeds = 100_000u32;
     let (mut halo, mut total_scale) = (0u32, 0.0f64);
     let mut mean_hero = 0.0f64;
@@ -324,9 +326,56 @@ fn the_polished_halo_is_drawn_with_the_scatter_fraction_and_stays_unbiased() {
     );
     let mean_hero = mean_hero / f64::from(seeds);
     let mean_red = total_scale / f64::from(seeds);
-    // Unbiased up to the masking and wrong-side losses of the halo (alpha 0.04, ~28 % of events).
+    // Unbiased up to the masking and wrong-side losses of the halo (alpha 0.04, a halo fraction of about 0.36).
     assert!((mean_hero - 1.0).abs() < 0.01, "hero {mean_hero}");
     assert!((mean_red - 1.0).abs() < 0.02, "red {mean_red}");
+}
+
+/// The hero's halo weight stays at or below one at grazing entry: diamond at 88 degrees with an
+/// Rq of 10 nm scatters far more into transmission than into reflection, and the branch
+/// probability follows the larger of the two.
+#[test]
+fn the_halo_weight_is_bounded_by_one_at_grazing_entry() {
+    let material = GemMaterial::new_custom("diamond", 2.417, 0.0256, 0.0, [0.0; 3]);
+    let words = [FacetSurface::polished(10.0, 1.0)];
+    let scene = SurfaceScene {
+        facet_surfaces: &words,
+        machine: FacetingMachine::DEFAULT,
+        scratch: super::ScratchBasis::MODEL,
+        edge: EdgeAbrasion::NONE,
+    };
+    let (sin_i, cos_i) = 88.0f32.to_radians().sin_cos();
+    let k = Vec3::new(sin_i, -cos_i, 0.0);
+    let n_hero = material.dispersion.evaluate(LAMBDAS[0]);
+    assert!(
+        tis_transmission(10.0, 1.0, n_hero, cos_i, LAMBDAS[0])
+            > 100.0 * tis_reflection(10.0, 1.0, cos_i, LAMBDAS[0]),
+        "the scenario needs transmission scatter far above reflection scatter"
+    );
+    let (mut halo, mut heaviest) = (0u32, 0.0f32);
+    for seed in 0..20_000u32 {
+        let mut q = query(&scene, &material, &LAMBDAS, hash_u32(seed));
+        q.k = k;
+        let event = begin_facet_surface(&q);
+        halo += u32::from(event.normal_out != Vec3::Y);
+        let mut stokes = [StokesVector::unpolarized(1.0); 8];
+        let mut path_pdf = [1.0f32; 8];
+        let mut split = [0.0f32; 8];
+        finish_facet_surface(
+            &event,
+            SurfaceOutcome {
+                inside_before: false,
+                inside_after: true,
+                new_k: Vec3::new(0.1, -1.0, 0.0).normalize(),
+            },
+            &mut stokes,
+            &mut path_pdf,
+            &mut split,
+        );
+        heaviest = heaviest.max(stokes[0].intensity());
+    }
+    assert!(halo > 100, "too few halo events: {halo}");
+    assert!(heaviest <= 1.0 + 1e-3, "hero weight {heaviest}");
 }
 
 /// A frosted facet and an abraded edge select the ground arm; the band follows the edge.
@@ -346,8 +395,8 @@ fn ground_facets_and_abraded_edges_take_the_ground_arm() {
     assert!(event.ground.lobe.alpha_x > event.ground.lobe.alpha_y);
     assert!(event.ground.across.is_some());
 
-    // A cube: a point 5 mm from the +X face on the top face is in a 10 mm band, one in the middle
-    // is not.
+    // A cube: a point 0.005 model units from the +X face on the top face is in a band 0.01 wide,
+    // one in the middle is not.
     let cube: Vec<GpuFacetPlane> = [
         (Vec3::X, -0.5),
         (Vec3::NEG_X, -0.5),

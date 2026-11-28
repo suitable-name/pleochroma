@@ -189,9 +189,18 @@ impl AdaptiveRun {
             return None;
         }
         let spp = self.pass_size().min(left);
+        // Sample indices past `u32::MAX` would repeat earlier ones: the run ends instead.
+        let Some(first_sample) = self
+            .sample_offset
+            .checked_add(self.done)
+            .filter(|first| first.checked_add(spp).is_some())
+        else {
+            self.pending = None;
+            return None;
+        };
         self.pending = Some(spp);
         Some(Pass {
-            first_sample: self.sample_offset.saturating_add(self.done),
+            first_sample,
             spp,
             live: self.map.live_tiles(),
         })

@@ -24,10 +24,10 @@ fn ew_arm_frosted(
     ew_hit_store(i, h);
 
     if (r == PHASE_TERMINATE) {
-        ray_core[i].ray_meta.z = TAG_FINALIZE;
+        ew_set_tag(i, TAG_FINALIZE);
     } else if (h.split_mask != 0u) {
-        ray_core[i].ray_meta.z = TAG_SPLIT;
+        ew_set_tag(i, TAG_SPLIT);
     } else {
-        ray_core[i].ray_meta.z = TAG_TAIL;
+        ew_set_tag(i, TAG_TAIL);
     }
 }

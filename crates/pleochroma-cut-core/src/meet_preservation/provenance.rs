@@ -2,6 +2,7 @@
 use super::{Plane, PreservationViolation};
 use crate::design::{Design, TierId};
 use pleochroma::geometry::{cuts::StandardGemCuts, meet_solver::SolvedTier};
+use pleochroma_formats::asc::AscSchedule;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SurfaceKey {
@@ -16,6 +17,16 @@ pub(super) fn surfaces(
     solved: &[SolvedTier],
     planes: &[Plane],
 ) -> Result<Vec<(SurfaceKey, Plane)>, PreservationViolation> {
+    surfaces_of_schedule(design, &design.to_asc_schedule_from_solved(solved), planes)
+}
+
+/// [`surfaces`] for a caller that holds the schedule `planes` were built from
+/// (`Design::planes_and_schedule_from_solved`), so the schedule is not built a second time.
+pub(super) fn surfaces_of_schedule(
+    design: &Design,
+    schedule: &AscSchedule,
+    planes: &[Plane],
+) -> Result<Vec<(SurfaceKey, Plane)>, PreservationViolation> {
     let mut result: Vec<_> = design
         .preform
         .planes_offset(design.preform_y_offset)
@@ -23,9 +34,8 @@ pub(super) fn surfaces(
         .enumerate()
         .map(|(i, p)| (SurfaceKey::Preform(i), p))
         .collect();
-    let schedule = design.to_asc_schedule_from_solved(solved);
     let preform_len = result.len();
-    for (row, aliases) in StandardGemCuts::asc_plane_provenance(&schedule)
+    for (row, aliases) in StandardGemCuts::asc_plane_provenance(schedule)
         .iter()
         .enumerate()
     {

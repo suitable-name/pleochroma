@@ -93,13 +93,13 @@ pub(in crate::gui) fn name_from_template(
     let settings = deps.settings_store.snapshot().settings;
     let (template, samples, color_space, is_video) = match &job.kind {
         JobKind::Still(still) => (
-            settings.export_filename_template.clone(),
+            settings.export_filename_template,
             still.samples_per_pixel,
             still.color_space,
             false,
         ),
         JobKind::TiltVideo(video) => (
-            settings.output.tilt_video.filename_template.clone(),
+            settings.output.tilt_video.filename_template,
             video.samples_per_pixel,
             video.color_space,
             true,

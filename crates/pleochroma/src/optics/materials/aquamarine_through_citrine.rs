@@ -21,7 +21,7 @@ impl GemMaterial {
     /// ([`Self::built_in_material_titanite`], [`Self::built_in_material_rutile`]), because their
     /// birefringence is beyond what the biaxial and uniaxial machinery was checked against.
     #[expect(clippy::too_many_lines, reason = "a data table of built-in materials")]
-    pub(super) fn built_in_materials_aquamarine_through_citrine() -> Vec<Self> {
+    pub(super) fn built_in_materials_aquamarine_through_chrysoberyl() -> Vec<Self> {
         vec![
             // Aquamarine (Beryl, Be3Al2(SiO3)6:Fe2+). Beryl's dispersion is set by the host
             // lattice, so it keeps Emerald's Cauchy `b` and retargets only the constant `a`:
@@ -43,8 +43,8 @@ impl GemMaterial {
                 // on their bounds, only their tails matter) to the two polarised Caltech
                 // spectra of aquamarine GRR 1488 (5.531 mm), `data/reference_spectra/
                 // caltech_aquamarine_grr1488_{eperpc,eparc}_5p531mm.csv`, at the crystal's
-                // own iron content over the 8.8 mm face-up path of a 7 mm
-                // stone. The face-up view mixes the o- and e-ray and reads blue: `c_axis` is
+                // own iron content. The stored peaks are a mix scaled for appearance (see
+                // below), not tied to a measured path length. The face-up view mixes the o- and e-ray and reads blue: `c_axis` is
                 // in the table plane, so the blue e-ray shows face up.
                 // Mix: 0.6 x GRR 1488 plus 0.4 x the Greenish variant (estimated Fe3+), which
                 // matches the dealer photos' median hue (241). Strength: `.scaled(0.3)` for the
@@ -177,7 +177,7 @@ impl GemMaterial {
                 birefringence_delta: 0.007_567,
                 // Chromophore: Fe3+ on the Al mirror site: sharp spin-forbidden bands at 440,
                 // 385, 378, 368 and 355 nm plus very broad weak ones near 500 and 615 nm
-                // (Farrell & Newnham, Am. Mineral. 50, 1972), leaving yellow-red transmitted.
+                // (Farrell & Newnham, Am. Mineral. 50 (1965)), leaving yellow-red transmitted.
                 //
                 // Per-axis tensor. Axis mapping as for Alexandrite: alpha = crystal c
                 // (`o_ray`), beta = crystal a (`beta_ray`), gamma = crystal b (`e_ray`, along

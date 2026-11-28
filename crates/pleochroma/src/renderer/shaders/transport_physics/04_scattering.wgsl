@@ -24,6 +24,22 @@ const PHASE_DIR_V_STREAM: u32 = 0x1ce4e5b9u;
 // in `transport_functions/08_nee_and_intersect.wgsl`).
 const HG_SHADOW_PROBE_OFFSET: f32 = 1e-4;
 
+// scattering::hg::{MAX_ASYMMETRY, MAX_SIGMA_S}: the bounds the CPU applies where it reads the
+// material (`clamped_asymmetry`, `clamped_sigma_s`). The material block holds the raw values.
+const HG_MAX_ASYMMETRY: f32 = 0.999;
+const HG_MAX_SIGMA_S: f32 = 1.0e6;
+
+// scattering::hg::clamped_asymmetry: NaN becomes 0, then `|g|` is limited to 0.999.
+fn hg_clamped_asymmetry(g: f32) -> f32 {
+    return select(0.0, clamp(g, -HG_MAX_ASYMMETRY, HG_MAX_ASYMMETRY), g == g);
+}
+
+// scattering::hg::clamped_sigma_s: NaN becomes 0, then the value is limited to [0, 1e6] per
+// model unit.
+fn hg_clamped_sigma_s(sigma_s: f32) -> f32 {
+    return select(0.0, clamp(sigma_s, 0.0, HG_MAX_SIGMA_S), sigma_s == sigma_s);
+}
+
 // optics::raytracer::henyey_greenstein_phase
 fn henyey_greenstein_phase(cos_theta: f32, g: f32) -> f32 {
     let g2 = g * g;
@@ -34,7 +50,7 @@ fn henyey_greenstein_phase(cos_theta: f32, g: f32) -> f32 {
 
 // optics::raytracer::sample_henyey_greenstein_direction
 fn sample_henyey_greenstein_direction(u1: f32, u2: f32, g: f32, forward: vec3<f32>) -> vec3<f32> {
-    var cos_theta: f32;
+    var cos_theta: f32 = 0.0;
     if (abs(g) < 1e-3) {
         cos_theta = fma(-2.0, u1, 1.0);
     } else {
@@ -109,8 +125,8 @@ struct ScatterOrExtinguishResult {
 // convention above.
 fn maybe_scatter_or_extinguish(
     alphas: array<f32, 8>,
-    sigma_s_model: f32,
-    g: f32,
+    sigma_s_raw: f32,
+    g_raw: f32,
     ray_dir: vec3<f32>,
     hit_t: f32,
     path_scale: f32,
@@ -119,6 +135,9 @@ fn maybe_scatter_or_extinguish(
     stokes: ptr<function, array<vec4<f32>, 8>>,
     path_pdf: ptr<function, array<f32, 8>>,
 ) -> ScatterOrExtinguishResult {
+    // The material's raw values, limited as the CPU limits them where it reads the material.
+    let sigma_s_model = hg_clamped_sigma_s(sigma_s_raw);
+    let g = hg_clamped_asymmetry(g_raw);
     // `sigma_s_model` is per MODEL unit (size-independent); `alphas` are per absorption-length
     // unit. Same conversion as the CPU twin: `sigma_s * (hit_t * path_scale) == sigma_s_model *
     // hit_t`. `path_scale == 1.0` is an exact no-op division.
@@ -133,7 +152,7 @@ fn maybe_scatter_or_extinguish(
     // `path_scale == 1.0`, every built-in, is an exact no-op.
     let hit_t_scaled = hit_t * path_scale;
 
-    var result: ScatterOrExtinguishResult;
+    var result = ScatterOrExtinguishResult();
 
     if (t_free < hit_t_scaled) {
         let pdf_hero = sigma_t_hero * one_minus_u;

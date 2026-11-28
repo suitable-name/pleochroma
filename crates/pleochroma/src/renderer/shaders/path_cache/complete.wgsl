@@ -54,8 +54,8 @@ fn pcc_fold_sig(sig: vec2<u32>) -> u32 {
 }
 
 // `shade::is_covered` for the fired position. A record covers the traced path when it has the
-// folded branch signature and an absorption-free weight above zero at the hero wavelength
-// (`pcb_weight_at`; the transmittance does not decide the cover). A path that never escaped
+// folded branch signature and, if it holds one wavelength bin only, the hero wavelength in its
+// bin (`pcb_covers_hero`; the transmittance does not decide the cover). A path that never escaped
 // carries no light, so it counts as covered.
 fn pcc_covered(px: PcbPixel, position: u32, lambda_hero: f32, escaped: bool) -> bool {
     if (!escaped) {
@@ -66,7 +66,7 @@ fn pcc_covered(px: PcbPixel, position: u32, lambda_hero: f32, escaped: bool) -> 
     let last_record = pcb_words[px.position_offsets + position + 1u];
     for (var r: u32 = first_record; r < last_record; r = r + 1u) {
         let rec = px.records + r * PCB_RECORD_WORDS;
-        if (pcb_words[rec + 7u] == signature && pcb_weight_at(rec, lambda_hero) > 0.0) {
+        if (pcb_words[rec + 7u] == signature && pcb_covers_hero(rec, lambda_hero)) {
             return true;
         }
     }
@@ -85,7 +85,6 @@ fn pcc_finalize(
     compat: array<u32, 8>,
     path_escaped: bool,
     nee_xyz: vec3<f32>,
-    escaped_dir: vec3<f32>,
 ) {
     let item = pcb_fired.items[idx];
     let slot = item.w * 3u;

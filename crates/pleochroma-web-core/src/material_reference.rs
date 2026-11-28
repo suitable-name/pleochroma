@@ -342,7 +342,7 @@ mod tests {
             .filter(|row| row.hardness != DASH)
             .map(|row| row.hardness_fill)
             .collect();
-        assert!(!fills.is_empty());
+        assert_ne!(fills, [] as [f32; 0]);
         assert!(fills.windows(2).all(|pair| pair[0] >= pair[1]));
         assert_eq!(
             hardest.rows.last().map(|row| row.hardness.as_str()),
@@ -377,7 +377,10 @@ mod tests {
         let custom = custom();
         let diamond = detail("Diamond", &custom, 0.0, "").expect("Diamond has a page");
         assert_eq!(diamond.header.name, "Diamond");
-        assert!(!diamond.ri.series.is_empty());
+        assert_ne!(
+            diamond.ri.series,
+            [] as [pleochroma_editor::material_reference::detail::IndexSeries; 0]
+        );
         assert!(!diamond.is_custom);
         let mine = detail("Test Stone", &custom, 6.0, "").expect("the custom material has a page");
         assert!(mine.is_custom);

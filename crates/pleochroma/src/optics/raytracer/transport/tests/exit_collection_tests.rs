@@ -847,7 +847,8 @@ fn exit_collection_table_smoke() {
                 "variance cell {cell:?} is not a finite non-negative number"
             );
             assert_eq!(cell.pixel_var_x_n.len(), 2, "one variance per pixel");
-            assert!(cell.segments >= 1.0 && cell.micros > 0.0, "cell {cell:?}");
+            // `micros` is a wall-clock reading: a coarse `Instant` may read zero.
+            assert!(cell.segments >= 1.0 && cell.micros >= 0.0, "cell {cell:?}");
         }
     }
     // The printer must not panic on a table too small for a warp (its longest-path cells are NaN).

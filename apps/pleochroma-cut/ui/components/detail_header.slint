@@ -235,7 +235,7 @@ component HeaderMenuItem inherits Rectangle {
 // always in view) and the "..." menu that holds the rest -- Open on the Web, Copy Link, Build This
 // Design, Edit Metadata, the Gem Cut Studio export and, last and apart, Delete. Instantiated TWICE by
 // `DetailHeaderView` (the one-line header and the full header) so the actions are defined once.
-// `with_metadata` adds the metadata editor (the full header only).
+// `with_metadata` adds the metadata editor, a modal of the window (both headers set it).
 //
 // Delete is never next to Save: it sits at the foot of the menu, below a divider, and asks first.
 // Its row turns into "Delete this design? Yes, No" inside the menu. The menu closes on a pick, on
@@ -260,7 +260,7 @@ component DetailActions inherits HorizontalLayout {
     HeaderAction {
         icon: @image-url("../icons/save.svg");
         label: "Export .asc";
-        hint: "Save the original .asc file stored in the catalogue. Your own edits are not in it.";
+        hint: "Save the original .asc file stored in the catalog. Your own edits are not in it.";
         clicked => { root.export_asc(); }
     }
 
@@ -554,10 +554,11 @@ component DesignChipsRow inherits HorizontalLayout {
 
 export component DetailHeaderView inherits Rectangle {
     in property <DiagramDetailData> detail: LibraryModel.current_detail;
-    // Edit mode's title/chips collapse into one row (see this component's
-    // `if root.effective_compact` branch below) so the tier table gets the vertical
-    // room the full-height header would otherwise take -- see `app.slint`'s Edit-mode
-    // layout doc comment.
+    // While the editor's own design is on the picture (`ViewportModel.shows_editor_design`), the
+    // title/chips collapse into one row (see this component's `if root.effective_compact` branch
+    // below) so the tier table gets the vertical room the full-height header would otherwise take.
+    // While a library design or a render job's view is on the picture, the full form shows that
+    // design's title and chips.
     in property <bool> compact: false;
     // The window's own current height (`MainWindow.height`, bound by `app.slint`),
     // feeding `user_collapsed`'s default below. A live binding while untouched (a
@@ -570,7 +571,7 @@ export component DetailHeaderView inherits Rectangle {
     // one row; the collapsed form is the extra minimum-height option.
     in-out property <bool> user_collapsed: root.window_height < 900px;
     // What the two top-level `if` branches below actually gate on: either the
-    // Edit-mode-forced `compact`, or the user's own collapse choice.
+    // Design-place-forced `compact`, or the user's own collapse choice.
     property <bool> effective_compact: root.compact || root.user_collapsed;
     // The window's width (`MainWindow.width`, bound by `app.slint`), used instead of
     // `root.width`: this component's width comes from its content, so reading it back into
@@ -603,13 +604,11 @@ export component DetailHeaderView inherits Rectangle {
     in property <[string]> shape_options: LibraryModel.shape_picker_options;
     in property <int> shape_current_index: LibraryModel.shape_picker_current_index;
 
-    // The places segment (Live Render, Edit, Cutting Instructions, Files & Downloads) sits at the
-    // header's right end. `active_tab` and `render_view_tab` are two-way bound to `MainWindow`'s own
-    // properties of the same name (see `app.slint`); the `*_changed` callbacks are forwarded.
+    // The places segment (Design, Cutting Instructions, Files & Downloads) sits at the header's
+    // right end. `active_tab` is two-way bound to `MainWindow`'s own property of the same name (see
+    // `app.slint`); the `active_tab_changed` callback is forwarded.
     in-out property <int> active_tab: 0;
     callback active_tab_changed(int);
-    in-out property <int> render_view_tab: 0;
-    callback render_view_tab_changed(int);
 
     callback open_url(string);
     open_url(url) => { LibraryModel.open_diagram_url(url); }
@@ -662,7 +661,7 @@ export component DetailHeaderView inherits Rectangle {
     // add no layout constraints, so the header would get no height. A `VerticalLayout` takes
     // them from whichever branch is shown.
     VerticalLayout {
-        // Edit-mode-forced (or user-collapsed) one-line form: title + up to five
+        // Design-place-forced (or user-collapsed) one-line form: title + up to five
         // chips + the icon action cluster, 40px tall. The catalogue tab pills live
         // in `app.slint`'s own shared tab/view-pill row -- this header does not
         // drive `active_tab` at all.
@@ -673,9 +672,9 @@ export component DetailHeaderView inherits Rectangle {
             spacing: 10px;
 
             // Expand chevron -- only interactive/shown when this collapse was the
-            // USER's own choice (`!root.compact`): while Edit mode forces `compact`,
+            // USER's own choice (`!root.compact`): while the editor's design forces `compact`,
             // there is no expanded form to go back to from here (see `app.slint`'s own
-            // `compact: root.render_view_tab == 1 && EditorModel.enabled` binding).
+            // `compact: ViewportModel.shows_editor_design && EditorModel.enabled` binding).
             if !root.compact: VerticalLayout {
                 alignment: center;
                 HeaderAction {
@@ -701,8 +700,8 @@ export component DetailHeaderView inherits Rectangle {
                 vertical-alignment: center;
                 overflow: elide;
             }
-            // Compact mode only ever runs while a design is being edited (see
-            // `app.slint`'s `compact: root.render_view_tab == 1 && EditorModel.enabled`
+            // Compact mode only ever runs while the editor's design is on the picture (see
+            // `app.slint`'s `compact: ViewportModel.shows_editor_design && EditorModel.enabled`
             // binding), so an empty catalogue title here means "an unsaved or
             // not-yet-catalogued design", not "nothing selected" -- the editor's own
             // label (falling back to its own "Untitled design" default) is the
@@ -771,8 +770,6 @@ export component DetailHeaderView inherits Rectangle {
                     tight: root.window_width < 800px;
                     active_tab <=> root.active_tab;
                     active_tab_changed(v) => { root.active_tab_changed(v); }
-                    render_view_tab <=> root.render_view_tab;
-                    render_view_tab_changed(v) => { root.render_view_tab_changed(v); }
                 }
             }
 
@@ -782,11 +779,16 @@ export component DetailHeaderView inherits Rectangle {
                 alignment: center;
                 DetailActions {
                     detail: root.detail;
+                    // A click on a library row opens it for editing, so this one-line form is what
+                    // a selected design usually shows: without the item here the metadata editor
+                    // could only be reached while a row is held back view-only.
+                    with_metadata: true;
                     confirming_delete <=> root.confirming_delete;
                     open_url(url) => { root.open_url(url); }
                     copy_url(url) => { root.copy_url(url); }
                     export_asc => { root.export_asc(); }
                     export_gcs => { root.export_gcs(); }
+                    edit_metadata => { root.edit_metadata(); }
                     delete_diagram => { root.delete_diagram(); }
                 }
             }
@@ -804,8 +806,6 @@ export component DetailHeaderView inherits Rectangle {
                     tight: true;
                     active_tab <=> root.active_tab;
                     active_tab_changed(v) => { root.active_tab_changed(v); }
-                    render_view_tab <=> root.render_view_tab;
-                    render_view_tab_changed(v) => { root.render_view_tab_changed(v); }
                 }
             }
         }
@@ -815,7 +815,7 @@ export component DetailHeaderView inherits Rectangle {
         // window width); see `DesignChipsRow` above.
         if !root.effective_compact: VerticalLayout {
             // Never shorter than the 40px one-line form above, so the tab row below does not
-            // jump when Edit (compact) and Live Render (this branch) swap.
+            // jump when the editor's design (compact) and a library design (this branch) swap.
             min-height: 40px;
             padding-left: 12px;
             padding-right: 12px;
@@ -857,7 +857,7 @@ export component DetailHeaderView inherits Rectangle {
                     }
 
                     if !root.renaming: Text {
-                        // A design can be under edit (Live Render/Diagram tab, so
+                        // A design can be under edit (a library design on the picture, so
                         // this header still shows) with no catalogue row of its own --
                         // show the editor's own label rather than a "go pick
                         // something" prompt that doesn't apply here.
@@ -945,8 +945,8 @@ export component DetailHeaderView inherits Rectangle {
                         height: 18px;
                         accessible-role: AccessibleRole.text;
                         accessible-label: "Competition Design";
-                        accessible-description: "The catalogue marks this design as a competition design.";
-                        Tooltip { text: @markdown("The catalogue marks this design as a competition design."); }
+                        accessible-description: "The catalog marks this design as a competition design.";
+                        Tooltip { text: @markdown("The catalog marks this design as a competition design."); }
                         HorizontalLayout {
                             padding-left: 6px; padding-right: 6px; spacing: 4px;
                             // Centred by a layout of its own: a fixed-size Image in the row sits at
@@ -984,8 +984,6 @@ export component DetailHeaderView inherits Rectangle {
                             tight: root.window_width < 800px;
                             active_tab <=> root.active_tab;
                             active_tab_changed(v) => { root.active_tab_changed(v); }
-                            render_view_tab <=> root.render_view_tab;
-                            render_view_tab_changed(v) => { root.render_view_tab_changed(v); }
                         }
                     }
 
@@ -1019,8 +1017,6 @@ export component DetailHeaderView inherits Rectangle {
                     tight: true;
                     active_tab <=> root.active_tab;
                     active_tab_changed(v) => { root.active_tab_changed(v); }
-                    render_view_tab <=> root.render_view_tab;
-                    render_view_tab_changed(v) => { root.render_view_tab_changed(v); }
                 }
             }
 

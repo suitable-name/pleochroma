@@ -83,7 +83,7 @@ impl GemMaterial {
     /// "dispersion" figure treated as the standard gemological Fraunhofer B-G
     /// interval, converted to F-C via the same 0.579 ratio as every other gemological
     /// entry in this file -- see
-    /// [`Self::built_in_materials_aquamarine_through_citrine`]'s doc comment for the
+    /// [`Self::built_in_materials_aquamarine_through_chrysoberyl`]'s doc comment for the
     /// full convention note. LOWER CONFIDENCE tier, same as Zircon/Topaz/
     /// Tourmaline/Tanzanite/Emerald entries; flagged for human cross-check.
     pub(super) fn built_in_materials_garnets_pyrope_through_spessartine() -> Vec<Self> {
@@ -169,11 +169,14 @@ impl GemMaterial {
                 // plus a UV charge-transfer edge (a stand-in band at 320 nm). Energy-Gaussian fit
                 // (log residual, 380-780 nm) to the Caltech spessartine GRR 43 spectrum
                 // (Rutherford Mine, Virginia; 2.165 mm), `data/reference_spectra/
-                // caltech_spessartine_grr43_2p165mm.csv`, scaled to the 8.8 mm face-up path of a
-                // 7 mm stone. The sample is a near end-member, so it is Fe-poor.
+                // caltech_spessartine_grr43_2p165mm.csv`, scaled to a path of 8.8 mm (the fit of
+                // the CSV gives 8.79 mm). The per-model-unit tensor is that fit times 9.905 / 8.8
+                // (the face-up path of one model unit over the fitted path), so the stone renders
+                // the measured density.
+                // The sample is a near end-member, so it is Fe-poor.
                 // Swatch L*77 C*72 h 66.
                 // Calibration record: docs/chromophores/calibration-records.md#spessartine
-                absorption: spessartine_absorption(),
+                absorption: spessartine_absorption().scaled(super::FACE_UP_PATH_OVER_FITTED_PATH),
                 c_axis: Vec3::Y,
                 biaxial_delta_beta_alpha: None,
                 alpha_axis: None,

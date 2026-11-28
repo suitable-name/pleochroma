@@ -86,9 +86,9 @@ fn an_event_belongs_to_its_own_step() {
     let guide = guide_named("library-planner-results");
     let mut sim = Sim::start(&guide.starting_state);
     sim.fire(events::ROUGH_PLAN_FINISHED);
-    for later in 1..=3 {
+    for step in guide.steps.iter().take(3 + 1).skip(1) {
         assert!(
-            !sim.met(&guide.steps[later].goal),
+            !sim.met(&step.goal),
             "a finished plan is not a result picked, a design picked or a Cut Plan opened"
         );
     }

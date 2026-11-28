@@ -6,9 +6,8 @@
 # source: Caltech Mineral Spectroscopy Server (G. R. Rossman), http://minerals.gps.caltech.edu/FILES/Visible/zircon/zi1844.c; downloaded 2026-10-27; wavelengths sorted ascending, duplicate wavelengths dropped, values unchanged
 # caltech_header: Zircon, GRR 1844, Chanthaburi, Thailand, ruby fields | 1.519 mm, E||c
 # license: Caltech Mineral Spectroscopy Server, CC BY-NC 4.0 (home page https://minerals.gps.caltech.edu/, DOI 10.7907/jywr-qq57); attribution: G. R. Rossman, Caltech
-# note: Used in docs/color_variants/R3_garnet_peridot_zircon_benitoite_tanzanite.md. Data 76?-1099 nm: the first row of the source file reads 76.0 nm (an evident typo for a UV wavelength); it is kept unchanged, ignore rows below 300 nm. Proposed baseline A = 0.215 (780 nm).
+# note: Used in docs/color_variants/R3_garnet_peridot_zircon_benitoite_tanzanite.md. Data 300-1099 nm: the first row of the source file reads 76.0 nm (an evident typo for a UV wavelength) and is dropped. Proposed baseline A = 0.215 (780 nm).
 lambda_nm,A
-76,.2224985
 300.0969,.466208
 300.6955,.4622465
 301.294,.4502186

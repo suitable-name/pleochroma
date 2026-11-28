@@ -32,15 +32,15 @@ pub const DESIGN_SETTINGS: &str = "06-materials-and-refractive-index#ri-override
 pub const SOLID_VIEW: &str = "13-solid-inspection-view#view-choices-and-combinations";
 /// The Diagram view.
 pub const DIAGRAM_VIEW: &str = "13-solid-inspection-view#diagram-view";
-/// The Live Render viewport.
+/// The Design picture.
 pub const LIVE_RENDER: &str = "02-catalogue-and-viewing#the-3d-viewport";
-/// The Parameters dock: how it opens and what its three tabs hold.
+/// The side panel: how it opens and what its tabs hold.
 pub const PARAMETERS_DOCK: &str = "02-catalogue-and-viewing#the-parameters-dock";
-/// The dock's Stone tab: material, preview, stone width, material effects.
+/// The side panel's Stone tab: material, preview, stone width, material effects.
 pub const STONE_TAB: &str = "02-catalogue-and-viewing#the-stone-tab";
-/// The dock's Lighting & Environment tab. (The slug keeps two hyphens: the `&` is dropped.)
+/// The side panel's Lighting tab. (The slug keeps two hyphens: the `&` is dropped.)
 pub const LIGHTING_TAB: &str = "02-catalogue-and-viewing#the-lighting--environment-tab";
-/// The dock's Render & Output tab: quality, compute, output defaults, thumbnails.
+/// The side panel's Render tab: quality, compute, output defaults, thumbnails.
 pub const RENDER_OUTPUT_TAB: &str = "02-catalogue-and-viewing#the-render--output-tab";
 /// The Retarget dialog.
 pub const RETARGET: &str = "14-retarget-snapshot-compare-tilt-curves#retarget";

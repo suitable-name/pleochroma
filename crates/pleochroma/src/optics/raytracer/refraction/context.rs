@@ -4,7 +4,7 @@
 //! Plus [`narrow_compat`], the MIS-family narrowing step those functions share at an
 //! interior dispersive event.
 
-use super::{directions_match, geometry::BounceRefractionGeometry};
+use super::{DirectionMatch, directions_match, geometry::BounceRefractionGeometry};
 use crate::optics::{
     birefringence::{AbsorptionTensor3, BiaxialIndicatrix},
     materials::GemMaterial,
@@ -35,10 +35,17 @@ pub(crate) struct RayMaterialContext<'a> {
 /// [`super::wavelength_cache::build_ray_wavelength_cache`] and read every bounce. Separate from
 /// [`RayMaterialContext`], which GPU self-test call sites build by struct literal.
 pub(crate) struct RayWavelengthCache {
-    /// `material.dispersion.evaluate(lambdas[k])` per channel. See
-    /// [`super::geometry::per_channel_uniaxial_indices`] for the per-bounce `n_eff_ch`
-    /// half that reads it back.
+    /// `material.dispersion.evaluate(lambdas[k])` per channel.
+    /// `per_channel_effective_extraordinary_indices` in `geometry` builds the per-bounce
+    /// `n_eff_ch` from it.
     pub(crate) n_o_ch: [f32; NUM_CHANNELS],
+    /// `material.extraordinary_index_at(lambdas[k], n_o_ch[k])` per channel. An isotropic
+    /// material evaluates only the hero's slot (the walk-off pair of the geometry reads it); the
+    /// other slots hold `n_o_ch`.
+    pub(crate) n_e_ch: [f32; NUM_CHANNELS],
+    /// `true` when every channel's absorption tensor is zero: the stone is colorless, and
+    /// every channel's absorption coefficient is exactly zero whatever the direction.
+    pub(crate) colorless: bool,
     /// `material.biaxial_indicatrix(lambdas[hero_idx])`. Always exactly
     /// `biaxial_ch[hero_idx]`; kept as its own field so call sites that only need the
     /// hero's own indicatrix don't have to index `biaxial_ch` themselves.
@@ -48,9 +55,9 @@ pub(crate) struct RayWavelengthCache {
     /// Per-channel [`AbsorptionTensor3`] (uniaxial or biaxial, matching whether
     /// `hero_indicatrix.is_some()`), built from this channel's own `alpha_o`/`alpha_e`/
     /// `alpha_beta` (each `spectral_absorption` at `lambdas[k]`) and the material's
-    /// fixed `c_axis`. `channel_absorption_alphas` calls
-    /// `birefringence::effective_pleochroic_alpha` against this cached tensor rather
-    /// than rebuilding one (the axis frame + `Mat3`) from scratch every bounce.
+    /// fixed `c_axis`. `channel_absorption_alphas_assigned` reads this cached tensor along
+    /// the bounce's field directions rather than rebuilding one (the axis frame + `Mat3`)
+    /// every bounce.
     pub(crate) tensor_ch: [AbsorptionTensor3; NUM_CHANNELS],
     /// The zoned-absorption tables (kernel plus per-zone tensors); `Some` exactly when
     /// `material.zoning` is. See `raytracer::zoned`.
@@ -122,7 +129,7 @@ pub(in crate::optics::raytracer) struct ExitSplitCtx<'a> {
     /// How each channel's refracted direction is matched against the hero's at the
     /// dispersive events; `DirectionMatch::default()` (the tolerance test) in production, and
     /// `Exact` for the beam tracer's reference tracer.
-    pub(in crate::optics::raytracer) direction_match: super::DirectionMatch,
+    pub(in crate::optics::raytracer) direction_match: DirectionMatch,
 }
 
 const _: () = assert!(
@@ -226,7 +233,12 @@ pub(in crate::optics::raytracer) struct PathModeState {
 /// zero); `hero_match[k]` is the same `direction_matches` verdict the calling loop used
 /// to decide chromatic termination of k against the hero, reused verbatim for every
 /// pair involving the hero so the mask and the zeroing can never disagree; every other
-/// pair is tested with the same tolerance directly.
+/// pair is tested directly at the bound of `direction_match`, the trace's own rule. With a
+/// different bound for the two kinds of pair, a channel's family would hold techniques that
+/// never produce it, and its weights would sum to less than one (measured: 13 % of X and Y
+/// lost on a sapphire when the hero pairs were tested at half the bound of the others).
+/// Under [`DirectionMatch::Exact`] the other pairs keep the default bound; the reference
+/// tracer runs without splitting and never gets here.
 ///
 /// Exit events never narrow the mask: every live channel resolves its own exit
 /// direction deterministically, so every technique in a channel's family produces that
@@ -236,6 +248,7 @@ pub(super) fn narrow_compat(
     dirs: &[Option<Vec3>; NUM_CHANNELS],
     hero: usize,
     hero_match: [bool; NUM_CHANNELS],
+    direction_match: DirectionMatch,
 ) {
     for a in 0..NUM_CHANNELS {
         for b in (a + 1)..NUM_CHANNELS {
@@ -244,7 +257,12 @@ pub(super) fn narrow_compat(
             } else if b == hero {
                 hero_match[a]
             } else if let (Some(da), Some(db)) = (dirs[a], dirs[b]) {
-                directions_match(da, db)
+                match direction_match {
+                    DirectionMatch::Tolerance(max_distance_sq) => {
+                        (da - db).length_squared() <= max_distance_sq
+                    }
+                    DirectionMatch::Exact => directions_match(da, db),
+                }
             } else {
                 true
             };

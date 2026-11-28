@@ -13,9 +13,10 @@
 //! - The `Studio` rigs (daylight, incandescent, ring lights, dark spotlight) are pinpoint
 //!   sources on a dim charcoal surround: a direction is lit when its radiance exceeds
 //!   [`SOURCE_OVER_AMBIENT`] times the ambient level, which separates the softboxes and
-//!   ring pinpoints from the backdrop. An HDR map follows the same rule: with no region
-//!   brighter than [`SOURCE_OVER_AMBIENT`] times its median luminance nothing in it
-//!   counts as lit.
+//!   ring pinpoints from the backdrop. An HDR map follows the same rule while some reference
+//!   direction is brighter than [`SOURCE_OVER_AMBIENT`] times its median luminance; a map
+//!   with none (a sky panorama, a light tent) has no pinpoint source and follows the rule of
+//!   the lit environments below.
 //! - Every other model (the light tent, the daylight dome, the ISO hemisphere) is a lit
 //!   environment: its walls, sky or dome are the light. A direction is lit when its
 //!   radiance exceeds [`UNIFORM_FRACTION_OF_AMBIENT`] times the ambient level, so the
@@ -102,8 +103,7 @@ impl RadianceSource<'_> {
             ),
             Self::Hdr(map, rotation) => {
                 let [r, g, b] = map.radiance_rgb_rotated(dir, *rotation);
-                LUMINANCE_WEIGHTS[0]
-                    .mul_add(r, LUMINANCE_WEIGHTS[1].mul_add(g, LUMINANCE_WEIGHTS[2] * b))
+                LUMINANCE_WEIGHTS[0] * r + (LUMINANCE_WEIGHTS[1] * g + LUMINANCE_WEIGHTS[2] * b)
             }
         }
     }
@@ -113,7 +113,7 @@ impl RadianceSource<'_> {
 /// over the upper hemisphere (a Fibonacci spiral in height and azimuth).
 pub(super) fn hemisphere_direction(index: usize) -> Vec3 {
     let y = (index as f32 + 0.5) / HEMISPHERE_DIRECTIONS as f32;
-    let ring_radius = y.mul_add(-y, 1.0).max(0.0).sqrt();
+    let ring_radius = (1.0 - y * y).max(0.0).sqrt();
     let (sin_azimuth, cos_azimuth) = (index as f32 * GOLDEN_ANGLE_RAD).sin_cos();
     Vec3::new(ring_radius * cos_azimuth, y, ring_radius * sin_azimuth)
 }
@@ -128,12 +128,15 @@ const fn scoring_preset(preset: LightingPreset) -> LightingPreset {
     }
 }
 
-/// The median radiance over the reference directions.
-fn ambient_level(source: &RadianceSource<'_>) -> f32 {
+/// The `(median, peak)` radiance over the reference directions.
+fn reference_levels(source: &RadianceSource<'_>) -> (f32, f32) {
     let mut samples: [f32; HEMISPHERE_DIRECTIONS] =
         std::array::from_fn(|index| source.radiance(hemisphere_direction(index)));
     samples.sort_by(f32::total_cmp);
-    samples[HEMISPHERE_DIRECTIONS / 2]
+    (
+        samples[HEMISPHERE_DIRECTIONS / 2],
+        samples[HEMISPHERE_DIRECTIONS - 1],
+    )
 }
 
 /// Whether an exit direction sees a light source, for one environment and light pose.
@@ -186,12 +189,17 @@ impl<'a> ExitLighting<'a> {
                 (RadianceSource::Hdr(map, rotation), false)
             }
         };
+        let (ambient, peak) = reference_levels(&source);
+        // An HDR map with no reference direction brighter than the pinpoint threshold has no
+        // pinpoint source (a sky, a light tent): it is a lit environment, scored like one.
+        let uniform = uniform
+            || (matches!(source, RadianceSource::Hdr(..)) && peak <= SOURCE_OVER_AMBIENT * ambient);
         let factor = if uniform {
             UNIFORM_FRACTION_OF_AMBIENT
         } else {
             SOURCE_OVER_AMBIENT
         };
-        let threshold = (ambient_level(&source) * factor).max(f32::MIN_POSITIVE);
+        let threshold = (ambient * factor).max(f32::MIN_POSITIVE);
         Self {
             source,
             threshold,
@@ -298,6 +306,16 @@ mod tests {
         assert!(!turned.is_illuminated(-Vec3::Z));
     }
 
+    /// An evenly lit map has no pinpoint source: its sky is the light, so it scores like a lit
+    /// environment instead of reading as dark everywhere.
+    #[test]
+    fn an_evenly_lit_hdr_map_counts_as_lit() {
+        let map = EnvironmentMap::uniform(16, 8, [0.3; 3]);
+        let even = ExitLighting::new(EnvironmentSource::hdr(&map));
+        assert!(even.is_illuminated(Vec3::Y));
+        assert!(even.is_illuminated(Vec3::X));
+    }
+
     #[test]
     fn the_aset_view_is_scored_as_the_iso_hemisphere() {
         let aset = lighting(LightingPreset::Aset);
@@ -374,11 +392,9 @@ mod tests {
             "the backdrop is not a source"
         );
         // The threshold is the 4x pinpoint one, not the 0.5x lit-environment one.
-        let ambient = ambient_level(&ring_lights.source);
+        let (ambient, _) = reference_levels(&ring_lights.source);
         assert!(
-            ambient
-                .mul_add(-SOURCE_OVER_AMBIENT, ring_lights.threshold)
-                .abs()
+            (ring_lights.threshold - ambient * SOURCE_OVER_AMBIENT).abs()
                 <= f32::EPSILON * ring_lights.threshold
         );
     }

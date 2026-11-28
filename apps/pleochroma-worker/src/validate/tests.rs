@@ -1,6 +1,7 @@
 //! Tests for the worker-side request validation.
 
 use super::*;
+use glam::Vec3;
 use pleochroma::{
     geometry::{GpuFacetPlane, cuts::StandardGemCuts},
     optics::{materials::GemMaterial, raytracer::LightingPreset},
@@ -726,4 +727,20 @@ fn a_shadowed_scene_needs_a_supported_studio_backdrop() {
         validate_scene(&scene).unwrap_err(),
         "Stone shadow needs a studio light with a backdrop."
     );
+}
+
+/// `validate_scene` is `SceneState::validate` plus this tracer's own rules, so a scene the
+/// shared check refuses (an edge rounding the tracer would have to repair, a material name past
+/// the limit) is refused here with the shared check's message.
+#[test]
+fn validate_scene_applies_the_shared_scene_validation() {
+    let mut scene = valid_scene();
+    scene.material.edge_rounding_radius = f32::NAN;
+    let err = validate_scene(&scene).unwrap_err();
+    assert!(err.contains("edge_rounding_radius"), "{err}");
+
+    let mut scene = valid_scene();
+    scene.material.name = "x".repeat(pleochroma_net::scene::MAX_MATERIAL_NAME_LEN + 1);
+    let err = validate_scene(&scene).unwrap_err();
+    assert!(err.contains("scene.material.name"), "{err}");
 }

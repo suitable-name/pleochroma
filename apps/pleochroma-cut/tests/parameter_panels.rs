@@ -1,5 +1,8 @@
-//! Guards three promises of the Parameters dock that no unit test sees, because they are
-//! properties of the whole source tree:
+//! Guards the promises of the Design place's side panel (the look tabs of the Parameters panel)
+//! that no unit test sees, because they are properties of the whole source tree:
+//!
+//! - the four-tab row (Tiers, Stone, Lighting, Render) lives in `design_panel.slint` and opens
+//!   its tabs through `ParametersModel.show_panel`; the embedded form holds no tab row of its own;
 //!
 //! - only the explicit "Preview as..." handler sets the viewport material to "not linked to the
 //!   design" (a silent unlink would show a picture that is not the design);
@@ -136,6 +139,28 @@ fn the_panels_last_tab_is_seeded_once_not_bound_live() {
         assert!(
             !line.contains("last_tab: ParametersModel"),
             "`last_tab` must not be a live binding to the active tab: {line}"
+        );
+    }
+}
+
+#[test]
+fn the_design_panel_owns_the_tab_row_and_the_form_holds_none() {
+    let panel = read("ui/components/design_panel.slint");
+    assert!(
+        code_lines(&panel)
+            .any(|line| line.contains("labels: [\"Tiers\", \"Stone\", \"Lighting\", \"Render\"]")),
+        "design_panel.slint must carry the four-tab row"
+    );
+    assert!(
+        code_lines(&panel)
+            .any(|line| line.contains("selected(i) => { ParametersModel.show_panel(i); }")),
+        "the tab row must open its tab through ParametersModel.show_panel"
+    );
+    let form = read("ui/components/parameters_panel/parameters_panel.slint");
+    for line in code_lines(&form) {
+        assert!(
+            !line.contains("KitFillSegments") && !line.contains("floating"),
+            "parameters_panel.slint holds the embedded form only, no tab row or floating mode: {line}"
         );
     }
 }

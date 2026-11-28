@@ -1,6 +1,8 @@
 //! Hard proportion limits, distinct from optical penalties. All dimensions are normalized.
 use super::{Plane, PreservationPolicy, PreservationViolation};
-use pleochroma::geometry::stone_metrics::{SolidMesh, StoneProportions, measure_solid};
+use pleochroma::geometry::stone_metrics::{
+    SolidMesh, SolidMetrics, StoneProportions, measure_solid,
+};
 
 /// Shape measurements in width units (table in percentage points).
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -17,15 +19,28 @@ pub struct ShapeMeasures {
     pub girdle: Option<f64>,
 }
 impl ShapeMeasures {
-    pub(super) fn measure(
+    /// Measures `planes` and their closed `mesh`.
+    ///
+    /// Arranges the planes once more for the metrics; a caller that already holds them
+    /// uses [`Self::measure_with_metrics`].
+    pub(crate) fn measure(
         planes: &[Plane],
         mesh: &SolidMesh,
     ) -> Result<Self, PreservationViolation> {
         let m = measure_solid(planes).ok_or(PreservationViolation::Unrepresentable)?;
+        Self::measure_with_metrics(planes, mesh, &m)
+    }
+    /// The same measures from metrics of the same `planes` that the caller already holds,
+    /// without another arrangement walk for them.
+    pub(crate) fn measure_with_metrics(
+        planes: &[Plane],
+        mesh: &SolidMesh,
+        m: &SolidMetrics,
+    ) -> Result<Self, PreservationViolation> {
         if !m.width_axis.is_finite() || m.width_axis <= 0.0 {
             return Err(PreservationViolation::Unrepresentable);
         }
-        let p = StoneProportions::from_solid(&m, mesh, planes);
+        let p = StoneProportions::from_solid(m, mesh, planes);
         Ok(Self {
             aspect: m.length_axis / m.width_axis,
             table_percent: p.table_percent,

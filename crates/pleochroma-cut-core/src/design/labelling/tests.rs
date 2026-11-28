@@ -69,19 +69,24 @@ fn test_is_legacy_123_abc() {
     assert!(!is_legacy_123_abc("Pavilion Main"));
 }
 
+/// A name that only begins with the characters of the code does not show the code: `P10` is
+/// not `P1`.
 #[test]
-fn test_convert_legacy_facet_name() {
-    assert_eq!(convert_legacy_facet_name("1", Block::Pavilion, 1), "P1");
-    assert_eq!(convert_legacy_facet_name("2", Block::Pavilion, 2), "P2");
-    assert_eq!(convert_legacy_facet_name("A", Block::Crown, 1), "C1");
-    assert_eq!(convert_legacy_facet_name("B", Block::Crown, 2), "C2");
-    assert_eq!(convert_legacy_facet_name("G", Block::Girdle, 1), "G1");
-    assert_eq!(
-        convert_legacy_facet_name("T", Block::Crown, 1),
-        "T",
-        "the table's code is T"
-    );
-    assert_eq!(convert_legacy_facet_name("Table", Block::Crown, 1), "T");
+fn a_name_shows_its_code_only_when_it_continues_after_it() {
+    let tiers = vec![
+        pinned("P10", -40.0),
+        pinned("P2 Main", -42.0),
+        pinned("p3-low", -44.0),
+        pinned("P40", -46.0),
+        pinned("P5", -48.0),
+    ];
+    let labels = compute_tier_labels(&tiers);
+    assert_eq!(codes(&labels), ["P1", "P2", "P3", "P4", "P5"]);
+    assert_eq!(labels[0].display_name, "P1 (P10)");
+    assert_eq!(labels[1].display_name, "P2 Main");
+    assert_eq!(labels[2].display_name, "p3-low");
+    assert_eq!(labels[3].display_name, "P4 (P40)");
+    assert_eq!(labels[4].display_name, "P5");
 }
 
 /// The Standard Round Brilliant fixture is stored top-down (table first). Cut in order it
@@ -214,13 +219,37 @@ fn the_preform_rule_is_unchanged() {
     assert_eq!(codes(&labels), ["PF1", "P1"]);
 }
 
+/// The table and the culet are told by their angle, as the cutting order tells them: a facet
+/// that is only named "table" is cut in the crown section and numbered there.
 #[test]
-fn the_culet_and_a_table_named_by_hand_keep_their_codes() {
+fn the_culet_is_told_by_its_angle_and_a_table_named_by_hand_is_a_crown_facet() {
     let tiers = vec![
         pinned("Keel", -0.0),
         pinned("table", 12.0),
         pinned("Crown", 40.0),
+        pinned("Culet", -80.0),
     ];
     let labels = compute_tier_labels(&tiers);
-    assert_eq!(codes(&labels), ["Culet", "T", "C1"]);
+    assert_eq!(codes(&labels), ["Culet", "C1", "C2", "P1"]);
+    assert_eq!(labels[1].display_name, "C1 (table)");
+    assert_eq!(labels[3].display_name, "P1 (Culet)");
+}
+
+/// Two tiers at `+0.0` or two at `-0.0` have their own codes.
+#[test]
+fn a_second_table_or_culet_has_a_code_of_its_own() {
+    let tiers = vec![
+        pinned("Table", 0.0),
+        pinned("Table B", 0.0),
+        pinned("Keel", -0.0),
+        pinned("Keel B", -0.0),
+        pinned("Crown", 40.0),
+    ];
+    let labels = compute_tier_labels(&tiers);
+    assert_eq!(codes(&labels), ["T", "T2", "Culet", "Culet2", "C1"]);
+    assert_eq!(labels[0].display_name, "Table");
+    assert_eq!(labels[1].display_name, "Table 2");
+    assert_eq!(labels[3].display_name, "Culet 2");
+    let unique: std::collections::BTreeSet<&str> = codes(&labels).into_iter().collect();
+    assert_eq!(unique.len(), labels.len(), "no two tiers share a code");
 }

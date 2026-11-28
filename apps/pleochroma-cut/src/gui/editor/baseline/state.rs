@@ -397,7 +397,7 @@ impl Hub {
         };
         match run.handle.poll() {
             Poll::Running => self.run = Some(run),
-            Poll::Finished(scored) => self.land(&run, scored),
+            Poll::Finished(scored) => self.land(&run, *scored),
             Poll::Died => {
                 self.tilt_requested = false;
             }
@@ -562,8 +562,7 @@ impl Hub {
                     .baseline
                     .rescored_for
                     .as_ref()
-                    .map(|material| format!("Baseline re-scored for {material}."))
-                    .unwrap_or_default();
+                    .map_or_default(|material| format!("Baseline re-scored for {material}."));
                 let window_deg = display_tilt_window_deg();
                 let was =
                     displayed_figures(was, self.baseline.scored_profiles.as_deref(), window_deg);

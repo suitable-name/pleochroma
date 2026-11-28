@@ -240,7 +240,7 @@ pub fn select_overlay_layout(width: u32, height: u32, metric_count: usize) -> Ov
 }
 
 /// color for one metric reading, matching the live viewport HUD's own colors
-/// (`gem_viewport.slint`'s 5-point metrics row, `ui/theme.slint`'s palette) including
+/// (`gem_viewport/live_figures.slint`'s 5-point metrics row, `ui/theme.slint`'s palette) including
 /// its value-dependent thresholds for windowing/extinction -- brilliance is always
 /// `accent-emerald`, windowing turns `accent-ruby` above 10%, extinction turns
 /// `accent-amber` above 12%, otherwise both read `text-secondary`. Tilt brilliance

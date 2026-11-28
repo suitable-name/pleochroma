@@ -43,6 +43,7 @@ fn search_stage_code_round_trips_every_variant() {
         SearchStage::Polish,
         SearchStage::FinalFull,
         SearchStage::Screening,
+        SearchStage::Rows,
     ] {
         assert_eq!(SearchStage::from_code(stage.to_code()), stage);
     }

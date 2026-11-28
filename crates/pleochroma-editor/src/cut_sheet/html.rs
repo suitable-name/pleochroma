@@ -43,7 +43,7 @@ use pleochroma::{
     geometry::meet_solver::{Block, SolvedTier},
     optics::materials::GemMaterial,
 };
-use pleochroma_cut_core::{CrystalOrientation, CutSheetRow, Design};
+use pleochroma_cut_core::{CrystalOrientation, CutSheetRow, Design, SolveMismatch};
 use pleochroma_solid::diagram2d::{VectorView, view_to_svg};
 use std::fmt::Write as _;
 
@@ -139,24 +139,23 @@ enum Renderings<'a> {
 /// material's own `n_D` when the design is on one, so pass `&[]` only when no catalogue is at
 /// hand.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Same alignment contract as [`Design::cutting_sheet`]: `solved` must have one
+/// [`SolveMismatch`], the one [`Design::try_cutting_sheet`] returns: `solved` must have one
 /// entry per tier `design` currently has, in the same order.
-#[must_use]
 pub fn cutting_sheet_html(
     design: &Design,
     solved: &[SolvedTier],
     diagram: Option<&DiagramImage>,
     custom: &[GemMaterial],
-) -> String {
-    let layout = SheetLayout::build(design, solved, custom, &SheetDetails::from_design(design));
+) -> Result<String, SolveMismatch> {
+    let layout = SheetLayout::build(design, solved, custom, &SheetDetails::from_design(design))?;
     let vectors = render_vector_cut_views(design, solved, VECTOR_VIEW_WIDTH, VECTOR_VIEW_HEIGHT);
-    build_html(
+    Ok(build_html(
         &layout,
         vectors.as_ref(),
         diagram.map_or(Renderings::Missing, Renderings::Single),
-    )
+    ))
 }
 
 /// Builds `design`'s printable cutting instructions with explicit header `details`; `views`
@@ -166,17 +165,16 @@ pub fn cutting_sheet_html(
 /// line drawings drawn from `design` itself, and a design that does not close prints a notice
 /// in their place.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Same alignment contract as [`cutting_sheet_html`].
-#[must_use]
+/// See [`cutting_sheet_html`].
 pub fn cutting_sheet_html_with(
     design: &Design,
     solved: &[SolvedTier],
     views: Option<&CutViews>,
     custom: &[GemMaterial],
     details: &SheetDetails,
-) -> String {
+) -> Result<String, SolveMismatch> {
     cutting_sheet_html_with_default(design, solved, views, custom, None, details)
 }
 
@@ -185,10 +183,9 @@ pub fn cutting_sheet_html_with(
 /// The orientation is `LibraryMaterial::default_orientation` of its library row, as for
 /// [`SheetLayout::build_with_default`]. With `None` it is [`cutting_sheet_html_with`].
 ///
-/// # Panics
+/// # Errors
 ///
-/// Same alignment contract as [`cutting_sheet_html`].
-#[must_use]
+/// See [`cutting_sheet_html`].
 pub fn cutting_sheet_html_with_default(
     design: &Design,
     solved: &[SolvedTier],
@@ -196,14 +193,14 @@ pub fn cutting_sheet_html_with_default(
     custom: &[GemMaterial],
     stored_default: Option<CrystalOrientation>,
     details: &SheetDetails,
-) -> String {
-    let layout = SheetLayout::build_with_default(design, solved, custom, stored_default, details);
+) -> Result<String, SolveMismatch> {
+    let layout = SheetLayout::build_with_default(design, solved, custom, stored_default, details)?;
     let vectors = render_vector_cut_views(design, solved, VECTOR_VIEW_WIDTH, VECTOR_VIEW_HEIGHT);
-    build_html(
+    Ok(build_html(
         &layout,
         vectors.as_ref(),
         views.map_or(Renderings::Missing, Renderings::Four),
-    )
+    ))
 }
 
 /// The whole page for `layout`: the screen-only bar, the template, then the additional

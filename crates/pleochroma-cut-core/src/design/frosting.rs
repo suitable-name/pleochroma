@@ -37,11 +37,30 @@ use pleochroma::{
     },
     optics::raytracer::FacetFinish,
 };
-use pleochroma_formats::gcs::GcsTierFrosting;
+use pleochroma_formats::{asc::AscSchedule, gcs::GcsTierFrosting};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Two index-wheel positions this close are the same facet.
-const SAME_INDEX_EPSILON: f64 = 1e-6;
+pub(super) const SAME_INDEX_EPSILON: f64 = 1e-6;
+
+/// Whether two index-wheel positions are the same: they differ by less than
+/// [`SAME_INDEX_EPSILON`] after both are reduced modulo `gear` (a position at the gear is the
+/// position `0`). `gear` is the tooth count, at least one.
+pub(super) fn same_wheel_position(a: f64, b: f64, gear: f64) -> bool {
+    let diff = (a - b).rem_euclid(gear.max(1.0));
+    diff.min(gear.max(1.0) - diff) < SAME_INDEX_EPSILON
+}
+
+/// A plane as the bits of its normal and offset: two planes are the same arrangement entry
+/// exactly when their keys are equal.
+pub(super) const fn plane_key(plane: &(DVec3, f64)) -> [u64; 4] {
+    [
+        plane.0.x.to_bits(),
+        plane.0.y.to_bits(),
+        plane.0.z.to_bits(),
+        plane.1.to_bits(),
+    ]
+}
 
 /// How one tier is frosted. See the module docs.
 #[derive(Debug, Clone, PartialEq)]
@@ -79,12 +98,13 @@ impl TierFrosting {
         }
     }
 
-    /// Whether the facet at index-wheel position `index` is frosted.
+    /// Whether the facet at index-wheel position `index` is frosted, on a wheel of `gear` teeth:
+    /// a position at the gear is the position `0`.
     #[must_use]
-    pub fn covers(&self, index: f64) -> bool {
+    pub fn covers_on_gear(&self, index: f64, gear: f64) -> bool {
         match self {
             Self::Tier => true,
-            Self::Facets(list) => list.iter().any(|p| (p - index).abs() < SAME_INDEX_EPSILON),
+            Self::Facets(list) => list.iter().any(|&p| same_wheel_position(p, index, gear)),
         }
     }
 
@@ -115,10 +135,24 @@ impl Design {
     }
 
     /// Whether the tier CURRENTLY at `index` has any frosted facet (the whole tier or some
-    /// of its facets).
+    /// of its facets). A frosting that names positions the tier no longer has frosts nothing.
     #[must_use]
     pub fn tier_has_frosting(&self, index: usize) -> bool {
-        self.tier_frosting(index).is_some()
+        match self.tier_frosting(index) {
+            None => false,
+            Some(TierFrosting::Tier) => true,
+            Some(frosting) => self.tiers.get(index).is_some_and(|tier| {
+                let gear = self.index_wheel_gear();
+                tier.indices
+                    .iter()
+                    .any(|&at| frosting.covers_on_gear(at, gear))
+            }),
+        }
+    }
+
+    /// The index wheel's tooth count as the positions are compared: at least one.
+    pub(super) fn index_wheel_gear(&self) -> f64 {
+        f64::from(self.meta.gear_teeth_abs().max(1))
     }
 
     /// The frosting the tier at `index` would have with one facet flipped.
@@ -135,8 +169,13 @@ impl Design {
         let Some(tier) = self.tiers.get(index) else {
             return current;
         };
-        let covered = |at: f64| current.as_ref().is_some_and(|frosting| frosting.covers(at));
-        let is_target = |at: f64| (at - position).abs() < SAME_INDEX_EPSILON;
+        let gear = self.index_wheel_gear();
+        let covered = |at: f64| {
+            current
+                .as_ref()
+                .is_some_and(|frosting| frosting.covers_on_gear(at, gear))
+        };
+        let is_target = |at: f64| same_wheel_position(at, position, gear);
         if !tier.indices.iter().copied().any(is_target) {
             return current;
         }
@@ -169,22 +208,28 @@ impl Design {
             None => String::new(),
             Some(TierFrosting::Tier) => "Frosted".to_owned(),
             Some(frosting) => {
+                let gear = self.index_wheel_gear();
                 let facets = self.tiers.get(index).map_or(0, |tier| tier.indices.len());
                 let frosted = self.tiers.get(index).map_or(0, |tier| {
                     tier.indices
                         .iter()
-                        .filter(|&&at| frosting.covers(at))
+                        .filter(|&&at| frosting.covers_on_gear(at, gear))
                         .count()
                 });
-                format!("Frosted: {frosted} of {facets}")
+                if frosted == 0 {
+                    String::new()
+                } else {
+                    format!("Frosted: {frosted} of {facets}")
+                }
             }
         }
     }
 
-    /// Whether any tier of the design is frosted.
+    /// Whether any tier of the design is frosted: a frosting that names only positions its tier
+    /// no longer has does not count.
     #[must_use]
     pub fn has_frosting(&self) -> bool {
-        !self.tier_frosting.is_empty()
+        !self.tier_frosting.is_empty() && (0..self.tiers.len()).any(|i| self.tier_has_frosting(i))
     }
 
     /// [`PartialEq`]'s check for the frosting: equal by tier position, so two designs that
@@ -213,8 +258,14 @@ impl Design {
         let Ok(schedule) = self.try_to_asc_schedule_from_solved(solved) else {
             return Vec::new();
         };
-        let provenance = StandardGemCuts::asc_plane_provenance(&schedule);
-        let preform_len = self.preform.planes().len();
+        self.frosted_planes_of_schedule(&schedule)
+    }
+
+    /// [`Self::frosted_planes_from_solved`] from the schedule of the solve.
+    fn frosted_planes_of_schedule(&self, schedule: &AscSchedule) -> Vec<u32> {
+        let provenance = StandardGemCuts::asc_plane_provenance(schedule);
+        let preform_len = self.preform.plane_count();
+        let gear = self.index_wheel_gear();
         let mut frosted = BTreeSet::new();
         for (index, tier) in self.tiers.iter().enumerate() {
             let (Some(frosting), Some(planes)) = (self.tier_frosting(index), provenance.get(index))
@@ -227,7 +278,7 @@ impl Design {
                     TierFrosting::Facets(_) => tier
                         .indices
                         .get(slot)
-                        .is_some_and(|&position| frosting.covers(position)),
+                        .is_some_and(|&position| frosting.covers_on_gear(position, gear)),
                 };
                 if covered && let Ok(combined) = u32::try_from(preform_len + plane) {
                     frosted.insert(combined);
@@ -272,28 +323,26 @@ impl Design {
     /// stone does (cheater offsets included), so the match is exact.
     #[must_use]
     pub fn frosted_planes_in(&self, solved: &[SolvedTier], planes: &[(DVec3, f64)]) -> Vec<u32> {
-        let whole_frosted = self.frosted_planes_from_solved(solved);
+        if self.tier_frosting.is_empty() {
+            return Vec::new();
+        }
+        let Ok(schedule) = self.try_to_asc_schedule_from_solved(solved) else {
+            return Vec::new();
+        };
+        let whole_frosted = self.frosted_planes_of_schedule(&schedule);
         if whole_frosted.is_empty() {
             return Vec::new();
         }
-        let whole = self.planes_from_solved(solved);
-        let key = |plane: &(DVec3, f64)| {
-            [
-                plane.0.x.to_bits(),
-                plane.0.y.to_bits(),
-                plane.0.z.to_bits(),
-                plane.1.to_bits(),
-            ]
-        };
+        let whole = self.planes_from_schedule(&schedule);
         let frosted_keys: BTreeSet<[u64; 4]> = whole_frosted
             .iter()
             .filter_map(|&index| usize::try_from(index).ok().and_then(|i| whole.get(i)))
-            .map(key)
+            .map(plane_key)
             .collect();
         planes
             .iter()
             .enumerate()
-            .filter(|(_, plane)| frosted_keys.contains(&key(plane)))
+            .filter(|(_, plane)| frosted_keys.contains(&plane_key(plane)))
             .filter_map(|(index, _)| u32::try_from(index).ok())
             .collect()
     }
@@ -302,10 +351,12 @@ impl Design {
     /// for frosting, so the file is written polished. `None` for a design without frosting.
     #[must_use]
     pub fn asc_frosting_note(&self) -> Option<String> {
-        if self.tier_frosting.is_empty() {
+        let count = (0..self.tiers.len())
+            .filter(|&index| self.tier_has_frosting(index))
+            .count();
+        if count == 0 {
             return None;
         }
-        let count = self.tier_frosting.len();
         Some(format!(
             "The .asc format has no notation for frosting, so the {count} frosted {} will be \
              written polished. A Gem Cut Studio (.gcs) export or the design file keeps it.",
@@ -321,6 +372,7 @@ impl Design {
     pub fn apply_imported_frosting(&mut self, frosting: &[(usize, GcsTierFrosting)]) {
         self.ensure_tier_ids();
         self.tier_frosting.clear();
+        let gear = self.index_wheel_gear();
         for (position, how) in frosting {
             let (Some(tier), Some(&id)) = (self.tiers.get(*position), self.tier_ids.get(*position))
             else {
@@ -333,6 +385,20 @@ impl Design {
                         .iter()
                         .filter_map(|&slot| tier.indices.get(slot).copied()),
                 ),
+            };
+            // Every facet frosted one by one is the whole tier, the one value a toggle gives
+            // for that state.
+            let frosted = match frosted {
+                Some(TierFrosting::Facets(list))
+                    if !tier.indices.is_empty()
+                        && tier
+                            .indices
+                            .iter()
+                            .all(|&at| list.iter().any(|&p| same_wheel_position(p, at, gear))) =>
+                {
+                    Some(TierFrosting::Tier)
+                }
+                other => other,
             };
             if let Some(frosted) = frosted {
                 self.tier_frosting.insert(id, frosted);
@@ -350,6 +416,7 @@ impl Design {
         if self.tier_frosting.is_empty() {
             return Vec::new();
         }
+        let gear = self.index_wheel_gear();
         self.tiers
             .iter()
             .enumerate()
@@ -361,7 +428,7 @@ impl Design {
                             .indices
                             .iter()
                             .enumerate()
-                            .filter(|&(_, &index)| frosting.covers(index))
+                            .filter(|&(_, &index)| frosting.covers_on_gear(index, gear))
                             .map(|(slot, _)| slot)
                             .collect();
                         if slots.is_empty() {

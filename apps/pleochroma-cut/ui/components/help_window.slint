@@ -245,10 +245,56 @@ component HelpBlockView inherits VerticalLayout {
         }
     }
 
-    if root.block.kind == 6: HorizontalLayout {
+    // A figure: the picture with its caption under it, centered, aspect ratio kept. It is never
+    // drawn larger than its own pixels: the screenshots are 2x captures (the UI at twice its
+    // size), so its natural width is half its pixel width. It is also never wider than the
+    // reading column and never taller than 720 px (a phone-shaped capture would otherwise run
+    // two screens down). A figure the program has no picture for shows the caption alone.
+    if root.block.kind == 6: VerticalLayout {
         padding-left: root.block.indent * 20px;
+        padding-top: 4px;
+        padding-bottom: 4px;
+        spacing: 5px;
 
-        Rectangle {
+        if root.block.image.width > 0: Rectangle {
+            // The column's width comes from the layout; nothing here feeds back into it.
+            property <length> natural_width: root.block.image.width * 0.5px;
+            property <length> natural_height: root.block.image.height * 0.5px;
+            property <float> fit: min(1.0, min(self.width / self.natural_width, 720px / self.natural_height));
+            height: picture.height;
+
+            picture := Rectangle {
+                x: (parent.width - self.width) / 2;
+                width: parent.natural_width * parent.fit;
+                height: parent.natural_height * parent.fit;
+                background: Theme.bg-input;
+                border-radius: Theme.radius-sm;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+                clip: true;
+
+                Image {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    source: root.block.image;
+                    image-fit: contain;
+                    accessible-role: image;
+                    accessible-label: root.block.plain;
+                }
+            }
+        }
+
+        if root.block.image.width > 0: Text {
+            text: root.block.plain;
+            font-size: 11px;
+            color: Theme.text-muted;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+
+        if root.block.image.width <= 0: Rectangle {
             background: Theme.bg-input;
             border-radius: Theme.radius-sm;
             border-width: 1px;

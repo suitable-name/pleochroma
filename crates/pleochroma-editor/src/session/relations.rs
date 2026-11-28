@@ -29,14 +29,15 @@
 //!
 //! # Errors of the `apply` family
 //!
-//! [`EditorSession::apply`] and the actions built on it return a bare `EditError`, which
-//! has no room for a message. A refusal there carries the driven tier's index and keeps
-//! its typed reason for [`EditorSession::take_refusal`]; new code should call
+//! [`EditorSession::apply`] and the actions built on it return a bare `EditError`. A refusal
+//! there says its own cause (`EditRefusal::FollowsRelation` or
+//! `EditRefusal::RelationUnsatisfied`) with the relation's sentence, carries the driven
+//! tier's index, and keeps its typed reason for [`EditorSession::take_refusal`]; new code should call
 //! [`EditorSession::try_apply`] and show the [`SessionEditError`]'s text.
 
 use super::{EditChange, EditorSession};
 use pleochroma_cut_core::{
-    Design, Edit, EditError, History, OptimizeOutcome, TierId,
+    Design, Edit, EditError, EditRefusal, History, OptimizeOutcome, TierId,
     design::{RelationError, TierRelation},
 };
 use std::{fmt, time::Duration};
@@ -307,21 +308,45 @@ impl EditorSession {
         Ok(self.record_change(before, Some(&renumbering)))
     }
 
-    /// The bare `EditError` the `apply` family returns for `error`. A refusal keeps
-    /// its typed reason for [`Self::take_refusal`].
+    /// The bare `EditError` the `apply` family returns for `error`. A refusal because of a
+    /// relation keeps its typed reason for [`Self::take_refusal`], and the plain error says the
+    /// same thing: its cause is [`EditRefusal::FollowsRelation`] (the driven tier's position)
+    /// or [`EditRefusal::RelationUnsatisfied`] (position 0), and its detail is the refusal's own
+    /// sentence, which is also what its `Display` prints.
     pub(super) fn legacy_edit_error(&mut self, error: SessionEditError) -> EditError {
         let tier_count = self.design.tiers.len();
-        match error {
-            SessionEditError::Edit(error) => error,
-            refusal => {
-                let index = match &refusal {
-                    SessionEditError::Driven(driven) => driven.tier,
-                    _ => 0,
-                };
+        let plain = match &error {
+            SessionEditError::Edit(_) => None,
+            SessionEditError::Driven(driven) => Some(
+                EditError::at(driven.tier, tier_count)
+                    .because(EditRefusal::FollowsRelation)
+                    .with_detail(driven.to_string()),
+            ),
+            SessionEditError::Relation(relation) => Some(
+                EditError::at(0, tier_count)
+                    .because(EditRefusal::RelationUnsatisfied)
+                    .with_detail(relation.to_string()),
+            ),
+        };
+        match (error, plain) {
+            (SessionEditError::Edit(error), _) => error,
+            (refusal, plain) => {
                 self.refusal = Some(refusal);
-                EditError { index, tier_count }
+                plain.unwrap_or_else(|| EditError::at(0, tier_count))
             }
         }
+    }
+
+    /// The sentence to show before an orbit is completed or a member is added when the
+    /// symmetry order does not divide the gear: the added positions then fall between the
+    /// teeth of the index wheel ([`Design::orbit_step_is_whole`]). `None` when every position
+    /// lands on a whole tooth.
+    #[must_use]
+    pub fn orbit_step_warning(&self) -> Option<&'static str> {
+        (!self.design.orbit_step_is_whole()).then_some(
+            "The symmetry order does not divide the index gear, so the added facets fall \
+             between the teeth of the index wheel.",
+        )
     }
 
     /// The typed reason the last edit of the `apply` family was refused because of

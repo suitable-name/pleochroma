@@ -168,14 +168,14 @@ pub(crate) const fn color_space_of(job: &RenderJobFile) -> JobColorSpace {
     }
 }
 
-pub(crate) fn set_samples(job: &mut RenderJobFile, samples: u32) {
+pub(crate) const fn set_samples(job: &mut RenderJobFile, samples: u32) {
     match &mut job.kind {
         JobKind::Still(still) => still.samples_per_pixel = samples,
         JobKind::TiltVideo(video) => video.samples_per_pixel = samples,
     }
 }
 
-fn set_color_space(job: &mut RenderJobFile, space: JobColorSpace) {
+const fn set_color_space(job: &mut RenderJobFile, space: JobColorSpace) {
     match &mut job.kind {
         JobKind::Still(still) => still.color_space = space,
         JobKind::TiltVideo(video) => video.color_space = space,
@@ -242,7 +242,7 @@ impl JobEdit {
     ///
     /// A video name is not a name in this sense: it is part of the frame folder.
     #[must_use]
-    pub fn only_label_or_name(&self) -> bool {
+    pub const fn only_label_or_name(&self) -> bool {
         self.target.is_none()
             && self.transfer.is_none()
             && self.size.is_none()
@@ -277,7 +277,7 @@ impl JobEdit {
         material_changed || axes_changed || video.curves.is_none()
     }
 
-    fn has_video_fields(&self) -> bool {
+    const fn has_video_fields(&self) -> bool {
         self.fps.is_some()
             || self.keep_frames.is_some()
             || self.video_name.is_some()
@@ -556,7 +556,13 @@ fn frame_count(start_deg: f64, end_deg: f64, step_deg: f64) -> usize {
 }
 
 /// The angle of frame `index` of `total`; the last frame is pinned to `end_deg`.
-fn frame_angle(start_deg: f64, end_deg: f64, step_deg: f64, index: usize, total: usize) -> f64 {
+const fn frame_angle(
+    start_deg: f64,
+    end_deg: f64,
+    step_deg: f64,
+    index: usize,
+    total: usize,
+) -> f64 {
     if total == 0 {
         start_deg
     } else if index + 1 >= total {

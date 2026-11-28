@@ -93,21 +93,34 @@ fn jump(ctx: &Ctx, position: i32) {
                 )
             });
         }
+        // A jump over finish-only steps (either direction) moved no mast: a solve that was
+        // current before it stays current. A failed replay is stale.
+        if let Ok(done) = &outcome
+            && done.change.is_some()
+        {
+            app.keep_solve_after_jump(done.finish_only);
+        }
         Some(outcome)
     });
     match result {
         None => {}
         Some(Ok(done)) => {
             if done.change.is_some() {
-                // A jump walks many steps; which tiers they touched is not tracked.
-                inspector::finish(ctx, Dirty::All);
+                // A jump walks many steps; which tiers they touched is not tracked, except
+                // that a finish-only jump touched none.
+                let dirty = if done.finish_only {
+                    Dirty::Tiers(std::collections::BTreeSet::new())
+                } else {
+                    Dirty::All
+                };
+                inspector::finish_jump(ctx, dirty);
                 show_message(ctx, MessageKind::Info, &jump_message(done.position));
             }
         }
         Some(Err(failure)) => {
             // Some steps may have been walked before the one that failed.
             if failure.change.is_some() {
-                inspector::finish(ctx, Dirty::All);
+                inspector::finish_jump(ctx, Dirty::All);
             }
             show_message(
                 ctx,

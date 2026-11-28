@@ -6,13 +6,14 @@
 use pleochroma::renderer::gpu::{GpuContext, estimator_check, transport_check};
 
 use crate::common::{
-    report_furnace_components, report_image_comparison_material, report_transport_ulp_check,
+    furnace_has_samples, report_furnace_components, report_image_comparison_material,
+    report_transport_ulp_check,
 };
 
 fn report_furnace_nee_equality_scattering(ctx: &GpuContext) -> bool {
     print!("[Furnace, NEE scattering] furnace anchor (HdrMap NEE + MIS on scattering medium) ... ");
     let result = estimator_check::run_furnace_nee_equality_scattering(ctx);
-    let passed = result.passed_scattering();
+    let passed = result.passed_scattering() && furnace_has_samples(&result);
     println!("{}", if passed { "PASS" } else { "FAIL" });
     println!(
         "  analytic target XYZ = {:?}",
@@ -45,7 +46,7 @@ fn report_furnace_nee_equality_scattering(ctx: &GpuContext) -> bool {
 fn report_furnace_nee_equality_frosted(ctx: &GpuContext) -> bool {
     print!("[Furnace, NEE frosted] furnace anchor (HdrMap NEE + MIS on frosted girdle) ... ");
     let result = estimator_check::run_furnace_nee_equality_frosted(ctx);
-    let passed = result.passed_frosted_girdle();
+    let passed = result.passed_frosted_girdle() && furnace_has_samples(&result);
     println!("{}", if passed { "PASS" } else { "FAIL" });
     println!(
         "  analytic target XYZ = {:?}",
@@ -92,10 +93,6 @@ pub fn run_finding_g7_nee_checks(ctx: &GpuContext) -> bool {
         report_transport_ulp_check("dist2d_sample", &transport_check::run_dist2d_sample(ctx));
     let dist2d_pdf_passed =
         report_transport_ulp_check("dist2d_pdf", &transport_check::run_dist2d_pdf(ctx));
-    let nee_frosted_passed = report_transport_ulp_check(
-        "nee_frosted_exterior",
-        &transport_check::run_nee_frosted_exterior(ctx),
-    );
     let nee_hg_passed =
         report_transport_ulp_check("nee_hg_scatter", &transport_check::run_nee_hg_scatter(ctx));
     let furnace_nee_scattering_passed = report_furnace_nee_equality_scattering(ctx);
@@ -109,7 +106,6 @@ pub fn run_finding_g7_nee_checks(ctx: &GpuContext) -> bool {
         && dist1d_find_bucket_passed
         && dist2d_sample_passed
         && dist2d_pdf_passed
-        && nee_frosted_passed
         && nee_hg_passed
         && furnace_nee_scattering_passed
         && furnace_nee_frosted_passed

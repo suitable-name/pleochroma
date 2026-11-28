@@ -119,7 +119,7 @@ pub(super) fn compute_channel_transmission(
 ///   - k's own ray escapes the gem (the common case): its contribution is folded
 ///     directly into `exit.split_radiance[k]` (`transmitted_intensity * env_spectral`,
 ///     the same product shape `accumulate_miss_radiance` uses for the shared path).
-///   - k's own ray instead re-enters the gem (a convex one, or a concave one whose
+///   - k's own ray instead re-enters the gem (only a concave one, whose
 ///     cavity it crossed -- the common case there): tracing further is
 ///     unbounded work this design declines, so nothing is added to `split_radiance` --
 ///     a pure energy-loss truncation, exactly like hitting `max_bounces` or a Russian

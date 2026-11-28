@@ -31,7 +31,7 @@ const FILE_LOG_TARGETS: [&str; 3] = ["wgpu_core", "wgpu_hal", "naga"];
 
 /// Installs the logger, the panic hooks and the `tracing` subscriber. Safe to call more
 /// than once; only the first call has an effect.
-pub(crate) fn init() {
+pub fn init() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         let debug_build = cfg!(debug_assertions);
@@ -165,19 +165,19 @@ impl<'a> MakeWriter<'a> for LogMakeWriter {
     }
 
     fn make_writer_for(&'a self, meta: &Metadata<'_>) -> Self::Writer {
-        LogLine::new(to_log_level(meta.level()))
+        LogLine::new(to_log_level(*meta.level()))
     }
 }
 
 /// Maps a `tracing` level to the `log` level with the same meaning.
-fn to_log_level(level: &Level) -> log::Level {
-    if *level == Level::ERROR {
+fn to_log_level(level: Level) -> log::Level {
+    if level == Level::ERROR {
         log::Level::Error
-    } else if *level == Level::WARN {
+    } else if level == Level::WARN {
         log::Level::Warn
-    } else if *level == Level::INFO {
+    } else if level == Level::INFO {
         log::Level::Info
-    } else if *level == Level::DEBUG {
+    } else if level == Level::DEBUG {
         log::Level::Debug
     } else {
         log::Level::Trace

@@ -265,7 +265,6 @@ fn run_command(ctx: &Ctx, ui: &AppWindow, command: Command) -> Result<(), Stop> 
         Command::AdoptAll => table_model.invoke_adopt_all(),
         Command::Snapshot => ui.global::<SnapshotModel>().invoke_take(),
         Command::Compare => ui.global::<SnapshotModel>().invoke_compare(),
-        Command::LiveRender => show_tab(ui, judge::RENDER_TAB),
         Command::Snap => {
             show_tab(ui, judge::SOLID_TAB);
             let manip = ui.global::<ManipulateModel>();

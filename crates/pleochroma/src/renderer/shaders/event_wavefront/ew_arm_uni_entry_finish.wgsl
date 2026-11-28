@@ -23,8 +23,8 @@ fn ew_arm_uni_entry_finish(@builtin(global_invocation_id) gid: vec3<u32>) {
     ew_hit_store(i, h);
 
     if (h.split_mask != 0u) {
-        ray_core[i].ray_meta.z = TAG_SPLIT;
+        ew_set_tag(i, TAG_SPLIT);
     } else {
-        ray_core[i].ray_meta.z = TAG_TAIL;
+        ew_set_tag(i, TAG_TAIL);
     }
 }

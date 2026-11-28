@@ -9,7 +9,7 @@
 //! only way the stored bands change.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fmt::Write as _,
     sync::{
         Arc,
@@ -22,8 +22,11 @@ use pleochroma::{
     optics::{
         chromophore::{
             ChromophoreCatalogue, ChromophoreData, ColorRecipe, GlowStrength, HostData,
-            ResolvedBands, SolveResult, UV365_NM, UV395_NM, UvGlow, fluorescence_report,
-            garnet_optics, resolve, species_element,
+            ResolvedBands, SolveResult, TreatmentData, UV365_NM, UV395_NM, UvGlow,
+            fermi::{
+                self, Atmosphere, FermiData, FermiInput, FermiMode, FermiState, Growth, Verdict,
+            },
+            fluorescence_report, garnet_optics, resolve,
         },
         materials::{CrystalSystem, GemMaterial, OpticalCharacter},
     },
@@ -205,11 +208,7 @@ pub fn drivers(c: &ChromophoreData) -> Vec<String> {
 fn absorbers(c: &ChromophoreData) -> Vec<String> {
     match c.kind.as_str() {
         "end_member" => c.end_member.iter().cloned().collect(),
-        "ivct_pair" => c
-            .partners
-            .iter()
-            .map(|p| species_element(p).to_string())
-            .collect(),
+        "ivct_pair" => c.pair_elements().into_iter().map(str::to_owned).collect(),
         _ if c.conc_unit == "intensity" => Vec::new(),
         _ => c.elements.clone(),
     }
@@ -250,26 +249,148 @@ pub fn typical_amount(host: &HostData, id: &str) -> f64 {
     if best > 0.0 { best.min(max) } else { 0.1 * max }
 }
 
-/// The host's valence split under the recipe's treatments, an element counting as present when
-/// its amount is positive: the one definition of "the recipe's split" every bound below uses (a
-/// species whose fraction is 0 in it cannot absorb and contributes no bound).
-fn recipe_split(host: &HostData, recipe: &ColorRecipe) -> BTreeMap<String, BTreeMap<String, f64>> {
-    host.treated_split(&recipe.treatments, &|x| recipe.amount(x) > 0.0)
+/// How much of `id`, in its own unit, makes one unit of its share: one ppma of all atoms with
+/// growth chemistry (so the shares are shares of the dopant atoms), else a typical amount.
+fn share_unit_size(host: &HostData, id: &str, growth: bool) -> f64 {
+    if growth {
+        let n_in = host.n_site_for_unit(&item_unit(host, id));
+        let n_ppma = host.n_site_for_unit("ppma_all");
+        if n_in > 0.0 && n_ppma > 0.0 {
+            return n_ppma / n_in;
+        }
+    }
+    typical_amount(host, id).max(1e-12)
+}
+
+/// The shares of a recipe's items: `(id, amount in share units)`.
+fn share_units(host: &HostData, recipe: &ColorRecipe) -> Vec<(String, f64)> {
+    let growth = recipe.fermi.is_some() && host.fermi.is_some();
+    recipe
+        .entries
+        .iter()
+        .map(|e| {
+            (
+                e.id.clone(),
+                e.amount / share_unit_size(host, &e.id, growth),
+            )
+        })
+        .collect()
+}
+
+/// The elements the add list offers: for a host with a Fermi model, all of them with growth
+/// chemistry and only the elements of the fixed valence split without it. A missing recipe
+/// counts as one with growth chemistry (a new recipe of such a host starts with it).
+fn offered_elements(
+    catalogue: &ChromophoreCatalogue,
+    host_id: &str,
+    recipe: Option<&ColorRecipe>,
+) -> Vec<String> {
+    let has_fermi = catalogue.host(host_id).is_some_and(|h| h.fermi.is_some());
+    if has_fermi && recipe.is_some_and(|r| r.fermi.is_none()) {
+        catalogue.fixed_split_elements(host_id)
+    } else {
+        catalogue.selectable_elements(host_id)
+    }
+}
+
+/// The treatments the picker offers for the recipe's present elements. With growth chemistry:
+/// every treatment of the host that sets Fermi conditions (an anneal or a diffusion re-settles
+/// the charge states whatever the dopants). Without it: those whose required elements are
+/// present, leaving out a treatment that only exists as growth-chemistry conditions.
+fn valid_treatments<'a>(
+    catalogue: &'a ChromophoreCatalogue,
+    host: &'a HostData,
+    recipe: &ColorRecipe,
+    present: &[&str],
+) -> Vec<&'a TreatmentData> {
+    if recipe.fermi.is_some() && host.fermi.is_some() {
+        return host
+            .treatments
+            .iter()
+            .filter(|t| t.fermi.is_some())
+            .collect();
+    }
+    catalogue
+        .selectable_treatments(&host.id, present)
+        .into_iter()
+        .filter(|t| t.fermi.is_none() || !t.effects.is_empty())
+        .collect()
+}
+
+/// The word of an atmosphere in the UI.
+#[must_use]
+pub const fn atmosphere_label(atmosphere: Atmosphere) -> &'static str {
+    match atmosphere {
+        Atmosphere::Reducing => "Reducing",
+        Atmosphere::Neutral => "Neutral",
+        Atmosphere::Oxidizing => "Oxidizing",
+        Atmosphere::StronglyOxidizing => "Strongly Oxidizing",
+    }
+}
+
+/// The gas of an atmosphere (plan decision D6): hydrogen, argon, air, oxygen.
+const fn atmosphere_gas(atmosphere: Atmosphere) -> &'static str {
+    match atmosphere {
+        Atmosphere::Reducing => "H2",
+        Atmosphere::Neutral => "Ar",
+        Atmosphere::Oxidizing => "air",
+        Atmosphere::StronglyOxidizing => "O2",
+    }
+}
+
+/// Kelvin to degrees Celsius.
+const fn celsius(kelvin: f64) -> f64 {
+    kelvin - 273.15
+}
+
+/// The hint of a treatment that sets growth-chemistry conditions: "Re-sets the charge states at
+/// 1750 °C in O2."
+fn treatment_hint(t: &TreatmentData) -> Option<String> {
+    let c = t.fermi?;
+    Some(format!(
+        "Re-sets the charge states at {:.0} \u{b0}C in {}.",
+        celsius(c.temperature_k),
+        atmosphere_gas(c.atmosphere)
+    ))
+}
+
+/// The largest total of a recipe's items in ppma of all atoms (the sum of the elements' own
+/// maxima); the total slider's log scale runs up to it.
+fn total_max_ppma(host: &HostData, recipe: &ColorRecipe) -> f64 {
+    let sum: f64 = recipe
+        .entries
+        .iter()
+        .filter_map(|e| host.fermi.as_ref()?.element(&e.id))
+        .map(|e| e.max_ppma)
+        .sum();
+    sum.max(1.0)
 }
 
 /// Why `id` cannot be added to the recipe right now (`None`: it can). Derived only from the
-/// catalogue and the recipe: a missing usable range (under the recipe's treatments), a full
+/// catalogue and the recipe: a missing usable range (under the recipe's split: the Fermi model's
+/// for a recipe with growth chemistry, else the host's under its treatments), a full
 /// end-member budget, partner elements that already fill a range they share with `id`, a
 /// chromophore whose `requires` / `excludes` name another chromophore of the host by id, or a
 /// centre only a treatment creates.
 #[must_use]
 pub fn impossible_reason(host: &HostData, recipe: &ColorRecipe, id: &str) -> Option<String> {
+    impossible_reason_in(host, recipe, id, &fermi::recipe_split(host, recipe))
+}
+
+/// [`impossible_reason`] with the recipe's split already worked out (one neutrality solve serves
+/// every item of the add list).
+fn impossible_reason_in(
+    host: &HostData,
+    recipe: &ColorRecipe,
+    id: &str,
+    split: &fermi::Split,
+) -> Option<String> {
     let chromos: Vec<&ChromophoreData> = host
         .chromophores
         .iter()
         .filter(|c| c.is_offered() && drivers(c).iter().any(|d| d == id))
         .collect();
-    if chromos.is_empty() || host.element_conc_max_split(id, &recipe_split(host, recipe)) <= 0.0 {
+    if chromos.is_empty() || host.element_conc_max_split(id, split) <= 0.0 {
         return Some("no usable concentration range in the data".to_string());
     }
     let present: BTreeSet<&str> = recipe
@@ -347,14 +468,35 @@ fn chromophore_block(
     None
 }
 
-/// Confidence ranking, worst first.
+/// Confidence ranking, worst first. The growth-chemistry tiers sit where their meaning puts
+/// them: a grower's description is an estimate, a derived or transferred value is secondary.
 fn confidence_rank(confidence: &str) -> u8 {
     match confidence {
         "unknown" => 0,
-        "estimate" => 1,
-        "secondary" => 2,
+        "estimate" | "described" => 1,
+        "secondary" | "derived" | "transferred" => 2,
         _ => 3,
     }
+}
+
+/// The tier word shown on a chromophore row for the growth-chemistry tiers of the data
+/// (`measured`, `derived`, `transferred`, `described`); `None` for every older confidence value.
+#[must_use]
+pub fn tier_label(confidence: &str) -> Option<&'static str> {
+    match confidence {
+        "measured" => Some("Measured"),
+        "derived" | "transferred" => Some("Estimated"),
+        "described" => Some("From a grower's description"),
+        _ => None,
+    }
+}
+
+/// Whether the data behind a confidence value are an estimate (the amber note on a row).
+fn is_estimated_confidence(confidence: &str) -> bool {
+    matches!(
+        confidence,
+        "estimate" | "unknown" | "derived" | "transferred" | "described"
+    )
 }
 
 /// Per-item data confidence: the worst confidence of the offered chromophores/bands that
@@ -423,7 +565,7 @@ pub fn host_banner(host: &HostData) -> Option<String> {
     }
     let estimates = offered
         .iter()
-        .filter(|c| matches!(c.confidence.as_str(), "estimate" | "unknown"))
+        .filter(|c| is_estimated_confidence(&c.confidence))
         .count();
     let detail = if estimates > 0 {
         format!(
@@ -565,6 +707,8 @@ pub struct SolveJob {
     pub reference_path_mm: f32,
     /// Locked `(id, amount)` entries the solver keeps.
     pub locked: Vec<(String, f64)>,
+    /// The growth chemistry the solved recipe gets (`None`: the fixed valence split).
+    pub fermi: Option<FermiInput>,
     /// Set when a newer job superseded this one.
     pub cancel: Arc<AtomicBool>,
 }
@@ -691,6 +835,13 @@ impl PhysicsState {
     fn blank_recipe(&self, catalogue: &ChromophoreCatalogue) -> ColorRecipe {
         let mut recipe = ColorRecipe::new(self.host_id.clone(), catalogue.data_version);
         recipe.reference_path_mm = default_reference_path_mm(self.stone_width_mm);
+        // A new recipe of a host with a Fermi model starts with growth chemistry.
+        if catalogue
+            .host(&self.host_id)
+            .is_some_and(|h| h.fermi.is_some())
+        {
+            recipe.fermi = Some(FermiInput::default());
+        }
         refresh(&mut recipe, catalogue);
         recipe
     }
@@ -728,7 +879,7 @@ impl PhysicsState {
     ) -> Option<SolveJob> {
         self.cancel_solves();
         if let Some(rgb) = fantasy_rgb_from_dialog {
-            self.mode.fantasy_rgb = rgb;
+            self.mode.set_fantasy_rgb(rgb);
         }
         if !physics {
             self.mode.switch_to_fantasy();
@@ -754,7 +905,7 @@ impl PhysicsState {
     /// exists in Fantasy mode, so this changes nothing there; with it hidden the picker is also
     /// offered over a stored physics recipe.
     pub const fn set_fantasy_pick(&mut self, rgb: [f32; 3]) {
-        self.mode.fantasy_rgb = rgb;
+        self.mode.set_fantasy_rgb(rgb);
         self.mode.active = ActiveColor::Fantasy;
         self.fantasy_picked = true;
     }
@@ -772,7 +923,7 @@ impl PhysicsState {
         self.cancel_solves();
         match rgb {
             Some(rgb) => {
-                self.mode.fantasy_rgb = rgb;
+                self.mode.set_fantasy_rgb(rgb);
                 self.mode.active = ActiveColor::Fantasy;
             }
             None => self.mode.switch_to_fantasy(),
@@ -817,7 +968,7 @@ impl PhysicsState {
         };
         self.recipe().map_or_else(
             || host.element_conc_max(id),
-            |recipe| host.element_conc_max_split(id, &recipe_split(host, recipe)),
+            |recipe| host.element_conc_max_split(id, &fermi::recipe_split(host, recipe)),
         )
     }
 
@@ -876,16 +1027,8 @@ impl PhysicsState {
         let Some(recipe) = self.recipe() else {
             return;
         };
-        let units: Vec<(String, f64)> = recipe
-            .entries
-            .iter()
-            .map(|e| {
-                (
-                    e.id.clone(),
-                    e.amount / typical_amount(host, &e.id).max(1e-12),
-                )
-            })
-            .collect();
+        let growth = recipe.fermi.is_some() && host.fermi.is_some();
+        let units = share_units(host, recipe);
         let total: f64 = units.iter().map(|(_, u)| u).sum();
         if total <= 0.0 || units.len() < 2 {
             return;
@@ -914,7 +1057,7 @@ impl PhysicsState {
             .map(|(k, u)| {
                 (
                     k.clone(),
-                    u * typical_amount(host, k),
+                    u * share_unit_size(host, k, growth),
                     self.max_for(k, catalogue),
                 )
             })
@@ -976,8 +1119,7 @@ impl PhysicsState {
         let Some(host) = catalogue.host(&self.host_id) else {
             return false;
         };
-        if !catalogue
-            .selectable_elements(&self.host_id)
+        if !offered_elements(catalogue, &self.host_id, self.recipe())
             .iter()
             .any(|e| e == id)
         {
@@ -1026,11 +1168,12 @@ impl PhysicsState {
             .map(|e| e.id.clone())
             .collect();
         let present_refs: Vec<&str> = present.iter().map(String::as_str).collect();
-        let valid: BTreeSet<String> = catalogue
-            .selectable_treatments(&host_id, &present_refs)
-            .iter()
-            .map(|t| t.id.clone())
-            .collect();
+        let valid: BTreeSet<String> = catalogue.host(&host_id).map_or_else(BTreeSet::new, |host| {
+            valid_treatments(catalogue, host, recipe, &present_refs)
+                .iter()
+                .map(|t| t.id.clone())
+                .collect()
+        });
         recipe.treatments.retain(|t| valid.contains(t));
         refresh(recipe, catalogue);
         self.after_edit(id, catalogue);
@@ -1057,6 +1200,152 @@ impl PhysicsState {
             recipe.treatments.push(id.to_string());
         } else {
             recipe.treatments.retain(|t| t != id);
+        }
+        refresh(recipe, catalogue);
+    }
+
+    // ---- growth chemistry ----
+
+    /// Switches growth chemistry on or off (undoable). On: the recipe gets the default conditions
+    /// (melt, neutral atmosphere, charge states from the dopants) and keeps only the treatments
+    /// that set Fermi conditions. Off: the old fixed valence split, so the elements and
+    /// treatments only growth chemistry knows are dropped. Does nothing for a host without a
+    /// Fermi model.
+    pub fn set_growth_chemistry(&mut self, on: bool, catalogue: &ChromophoreCatalogue) {
+        let Some(host) = catalogue.host(&self.host_id).filter(|h| h.fermi.is_some()) else {
+            return;
+        };
+        if self.recipe().is_some_and(|r| r.fermi.is_some()) == on {
+            return;
+        }
+        self.push_history();
+        let fixed: BTreeSet<String> = catalogue
+            .fixed_split_elements(&self.host_id)
+            .into_iter()
+            .collect();
+        let recipe = self.recipe_mut(catalogue);
+        if on {
+            recipe.fermi = Some(FermiInput::default());
+            recipe.treatments.retain(|t| {
+                host.treatments
+                    .iter()
+                    .any(|x| &x.id == t && x.fermi.is_some())
+            });
+        } else {
+            recipe.fermi = None;
+            let dropped: Vec<String> = recipe
+                .entries
+                .iter()
+                .filter(|e| !fixed.contains(&e.id))
+                .map(|e| e.id.clone())
+                .collect();
+            for id in &dropped {
+                recipe.remove_entry(id);
+            }
+            recipe.treatments.retain(|t| {
+                host.treatments
+                    .iter()
+                    .any(|x| &x.id == t && !x.effects.is_empty())
+            });
+        }
+        refresh(recipe, catalogue);
+    }
+
+    /// Changes the growth conditions of a recipe with growth chemistry in one undo step (nothing
+    /// is recorded when `edit` leaves them as they were).
+    fn edit_fermi(&mut self, catalogue: &ChromophoreCatalogue, edit: impl FnOnce(&mut FermiInput)) {
+        let Some(before) = self.recipe().and_then(|r| r.fermi) else {
+            return;
+        };
+        let mut after = before;
+        edit(&mut after);
+        if after == before {
+            return;
+        }
+        self.push_history();
+        let recipe = self.recipe_mut(catalogue);
+        recipe.fermi = Some(after);
+        refresh(recipe, catalogue);
+    }
+
+    /// Chooses how the crystal is grown.
+    pub fn set_growth(&mut self, growth: Growth, catalogue: &ChromophoreCatalogue) {
+        self.edit_fermi(catalogue, |f| f.growth = growth);
+    }
+
+    /// Chooses the growth atmosphere.
+    pub fn set_atmosphere(&mut self, atmosphere: Atmosphere, catalogue: &ChromophoreCatalogue) {
+        self.edit_fermi(catalogue, |f| f.atmosphere = atmosphere);
+    }
+
+    /// Chooses between the Fermi level of the dopants and a fixed one. Fixed starts at the level
+    /// the dopants give now (to 0.01 eV), so the charge states do not jump.
+    pub fn set_fermi_fixed(&mut self, fixed: bool, catalogue: &ChromophoreCatalogue) {
+        let start = self
+            .recipe()
+            .and_then(|r| fermi::recipe_state(catalogue, r))
+            .map_or(0.0, |s| (s.natural_ef_ev * 100.0).round() / 100.0);
+        self.edit_fermi(catalogue, |f| {
+            f.mode = match (fixed, f.mode) {
+                (true, FermiMode::FromDopants) => FermiMode::Fixed { ef_ev: start },
+                (true, kept @ FermiMode::Fixed { .. }) => kept,
+                (false, _) => FermiMode::FromDopants,
+            };
+        });
+    }
+
+    /// A drag step of the fixed Fermi level slider, in eV above the valence band (see
+    /// [`Self::release`]). Switches to the fixed mode when it is not on.
+    pub fn set_fermi_level(&mut self, ef_ev: f64, catalogue: &ChromophoreCatalogue) {
+        let Some(gap) = catalogue
+            .host(&self.host_id)
+            .and_then(|h| h.fermi.as_ref())
+            .map(|f| f.band_gap_ev)
+        else {
+            return;
+        };
+        if !ef_ev.is_finite() || self.recipe().is_none_or(|r| r.fermi.is_none()) {
+            return;
+        }
+        self.begin_drag();
+        let recipe = self.recipe_mut(catalogue);
+        if let Some(input) = recipe.fermi.as_mut() {
+            input.mode = FermiMode::Fixed {
+                ef_ev: ef_ev.clamp(0.0, gap),
+            };
+        }
+        refresh(recipe, catalogue);
+    }
+
+    /// A drag step of the total-amount slider (position `0..=1` on a log scale up to the sum of
+    /// the items' maxima): every item keeps its share and the total in ppma of all atoms moves
+    /// there (see [`Self::release`]).
+    pub fn set_total_pos(&mut self, pos: f64, catalogue: &ChromophoreCatalogue) {
+        let Some(host) = catalogue.host(&self.host_id) else {
+            return;
+        };
+        let Some(recipe) = self.recipe().filter(|r| r.fermi.is_some()) else {
+            return;
+        };
+        let parts: Vec<(String, f64, f64)> = recipe
+            .entries
+            .iter()
+            .map(|e| {
+                let size = share_unit_size(host, &e.id, true);
+                (e.id.clone(), e.amount / size, size)
+            })
+            .collect();
+        let total: f64 = parts.iter().map(|p| p.1).sum();
+        if total <= 0.0 {
+            return;
+        }
+        let max_total = total_max_ppma(host, recipe);
+        let target = pos_to_amount(pos, max_total).max(LOG_SPAN * max_total);
+        let scale = target / total;
+        self.begin_drag();
+        let recipe = self.recipe_mut(catalogue);
+        for (id, ppma, size) in parts {
+            recipe.set_amount(&id, ppma * scale * size);
         }
         refresh(recipe, catalogue);
     }
@@ -1120,22 +1409,20 @@ impl PhysicsState {
         if let Some(srgb) = srgb {
             self.target = Some(Target { lab, srgb });
         }
-        let locked: Vec<(String, f64)> = self
-            .recipe()
-            .map(|r| {
-                r.entries
-                    .iter()
-                    .filter(|e| self.locked.contains(&e.id))
-                    .map(|e| (e.id.clone(), e.amount))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let locked: Vec<(String, f64)> = self.recipe().map_or_default(|r| {
+            r.entries
+                .iter()
+                .filter(|e| self.locked.contains(&e.id))
+                .map(|e| (e.id.clone(), e.amount))
+                .collect()
+        });
         SolveJob {
             generation: self.generation,
             host: self.host_id.clone(),
             target_lab: lab,
             reference_path_mm: self.reference_path_mm(),
             locked,
+            fermi: self.recipe().and_then(|r| r.fermi),
             cancel,
         }
     }
@@ -1214,11 +1501,22 @@ impl PhysicsState {
         let blank = |r: &ColorRecipe| r.entries.is_empty() && r.treatments.is_empty();
         match (&self.mode.last_recipe, self.is_physics()) {
             // A free fantasy pick lives only in the payload: it must be saved.
-            _ if self.fantasy_picked => self.mode.to_json(),
+            _ if self.fantasy_picked => self.serialised_mode(),
             (None, false) => String::new(),
             (Some(r), false) if self.baseline.last_recipe.is_none() && blank(r) => String::new(),
-            _ => self.mode.to_json(),
+            _ => self.serialised_mode(),
         }
+    }
+
+    /// The mode as JSON. A mode holding a number JSON cannot carry (not finite) gives the text
+    /// the dialog was opened with instead, so a save never stores a recipe that reads back as none.
+    fn serialised_mode(&self) -> String {
+        self.mode.try_to_json().unwrap_or_else(|| {
+            tracing::warn!(
+                "The color recipe holds a number that cannot be stored; it is not saved"
+            );
+            self.opened_json.clone()
+        })
     }
 
     /// The dialog opened over a stored recipe and nothing has changed since (not the mode, the
@@ -1263,6 +1561,10 @@ impl PhysicsState {
         };
         view.optics_locked = true;
         self.fill_rows(&mut view, catalogue, host, recipe);
+        view.growth = host
+            .fermi
+            .as_ref()
+            .map(|data| growth_view(catalogue, host, data, recipe));
         self.fill_colors(&mut view, recipe);
         fill_glow(&mut view, catalogue, recipe);
         if self.solving_kind == Some(SolveKind::InitialFromFantasy) {
@@ -1285,18 +1587,10 @@ impl PhysicsState {
         recipe: &ColorRecipe,
     ) {
         // Rows.
-        let units: Vec<(String, f64)> = recipe
-            .entries
-            .iter()
-            .map(|e| {
-                (
-                    e.id.clone(),
-                    e.amount / typical_amount(host, &e.id).max(1e-12),
-                )
-            })
-            .collect();
+        let units = share_units(host, recipe);
         let total: f64 = units.iter().map(|(_, u)| u).sum();
-        let split = recipe_split(host, recipe);
+        // One split (one neutrality solve with growth chemistry) serves every bound below.
+        let split = fermi::recipe_split(host, recipe);
         for e in &recipe.entries {
             let unit = item_unit(host, &e.id);
             let max = host.element_conc_max_split(&e.id, &split);
@@ -1321,26 +1615,13 @@ impl PhysicsState {
                 fraction: share,
                 fraction_text: format!("{:.0} %", share * 100.0),
                 locked: self.locked.contains(&e.id),
-                estimated: matches!(confidence.as_str(), "estimate" | "unknown"),
+                estimated: is_estimated_confidence(&confidence),
+                tier: tier_label(&confidence).unwrap_or_default().to_string(),
                 confidence,
                 sources,
             });
         }
-        // Add options: every offered id not in the recipe; impossible ones greyed.
-        for id in catalogue.selectable_elements(&self.host_id) {
-            if recipe.entries.iter().any(|e| e.id == id) {
-                continue;
-            }
-            let reason = impossible_reason(host, recipe, &id);
-            view.add_options.push(AddOptionView {
-                label: catalogue
-                    .end_member(&id)
-                    .map_or_else(|| id.clone(), |m| m.name.clone()),
-                id,
-                enabled: reason.is_none(),
-                reason: reason.unwrap_or_default(),
-            });
-        }
+        Self::fill_options(view, catalogue, host, recipe, &split);
         // Treatments valid for the present elements.
         let present: Vec<&str> = recipe
             .entries
@@ -1348,14 +1629,58 @@ impl PhysicsState {
             .filter(|e| e.amount > 0.0)
             .map(|e| e.id.as_str())
             .collect();
-        for t in catalogue.selectable_treatments(&self.host_id, &present) {
+        for t in valid_treatments(catalogue, host, recipe, &present) {
+            let hint = recipe.fermi.and(treatment_hint(t));
             view.treatments.push(TreatmentView {
                 id: t.id.clone(),
                 name: t.name.clone(),
-                conditions: t.conditions.clone(),
+                conditions: hint.unwrap_or_else(|| t.conditions.clone()),
                 active: recipe.treatments.contains(&t.id),
             });
         }
+    }
+
+    /// The add list: every offered id not in the recipe, impossible ones greyed; a co-dopant of
+    /// the Fermi model is labeled so and listed after the dopants.
+    fn fill_options(
+        view: &mut PhysicsView,
+        catalogue: &ChromophoreCatalogue,
+        host: &HostData,
+        recipe: &ColorRecipe,
+        split: &fermi::Split,
+    ) {
+        let co_dopant = |id: &str| {
+            host.fermi
+                .as_ref()
+                .and_then(|f| f.element(id))
+                .is_some_and(|e| e.co_dopant)
+        };
+        let mut options = Vec::new();
+        for id in offered_elements(catalogue, &host.id, Some(recipe)) {
+            if recipe.entries.iter().any(|e| e.id == id) {
+                continue;
+            }
+            let reason = impossible_reason_in(host, recipe, &id, split);
+            let name = catalogue
+                .end_member(&id)
+                .map_or_else(|| id.clone(), |m| m.name.clone());
+            let co = co_dopant(&id);
+            options.push((
+                co,
+                AddOptionView {
+                    label: if co {
+                        format!("{name} (co-dopant)")
+                    } else {
+                        name
+                    },
+                    id,
+                    enabled: reason.is_none(),
+                    reason: reason.unwrap_or_default(),
+                },
+            ));
+        }
+        options.sort_by_key(|(co, _)| *co);
+        view.add_options.extend(options.into_iter().map(|(_, o)| o));
     }
 
     /// The swatches (from the stored bands) and the readout against the picked color.
@@ -1403,6 +1728,225 @@ impl PhysicsState {
     }
 }
 
+/// One element's column of the Fermi energy chart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChartColumn {
+    /// Element symbol.
+    pub element: String,
+    /// Main species and its share ("Ni3+ 92 %").
+    pub caption: String,
+    /// A level of the element is only an estimate.
+    pub estimated: bool,
+}
+
+/// One transition level of the Fermi energy chart.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChartLevel {
+    /// Index of the element's column.
+    pub column: usize,
+    /// Energy above the valence band in eV.
+    pub ev: f64,
+    /// The two species ("Ni3+/Ni2+").
+    pub label: String,
+    /// The level is only an estimate (drawn dashed).
+    pub estimated: bool,
+}
+
+/// One finding of the crystal check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckReasonView {
+    /// One plain sentence.
+    pub text: String,
+    /// Where the limit comes from (the hover text).
+    pub source: String,
+    /// `0` passes, `1` at risk, `2` fails.
+    pub verdict: usize,
+}
+
+/// The Growth Chemistry section: only for a host with a Fermi model.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GrowthView {
+    /// The recipe uses growth chemistry.
+    pub on: bool,
+    /// The Fermi level is fixed by the user.
+    pub fixed: bool,
+    /// Some level of the chart is only an estimate.
+    pub has_estimated: bool,
+    /// `0` melt, `1` flux.
+    pub growth: usize,
+    /// Index in [`Atmosphere::ALL`].
+    pub atmosphere: usize,
+    /// The host's band gap in eV (the chart's height and the slider's end).
+    pub band_gap_ev: f64,
+    /// The Fermi level in use, in eV above the valence band.
+    pub fermi_ev: f64,
+    /// "Fermi level 3.12 eV (the dopants alone: 3.80 eV)".
+    pub readout: String,
+    /// "Add Mg 45.2 ppm to reach it", or empty.
+    pub reach: String,
+    /// One column per element the recipe holds.
+    pub columns: Vec<ChartColumn>,
+    /// The levels of every column.
+    pub levels: Vec<ChartLevel>,
+    /// `0` passes, `1` at risk, `2` fails.
+    pub verdict: usize,
+    /// "Crystal: Passes".
+    pub verdict_text: String,
+    /// The reasons of the verdict, worst first.
+    pub reasons: Vec<CheckReasonView>,
+    /// "Total 120 ppma" (all items together), or empty.
+    pub total_text: String,
+    /// The total's position on its log slider.
+    pub total_pos: f64,
+}
+
+/// The position of a verdict in the UI (`0` passes, `1` at risk, `2` fails).
+const fn verdict_index(verdict: Verdict) -> usize {
+    match verdict {
+        Verdict::Pass => 0,
+        Verdict::Risk => 1,
+        Verdict::Fails => 2,
+    }
+}
+
+/// "Fermi level 3.12 eV (...)": where it comes from, or how far it sits from the dopants' own.
+fn readout_text(state: &FermiState, input: FermiInput) -> String {
+    if matches!(input.mode, FermiMode::Fixed { .. }) {
+        return format!(
+            "Fermi level {:.2} eV (the dopants alone: {:.2} eV)",
+            state.ef_ev, state.natural_ef_ev
+        );
+    }
+    let cause = if state.annealed {
+        "from the dopants after the anneal"
+    } else {
+        "from the dopants"
+    };
+    format!(
+        "Fermi level {:.2} eV ({cause}, {} at {:.0} \u{b0}C)",
+        state.ef_ev,
+        atmosphere_label(state.atmosphere).to_lowercase(),
+        celsius(state.temperature_k)
+    )
+}
+
+/// The co-dopant amount that reaches a fixed Fermi level away from the dopants' own, in the
+/// element's unit ("Add Mg 45.2 ppm to reach it"); empty when the level needs none.
+fn reach_text(
+    host: &HostData,
+    data: &FermiData,
+    recipe: &ColorRecipe,
+    state: &FermiState,
+) -> String {
+    let fixed = recipe
+        .fermi
+        .is_some_and(|f| matches!(f.mode, FermiMode::Fixed { .. }));
+    if !fixed || (state.ef_ev - state.natural_ef_ev).abs() <= data.check.ef_tolerance_ev {
+        return String::new();
+    }
+    let Some(reach) = &state.reach else {
+        return "No co-dopant amount reaches this level.".to_string();
+    };
+    let unit = item_unit(host, &reach.element);
+    let held = recipe.amount(&reach.element);
+    if reach.amount >= held {
+        format!(
+            "Add {} {} to reach it",
+            reach.element,
+            format_amount(reach.amount - held, &unit)
+        )
+    } else {
+        format!(
+            "Set {} to {} to reach it",
+            reach.element,
+            format_amount(reach.amount, &unit)
+        )
+    }
+}
+
+/// The chart columns and levels of a state: one column per element it holds, each level named by
+/// its two species (the higher charge first, "Ni3+/Ni2+").
+fn chart_of(data: &FermiData, state: &FermiState) -> (Vec<ChartColumn>, Vec<ChartLevel>) {
+    let mut columns = Vec::new();
+    let mut levels = Vec::new();
+    for (column, el) in state.elements.iter().enumerate() {
+        let tiers: &[String] = data
+            .element(&el.element)
+            .map_or(&[], |d| d.level_tiers.as_slice());
+        for (i, ev) in el.levels_ev.iter().enumerate() {
+            let (Some(lo), Some(hi)) = (el.shares.get(i), el.shares.get(i + 1)) else {
+                continue;
+            };
+            levels.push(ChartLevel {
+                column,
+                ev: *ev,
+                label: format!("{}/{}", hi.species, lo.species),
+                estimated: tiers.get(i).map_or(el.estimated, |t| t == "estimated"),
+            });
+        }
+        let caption = el.main_species().map_or_else(
+            || el.element.clone(),
+            |m| format!("{} {:.0} %", m.species, m.fraction * 100.0),
+        );
+        columns.push(ChartColumn {
+            element: el.element.clone(),
+            caption,
+            estimated: el.estimated,
+        });
+    }
+    (columns, levels)
+}
+
+/// The Growth Chemistry section of a recipe of a host with a Fermi model. One neutrality solve
+/// (and, for a fixed level away from the dopants', one bisection) per call.
+fn growth_view(
+    catalogue: &ChromophoreCatalogue,
+    host: &HostData,
+    data: &FermiData,
+    recipe: &ColorRecipe,
+) -> GrowthView {
+    let mut g = GrowthView {
+        band_gap_ev: data.band_gap_ev,
+        ..GrowthView::default()
+    };
+    let Some(input) = recipe.fermi else {
+        return g;
+    };
+    g.on = true;
+    g.fixed = matches!(input.mode, FermiMode::Fixed { .. });
+    g.growth = usize::from(input.growth == Growth::Flux);
+    g.atmosphere = Atmosphere::ALL
+        .iter()
+        .position(|a| *a == input.atmosphere)
+        .unwrap_or(1);
+    let Some(state) = fermi::recipe_state(catalogue, recipe) else {
+        return g;
+    };
+    g.fermi_ev = state.ef_ev;
+    g.readout = readout_text(&state, input);
+    g.reach = reach_text(host, data, recipe, &state);
+    (g.columns, g.levels) = chart_of(data, &state);
+    g.has_estimated = g.levels.iter().any(|l| l.estimated);
+    g.verdict = verdict_index(state.check.verdict);
+    g.verdict_text = format!("Crystal: {}", state.check.verdict.label());
+    g.reasons = state
+        .check
+        .reasons
+        .iter()
+        .map(|r| CheckReasonView {
+            text: r.text.clone(),
+            source: r.source.clone(),
+            verdict: verdict_index(r.verdict),
+        })
+        .collect();
+    let total: f64 = share_units(host, recipe).iter().map(|(_, u)| u).sum();
+    if total > 0.0 {
+        g.total_text = format!("Total {}", format_amount(total, "ppma_all"));
+        g.total_pos = amount_to_pos(total, total_max_ppma(host, recipe));
+    }
+    g
+}
+
 /// A 0..=1 channel as a byte (clamped, rounded).
 #[expect(
     clippy::cast_possible_truncation,
@@ -1437,8 +1981,7 @@ fn fill_glow(view: &mut PhysicsView, catalogue: &ChromophoreCatalogue, recipe: &
     };
     view.quench_text = report
         .dominant_quencher()
-        .map(|by| format!("quenched by {by}"))
-        .unwrap_or_default();
+        .map_or_default(|by| format!("quenched by {by}"));
     view.glow = (!report.fluorescence.is_empty()).then(|| [swatch(&glow365), swatch(&glow395)]);
 }
 
@@ -1531,6 +2074,9 @@ pub struct RowView {
     pub estimated: bool,
     /// Worst confidence behind the item.
     pub confidence: String,
+    /// The tier word ("Measured", "Estimated", "From a grower's description"); empty for the
+    /// older confidence values.
+    pub tier: String,
     /// Sources popover text.
     pub sources: String,
 }
@@ -1588,6 +2134,8 @@ pub struct PhysicsView {
     pub add_options: Vec<AddOptionView>,
     /// Valid treatments.
     pub treatments: Vec<TreatmentView>,
+    /// The Growth Chemistry section; `None` for a host without a Fermi model.
+    pub growth: Option<GrowthView>,
     /// Strength + fractions view.
     pub view_fractions: bool,
     /// Recipe strength.

@@ -11,7 +11,7 @@ import { OpticsCard, DurabilityCard, ColorsCard, VariantsCard, EffectsCard, Sour
 
 // The Material Details page: the header (swatch, name, family line, chips, actions) over two columns
 // of cards; below 1100 px the columns stack. The order is Durability and Cutting, Optics, Refractive
-// Index, Your Designs That Work Here, Absorption, Color by Direction, Variants, Effects, Sources.
+// Index, Designs That Work Here, Absorption, Color by Direction, Variants, Effects, Sources.
 export component DetailPage inherits Rectangle {
     property <bool> two_columns: root.width >= 1100px;
 
@@ -107,47 +107,53 @@ export component DetailPage inherits Rectangle {
         }
         Rectangle { height: 1px; background: Theme.border-subtle; }
 
-        // The cards.
-        ScrollView {
+        // The cards. The ScrollView needs one measured child: with only the two `if` layouts
+        // as children it could not tell the content height, so the page did not scroll.
+        cards_scroll := ScrollView {
             vertical-stretch: 1;
-            if root.two_columns: HorizontalLayout {
-                padding-right: 14px;
-                spacing: 12px;
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    preferred-width: 0px;
+            content-width: self.visible-width;
+            content-height: max(self.visible-height, cards.preferred-height);
+            cards := VerticalLayout {
+                alignment: start;
+                if root.two_columns: HorizontalLayout {
+                    padding-right: 14px;
+                    spacing: 12px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        preferred-width: 0px;
+                        spacing: 12px;
+                        alignment: start;
+                        DurabilityCard { }
+                        OpticsCard { two_cols: root.width >= 1240px; }
+                        RiCard { }
+                        DesignsCard { }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        preferred-width: 0px;
+                        spacing: 12px;
+                        alignment: start;
+                        SpectrumCard { }
+                        ColorsCard { }
+                        VariantsCard { }
+                        EffectsCard { }
+                        if MaterialReferenceModel.sources != "" || MaterialReferenceModel.source_groups.length > 0: SourcesCard { }
+                    }
+                }
+                if !root.two_columns: VerticalLayout {
+                    padding-right: 14px;
                     spacing: 12px;
                     alignment: start;
                     DurabilityCard { }
-                    OpticsCard { two_cols: root.width >= 1240px; }
+                    OpticsCard { two_cols: root.width >= 620px; }
                     RiCard { }
                     DesignsCard { }
-                }
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    preferred-width: 0px;
-                    spacing: 12px;
-                    alignment: start;
                     SpectrumCard { }
                     ColorsCard { }
                     VariantsCard { }
                     EffectsCard { }
                     if MaterialReferenceModel.sources != "" || MaterialReferenceModel.source_groups.length > 0: SourcesCard { }
                 }
-            }
-            if !root.two_columns: VerticalLayout {
-                padding-right: 14px;
-                spacing: 12px;
-                alignment: start;
-                DurabilityCard { }
-                OpticsCard { two_cols: root.width >= 620px; }
-                RiCard { }
-                DesignsCard { }
-                SpectrumCard { }
-                ColorsCard { }
-                VariantsCard { }
-                EffectsCard { }
-                if MaterialReferenceModel.sources != "" || MaterialReferenceModel.source_groups.length > 0: SourcesCard { }
             }
         }
     }

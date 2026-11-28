@@ -66,7 +66,8 @@ pub(in crate::bridge::export_thread) fn accumulate(
             GpuAccumulate::Cancelled => return true,
             GpuAccumulate::Declined => {
                 // Transactional: CPU retries this entire unchanged claim. A stale/lost
-                // device snapshot is retired for this frame, avoiding repeated probes.
+                // device snapshot, or a result with a non-finite value, retires the GPU for
+                // this frame, avoiding repeated probes.
                 ctx.gpu_retired.store(true, Ordering::Relaxed);
             }
         }

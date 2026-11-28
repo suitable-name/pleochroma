@@ -56,7 +56,8 @@ fn welcome_tour() -> GuideOverlay {
                 .line(
                     "Press 1 to 5 to switch the view from the keyboard: Solid, Path-Traced, Solid with Path-Traced, Diagram and Ray-Traced.",
                     "Press Alt+1, Alt+2 or Alt+3 to switch to the Render, Solid or Diagram tab.",
-                ),
+                )
+                .drop_line("The side panel beside the picture has four tabs: Tiers for the design, and Stone, Lighting and Render for how the picture looks."),
         )
         .omit("Simple and Advanced")
         .step(
@@ -86,13 +87,13 @@ fn walkthrough() -> GuideOverlay {
             "Click New Design... on the start page (or File > New Design..., or Alt+N).",
         ))
         .step(StepOverlay::of("Solve and check").line(
-            "Read the status strip at the bottom of the Edit tab.",
+            "Read the status strip at the bottom of the Tiers tab.",
             "Read the status strip at the bottom of the window.",
         ))
         .step(
             StepOverlay::of("Pick a real material")
                 .line(
-                    "Open the Stone tab of the Parameters dock (View > Stone Properties, or Ctrl+Alt+1).",
+                    "Open the Stone tab of the side panel (View > Stone Properties, or Ctrl+Alt+1).",
                     "In Design Settings, set Material: Diamond.",
                 )
                 .line(
@@ -107,7 +108,7 @@ fn walkthrough() -> GuideOverlay {
         .step(
             StepOverlay::of("You have a working design")
                 .line(
-                    "Switch to Live Render to see the stone rendered in Diamond.",
+                    "Click Path-Traced above the picture to see the stone rendered in Diamond.",
                     "Switch to the Render tab to see the stone rendered in Diamond. Render Settings offers Path-Traced or the faster, deterministic Ray-Traced view.",
                 )
                 .line(

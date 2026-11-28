@@ -9,7 +9,9 @@
 //!
 //! A pipeline the driver rejects makes wgpu lose the whole device, so the probe takes a fresh
 //! device after every rejection; the variants start on a fresh device too. Nothing is
-//! dispatched: the variants only locate what a driver rejects and are never traced.
+//! dispatched: the variants only locate what a driver rejects and are never traced. The run exits
+//! with status 1 when the driver rejects a shipped kernel; a variant whose cut no longer matches
+//! the kernel text is listed as skipped, apart from the rejections.
 //!
 //! On an Android phone, from a desktop shell (the app is not involved):
 //!
@@ -263,9 +265,11 @@ fn main() {
     println!("variants, from a fresh device:");
     probe = Probe::acquire();
     let mut built = Vec::new();
+    let mut skipped = Vec::new();
     for variant in &VARIANTS {
         let Some(source) = apply_cuts(variant.kernel.source(), variant.cuts) else {
             println!("  {:<34} skipped: an anchor moved", variant.name);
+            skipped.push(variant.name.to_owned());
             continue;
         };
         let entry = variant.kernel.entry_point();
@@ -298,5 +302,14 @@ fn main() {
     };
     println!("kernels rejected: {}", list(&rejected));
     println!("variants built: {}", list(&built));
+    println!(
+        "variants skipped (an anchor of the cut moved, so the variant was never built; this is \
+         not a driver rejection): {}",
+        list(&skipped)
+    );
     println!("done in {:.1} s", started.elapsed().as_secs_f64());
+    // A shipped kernel the driver rejects is the probe's finding: signal it to a script.
+    if !rejected.is_empty() {
+        std::process::exit(1);
+    }
 }

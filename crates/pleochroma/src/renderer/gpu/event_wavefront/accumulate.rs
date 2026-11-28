@@ -1,7 +1,8 @@
 //! Accumulation loop and dynamic chunk sizing for [`EventWavefrontRenderer`].
 //!
-//! Maintains the sum contract of `GpuFrameRenderer::accumulate`: adds the chunk's
-//! accumulated XYZ values directly into the caller's `accum` slice (`accum[px] +=`).
+//! Maintains the sum contract of `GpuFrameRenderer::accumulate`: the pass adds its accumulated
+//! XYZ values to the caller's `accum` slice (`accum[px] +=`) once every chunk has finished. A
+//! failed call leaves `accum` as it was.
 
 use glam::Vec3;
 
@@ -23,7 +24,8 @@ use crate::{
             event_wavefront::{
                 EwError,
                 chunk::{
-                    ChunkRayBuffers, SceneBuffers, bind_kernel, execute_chunk, scene_binding_bytes,
+                    ChunkBinds, ChunkRayBuffers, SceneBuffers, bind_kernel, execute_chunk,
+                    scene_binding_bytes,
                 },
                 clock,
                 kernels::{EwKernel, needed_kernels_with_surface},
@@ -68,6 +70,34 @@ pub const MAX_WORKGROUPS_PER_DIMENSION: usize = 65535;
 /// Workgroup thread size.
 pub const WORKGROUP_SIZE: usize = 64;
 
+/// The most rays one chunk can hold on a device with storage bindings limited to
+/// `max_storage_binding` bytes.
+///
+/// The `ray_chan` binding (288 bytes per ray) must fit one binding and one dispatch addresses
+/// `MAX_WORKGROUPS_PER_DIMENSION` workgroups of `WORKGROUP_SIZE`.
+#[must_use]
+pub fn max_rays_per_chunk(max_storage_binding: u64) -> usize {
+    let max_rays_binding = (max_storage_binding / 288) as usize;
+    max_rays_binding.min(MAX_WORKGROUPS_PER_DIMENSION * WORKGROUP_SIZE)
+}
+
+/// Refuses a sample count that one pixel's rays cannot fit in a chunk: the chunk is at least one
+/// pixel, so `spp` rays must fit [`max_rays_per_chunk`].
+///
+/// # Errors
+///
+/// [`EwError::InvalidBufferSize`] with the ray limit as `expected` and `spp` as `actual`.
+pub(super) fn check_samples_per_pixel(spp: u32, max_storage_binding: u64) -> Result<(), EwError> {
+    let limit = max_rays_per_chunk(max_storage_binding);
+    if spp as usize > limit {
+        return Err(EwError::InvalidBufferSize {
+            expected: limit,
+            actual: spp as usize,
+        });
+    }
+    Ok(())
+}
+
 /// Computes the pixel count for a single chunk within a given byte budget and device limits.
 #[must_use]
 pub fn chunk_pixels_for(
@@ -77,13 +107,40 @@ pub fn chunk_pixels_for(
     max_storage_binding: u64,
 ) -> usize {
     let spp_usize = (spp as usize).max(1);
-    let max_rays_binding = (max_storage_binding / 288) as usize;
     let max_rays_budget = budget_bytes / BYTES_PER_RAY;
-    let max_workgroup_rays = MAX_WORKGROUPS_PER_DIMENSION * WORKGROUP_SIZE;
-    let tuples_cap = max_rays_binding
-        .min(max_rays_budget)
-        .min(max_workgroup_rays);
+    let tuples_cap = max_rays_per_chunk(max_storage_binding).min(max_rays_budget);
     (tuples_cap / spp_usize).max(1).min(num_pixels)
+}
+
+/// Writes the per-pixel XYZ triplets of one chunk (`chunk`, three floats per pixel) into `pass`
+/// from `pixel_offset` on.
+fn store_chunk(pass: &mut [Vec3], pixel_offset: usize, chunk: &[f32]) {
+    for (slot, triplet) in pass[pixel_offset..]
+        .iter_mut()
+        .zip(chunk.as_chunks::<3>().0)
+    {
+        *slot = Vec3::new(triplet[0], triplet[1], triplet[2]);
+    }
+}
+
+/// Adds a completed pass to the caller's accumulator, pixel by pixel.
+fn commit_pass(accum: &mut [Vec3], pass: &[Vec3]) {
+    for (sum, add) in accum.iter_mut().zip(pass) {
+        *sum += *add;
+    }
+}
+
+/// What the timing estimate of a renderer is valid for: another design, resolution, material
+/// class, scattering switch, bounce count or kernel list changes the cost of a ray tuple.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SceneKey {
+    width: u32,
+    height: u32,
+    planes_hash: u64,
+    material_class: u32,
+    scatters: bool,
+    max_bounces: u32,
+    kernel_count: usize,
 }
 
 /// Sizing for the next chunk from EMA timing and budget constraints.
@@ -187,8 +244,11 @@ pub struct EventWavefrontRenderer {
     pipelines: EwPipelines,
     scene_buffers: Option<SceneBuffers>,
     chunk_buffers: Option<ChunkRayBuffers>,
+    /// The bind groups of the kernels and the reduction, kept while the buffers they bind stay
+    /// the same.
+    binds: Option<ChunkBinds>,
     ns_per_tuple_ema: Option<f64>,
-    last_scene_key: Option<(u32, u32, u64, u32, bool)>,
+    last_scene_key: Option<SceneKey>,
     chunk_budget_bytes: usize,
     /// The surface finish every later frame is traced with; ideal until
     /// [`Self::set_surface_scene`].
@@ -216,12 +276,18 @@ impl EventWavefrontRenderer {
     #[must_use]
     pub fn new(ctx: GpuContext) -> Self {
         // The adapter is kept for the pipeline cache shards, which are stored per adapter.
-        let pipelines = EwPipelines::new(&ctx.device, ctx.adapter.get_info());
+        let indirect_dispatch = ctx
+            .adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION);
+        let pipelines = EwPipelines::new(&ctx.device, ctx.adapter.get_info(), indirect_dispatch);
         Self {
             ctx,
             pipelines,
             scene_buffers: None,
             chunk_buffers: None,
+            binds: None,
             ns_per_tuple_ema: None,
             last_scene_key: None,
             chunk_budget_bytes: CHUNK_BUDGET_BYTES,
@@ -262,7 +328,9 @@ impl EventWavefrontRenderer {
 
     /// Constructs a renderer that rejects nonfinite finalized XYZ samples before
     /// production reduction can discard them. Checks every component of every ray
-    /// in every chunk, reporting its global pixel and sample index on failure.
+    /// in every chunk of the ordinary passes (`accumulate*`), reporting its global pixel and
+    /// sample index on failure. Adaptive passes (`accumulate_live_with_tools`) are not
+    /// validated.
     ///
     /// This diagnostic mode reads back an additional 12 bytes per ray and waits for
     /// that readback before reduction. It does not inspect intermediate shader state
@@ -425,6 +493,7 @@ impl EventWavefrontRenderer {
         if material_class::uses_tray_variant(class) {
             return Err(EwError::TrayVariant);
         }
+        let class = self.supported_class(class);
         let dummy_camera: GpuCameraParams = bytemuck::Zeroable::zeroed();
         let dummy_params: GpuTransportParams = bytemuck::Zeroable::zeroed();
         let dummy_material: GpuGemMaterial = bytemuck::Zeroable::zeroed();
@@ -512,7 +581,8 @@ impl EventWavefrontRenderer {
 
     /// Accumulates `spp` samples of `scene` into `accum` using the material's classified pipeline.
     ///
-    /// Sums directly into `accum[pixel_index] += Vec3::new(X, Y, Z)` per the sum contract.
+    /// Sums into `accum[pixel_index] += Vec3::new(X, Y, Z)` per the sum contract: the pass is
+    /// added once, when every chunk has finished, so a failed call leaves `accum` as it was.
     ///
     /// # Errors
     ///
@@ -566,7 +636,8 @@ impl EventWavefrontRenderer {
     ///
     /// # Errors
     ///
-    /// [`EwError::InvalidBufferSize`] if `accum` does not hold one entry per pixel,
+    /// [`EwError::InvalidBufferSize`] if `accum` does not hold one entry per pixel or `spp` is
+    /// more than one chunk can hold ([`max_rays_per_chunk`] rays),
     /// [`EwError::NonFiniteSample`] in diagnostic mode if a finalized sample is nonfinite,
     /// [`EwError::UnsupportedMaterial`] if the material has no GPU support,
     /// [`EwError::KernelCompile`] if the driver cannot build one of the kernels, or any GPU,
@@ -606,7 +677,7 @@ impl EventWavefrontRenderer {
         spp: u32,
         accum: &mut [Vec3],
     ) -> Result<(), EwError> {
-        let num_pixels = (scene.width * scene.height) as usize;
+        let num_pixels = scene.width as usize * scene.height as usize;
         if accum.len() != num_pixels {
             return Err(EwError::InvalidBufferSize {
                 expected: num_pixels,
@@ -627,25 +698,18 @@ impl EventWavefrontRenderer {
             return Err(EwError::UnsupportedMaterial(scene.material.name.clone()));
         }
         check_tool_limit(tools)?;
+        check_samples_per_pixel(
+            spp,
+            self.ctx.device.limits().max_storage_buffer_binding_size,
+        )?;
         let material_class = self.supported_class(material_class);
 
         // The planes binding as the shader sees it: the planes, then the packed tool records
         // (borrowed unchanged for a convex stone). Hashing it keys the EMA on the tools too.
         let packed = pack_planes_and_tools(scene.planes, tools);
-
-        // The EMA is a per-scene cost estimate; a different design, resolution, material
-        // class or scattering switch makes the old one size the first chunk wrongly.
-        let scene_key = (
-            scene.width,
-            scene.height,
-            hash_planes(&packed),
-            material_class,
-            scene.material.scatters(),
-        );
-        if self.last_scene_key != Some(scene_key) {
-            self.ns_per_tuple_ema = None;
-            self.last_scene_key = Some(scene_key);
-        }
+        let kernels =
+            needed_kernels_with_surface(material_class, scene, self.surface.needs_ground_arm());
+        self.reset_timing_for(scene, &packed, material_class, kernels.len());
 
         // A failed context must be replaced, never revived by clearing its error.
         self.check_uncaptured_error()?;
@@ -653,7 +717,7 @@ impl EventWavefrontRenderer {
         let result = self
             .accumulate_prepared(
                 scene,
-                &packed,
+                (&packed, &kernels),
                 tool_count_u32(tools),
                 material_class,
                 sample_offset,
@@ -665,6 +729,7 @@ impl EventWavefrontRenderer {
             // A failed or timed-out chunk can leave the staging buffer mapped-pending;
             // rebuild the per-chunk buffers on the next call.
             self.chunk_buffers = None;
+            self.binds = None;
             // The preparation step ends when the step fails.
             diag::clear_prepare(Engine::PathTraced);
         }
@@ -678,6 +743,42 @@ impl EventWavefrontRenderer {
         self.ctx
             .failure()
             .map_or(Ok(()), |detail| Err(EwError::DeviceLost(detail)))
+    }
+
+    /// Drops the timing estimate when the scene is not the one it was measured on. The estimate
+    /// is a per-scene cost; a different design, resolution, material class, scattering switch,
+    /// bounce count or kernel list (`kernel_count`) makes the old one size the first chunk
+    /// wrongly.
+    fn reset_timing_for(
+        &mut self,
+        scene: &FrameScene<'_>,
+        packed: &[GpuFacetPlane],
+        material_class: u32,
+        kernel_count: usize,
+    ) {
+        let key = SceneKey {
+            width: scene.width,
+            height: scene.height,
+            planes_hash: hash_planes(packed),
+            material_class,
+            scatters: scene.material.scatters(),
+            max_bounces: scene.max_bounces,
+            kernel_count,
+        };
+        if self.last_scene_key != Some(key) {
+            self.ns_per_tuple_ema = None;
+            self.last_scene_key = Some(key);
+        }
+    }
+
+    /// Records a chunk that ran `elapsed_ns` without finishing: its wall time stands in for its
+    /// cost per ray tuple, so the next call sizes its first chunk to finish in time instead of
+    /// repeating the one that did not.
+    fn note_chunk_failure(&mut self, error: &EwError, elapsed_ns: f64, chunk_rays: usize) {
+        if matches!(error, EwError::ChunkTimeout) {
+            self.ns_per_tuple_ema =
+                clock::timeout_ema(self.ns_per_tuple_ema, elapsed_ns, chunk_rays);
+        }
     }
 
     /// Encodes the camera, material, planes and environment of `scene` into the scene
@@ -717,7 +818,6 @@ impl EventWavefrontRenderer {
                 &self.ctx.device,
                 &self.ctx.queue,
                 &camera_params,
-                &dummy_transport_params,
                 &material_params,
                 packed,
                 &facet_finishes,
@@ -767,7 +867,7 @@ impl EventWavefrontRenderer {
     async fn accumulate_prepared(
         &mut self,
         scene: &FrameScene<'_>,
-        packed: &[GpuFacetPlane],
+        (packed, kernels): (&[GpuFacetPlane], &[EwKernel]),
         tool_count: u32,
         material_class: u32,
         sample_offset: u32,
@@ -777,9 +877,7 @@ impl EventWavefrontRenderer {
         let num_pixels = accum.len();
         diag::set_prepare(Engine::PathTraced, PrepareStep::Uploading, 0, 1);
         self.upload_scene(scene, packed, (spp, material_class))?;
-        let kernels =
-            needed_kernels_with_surface(material_class, scene, self.surface.needs_ground_arm());
-        self.compile_kernels(&kernels, material_class)?;
+        self.compile_kernels(kernels, material_class)?;
         diag::set_prepare(Engine::PathTraced, PrepareStep::FirstTrace, 0, 1);
         // The preparation ends with the first chunk's readback of this call.
         let mut preparing = true;
@@ -792,6 +890,9 @@ impl EventWavefrontRenderer {
             max_storage_binding,
         );
 
+        // The pass is summed here and added to `accum` once every chunk has finished, so an
+        // error in a later chunk never leaves the first pixels one pass ahead of the rest.
+        let mut pass = vec![Vec3::ZERO; num_pixels];
         let mut pixel_offset = 0usize;
         while pixel_offset < num_pixels {
             self.check_uncaptured_error()?;
@@ -823,7 +924,7 @@ impl EventWavefrontRenderer {
             let start = clock::Instant::now();
             let first_of_session = !self.traced_once;
 
-            let result = {
+            let outcome = {
                 let scene_buffers = self
                     .scene_buffers
                     .as_ref()
@@ -836,11 +937,11 @@ impl EventWavefrontRenderer {
                 execute_chunk(
                     &self.ctx.device,
                     &self.ctx.queue,
-                    &mut self.pipelines,
+                    (&mut self.pipelines, &mut self.binds),
                     scene_buffers,
                     chunk_buffers,
                     scene,
-                    (material_class, self.surface.needs_ground_arm()),
+                    (material_class, kernels),
                     pixel_offset,
                     pixels_this_chunk,
                     spp,
@@ -853,7 +954,14 @@ impl EventWavefrontRenderer {
                         EwError::DeviceLost(self.ctx.failure_with_symptom(&error.to_string()))
                     }
                     None => error,
-                })?
+                })
+            };
+            let result = match outcome {
+                Ok(result) => result,
+                Err(error) => {
+                    self.note_chunk_failure(&error, start.elapsed().as_nanos() as f64, chunk_rays);
+                    return Err(error);
+                }
             };
 
             // A validation error never fails the dispatch call itself: the pass is skipped
@@ -865,16 +973,68 @@ impl EventWavefrontRenderer {
                 preparing = false;
             }
 
-            let ns_per_tuple = start.elapsed().as_nanos() as f64 / chunk_rays as f64;
-            self.ns_per_tuple_ema = Some(clock::blend_ema(self.ns_per_tuple_ema, ns_per_tuple));
-
-            for (i, triplet) in result.as_chunks::<3>().0.iter().enumerate() {
-                accum[pixel_offset + i] += Vec3::new(triplet[0], triplet[1], triplet[2]);
+            // The first chunk of a session carries pipeline warm-up and first-use driver cost,
+            // which is not the cost of a chunk: it does not seed the estimate.
+            if !first_of_session {
+                let ns_per_tuple = start.elapsed().as_nanos() as f64 / chunk_rays as f64;
+                self.ns_per_tuple_ema = Some(clock::blend_ema(self.ns_per_tuple_ema, ns_per_tuple));
             }
+
+            store_chunk(&mut pass, pixel_offset, &result);
 
             pixel_offset += pixels_this_chunk;
         }
 
+        commit_pass(accum, &pass);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pass_tests {
+    use super::*;
+
+    /// Chunks are collected in a scratch pass; the caller's buffer changes only at the commit,
+    /// and then by exactly the per-pixel triplets.
+    #[test]
+    fn a_pass_reaches_the_callers_buffer_only_at_the_commit() {
+        let mut accum = vec![Vec3::new(1.0, 2.0, 3.0); 4];
+        let before = accum.clone();
+        let mut pass = vec![Vec3::ZERO; 4];
+        store_chunk(&mut pass, 0, &[0.5, 0.25, 0.125, 1.5, 1.25, 1.125]);
+        // A later chunk fails here: the pass is dropped and `accum` was never written.
+        assert_eq!(accum, before);
+        store_chunk(&mut pass, 2, &[2.5, 2.25, 2.125, 3.5, 3.25, 3.125]);
+        commit_pass(&mut accum, &pass);
+        let expected = [
+            Vec3::new(1.5, 2.25, 3.125),
+            Vec3::new(2.5, 3.25, 4.125),
+            Vec3::new(3.5, 4.25, 5.125),
+            Vec3::new(4.5, 5.25, 6.125),
+        ];
+        assert_eq!(accum, expected);
+    }
+
+    /// One pixel's rays must fit one chunk: a sample count above the ray limit is refused before
+    /// any buffer is sized for it.
+    #[test]
+    fn samples_per_pixel_above_the_ray_limit_are_refused() {
+        // A 128 MiB binding holds 466 033 rays of 288 bytes.
+        let binding = 128 * 1024 * 1024;
+        assert_eq!(max_rays_per_chunk(binding), 466_033);
+        assert!(check_samples_per_pixel(466_033, binding).is_ok());
+        assert!(matches!(
+            check_samples_per_pixel(466_034, binding),
+            Err(EwError::InvalidBufferSize {
+                expected: 466_033,
+                actual: 466_034
+            })
+        ));
+        // A large binding is capped by what one dispatch addresses.
+        assert_eq!(
+            max_rays_per_chunk(u64::MAX / 2),
+            MAX_WORKGROUPS_PER_DIMENSION * WORKGROUP_SIZE
+        );
+        assert!(check_samples_per_pixel(1, 288).is_ok());
     }
 }

@@ -208,6 +208,29 @@ fn traced_planes_are_stale_once_a_newer_edit_has_landed() {
 }
 
 #[test]
+fn a_finish_only_edit_carries_the_editor_claim_forward_without_going_stale() {
+    let mut ctx = RenderContext::default();
+    assert!(ctx.claim_active_planes(
+        Arc::new(Vec::new()),
+        None,
+        PlanesOwner::Editor { generation: 7 },
+    ));
+    assert!(ctx.restamp_editor_generation(8));
+    assert_eq!(ctx.planes_owner, PlanesOwner::Editor { generation: 8 });
+    assert!(!ctx.traced_planes_are_stale(8));
+    // Never backwards, and never over a Library row's claim.
+    assert!(!ctx.restamp_editor_generation(8));
+    assert!(!ctx.restamp_editor_generation(3));
+    assert!(ctx.claim_active_planes(
+        Arc::new(Vec::new()),
+        None,
+        PlanesOwner::Catalogue { entry_id: 3 },
+    ));
+    assert!(!ctx.restamp_editor_generation(9));
+    assert_eq!(ctx.planes_owner, PlanesOwner::Catalogue { entry_id: 3 });
+}
+
+#[test]
 fn a_slot_the_editor_has_never_owned_is_never_stale() {
     let ctx = RenderContext::default();
     assert_eq!(ctx.planes_owner, PlanesOwner::Builtin);

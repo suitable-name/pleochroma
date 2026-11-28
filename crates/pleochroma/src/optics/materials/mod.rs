@@ -12,6 +12,12 @@
 use super::{absorption::AbsorptionTensor, dispersion::DispersionModel};
 use glam::Vec3;
 
+/// The 9.905 mm face-up path of one model unit over the 8.8 mm path that the Spessartine,
+/// Tsavorite and Peridot band sets were fitted for. The stored peaks are the measured absorption
+/// per millimetre times 8.8 mm; a `ModelUnit` tensor renders peak / 9.905 per millimetre, so
+/// multiplying the peaks by this factor makes the stone render the measured density.
+const FACE_UP_PATH_OVER_FITTED_PATH: f32 = 9.905 / 8.8;
+
 /// A 64-bit fingerprint of everything a [`GemMaterial`] holds, so a cache key can stand for
 /// the material without owning a copy of it.
 ///
@@ -64,6 +70,7 @@ pub mod variants;
 mod zircon_through_topaz;
 mod zoned;
 pub use ametrine::{AMETRINE_AMETHYST_FE_PPMA, AMETRINE_CITRINE_FE_PPMA, ametrine_zoning};
+pub use custom::MaterialProblem;
 pub use look::{MOONSTONE_PRESET, MaterialLook};
 pub use provenance::{OpticsProvenance, optics_provenance};
 pub use zoned::{
@@ -275,8 +282,6 @@ pub struct GemMaterial {
     /// (`shaders/transport_physics/03_dispersion_absorption_frosted.wgsl`, same formula and
     /// `n >= 1.0` floor), called from `shaders/transport_bounce/08a_index_setup.wgsl` and
     /// `shaders/event_wavefront/ew_surface.wgsl` when `has_extraordinary_dispersion != 0`.
-    /// The constant-offset `per_channel_uniaxial_index` in that physics file does not read
-    /// this curve.
     pub uniaxial_extraordinary_dispersion: Option<DispersionModel>,
     /// Optional wavelength-dependent principal-index curves `[n_alpha, n_gamma]` of a
     /// biaxial material. [`Self::dispersion`] stays the `n_beta` curve, so the three
@@ -329,7 +334,7 @@ impl GemMaterial {
         materials.extend(Self::built_in_materials_zircon_through_topaz());
         materials.extend(Self::built_in_materials_spinel_through_tourmaline());
         materials.extend(Self::built_in_materials_tanzanite_through_cubic_zirconia());
-        materials.extend(Self::built_in_materials_aquamarine_through_citrine());
+        materials.extend(Self::built_in_materials_aquamarine_through_chrysoberyl());
         materials.extend(Self::built_in_materials_amethyst_through_citrine());
         // The one zoned built-in, right after the Amethyst and Citrine entries it combines.
         materials.push(Self::built_in_material_ametrine());

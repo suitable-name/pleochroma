@@ -717,7 +717,7 @@ mod tests {
         assert_eq!(overlaid.camera_pan, [0.4, -0.3]);
         preset.camera_pan = None;
         let older = apply_preset_to_scene(base, &preset, 1.5, 1.0);
-        assert_eq!(older.camera_pan, [0.0, 0.0], "an older view is centred");
+        assert_eq!(older.camera_pan, [0.0, 0.0], "an older view is centered");
     }
 
     /// A preset with a camera pose brings its Stone Pose to the export (stone as designed when it

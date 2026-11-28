@@ -3,7 +3,8 @@
 //! The verdict and its fixes are tested in `pleochroma_editor::verdict`.
 
 use super::{
-    FIX_RUNNING, OUT_OF_DATE, SLOT, Slot, advance_baseline, failure_text, pending_fix,
+    FIX_RUNNING, HiddenBanner, OUT_OF_DATE, SLOT, Slot, advance_baseline, failure_text,
+    first_problem, hidden_after, pending_fix,
     present::{ReasonRow, rows_of},
     work::{compute, current_inputs, remember_inputs},
 };
@@ -59,6 +60,55 @@ fn show(verdict: Verdict, design: &Design, current: bool) {
             ..Slot::default()
         };
     });
+}
+
+/// A reason of `kind` at `level`.
+fn kind_reason(kind: ReasonKind, level: Level) -> Reason {
+    Reason {
+        kind,
+        ..reason(level, None, None, None)
+    }
+}
+
+#[test]
+fn the_banner_words_the_first_reason_when_it_is_a_problem() {
+    let dark = verdict_of(vec![
+        kind_reason(ReasonKind::OpticalExtinction, Level::Problem),
+        kind_reason(ReasonKind::OffGear, Level::Check),
+    ]);
+    assert_eq!(first_problem(&dark), Some(ReasonKind::OpticalExtinction));
+    let check = verdict_of(vec![kind_reason(ReasonKind::OffGear, Level::Check)]);
+    assert_eq!(first_problem(&check), None);
+    assert_eq!(first_problem(&verdict_of(Vec::new())), None);
+}
+
+#[test]
+fn a_hidden_banner_stays_away_for_the_same_problem_and_returns_for_another() {
+    let dark = HiddenBanner::Kind(ReasonKind::OpticalExtinction);
+    // The same Problem after an edit (67 % of the light lost became 64 %).
+    assert_eq!(
+        hidden_after(dark, Some(ReasonKind::OpticalExtinction)),
+        dark
+    );
+    // Another Problem in front, or none: the banner may show again.
+    assert_eq!(
+        hidden_after(dark, Some(ReasonKind::NotClosed)),
+        HiddenBanner::Nothing
+    );
+    assert_eq!(hidden_after(dark, None), HiddenBanner::Nothing);
+    // Hidden before the verdict landed: its first Problem is the one that was hidden.
+    assert_eq!(
+        hidden_after(HiddenBanner::Next, Some(ReasonKind::DoesNotSolve)),
+        HiddenBanner::Kind(ReasonKind::DoesNotSolve)
+    );
+    assert_eq!(
+        hidden_after(HiddenBanner::Next, None),
+        HiddenBanner::Nothing
+    );
+    assert_eq!(
+        hidden_after(HiddenBanner::Nothing, Some(ReasonKind::NotClosed)),
+        HiddenBanner::Nothing
+    );
 }
 
 #[test]

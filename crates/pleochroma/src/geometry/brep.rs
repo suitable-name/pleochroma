@@ -89,6 +89,14 @@ pub enum BrepError {
         /// Number of planes supplied.
         count: usize,
     },
+    /// More than [`MAX_PLANES`] planes were supplied; the coincidence test and the
+    /// triple walk grow with the square and the cube of the plane count.
+    TooManyPlanes {
+        /// Number of planes supplied.
+        count: usize,
+        /// The largest accepted plane count.
+        limit: usize,
+    },
     /// A plane's normal or offset is NaN or infinite. `GpuFacetPlane`'s fields are
     /// public (and serde-deserialisable), so planes built without
     /// [`GpuFacetPlane::new`] are checked here rather than trusted.
@@ -199,6 +207,10 @@ impl fmt::Display for BrepError {
                 f,
                 "at least 4 half-space planes are required to bound a finite 3D polyhedron (a tetrahedron is the minimum); got {count}"
             ),
+            Self::TooManyPlanes { count, limit } => write!(
+                f,
+                "at most {limit} half-space planes are accepted for a polyhedron reconstruction; got {count}"
+            ),
             Self::NonFinitePlane { index } => {
                 write!(f, "plane {index} has a NaN or infinite normal or offset")
             }
@@ -263,6 +275,11 @@ impl std::error::Error for BrepError {}
 /// leaves errors around `1e-7`; this only rejects normals that were never
 /// normalised at all.
 const UNIT_NORMAL_TOLERANCE: f64 = 1e-4;
+
+/// The largest plane count [`GemPolyhedron::from_planes`] accepts. The corpus
+/// maximum is 105 tier rows per design; the coincidence test is quadratic and the
+/// triple walk cubic in the plane count.
+pub const MAX_PLANES: usize = 1024;
 
 /// Relative distance below which two planes' polar dual points `q = n / m` count as
 /// the same half-space: `|q_i - q_j| < COINCIDENT_PLANE_EPS * max(|q_i|, |q_j|)`.
@@ -381,7 +398,8 @@ impl GemPolyhedron {
     ///
     /// # Errors
     ///
-    /// Returns an error if fewer than 4 planes are supplied; a plane is non-finite,
+    /// Returns an error if fewer than 4 or more than [`MAX_PLANES`] planes are
+    /// supplied; a plane is non-finite,
     /// has a non-unit normal or a non-negative offset; two planes are coincident; the
     /// planes do not close a solid inside the blank box; a vertex is ill-conditioned
     /// or (in input units) beyond `f32` range; or the reconstruction fails its own
@@ -390,6 +408,12 @@ impl GemPolyhedron {
         if planes.len() < 4 {
             return Err(BrepError::TooFewPlanes {
                 count: planes.len(),
+            });
+        }
+        if planes.len() > MAX_PLANES {
+            return Err(BrepError::TooManyPlanes {
+                count: planes.len(),
+                limit: MAX_PLANES,
             });
         }
         validate_planes(&planes)?;

@@ -19,12 +19,14 @@ fn ew_nee_hg(
     let rc = transport_hoist_ray_constants(s.lambdas);
     let seed0 = core.ray_meta.y;
 
-    // Only non-Bragg events are parked (see `ew_scatter`), hence `bragg` is 0.
+    // Only events of a structure-free stone are parked (see `ew_scatter`), hence `bragg` is 0.
+    // The NEE and the commit run in this one invocation, so `bounce_scatter_commit` reads the
+    // phases this event's NEE wrote (`scatter_phases`) and no other event's.
     let ev = BounceScatterEvent(1u, s.prev_plane_normal, s.pending_light_mis_dir, 0u);
-    var alphas: array<f32, 8>;
+    var alphas: array<f32, 8> = array<f32, 8>();
     bounce_scatter_alphas(&s, rc, &alphas);
     bounce_scatter_nee(&s, rc, ew.bounce, seed0, ev, alphas);
     let r = bounce_scatter_commit(&s, ew.bounce, seed0, ev);
     ew_store(i, s);
-    ray_core[i].ray_meta.z = select(TAG_EXTEND, TAG_FINALIZE, r == PHASE_TERMINATE);
+    ew_set_tag(i, select(TAG_EXTEND, TAG_FINALIZE, r == PHASE_TERMINATE));
 }

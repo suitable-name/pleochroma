@@ -35,6 +35,8 @@ pub(super) struct CandidateRowView {
     pub(super) yield_loss: String,
     /// `Valid` for an option that passed the gate.
     pub(super) verdict: String,
+    /// Whether the option changes the design's look (`RetargetValidity::keeps_look`).
+    pub(super) look_changed: bool,
 }
 
 /// The words for what an option is best at.
@@ -46,7 +48,8 @@ const fn role_text(role: CandidateRole) -> &'static str {
     }
 }
 
-/// The list rows for `candidates` (best first, as the report orders them).
+/// The list rows for `candidates`, in the report's order: the options that keep the design's
+/// look first, each group best first.
 pub(super) fn candidate_row_views(candidates: &[SearchCandidate]) -> Vec<CandidateRowView> {
     candidates
         .iter()
@@ -80,6 +83,7 @@ pub(super) fn candidate_row_views(candidates: &[SearchCandidate]) -> Vec<Candida
                 extinction: format!("{:.1} %", candidate.numbers.extinction_pct),
                 yield_loss: format!("{:.1} %", candidate.numbers.yield_loss_pct),
                 verdict: verdict.to_string(),
+                look_changed: candidate.validity.keeps_look() == Some(false),
             }
         })
         .collect()
@@ -89,15 +93,36 @@ pub(super) fn candidate_row_views(candidates: &[SearchCandidate]) -> Vec<Candida
 pub(super) fn search_summary_line(report: &SearchReport) -> String {
     let count = report.candidates.len();
     if count == 0 {
-        return "No valid option was found.".to_string();
+        // A Shift that changes no angle starts the search from the design itself, which is no
+        // option: finding nothing then means the design is the best stone the search saw.
+        return if report.shift_changes_nothing() {
+            "Nothing better than the design as it is was found. To change the material only, switch to 1. Shift and press Apply."
+        } else {
+            "No valid option was found."
+        }
+        .to_string();
     }
     let options = if count == 1 {
         "1 valid option".to_string()
     } else {
         format!("{count} valid options")
     };
+    let with_look = |kept: bool| {
+        report
+            .candidates
+            .iter()
+            .any(|candidate| candidate.validity.keeps_look() == Some(kept))
+    };
+    let order = match (with_look(true), with_look(false)) {
+        (true, true) => {
+            "the ones that keep the design's look first, each group best score first (higher is better)"
+        }
+        (false, true) if count == 1 => "with a changed look",
+        (false, true) => "best score first (higher is better), each with a changed look",
+        _ => "best score first (higher is better)",
+    };
     format!(
-        "{options}, best score first (higher is better). The search used {} steps.",
+        "{options}, {order}. The search used {} steps.",
         report.evaluations
     )
 }
@@ -115,6 +140,7 @@ pub(super) fn push_candidates(ui: &MainWindow, rows: Vec<CandidateRowView>) {
             extinction: row.extinction.into(),
             yield_loss: row.yield_loss.into(),
             verdict: row.verdict.into(),
+            look_changed: row.look_changed,
         })
         .collect();
     ui.global::<RetargetModel>()

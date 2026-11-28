@@ -4,7 +4,7 @@ Everything in this chapter is part of every build of the program: the **Rough Co
 
 ## What You Will Do
 
-Photograph a piece of rough on the camera rig, then let the program work out the color of the stone inside it. The result is a real absorption spectrum per millimetre of path, not a texture. With it the Rough Planner can show what a cut stone of any size and orientation will look like, and a design you adopt from a plan is rendered with that color at its real size.
+Photograph a piece of rough on the camera rig, then let the program work out the color of the stone inside it. The result is a real absorption spectrum per millimeter of path, not a texture. With it the Rough Planner can show what a cut stone of any size and orientation will look like, and a design you adopt from a plan is rendered with that color at its real size.
 
 If the rough is color zoned (a watermelon or bicolor tourmaline, banded amethyst, an ametrine, a zoned sapphire), you describe the zones with simple shapes and the program fits one color for each.
 
@@ -49,7 +49,7 @@ If you can put the rough in a liquid whose index is close to the stone's, do it,
 
 ### Do Not Move Anything
 
-A shift of the mesh against the rig of a fraction of a millimetre changes what a thin edge of the stone shows. The wizard therefore leaves out a band of pixels along the stone's outline (see "Masks"), but a badly aligned mesh still gives a poor fit. Align the mesh carefully in the Locate window.
+A shift of the mesh against the rig of a fraction of a millimeter changes what a thin edge of the stone shows. The wizard therefore leaves out a band of pixels along the stone's outline (see "Masks"), but a badly aligned mesh still gives a poor fit. Align the mesh carefully in the Locate window.
 
 ## Opening the Wizard
 
@@ -97,7 +97,7 @@ Three levels, from best to least certain:
 
 | Choice | What it means |
 |---|---|
-| **Measured Curves (CSV)** | You have the camera's spectral sensitivities. Choose a text file with columns `wavelength, r, g, b` (nanometres; commas, semicolons, tabs or spaces). This is the best case. |
+| **Measured Curves (CSV)** | You have the camera's spectral sensitivities. Choose a text file with columns `wavelength, r, g, b` (nanometers; commas, semicolons, tabs or spaces). This is the best case. |
 | **Reference Filter Set** | You photograph filters of known spectral transmission in the rig and the program works out the camera's sensitivities from them. Needs at least six filters, more is better. |
 | **sRGB Fallback (Least Certain)** | No information about the camera. The program assumes it sees color like an sRGB display. This is adequate for a strongly colored stone, and the weakest choice for a pale or a very saturated one. |
 
@@ -121,7 +121,7 @@ where `r, g, b` are those three numbers and `spectrum-file` names a table `wavel
 | **A CIE LED Kind** | You say which one. Choose the kind that matches your lamp's warmth. |
 | **Measured Spectrum (CSV)** | You measured the lamp with a spectrometer: a text file with wavelength in nm and relative power. The best choice. |
 
-Two more numbers describe the lamp's geometry: **Panel Behind Stone (mm)**, how far behind the stone's centre the diffuse panel is, and **Panel Size (mm)**, the side of the square panel. Measure them; the program uses them to know where the light leaves the stone towards the lamp.
+Two more numbers describe the lamp's geometry: **Panel Behind Stone (mm)**, how far behind the stone's center the diffuse panel is, and **Panel Size (mm)**, the side of the square panel. Measure them; the program uses them to know where the light leaves the stone towards the lamp.
 
 ### Step 4: Masks
 
@@ -169,7 +169,7 @@ The list shows the **Base Zone** (everywhere no zone covers) and the zones you a
 
 Add a zone with one of the five shape buttons. The new zone starts in the middle of the rough with a plain size; you then move it to fit.
 
-| Shape | Use it for | Numbers (millimetres, angles in radians) |
+| Shape | Use it for | Numbers (millimeters, angles in radians) |
 |---|---|---|
 | Half Space | two layers, a bicolor (one flat boundary) | Offset |
 | Slab | a band between two parallel planes | Offset min, Offset max |
@@ -181,9 +181,9 @@ Select a zone in the list and its numbers appear below it. Type a value and pres
 
 You can also drag the **handles** of the selected zone in the Rough Planner's 3D view. They appear while the wizard window is open on this step, for the selected zone only, and show: a plane's offset and the tip of its normal; the radii of a cylinder or prism and its axis; the start and end of a sector. Dragging a handle edits the zone; a drag anywhere else orbits as usual. A locked number has no handle.
 
-The numbers are in the rough's own coordinates, in millimetres. A zone's shape, size and position are those of the rough, not of a stone cut from it; the program moves them into each stone's own frame later.
+The numbers are in the rough's own coordinates, in millimeters. A zone's shape, size and position are those of the rough, not of a stone cut from it; the program moves them into each stone's own frame later.
 
-**Softness (mm)** is the width over which colors blend across every zone boundary. The default 0 is a sharp boundary. Real zones are rarely razor-sharp, and a little softness (a fraction of a millimetre) often fits better and is gentler to the solver.
+**Softness (mm)** is the width over which colors blend across every zone boundary. The default 0 is a sharp boundary. Real zones are rarely razor-sharp, and a little softness (a fraction of a millimeter) often fits better and is gentler to the solver.
 
 #### Zones from Marks
 
@@ -199,7 +199,7 @@ A slab and a sector take two boundaries (the two planes of the slab, the two edg
 
 #### Suggestions
 
-**Suggest from the Photos** looks for color boundaries in the photos (or in what the last fit left unexplained) and lists up to six candidate zones with a score and the number of views that support each. Each line has an **Accept** button. A suggestion is only a starting point: nothing is added until you accept it, and a boundary seen at a slant is less exact than one seen edge-on. After accepting, check the numbers and refine.
+**Suggest from the Photos** looks for color boundaries in what the last fit left unexplained and lists up to six candidate zones with a score and the number of views that support each. Run **Start Fit** first: without a fit the button only says so. The photos alone are not used, because a stone's own faces bend the backlight into lighter and darker regions that look like zones; the fit knows the faces, so what it cannot explain is color. When the fit finds no pattern in its difference maps, nothing is suggested. Each line has an **Accept** button. A suggestion is only a starting point: nothing is added until you accept it, and a boundary seen at a slant is less exact than one seen edge-on. After accepting, check the numbers and refine.
 
 #### Start Fit and Refine Geometry
 
@@ -210,7 +210,7 @@ A slab and a sector take two boundaries (the two planes of the slab, the two edg
 
 ### Step 7: Compare
 
-For each view three pictures sit side by side: the **photo**, the **render** (what the fitted color predicts) and the **difference** as a heat map of CIEDE2000 color difference. One zoom (**1x**, **2x**, **4x**) and one centre are shared; click the photo to centre. Under them the line "Color difference (CIEDE2000)" gives the median, the 95 % level and the worst value.
+For each view three pictures sit side by side: the **photo**, the **render** (what the fitted color predicts) and the **difference** as a heat map of CIEDE2000 color difference. One zoom (**1x**, **2x**, **4x**) and one center are shared; click the photo to center. Under them the line "Color difference (CIEDE2000)" gives the median, the 95 % level and the worst value.
 
 A color difference of 1 is barely visible, about 2 is visible side by side, 5 or more is a clear difference.
 
@@ -250,7 +250,7 @@ If the metamer spread is much bigger than the plus-or-minus, the camera data can
 
 ### The Exposure Factors
 
-Every view carries one overall brightness factor, to absorb a small drift between the stone photo and the white frame. These factors are held close to 1: the average of the factors over the views is kept within about 2 %, and each view's factor within about 3 % of that average. The limit is needed: without it, a uniform brightness error is confused with a grey absorption that does not depend on the color, and a stone of nearly constant thickness cannot tell the two apart.
+Every view carries one overall brightness factor, to absorb a small drift between the stone photo and the white frame. These factors are held close to 1: the average of the factors over the views is kept within about 2 %, and each view's factor within about 3 % of that average. The limit is needed: without it, a uniform brightness error is confused with a gray absorption that does not depend on the color, and a stone of nearly constant thickness cannot tell the two apart.
 
 The rule assumes that you really locked the exposure. If your camera cannot hold its exposure, expect the fit to be pulled towards the wrong brightness. The solver also has a setting to pin the average factor at exactly 1, for rigs with locked exposure. The wizard does not expose it.
 
@@ -264,10 +264,10 @@ Once a plan with a rough color is saved and open:
 
 - The stones in the result scenes and thumbnails are drawn in their own color: the color of the rough where the stone's face-up path runs, weighted by how much of that path each zone takes. A plan has a color only when it is saved.
 - In the selected layout's detail, **Stone Orientation** offers **Keep Planner Pose** and **Best Color**. With zones, the same layout can place a stone with different parts of the rough face up. **Best Color** turns each stone, among the few poses that are equivalent for the planner, so that as much as possible of the last zone in the list is under the table; for a watermelon that is the inner pink. The choice is saved with the plan. A rough with no zones, or an exact fit, keeps its planner pose.
-- **Use Color** on a design row adopts the color for that design. It opens the design in the editor first, exactly as **Load Selected** does (if the design that is open has unsaved changes, you are asked to save, discard or cancel first, and Cancel opens nothing), so the zones always land on the design they were computed for. The zones are moved into the stone's own frame and saved as a custom material named after the plan and the design, "<plan name> - <design title> color" (for example "Brazil tourmaline - Emerald Step color"), so two designs of the same plan keep a material each. It carries real millimetres, so the color scales physically with the stone and no slider is involved. In the material dialog, the checkbox **Zone Geometry Relative to Stone Size** changes how the zones are kept, for zones that have no pattern of their own. Off, the zones keep their millimetre sizes whatever the stone width. On, the zones are stored as fractions of the stone width and scale with it: the stone width is the design's girdle diameter, so when you change it the zones grow or shrink with the stone, and a stone cut twice as wide gets zones twice as wide. The colors themselves are not changed by the checkbox. Once the zones are opened and saved as a pattern (next paragraph), the same choice is made in the pattern editor as **Scales With Stone** or **Fixed in mm**, and the checkbox is no longer shown. Once the design is on the bench, the editor makes the material the design's material and sets the design's stone width (girdle diameter) to the width of the stone in the plan, as one undo step that **Undo** takes back (it also ends a running "Preview As..."). The width it sets is the design's own width, the quantity the girdle diameter measures, so the editor's millimetre scale equals the planner's. **Open in Editor** on the same row sets the same material and width in that one undo step, and also makes the planned piece of rough the design's preform (Chapter 15, From a Result to the Bench). There is no separate link to keep in step: the design simply uses the material. If you open the material in the material dialog, its **Color Pattern** section shows the zones as a strip of swatches and offers **Edit Pattern...**. That opens the zones, named "Base Zone", "Zone 1" and so on, in the Color Pattern Editor, where you can rename them, recolor them, move or resize them and add or remove zones (Chapter 6, Color Patterns). The wizard's axis is kept as it is and shows as "Imported". The editor says that the zones were made by the Rough Color wizard; saving stores them as a pattern you can edit, and a pleochroic zone arrives with an Along color and an Across color (the **Along and Across** form of the **Colors** menu). Editing the body color of such a material replaces the color of its base zone only; the zones keep theirs, and a plain re-save changes nothing. Saving such a material under a new name makes a copy that keeps its zones and the relative-size setting, unless a material with that name already has zones of its own.
+- **Use Color** on a design row adopts the color for that design. It opens the design in the editor first, exactly as **Load Selected** does, with the Tiers tab showing (if the design that is open has unsaved changes, you are asked to save, discard or cancel first, and Cancel opens nothing), so the zones always land on the design they were computed for. The zones are moved into the stone's own frame and saved as a custom material named after the plan and the design, "<plan name> - <design title> color" (for example "Brazil tourmaline - Emerald Step color"), so two designs of the same plan keep a material each. It carries real millimeters, so the color scales physically with the stone and no slider is involved. In the material dialog, the checkbox **Zone Geometry Relative to Stone Size** changes how the zones are kept, for zones that have no pattern of their own. Off, the zones keep their millimeter sizes whatever the stone width. On, the zones are stored as fractions of the stone width and scale with it: the stone width is the design's girdle diameter, so when you change it the zones grow or shrink with the stone, and a stone cut twice as wide gets zones twice as wide. The colors themselves are not changed by the checkbox. Once the zones are opened and saved as a pattern (next paragraph), the same choice is made in the pattern editor as **Scales With Stone** or **Fixed in mm**, and the checkbox is no longer shown. Once the design is on the bench, the editor makes the material the design's material and sets the design's stone width (girdle diameter) to the width of the stone in the plan, as one undo step that **Undo** takes back (it also ends a running "Preview As..."). The width it sets is the design's own width, the quantity the girdle diameter measures, so the editor's millimeter scale equals the planner's. **Open in Editor** on the same row sets the same material and width in that one undo step, and also makes the planned piece of rough the design's preform (Chapter 15, From a Result to the Bench). There is no separate link to keep in step: the design simply uses the material. If you open the material in the material dialog, its **Color Pattern** section shows the zones as a strip of swatches and offers **Edit Pattern...**. That opens the zones, named "Base Zone", "Zone 1" and so on, in the Color Pattern Editor, where you can rename them, recolor them, move or resize them and add or remove zones (Chapter 6, Color Patterns). The wizard's axis is kept as it is and shows as "Imported". The editor says that the zones were made by the Rough Color wizard; saving stores them as a pattern you can edit, and a pleochroic zone arrives with an Along color and an Across color (the **Along and Across** form of the **Colors** menu). Editing the body color of such a material replaces the color of its base zone only; the zones keep theirs, and a plain re-save changes nothing. Saving such a material under a new name makes a copy that keeps its zones and the relative-size setting, unless a material with that name already has zones of its own.
 - The zones can give the rough's Crystal Axis: **From Color Zones** in the **Find the Axis** menu of the planner's **Crystal Axis** step sets it along the axis of an accepted cylinder or prism zone, and the axis is drawn as a line over the photos of the wizard. A pattern made from the wizard's zones keeps the frame it was measured in (it shows as "Imported" and does not follow the Crystal Axis). Chapter 25 explains the axis.
 - A render job that uses a zoned material is saved with its zones; the job renders them when it runs. A remote worker of an older version that does not know zones renders nothing of them; the picture is then rendered on this computer.
-- A design's **Body Color** (the Stone tab's COLOR tiles) and the Stone tab's **Color** control do not apply to a zoned material, because its color is its zones. Both are greyed out with a note; the **Color** popup stays open for its **Color Zoning** section, where **Edit Zones...** opens the Color Pattern Editor on the stone (Chapter 29). To change the color, edit the base zone in the material editor or the zones in the Color Pattern Editor. The refractive-index override still applies.
+- A design's **Body Color** (the Stone tab's COLOR tiles) and the Stone tab's **Color** control do not apply to a zoned material, because its color is its zones. Both are grayed out with a note; the **Color** popup stays open for its **Color Zoning** section, where **Edit Zones...** opens the Color Pattern Editor on the stone (Chapter 29). To change the color, edit the base zone in the material editor or the zones in the Color Pattern Editor. The refractive-index override still applies.
 - GPU rendering handles zones without scattering and without free-form shells. A zoned stone with scattering renders on the processor.
 
 ## A Built-In Zoned Material: Ametrine
@@ -276,11 +276,11 @@ Ametrine models the bicolor quartz of the Anahí type. In the crystal, amethyst 
 
 ![The material dialog showing the Color Pattern section of Ametrine: the amethyst half and the citrine half.](../../../../assets/material_zones.png)
 
-To use it, pick **Ametrine** as the design's **Material** (Stone tab) or in Live Render. The boundary follows the stone's **Crystal Axis**: it contains the axis and runs straight down through the table, so seen face-up it lies on the axis line the view draws. With the axis through the table (the default) it is the plane x = 0 of the model, along the design's Z axis. Turn the axis with **Set for This Stone** to move the split: in an elongated stone, a split across the length keeps the two colors at the two ends, while a split along the length mixes them face-up, because the light the eye sees crosses the stone from one side to the other and passes through both halves. In the material dialog, the **Color Pattern** section shows both halves as swatches, with the note "Built-in pattern. Save the material under a new name to change it." Saving Ametrine under a new name makes a custom material that keeps both zones, and its pattern can then be edited; the edit of the base color applies as for any zoned material.
+To use it, pick **Ametrine** as the design's **Material** (Stone tab) or in **Preview As...** on the Stone tab. The boundary follows the stone's **Crystal Axis**: it contains the axis and runs straight down through the table, so seen face-up it lies on the axis line the view draws. With the axis through the table (the default) it is the plane x = 0 of the model, along the design's Z axis. Turn the axis with **Set for This Stone** to move the split: in an elongated stone, a split across the length keeps the two colors at the two ends, while a split along the length mixes them face-up, because the light the eye sees crosses the stone from one side to the other and passes through both halves. In the material dialog, the **Color Pattern** section shows both halves as swatches, with the note "Built-in pattern. Save the material under a new name to change it." Saving Ametrine under a new name makes a custom material that keeps both zones, and its pattern can then be edited; the edit of the base color applies as for any zoned material.
 
-The GPU renders Ametrine as long as the inclusions amount is zero; with inclusions (scattering) the stone renders on the processor, like every zoned material. A remote worker of an older version that does not know zones draws the stone on this computer instead. A design's **Body Color** tiles and the Stone tab's **Color** control are greyed out for it, because its color is its zones. The swatch in the material pickers shows the amethyst half only.
+The GPU renders Ametrine as long as the inclusions amount is zero; with inclusions (scattering) the stone renders on the processor, like every zoned material. A remote worker of an older version that does not know zones draws the stone on this computer instead. A design's **Body Color** tiles and the Stone tab's **Color** control are grayed out for it, because its color is its zones. The swatch in the material pickers shows the amethyst half only.
 
-Both halves are the physics catalogue's quartz iron recipes, per millimetre. The amethyst half is the Anahí amethyst's iron (80 ppm) gamma-irradiated, which gives the color of the Amethyst material. The citrine half is the same recipe after the 450 °C anneal, at about two fifths of that iron, a light yellow. Most light crosses both halves, so a deeper citrine would tint the whole stone orange. The stone darkens with size, like every physics material. Not modelled are the six-sector pinwheel of a whole crystal section and the slightly diffuse boundary of natural material.
+Both halves are the physics catalog's quartz iron recipes, per millimeter. The amethyst half is the Anahí amethyst's iron (80 ppm) gamma-irradiated, which gives the color of the Amethyst material. The citrine half is the same recipe after the 450 °C anneal, at about two fifths of that iron, a light yellow. Most light crosses both halves, so a deeper citrine would tint the whole stone orange. The stone darkens with size, like every physics material. Not modelled are the six-sector pinwheel of a whole crystal section and the slightly diffuse boundary of natural material.
 
 ## Checking Against Reality
 
@@ -307,7 +307,7 @@ This manual gives no measured agreement figures. Record your own results.
 | Few usable pixels in a view | A large edge band, many exclusions, or a very dark stone. | Reduce the edge band; check the mask legend for what is excluded. |
 | The render is too bright or too dark everywhere | The backlight or the camera is not what you chose. | Check the backlight and its panel size and distance; use measured curves or a filter set. |
 | Only the outline of the stone is wrong | Poor alignment. | Realign in the Locate window; widen the edge band. |
-| The difference map shows a pattern | An unmodelled zone, inclusion, or window. | Add zones (try **Suggest from the Photos**), mask the inclusion, or paint the polished windows. |
+| The difference map shows a pattern | An unmodelled zone, inclusion, or window. | Add zones (try **Suggest from the Photos**, which reads this fit's difference maps), mask the inclusion, or paint the polished windows. |
 | One held-out view is far off | A bad mask or alignment in that view, or a zone seen only there. | Look at that view's difference map. |
 | The metamer spread is large | The camera data cannot fix the color. | Use measured camera curves, more views, a larger or thicker piece, or immersion. |
 | "These amounts ran into their limits" | A fitted value hit its allowed range. | The stone may be more saturated than the model allows, or the mask is wrong. |
@@ -322,8 +322,8 @@ This manual gives no measured agreement figures. Record your own results.
 - A frosted or uneven skin hides the body color. Immersion helps most.
 - At most four zones plus the base, each a half space, a slab, a cylinder, a prism or a sector.
 - The built-in Ametrine has one boundary through the center, on the Crystal Axis; a stone with the line off center needs a custom zoned material.
-- Suggestions from the photos are exact only for boundaries seen edge-on.
-- The mesh must be aligned within a fraction of a millimetre; the edge band hides part of the error.
+- Suggestions need a fit first, and are exact only for boundaries seen edge-on.
+- The mesh must be aligned within a fraction of a millimeter; the edge band hides part of the error.
 - Refining moves plane offsets and radii. Axes, angles, prism phase and the number of sides stay as you set them.
 - The planner draws its previews with the face-up color, not a path-traced picture, and shows a color only for a saved plan.
 - Tilt-curve sweeps of a zoned stone run on this computer.

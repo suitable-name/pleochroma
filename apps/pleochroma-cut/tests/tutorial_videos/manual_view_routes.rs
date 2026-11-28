@@ -90,12 +90,48 @@ impl Film<'_> {
         self.hold(pacing::RESULT_HOLD)
     }
 
-    pub(super) fn film_live_mouse_controls(&mut self) -> Result<(), String> {
+    /// Presses the camera pose button `label`: its own button on a wide picture, otherwise the
+    /// row of the toolbar's View menu, which opens first.
+    fn click_camera_pose(&mut self, label: &str) -> Result<(), String> {
+        let direct = targets::role_label(
+            &self.view(),
+            label,
+            AccessibleRole::Button,
+            Some("SolidViewportView"),
+        );
+        let button = if let Some(button) = direct {
+            button
+        } else {
+            let menu = targets::role_label(
+                &self.view(),
+                "View",
+                AccessibleRole::Button,
+                Some("SolidViewportView"),
+            )
+            .ok_or_else(|| format!("the {label} button and the View menu are missing"))?;
+            self.click_and_invoke(&menu)?;
+            self.hold(pacing::MENU_HOLD)?;
+            targets::role_label(
+                &self.view(),
+                label,
+                AccessibleRole::Button,
+                Some("SolidViewportView"),
+            )
+            .ok_or_else(|| format!("the View menu has no {label} row"))?
+        };
+        self.click_and_invoke(&button)
+    }
+
+    /// Films the mouse on the Path-Traced picture: a drag turns the camera, the wheel zooms, a
+    /// Shift-drag moves the light only, and the camera buttons set their poses.
+    pub(super) fn film_traced_mouse_controls(&mut self) -> Result<(), String> {
+        // Shift-drag and right-drag move the light in the traced views only.
+        self.film_view_mode(1)?;
         let area = targets::run(
             &self.view(),
-            &targets::Query::Id("GemViewportView::touch_area"),
+            &targets::Query::Id("SolidViewportView::drag_area"),
         )
-        .ok_or("Live Render mouse surface is missing")?;
+        .ok_or("the picture's mouse surface is missing")?;
         let center = area.center();
         let before = harness_support::camera_pose();
         self.gesture(
@@ -107,12 +143,12 @@ impl Film<'_> {
         )?;
         let orbited = harness_support::camera_pose();
         if (orbited.0 - before.0).abs() < 0.01 && (orbited.1 - before.1).abs() < 0.01 {
-            return Err("Live Render drag did not turn the camera".into());
+            return Err("the drag on the traced picture did not turn the camera".into());
         }
         self.hold(pacing::RESULT_HOLD)?;
         self.rec.scroll_at(self.ui.window(), center, -120.0)?;
         if (harness_support::camera_pose().2 - orbited.2).abs() < 0.01 {
-            return Err("Live Render wheel did not zoom the camera".into());
+            return Err("the wheel on the traced picture did not zoom the camera".into());
         }
         self.hold(pacing::RESULT_HOLD)?;
         let camera_before_light = harness_support::camera_pose();
@@ -128,7 +164,7 @@ impl Film<'_> {
         if (light_after.0 - light_before.0).abs() < 0.01
             || harness_support::camera_pose() != camera_before_light
         {
-            return Err("Shift-drag did not move only the Live Render light".into());
+            return Err("Shift-drag did not move only the light of the traced picture".into());
         }
         self.hold(pacing::RESULT_HOLD)?;
         for (label, yaw, pitch, distance) in [
@@ -141,20 +177,13 @@ impl Film<'_> {
             ),
             ("Reset Camera", 0.60, 0.45, 2.4),
         ] {
-            let button = targets::role_label(
-                &self.view(),
-                label,
-                AccessibleRole::Button,
-                Some("GemViewportView"),
-            )
-            .ok_or_else(|| format!("Live Render {label} button is missing"))?;
-            self.click_and_invoke(&button)?;
+            self.click_camera_pose(label)?;
             let pose = harness_support::camera_pose();
             if (pose.0 - yaw).abs() > 0.001
                 || (pose.1 - pitch).abs() > 0.001
                 || (pose.2 - distance).abs() > 0.001
             {
-                return Err(format!("Live Render {label} left camera at {pose:?}"));
+                return Err(format!("the {label} button left the camera at {pose:?}"));
             }
             self.hold(pacing::RESULT_HOLD)?;
         }

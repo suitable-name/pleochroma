@@ -1,4 +1,4 @@
-//! The Parameters panel's "Reset this tab": `ParametersModel.reset_tab(tab)`.
+//! The side panel's "Reset this tab": `ParametersModel.reset_tab(tab)`.
 //!
 //! The panel assigns no default in Slint; every default comes from Rust
 //! (`settings::model::reset_tab` and the `Default` impls behind it). One dispatch covers the
@@ -8,10 +8,10 @@
 //!   edit. That needs the editor, so this arm only fires `ParametersModel.reset_stone_effects`,
 //!   which the editor's Stone-tab callbacks handle (in `gui::editor::callbacks`). The material
 //!   and the geometry are never touched.
-//! - **Lighting & Environment (1):** `ViewportModel.reset_lighting_tab`, handled in
+//! - **Lighting (1):** `ViewportModel.reset_lighting_tab`, handled in
 //!   `camera_lighting`. The panel calls it directly; this arm makes the same call, so a
 //!   Rust-side caller reaches it through this dispatch too.
-//! - **Render & Output (2):** the settings reset ([`reset_tab`]) persisted, then the render
+//! - **Render (2):** the settings reset ([`reset_tab`]) persisted, then the render
 //!   context, the controls and the dialogs' remembered values re-pushed
 //!   ([`apply_render_output_settings`]).
 

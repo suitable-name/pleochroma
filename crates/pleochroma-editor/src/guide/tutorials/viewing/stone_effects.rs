@@ -41,7 +41,7 @@ fn stone_effects() -> Guide {
             "Frosted Girdle draws the girdle band ground (matt) instead of polished.",
             "Edge Rounding softens the edges between facets from perfectly sharp toward a faint rounded glint.",
             "Stone Width sets how wide the stone is across the girdle in millimeters. A wider stone looks deeper in color.",
-            "Open the Stone tab with the gem button above the picture (or Ctrl+Alt+1): the effects are under Material Effects, and Stone Width is under Size.",
+            "Open the Stone tab in the tab row of the side panel (or press Ctrl+Alt+1): the effects are under Material Effects, and Stone Width is under Size.",
         ])
         .why("They are saved with the design, so it opens the way you left it. Each change is one step in the history and Undo takes it back.")
         .highlight("stone_tab")
@@ -130,7 +130,7 @@ fn stone_effects() -> Guide {
             "Save the design: the effects and the width are in the file, and they come back when you open it.",
             "Reset This Tab at the foot of the Stone tab asks you to confirm, then puts every effect back to off as one step. It never changes the material or the shape.",
         ])
-        .why("The same effects apply to the Render and to the exports of this design. A design from the library shows its effects for looking only: open it in the Edit tab to keep them.")
+        .why("The same effects apply to the Render and to the exports of this design. A library design shown view-only shows its effects for looking only: open it for editing to keep them.")
         .allow(EFFECTS),
     )
 }

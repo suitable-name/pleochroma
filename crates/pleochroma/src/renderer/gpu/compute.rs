@@ -12,11 +12,14 @@ use wgpu::util::DeviceExt;
 /// Bound on every production-path GPU wait.
 ///
 /// It covers the device poll and the map callback of [`finish_map_read`] and
-/// [`dispatch_and_wait`]. [`readback`] uses the longer [`SELF_TEST_WAIT_TIMEOUT`].
+/// [`finish_map_read_into`], and the device poll of the frame renderer's own waits. The
+/// self-test helpers `dispatch_and_wait` (this bound) and `readback`
+/// (`SELF_TEST_WAIT_TIMEOUT`) panic when the wait fails, so no production path calls them; they
+/// exist only with the feature `gpu-self-test` and in unit tests.
 ///
 /// Without a bound a hung driver blocks forever. 4 s sits well above the ~50 ms per-chunk target
-/// (`TARGET_CHUNK_MS`) even on a slow integrated GPU, and still surfaces a wedged driver as
-/// `GpuFrameError::DeviceLost`. Beam fragment chunks wait with the longer
+/// (`TARGET_CHUNK_MS`) even on a slow integrated GPU, and the production readers surface a
+/// wedged driver as `GpuFrameError::DeviceLost`. Beam fragment chunks wait with the longer
 /// `BEAM_CHUNK_WAIT_TIMEOUT` (`gpu::beam::fragments`) because they exceed that target.
 pub const GPU_WAIT_TIMEOUT: Duration = Duration::from_secs(4);
 
@@ -24,7 +27,8 @@ pub const GPU_WAIT_TIMEOUT: Duration = Duration::from_secs(4);
 ///
 /// A Tier 3 comparison runs 48 x 48 pixels x 500 samples in one dispatch, far beyond a
 /// production chunk. On an integrated GPU a stone with oriented inclusions can exceed
-/// [`GPU_WAIT_TIMEOUT`].
+/// [`GPU_WAIT_TIMEOUT`]. Present in the unit tests and with the `gpu-self-test` feature.
+#[cfg(any(test, feature = "gpu-self-test"))]
 pub const SELF_TEST_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Why a bounded, non-panicking production-path GPU wait ([`finish_map_read`]) failed to
@@ -42,6 +46,13 @@ pub enum ComputeWaitError {
     MapTimeout,
     /// The buffer-mapping callback itself reported failure.
     Map(wgpu::BufferAsyncError),
+    /// Mapping succeeded, but the staging buffer held fewer elements than the chunk's live count.
+    ShortStaging {
+        /// Elements the staging buffer held.
+        copied: usize,
+        /// Elements the caller asked for.
+        expected: usize,
+    },
     /// Mapping succeeded, but the mapped range could not be read.
     MapRange(wgpu::MapRangeError),
 }
@@ -55,6 +66,10 @@ impl std::fmt::Display for ComputeWaitError {
                 "buffer-mapping callback did not fire within {GPU_WAIT_TIMEOUT:?}"
             ),
             Self::Map(e) => write!(f, "buffer mapping failed: {e}"),
+            Self::ShortStaging { copied, expected } => write!(
+                f,
+                "staging buffer held {copied} elements, fewer than the {expected} expected"
+            ),
             Self::MapRange(e) => write!(f, "mapped buffer range could not be read: {e}"),
         }
     }
@@ -72,8 +87,11 @@ impl std::error::Error for ComputeWaitError {}
 ///
 /// # Panics
 ///
-/// Panics if `wgsl_source` fails to parse/validate, or `entry_point` doesn't name a
-/// `@compute` entry point -- a bad shader here is a bug in this crate, not runtime input.
+/// On a device without failure handlers, panics if `wgsl_source` fails to parse/validate, or
+/// `entry_point` doesn't name a `@compute` entry point -- a bad shader here is a bug in this
+/// crate, not runtime input. A device from `GpuContext::acquire` installs handlers that record
+/// the error instead (`GpuContext::failure`) and hand back an invalid pipeline, so a caller that
+/// must not run on one checks `failure()` afterwards.
 #[must_use]
 pub fn create_compute_pipeline(
     device: &wgpu::Device,
@@ -417,13 +435,16 @@ pub fn zeroed_buffer<T: bytemuck::Pod>(
 /// [`SELF_TEST_WAIT_TIMEOUT`]) on the poll, and returns the mapped bytes reinterpreted as `T`.
 /// Self-test only: it panics (unlike [`finish_map_read`]), but the wait is still bounded.
 ///
-/// The poll also waits for every earlier submission on the device, such as a beam fragment
-/// dispatch queued just before, which can run longer than a production chunk. That is why this
-/// uses the self-test bound rather than [`GPU_WAIT_TIMEOUT`].
+/// The poll waits for the copy's own submission, so it also covers every earlier submission on the
+/// queue, such as a beam fragment dispatch queued just before, which can run longer than a
+/// production chunk. That is why this uses the self-test bound rather than [`GPU_WAIT_TIMEOUT`].
+/// A submission another thread makes later is not waited for. `count == 0` returns an empty
+/// vector without touching the device.
 ///
 /// # Panics
 ///
 /// Panics if the device poll times out or errors, or the buffer never finishes mapping.
+#[cfg(any(test, feature = "gpu-self-test"))]
 #[must_use]
 pub fn readback<T: bytemuck::Pod>(
     device: &wgpu::Device,
@@ -431,6 +452,9 @@ pub fn readback<T: bytemuck::Pod>(
     source: &wgpu::Buffer,
     count: usize,
 ) -> Vec<T> {
+    if count == 0 {
+        return Vec::new();
+    }
     let byte_len = (count * size_of::<T>()) as wgpu::BufferAddress;
     let staging = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("pleochroma gpu self-test readback staging buffer"),
@@ -443,7 +467,7 @@ pub fn readback<T: bytemuck::Pod>(
         label: Some("pleochroma gpu self-test readback encoder"),
     });
     encoder.copy_buffer_to_buffer(source, 0, &staging, 0, byte_len);
-    queue.submit(Some(encoder.finish()));
+    let copy_index = queue.submit(Some(encoder.finish()));
 
     let slice = staging.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -452,7 +476,7 @@ pub fn readback<T: bytemuck::Pod>(
     });
     device
         .poll(wgpu::PollType::Wait {
-            submission_index: None,
+            submission_index: Some(copy_index),
             timeout: Some(SELF_TEST_WAIT_TIMEOUT),
         })
         .unwrap_or_else(|error| {
@@ -479,9 +503,13 @@ pub fn readback<T: bytemuck::Pod>(
 /// Dispatches `pipeline` once with a single bind group (group 0), then blocks until the
 /// GPU finishes (bounded by [`GPU_WAIT_TIMEOUT`]).
 ///
+/// Self-test only: it panics on a failed wait (unlike [`finish_map_read`]); a production path
+/// uses [`dispatch`] with its own wait that returns an error.
+///
 /// # Panics
 ///
-/// Panics if the device poll times out or reports an error -- see [`readback`].
+/// Panics if the device poll times out or reports an error.
+#[cfg(any(test, feature = "gpu-self-test"))]
 pub fn dispatch_and_wait(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -499,11 +527,13 @@ pub fn dispatch_and_wait(
     );
 }
 
-/// [`dispatch_and_wait`] with its own bound on the wait.
+/// The blocking one-shot dispatch with its own bound on the wait. Present in the unit tests and
+/// with the `gpu-self-test` feature.
 ///
 /// # Panics
 ///
 /// Panics if the device poll times out or reports an error.
+#[cfg(any(test, feature = "gpu-self-test"))]
 pub fn dispatch_and_wait_for(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -524,21 +554,21 @@ pub fn dispatch_and_wait_for(
         pass.set_bind_group(0, bind_group, &[]);
         pass.dispatch_workgroups(workgroups.0, workgroups.1, workgroups.2);
     }
-    queue.submit(Some(encoder.finish()));
+    let submission = queue.submit(Some(encoder.finish()));
     device
         .poll(wgpu::PollType::Wait {
-            submission_index: None,
+            submission_index: Some(submission),
             timeout: Some(timeout),
         })
         .expect("device poll failed or timed out during dispatch");
 }
 
-/// The non-blocking counterpart to [`dispatch_and_wait`]: submits `pipeline` once but
-/// does not poll or wait.
+/// The non-blocking counterpart to the self-tests' blocking dispatch: submits `pipeline` once
+/// but does not poll or wait.
 ///
 /// `GpuFrameRenderer`'s chunked dispatch pairs this with
 /// [`copy_to_staging`]/[`begin_map_read`]/[`finish_map_read`] to queue a chunk's work
-/// without stalling the CPU. Self-tests use [`dispatch_and_wait`].
+/// without stalling the CPU.
 #[must_use]
 pub fn dispatch(
     device: &wgpu::Device,
@@ -584,6 +614,10 @@ pub(crate) fn dispatch_with(
 ///
 /// Pairs with [`begin_map_read`]/[`finish_map_read`] so the eventual blocking wait
 /// overlaps later queued GPU work rather than idling.
+///
+/// A zero `count` makes a zero-size staging buffer. `Buffer::slice(..)` accepts it (wgpu 30's
+/// bounds check allows an empty range), but nothing is gained by mapping it, so callers skip an
+/// empty read.
 #[must_use]
 pub fn copy_to_staging<T: bytemuck::Pod>(
     device: &wgpu::Device,
@@ -750,11 +784,12 @@ fn copy_prefix<T: Copy>(src: &[T], count: usize, out: &mut Vec<T>) -> usize {
 /// `count` is the chunk's live element count: staging buffers only grow, so the mapped range
 /// can be far larger than this chunk wrote, and copying all of it would waste bandwidth and
 /// skew the timing measurement. The mapping still covers the whole buffer. After a successful
-/// call `out.len() == count`; a debug build asserts the staging buffer was at least that large.
+/// call `out.len() == count`.
 ///
 /// # Errors
 ///
-/// Same conditions as [`finish_map_read`]'s.
+/// Same conditions as [`finish_map_read`]'s, and [`ComputeWaitError::ShortStaging`] when the
+/// staging buffer holds fewer than `count` elements (`out` then holds what it had).
 pub fn finish_map_read_into<T: bytemuck::Pod>(
     device: &wgpu::Device,
     staging: &wgpu::Buffer,
@@ -776,17 +811,22 @@ pub fn finish_map_read_into<T: bytemuck::Pod>(
         .map_err(ComputeWaitError::Map)?;
     mark.lap(super::timing::Slot::MapRecv);
 
-    {
+    let copied = {
         let data = staging
             .slice(..)
             .get_mapped_range()
             .map_err(ComputeWaitError::MapRange)?;
         let src: &[T] = bytemuck::cast_slice(&data);
-        let copied = copy_prefix(src, count, out);
-        debug_assert_eq!(copied, count, "staging sized below the chunk's live length");
-    }
+        copy_prefix(src, count, out)
+    };
     staging.unmap();
     mark.lap(super::timing::Slot::MapCopy);
+    if copied < count {
+        return Err(ComputeWaitError::ShortStaging {
+            copied,
+            expected: count,
+        });
+    }
     Ok(())
 }
 

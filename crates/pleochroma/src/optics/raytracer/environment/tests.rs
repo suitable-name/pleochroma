@@ -700,11 +700,12 @@ fn tent_variants_have_no_cards_and_the_right_spark_key_and_ground() {
     assert!((at(down, LightingPreset::ShopLights) - 0.05).abs() < 1e-4);
 }
 
-/// `flat == 0` keeps the wall gradient bit for bit: every preset except the tray has
-/// `flat == 0`, and the walls it shows (read off a direction away from the key, spark, cards
-/// and horizon blend, so only the walls contribute) equal the closed form exactly.
+/// `flat == 0` keeps the wall gradient: every preset except the tray has `flat == 0`, and the
+/// walls it shows (read off a direction away from the key, spark, cards and horizon blend, so
+/// only the walls contribute) equal the closed form to a relative `1e-5`. The `BASELINE_BITS`
+/// `LightTent` row is the bit-exact check.
 #[test]
-fn tent_flat_zero_is_bit_identical_to_the_old_wall_values() {
+fn tent_flat_zero_matches_the_closed_form_wall_values() {
     for preset in LightingPreset::ALL {
         if preset != LightingPreset::WhiteTray {
             assert_eq!(preset.params().tent.flat.to_bits(), 0.0f32.to_bits());
@@ -720,14 +721,12 @@ fn tent_flat_zero_is_bit_identical_to_the_old_wall_values() {
     let walls_old = 0.08f32.mul_add(1.0, 0.14) * 1.0;
     let rig = crate::optics::studio_rig::StudioRig::new(yaw, pitch);
     let key = (up.dot(rig.key_dir) > 0.9) || (up.dot(rig.fill_dir) > 0.9);
-    if !key {
-        let expected = walls_old * spd;
-        assert!(
-            (got - expected).abs() <= expected * 1e-5,
-            "light tent zenith {got} vs {expected}"
-        );
-    }
-    // The `BASELINE_BITS` LightTent row is the bit-exact check.
+    assert!(!key, "the zenith must be away from the key and the spark");
+    let expected = walls_old * spd;
+    assert!(
+        (got - expected).abs() <= expected * 1e-5,
+        "light tent zenith {got} vs {expected}"
+    );
 }
 
 /// The white tray's walls do not depend on the elevation: every direction above the horizon,

@@ -4,7 +4,7 @@
 use glam::Vec3;
 use pleochroma::{
     FacetSpec,
-    geometry::{brep::GemPolyhedron, cuts::StandardGemCuts},
+    geometry::{brep::GemPolyhedron, cuts::StandardGemCuts, plane::GpuFacetPlane},
 };
 use pleochroma_formats::asc;
 
@@ -26,7 +26,8 @@ const ASC_ROUND_TRICHECKER_12: &str = include_str!("../fixtures/asc/trichecker12
 
 /// `attached_files` id 4210 ("pc46019.asc") -- "PC 46.019 For Fun" by Michiko Huyhn.
 /// Published: `lw_ratio` = 1.631, `facets_count` = "48+8" (56 total). Exercises an unsigned
-/// zero-angle culet-like tier ("U") with no explicit crown/pavilion marker.
+/// zero-angle tier ("U") with a positive mast and no explicit crown/pavilion marker: by the
+/// library rule that is the table.
 ///
 /// Stored as `tests/fixtures/asc/forfun.asc`.
 const ASC_FOR_FUN: &str = include_str!("../fixtures/asc/forfun.asc");
@@ -41,11 +42,19 @@ const ASC_LARGE_TEXAS_STAR: &str = include_str!("../fixtures/asc/texasstar.asc")
 
 /// `attached_files` id 4422 ("pc43001a.asc") -- "PC 43.001A Shah (Replica)". No facet
 /// names, a negative-mast tier at an unsigned zero angle, and two tiers that give a literal
-/// duplicate half-space plane. Exercises `dedup_planes` and the unnamed parsing path. It is
+/// duplicate half-space plane. Its zero-angle tier with a negative mast is the documented
+/// culet encoding. Exercises `dedup_planes` and the unnamed parsing path. It is
 /// not checked against L/W or facet count, since the design disagrees with its reference.
 ///
 /// Stored as `tests/fixtures/asc/shah.asc`.
 const ASC_SHAH_REPLICA_NO_NAMES: &str = include_str!("../fixtures/asc/shah.asc");
+
+/// Whether `planes` holds a plane with this normal and offset (within 1e-5).
+fn has_plane(planes: &[GpuFacetPlane], normal: Vec3, d: f32) -> bool {
+    planes
+        .iter()
+        .any(|p| (Vec3::from(p.normal) - normal).length() < 1e-5 && (p.d - d).abs() < 1e-5)
+}
 
 /// Length/width measure: the longest chord across the reconstructed
 /// girdle outline as length, and the outline's extent perpendicular to that chord as
@@ -118,7 +127,7 @@ fn asc_round_trichecker_12_matches_published_lw_ratio_and_facet_count() {
 
 #[test]
 fn asc_for_fun_matches_published_lw_ratio_and_facet_count() {
-    // Tier count (10 pavilion and girdle, 17 crown, 1 culet), the first tier's angle and mast,
+    // Tier count (10 pavilion and girdle, 17 crown, 1 table), the first tier's angle and mast,
     // and the resulting geometry; the parser's own unit tests cover the rest.
     let schedule = asc::parse_asc(ASC_FOR_FUN).unwrap();
     assert_eq!(schedule.tiers.len(), 28);
@@ -134,12 +143,55 @@ fn asc_for_fun_matches_published_lw_ratio_and_facet_count() {
         "published facets_count is \"48+8\" = 56"
     );
     let lw = length_width_ratio(&hull);
-    // Measured 1.63311 (0.00211 from published). The reconstruction must stay deterministic:
-    // `chull`'s hash sets can pick either of two nearly coincident meet solutions (about
-    // 1.63064 or 1.63311) as the welded vertex.
+    // Measured 1.63311 (0.00211 from published). The bound also admits 1.63064, the other
+    // nearly coincident meet solution, so it does not guard determinism; the second
+    // reconstruction below does.
     assert!(
         (lw - 1.631).abs() < 0.0025,
         "published lw_ratio is 1.631, got {lw:.4}"
+    );
+    let again = StandardGemCuts::reconstruct_validated_brep_from_asc(&schedule).unwrap();
+    assert_eq!(
+        hull.vertices, again.vertices,
+        "two reconstructions of one schedule must weld the same vertices"
+    );
+}
+
+#[test]
+fn asc_zero_angle_tiers_land_on_the_table_or_culet_side() {
+    let planes_of =
+        |content: &str| StandardGemCuts::from_asc_schedule(&asc::parse_asc(content).unwrap());
+    let up = Vec3::new(0.0, 1.0, 0.0);
+    let down = Vec3::new(0.0, -1.0, 0.0);
+
+    // For Fun "a 0.000000 0.44755829 96 n U" and Texas Star "a 0.000000 0.72641642 80 n T":
+    // a zero angle with a positive mast is the table, normal +Y.
+    for (label, content, mast) in [
+        ("For Fun", ASC_FOR_FUN, 0.447_558_3_f32),
+        ("Large Texas Star", ASC_LARGE_TEXAS_STAR, 0.726_416_4_f32),
+    ] {
+        let planes = planes_of(content);
+        assert!(
+            has_plane(&planes, up, -mast),
+            "{label}: the zero-angle tier must be the table (0, 1, 0) at d = {}",
+            -mast
+        );
+        assert!(
+            !has_plane(&planes, down, -mast),
+            "{label}: the zero-angle tier must not land on the culet side"
+        );
+    }
+
+    // Shah "a 0.00 -0.36800 0": a zero angle with a negative mast is the culet, normal -Y,
+    // at the magnitude of the mast.
+    let planes = planes_of(ASC_SHAH_REPLICA_NO_NAMES);
+    assert!(
+        has_plane(&planes, down, -0.368),
+        "Shah: the negative-mast zero-angle tier must be the culet (0, -1, 0) at d = -0.368"
+    );
+    assert!(
+        !has_plane(&planes, up, -0.368),
+        "Shah: the culet must not land on the table side"
     );
 }
 
@@ -194,7 +246,7 @@ fn asc_schedule_negative_mast_and_duplicate_tiers_do_not_panic_or_break_geometry
     for p in &planes {
         assert!(
             p.d < 0.0,
-            "negative mast must still produce d < 0 (magnitude, not sign, is used), got d={}",
+            "a negative mast (the culet encoding at a zero angle) must still produce d < 0, got d={}",
             p.d
         );
     }
@@ -214,8 +266,19 @@ fn asc_geometry_falls_back_cleanly_when_no_asc_is_available() {
         notes: String::new(),
     }];
     let planes = StandardGemCuts::from_database_angles(&angles, 96);
-    assert!(
-        !planes.is_empty(),
-        "the angle_settings fallback path must remain usable independent of from_asc_schedule"
+    // One row of eight girdle-facet crown planes at 40 degrees: 8 planes, all tilted up by
+    // cos(40), which the round-brilliant fallback (57+ planes) could not give.
+    assert_eq!(
+        planes.len(),
+        8,
+        "the angle_settings path must build the 8 crown planes of the row"
     );
+    let want_y = 40.0f32.to_radians().cos();
+    for p in &planes {
+        assert!(
+            (p.normal[1] - want_y).abs() < 1e-5,
+            "crown plane normal.y should be cos(40) = {want_y}, got {}",
+            p.normal[1]
+        );
+    }
 }

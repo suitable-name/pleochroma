@@ -47,10 +47,11 @@ use pleochroma_editor::{
     },
     optimize_view::{
         DEFAULT_BUDGET, DEFAULT_CANDIDATES, DEFAULT_STARTS, RangeInput, RunForm, RunPlan,
-        apply_candidate, baseline_line, build_run_plan, candidate_lines, default_vary_anchored,
-        estimate_run_seconds, estimate_text, measured_ms_per_evaluation, optimize_availability,
-        parse_budget, parse_starts, preset_description, preset_labels, range_rows, range_summary,
-        signed_tone, tone_lighting_label, tone_result_rows, tone_scale_note, weights_for_preset,
+        apply_candidate, attach_look_badges, baseline_line, build_run_plan, candidate_lines,
+        default_vary_anchored, estimate_run_seconds, estimate_text, measured_ms_per_evaluation,
+        optimize_availability, parse_budget, parse_starts, preset_description, preset_labels,
+        range_rows, range_summary, signed_tone, tone_lighting_label, tone_result_rows,
+        tone_scale_note, weights_for_preset,
     },
     retarget::plan::tier_display_names,
 };
@@ -409,8 +410,7 @@ fn sync_ranges(ui: &MainWindow, design: &Design, vary: bool, force: bool) {
             panel
                 .ranges
                 .as_ref()
-                .map(|table| table.inputs.clone())
-                .unwrap_or_default()
+                .map_or_default(|table| table.inputs.clone())
         })
     });
     if let Some(typed) = typed {
@@ -500,8 +500,7 @@ pub(in crate::gui::editor) fn plan_from_ui(
             .ranges
             .as_ref()
             .filter(|table| table.signature == signature)
-            .map(|table| table.inputs.clone())
-            .unwrap_or_default()
+            .map_or_default(|table| table.inputs.clone())
     });
     let budget_text = editor.get_optimize_budget_text();
     let seed_text = editor.get_optimize_seed_text();
@@ -515,6 +514,7 @@ pub(in crate::gui::editor) fn plan_from_ui(
         tone: boxes.tone,
         vary_anchored: vary,
         keep_girdle: model.get_keep_girdle(),
+        keep_look: model.get_keep_look(),
         budget_text: &budget_text,
         starts,
         seed_text: &seed_text,
@@ -548,7 +548,8 @@ pub(in crate::gui::editor) fn show_run(
         elapsed_secs,
     } = run;
     let model = ui.global::<OptimizeModel>();
-    let lines = candidate_lines(&result);
+    let mut lines = candidate_lines(&result);
+    attach_look_badges(&mut lines, &result, &design);
     model.set_baseline_row(rows::candidate_row(&baseline_line(&result)));
     model.set_candidate_rows(ModelRc::new(VecModel::from(
         lines.iter().map(rows::candidate_row).collect::<Vec<_>>(),

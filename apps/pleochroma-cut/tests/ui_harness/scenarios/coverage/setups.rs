@@ -127,7 +127,23 @@ fn library(ctx: &mut Ctx<'_>) -> Result<(), String> {
     let _ = wait_until(Duration::from_secs(10), || {
         ui.global::<LibraryModel>().get_current_detail().id == id
     });
+    wait_click_open(ui);
     Ok(())
+}
+
+/// Waits until the click on a library row has opened the row's design for editing.
+///
+/// A selection that rests for 250 ms opens its design when nothing can be lost
+/// (`gui::editor::open_selection_if_safe`), so the state of a selected row settles only after the
+/// design has landed and solved: rows and passes then never meet the design arriving halfway.
+/// Best effort: a row that cannot be opened leaves the first wait to time out, and the state keeps
+/// the row view-only.
+pub(super) fn wait_click_open(ui: &MainWindow) {
+    if wait_until(Duration::from_secs(10), || {
+        ui.global::<EditorModel>().get_has_design()
+    }) {
+        wait_editor_design(ui);
+    }
 }
 
 /// How long the solve of a design that was just loaded may take before the viewport shows it
@@ -148,11 +164,14 @@ pub(super) fn wait_editor_design(ui: &MainWindow) {
     });
 }
 
-/// The selected fixture design loaded into the editor.
+/// The selected fixture design loaded into the editor: by the click that selected it, or, when
+/// that held back, by Load Selected.
 fn editor(ctx: &mut Ctx<'_>) -> Result<(), String> {
     library(ctx)?;
     let ui = ctx.app.ui();
-    ui.global::<EditorModel>().invoke_load_selected();
+    if !ui.global::<EditorModel>().get_has_design() {
+        ui.global::<EditorModel>().invoke_load_selected();
+    }
     if wait_until(Duration::from_secs(10), || {
         ui.global::<EditorModel>().get_has_design()
     }) {

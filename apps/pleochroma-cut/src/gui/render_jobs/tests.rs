@@ -938,7 +938,7 @@ fn video_job_with(dir: &Path, keep_frames: bool, remote: RemoteSelection) -> Ren
     .expect("the video job builds")
 }
 
-/// A video request for the tray effect tests: the default Live Render scene with `shadow` and
+/// A video request for the tray effect tests: the default live render scene with `shadow` and
 /// `reflection` set the way the section's switches would leave them.
 fn effects_video_request(shadow: bool, reflection: f32) -> VideoExportRequest {
     let mut scene = capture(RenderContext::default());

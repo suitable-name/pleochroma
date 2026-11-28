@@ -36,8 +36,8 @@ pub fn welcome_tour_guide() -> Guide {
         )
         .actions([
             "Type in the search box at the top of the window to find a design by name.",
-            "Click a design in the list to see its picture and numbers.",
-            "Choose File > Load Selected on the command bar to open it in the editor.",
+            "Click a design in the list to see its picture and numbers. It opens in the editor at once when nothing would be lost.",
+            "File > Load Selected on the command bar opens the selected design on demand, and asks first when the design on screen has unsaved changes.",
         ])
         .why("The Import button in the top bar brings in .asc, .gem and .gcs files."),
     )
@@ -85,6 +85,7 @@ pub fn welcome_tour_guide() -> Guide {
             "Drag in the viewport to turn the stone.",
             "The buttons choose Solid, Path-Traced, Ray-Traced or Diagram. Keep Solid selected with either tracer to see facet edges over the picture.",
             "Press 1 to 5 to switch the view from the keyboard: Solid, Path-Traced, Solid with Path-Traced, Diagram and Ray-Traced.",
+            "The side panel beside the picture has four tabs: Tiers for the design, and Stone, Lighting and Render for how the picture looks.",
         ]),
     )
     .step(

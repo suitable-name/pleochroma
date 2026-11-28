@@ -20,14 +20,16 @@
 
 use super::{
     load_worker::{LoadSequence, Worker, should_continue},
-    planes::{DesignFileMaterial, ReconstructedPlanesInput, apply_reconstructed_planes},
+    planes::{
+        DesignFileMaterial, ReconstructedPlanesInput, apply_reconstructed_planes, picture_asked_for,
+    },
     shared::{
         catalogue_material_guess, clear_current_detail_display, format_optional_proportion,
         sides_from_rows, standard_codes,
     },
 };
 use crate::{
-    AngleItem, DiagramDetailData, FileItem, LibraryModel, MainWindow, TiltModel, ViewportModel,
+    AngleItem, DiagramDetailData, FileItem, LibraryModel, MainWindow, SolidPreviewModel, TiltModel,
     bridge::render_thread::RenderContext,
     gui::{editor::CataloguePlanes, library::read_access::with_read_db},
 };
@@ -229,6 +231,8 @@ pub(super) fn load_diagram_detail(
     entry_id: i64,
 ) {
     let sequence = DETAIL_LOADS.begin();
+    // This load's planes are wanted, whatever the cutter turned down before it.
+    picture_asked_for();
     // Set now rather than when stage 1 lands: the card highlight, Load Selected, the
     // planner's open-in-editor and the guide launch read it straight after the click. A
     // design that proves unreadable drops the selection again ([`post_failure`]).
@@ -488,28 +492,42 @@ fn apply_resolved_planes(
             frosted,
         },
     );
-    request_live_solid_redraw(ui);
+    request_solid_redraw(ui);
 }
 
-/// Redraws the Live Render solid when that tab is showing, since the planes behind it
-/// have changed.
+/// Redraws the picture's solid layer when the view mode shows it (Solid, Solid + Path, Solid +
+/// Ray), since the planes behind it have changed.
 ///
 /// The selection callback's redraw runs before the planes land, so it shows the previous
-/// design. This goes through `ViewportModel.live_view_mode_changed`, whose handler redraws
-/// from `RenderContext::active_planes`. Invoking it with the unchanged mode only repeats
-/// that redraw.
-fn request_live_solid_redraw(ui: &MainWindow) {
-    let viewport = ui.global::<ViewportModel>();
-    let mode = viewport.get_live_view_mode();
-    if ui.get_render_view_tab() == 0 && mode == 0 {
-        viewport.invoke_live_view_mode_changed(mode);
+/// design. This goes through `SolidPreviewModel.view_mode_changed`, whose handler redraws from
+/// `RenderContext::active_planes`. Invoking it with the unchanged mode only repeats that redraw.
+fn request_solid_redraw(ui: &MainWindow) {
+    let preview = ui.global::<SolidPreviewModel>();
+    let mode = preview.get_view_mode();
+    if shows_solid_layer(mode) {
+        preview.invoke_view_mode_changed(mode);
     }
+}
+
+/// Whether view mode `mode` draws the solid layer: Solid (0), Solid + Path (2), Solid + Ray (5).
+pub(in crate::gui::library) const fn shows_solid_layer(mode: i32) -> bool {
+    matches!(mode, 0 | 2 | 5)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{metadata_still_wanted, planes_still_wanted};
+    use super::{metadata_still_wanted, planes_still_wanted, shows_solid_layer};
     use crate::gui::library::detail::load_worker::{LoadSequence, should_continue};
+
+    #[test]
+    fn the_solid_layer_is_redrawn_in_modes_0_2_and_5_only() {
+        for mode in [0, 2, 5] {
+            assert!(shows_solid_layer(mode), "mode {mode} draws the solid layer");
+        }
+        for mode in [1, 3, 4] {
+            assert!(!shows_solid_layer(mode), "mode {mode} has no solid layer");
+        }
+    }
 
     #[test]
     fn planes_are_drawn_only_for_the_newest_load_of_the_selected_entry() {

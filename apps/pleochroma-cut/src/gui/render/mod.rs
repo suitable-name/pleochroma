@@ -28,6 +28,7 @@ pub mod quality;
 pub mod ray_settings;
 pub mod render_body_color;
 pub mod render_export;
+pub mod render_hold;
 pub mod render_visibility;
 pub mod reset_tab;
 pub mod sample_scale;

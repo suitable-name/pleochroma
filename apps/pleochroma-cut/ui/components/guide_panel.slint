@@ -7,13 +7,13 @@ import { IconButton } from "icon_button.slint";
 import { ActionButton } from "chip_toggle.slint";
 
 // The step panel of whichever guide is running (worked example, welcome tour, tutorial).
-// Two mounts, never both at once: a third column of the wide Edit layout (`app.slint`'s
+// Two mounts, never both at once: a column of the wide Design layout (`Tab3dContent`'s
 // `edit_row`), or floating at the window's right edge through `GuideOverlayLayer` below,
 // wherever that column does not exist, so the guide stays up while the user moves around.
 //
 // The panel sets NO height of its own. Each mount sizes it to the step text (`natural_height`,
 // at least 120px) up to the room it has. A `HorizontalLayout` takes the smallest maximum height
-// of its children, so a fixed height here would cap the whole Edit row; the docked slot in
+// of its children, so a fixed height here would cap the whole Design row; the docked slot in
 // `Tab3dContent` is therefore a plain Rectangle with the card positioned inside it. A step
 // longer than the room scrolls inside the panel with the footer pinned.
 //
@@ -471,14 +471,14 @@ export component GuidePanel inherits Rectangle {
 // Mounted once by `app.slint` as an explicitly positioned full-window layer (so none
 // of its constraints reach `MainWindow`). Holds the timer behind the guide's short
 // "Done" moment -- here rather than inside `GuidePanel`, so it runs whichever way the
-// panel is mounted -- and the floating `GuidePanel` for every place the wide Edit
+// panel is mounted -- and the floating `GuidePanel` for every place the wide Design
 // layout's own column does not exist. The layer itself has no `TouchArea`, so clicks
 // outside the floating panel reach whatever is underneath.
 export component GuideOverlayLayer inherits Rectangle {
-    // `true` while the wide Edit layout mounts its own `GuidePanel` column, which
+    // `true` while the wide Design layout mounts its own `GuidePanel` column, which
     // then replaces the floating one.
     in property <bool> docked: false;
-    // Width at the window's right edge that the default spot keeps clear (Parameters dock or rail).
+    // Width at the window's right edge that the default spot keeps clear (the side panel or its rail).
     in property <length> right_reserve: 0px;
     // `true` while a dialog is up (`WindowState.guide_lifted`): the panel -- docked or
     // floating alike -- is drawn here as a fixed card at the window's right edge, above the
@@ -518,8 +518,8 @@ export component GuideOverlayLayer inherits Rectangle {
         triggered => { GuideModel.launch_tick(); }
     }
 
-    // Default spot: bottom right, left of the Parameters dock (`right_reserve`), its bottom edge
-    // 50px above the window's bottom (clear of the Edit tab's status strip). The height follows
+    // Default spot: bottom right, left of the side panel (`right_reserve`), its bottom edge
+    // 50px above the window's bottom (clear of the Design place's status strip). The height follows
     // the step text (`natural_height`, at least 120px) up to 720px or the window less 140px; a
     // longer step scrolls inside the panel with the footer pinned.
     // Once dragged, `GuideModel.float_x`/`float_y` hold the spot, clamped on every read so the

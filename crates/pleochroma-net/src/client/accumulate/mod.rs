@@ -55,6 +55,13 @@
 //! be that exact interval. The sample COUNT (`samples_done`) is what the divisor uses,
 //! and it is exact either way.
 //!
+//! A caller talking to a PLAIN worker, whose frames are contiguous sub-ranges, starts the
+//! epoch with [`Accumulator::begin_request_contiguous`] instead. A frame must then begin
+//! exactly where the previous ones ended (`first_sample == start + samples_done`), so a frame
+//! delivered twice, or out of order, is refused with [`RadianceError::FrameNotContiguous`]
+//! before it is summed. [`frames_tile`] is the matching check for a set of recorded spans
+//! (a coordinator folding the frames of several lanes).
+//!
 //! Containment alone does not catch every misbehaving peer: two `FRAME`s that are each
 //! individually inside `[start, end)` can still double-count samples if their declared
 //! ranges overlap (or if either lane simply over-reports its own `samples`). So
@@ -65,13 +72,26 @@
 //! over-counted contribution that a purely per-frame containment check cannot. A `FRAME`
 //! claiming zero samples is rejected with [`RadianceError::ZeroSampleFrame`].
 //!
+//! # What else a `FRAME` or `PREVIEW` must satisfy
+//!
+//! - A `FRAME` carries its own `width` and `height`; one that differs from the accumulator's
+//!   is refused with [`RadianceError::FrameSizeMismatch`] before anything is summed.
+//! - A `FRAME` after the `DONE` or the `ERROR` of its own request is refused with
+//!   [`RadianceError::FrameAfterEnd`].
+//! - A `PREVIEW` with more pixels than the accumulator's own frame is refused with
+//!   [`RadianceError::PreviewLargerThanFrame`] before its payload is decoded; the size of
+//!   the buffer a preview allocates is therefore bounded by the frame the caller asked for,
+//!   not by the header.
+//!
 //! # Invalid radiance values
 //!
 //! A pixel of a summed `FRAME` with a non-finite or negative component is not added (the
-//! tracer's own rule: dropped but still counted in `samples_done`). The running total of
-//! skipped pixels is [`Accumulator::dropped_pixels`], logged once when the epoch's `DONE`
-//! arrives.
+//! tracer's own rule: dropped but still counted in `samples_done`), and neither is a pixel
+//! whose sum would not be finite. The running total of skipped pixels is
+//! [`Accumulator::dropped_pixels`], logged once when the epoch's `DONE` arrives.
 
+#[cfg(test)]
+mod hostile_tests;
 #[cfg(test)]
 mod tests;
 
@@ -80,7 +100,7 @@ use crate::{
         DisplayEncoding, Done, ErrorMsg, FrameHeader, Preparing, PreviewHeader, Progress, Stats,
         StreamEvent,
     },
-    radiance::{PayloadDecoder, RadianceError},
+    radiance::{BYTES_PER_PIXEL, PayloadDecoder, RadianceError, checked_frame_len},
 };
 use glam::Vec3;
 
@@ -104,7 +124,7 @@ pub struct PreviewSnapshot {
 /// An 8-bit picture event's payload (`DISPLAY_FRAME` or `FINAL_IMAGE`), as received.
 ///
 /// `bytes` is `encoding`-encoded RGBA8 -- decode it with
-/// `crate::display::decode_rgba8(encoding, width, height, &bytes)`.
+/// `crate::display::decode_rgba8_cow(encoding, width, height, &bytes)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PictureSnapshot {
     /// Picture width in pixels, from the event header.
@@ -178,6 +198,9 @@ pub struct Accumulator {
     /// [`begin_request_for_range`](Self::begin_request_for_range). `None` accepts any
     /// `FRAME` range (the pre-existing behaviour of [`begin_request`](Self::begin_request)).
     expected_range: Option<(u32, u32)>,
+    /// Whether the declared range is walked contiguously (a plain worker): every `FRAME`
+    /// must start where the previous ones ended.
+    contiguous: bool,
     buffer: Vec<Vec3>,
     samples_done: u32,
     last_preview: Option<PreviewSnapshot>,
@@ -185,6 +208,9 @@ pub struct Accumulator {
     final_image: Option<PictureSnapshot>,
     /// The current epoch's `DONE.stats`, once it arrived -- see [`Self::done_stats`].
     done_stats: Option<Stats>,
+    /// Whether this epoch's `DONE`, or an `ERROR` naming its request, arrived: no `FRAME`
+    /// follows either.
+    finished: bool,
     /// Pixels skipped this epoch for a non-finite or negative component.
     dropped_pixels: u64,
     /// Reusable decompression scratch for compressed payloads.
@@ -205,26 +231,91 @@ pub const fn frame_within_range(first_sample: u32, samples: u32, start: u32, end
     }
 }
 
+/// Whether `spans` (`(first_sample, samples)` pairs) tile `[first, first + samples)`
+/// exactly: sorted by start they are contiguous, non-overlapping, and cover the whole
+/// range.
+///
+/// The check for a caller that records every frame's span, as a coordinator folding frames
+/// from several lanes does; a plain worker's stream is held to the same rule frame by frame by
+/// [`Accumulator::begin_request_contiguous`]. Sorts `spans`.
+#[must_use]
+pub fn frames_tile(spans: &mut [(u32, u32)], first: u32, samples: u32) -> bool {
+    spans.sort_unstable();
+    let spans: &[(u32, u32)] = spans;
+    let mut next = u64::from(first);
+    for &(start, len) in spans {
+        if u64::from(start) != next {
+            return false;
+        }
+        next += u64::from(len);
+    }
+    next == u64::from(first) + u64::from(samples)
+}
+
 impl Accumulator {
     /// Builds an empty accumulator for a `width * height` render. No request is
     /// current yet -- see [`begin_request`](Self::begin_request).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `width * height * 12` bytes overflow or exceed `framing::MAX_FRAME_LEN`: such
+    /// a frame cannot be sent as one message. Use [`Self::try_new`] for dimensions a caller does
+    /// not control.
     #[must_use]
     pub fn new(width: u32, height: u32) -> Self {
-        let pixel_count = width as usize * height as usize;
-        Self {
+        match Self::try_new(width, height) {
+            Ok(accumulator) => accumulator,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// [`Self::new`] for dimensions the caller does not control.
+    ///
+    /// # Errors
+    ///
+    /// [`RadianceError::TooLarge`] if the frame's byte size overflows or exceeds
+    /// `framing::MAX_FRAME_LEN` ([`checked_frame_len`]).
+    pub fn try_new(width: u32, height: u32) -> Result<Self, RadianceError> {
+        Self::with_decoder(width, height, PayloadDecoder::new())
+    }
+
+    /// [`Self::try_new`] with a decoder the caller lends, so its scratch buffer and its
+    /// decompression context survive from one accumulator to the next. Take it back with
+    /// [`Self::into_decoder`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::try_new`].
+    pub fn with_decoder(
+        width: u32,
+        height: u32,
+        decoder: PayloadDecoder,
+    ) -> Result<Self, RadianceError> {
+        let bytes =
+            checked_frame_len(width, height).ok_or(RadianceError::TooLarge { width, height })?;
+        Ok(Self {
             width,
             height,
             current_request_id: None,
             expected_range: None,
-            buffer: vec![Vec3::ZERO; pixel_count],
+            contiguous: false,
+            buffer: vec![Vec3::ZERO; bytes / BYTES_PER_PIXEL],
             samples_done: 0,
             last_preview: None,
             last_display_frame: None,
             final_image: None,
             done_stats: None,
+            finished: false,
             dropped_pixels: 0,
-            decoder: PayloadDecoder::new(),
-        }
+            decoder,
+        })
+    }
+
+    /// Gives back the decoder, with its scratch buffer and decompression context, to lend to
+    /// the next accumulator ([`Self::with_decoder`]).
+    #[must_use]
+    pub fn into_decoder(self) -> PayloadDecoder {
+        self.decoder
     }
 
     /// Starts a new epoch: `request_id` becomes
@@ -239,12 +330,14 @@ impl Accumulator {
     pub fn begin_request(&mut self, request_id: u32) {
         self.current_request_id = Some(request_id);
         self.expected_range = None;
+        self.contiguous = false;
         self.buffer.fill(Vec3::ZERO);
         self.samples_done = 0;
         self.last_preview = None;
         self.last_display_frame = None;
         self.final_image = None;
         self.done_stats = None;
+        self.finished = false;
         self.dropped_pixels = 0;
     }
 
@@ -255,6 +348,16 @@ impl Accumulator {
     pub fn begin_request_for_range(&mut self, request_id: u32, first_sample: u32, samples: u32) {
         self.begin_request(request_id);
         self.expected_range = Some((first_sample, first_sample.saturating_add(samples)));
+    }
+
+    /// [`begin_request_for_range`](Self::begin_request_for_range) for a plain worker, whose
+    /// frames are contiguous sub-ranges: every `FRAME` must also begin at
+    /// `first_sample + samples_done`, so a frame delivered twice or out of order is refused
+    /// with [`RadianceError::FrameNotContiguous`] instead of being summed. Do not use it for a
+    /// coordinator, whose frames each report the request's own `first_sample`.
+    pub fn begin_request_contiguous(&mut self, request_id: u32, first_sample: u32, samples: u32) {
+        self.begin_request_for_range(request_id, first_sample, samples);
+        self.contiguous = true;
     }
 
     /// The current epoch's declared sample range `[start, end)`, if any -- see
@@ -339,9 +442,11 @@ impl Accumulator {
     ///
     /// Returns [`crate::radiance::RadianceError`] if a `FRAME`/`PREVIEW` payload fails
     /// to decode against its own header (wrong length, lying `raw_len`, a decompression
-    /// bomb, an unsupported encoding), or a raw RGBA8 picture has the wrong length --
-    /// a malformed payload, not a stale one (a stale payload is still well-formed; it's
-    /// just for the wrong epoch), so it's a hard error rather than a silent drop.
+    /// bomb, an unsupported encoding), if a frame or preview breaks one of the rules of the
+    /// module doc comment (its size, its sample range, its place after `DONE`), or a raw
+    /// RGBA8 picture has the wrong length -- a malformed payload, not a stale one (a stale
+    /// payload is still well-formed; it's just for the wrong epoch), so it's a hard error
+    /// rather than a silent drop.
     pub fn apply(
         &mut self,
         event: &StreamEvent,
@@ -367,6 +472,7 @@ impl Accumulator {
                 cancelled, stats, ..
             }) => {
                 self.done_stats = Some(*stats);
+                self.finished = true;
                 if self.dropped_pixels > 0 {
                     tracing::warn!(
                         dropped_pixels = self.dropped_pixels,
@@ -377,7 +483,12 @@ impl Accumulator {
                     cancelled: *cancelled,
                 })
             }
-            StreamEvent::Error(ErrorMsg { .. }) => Ok(ApplyOutcome::WorkerError),
+            StreamEvent::Error(ErrorMsg { request_id, .. }) => {
+                // An error that names this request ends it; one without a `request_id` is a
+                // connection-level refusal and ends nothing.
+                self.finished |= request_id.is_some();
+                Ok(ApplyOutcome::WorkerError)
+            }
             StreamEvent::Pong { nonce } => Ok(ApplyOutcome::Pong { nonce: *nonce }),
             StreamEvent::CapabilityChanged { .. } => Ok(ApplyOutcome::CapabilityChanged),
             StreamEvent::NeedAsset { content_hash } => Ok(ApplyOutcome::NeedAsset {
@@ -389,7 +500,7 @@ impl Accumulator {
                     h.height,
                     h.samples_done,
                     h.encoding,
-                    bytes,
+                    bytes.to_vec(),
                 )?);
                 Ok(ApplyOutcome::DisplayFrameReplaced)
             }
@@ -399,7 +510,7 @@ impl Accumulator {
                     h.height,
                     h.samples_done,
                     h.encoding,
-                    bytes,
+                    bytes.to_vec(),
                 )?);
                 Ok(ApplyOutcome::FinalImageReceived)
             }
@@ -418,12 +529,71 @@ impl Accumulator {
         }
     }
 
-    /// The current-epoch `FRAME` path: zero-sample and range checks, then decode-and-sum.
+    /// [`apply`](Self::apply) for a payload the caller owns: a `DISPLAY_FRAME` or
+    /// `FINAL_IMAGE` keeps `payload` as it is instead of copying it, every other event behaves
+    /// exactly as in [`apply`](Self::apply).
+    ///
+    /// # Errors
+    ///
+    /// As [`apply`](Self::apply).
+    pub fn apply_owned(
+        &mut self,
+        event: &StreamEvent,
+        payload: Option<Vec<u8>>,
+    ) -> Result<ApplyOutcome, RadianceError> {
+        match event {
+            StreamEvent::DisplayFrame(h) if Some(h.request_id) == self.current_request_id => {
+                self.last_display_frame = Some(picture(
+                    h.width,
+                    h.height,
+                    h.samples_done,
+                    h.encoding,
+                    payload.unwrap_or_default(),
+                )?);
+                Ok(ApplyOutcome::DisplayFrameReplaced)
+            }
+            StreamEvent::FinalImage(h) if Some(h.request_id) == self.current_request_id => {
+                self.final_image = Some(picture(
+                    h.width,
+                    h.height,
+                    h.samples_done,
+                    h.encoding,
+                    payload.unwrap_or_default(),
+                )?);
+                Ok(ApplyOutcome::FinalImageReceived)
+            }
+            _ => self.apply(event, payload.as_deref()),
+        }
+    }
+
+    /// The current-epoch `FRAME` path: size, end, zero-sample and range checks, then
+    /// decode-and-sum.
     fn apply_frame(
         &mut self,
         header: &FrameHeader,
         bytes: &[u8],
     ) -> Result<ApplyOutcome, RadianceError> {
+        if header.width != self.width || header.height != self.height {
+            tracing::warn!(
+                request_id = header.request_id,
+                width = header.width,
+                height = header.height,
+                "rejecting a FRAME whose size differs from the accumulator's"
+            );
+            return Err(RadianceError::FrameSizeMismatch {
+                width: header.width,
+                height: header.height,
+                expected_width: self.width,
+                expected_height: self.height,
+            });
+        }
+        if self.finished {
+            tracing::warn!(
+                request_id = header.request_id,
+                "rejecting a FRAME that follows the DONE or ERROR of its request"
+            );
+            return Err(RadianceError::FrameAfterEnd);
+        }
         if header.samples == 0 {
             tracing::warn!(
                 request_id = header.request_id,
@@ -447,6 +617,22 @@ impl Accumulator {
                     start,
                     end,
                 });
+            }
+
+            if self.contiguous {
+                let expected = start.saturating_add(self.samples_done);
+                if header.first_sample != expected {
+                    tracing::warn!(
+                        request_id = header.request_id,
+                        first_sample = header.first_sample,
+                        expected,
+                        "rejecting a FRAME that does not continue the previous ones"
+                    );
+                    return Err(RadianceError::FrameNotContiguous {
+                        first_sample: header.first_sample,
+                        expected,
+                    });
+                }
             }
 
             // Containment alone doesn't catch two individually-in-range FRAMEs whose
@@ -488,12 +674,29 @@ impl Accumulator {
         })
     }
 
-    /// The current-epoch `PREVIEW` path: decode at the header's own size, replace.
+    /// The current-epoch `PREVIEW` path: refuse a preview larger than the frame, decode at
+    /// the header's own size, replace.
     fn apply_preview(
         &mut self,
         header: &PreviewHeader,
         bytes: &[u8],
     ) -> Result<ApplyOutcome, RadianceError> {
+        let preview_pixels = u64::from(header.width) * u64::from(header.height);
+        let frame_pixels = u64::from(self.width) * u64::from(self.height);
+        if preview_pixels > frame_pixels {
+            tracing::warn!(
+                request_id = header.request_id,
+                width = header.width,
+                height = header.height,
+                "rejecting a PREVIEW larger than the frame"
+            );
+            return Err(RadianceError::PreviewLargerThanFrame {
+                width: header.width,
+                height: header.height,
+                frame_width: self.width,
+                frame_height: self.height,
+            });
+        }
         let buffer = self.decoder.decode_to_vec(
             header.encoding,
             header.raw_len,
@@ -519,12 +722,12 @@ fn picture(
     height: u32,
     samples_done: u32,
     encoding: DisplayEncoding,
-    bytes: &[u8],
+    bytes: Vec<u8>,
 ) -> Result<PictureSnapshot, RadianceError> {
     let expected = crate::display::rgba8_len(width, height)
-        .map_err(|_| RadianceError::TooLarge { width, height })?;
+        .map_err(|_| RadianceError::PictureTooLarge { width, height })?;
     if encoding == DisplayEncoding::Rgba8 && bytes.len() != expected {
-        return Err(RadianceError::LengthMismatch {
+        return Err(RadianceError::PictureLengthMismatch {
             width,
             height,
             expected_bytes: expected,
@@ -536,14 +739,6 @@ fn picture(
         height,
         samples_done,
         encoding,
-        bytes: bytes.to_vec(),
+        bytes,
     })
-}
-
-/// Returns a `PREVIEW` header's declared `(width, height)`, without decoding its payload.
-///
-/// Lets callers read a preview's shape without reaching into [`PreviewHeader`] themselves.
-#[must_use]
-pub const fn preview_dimensions(header: &PreviewHeader) -> (u32, u32) {
-    (header.width, header.height)
 }

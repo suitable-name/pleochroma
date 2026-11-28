@@ -8,6 +8,42 @@ use super::homography::{
 };
 use crate::optics::raytracer::Camera;
 
+#[test]
+fn inverse_judges_singularity_without_regard_to_the_scale_of_the_matrix() {
+    let h = DMat3::from_cols(
+        DVec3::new(2.0, 0.5, 0.1),
+        DVec3::new(-0.3, 1.5, 0.2),
+        DVec3::new(4.0, -1.0, 1.0),
+    );
+    assert!(inverse(h).is_some());
+    // A homography is scale free: the same matrix at 1e-110 and at 1e110 inverts as well (the
+    // determinant under- or overflows there).
+    for scale in [1.0e-110, 1.0e110] {
+        let scaled = inverse(h * scale).expect("a well-conditioned matrix at any scale");
+        let back = scaled * (h * scale);
+        assert!((back - DMat3::IDENTITY).abs_diff_eq(DMat3::ZERO, 1.0e-9));
+    }
+    // A rank-deficient matrix is singular at every scale.
+    let flat = DMat3::from_cols(
+        DVec3::new(1.0, 2.0, 3.0),
+        DVec3::new(2.0, 4.0, 6.0),
+        DVec3::new(0.0, 0.0, 1.0),
+    );
+    for scale in [1.0e-110, 1.0, 1.0e110] {
+        assert!(inverse(flat * scale).is_none());
+    }
+    assert!(inverse(DMat3::ZERO).is_none());
+}
+
+#[test]
+fn a_plane_basis_with_a_very_short_or_very_long_normal_has_a_finite_origin() {
+    for scale in [1.0e-160, 1.0, 1.0e160] {
+        let basis = PlaneBasis::new((DVec3::new(0.0, 0.0, scale), 2.0 * scale));
+        assert!(basis.origin.is_finite());
+        assert!((basis.origin - DVec3::new(0.0, 0.0, 2.0)).length() < 1.0e-9);
+    }
+}
+
 /// A seeded xorshift64 generator (deterministic, no dependencies).
 struct Rng(u64);
 

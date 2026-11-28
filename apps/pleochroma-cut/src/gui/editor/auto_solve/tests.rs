@@ -3,8 +3,8 @@
 
 use super::{
     dispatch::{
-        cancel_in_flight_solve, is_current, queue_or_claim_solve_slot, solve_cancellably,
-        solving_banner,
+        cancel_in_flight_solve, clear_queued_solve, is_current, queue_or_claim_solve_slot,
+        solve_cancellably, solving_banner,
     },
     replan::{stash_current_design, take_matching_design},
     runtime::{PendingDispatch, RUNTIME},
@@ -266,6 +266,32 @@ fn cancel_in_flight_solve_drops_the_pending_debounce() {
     });
 }
 
+#[test]
+fn clear_queued_solve_drops_the_queue_and_the_debounce_but_not_the_running_solve() {
+    RUNTIME.with(|cell| {
+        let mut rt = cell.borrow_mut();
+        rt.pending_dispatch = Some(PendingDispatch {
+            design: fixture_design(),
+            started_generation: 0,
+            generation: Arc::new(AtomicU64::new(0)),
+            multi_selected: BTreeSet::new(),
+        });
+        rt.debounce = Some(slint::Timer::default());
+        rt.current_seq = 41;
+    });
+    clear_queued_solve();
+    RUNTIME.with(|cell| {
+        let rt = cell.borrow();
+        assert!(
+            rt.pending_dispatch.is_none(),
+            "a kept solve must not replay a queued dispatch, which would leave the strip on \
+             \"Solving...\""
+        );
+        assert!(rt.debounce.is_none(), "nor fire a debounced auto-solve");
+        assert_eq!(rt.current_seq, 41, "the running solve is not cancelled");
+    });
+}
+
 // --- idle_replan ---
 
 #[test]
@@ -460,7 +486,7 @@ fn stash_current_design_shares_the_arc_rather_than_deep_cloning() {
 /// file (not re-embedded) so the two copies can never drift -- see
 /// `solve_service.rs`'s own identical helper for the full provenance comment.
 const CRACKOTTO_STEP_ASC: &str = include_str!(
-    "../../../../../../crates/pleochroma-cut-core/src/optimize_cost_probe_crackotto_step.asc"
+    "../../../../../../crates/pleochroma-cut-core/tests/data/optimize_cost_probe_crackotto_step.asc"
 );
 
 /// Rebuilds the "mostly implicit `MeetExisting`, one `ScaleReference` anchor

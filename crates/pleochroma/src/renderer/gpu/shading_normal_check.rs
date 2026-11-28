@@ -137,7 +137,8 @@ impl ShadingNormalResult {
 ///
 /// # Panics
 ///
-/// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches.
+/// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches,
+/// or if the context recorded a GPU failure.
 #[must_use]
 pub fn run(ctx: &crate::renderer::gpu::GpuContext) -> ShadingNormalResult {
     let planes = StandardGemCuts::standard_round_brilliant();
@@ -179,6 +180,7 @@ pub fn run(ctx: &crate::renderer::gpu::GpuContext) -> ShadingNormalResult {
         (workgroups, 1, 1),
     );
     let gpu_out: Vec<f32> = compute::readback(&ctx.device, &ctx.queue, &out_buf, total * 3);
+    ctx.assert_no_failure("shading_normal_check::run");
 
     let mut max_genuine_ulp = 0u32;
     let mut max_raw_ulp = 0u32;

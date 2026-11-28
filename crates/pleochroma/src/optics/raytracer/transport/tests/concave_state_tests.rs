@@ -9,11 +9,14 @@
 //! table and a cylinder tunnel through the crown; about one path in 10^5 hits the rim.
 
 use crate::{
-    geometry::{cuts::StandardGemCuts, tool::ToolPrimitive},
+    geometry::{cuts::StandardGemCuts, plane::GpuFacetPlane, tool::ToolPrimitive},
     optics::{
         fluorescence::Fluorescence,
         materials::GemMaterial,
-        raytracer::{BACKDROP_GREY, Camera, LightingPreset, build_plane_soa},
+        raytracer::{
+            BACKDROP_GREY, Camera, LightingPreset, Ray, build_plane_soa,
+            intersect_stone::intersect_stone_soa_side,
+        },
     },
     renderer::{cpu_frame::trace_pixels_interleaved_geom, frame_scene::FrameScene},
 };
@@ -36,9 +39,68 @@ fn dimple_and_tunnel() -> [ToolPrimitive; 2] {
     ]
 }
 
+/// `true` when `p` is in the stone's material: inside every plane and outside every tool.
+fn in_material(planes: &[GpuFacetPlane], tools: &[ToolPrimitive], p: Vec3) -> bool {
+    planes
+        .iter()
+        .all(|plane| Vec3::from_array(plane.normal).dot(p) + plane.d <= 0.0)
+        && !tools.iter().any(|tool| tool.contains(p))
+}
+
+/// The side the intersection reports against a point classification, in every build: straight
+/// rays through the dimple and tunnel stone, each restarted `1e-4` past the surface it crossed as
+/// the bounce loop does, and at every hit the stretch just before it is in the material exactly
+/// when the intersection says the hit is an exit. A probe within a few `1e-4` of another surface
+/// can classify either way, so the check applies only where two probes agree (the rule of the
+/// loop's own debug check).
+#[test]
+fn the_reported_side_matches_the_point_classification_on_a_concave_stone() {
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let soa = build_plane_soa(&planes);
+    let tools = dimple_and_tunnel();
+    let dir = Vec3::new(0.15, -1.0, 0.05).normalize();
+    let mut checked = 0u32;
+    for ix in 0..48u16 {
+        for iz in 0..48u16 {
+            let origin = Vec3::new(
+                (2.4 / 47.0f32).mul_add(f32::from(ix), -1.2),
+                3.0,
+                (2.4 / 47.0f32).mul_add(f32::from(iz), -1.2),
+            );
+            let mut ray = Ray { origin, dir };
+            for _ in 0..8 {
+                let Some((hit, entering)) =
+                    intersect_stone_soa_side(ray, &soa, planes.len(), &tools)
+                else {
+                    break;
+                };
+                let entering = entering.expect("a stone with tools reports the side it walked to");
+                if hit.t >= 1e-3 {
+                    let a = in_material(&planes, &tools, ray.origin + ray.dir * (hit.t - 1e-4));
+                    let b = in_material(&planes, &tools, ray.origin + ray.dir * (hit.t - 2e-4));
+                    assert!(
+                        a != b || a != entering,
+                        "ray {ix},{iz}: the hit at t = {} reports entering = {entering}, but the \
+                         stretch before it is in the material = {a}",
+                        hit.t
+                    );
+                    checked += 1;
+                }
+                ray.origin += ray.dir * (hit.t + 1e-4);
+            }
+        }
+    }
+    assert!(
+        checked > 100,
+        "test premise: the rays must meet the stone ({checked})"
+    );
+}
+
 /// 48 x 48 pixels at 48 samples each. In a debug build every bounce checks the loop's state
 /// against a point classification, which panics if the two disagree (for example after a
-/// reflection off the table lands inside the dimple).
+/// reflection off the table lands inside the dimple). That check is a `debug_assert`; the test
+/// above runs the same comparison in every build, and this one proves that a full trace runs and
+/// that the tools change the picture.
 #[test]
 fn a_dimple_and_tunnel_trace_without_losing_track_of_the_medium() {
     let planes = StandardGemCuts::standard_round_brilliant();

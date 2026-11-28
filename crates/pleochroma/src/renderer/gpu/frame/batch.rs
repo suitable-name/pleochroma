@@ -49,7 +49,8 @@ use glam::Vec3;
 
 use super::{
     ChunkCursor, ChunkFrameState, GpuFrameError, GpuPipelineKind, PendingChunk, TurnRequest,
-    TurnSetup, dispatch::chunk_pixels_for, renderer::GpuFrameRenderer,
+    TurnSetup, accumulate::validate_turn_request, dispatch::chunk_pixels_for,
+    renderer::GpuFrameRenderer,
 };
 
 /// What one [`GpuFrameRenderer::batch_step`] learned about the pictures, in input order.
@@ -57,8 +58,8 @@ use super::{
 pub enum BatchEvent {
     /// Every sample of this picture is traced and summed into its scratch buffer.
     Done(usize),
-    /// The renderer cannot serve this picture (unsupported material or environment);
-    /// nothing of it was summed. Later pictures are unaffected.
+    /// The renderer cannot serve this picture (unsupported material or environment, an empty
+    /// plane list, a scratch buffer of the wrong length); nothing of it was summed. Later pictures are unaffected.
     Declined(usize),
     /// `cancel` fired: this picture and every later one are cancelled; nothing of them
     /// was summed. Earlier pictures keep their `Done`.
@@ -198,10 +199,12 @@ impl GpuFrameRenderer {
     /// # Errors
     ///
     /// [`GpuFrameError::DeviceLost`] if this renderer is (or just became) poisoned, a
-    /// readback failed, or wgpu reported an uncaptured error. The renderer is abandoned
-    /// and every picture not yet reported is the caller's to decline. A per-picture
-    /// refusal (unsupported material or environment) is a [`BatchEvent::Declined`], not an
-    /// error.
+    /// readback failed, or the device was lost. The renderer is abandoned and every picture
+    /// not yet reported is the caller's to decline. [`GpuFrameError::Declined`] if the device
+    /// rejected the work with a validation or out-of-memory error: the renderer stays
+    /// usable and every picture not yet reported is the caller's to decline. A per-picture
+    /// refusal (unsupported material or environment, an empty plane list) is a
+    /// [`BatchEvent::Declined`], not an error.
     pub(crate) fn batch_step<'a>(
         &mut self,
         requests: &[TurnRequest<'a>],
@@ -223,8 +226,8 @@ impl GpuFrameRenderer {
         self.turn_in_progress = true;
         let result = self.batch_step_body(requests, scratches, state);
         self.turn_in_progress = false;
-        if matches!(&result, Err(GpuFrameError::DeviceLost(_))) {
-            self.abandon_in_flight();
+        if let Err(error) = &result {
+            self.settle_after_error(error);
         }
         result
     }
@@ -254,6 +257,47 @@ impl GpuFrameRenderer {
         Ok(step.events)
     }
 
+    /// Settles a picture that never reaches the GPU and reports whether it did.
+    ///
+    /// Decided before the cancel poll, as the single path does: it returns `Done` or `Declined`
+    /// before its chunk loop polls `cancel`. A previous picture's last chunk is read back first
+    /// so events stay in input order. A picture whose scratch buffer has the wrong length (or
+    /// that no dispatch can hold) is declined like an unsupported one; summing into it would
+    /// index out of bounds.
+    fn settle_unqueued_picture<'a>(
+        &mut self,
+        request: &TurnRequest<'a>,
+        scratches: &mut [Vec<Vec3>],
+        state: &mut BatchState<'a>,
+        step: &mut BatchStep,
+    ) -> Result<bool, GpuFrameError> {
+        let num_pixels = request.scene.width as usize * request.scene.height as usize;
+        let trivial = request.spp == 0 || num_pixels == 0;
+        let unusable = !trivial
+            && (!request.scene.material.gpu_supported()
+                || validate_turn_request(
+                    request,
+                    scratches.get(state.next_item).map_or(0, Vec::len),
+                )
+                .is_err());
+        if !(trivial || unusable) {
+            return Ok(false);
+        }
+        if state.pending.is_some() {
+            self.drain_batch_pending(state, scratches, true, step)?;
+            self.check_uncaptured_error()?;
+            return Ok(true);
+        }
+        step.events.push(if trivial {
+            BatchEvent::Done(state.next_item)
+        } else {
+            BatchEvent::Declined(state.next_item)
+        });
+        state.next_item += 1;
+        state.cursor = ChunkCursor::default();
+        Ok(true)
+    }
+
     /// The body of [`Self::batch_step`], split out so its poisoning bookkeeping wraps
     /// every early return.
     fn batch_step_body<'a>(
@@ -275,24 +319,7 @@ impl GpuFrameRenderer {
             return Ok(step);
         };
         let num_pixels = request.scene.width as usize * request.scene.height as usize;
-        let trivial = request.spp == 0 || num_pixels == 0;
-
-        // Pictures that never reach the GPU. Decided before the cancel poll, as the single path
-        // does: it returns `Done` or `Declined` before its chunk loop polls `cancel`. A previous
-        // picture's last chunk is read back first so events stay in input order.
-        if trivial || !request.scene.material.gpu_supported() {
-            if state.pending.is_some() {
-                self.drain_batch_pending(state, scratches, true, &mut step)?;
-                self.check_uncaptured_error()?;
-                return Ok(step);
-            }
-            step.events.push(if trivial {
-                BatchEvent::Done(state.next_item)
-            } else {
-                BatchEvent::Declined(state.next_item)
-            });
-            state.next_item += 1;
-            state.cursor = ChunkCursor::default();
+        if self.settle_unqueued_picture(request, scratches, state, &mut step)? {
             return Ok(step);
         }
 
@@ -456,8 +483,8 @@ impl GpuFrameRenderer {
             last_of_item,
         } = pending;
         let accum = sum.then(|| scratches[item].as_mut_slice());
-        if let Err(error) = self.drain_pending_chunk(chunk, spp, accum) {
-            self.abandon_in_flight();
+        if let Err(error) = self.drain_pending_chunk(&chunk, spp, accum) {
+            self.settle_after_error(&error);
             return Err(error);
         }
         if sum && last_of_item {

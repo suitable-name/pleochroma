@@ -1,9 +1,11 @@
 //! Tier relations in the design file (version 3, written only when a relation exists),
 //! plus the keys of a design file this build does not claim surviving Open then Save.
 
+use super::fixtures::design_text as to_text;
 use crate::{
     design::{
-        ConcaveTier, ConcaveTool, ConstraintTier, Design, RelationExpr, TierRelation, ToolMotion,
+        ConcaveTier, ConcaveTool, ConstraintTier, Design, RelationError, RelationExpr,
+        TierRelation, ToolMotion,
     },
     edit::Edit,
     native::{
@@ -57,10 +59,6 @@ fn with_a_concave_tier(mut design: Design) -> Design {
     }];
     design.ensure_concave_tier_ids();
     design
-}
-
-fn to_text(design: &Design) -> String {
-    design_to_string(design, None, &DesignExtras::default()).expect("serializes")
 }
 
 // --- the self-contained design file -----------------------------------------------------
@@ -151,9 +149,9 @@ fn a_relation_the_file_cannot_satisfy_is_refused_naming_the_tier() {
         let mut file = file.clone();
         file.tiers[1].angle_relation = Some(relation.to_owned());
         match design_from_file(file) {
-            Err(DesignLoadError::Relation { index, reason }) => {
+            Err(DesignLoadError::Relation { index, error }) => {
                 assert_eq!(index, 1, "{relation}");
-                reason
+                error.to_string()
             }
             other => panic!("{relation}: expected a relation error, got {other:?}"),
         }
@@ -186,27 +184,39 @@ fn a_failing_relation_is_blamed_on_its_own_tier() {
         let mut file = base.clone();
         file.tiers[2].angle_relation = Some(relation);
         match design_from_file(file) {
-            Err(DesignLoadError::Relation { index, reason }) => (index, reason),
+            Err(DesignLoadError::Relation { index, error }) => (index, error),
             other => panic!("expected a relation error, got {other:?}"),
         }
     };
 
     // C1 + 60 comes out at 100 degrees.
-    let (index, reason) = blamed(format!("@{c1} + 60"));
+    let (index, error) = blamed(format!("@{c1} + 60"));
     assert_eq!(index, 2, "C3 is the tier that cannot follow it");
+    assert!(
+        matches!(error, RelationError::OutOfRange { .. }),
+        "{error:?}"
+    );
+    let reason = error.to_string();
     assert!(
         reason.contains("C3") && reason.contains("100.00"),
         "{reason}"
     );
 
     // C3 reading itself is a loop of one tier.
-    let (index, reason) = blamed(format!("@{c3}"));
+    let (index, error) = blamed(format!("@{c3}"));
     assert_eq!(index, 2);
+    assert!(matches!(error, RelationError::Cycle(_)), "{error:?}");
+    let reason = error.to_string();
     assert!(reason.contains("refers to itself"), "{reason}");
 
     // A relation that reads a tier that is gone names the tier that reads it.
-    let (index, reason) = blamed("@9999 - 2".to_owned());
+    let (index, error) = blamed("@9999 - 2".to_owned());
     assert_eq!(index, 2);
+    assert!(
+        matches!(error, RelationError::MissingTier { .. }),
+        "{error:?}"
+    );
+    let reason = error.to_string();
     assert!(reason.contains("no longer in the design"), "{reason}");
 }
 

@@ -32,7 +32,7 @@ use pleochroma_render_jobs::{
     state::{APP_CLOSING_NOTE, INTERRUPTED_NOTE, JobState, StopReason},
 };
 use pleochroma_vault::{
-    db::sqlite::Database,
+    db::sqlite::{Database, RenderJobState},
     model::render_job::{NewRenderJob, RenderJobMeta},
 };
 use std::{
@@ -59,6 +59,7 @@ fn meta(id: i64, kind: &str, state: &str, done: u32, total: u32) -> RenderJobMet
         updated_at: 1,
         started_at: None,
         finished_at: None,
+        revision: 0,
     }
 }
 
@@ -770,8 +771,8 @@ fn the_scene_the_app_writes_into_a_job_records_the_estimator_it_is_built_with() 
 
 // ---- Row layout flags, facts and bulk compute -----------------------------------------------
 
-fn facts(compute: ComputeChoice, is_ray: bool) -> Option<JobFacts> {
-    Some(JobFacts { compute, is_ray })
+const fn facts(compute: ComputeChoice, is_ray: bool) -> JobFacts {
+    JobFacts { compute, is_ray }
 }
 
 #[test]
@@ -806,7 +807,7 @@ fn an_unknown_state_row_has_no_action_no_edit_and_no_badge() {
         1,
         3,
         None,
-        facts(ComputeChoice::Remote, false),
+        Some(facts(ComputeChoice::Remote, false)),
     );
     assert!(row.unknown_state && row.has_menu && row.can_delete);
     assert_eq!(row.primary_action, 0);
@@ -824,19 +825,19 @@ fn the_compute_badge_and_the_kind_line_come_from_the_facts() {
         (ComputeChoice::Both, "Local + Remote"),
     ];
     for (choice, label) in words {
-        let row = row_view(&queued, 0, 1, None, facts(choice, false));
+        let row = row_view(&queued, 0, 1, None, Some(facts(choice, false)));
         assert_eq!(row.compute_label, label);
         assert_eq!(row.kind_text, "Still Image");
         assert!(row.is_still);
     }
-    let ray = row_view(&queued, 0, 1, None, facts(ComputeChoice::Local, true));
+    let ray = row_view(&queued, 0, 1, None, Some(facts(ComputeChoice::Local, true)));
     assert!(ray.kind_text.contains("Ray-Traced"));
     let clip = row_view(
         &video(2, "paused", 3),
         0,
         1,
         None,
-        facts(ComputeChoice::Both, false),
+        Some(facts(ComputeChoice::Both, false)),
     );
     assert!(!clip.is_still);
     assert_eq!(clip.kind_text, "Tilt Video");
@@ -869,8 +870,9 @@ fn queue_row(db: &Database, job: &RenderJobFile, state: &str, frames_done: u32) 
             1,
         )
         .expect("the job is added");
+    let state = RenderJobState::parse(state).expect("a known state");
     db.set_render_job_state(id, state, None, 2).expect("state");
-    db.set_render_job_progress(id, frames_done, 2)
+    db.set_render_job_progress(id, state, frames_done, 2)
         .expect("progress");
     id
 }

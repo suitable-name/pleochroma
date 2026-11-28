@@ -8,7 +8,13 @@ use pleochroma::renderer::{
     gpu::{GpuContext, estimator_check, layout_check, transport_check},
 };
 
-use crate::common::{LayoutCheckFn, report_image_comparison_material, report_transport_ulp_check};
+use crate::{
+    common::{
+        LayoutCheckFn, furnace_has_samples, report_furnace_components,
+        report_image_comparison_material, report_transport_ulp_check,
+    },
+    summary::record_check,
+};
 
 // ---------------------------------------------------------------------------------
 // Transport physics.
@@ -21,7 +27,12 @@ fn report_transport_params_layout_check(ctx: &GpuContext) -> bool {
         std::mem::size_of::<GpuTransportParams>()
     );
     let result = layout_check::run_transport_params(ctx);
-    if result.passed() {
+    let recorded = record_check(
+        "layout echo: GpuTransportParams",
+        result.output_bytes.len(),
+        result.passed(),
+    );
+    if recorded {
         println!("PASS");
         return true;
     }
@@ -55,7 +66,12 @@ fn report_phase2_layout_checks(ctx: &GpuContext) -> bool {
     for (label, check_fn) in checks {
         print!("[Tier 1] Phase 2 struct-layout echo test ({label}) ... ");
         let result = check_fn(ctx);
-        if result.passed() {
+        let recorded = record_check(
+            &format!("layout echo: {label}"),
+            result.output_bytes.len(),
+            result.passed(),
+        );
+        if recorded {
             println!("PASS");
         } else {
             all_passed = false;
@@ -80,7 +96,7 @@ fn report_phase2_layout_checks(ctx: &GpuContext) -> bool {
 fn report_furnace_anchor_v2(ctx: &GpuContext) -> bool {
     print!("[Furnace v2] Phase 2 furnace anchor (real gem geometry, Fresnel/TIR/RR/MIS) ... ");
     let result = estimator_check::run_furnace(ctx);
-    let passed = result.passed();
+    let passed = result.passed() && furnace_has_samples(&result);
     println!("{}", if passed { "PASS" } else { "FAIL" });
     println!(
         "  analytic target XYZ = {:?}",
@@ -106,6 +122,7 @@ fn report_furnace_anchor_v2(ctx: &GpuContext) -> bool {
         "  CPU-vs-GPU pooled z-score (X,Y,Z) = ({:.3}, {:.3}, {:.3})",
         result.cpu_gpu_z[0], result.cpu_gpu_z[1], result.cpu_gpu_z[2]
     );
+    report_furnace_components("furnace anchor v2", &result, passed);
     passed
 }
 
@@ -113,7 +130,12 @@ fn report_furnace_anchor_v2(ctx: &GpuContext) -> bool {
 fn report_transport_determinism(ctx: &GpuContext) -> bool {
     print!("[Determinism] Phase 2 transport_main, two runs ... ");
     let result = estimator_check::run_determinism(ctx);
-    if result.passed() {
+    let recorded = record_check(
+        "transport_main determinism, two runs",
+        result.total_values,
+        result.passed(),
+    );
+    if recorded {
         println!(
             "PASS (two runs byte-identical across {} XYZ float values)",
             result.total_values
@@ -142,7 +164,12 @@ fn report_image_comparison(ctx: &GpuContext) -> bool {
 fn report_spectral_debug(ctx: &GpuContext) -> bool {
     print!("[Spectral debug] GPU per-channel radiance re-integration self-consistency ... ");
     let result = estimator_check::run_spectral_debug(ctx);
-    if result.passed() {
+    let recorded = record_check(
+        "spectral debug re-integration",
+        result.total_cases,
+        result.passed(),
+    );
+    if recorded {
         println!("PASS ({} cases)", result.total_cases);
         return true;
     }
@@ -198,9 +225,9 @@ pub fn run_phase2_checks(ctx: &GpuContext) -> bool {
         "ordinary/extraordinary_eigen_polarization",
         &transport_check::run_eigen_polarization(ctx),
     );
-    let pleochroic_passed = report_transport_ulp_check(
-        "pleochroic_channel_alpha",
-        &transport_check::run_pleochroic(ctx),
+    let isotropic_alpha_passed = report_transport_ulp_check(
+        "isotropic_channel_alpha",
+        &transport_check::run_isotropic_alpha(ctx),
     );
 
     let transport_determinism_passed = report_transport_determinism(ctx);
@@ -219,7 +246,7 @@ pub fn run_phase2_checks(ctx: &GpuContext) -> bool {
         && dispersion_passed
         && absorption_passed
         && eigen_polarization_passed
-        && pleochroic_passed
+        && isotropic_alpha_passed
         && transport_determinism_passed
         && furnace_v2_passed
         && image_comparison_passed

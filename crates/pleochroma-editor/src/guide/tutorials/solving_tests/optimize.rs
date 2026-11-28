@@ -10,7 +10,7 @@ use crate::{
         preset_labels,
     },
     retarget::{
-        CrownShift, apply_with_anchors, build_plan,
+        CrownShift, apply_with_anchors, build_shift_plan,
         check::{CheckInputs, check_retarget},
         search::{
             DEFAULT_RANGE_INDEX, EFFORT_CHOICES, RANGE_CHOICES_DEG, SearchInputs, SearchSettings,
@@ -21,7 +21,8 @@ use crate::{
 };
 use pleochroma::optics::LightingPreset;
 use pleochroma_cut_core::{
-    BuiltinMaterials, CANONICAL_LIGHTING_PRESET, Edit, SearchHooks, optimize_design_with,
+    BuiltinMaterials, CANONICAL_LIGHTING_PRESET, Edit, Risk, SearchHooks, optimize_design_with,
+    tier_margin_deg,
 };
 use std::sync::atomic::AtomicBool;
 
@@ -42,7 +43,7 @@ fn with_material(edit: Edit, name: &str) -> Edit {
 fn retarget_by_shift(sim: &mut Sim, target: &str) {
     let design = sim.session.design.clone();
     let resolved = material(target).resolve(&BuiltinMaterials);
-    let plan = build_plan(&design, &resolved, CrownShift::default(), &[]);
+    let plan = build_shift_plan(&design, &resolved, CrownShift::default(), &[]);
     let check = check_retarget(&CheckInputs {
         girdle: None,
         design: &design,
@@ -67,15 +68,14 @@ fn retarget_by_shift(sim: &mut Sim, target: &str) {
     );
 }
 
-/// The Retarget dialog in Optimize mode: a search for `target` with a small budget, its best
-/// option, and Apply.
+/// The Retarget dialog in Optimize mode: a search for `target` with the lesson's own effort
+/// (Quick, the first of the list), its best option, and Apply.
 fn retarget_by_search(sim: &mut Sim, target: &str) {
     let design = sim.session.design.clone();
     let resolved = material(target).resolve(&BuiltinMaterials);
-    let plan = build_plan(&design, &resolved, CrownShift::default(), &[]);
+    let plan = build_shift_plan(&design, &resolved, CrownShift::default(), &[]);
     let settings = SearchSettings {
-        evaluations: 24,
-        keep: 2,
+        evaluations: EFFORT_CHOICES[0],
         ..SearchSettings::default()
     };
     let report = run_search(
@@ -166,6 +166,7 @@ fn the_lesson_design_gives_the_short_search_a_candidate() {
             tone: 0.0,
             vary_anchored: default_vary_anchored(&design),
             keep_girdle: true,
+            keep_look: false,
             budget_text: "100",
             starts: DEFAULT_STARTS,
             seed_text: "0",
@@ -203,6 +204,55 @@ fn the_lesson_design_gives_the_short_search_a_candidate() {
     );
 }
 
+/// The lesson's own form with "Keep the Design's Look" on: the run goes through and reports that it
+/// searched with the look kept. Whether it finds a candidate is not asserted here.
+#[test]
+fn the_lesson_design_runs_with_the_look_kept() {
+    let mut sim = Sim::start(&StartingState::Template(RICH));
+    sim.set_material("Quartz");
+    let design = sim.session.design.clone();
+    let preset_index = preset_labels()
+        .iter()
+        .position(|label| *label == "Low Windowing")
+        .expect("the Objective list offers Low Windowing");
+    let plan = build_run_plan(
+        &design,
+        &RunForm {
+            preset_index,
+            weight_windowing: "1.0",
+            weight_extinction: "1.0",
+            weight_tilt_brilliance: "1.0",
+            yield_weight: 0.0,
+            tone: 0.0,
+            vary_anchored: default_vary_anchored(&design),
+            keep_girdle: true,
+            keep_look: true,
+            budget_text: "100",
+            starts: DEFAULT_STARTS,
+            seed_text: "0",
+            polish: true,
+            candidates: 2,
+            ranges: &[],
+        },
+        CANONICAL_LIGHTING_PRESET,
+    )
+    .expect("the lesson's settings read");
+    let mut options = plan.options;
+    prepare_anchor_hinges(&design, &mut options, None).expect("the lesson's design solves");
+    let material = resolved_gem_material(&design.material, &EditorMaterialLookup::new(&[]));
+
+    let result = optimize_design_with(
+        &design,
+        &material,
+        &plan.config,
+        &options,
+        &SearchHooks::default(),
+    )
+    .expect("the search runs with the look kept");
+
+    assert!(result.keep_look, "the run searched with the look kept");
+}
+
 #[test]
 fn the_retarget_lessons_say_what_the_dialog_starts_with() {
     // Range 6 degrees either side, Effort Quick (100 steps) is the first choice of the list.
@@ -222,26 +272,118 @@ fn the_retarget_shift_lesson_can_be_played() {
     walk(
         "optimizing-retarget-shift",
         vec![
-            act(|sim| sim.set_material("Quartz")),
+            act(|sim| sim.set_material("Sapphire")),
             read(),
-            act(|sim| retarget_by_shift(sim, "Topaz")),
+            act(|sim| retarget_by_shift(sim, "Quartz")),
             act(Sim::undo),
             read(),
         ],
     );
 }
 
+/// "How Shift works" and "Retarget to quartz" say where the pavilion main stands in the two
+/// materials and where the Shift puts it: these are the figures the dialog's table shows.
 #[test]
-fn a_shift_to_topaz_moves_the_pavilion_and_is_one_undo_step() {
+fn the_shift_lesson_states_the_margins_the_dialog_shows() {
+    let mut sim = Sim::start(&StartingState::Template(RICH));
+    sim.set_material("Sapphire");
+    let design = sim.session.design.clone();
+    let pavilion = sim.row("Pavilion Main");
+    let crown = sim.row("Crown Main");
+    let index = |name: &str| material(name).resolve(&BuiltinMaterials).n_d;
+    let old = design.tiers[pavilion].angle_deg;
+    assert!(
+        tier_margin_deg(old, index("Sapphire")) > 5.0,
+        "more than 5 degrees over sapphire's critical angle"
+    );
+    let in_quartz = tier_margin_deg(old, index("Quartz"));
+    assert!(
+        (-1.0..0.0).contains(&in_quartz),
+        "a little under quartz's critical angle, not {in_quartz}"
+    );
+
+    let quartz = material("Quartz").resolve(&BuiltinMaterials);
+    let plan = build_shift_plan(&design, &quartz, CrownShift::default(), &[]);
+    assert!(
+        plan.part > 0.0 && plan.part < 1.0,
+        "the pavilion moves by a part of the change of the critical angle, not {}",
+        plan.part
+    );
+    let row = |tier: usize| {
+        plan.rows
+            .iter()
+            .find(|row| row.tier_index == tier)
+            .expect("the plan lists the tier")
+    };
+    let main = row(pavilion);
+    let steeper = main.new_angle.abs() - main.old_angle.abs();
+    assert!(
+        steeper > 2.0 && steeper < 3.0,
+        "a little over 2 degrees steeper, not {steeper}"
+    );
+    let margin = main.margin_deg.expect("a pavilion row has a margin");
+    assert!(
+        (margin - 2.0).abs() < 1e-6,
+        "2 degrees over quartz's critical angle, not {margin}"
+    );
+    assert_eq!(main.risk, Some(Risk::Safe), "which reads Safe");
+    assert!(
+        row(crown).new_angle > row(crown).old_angle,
+        "the crown main follows the pavilion"
+    );
+    assert!(
+        plan.notes
+            .iter()
+            .any(|note| note.starts_with("The pavilion moves by ") && note.ends_with("no further.")),
+        "a note says how far the pavilion moves, and why no further: {:?}",
+        plan.notes
+    );
+}
+
+/// "How Shift works" says a move into a material with a higher index changes no angle.
+#[test]
+fn a_shift_to_a_higher_index_moves_no_angle_and_changes_the_material() {
     let mut sim = Sim::start(&StartingState::Template(RICH));
     sim.set_material("Quartz");
     let before = sim.session.design.clone();
-    retarget_by_shift(&mut sim, "Topaz");
+    let sapphire = material("Sapphire").resolve(&BuiltinMaterials);
+    let plan = build_shift_plan(&before, &sapphire, CrownShift::default(), &[]);
+    assert!(plan.changes_nothing(), "no angle has to move");
+    assert!(
+        plan.notes
+            .iter()
+            .any(|note| note.starts_with("No angle has to move")),
+        "{:?}",
+        plan.notes
+    );
+    retarget_by_shift(&mut sim, "Sapphire");
+    assert_eq!(
+        sim.session.design.tiers, before.tiers,
+        "Apply leaves every tier as it is"
+    );
+    assert_eq!(
+        sim.session.design.material.name.as_deref(),
+        Some("Sapphire"),
+        "and changes the material"
+    );
+    sim.undo();
+    assert_eq!(
+        sim.session.design.material.name, before.material.name,
+        "one undo takes the material back"
+    );
+}
+
+#[test]
+fn a_shift_to_quartz_moves_the_pavilion_and_is_one_undo_step() {
+    let mut sim = Sim::start(&StartingState::Template(RICH));
+    sim.set_material("Sapphire");
+    let before = sim.session.design.clone();
+    retarget_by_shift(&mut sim, "Quartz");
     let pavilion = sim.row("Pavilion Main");
     assert!(
-        (sim.session.design.tiers[pavilion].angle_deg - before.tiers[pavilion].angle_deg).abs()
-            > 0.05,
-        "the pavilion main moves"
+        sim.session.design.tiers[pavilion].angle_deg.abs() - before.tiers[pavilion].angle_deg.abs()
+            > 1.0,
+        "the pavilion main gets steeper"
     );
     sim.undo();
     let angles = |design: &pleochroma_cut_core::Design| -> Vec<f64> {
@@ -263,9 +405,9 @@ fn the_retarget_optimize_lesson_can_be_played() {
     walk(
         "optimizing-retarget-optimize",
         vec![
-            act(|sim| sim.set_material("Quartz")),
+            act(|sim| sim.set_material("Sapphire")),
             read(),
-            act(|sim| retarget_by_search(sim, "Sapphire")),
+            act(|sim| retarget_by_search(sim, "Quartz")),
             act(Sim::undo),
             read(),
         ],

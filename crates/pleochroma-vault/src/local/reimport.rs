@@ -1,26 +1,19 @@
-//! What a re-import does to a row that already exists: the merge of hand-entered
-//! metadata, and the rule that says a file is a duplicate.
+//! What a re-import does to the stored row of the same design. Each field of the row is settled
+//! by three rules, in this order:
 //!
-//! The rows themselves live in a store the caller owns (SQLite on desktop and Android,
-//! `IndexedDB` in the browser); this module only decides, from a fresh parse and the stored
-//! record, what the row to write looks like.
+//! 1. A field in the row's `hand_edits` keeps its stored value, the title included.
+//! 2. Otherwise a value the fresh file has wins.
+//! 3. Otherwise the fresh file has none: the stored value is dropped when the row's
+//!    `file_fields` says the last imported file supplied it, and kept when it did not.
 
-use crate::model::{detail::FacetingDiagramDetail, entry::FullDiagramRecord, file::AttachedFile};
+use crate::model::{
+    detail::FacetingDiagramDetail,
+    entry::{FacetingDiagramEntry, FullDiagramRecord},
+    field_set::FieldSet,
+    file::AttachedFile,
+};
 
-use super::{design_attachment_position, native_design_attachment_position};
-
-/// What stands in the store for a freshly parsed file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExistingRow {
-    /// No row has this file's url: it is stored as a new entry.
-    Absent,
-    /// A row has this url and already holds a design file with exactly these bytes:
-    /// nothing is written.
-    Identical,
-    /// A row has this url and different bytes: it is replaced, its hand-entered
-    /// metadata carried over by [`merge_reimport_metadata`].
-    Replaced,
-}
+use super::{design_attachment_position, native_design_attachment_position, same_design};
 
 /// The attachment of `files` a stored entry opens from, if there is one.
 ///
@@ -35,112 +28,372 @@ pub fn primary_design_attachment(files: &[AttachedFile]) -> Option<&AttachedFile
         .and_then(|position| files.get(position))
 }
 
-/// Whether the stored entry already holds the design file `detail` would store: the same
-/// file name with exactly the same bytes.
+/// Whether `file_name` names a design file: a `.psdd`, `.asc`, `.gem` or `.gcs`.
+///
+/// A re-import reads only these attachments of the stored row ([`holds_same_file`],
+/// [`reconcile_import`]); a caller that loads the stored row for it can leave every other
+/// attachment (PDFs, images) out of the record it passes.
+#[must_use]
+pub fn is_design_file_name(file_name: &str) -> bool {
+    native_design_attachment_position([file_name]).is_some()
+        || design_attachment_position([file_name]).is_some()
+}
+
+/// Whether the stored entry already holds every design file `detail` would store.
+///
+/// Each attachment that is a design file ([`is_design_file_name`]) is there under the same file
+/// name with exactly the same bytes. No other attachment of `stored` is read.
+///
+/// A fresh parse with no design-file attachment is never the same file. A schedule imported with
+/// its design file beside it has both, and both must match: an edited `.asc` next to an unchanged
+/// `.psdd` is a different file.
 #[must_use]
 pub fn holds_same_file(detail: &FacetingDiagramDetail, stored: &FullDiagramRecord) -> bool {
-    let Some(fresh) = primary_design_attachment(&detail.attached_files) else {
-        return false;
-    };
-    stored
+    let mut fresh_designs = detail
         .attached_files
         .iter()
-        .any(|file| file.name == fresh.name && file.content == fresh.content)
+        .filter(|file| is_design_file_name(&file.name))
+        .peekable();
+    fresh_designs.peek().is_some()
+        && fresh_designs.all(|fresh| {
+            stored
+                .attached_files
+                .iter()
+                .any(|file| file.name == fresh.name && file.content == fresh.content)
+        })
+}
+
+/// What an import of a freshly parsed file does to the row stored under its url.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportTarget {
+    /// No row has this file's url: it is stored as a new entry.
+    Absent,
+    /// A row has this url and already holds a design file with exactly these bytes: nothing is
+    /// written.
+    Identical,
+    /// A row has this url and the file is a newer version of its design: the row is replaced,
+    /// its fields settled by the three rules of this module.
+    Replaced,
+    /// A row has this url but the file is another design that happens to share the file name.
+    /// Nothing was changed: the caller stores the file under a free numbered name
+    /// ([`free_local_name`](super::free_local_name), [`ImportedAsc::renamed`](super::ImportedAsc::renamed))
+    /// and reconciles it again.
+    OtherDesign,
+}
+
+/// The fields of a fresh parse that hold a value.
+///
+/// These are the title (an entry always has one) and every field of the detail that
+/// [`reconcile_import`] settles, when its text is not blank (a number, a flag or an image when
+/// it is there).
+///
+/// An import takes this from the fresh parse BEFORE [`reconcile_import`] merges the stored row
+/// into it, and gives it to `Database::save_design_with_extras`, which stores it as the row's
+/// `file_fields` for the next re-import to read.
+#[must_use]
+pub fn supplied_fields(entry: &FacetingDiagramEntry, detail: &FacetingDiagramDetail) -> FieldSet {
+    let mut set = FieldSet::EMPTY;
+    set.insert_if(!entry.title.trim().is_empty(), FieldSet::TITLE);
+    set.insert_if(!detail.page_url.trim().is_empty(), FieldSet::PAGE_URL);
+    set.insert_if(
+        detail.diagram_image_name.is_some() || detail.diagram_image_data.is_some(),
+        FieldSet::DIAGRAM_IMAGE,
+    );
+    set.insert_if(detail.mirror_symmetry.is_some(), FieldSet::MIRROR_SYMMETRY);
+    for (field, value) in text_fields(detail) {
+        set.insert_if(has_text(value), field);
+    }
+    set
+}
+
+/// Whether `value` holds text other than white space.
+fn has_text(value: Option<&str>) -> bool {
+    value.is_some_and(|text| !text.trim().is_empty())
+}
+
+/// The text fields of `detail` that are settled one by one, each with its [`FieldSet`] bit and
+/// its text. The same list as [`text_pairs`].
+fn text_fields(detail: &FacetingDiagramDetail) -> [(FieldSet, Option<&str>); 19] {
+    [
+        (
+            FieldSet::COMPETITION_DIAGRAM,
+            detail.competition_diagram.as_deref(),
+        ),
+        (FieldSet::LW_RATIO, detail.lw_ratio.as_deref()),
+        (
+            FieldSet::REFRACTIVE_INDEX,
+            detail.refractive_index.as_deref(),
+        ),
+        (FieldSet::INDEX_GEAR, detail.index_gear.as_deref()),
+        (FieldSet::VOLUME, detail.volume.as_deref()),
+        (FieldSet::FACETS_COUNT, detail.facets_count.as_deref()),
+        (FieldSet::SHAPE, detail.shape.as_deref()),
+        (FieldSet::DESIGNER_INFO, detail.designer_info.as_deref()),
+        (FieldSet::HW_RATIO, detail.hw_ratio.as_deref()),
+        (FieldSet::TW_RATIO, detail.tw_ratio.as_deref()),
+        (FieldSet::UW_RATIO, detail.uw_ratio.as_deref()),
+        (FieldSet::PW_RATIO, detail.pw_ratio.as_deref()),
+        (FieldSet::CW_RATIO, detail.cw_ratio.as_deref()),
+        (FieldSet::SYMMETRY_ORDER, detail.symmetry_order.as_deref()),
+        (FieldSet::DESIGNER, detail.designer.as_deref()),
+        (FieldSet::SOURCE_CITATION, detail.source_citation.as_deref()),
+        (FieldSet::PDF_FILE, detail.pdf_file.as_deref()),
+        (FieldSet::GEM_FILE, detail.gem_file.as_deref()),
+        (FieldSet::SHAPE_CATEGORY, detail.shape_category.as_deref()),
+    ]
 }
 
 /// Settles a fresh parse against the record already stored under its url.
 ///
-/// With `skip_identical`, a record that holds the same design file ends the import
-/// ([`ExistingRow::Identical`], `fresh` untouched); otherwise, or when the bytes differ,
-/// the record's hand-entered metadata is carried into `fresh` and the row counts as
-/// [`ExistingRow::Replaced`]. `None` (no row under the url) is [`ExistingRow::Absent`].
-pub fn reconcile_with_existing(
+/// - No stored row: [`ImportTarget::Absent`].
+/// - The record holds exactly the design files of `fresh` and `skip_identical` is set:
+///   [`ImportTarget::Identical`], everything untouched.
+/// - Different bytes, and the file is not the stored design (see below):
+///   [`ImportTarget::OtherDesign`], everything untouched.
+/// - Otherwise [`ImportTarget::Replaced`]: `entry` and `fresh` are settled against the record
+///   by the three rules of this module.
+///
+/// # Is it the same design?
+///
+/// Only asked when the bytes differ. Decided from the primary design file of each side
+/// ([`primary_design_attachment`]), in this order:
+///
+/// 1. Both are `.psdd` files and both state a `[meta].id`: the same id is the same design,
+///    different ids are two designs.
+/// 2. The fresh file carries the `Pleochroma-Source-Entry-Id` footnote of the stored row: the same
+///    design.
+/// 3. The title the fresh file states and the title the stored file states (read from the stored
+///    file, not from the row, which the owner may have renamed) are equal after trimming and
+///    case folding: the same design; different titles are two designs.
+///
+/// A file on either side that cannot be read counts as the same design.
+///
+/// # What is read of `existing`
+///
+/// Its metadata fields, its hand-edit and file-field sets, and its design-file attachments
+/// ([`is_design_file_name`]). Its other attachments are never read, so the record may be loaded
+/// without them.
+pub fn reconcile_import(
+    entry: &mut FacetingDiagramEntry,
     fresh: &mut FacetingDiagramDetail,
     existing: Option<&FullDiagramRecord>,
     skip_identical: bool,
-) -> ExistingRow {
+) -> ImportTarget {
     let Some(existing) = existing else {
-        return ExistingRow::Absent;
+        return ImportTarget::Absent;
     };
-    if skip_identical && holds_same_file(fresh, existing) {
-        return ExistingRow::Identical;
+    if holds_same_file(fresh, existing) {
+        if skip_identical {
+            return ImportTarget::Identical;
+        }
+    } else if !same_design::is_same_design(&fresh.attached_files, existing) {
+        return ImportTarget::OtherDesign;
     }
-    merge_reimport_metadata(fresh, existing);
-    ExistingRow::Replaced
+    if existing.hand_edits.contains(FieldSet::TITLE) {
+        entry.title.clone_from(&existing.title);
+    }
+    settle_detail(fresh, existing);
+    ImportTarget::Replaced
 }
 
-/// Carries the hand-entered fields of the row being replaced into the fresh detail.
-///
-/// The store replaces a row wholesale, so without this merge a re-import would silently
-/// wipe the hand-entered fields the fresh parse does not produce: `designer_info`, a
-/// corrected `shape`, the competition entry, and a proportion typed over the measurement.
-///
-/// # The merge rule
-///
-/// A fresh value wins whenever it is present (`Some`, non-empty): a re-import says "this
-/// file is the current version", so a freshly measured shape or proportion beats a stale
-/// one. Only a blank fresh field keeps the stored value. A plain `.asc` import sets none of
-/// the designer, source, competition, PDF, `.gem`, image, `page_url` or shape-category
-/// fields, so a local `.asc` re-import always keeps them. A `.psdd` file's `[meta]` does
-/// set them, and then the file's value wins.
-/// `angle_settings_table` and `attached_files` are deliberately NOT touched: those two
-/// are the whole point of a re-import and always come from the fresh file.
-pub fn merge_reimport_metadata(fresh: &mut FacetingDiagramDetail, existing: &FullDiagramRecord) {
-    if fresh.page_url.is_empty() {
-        fresh.page_url.clone_from(&existing.page_url);
+/// Settles the fields of the row being replaced into the fresh detail, by the three rules of
+/// this module: a hand-edited field keeps its stored value, otherwise a value of the fresh file
+/// wins, otherwise the stored value is dropped when the last file supplied it and kept when it
+/// did not. A plain `.asc` import supplies no designer, source, competition, PDF, `.gem`, image,
+/// `page_url` or shape-category field, so a stored value there stays unless the last file
+/// supplied it. `angle_settings_table` and `attached_files` are never touched: those two are
+/// the whole point of a re-import and always come from the fresh file.
+fn settle_detail(fresh: &mut FacetingDiagramDetail, existing: &FullDiagramRecord) {
+    let rules = Rules {
+        hand_edits: existing.hand_edits,
+        file_fields: existing.file_fields,
+    };
+
+    let supplied = !fresh.page_url.trim().is_empty();
+    let mut page_url = supplied.then(|| std::mem::take(&mut fresh.page_url));
+    let stored_page_url = (!existing.page_url.is_empty()).then_some(&existing.page_url);
+    rules.settle(FieldSet::PAGE_URL, &mut page_url, stored_page_url, supplied);
+    fresh.page_url = page_url.unwrap_or_default();
+
+    // The image is one field: its name and its bytes come from the same side.
+    let supplied = fresh.diagram_image_name.is_some() || fresh.diagram_image_data.is_some();
+    match rules.pick(FieldSet::DIAGRAM_IMAGE, supplied) {
+        Pick::Fresh => {}
+        Pick::Stored => {
+            fresh
+                .diagram_image_name
+                .clone_from(&existing.diagram_image_name);
+            fresh
+                .diagram_image_data
+                .clone_from(&existing.diagram_image_data);
+        }
+        Pick::Dropped => {
+            fresh.diagram_image_name = None;
+            fresh.diagram_image_data = None;
+        }
     }
-    fresh.diagram_image_name = fresh
-        .diagram_image_name
-        .take()
-        .or_else(|| existing.diagram_image_name.clone());
-    fresh.diagram_image_data = fresh
-        .diagram_image_data
-        .take()
-        .or_else(|| existing.diagram_image_data.clone());
-    fresh.competition_diagram = fresh
-        .competition_diagram
-        .take()
-        .or_else(|| existing.competition_diagram.clone());
-    fresh.lw_ratio = fresh.lw_ratio.take().or_else(|| existing.lw_ratio.clone());
-    fresh.refractive_index = fresh
-        .refractive_index
-        .take()
-        .or_else(|| existing.refractive_index.clone());
-    fresh.index_gear = fresh
-        .index_gear
-        .take()
-        .or_else(|| existing.index_gear.clone());
-    fresh.volume = fresh.volume.take().or_else(|| existing.volume.clone());
-    fresh.facets_count = fresh
-        .facets_count
-        .take()
-        .or_else(|| existing.facets_count.clone());
-    fresh.shape = fresh.shape.take().or_else(|| existing.shape.clone());
-    fresh.designer_info = fresh
-        .designer_info
-        .take()
-        .or_else(|| existing.designer_info.clone());
-    fresh.hw_ratio = fresh.hw_ratio.take().or_else(|| existing.hw_ratio.clone());
-    fresh.tw_ratio = fresh.tw_ratio.take().or_else(|| existing.tw_ratio.clone());
-    fresh.uw_ratio = fresh.uw_ratio.take().or_else(|| existing.uw_ratio.clone());
-    fresh.pw_ratio = fresh.pw_ratio.take().or_else(|| existing.pw_ratio.clone());
-    fresh.cw_ratio = fresh.cw_ratio.take().or_else(|| existing.cw_ratio.clone());
-    fresh.symmetry_order = fresh
-        .symmetry_order
-        .take()
-        .or_else(|| existing.symmetry_order.clone());
-    fresh.mirror_symmetry = fresh.mirror_symmetry.or(existing.mirror_symmetry);
-    fresh.designer = fresh.designer.take().or_else(|| existing.designer.clone());
-    fresh.source_citation = fresh
-        .source_citation
-        .take()
-        .or_else(|| existing.source_citation.clone());
-    fresh.pdf_file = fresh.pdf_file.take().or_else(|| existing.pdf_file.clone());
-    fresh.gem_file = fresh.gem_file.take().or_else(|| existing.gem_file.clone());
-    fresh.shape_category = fresh
-        .shape_category
-        .take()
-        .or_else(|| existing.shape_category.clone());
+
+    let supplied = fresh.mirror_symmetry.is_some();
+    rules.settle(
+        FieldSet::MIRROR_SYMMETRY,
+        &mut fresh.mirror_symmetry,
+        existing.mirror_symmetry.as_ref(),
+        supplied,
+    );
+
+    for (field, value, stored) in text_pairs(fresh, existing) {
+        let supplied = has_text(value.as_deref());
+        rules.settle(field, value, stored, supplied);
+    }
+}
+
+/// The two sets of the stored row that decide, with the order of the three rules.
+struct Rules {
+    hand_edits: FieldSet,
+    file_fields: FieldSet,
+}
+
+/// Where the value of a field comes from after a re-import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pick {
+    /// The fresh file's value stays.
+    Fresh,
+    /// The stored row's value replaces it.
+    Stored,
+    /// The field is empty.
+    Dropped,
+}
+
+impl Rules {
+    /// The three rules for `field`; `supplied` says whether the fresh file has a value for it.
+    const fn pick(&self, field: FieldSet, supplied: bool) -> Pick {
+        if self.hand_edits.contains(field) {
+            Pick::Stored
+        } else if supplied {
+            Pick::Fresh
+        } else if self.file_fields.contains(field) {
+            Pick::Dropped
+        } else {
+            Pick::Stored
+        }
+    }
+
+    /// Settles one field: `value` is the fresh file's, `stored` the row's, `supplied` whether
+    /// the fresh file has a value.
+    fn settle<T: Clone>(
+        &self,
+        field: FieldSet,
+        value: &mut Option<T>,
+        stored: Option<&T>,
+        supplied: bool,
+    ) {
+        match self.pick(field, supplied) {
+            Pick::Fresh => {}
+            Pick::Stored => *value = stored.cloned(),
+            Pick::Dropped => *value = None,
+        }
+    }
+}
+
+/// Every text field of `fresh` that is settled one by one, with its [`FieldSet`] bit and the
+/// stored row's value of it. The same list as [`text_fields`].
+const fn text_pairs<'a>(
+    fresh: &'a mut FacetingDiagramDetail,
+    existing: &'a FullDiagramRecord,
+) -> [(FieldSet, &'a mut Option<String>, Option<&'a String>); 19] {
+    [
+        (
+            FieldSet::COMPETITION_DIAGRAM,
+            &mut fresh.competition_diagram,
+            existing.competition_diagram.as_ref(),
+        ),
+        (
+            FieldSet::LW_RATIO,
+            &mut fresh.lw_ratio,
+            existing.lw_ratio.as_ref(),
+        ),
+        (
+            FieldSet::REFRACTIVE_INDEX,
+            &mut fresh.refractive_index,
+            existing.refractive_index.as_ref(),
+        ),
+        (
+            FieldSet::INDEX_GEAR,
+            &mut fresh.index_gear,
+            existing.index_gear.as_ref(),
+        ),
+        (
+            FieldSet::VOLUME,
+            &mut fresh.volume,
+            existing.volume.as_ref(),
+        ),
+        (
+            FieldSet::FACETS_COUNT,
+            &mut fresh.facets_count,
+            existing.facets_count.as_ref(),
+        ),
+        (FieldSet::SHAPE, &mut fresh.shape, existing.shape.as_ref()),
+        (
+            FieldSet::DESIGNER_INFO,
+            &mut fresh.designer_info,
+            existing.designer_info.as_ref(),
+        ),
+        (
+            FieldSet::HW_RATIO,
+            &mut fresh.hw_ratio,
+            existing.hw_ratio.as_ref(),
+        ),
+        (
+            FieldSet::TW_RATIO,
+            &mut fresh.tw_ratio,
+            existing.tw_ratio.as_ref(),
+        ),
+        (
+            FieldSet::UW_RATIO,
+            &mut fresh.uw_ratio,
+            existing.uw_ratio.as_ref(),
+        ),
+        (
+            FieldSet::PW_RATIO,
+            &mut fresh.pw_ratio,
+            existing.pw_ratio.as_ref(),
+        ),
+        (
+            FieldSet::CW_RATIO,
+            &mut fresh.cw_ratio,
+            existing.cw_ratio.as_ref(),
+        ),
+        (
+            FieldSet::SYMMETRY_ORDER,
+            &mut fresh.symmetry_order,
+            existing.symmetry_order.as_ref(),
+        ),
+        (
+            FieldSet::DESIGNER,
+            &mut fresh.designer,
+            existing.designer.as_ref(),
+        ),
+        (
+            FieldSet::SOURCE_CITATION,
+            &mut fresh.source_citation,
+            existing.source_citation.as_ref(),
+        ),
+        (
+            FieldSet::PDF_FILE,
+            &mut fresh.pdf_file,
+            existing.pdf_file.as_ref(),
+        ),
+        (
+            FieldSet::GEM_FILE,
+            &mut fresh.gem_file,
+            existing.gem_file.as_ref(),
+        ),
+        (
+            FieldSet::SHAPE_CATEGORY,
+            &mut fresh.shape_category,
+            existing.shape_category.as_ref(),
+        ),
+    ]
 }
 
 #[cfg(test)]
@@ -195,6 +448,8 @@ mod tests {
             angle_settings: Vec::new(),
             attached_files: files,
             frosting: Vec::new(),
+            hand_edits: FieldSet::EMPTY,
+            file_fields: FieldSet::EMPTY,
         }
     }
 
@@ -242,33 +497,44 @@ mod tests {
         assert!(!holds_same_file(&fresh_with(Vec::new()), &stored));
     }
 
+    /// Every design file of the fresh parse must match, not one of them.
     #[test]
-    fn reconcile_reports_absent_identical_and_replaced() {
-        let stored = stored_with(vec![file("a.asc", b"one")]);
+    fn an_edited_schedule_beside_an_unchanged_design_file_is_not_the_same_file() {
+        let stored = stored_with(vec![file("a.asc", b"one"), file("a.psdd", b"two")]);
+        let both_same = fresh_with(vec![file("a.asc", b"one"), file("a.psdd", b"two")]);
+        assert!(holds_same_file(&both_same, &stored));
+        let schedule_edited = fresh_with(vec![file("a.asc", b"edited"), file("a.psdd", b"two")]);
+        assert!(!holds_same_file(&schedule_edited, &stored));
+        // A PDF or image is not a design file: only the design files decide.
+        let with_pdf = fresh_with(vec![file("a.asc", b"one"), file("new.pdf", b"x")]);
+        assert!(holds_same_file(&with_pdf, &stored));
+    }
 
-        let mut fresh = fresh_with(vec![file("a.asc", b"one")]);
-        assert_eq!(
-            reconcile_with_existing(&mut fresh, None, true),
-            ExistingRow::Absent
-        );
-        assert_eq!(
-            reconcile_with_existing(&mut fresh, Some(&stored), true),
-            ExistingRow::Identical
-        );
-        assert_eq!(fresh.shape, None, "an identical file is not merged");
-
-        let mut same_bytes_replace_anyway = fresh_with(vec![file("a.asc", b"one")]);
-        assert_eq!(
-            reconcile_with_existing(&mut same_bytes_replace_anyway, Some(&stored), false),
-            ExistingRow::Replaced
-        );
-
-        let mut changed = fresh_with(vec![file("a.asc", b"two")]);
-        assert_eq!(
-            reconcile_with_existing(&mut changed, Some(&stored), true),
-            ExistingRow::Replaced
-        );
-        assert_eq!(changed.shape.as_deref(), Some("Oval"));
+    /// A stored record loaded without its PDFs and images settles exactly as the whole one does.
+    #[test]
+    fn the_stored_rows_other_attachments_do_not_change_the_answer() {
+        let full = stored_with(vec![
+            file("a.asc", b"one"),
+            file("a.psdd", b"two"),
+            file("big.pdf", b"x"),
+        ]);
+        let mut slim = full.clone();
+        slim.attached_files
+            .retain(|attached| is_design_file_name(&attached.name));
+        assert_eq!(slim.attached_files.len(), 2, "the PDF is left out");
+        for files in [
+            vec![file("a.asc", b"one")],
+            vec![file("a.asc", b"changed")],
+            vec![file("big.pdf", b"x")],
+        ] {
+            let fresh = fresh_with(files);
+            assert_eq!(
+                holds_same_file(&fresh, &full),
+                holds_same_file(&fresh, &slim)
+            );
+        }
+        assert!(is_design_file_name("A.PSDD") && is_design_file_name("b.Gem"));
+        assert!(!is_design_file_name("big.pdf"));
     }
 
     #[test]
@@ -280,7 +546,7 @@ mod tests {
             page_url: String::new(),
             ..FacetingDiagramDetail::default()
         };
-        merge_reimport_metadata(&mut fresh, &stored);
+        settle_detail(&mut fresh, &stored);
         assert_eq!(fresh.shape.as_deref(), Some("Round"), "fresh wins");
         assert_eq!(fresh.lw_ratio.as_deref(), Some("1"), "fresh wins");
         assert_eq!(fresh.volume.as_deref(), Some("0.7"));

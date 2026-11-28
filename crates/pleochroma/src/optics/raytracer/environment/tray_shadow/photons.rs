@@ -5,9 +5,12 @@ use super::{
     lights::LightTable,
     rng::SplitMix64,
 };
-use crate::renderer::whitted::{
-    fresnel::{fresnel_unpolarised_f32, reflect, refract},
-    tint::BinnedAbsorption,
+use crate::{
+    optics::raytracer::MAX_TRACER_BOUNCES,
+    renderer::whitted::{
+        fresnel::{fresnel_unpolarised_f32, reflect, refract},
+        tint::BinnedAbsorption,
+    },
 };
 use glam::Vec3;
 
@@ -34,8 +37,9 @@ pub(super) struct PhotonCtx<'a> {
     pub(super) n: [f32; TRAY_SHADOW_BANDS],
     /// Absorption coefficients for the same bands.
     pub(super) absorption: &'a BinnedAbsorption,
-    /// Scattering material treated as an opaque body.
-    pub(super) opaque_body: bool,
+    /// Haze coefficient per model unit, as the scattering code reads it. Every interior segment
+    /// of a photon is attenuated by `exp(-sigma_s * length)` in all bands alike.
+    pub(super) sigma_s: f32,
     /// Whether the stone has no tools, so an outward ray never re-meets it.
     pub(super) convex: bool,
     /// Maximum internal surface interactions.
@@ -45,6 +49,10 @@ pub(super) struct PhotonCtx<'a> {
 }
 
 /// Transmittance averaged over the absorption bins and modes of each shadow band.
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "the precompute has no GPU twin and no bit pin; a plain multiply-add avoids a library fma call on targets without the instruction"
+)]
 pub(super) fn band_transmittance(
     abs: &BinnedAbsorption,
     dir: Vec3,
@@ -59,7 +67,7 @@ pub(super) fn band_transmittance(
         let mut sum = 0.0;
         for m in 0..modes {
             for bin in [2 * b, 2 * b + 1] {
-                sum += (-abs.p[m][bin].mul_add(length, abs.q[m][bin] * axial)).exp();
+                sum += (-(abs.p[m][bin] * length + abs.q[m][bin] * axial)).exp();
             }
         }
         sum / (2 * modes) as f32
@@ -144,9 +152,6 @@ pub(super) fn trace_chunk(
         let Some((_, mut pos, normal)) = ctx.stone.first_hit(origin, dir) else {
             continue;
         };
-        if ctx.opaque_body {
-            continue;
-        }
         let hero =
             usize::try_from(photon % TRAY_SHADOW_BANDS as u64).expect("hero band is below 20");
         let mut tau = [1.0; TRAY_SHADOW_BANDS];
@@ -161,7 +166,7 @@ pub(super) fn trace_chunk(
             continue;
         };
         dir = entry;
-        for bounce in 1..=ctx.max_bounces {
+        for bounce in 1..=ctx.max_bounces.min(MAX_TRACER_BOUNCES) {
             let Some((length, hit, normal, entering)) = ctx.stone.next_hit_inside(pos, dir) else {
                 break;
             };
@@ -184,8 +189,9 @@ pub(super) fn trace_chunk(
                 continue;
             }
             let attenuation = band_transmittance(ctx.absorption, dir, length);
+            let haze = (-ctx.sigma_s * length).exp();
             for (weight, &transmitted) in tau.iter_mut().zip(&attenuation) {
-                *weight *= transmitted;
+                *weight *= transmitted * haze;
             }
             pos = hit;
             let facing = -normal;

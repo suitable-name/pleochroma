@@ -133,7 +133,8 @@ mod tests {
         let mut delta = vec![Vec3::ZERO; (W * H) as usize];
         trace(first, samples, &mut delta);
         let bytes = radiance::encode(&delta);
-        let header = FrameHeader::for_payload(chunk.request_id, first, samples, &bytes);
+        let header =
+            FrameHeader::for_payload_sized(chunk.request_id, first, samples, (W, H), &bytes);
         chunk
             .accumulator
             .lock()

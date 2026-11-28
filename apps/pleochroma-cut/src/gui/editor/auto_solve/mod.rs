@@ -1,4 +1,4 @@
-//! Background solving for the "Edit" sub-tab.
+//! Background solving for the editor.
 //!
 //! The explicit "Solve" action (button and F5, via [`super::view::refresh_all`]'s large-design
 //! path) and the auto-solve after an edit both run `Design::solve` off the UI thread. See the
@@ -44,7 +44,9 @@ mod scheduling;
 #[cfg(test)]
 mod tests;
 
-pub(super) use dispatch::{cancel_in_flight_solve, dispatch_background_solve, solve_cancellably};
+pub(super) use dispatch::{
+    cancel_in_flight_solve, clear_queued_solve, dispatch_background_solve, solve_cancellably,
+};
 pub(super) use replan::{
     schedule_idle_replan_if_stale, stash_current_design, take_matching_design,
 };

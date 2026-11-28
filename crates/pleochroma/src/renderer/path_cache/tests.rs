@@ -5,11 +5,12 @@ use glam::{Vec2, Vec3};
 use super::{
     layout::{LayoutError, TileCache, TileCacheHeader, tile_count, tile_rect},
     record::{
-        COMB_NM, ExitRecord, FLAG_PER_BIN, bin_of, f16_bits_to_f32, f32_to_f16_bits, oct_decode,
-        oct_encode,
+        COMB_NM, DispersionShift, ExitRecord, FLAG_PER_BIN, bin_of, f16_bits_to_f32,
+        f32_to_f16_bits, oct_decode, oct_encode,
     },
     tests_support::angle_between,
 };
+use crate::optics::materials::GemMaterial;
 
 fn plain(dir: Vec3, weight: [f32; 8]) -> ExitRecord {
     ExitRecord::new(dir, Vec2::ZERO, weight, 0, 0)
@@ -138,10 +139,36 @@ fn the_derivative_moves_the_direction_linearly_in_the_octahedral_domain() {
     let slope = Vec2::new(0.01, -0.02);
     let record = ExitRecord::new(dir, slope, [1.0; 8], 0, 0);
     assert!(angle_between(record.direction(), dir) < 1.0e-4);
+    // A material without dispersion shifts linearly in the wavelength.
+    let flat = DispersionShift::new(&GemMaterial::new_custom("flat", 1.5, 0.0, 0.0, [0.0; 3]));
     for lambda in [410.0, 510.0, 560.0, 610.0, 760.0] {
         let wanted = oct_decode(oct_encode(dir) + slope * ((lambda - 560.0) / 100.0));
-        let got = record.direction_at(lambda);
+        let got = record.direction_at(lambda, &flat);
         assert!(angle_between(got, wanted) < 1.5e-4, "{lambda} nm");
+    }
+}
+
+#[test]
+fn the_dispersion_shift_follows_the_refractive_index() {
+    let sapphire = GemMaterial::by_name("Sapphire").expect("Sapphire is a built-in material");
+    let shift = DispersionShift::new(&sapphire);
+    assert_eq!(shift.at(560.0), 0.0);
+    assert!(
+        (shift.at(610.0) - shift.at(510.0) - 1.0).abs() < 1.0e-5,
+        "the neighbour step is one unit"
+    );
+    assert!(shift.at(510.0) < 0.0);
+    // The straight line in the wavelength gives -1.5 here.
+    assert!(
+        shift.at(410.0) < -2.0,
+        "shift at 410 nm {}",
+        shift.at(410.0)
+    );
+
+    let flat = DispersionShift::new(&GemMaterial::new_custom("flat", 1.5, 0.0, 0.0, [0.0; 3]));
+    for lambda in [410.0_f32, 510.0, 560.0, 610.0, 760.0] {
+        let wanted = (lambda - 560.0) / 100.0;
+        assert!((flat.at(lambda) - wanted).abs() < 1.0e-6, "{lambda} nm");
     }
 }
 
@@ -279,6 +306,18 @@ fn tile_rectangles_clip_at_the_frame_edge() {
     assert_eq!(tile_rect(40, 20, 16, 2), (32, 0, 40, 16));
     assert_eq!(tile_rect(40, 20, 16, 5), (32, 16, 40, 20));
     let (x0, y0, x1, y1) = tile_rect(40, 20, 16, 6);
+    assert!(
+        x1 <= x0 || y1 <= y0,
+        "past the last tile the rectangle is empty"
+    );
+}
+
+#[test]
+fn tile_arithmetic_saturates_instead_of_wrapping() {
+    // A frame of 65536 x 65536 one-pixel tiles has 2^32 tiles; the count must not wrap to zero.
+    assert_eq!(tile_count(65_536, 65_536, 1), u32::MAX);
+    assert_eq!(tile_count(u32::MAX, u32::MAX, 0), u32::MAX);
+    let (x0, y0, x1, y1) = tile_rect(u32::MAX, 8, u32::MAX, 1);
     assert!(
         x1 <= x0 || y1 <= y0,
         "past the last tile the rectangle is empty"

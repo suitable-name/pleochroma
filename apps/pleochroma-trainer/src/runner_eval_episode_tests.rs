@@ -1,5 +1,7 @@
-use super::super::{EvalFidelity, EvalPasses, pool, recovery::Journal};
-use super::*;
+use super::{
+    super::{EvalFidelity, EvalPasses, pool, recovery::Journal},
+    *,
+};
 use crate::runner::{CPU_LABEL, CUDA_LABEL, TrainingRunner};
 use pleochroma_ai::{env::RetargetEnv, model::Prng};
 use std::sync::atomic::AtomicUsize;

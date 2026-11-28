@@ -341,6 +341,28 @@ fn transport_loss_is_an_interruption_and_a_protocol_fault_is_not() {
 }
 
 #[test]
+fn no_render_capacity_says_to_try_again_later_and_a_validation_refusal_does_not() {
+    let error = |code: u32| ErrorMsg {
+        code,
+        message: "the worker's text".to_owned(),
+        request_id: None,
+    };
+    let busy = refusal(&error(error_codes::NO_RENDER_CAPACITY));
+    assert!(
+        matches!(&busy, RunError::Failed(text) if text.contains("Try again later")),
+        "{busy:?}"
+    );
+    let invalid = refusal_message(&error(error_codes::VALIDATION_FAILED));
+    assert!(invalid.contains("invalid"), "{invalid}");
+    assert!(invalid.contains("the worker's text"), "{invalid}");
+    assert!(!invalid.contains("Try again later"), "{invalid}");
+    assert_eq!(
+        refusal_message(&error(error_codes::LIBRARY_FAILED)),
+        "the worker's text"
+    );
+}
+
+#[test]
 fn a_metered_network_refuses_heavy_sessions_unless_allowed() {
     let platform = crate::platform_mock::MockPlatform::default();
     let mut settings = RemoteSettings::default();

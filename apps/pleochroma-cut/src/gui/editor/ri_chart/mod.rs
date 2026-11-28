@@ -112,7 +112,7 @@ pub(in crate::gui) fn refresh_can_queue(ui: &MainWindow) {
 ///
 /// The chart is about the editor's design. While a library stone or a job view holds the
 /// viewport, the viewport is first given back to that design (the same hand-back as entering
-/// the Edit view), so the chart and the picture behind it are of the same stone. The
+/// "Back to <name>"), so the chart and the picture behind it are of the same stone. The
 /// hand-back may finish a moment later (a background solve), so the dialog opens on
 /// "a design is open" alone.
 fn open_chart(ui: &MainWindow) {

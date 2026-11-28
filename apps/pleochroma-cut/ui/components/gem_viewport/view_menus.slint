@@ -1,0 +1,278 @@
+import { Theme } from "../../theme.slint";
+import { ViewportModel } from "../../models/viewport.slint";
+import { ExportModel } from "../../models/export.slint";
+import { TiltModel } from "../../models/tilt.slint";
+import { EditorModel } from "../../models/editor.slint";
+import { GuideModel } from "../../models/guide.slint";
+import { RenderJobsModel } from "../../models/render_jobs.slint";
+import { KitIcon, KitIcons } from "../kit/kit.slint";
+
+// The two menus of the design viewport's toolbar: the View menu (the camera buttons folded into
+// one on a narrow picture) and the Export menu (everything that makes a file from the picture).
+// Both are mounted by `solid_viewport/toolbar.slint` over a click-away scrim, and say `closed()`
+// after any choice.
+
+// A small-capitals caption inside a menu.
+component MenuCaption inherits HorizontalLayout {
+    in property <string> text;
+    padding-left: 6px;
+    padding-top: 12px;
+    padding-bottom: 6px;
+    Text {
+        text: root.text;
+        font-size: 10px;
+        font-weight: 700;
+        letter-spacing: 0.7px;
+        color: Theme.text-muted;
+    }
+}
+
+// One row of a menu: an icon and the name. `name` is the accessible name; it keeps the old label
+// of the control the row stands for.
+component MenuRow inherits Rectangle {
+    in property <string> text;
+    in property <string> name;
+    in property <string> hint;
+    in property <string> icon;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 32px;
+    border-radius: 7px;
+    background: row_touch.has-hover && root.enabled ? Theme.bg-card-hover : transparent;
+    border-width: row_focus.has-focus ? 2px : 0px;
+    border-color: Theme.accent-cyan-hover;
+    opacity: root.enabled ? 1.0 : 0.45;
+    accessible-role: AccessibleRole.button;
+    accessible-enabled: root.enabled;
+    accessible-label: root.name != "" ? root.name : root.text;
+    accessible-description: root.hint;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+
+    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
+    row_focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 8px;
+        spacing: 9px;
+        if root.icon != "": VerticalLayout {
+            alignment: center;
+            width: 24px;
+            HorizontalLayout {
+                alignment: center;
+                KitIcon { d: root.icon; size: 14px; ink: Theme.text-secondary; }
+            }
+        }
+        Text {
+            horizontal-stretch: 1;
+            text: root.text;
+            font-size: 12px;
+            color: Theme.text-secondary;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+    row_touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => { root.clicked(); }
+    }
+}
+
+// The camera buttons folded into one menu on a narrow picture: the eight poses, in the order of
+// the buttons they stand for. The items keep the labels of those buttons.
+export component ViewMenu inherits Rectangle {
+    callback closed();
+
+    width: 190px;
+    height: view_lay.preferred-height + 16px;
+    background: Theme.popup-surface;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: Theme.border-dialog;
+    drop-shadow-blur: 24px;
+    drop-shadow-color: Theme.shadow-heavy;
+    accessible-role: AccessibleRole.groupbox;
+    accessible-label: "View Menu";
+
+    init => { view_focus.focus(); }
+
+    view_focus := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.closed();
+                return accept;
+            }
+            return reject;
+        }
+
+        view_lay := VerticalLayout {
+            padding: 8px;
+            spacing: 2px;
+            MenuRow {
+                icon: KitIcons.reset;
+                text: "Reset Camera";
+                hint: "Return the camera angle, distance and light to their defaults and center the stone in the picture again.";
+                clicked => {
+                    ViewportModel.reset_camera();
+                    root.closed();
+                }
+            }
+            MenuRow {
+                icon: KitIcons.front;
+                text: "Front";
+                hint: "Look at the stone from the front: girdle edge-on, index 0 towards you.";
+                clicked => {
+                    ViewportModel.set_view(0);
+                    root.closed();
+                }
+            }
+            MenuRow {
+                icon: KitIcons.top;
+                text: "Top";
+                hint: "Look straight down onto the table.";
+                clicked => {
+                    ViewportModel.set_view(1);
+                    root.closed();
+                }
+            }
+            MenuRow {
+                icon: KitIcons.bottom;
+                text: "Bottom";
+                hint: "Look straight up at the culet and the pavilion.";
+                clicked => {
+                    ViewportModel.set_view(2);
+                    root.closed();
+                }
+            }
+            MenuRow {
+                icon: KitIcons.left;
+                text: "Left";
+                hint: "Look at the stone's left side.";
+                clicked => {
+                    ViewportModel.set_view(3);
+                    root.closed();
+                }
+            }
+            MenuRow {
+                icon: KitIcons.right;
+                text: "Right";
+                hint: "Look at the stone's right side.";
+                clicked => {
+                    ViewportModel.set_view(4);
+                    root.closed();
+                }
+            }
+            MenuRow {
+                icon: KitIcons.expand;
+                text: "Fit";
+                hint: "Keep the current angle, but change the distance so the whole stone fits the view.";
+                clicked => {
+                    ViewportModel.set_view(5);
+                    root.closed();
+                }
+            }
+            MenuRow {
+                icon: KitIcons.turn;
+                text: "Turn 90°";
+                hint: "Turn the stone a quarter turn about its vertical axis, keeping the viewing angle: an oval that runs top to bottom then lies across the picture.";
+                clicked => {
+                    ViewportModel.set_view(6);
+                    root.closed();
+                }
+            }
+        }
+    }
+}
+
+// Everything that makes a file from the picture, behind the Export button: each row does what the
+// buttons of Files & Downloads and the File menu do.
+export component ExportMenu inherits Rectangle {
+    callback closed();
+
+    // The cutting sheet is made from the editor's own design.
+    property <bool> sheet_ready: EditorModel.enabled && EditorModel.has_design && ViewportModel.view_owner == 1 && GuideModel.allows_file_ops();
+
+    width: 250px;
+    height: export_lay.preferred-height + 16px;
+    background: Theme.popup-surface;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: Theme.border-dialog;
+    drop-shadow-blur: 24px;
+    drop-shadow-color: Theme.shadow-heavy;
+    accessible-role: AccessibleRole.groupbox;
+    accessible-label: "Export Menu";
+
+    init => { export_focus.focus(); }
+
+    export_focus := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.closed();
+                return accept;
+            }
+            return reject;
+        }
+
+        export_lay := VerticalLayout {
+            padding: 8px;
+            padding-top: 0px;
+            spacing: 2px;
+            MenuCaption { text: "MAKE A FILE"; }
+            MenuRow {
+                icon: KitIcons.camera;
+                text: "Picture…";
+                hint: "Render a picture of the design at high resolution and save it. Exports always show the finished stone.";
+                clicked => {
+                    ExportModel.is_open = true;
+                    root.closed();
+                }
+            }
+            MenuRow {
+                icon: KitIcons.play;
+                text: "Tilt Video…";
+                hint: "Open the tilt performance window, where the tilt video is set up and exported.";
+                clicked => {
+                    if !TiltModel.dialog_open {
+                        TiltModel.toggle_dialog();
+                    }
+                    root.closed();
+                }
+            }
+            MenuRow {
+                icon: KitIcons.export;
+                text: "Cutting Sheet (PDF)…";
+                enabled: root.sheet_ready;
+                hint: root.sheet_ready ? "The standard one-page cutting instructions of the open design, ready to print." : "Open the design for editing first.";
+                clicked => {
+                    EditorModel.export_cutting_sheet_pdf();
+                    root.closed();
+                }
+            }
+            MenuCaption { text: "QUEUE"; }
+            MenuRow {
+                icon: KitIcons.chart;
+                text: "Render Jobs…";
+                hint: "The render queue: waiting, running and finished jobs.";
+                clicked => {
+                    RenderJobsModel.panel_open = true;
+                    root.closed();
+                }
+            }
+        }
+    }
+}

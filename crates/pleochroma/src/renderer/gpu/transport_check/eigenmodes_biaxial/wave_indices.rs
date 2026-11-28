@@ -31,19 +31,26 @@ pub struct BiaxialWaveIndicesCase {
 
 /// Budget and absolute floor of the check.
 ///
-/// The indices come from Fresnel's quadratic, whose discriminant `B^2 - 4C` cancels next to
-/// an optic axis. There the CPU and WGSL twins drift apart even when their algebra matches,
-/// because of the normalisation (`v / sqrt(l2)` against a reciprocal multiply), fused `dot`,
-/// and GPU `sqrt` and division rounding. The direction filter
-/// ([`biaxial_test_directions_index_stable`]) keeps the worst directions out. The 2e-5 floor
-/// (168 ULP at `n = 1.65`) covers the rest and stays far below the index error of a wrong
-/// axis or coefficient (the synthetic indicatrix's principal indices differ by 0.05 and 0.1).
+/// The indices come from Fresnel's quadratic solved in the unknown shifted to the middle
+/// coefficient, whose discriminant is a sum of two non-negative terms: nothing cancels. An `f32`
+/// prototype of the solve stays within 2.5e-7 of the exact index, so the CPU-GPU difference is
+/// expected within a few ULP and the 64 ULP budget carries the check; the floor only covers values
+/// near zero. The 1e-6 floor is derived from that prototype, not measured on a GPU: the next
+/// hardware run measures it. The direction filter ([`biaxial_test_directions_index_stable`])
+/// is unchanged. The floor stays far below the index error of a wrong axis or coefficient (the
+/// synthetic indicatrix's principal indices differ by 0.05 and 0.1).
 const BIAXIAL_WAVE_INDICES_ULP_BUDGET: u32 = 64;
-const BIAXIAL_WAVE_INDICES_ABS_FLOOR: f32 = 2e-5;
+const BIAXIAL_WAVE_INDICES_ABS_FLOOR: f32 = 1e-6;
+
+/// The fewest cases every indicatrix (each real material and the synthetic one) contributes, so
+/// that a direction filter that removes everything for a material fails loudly instead of
+/// leaving it unchecked.
+const MIN_CASES_PER_INDICATRIX: usize = 3;
 
 fn build_biaxial_wave_indices_cases() -> Vec<BiaxialWaveIndicesCase> {
     let mut cases = Vec::new();
-    for (_, n_alpha, n_beta, n_gamma, gamma_axis) in biaxial_test_indicatrices() {
+    for (name, n_alpha, n_beta, n_gamma, gamma_axis) in biaxial_test_indicatrices() {
+        let before = cases.len();
         // The gamma-only completion (flag 0), then the same indicatrix with its alpha
         // direction turned about gamma (the full crystal frame, `GemMaterial::alpha_axis`):
         // the GPU `biaxial_axes` with the flag set, against
@@ -73,6 +80,11 @@ fn build_biaxial_wave_indices_cases() -> Vec<BiaxialWaveIndicesCase> {
                 });
             }
         }
+        assert!(
+            cases.len() >= before + MIN_CASES_PER_INDICATRIX,
+            "the wave-indices bank holds {} cases for {name}, fewer than {MIN_CASES_PER_INDICATRIX}",
+            cases.len() - before
+        );
     }
     cases
 }

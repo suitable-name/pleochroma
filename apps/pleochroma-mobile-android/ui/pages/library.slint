@@ -322,7 +322,7 @@ export component LibraryPage inherits Rectangle {
             TouchArea { }
 
             sort-rows := VerticalLayout {
-                for name[index] in ["Catalogue Order", "Title", "Newest", "Recently Edited"]: ListRow {
+                for name[index] in ["Catalog Order", "Title", "Newest", "Recently Edited"]: ListRow {
                     title: name;
                     clicked => {
                         LibraryModel.sort-open = false;

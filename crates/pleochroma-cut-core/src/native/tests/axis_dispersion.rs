@@ -5,7 +5,7 @@
 //! and the families and structure as the `inclusions` and `structure` keys. A snapshot without
 //! them writes none of these keys.
 
-use super::fixtures::simple_design;
+use super::fixtures::round_trip_snapshot;
 use crate::material::{
     CustomStructure, custom_structure_to_json, inclusion_families_to_json, structure_spec_to_json,
 };
@@ -19,8 +19,7 @@ use pleochroma::optics::{
 };
 
 use crate::native::{
-    CustomMaterialSnapshot, DesignExtras, design_from_str, design_to_string, dispersion_model_dto,
-    gem_material_from_custom_snapshot,
+    CustomMaterialSnapshot, dispersion_model_dto, gem_material_from_custom_snapshot,
 };
 
 const NAME: &str = "Axis Sample";
@@ -52,18 +51,7 @@ fn plain() -> CustomMaterialSnapshot {
 }
 
 fn round_trip(snapshot: &CustomMaterialSnapshot) -> (String, CustomMaterialSnapshot) {
-    let mut design = simple_design();
-    design.material.name = Some(NAME.to_string());
-    let extras = DesignExtras {
-        custom_material: Some(snapshot),
-        ..DesignExtras::default()
-    };
-    let text = design_to_string(&design, None, &extras).expect("must save");
-    let loaded = design_from_str(&text).expect("must load back");
-    let restored = loaded
-        .restorable_custom_material
-        .expect("the snapshot is restorable");
-    (text, restored)
+    round_trip_snapshot(NAME, snapshot)
 }
 
 #[test]

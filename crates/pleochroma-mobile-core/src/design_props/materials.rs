@@ -54,7 +54,7 @@ use pleochroma_web_core::custom_material::{
 };
 
 use super::trimmed;
-use crate::app_state::AppState;
+use crate::{app_state::AppState, design_state::apply_keeping_solve};
 
 /// How many body colors the custom-material form offers: `Material Default` (clear) and the
 /// nine generic presets. The form builds one isotropic color, so it keeps the fixed index
@@ -214,13 +214,14 @@ pub(super) fn apply_selection(
     if next == state.session.design.material {
         return Ok(false);
     }
-    state
-        .session
-        .apply(Edit::SetMaterial {
+    apply_keeping_solve(
+        state,
+        Edit::SetMaterial {
             material: Box::new(next),
-        })
-        .map(|_| true)
-        .map_err(|error| error.to_string())
+        },
+    )
+    .map(|_| true)
+    .map_err(|error| error.to_string())
 }
 
 /// Makes `name` the design's material (one undoable edit) and the render material name of
@@ -572,7 +573,7 @@ pub fn material_summary(state: &AppState) -> MaterialSummary {
         EditorMaterialLookup::new(&state.props.custom_materials).with_specific_gravity(&custom_sg);
     let specific_gravity = design.material.effective_specific_gravity_with(&lookup);
     let detail = lookup.lookup(&name).map_or_else(
-        || "This material is not in the catalogue.".to_owned(),
+        || "This material is not in the catalog.".to_owned(),
         |gem| {
             let optics = format!(
                 "RI {:.3} \u{b7} Dispersion {}",

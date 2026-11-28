@@ -118,7 +118,8 @@ fn refined_16x9_all_channels_4_threads(bencher: divan::Bencher) {
     pass(bencher, (320, 180), 4, true, true, FRAME_16_9, 4);
 }
 
-/// Refinement pass, 16:9 frame, every channel, on 16 threads (the whole machine).
+/// Refinement pass, 16:9 frame, every channel, on 16 threads (the full share of a 16-core
+/// machine; the case runs 16 threads whatever the machine has).
 #[divan::bench(sample_count = 10)]
 fn refined_16x9_all_channels_16_threads(bencher: divan::Bencher) {
     pass(bencher, (320, 180), 4, true, true, FRAME_16_9, 16);

@@ -7,10 +7,10 @@ use std::collections::BTreeMap;
 use super::{
     super::{
         EPS_INCIDENT, LEVEL_TOL, MAX_CONSTRUCTIVE_SWEEPS, MAX_REFINE_SWEEPS, MeetConstraint,
-        MeetTierInput, SolveControl, SolveError, SolvePhase, SolveProgress,
+        MeetTierInput, NamedFallback, SolveControl, SolveError, SolvePhase, SolveProgress,
         candidates::{
             CandidateVertex, SolvePlane, blank_planes, enumerate_candidate_vertices_cancellable,
-            filter_levels_by_instance_support, group_levels,
+            filter_levels_by_instance_support, group_levels, group_levels_in,
         },
         phase1_cache::{CachedCandidate, Phase1Cache},
     },
@@ -94,8 +94,15 @@ fn block_estimate(
 pub(in crate::geometry::meet_solver) struct PipelineResult {
     pub(in crate::geometry::meet_solver) mast: Vec<f64>,
     pub(super) origin: Vec<Origin>,
+    /// Per tier: `(level index, level count)` of the final pick. Phase 3 overwrites it on
+    /// every sweep with an index into its own list (the candidates of the full arrangement,
+    /// filtered by instance support), so it is not an index the phase-1 override can use.
     pub(in crate::geometry::meet_solver) last_pick: Vec<Option<(usize, usize)>>,
-    pub(super) named_cause: Vec<Option<&'static str>>,
+    /// Per tier: `(level index, level count)` of the phase-1 pick, `None` for a tier phase 1
+    /// did not settle from its levels (anchors, picked corners, estimated tiers). It indexes
+    /// the list the phase-1 override indexes, so the repair search builds its moves from it.
+    pub(in crate::geometry::meet_solver) phase1_pick: Vec<Option<(usize, usize)>>,
+    pub(super) named_cause: Vec<Option<NamedFallback>>,
     /// Per tier with a pick the run could not use: why (starts from the context's
     /// resolution causes, and adds the corners whose mast is out of range).
     pub(super) pick_cause: Vec<Option<&'static str>>,
@@ -142,9 +149,10 @@ impl SolveContext<'_> {
     // `anchor_values` (anchor tier index -> mast) replaces a `ScaleReference` value without
     // changing the tier list. Empty maps give the plain solve.
     //
-    // `control` is checked once per constructive sweep, once per unsettled tier, once per
-    // refinement sweep, and inside phase 3's candidate enumeration. An unused control never
-    // cancels, so the result is the infallible one.
+    // `control` is checked once per constructive sweep, once per unsettled tier, inside
+    // phase 1's `add_tier` (per new plane), once per refinement sweep, once per tier of a
+    // refinement sweep, and inside phase 3's candidate enumeration. An unused control
+    // never cancels, so the result is the infallible one.
     #[expect(
         clippy::too_many_lines,
         reason = "three sequential phases of one algorithm (constructive pass, \
@@ -193,21 +201,25 @@ impl SolveContext<'_> {
             .map(|&a| if a { Origin::Anchor } else { Origin::Unset })
             .collect();
         let mut last_pick: Vec<Option<(usize, usize)>> = vec![None; n];
+        let mut phase1_pick: Vec<Option<(usize, usize)>> = vec![None; n];
         // Why a tier with resolved named refs nevertheless settled on the rank-1
         // prior in phase 1, for the report's detail string.
-        let mut named_cause: Vec<Option<&'static str>> = vec![None; n];
+        let mut named_cause: Vec<Option<NamedFallback>> = vec![None; n];
         // Why a tier's pick was not used, for the report (see `PipelineResult::pick_cause`).
         let mut pick_cause: Vec<Option<&'static str>> = self.pick_cause.clone();
 
         // ---- Phase 1: constructive pass. ----
         let mut settled: Vec<bool> = is_anchor.clone();
+        // Set after the first constructive pass that settles no tier, and never reset: every
+        // later pass lets named and picked tiers settle from geometry alone, including after
+        // progress, and a second pass without progress ends phase 1.
         let mut named_release = false;
         // Incremental candidate-vertex cache for phase 1 only (see `Phase1Cache`'s
         // doc comment); seeded with whatever tiers start out settled (anchors).
         let mut phase1_cache = Phase1Cache::new();
         for (j, &s) in settled.iter().enumerate() {
             if s {
-                phase1_cache.add_tier(j, &normals[j], mast[j]);
+                phase1_cache.add_tier(j, &normals[j], mast[j], control)?;
             }
         }
         let mut last_constructive_sweep = 1u32;
@@ -257,7 +269,7 @@ impl SolveContext<'_> {
                         origin[i] = Origin::ConstructivePicked;
                         last_pick[i] = None;
                         settled[i] = true;
-                        phase1_cache.add_tier(i, &normals[i], mast[i]);
+                        phase1_cache.add_tier(i, &normals[i], mast[i], control)?;
                         progress = true;
                         continue;
                     }
@@ -313,16 +325,17 @@ impl SolveContext<'_> {
                         && !overrides.contains_key(&i)
                     {
                         named_cause[i] = Some(if refs_settled.len() < refs.len() {
-                            "refs not yet settled at release"
+                            NamedFallback::RefsNotSettled
                         } else {
-                            "no feasible level incident to all settled refs"
+                            NamedFallback::NoIncidentLevel
                         });
                     }
                     mast[i] = value;
                     origin[i] = orig;
                     last_pick[i] = Some((li, levels.len()));
+                    phase1_pick[i] = Some((li, levels.len()));
                     settled[i] = true;
-                    phase1_cache.add_tier(i, &normals[i], mast[i]);
+                    phase1_cache.add_tier(i, &normals[i], mast[i], control)?;
                     progress = true;
                 }
             }
@@ -380,6 +393,11 @@ impl SolveContext<'_> {
         // ---- Phase 3: nearest-level refinement sweeps over the full arrangement. ----
         let mut refine_sweeps = 0usize;
         let mut converged = false;
+        // The tier loop refills these on every visit instead of allocating them anew: on a
+        // deep design each was a block of about half a megabyte per tier and sweep. The
+        // values and their order are those of a fresh vector, so no result changes.
+        let mut vals: Vec<f64> = Vec::new();
+        let mut positive: Vec<f64> = Vec::new();
         for sweep_idx in 0..MAX_REFINE_SWEEPS {
             if control.is_cancelled() {
                 return Err(SolveError::Cancelled);
@@ -403,15 +421,23 @@ impl SolveContext<'_> {
                     });
                 }
             }
-            // The dominant cost. The enumeration checks `control` per outer and middle
+            // The dominant cost. The enumeration polls `control` per outer and middle
             // plane, so a cancel lands before the whole `O(P^3)` scan finishes.
-            let Some(cands) = enumerate_candidate_vertices_cancellable(&planes, 6, control.cancel)
+            let Some(cands) = enumerate_candidate_vertices_cancellable(&planes, 6, Some(control))
             else {
                 return Err(SolveError::Cancelled);
             };
             let mut new_mast = mast.clone();
+            // Sized once per sweep for every candidate: on large designs nearly every one is
+            // usable for a tier (~10^5 entries). It borrows `cands`, so it lives one sweep.
+            let mut usable: Vec<&CandidateVertex> = Vec::with_capacity(cands.len());
 
             for i in 0..n {
+                // One tier's selection is `O(candidates)`; polling per tier keeps the
+                // longest uninterrupted unit of phase 3 to that.
+                if control.is_cancelled() {
+                    return Err(SolveError::Cancelled);
+                }
                 if is_anchor[i] {
                     continue;
                 }
@@ -431,8 +457,7 @@ impl SolveContext<'_> {
                         origin[i] = Origin::Refined;
                     }
                 }
-                // Pre-sized: on large designs nearly every candidate is usable (~10^5 entries).
-                let mut usable: Vec<&CandidateVertex> = Vec::with_capacity(cands.len());
+                usable.clear();
                 usable.extend(cands.iter().filter(|c| {
                     !c.owners.contains(&i) && (c.violated.is_none() || c.violated == Some(i))
                 }));
@@ -440,8 +465,11 @@ impl SolveContext<'_> {
                     continue;
                 }
                 let n0 = normals[i][0];
-                let vals: Vec<f64> = usable.iter().map(|c| n0.dot(c.v)).collect();
-                let levels = group_levels(vals.iter().copied().filter(|v| *v > 1e-9).collect());
+                vals.clear();
+                vals.extend(usable.iter().map(|c| n0.dot(c.v)));
+                positive.clear();
+                positive.extend(vals.iter().copied().filter(|v| *v > 1e-9));
+                let levels = group_levels_in(&mut positive);
                 let levels = filter_levels_by_instance_support(levels, &normals[i], &usable);
                 if levels.is_empty() {
                     continue;
@@ -529,6 +557,7 @@ impl SolveContext<'_> {
             mast,
             origin,
             last_pick,
+            phase1_pick,
             named_cause,
             pick_cause,
             refine_sweeps,

@@ -2,12 +2,39 @@
 //! comparison (e.g. a saved snapshot against a design's current state) for a
 //! "compare two designs" view.
 
-use crate::design::{ConcaveTier, ConstraintTier};
+use crate::design::{ConcaveTier, Design};
 use pleochroma::geometry::meet_solver::SolvedTier;
+
+/// Two angles closer than this (degrees) are the same angle: far below anything an editor can
+/// enter, far above the rounding of a value that went through a file.
+const ANGLE_TOLERANCE_DEG: f64 = 1e-9;
+
+/// Two index-wheel positions closer than this are the same position.
+const POSITION_TOLERANCE: f64 = 1e-6;
+
+/// Whether `a` and `b` hold the same positions, in any order.
+fn same_position_set(a: &[f64], b: &[f64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let sorted = |list: &[f64]| {
+        let mut list = list.to_vec();
+        list.sort_by(f64::total_cmp);
+        list
+    };
+    sorted(a)
+        .iter()
+        .zip(sorted(b))
+        .all(|(x, y)| (x - y).abs() < POSITION_TOLERANCE)
+}
 
 /// One tier's before/after comparison, position by position -- see
 /// [`diff_tiers`].
 #[derive(Debug, Clone, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the changed flags are independent facts of a public type"
+)]
 pub struct TierDelta {
     /// Position in both tier lists (see [`diff_tiers`]'s positional-only
     /// contract).
@@ -32,6 +59,18 @@ pub struct TierDelta {
     /// `after`'s solved mast, when an `after_solved` list was supplied and
     /// this tier still exists in `after`.
     pub mast_after: Option<f64>,
+    /// The tier exists on both sides and its name differs.
+    pub name_changed: bool,
+    /// The tier exists on both sides and its constraint differs.
+    pub constraint_changed: bool,
+    /// The tier exists on both sides and its set of detached positions differs.
+    pub detached_changed: bool,
+    /// The tier exists on both sides and its cheater offset differs (it rotates the facet).
+    pub cheater_changed: bool,
+    /// The tier exists on both sides and its note differs.
+    pub note_changed: bool,
+    /// The tier exists on both sides and its frosting differs.
+    pub frosting_changed: bool,
 }
 
 impl TierDelta {
@@ -40,16 +79,20 @@ impl TierDelta {
     #[must_use]
     pub fn angle_changed(&self) -> bool {
         match (self.angle_before, self.angle_after) {
-            (Some(before), Some(after)) => (before - after).abs() > f64::EPSILON,
+            (Some(before), Some(after)) => (before - after).abs() > ANGLE_TOLERANCE_DEG,
             _ => false,
         }
     }
 
     /// `true` iff this tier exists in both lists and its index-wheel
-    /// positions actually changed.
+    /// positions actually changed. The lists are compared as sets of positions, so the same
+    /// facets in another order are no change.
     #[must_use]
     pub fn indices_changed(&self) -> bool {
-        matches!((&self.indices_before, &self.indices_after), (Some(b), Some(a)) if b != a)
+        matches!(
+            (&self.indices_before, &self.indices_after),
+            (Some(b), Some(a)) if !same_position_set(b, a)
+        )
     }
 
     /// `true` iff both masts are known and differ by more than `tolerance`
@@ -62,6 +105,20 @@ impl TierDelta {
             (Some(before), Some(after)) => (before - after).abs() > tolerance,
             _ => false,
         }
+    }
+
+    /// `true` iff the tier exists on both sides and anything but its angle, its index-wheel
+    /// positions and its mast changed: its name, its constraint, its detached set, its cheater
+    /// offset, its note or its frosting. A compare view that shows only the angle, the
+    /// positions and the mast would read such a tier as unchanged.
+    #[must_use]
+    pub const fn details_changed(&self) -> bool {
+        self.name_changed
+            || self.constraint_changed
+            || self.detached_changed
+            || self.cheater_changed
+            || self.note_changed
+            || self.frosting_changed
     }
 
     /// `true` iff `index` is past the end of the "before" list -- this tier
@@ -79,9 +136,12 @@ impl TierDelta {
     }
 }
 
-/// Compares two tier lists position by position (e.g. a saved snapshot's
+/// Compares the flat tiers of two designs position by position (e.g. a saved snapshot's
 /// `before` against a design's current `after`), producing one [`TierDelta`]
-/// per position either list has a tier at.
+/// per position either design has a tier at.
+///
+/// The designs, not bare tier lists, are compared because a cheater offset, a note and a
+/// frosting live beside the tiers, keyed by position or by tier id.
 ///
 /// **Positional only**: a tier inserted or removed partway through shifts
 /// every later position, so this reports every tier from that point on as
@@ -98,18 +158,19 @@ impl TierDelta {
 /// panicking, so a stale solved list degrades the report instead of crashing it.
 #[must_use]
 pub fn diff_tiers(
-    before: &[ConstraintTier],
+    before: &Design,
     before_solved: Option<&[SolvedTier]>,
-    after: &[ConstraintTier],
+    after: &Design,
     after_solved: Option<&[SolvedTier]>,
 ) -> Vec<TierDelta> {
-    let before_masts = before_solved.filter(|s| s.len() == before.len());
-    let after_masts = after_solved.filter(|s| s.len() == after.len());
-    let len = before.len().max(after.len());
+    let before_masts = before_solved.filter(|s| s.len() == before.tiers.len());
+    let after_masts = after_solved.filter(|s| s.len() == after.tiers.len());
+    let len = before.tiers.len().max(after.tiers.len());
     (0..len)
         .map(|index| {
-            let b = before.get(index);
-            let a = after.get(index);
+            let b = before.tiers.get(index);
+            let a = after.tiers.get(index);
+            let both = b.zip(a);
             TierDelta {
                 index,
                 name: a.or(b).map_or_else(String::new, |t| t.name.clone()),
@@ -119,6 +180,15 @@ pub fn diff_tiers(
                 indices_after: a.map(|t| t.indices.clone()),
                 mast_before: before_masts.and_then(|s| s.get(index)).map(|s| s.mast),
                 mast_after: after_masts.and_then(|s| s.get(index)).map(|s| s.mast),
+                name_changed: both.is_some_and(|(b, a)| b.name != a.name),
+                constraint_changed: both.is_some_and(|(b, a)| b.constraint != a.constraint),
+                detached_changed: both
+                    .is_some_and(|(b, a)| !same_position_set(&b.detached, &a.detached)),
+                cheater_changed: both.is_some()
+                    && before.cheater_offset_deg(index) != after.cheater_offset_deg(index),
+                note_changed: both.is_some() && before.tier_note(index) != after.tier_note(index),
+                frosting_changed: both.is_some()
+                    && before.tier_frosting(index) != after.tier_frosting(index),
             }
         })
         .collect()

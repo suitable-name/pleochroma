@@ -278,7 +278,7 @@ impl TrialList {
 #[must_use]
 pub fn trial_label(previous: &Design, design: &Design) -> String {
     let mut changes: Vec<String> = Vec::new();
-    for delta in diff_tiers(&previous.tiers, None, &design.tiers, None) {
+    for delta in diff_tiers(previous, None, design, None) {
         let name = if delta.removed() {
             tier_display_name(previous, delta.index)
         } else {

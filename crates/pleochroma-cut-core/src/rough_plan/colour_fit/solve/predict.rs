@@ -2,10 +2,13 @@
 //!
 //! The colour of a stone of width `W` mm made of one zone is the body colour
 //! (`pleochroma::color::body_color::body_color`) of that zone's absorption over the face-up
-//! path `MODEL_UNIT_FACE_UP_PATH * W / model_width_units` mm, the representative light path of a
-//! face-up round brilliant (`render_setup::MODEL_UNIT_FACE_UP_PATH`). `model_width_units` is
-//! the girdle width of the design in model units
-//! (1 for the standard designs, which are normalised to a unit girdle width).
+//! path `MODEL_UNIT_FACE_UP_PATH * W / REFERENCE_MODEL_WIDTH` mm ([`face_up_path_mm`]):
+//! `render_setup::MODEL_UNIT_FACE_UP_PATH` is the representative light path of a face-up stone
+//! in model units of a stone `REFERENCE_MODEL_WIDTH` units wide, and such a stone `W` mm wide
+//! has `W / REFERENCE_MODEL_WIDTH` mm to the unit. It is the path
+//! `pleochroma::optics::materials::variants::face_up_swatch_path` gives a per-millimetre
+//! absorption (9.905 mm at 7 mm). A design's own model width does not enter: its path in model
+//! units grows with its width and its millimetres per unit shrink by the same factor.
 //!
 //! The uncertainty is the posterior covariance of the model parameters propagated through the
 //! colour with a central-difference Jacobian (`Lab` changes with the parameters of its own zone
@@ -24,7 +27,7 @@
 
 use pleochroma::{
     color::body_color::{Illuminant, body_color, delta_e_2000, delta_e_2000_residual},
-    render_setup::MODEL_UNIT_FACE_UP_PATH,
+    render_setup::{MODEL_UNIT_FACE_UP_PATH, REFERENCE_MODEL_WIDTH},
 };
 
 use super::{
@@ -38,9 +41,15 @@ use crate::rough_plan::colour_fit::forward::SpectralModel;
 /// The step of the local linear map of the CIEDE2000 residual, in Lab units.
 const DELTA_E_PROBE: f64 = 0.01;
 
-/// The mean face-up light path of a stone `size_mm` wide, mm.
-pub(super) fn face_up_path_mm(size_mm: f64, model_width_units: f64) -> f64 {
-    f64::from(MODEL_UNIT_FACE_UP_PATH) * size_mm / model_width_units
+/// The mean face-up light path of a stone `size_mm` wide, mm (see the module docs).
+pub(super) fn face_up_path_mm(size_mm: f64) -> f64 {
+    f64::from(MODEL_UNIT_FACE_UP_PATH) * size_mm / REFERENCE_MODEL_WIDTH
+}
+
+/// The width, mm, of the stone whose mean face-up light path is `path_mm`: the inverse of
+/// [`face_up_path_mm`].
+pub(super) fn face_up_width_mm(path_mm: f64) -> f64 {
+    path_mm * REFERENCE_MODEL_WIDTH / f64::from(MODEL_UNIT_FACE_UP_PATH)
 }
 
 /// The Lab colour of `zone` over `path_mm` under `illuminant`.
@@ -74,13 +83,13 @@ fn delta_e_map(lab: [f64; 3]) -> [[f64; 3]; 3] {
 }
 
 /// How many of the weakest eigen directions of the metamer search are combined.
-pub const METAMER_DIRECTIONS: usize = 6;
+const METAMER_DIRECTIONS: usize = 6;
 /// The largest change of one model parameter (a log-amount or log-amplitude, so a factor of
 /// `e^2`) a metamer candidate may make.
 ///
 /// Directions the data does not constrain at all would
 /// otherwise run away; the cap makes the spread a statement about a plausible range of spectra.
-pub const METAMER_STEP_CAP: f64 = 2.0;
+const METAMER_STEP_CAP: f64 = 2.0;
 
 /// The deterministic candidates of the metamer search: parameter vectors within `Delta chi2 <= 1`
 /// of `params` under the quadratic form `metric` (the Gauss-Newton matrix of the DATA term plus
@@ -186,7 +195,7 @@ pub(super) fn predictions(
     let mut out = Vec::new();
     for zone in 0..model.zone_count() {
         for &size_mm in &sizes {
-            let path_mm = face_up_path_mm(size_mm, config.prediction.model_width_units);
+            let path_mm = face_up_path_mm(size_mm);
             for &illuminant in &config.prediction.illuminants {
                 let lab = zone_lab(model.as_spectral(), zone, params, path_mm, illuminant);
                 let mut jac = vec![[0.0_f64; 3]; np];

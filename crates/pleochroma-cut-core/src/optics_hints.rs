@@ -7,7 +7,8 @@
 //! from the girdle plane, negative for a pavilion facet and non-negative for a crown. A
 //! sign-negative `-0.0` is the culet and `+0.0` the table; see that field's doc comment.
 //! [`tier_margin_deg`], [`windowing_risk`] and [`retarget_angle_deg`] read the magnitude of
-//! the angle and keep the input's sign on any angle they return.
+//! the angle; [`retarget_angle_deg`] returns the shifted magnitude with the input's sign, which
+//! a shift past the horizontal flips (see its doc comment).
 //!
 //! Windowing is a pavilion phenomenon: light entering through the crown that hits
 //! a pavilion facet below the critical angle refracts straight out instead of
@@ -17,12 +18,14 @@
 //!
 //! # Domain
 //!
-//! `n` (a refractive index) is assumed `> 1.0`, which every gem material this crate
-//! produces satisfies. [`critical_angle_deg`] is not meaningful outside that: `asin` of
-//! `1 / n > 1` is `NaN`, and `n == 1.0` gives `90.0`. [`windowing_risk`] maps a `NaN`
-//! margin to [`Risk::Windows`]; left alone, it would compare as [`Risk::Safe`].
+//! `n` (a refractive index) is assumed finite and `> 1.0`, which every gem material this
+//! crate produces satisfies. [`critical_angle_deg`] is not meaningful outside that: `asin` of
+//! `1 / n > 1` is `NaN`, `n == 1.0` gives `90.0`, and a negative `n` gives a negative angle.
+//! [`windowing_risk`] and [`crown_windowing_risk`] report [`Risk::Windows`] for any `n`
+//! outside the domain and for a `NaN` margin; left alone, those would compare as
+//! [`Risk::Safe`].
 
-use crate::design::{Design, hinge::tier_plane_ranges};
+use crate::design::{Design, hinge::tier_plane_ranges, is_horizontal_angle};
 use pleochroma::geometry::{
     meet_solver::{Block, SolvedTier, classify_blocks},
     stone_metrics::{SolidStatus, build_solid_mesh},
@@ -68,20 +71,32 @@ pub enum Risk {
     Windows,
 }
 
+/// The margin over the critical angle, in degrees, from which a facet counts as [`Risk::Safe`].
+pub const SAFE_MARGIN_DEG: f64 = 2.0;
+
+/// Whether `n` is an index this module's math is defined for: finite and above 1.
+const fn is_valid_index(n: f64) -> bool {
+    n.is_finite() && n > 1.0
+}
+
 /// Classifies a tier's windowing risk at index `n`: [`Risk::Windows`] below a zero margin,
-/// [`Risk::Marginal`] up to 2 degrees, and [`Risk::Safe`] above that.
+/// [`Risk::Marginal`] up to [`SAFE_MARGIN_DEG`] degrees, and [`Risk::Safe`] above that.
 ///
-/// `n <= 1.0`, or a `NaN` `n` or `tier_angle_deg`, reports [`Risk::Windows`]. See the
-/// module's "Domain" section.
+/// `n <= 1.0`, a non-finite `n`, or a `NaN` `tier_angle_deg` reports [`Risk::Windows`]. See
+/// the module's "Domain" section.
 #[must_use]
 pub fn windowing_risk(tier_angle_deg: f64, n: f64) -> Risk {
-    let margin = tier_margin_deg(tier_angle_deg, n);
-    if margin.is_nan() {
+    if !is_valid_index(n) {
         return Risk::Windows;
     }
-    if margin < 0.0 {
+    risk_of_margin(tier_margin_deg(tier_angle_deg, n))
+}
+
+/// The risk band of a margin over the critical angle; a `NaN` margin windows.
+const fn risk_of_margin(margin: f64) -> Risk {
+    if margin.is_nan() || margin < 0.0 {
         Risk::Windows
-    } else if margin < 2.0 {
+    } else if margin < SAFE_MARGIN_DEG {
         Risk::Marginal
     } else {
         Risk::Safe
@@ -95,9 +110,14 @@ pub fn windowing_risk(tier_angle_deg: f64, n: f64) -> Risk {
 /// `theta' = critical_angle_deg(n_to) + (theta - critical_angle_deg(n_from))`,
 /// which preserves the tier's own margin over the critical angle exactly (see
 /// this module's own tests). Reads and returns a signed `angle_deg` (see the
-/// module doc comment's "Angle convention" section): the input's own sign is
-/// preserved on the output, so this is safe to call with a pavilion tier's
-/// (negative) `angle_deg` directly.
+/// module doc comment's "Angle convention" section): it is safe to call with a pavilion
+/// tier's (negative) `angle_deg` directly. The output is the input's sign times the shifted
+/// magnitude, so it keeps the input's side only while the shifted magnitude stays positive:
+/// a shift past the horizontal (a pavilion tier at -10 degrees going from quartz to diamond
+/// shifts to -5.9, a magnitude below zero) comes back on the other side of the girdle, and
+/// one past vertical comes back steeper than 90 degrees. [`guard_retargeted_angle_deg`]
+/// holds the result on the original side and inside the slope limits, and every caller that
+/// applies the shift applies it.
 ///
 /// This is the pure math half. The slope limits are [`guard_retargeted_angle_deg`]. The
 /// policy around it (flagging a tier that falls below the new critical angle, and the crown
@@ -134,16 +154,6 @@ pub const MIN_RETARGET_ANGLE_DEG: f64 = 1.0;
 /// facet (see `pleochroma::geometry::meet_solver::classify_blocks`).
 pub const MAX_RETARGET_ANGLE_DEG: f64 = 89.5;
 
-/// Angles with a magnitude below this count as horizontal: the table (`+0.0`), the
-/// culet (`-0.0`) and any other flat plane. A retarget never changes them.
-pub const HORIZONTAL_ANGLE_EPS_DEG: f64 = 1e-9;
-
-/// `true` for a flat facet: the table, the culet or any other horizontal plane.
-#[must_use]
-pub const fn is_horizontal_angle_deg(angle_deg: f64) -> bool {
-    angle_deg > -HORIZONTAL_ANGLE_EPS_DEG && angle_deg < HORIZONTAL_ANGLE_EPS_DEG
-}
-
 /// What [`guard_retargeted_angle_deg`] did to a shifted angle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AngleGuard {
@@ -167,7 +177,7 @@ pub enum AngleGuard {
 /// Without the floor a crown facet near the horizontal could be shifted past it and
 /// turn into a pavilion-side plane. A non-finite `shifted_deg` leaves the facet where it is.
 ///
-/// Callers must not pass a horizontal `old_deg` ([`is_horizontal_angle_deg`]): those
+/// Callers must not pass a horizontal `old_deg` ([`is_horizontal_angle`]): those
 /// facets are never shifted at all.
 #[must_use]
 pub const fn guard_retargeted_angle_deg(old_deg: f64, shifted_deg: f64) -> (f64, AngleGuard) {
@@ -224,9 +234,9 @@ pub const fn guard_retargeted_angle_deg(old_deg: f64, shifted_deg: f64) -> (f64,
 /// any `n > 1`.
 ///
 /// That ray then reaches the pavilion facet, whose own normal sits
-/// `p = pavilion_angle_deg` degrees off vertical, tilted toward the SAME side
-/// the crown bent the ray toward (the two facets face each other across one
-/// radial cross-section). Resolving both directions as unit vectors in that
+/// `p = pavilion_angle_deg` degrees off vertical. The crown bent the ray toward the axis,
+/// and the pavilion facet on the same azimuth has its normal tilted away from the axis, so
+/// the two tilts add rather than cancel. Resolving both directions as unit vectors in that
 /// plane and taking their dot product gives the angle of incidence at the
 /// pavilion directly: `theta_pavilion = p + (c - r)`. Compare that against
 /// [`critical_angle_deg`] exactly as [`tier_margin_deg`] compares the plain
@@ -254,21 +264,18 @@ pub fn crown_window_margin_deg(pavilion_angle_deg: f64, crown_angle_deg: f64, n:
 /// [`windowing_risk`] -- an ESTIMATE (see that function's own doc comment), not
 /// a full ray trace.
 ///
-/// Same `n <= 1.0`/`NaN` guard as [`windowing_risk`]: a `NaN` margin
+/// Same guard as [`windowing_risk`]: `n <= 1.0`, a non-finite `n` or a `NaN` margin
 /// reports [`Risk::Windows`], never [`Risk::Safe`].
 #[must_use]
 pub fn crown_windowing_risk(pavilion_angle_deg: f64, crown_angle_deg: f64, n: f64) -> Risk {
-    let margin = crown_window_margin_deg(pavilion_angle_deg, crown_angle_deg, n);
-    if margin.is_nan() {
+    if !is_valid_index(n) {
         return Risk::Windows;
     }
-    if margin < 0.0 {
-        Risk::Windows
-    } else if margin < 2.0 {
-        Risk::Marginal
-    } else {
-        Risk::Safe
-    }
+    risk_of_margin(crown_window_margin_deg(
+        pavilion_angle_deg,
+        crown_angle_deg,
+        n,
+    ))
 }
 
 /// The refractive index the pavilion alone asks for, read from its shallowest tier.
@@ -317,7 +324,7 @@ pub fn geometric_ri_hint(design: &Design, solved: &[SolvedTier]) -> Option<Geome
         .zip(&blocks)
         .enumerate()
         .filter(|(_, (tier, block))| {
-            **block == Block::Pavilion && !is_horizontal_angle_deg(tier.angle_deg)
+            **block == Block::Pavilion && !is_horizontal_angle(tier.angle_deg)
         })
         .filter(|(index, _)| {
             ranges
@@ -379,12 +386,48 @@ mod tests {
         let n = 1.0 / 20.0f64.to_radians().sin();
         assert!((critical_angle_deg(n) - 20.0).abs() < 1e-9);
 
+        // `critical_angle_deg(n)` is 20 only to the last bit of the platform's `asin`, so the
+        // boundary cases sit a billionth of a degree inside their band.
         assert_eq!(windowing_risk(-19.0, n), Risk::Windows);
         assert_eq!(windowing_risk(-(20.0 - 1e-9), n), Risk::Windows);
-        assert_eq!(windowing_risk(-20.0, n), Risk::Marginal);
+        assert_eq!(windowing_risk(-(20.0 + 1e-9), n), Risk::Marginal);
         assert_eq!(windowing_risk(-21.999, n), Risk::Marginal);
-        assert_eq!(windowing_risk(-22.0, n), Risk::Safe);
+        assert_eq!(windowing_risk(-(22.0 + 1e-9), n), Risk::Safe);
         assert_eq!(windowing_risk(-22.001, n), Risk::Safe);
+    }
+
+    /// An index outside the domain windows, whatever the angle: a negative index would
+    /// otherwise give a negative critical angle and a positive margin.
+    #[test]
+    fn an_index_outside_the_domain_windows_at_every_angle() {
+        for n in [-2.0, -1.0, 0.0, 1.0, 0.5, f64::NAN, f64::INFINITY] {
+            for angle in [-80.0, -45.0, -10.0, 0.0, 30.0] {
+                assert_eq!(
+                    windowing_risk(angle, n),
+                    Risk::Windows,
+                    "n={n} angle={angle}"
+                );
+                assert_eq!(
+                    crown_windowing_risk(angle, 34.0, n),
+                    Risk::Windows,
+                    "n={n} angle={angle}"
+                );
+            }
+        }
+    }
+
+    /// A shift past the horizontal comes back on the other side of the girdle, as the doc says;
+    /// the guard holds it on the pavilion side.
+    #[test]
+    fn a_retarget_past_the_horizontal_flips_the_sign_and_the_guard_holds_it() {
+        let shifted = retarget_angle_deg(-10.0, 1.544, 2.417);
+        assert!((shifted - 5.93).abs() < 0.01, "{shifted}");
+        assert_eq!(
+            guard_retargeted_angle_deg(-10.0, shifted),
+            (-MIN_RETARGET_ANGLE_DEG, AngleGuard::HeldAtMinimum)
+        );
+        // A culet marked `-0.0` shifts to a positive angle all the same.
+        assert!(retarget_angle_deg(-0.0, 1.544, 2.417) > 0.0);
     }
 
     /// Sign-agnostic (see the module doc comment) -- a caller decides whether to
@@ -524,16 +567,7 @@ mod tests {
         );
     }
 
-    // --- guard_retargeted_angle_deg / is_horizontal_angle_deg ---
-
-    #[test]
-    fn horizontal_angles_are_the_table_the_culet_and_nothing_else() {
-        assert!(is_horizontal_angle_deg(0.0));
-        assert!(is_horizontal_angle_deg(-0.0));
-        assert!(is_horizontal_angle_deg(1e-12));
-        assert!(!is_horizontal_angle_deg(0.001));
-        assert!(!is_horizontal_angle_deg(-34.5));
-    }
+    // --- guard_retargeted_angle_deg ---
 
     #[test]
     fn a_shift_inside_the_limits_is_left_alone() {
@@ -646,7 +680,7 @@ a 0 0.35 n Table
             .iter()
             .find(|spec| {
                 spec.tiers().iter().any(|tier| {
-                    is_horizontal_angle_deg(tier.angle_deg) && tier.angle_deg.is_sign_negative()
+                    is_horizontal_angle(tier.angle_deg) && tier.angle_deg.is_sign_negative()
                 })
             })
             .expect("a built-in template has a culet");

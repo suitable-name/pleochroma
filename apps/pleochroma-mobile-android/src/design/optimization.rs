@@ -280,6 +280,7 @@ fn controls(
         tone: number(model.get_tone())?,
         vary_anchored: model.get_vary_anchored(),
         keep_girdle: model.get_keep_girdle(),
+        keep_look: model.get_keep_look(),
         budget_text: &budget,
         starts: usize::try_from(model.get_starts()).unwrap_or(1),
         seed_text: &seed,
@@ -336,6 +337,9 @@ fn start(window: &AppWindow) {
         model.set_comparison("".into());
         model.set_status("Preparing the original geometry on the operation worker…".into());
         model.set_results(ModelRc::new(VecModel::from(
+            Vec::<slint::SharedString>::new(),
+        )));
+        model.set_result_notes(ModelRc::new(VecModel::from(
             Vec::<slint::SharedString>::new(),
         )));
         let weak = window.as_weak();
@@ -410,11 +414,25 @@ fn finish(
         match result {
             Ok(result) => {
                 model.set_status(if partial { "Stopped; validated partial candidates are available.".into() } else { optimize_view::optimize_run_status(&result.result, None).into() });
-                model.set_results(ModelRc::new(VecModel::from(optimize_view::candidate_lines(&result.result).into_iter().map(|row| format!("{} · score {} · window {} · brilliance {} · extinction {} · yield {} · {}", row.rank, row.score, row.windowing, row.brilliance, row.extinction, row.yield_loss, row.tone).into()).collect::<Vec<slint::SharedString>>())));
+                let mut lines = optimize_view::candidate_lines(&result.result);
+                optimize_view::attach_look_badges(&mut lines, &result.result, &app.session.design);
+                model.set_results(ModelRc::new(VecModel::from(lines.iter().map(|row| format!("{} · score {} · window {} · brilliance {} · extinction {} · yield {} · {}", row.rank, row.score, row.windowing, row.brilliance, row.extinction, row.yield_loss, row.tone).into()).collect::<Vec<slint::SharedString>>())));
+                model.set_result_notes(ModelRc::new(VecModel::from(lines.iter().map(|row| look_note(row.look.as_ref()).into()).collect::<Vec<slint::SharedString>>())));
                 runtime.result = Some(result);
             }, Err(error) => model.set_status(error.into()),
         }
     });
+}
+/// The note under a candidate row: whether the design's look survived, and the first change if not.
+fn look_note(look: Option<&optimize_view::LookBadge>) -> String {
+    match look {
+        None => String::new(),
+        Some(badge) if badge.kept => badge.label.clone(),
+        Some(badge) => badge.tooltip.lines().next().map_or_else(
+            || badge.label.clone(),
+            |first| format!("{}: {first}", badge.label),
+        ),
+    }
 }
 pub fn push(window: &AppWindow, app: &pleochroma_mobile_core::app_state::AppState) {
     if matches!(

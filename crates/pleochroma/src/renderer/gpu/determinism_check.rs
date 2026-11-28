@@ -97,8 +97,10 @@ fn run_once(ctx: &crate::renderer::gpu::GpuContext, num_pixels: u32, num_samples
 ///
 /// # Panics
 ///
-/// Panics on `wgpu` API misuse (see [`crate::renderer::gpu::layout_check::run`]'s doc
-/// comment for the same rationale).
+/// Panics if the context recorded a GPU failure, or if the first run's output is all zeros
+/// although the kernel sums at least one positive term per pixel: a rejected dispatch leaves the
+/// zero-initialised output untouched, and two zero runs would agree. Also panics on `wgpu` API
+/// misuse (see [`crate::renderer::gpu::layout_check::run`]'s doc comment for the same rationale).
 #[must_use]
 pub fn run(
     ctx: &crate::renderer::gpu::GpuContext,
@@ -107,6 +109,11 @@ pub fn run(
 ) -> DeterminismCheckResult {
     let run1 = run_once(ctx, num_pixels, num_samples);
     let run2 = run_once(ctx, num_pixels, num_samples);
+    ctx.assert_no_failure("determinism_check::run");
+    assert!(
+        num_pixels == 0 || num_samples == 0 || run1.iter().any(|&v| v != 0.0),
+        "determinism_check::run: the kernel wrote nothing, so the two runs agree on zeros"
+    );
 
     let mismatches = run1
         .iter()

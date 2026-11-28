@@ -31,7 +31,7 @@ const DIAGRAM_QUIET: Duration = Duration::from_millis(1500);
 /// Status words of the compare pane while it still works on a frame.
 const BUSY_WORDS: [&str; 5] = ["tracing", "solving", "rendering", "waiting", "building"];
 
-/// `cad.png`: the Edit view in Solid shading with a crown tier selected.
+/// `cad.png`: the Design place's Tiers tab in Solid shading with a crown tier selected.
 ///
 /// # Errors
 ///
@@ -257,11 +257,11 @@ pub fn retarget_gear_2(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     Ok(card_rect(&sc.view(), "GearRemapDialog")?.crop(&shot))
 }
 
-/// The viewport and the tier table of the Edit view as two pictures.
+/// The viewport and the tier table of the Design place as two pictures.
 fn merge_part(sc: &Sc<'_, '_>) -> Result<(Shot, Shot), String> {
     let shot = sc.snap_main()?;
     let view = sc.view();
-    let top = rect_of(&view, "SolidViewportView").or_else(|_| rect_of(&view, "GemViewportView"))?;
+    let top = rect_of(&view, "SolidViewportView")?;
     let table = rect_of(&view, "EditorTierTable")?;
     Ok((top.crop(&shot), table.crop(&shot)))
 }
@@ -315,7 +315,7 @@ pub fn retarget_merge(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     Ok(compose(&before, &after))
 }
 
-/// Opens the Optimize tab of the Edit view.
+/// Opens the Optimize tab of the Design place's inspector.
 fn open_optimize_tab(sc: &Sc<'_, '_>, design: &str) -> Result<(), String> {
     sc.open_in_editor(design)?;
     sc.set_inspector_tab(2);

@@ -501,8 +501,8 @@ export component PreformTab inherits VerticalLayout {
         label: "Girdle offset";
         field_label: "Girdle Y-Offset (mm)";
         slider_label: "Girdle Y-Offset";
-        tooltip: "How far the rough's girdle plane sits from centre, in millimetres --\npositive moves it toward the crown. Needs a Girdle Diameter and\na solve to convert; otherwise Apply reports an error instead of\nguessing. You can type arithmetic, for example 0.5+0.25.";
-        slider_hint: "Drag to set the Y-Offset in millimetres, 0.05 at a time\n(Shift: 0.01). The range is half the Depth, and needs a\nGirdle Diameter. The field stays editable and the\nslider follows it. Apply Preform makes it final.";
+        tooltip: "How far the rough's girdle plane sits from center, in millimeters --\npositive moves it toward the crown. Needs a Girdle Diameter and\na solve to convert; otherwise Apply reports an error instead of\nguessing. You can type arithmetic, for example 0.5+0.25.";
+        slider_hint: "Drag to set the Y-Offset in millimeters, 0.05 at a time\n(Shift: 0.01). The range is half the Depth, and needs a\nGirdle Diameter. The field stays editable and the\nslider follows it. Apply Preform makes it final.";
         spec: root.y_offset_spec;
         enabled: root.unlocked;
         mm: "mm";
@@ -656,7 +656,7 @@ export component PreformTab inherits VerticalLayout {
     // disagree with `effective_ri_text`. Advanced only.
     if root.advanced: Rectangle {
         height: ri_line.preferred-height;
-        Tooltip { text: @markdown("What the Eff. RI chip in Design Settings is actually reading -- a\ntyped override, a custom catalogue material, a built-in preset,\nor this design's legacy imported value. See the glossary."); }
+        Tooltip { text: @markdown("What the Eff. RI chip in Design Settings is actually reading -- a\ntyped override, a custom catalog material, a built-in preset,\nor this design's legacy imported value. See the glossary."); }
         ri_line := Text {
             width: 100%;
             text: "Eff. RI " + (EditorModel.effective_ri_text == "" ? "-" : EditorModel.effective_ri_text) + ": " + EditorModel.ri_source_text;
@@ -675,7 +675,7 @@ export component PreformTab inherits VerticalLayout {
         UnitField {
             w: 110px;
             label: "Girdle Diameter (mm)";
-            tooltip: "Real girdle diameter in millimetres, used for the carat estimate and\nfor the color depth of the picture. It is the same value as Stone Width\nin the Stone tab. You can type arithmetic, for example 6.5+0.25.\nEnter or leaving the field applies it.";
+            tooltip: "Real girdle diameter in millimeters, used for the carat estimate and\nfor the color depth of the picture. It is the same value as Stone Width\nin the Stone tab. You can type arithmetic, for example 6.5+0.25.\nEnter or leaving the field applies it.";
             placeholder: "unset";
             suffix: "mm";
             enabled: root.unlocked;

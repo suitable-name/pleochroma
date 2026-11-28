@@ -15,6 +15,10 @@ const LAST_BAND: u32 = (TRAY_SHADOW_BANDS - 1) as u32;
 const LAST_BAND_F: f32 = (TRAY_SHADOW_BANDS - 1) as f32;
 
 /// Linear interpolation in the operation order shared with WGSL.
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "the operation order is shared with WGSL bit for bit: a plain multiply and add, not a fused one"
+)]
 const fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }

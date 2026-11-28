@@ -8,7 +8,7 @@
 //! - `solving`: solving and reading the result, the verdict and its Fix buttons, Deep Solve,
 //!   Optimize, Retarget, the angle sweep, the History panel, variants, Snapshot and Compare,
 //!   and Edit as Text.
-//! - `viewing`: the Solid and Diagram views, the drag handles and Slice, Live Render and
+//! - `viewing`: the Solid and Diagram views, the drag handles and Slice, the traced picture and
 //!   materials, cutting mode and the exports, Save and Open, the library and the Rough
 //!   Planner, and the program's own preferences, palette, keyboard and help.
 //!

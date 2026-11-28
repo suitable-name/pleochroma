@@ -17,7 +17,8 @@ fn octahedron() -> Design {
     octahedron_in(4.0)
 }
 
-/// The octahedron cut from a cubic rough of side `rough`. Every size describes the
+/// The octahedron cut from a block rough of half-width `rough`, length over width `rough` and
+/// depth `rough` (`PreformSpec::block(rough, rough, rough)`). Every size describes the
 /// same stone (six four-plane apexes); a large rough only changes the units the
 /// display mesh welds and the arrangement walk normalises in.
 fn octahedron_in(rough: f64) -> Design {
@@ -156,7 +157,7 @@ fn a_split_apex_is_rejected_whatever_the_rough_size() {
         let design = octahedron_in(rough);
         let baseline = MeetPreservationBaseline::capture(&design)
             .unwrap_or_else(|error| panic!("rough {rough}: {error}"));
-        let mut damaged = design.clone();
+        let mut damaged = design;
         damaged.tiers[0].angle_deg += 1.0;
         assert!(
             damaged.is_closed(),
@@ -530,7 +531,13 @@ fn exported_schedule_is_checked_after_parsing_the_written_text() {
     check_schedule_precision(&schedule, &reopened).expect("identity schedule export");
     let mut damaged = reopened;
     damaged.tiers[0].angle_deg += 1.0;
-    assert!(check_schedule_precision(&schedule, &damaged).is_err());
+    let error =
+        check_schedule_precision(&schedule, &damaged).expect_err("a turned facet detaches a meet");
+    // The refusal names the surfaces it concerns, as every other gate entry does.
+    assert!(
+        matches!(&error, PreservationViolation::AtSurfaces { surfaces, .. } if !surfaces.is_empty()),
+        "{error}"
+    );
 }
 
 #[test]
@@ -544,7 +551,7 @@ fn rich_and_legacy_results_reproduce_one_state_and_reject_stale_inputs() {
     let changes = angle_changes(&design, &candidate);
     let masts = mast_changes(&design, &candidate);
     let provenance = crate::optimize::OptimizationProvenance {
-        source: crate::optimize::authoring_identity(&design).unwrap(),
+        source: crate::optimize::authoring_identity(&design).unwrap().into(),
         candidate: crate::optimize::authoring_identity(&candidate).unwrap(),
         scoring: "geometry-only test fixture".into(),
         policy: PreservationPolicy::OPTIMIZE,
@@ -571,6 +578,7 @@ fn rich_and_legacy_results_reproduce_one_state_and_reject_stale_inputs() {
         score: 0.0,
         yield_loss_pct: 0.0,
         tone: None,
+        look: None,
     };
     let legacy = crate::OptimizeOutcome {
         provenance: rich.provenance.clone(),

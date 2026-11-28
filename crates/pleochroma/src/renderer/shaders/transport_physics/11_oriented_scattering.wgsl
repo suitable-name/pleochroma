@@ -176,11 +176,7 @@ struct OriBasis {
 
 // inclusions::perpendicular_basis.
 fn ori_perp_basis(n: vec3<f32>) -> OriBasis {
-    var a = vec3<f32>(1.0, 0.0, 0.0);
-    if (abs(n.x) > 0.9) {
-        a = vec3<f32>(0.0, 1.0, 0.0);
-    }
-    let t = normalize_or_zero(a - n * dot(n, a));
+    let t = arbitrary_perpendicular(n);
     return OriBasis(t, cross(n, t));
 }
 
@@ -272,6 +268,9 @@ fn ori_needle_pdf(w_i: vec3<f32>, t: vec3<f32>, beta: f32, rho: f32, w_o: vec3<f
 fn ori_ggx_d(cos_m: f32, alpha: f32) -> f32 {
     let a2 = alpha * alpha;
     let d = fma(cos_m * cos_m, a2 - 1.0, 1.0);
+    if (d <= 0.0) {
+        return 0.0;
+    }
     return a2 / (PI * d * d);
 }
 
@@ -328,16 +327,19 @@ fn ori_random_total(w_i: vec3<f32>) -> f32 {
 
 // random_needle_phase: the discrete mixture of the needle cones weighted by sin(theta).
 fn ori_random_needle_phase(w_i: vec3<f32>, beta: f32, rho: f32, w_o: vec3<f32>) -> f32 {
-    let total = ori_random_total(w_i);
-    if (total <= 0.0) {
-        return 0.0;
-    }
+    // One pass over the axes accumulates the weights (`ori_random_total`'s sum, in the same
+    // order) and the weighted pdfs.
+    var total: f32 = 0.0;
     var sum: f32 = 0.0;
     for (var j: u32 = 0u; j < ORI_RANDOM_AXES; j = j + 1u) {
         let axis = ori_random_axis(j);
         let along = dot(w_i, axis);
         let weight = sqrt(max(1.0 - along * along, 0.0));
+        total = total + weight;
         sum = sum + weight * ori_needle_pdf(w_i, axis, beta, rho, w_o);
+    }
+    if (total <= 0.0) {
+        return 0.0;
     }
     return sum / total;
 }
@@ -485,7 +487,7 @@ fn maybe_scatter_oriented(
     path_pdf: ptr<function, array<f32, 8>>,
 ) -> OrientedScatterResult {
     // Per absorption-length unit, like `alphas`.
-    var sigma_s: array<f32, 8>;
+    var sigma_s = array<f32, 8>();
     for (var k: u32 = 0u; k < 8u; k = k + 1u) {
         sigma_s[k] = ori_sigma_s(m, ray_dir, lambdas[k]) / m.path_scale;
     }
@@ -496,10 +498,7 @@ fn maybe_scatter_oriented(
     let t_free = -(log(one_minus_u)) / sigma_t_hero;
     let hit_t_scaled = hit_t * m.path_scale;
 
-    var result: OrientedScatterResult;
-    result.scattered = 0u;
-    result.t_free = 0.0;
-    result.new_dir = vec3<f32>(0.0, 0.0, 0.0);
+    var result = OrientedScatterResult();
 
     if (t_free < hit_t_scaled) {
         let pdf_hero = sigma_t_hero * one_minus_u;

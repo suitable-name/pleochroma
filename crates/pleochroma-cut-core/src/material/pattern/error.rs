@@ -1,6 +1,6 @@
 //! Why a pattern cannot be turned into zones, in sentences a cutter can read.
 
-use super::PatternZone;
+use super::{MAX_PATTERN_ZONES, PatternZone};
 use pleochroma::optics::zoning::ZoningError;
 use std::fmt;
 
@@ -133,7 +133,10 @@ impl fmt::Display for PatternError {
                 f,
                 "Pattern format {version} is not supported by this version."
             ),
-            Self::TooManyZones => f.write_str("A pattern holds at most 4 zones besides the base."),
+            Self::TooManyZones => write!(
+                f,
+                "A pattern holds at most {MAX_PATTERN_ZONES} zones besides the base."
+            ),
             Self::NeedsColor { .. } => f.write_str("Pick a color for every zone first."),
             Self::BadZone { problem, .. } => fmt::Display::fmt(problem, f),
         }

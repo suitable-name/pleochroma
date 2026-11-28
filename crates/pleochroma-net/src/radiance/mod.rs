@@ -21,6 +21,13 @@
 //! A receiver decodes a `FRAME`/`PREVIEW` through [`payload::PayloadDecoder`] (as
 //! `crate::client::Accumulator` does), which dispatches on the header's `encoding` and
 //! enforces the bounded-decode rules documented there.
+//!
+//! The raw form is the target's byte order cast in place, and the shuffled form is read
+//! as little-endian, so the two agree only on a little-endian target; a big-endian build
+//! is refused at compile time.
+
+#[cfg(target_endian = "big")]
+compile_error!("radiance payloads are little-endian; a big-endian target is not supported");
 
 pub mod payload;
 #[cfg(test)]
@@ -29,13 +36,29 @@ pub mod shuffle;
 #[cfg(test)]
 pub(crate) mod test_support;
 
-pub use payload::{EncodedPayload, PayloadDecoder, PayloadEncoder, decode_payload};
+pub use payload::{EncodedPayload, PayloadDecoder, PayloadEncoder};
 
-use crate::messages::PayloadEncoding;
+use crate::{framing::MAX_FRAME_LEN, messages::PayloadEncoding};
 use glam::Vec3;
 
 /// Byte size of one radiance sample on the wire (one pixel's running XYZ sum).
 pub const BYTES_PER_PIXEL: usize = size_of::<Vec3>();
+
+/// The byte length of a `width * height` radiance buffer: `width * height *`
+/// [`BYTES_PER_PIXEL`], computed with checked arithmetic.
+///
+/// `None` when the product overflows or exceeds `framing::MAX_FRAME_LEN`, the cap every
+/// payload is held to. Every size a peer's header names goes through this function, so no
+/// product of two header values can wrap.
+#[must_use]
+pub fn checked_frame_len(width: u32, height: u32) -> Option<usize> {
+    let pixels = u64::from(width) * u64::from(height);
+    let bytes = pixels.checked_mul(BYTES_PER_PIXEL as u64)?;
+    if bytes > u64::from(MAX_FRAME_LEN) {
+        return None;
+    }
+    usize::try_from(bytes).ok()
+}
 
 /// Reinterprets a radiance buffer as raw little-endian POD bytes -- no allocation, no copy.
 ///
@@ -57,8 +80,9 @@ pub fn encode(buffer: &[Vec3]) -> Vec<u8> {
     as_bytes(buffer).to_vec()
 }
 
-/// Why a decoded radiance payload was rejected.
+/// Why a radiance payload, or a frame that carries one, was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RadianceError {
     /// `bytes.len()` didn't equal `width * height` times [`BYTES_PER_PIXEL`]. Covers
     /// short, long, AND empty payloads uniformly (empty against nonzero dimensions is
@@ -70,11 +94,13 @@ pub enum RadianceError {
         got_bytes: usize,
     },
     /// `bytes` was the right length but not aligned for a `&[Vec3]` reinterpretation.
-    /// Rejected rather than worked around: reinterpreting misaligned bytes as `Vec3`
-    /// would be UB.
+    /// [`decode`] and [`decode_borrowed`] reject it rather than reinterpret misaligned bytes
+    /// as `Vec3`, which would be UB; [`PayloadDecoder`] reads such a payload value by value
+    /// instead and never reports this.
     Misaligned,
-    /// `width * height * 12` exceeds `framing::MAX_FRAME_LEN`, the cap every raw
-    /// payload is already held to -- rejected before allocating anything.
+    /// `width * height * 12` overflows or exceeds `framing::MAX_FRAME_LEN`, the cap every raw
+    /// payload is already held to -- rejected before allocating anything
+    /// ([`checked_frame_len`]).
     TooLarge { width: u32, height: u32 },
     /// The header's `raw_len` disagrees with `width * height * 12` (a lying or
     /// mismatched header) -- rejected before any decompression starts.
@@ -109,6 +135,36 @@ pub enum RadianceError {
     SampleCountOverrun { cumulative: u32, range_len: u32 },
     /// A `FRAME` that claims `samples == 0` yet carries a payload.
     ZeroSampleFrame,
+    /// A `FRAME` whose own `width` x `height` differs from the accumulator's -- refused before
+    /// anything is summed.
+    FrameSizeMismatch {
+        width: u32,
+        height: u32,
+        expected_width: u32,
+        expected_height: u32,
+    },
+    /// A `PREVIEW` with more pixels than the accumulator's own frame. A preview is a reduced
+    /// picture of the frame, never a larger one.
+    PreviewLargerThanFrame {
+        width: u32,
+        height: u32,
+        frame_width: u32,
+        frame_height: u32,
+    },
+    /// A `FRAME` that arrived after the `DONE` or the `ERROR` of its own request.
+    FrameAfterEnd,
+    /// A display picture (`DISPLAY_FRAME`, `FINAL_IMAGE`) of `width * height * 4` bytes over
+    /// `framing::MAX_FRAME_LEN`, or whose product overflows.
+    PictureTooLarge { width: u32, height: u32 },
+    /// A raw RGBA8 display picture whose payload is not `width * height * 4` bytes.
+    PictureLengthMismatch {
+        width: u32,
+        height: u32,
+        expected_bytes: usize,
+        got_bytes: usize,
+    },
+    /// A `FRAME` of a contiguous request that does not start where the previous ones ended.
+    FrameNotContiguous { first_sample: u32, expected: u32 },
 }
 
 impl std::fmt::Display for RadianceError {
@@ -169,6 +225,48 @@ impl std::fmt::Display for RadianceError {
                 "FRAME would bring the cumulative sample count to {cumulative}, over the requested range's width {range_len}"
             ),
             Self::ZeroSampleFrame => write!(f, "FRAME claims zero samples but carries a payload"),
+            Self::FrameSizeMismatch {
+                width,
+                height,
+                expected_width,
+                expected_height,
+            } => write!(
+                f,
+                "FRAME is {width}x{height}, this request renders {expected_width}x{expected_height}"
+            ),
+            Self::PreviewLargerThanFrame {
+                width,
+                height,
+                frame_width,
+                frame_height,
+            } => write!(
+                f,
+                "PREVIEW of {width}x{height} is larger than the {frame_width}x{frame_height} frame"
+            ),
+            Self::FrameAfterEnd => {
+                write!(f, "FRAME arrived after the DONE or ERROR of its request")
+            }
+            Self::PictureTooLarge { width, height } => write!(
+                f,
+                "a {width}x{height} picture would exceed the {} byte frame cap",
+                crate::framing::MAX_FRAME_LEN
+            ),
+            Self::PictureLengthMismatch {
+                width,
+                height,
+                expected_bytes,
+                got_bytes,
+            } => write!(
+                f,
+                "RGBA8 picture of {width}x{height} must be {expected_bytes} bytes, got {got_bytes}"
+            ),
+            Self::FrameNotContiguous {
+                first_sample,
+                expected,
+            } => write!(
+                f,
+                "FRAME starts at sample {first_sample}, the next contiguous sample is {expected}"
+            ),
         }
     }
 }
@@ -181,9 +279,11 @@ impl std::error::Error for RadianceError {}
 ///
 /// # Errors
 ///
-/// Returns [`RadianceError::LengthMismatch`] if `bytes.len()` isn't exactly
-/// `width * height` times [`BYTES_PER_PIXEL`], or [`RadianceError::Misaligned`] if
-/// `bytes` is the right length but not aligned for reinterpretation as `&[Vec3]`.
+/// Returns [`RadianceError::TooLarge`] if `width * height` pixels overflow or exceed the
+/// frame cap ([`checked_frame_len`]), [`RadianceError::LengthMismatch`] if `bytes.len()`
+/// isn't exactly `width * height` times [`BYTES_PER_PIXEL`], or
+/// [`RadianceError::Misaligned`] if `bytes` is the right length but not aligned for
+/// reinterpretation as `&[Vec3]`.
 pub fn decode(bytes: &[u8], width: u32, height: u32) -> Result<Vec<Vec3>, RadianceError> {
     decode_borrowed(bytes, width, height).map(<[Vec3]>::to_vec)
 }
@@ -199,11 +299,12 @@ pub fn decode(bytes: &[u8], width: u32, height: u32) -> Result<Vec<Vec3>, Radian
 ///
 /// # Errors
 ///
-/// Identical conditions to [`decode`]: [`RadianceError::LengthMismatch`] or
-/// [`RadianceError::Misaligned`].
+/// Identical conditions to [`decode`]: [`RadianceError::TooLarge`],
+/// [`RadianceError::LengthMismatch`] or [`RadianceError::Misaligned`].
 pub fn decode_borrowed(bytes: &[u8], width: u32, height: u32) -> Result<&[Vec3], RadianceError> {
-    let expected_pixels = width as usize * height as usize;
-    let expected_bytes = expected_pixels * BYTES_PER_PIXEL;
+    let expected_bytes =
+        checked_frame_len(width, height).ok_or(RadianceError::TooLarge { width, height })?;
+    let expected_pixels = expected_bytes / BYTES_PER_PIXEL;
     if bytes.len() != expected_bytes {
         return Err(RadianceError::LengthMismatch {
             width,
@@ -228,6 +329,29 @@ mod tests {
     #[test]
     fn bytes_per_pixel_matches_three_f32s() {
         assert_eq!(BYTES_PER_PIXEL, 12);
+    }
+
+    /// Dimensions whose byte product wraps `u64` (3 * 2^64 for 2^31 x 2^31) are refused, not
+    /// read as an empty buffer; a product that fits is returned and one past the cap is refused.
+    #[test]
+    fn checked_frame_len_refuses_overflow_and_oversize() {
+        assert_eq!(checked_frame_len(1 << 31, 1 << 31), None);
+        assert_eq!(checked_frame_len(u32::MAX, u32::MAX), None);
+        assert_eq!(checked_frame_len(0, 7), Some(0));
+        assert_eq!(checked_frame_len(3, 2), Some(72));
+        assert_eq!(checked_frame_len(16, 2_796_202), Some(16 * 2_796_202 * 12));
+        assert_eq!(checked_frame_len(16, 2_796_203), None);
+    }
+
+    #[test]
+    fn decode_borrowed_refuses_dimensions_whose_byte_product_wraps() {
+        assert_eq!(
+            decode_borrowed(&[], 1 << 31, 1 << 31),
+            Err(RadianceError::TooLarge {
+                width: 1 << 31,
+                height: 1 << 31
+            })
+        );
     }
 
     #[test]

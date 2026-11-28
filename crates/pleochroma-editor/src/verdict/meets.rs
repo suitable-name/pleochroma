@@ -61,7 +61,7 @@ pub struct MeetFacts {
 pub struct GirdleLevelFact {
     /// The range the girdle band's thickness lies in at its line corners (where girdle faces
     /// meet, and the ends of level edges), thinnest and thickest, in design units
-    /// ([`GirdleLevel::thickness_range`]).
+    /// ([`GirdleLevel::thickness`]).
     pub thickness: (f64, f64),
     /// The stone's width, in design units: what the thickness is a percentage of when there are
     /// no millimetres.
@@ -132,7 +132,7 @@ pub(super) fn meet_facts(design: &Design, meets: &CutMeets, solved: &[SolvedTier
 /// girdle.
 pub(super) fn girdle_fact(design: &Design, level: &GirdleLevel) -> Option<GirdleLevelFact> {
     (!level.is_level()).then(|| GirdleLevelFact {
-        thickness: level.thickness_range(),
+        thickness: level.thickness,
         width: level.width,
         cut_in: level
             .cut_in
@@ -245,14 +245,33 @@ pub(super) fn girdle_level_reason(inputs: &VerdictInputs) -> Option<Reason> {
     // below zero on a girdle that tilts; a band is never thinner than nothing.
     let thinnest = fact.thickness.0.max(0.0);
     let thickest = fact.thickness.1.max(0.0);
+    // Two ends that print the same are one figure: the line is uneven, the band is not.
+    let span = |low: String, high: String| {
+        if low == high {
+            low
+        } else {
+            format!("{low} to {high}")
+        }
+    };
     let range = match inputs.mm_per_unit {
-        Some(scale) => format!("{:.2} to {:.2} mm", thinnest * scale, thickest * scale),
-        None if fact.width > 0.0 => format!(
-            "{:.1} to {:.1} % of the stone's width",
-            100.0 * thinnest / fact.width,
-            100.0 * thickest / fact.width
+        Some(scale) => format!(
+            "{} mm",
+            span(
+                format!("{:.2}", thinnest * scale),
+                format!("{:.2}", thickest * scale)
+            )
         ),
-        None => format!("{thinnest:.4} to {thickest:.4} in mast units"),
+        None if fact.width > 0.0 => format!(
+            "{} % of the stone's width",
+            span(
+                format!("{:.1}", 100.0 * thinnest / fact.width),
+                format!("{:.1}", 100.0 * thickest / fact.width)
+            )
+        ),
+        None => format!(
+            "{} in mast units",
+            span(format!("{thinnest:.4}"), format!("{thickest:.4}"))
+        ),
     };
     let names: Vec<String> = fact
         .cut_in

@@ -1,15 +1,60 @@
 //! Bounded incidence and containment projection through the real authoring solver.
 //! Derived masts are never stored or pinned: each residual uses `Design::solve_with`.
-use super::space::{SearchSpace, settle_relations};
+use super::{
+    candidate::{Certified, CertifiedMesh},
+    space::{MIN_HINGE_MAST, SearchSpace, settle_relations},
+};
 use crate::{
-    design::Design,
-    meet_preservation::{MeetPreservationBaseline, PreservationPolicy, PreservationViolation},
+    design::{Design, is_girdle_angle, is_horizontal_angle},
+    meet_preservation::{
+        CertifiedGeometry, MeetPreservationBaseline, PreservationPolicy, PreservationViolation,
+        telemetry::PhaseSlot,
+    },
 };
 use pleochroma::geometry::meet_solver::{MeetConstraint, SolveControl, SolvedTier};
 use std::sync::{Arc, atomic::AtomicBool};
 
+#[path = "projection_probes.rs"]
+pub(super) mod projection_probes;
 #[path = "projection_step.rs"]
 mod projection_step;
+
+/// The local trust region of a projection's angle variables, in degrees.
+const ANGLE_TRUST_DEG: f64 = 5.0;
+/// The local trust region of a projection's depth variables, in normalized mast units
+/// (a tenth of the unit).
+const MAST_TRUST: f64 = 0.1;
+/// How many damped least-squares corrections a projection starts at most.
+const MAX_CORRECTIONS: usize = 12;
+/// The finite-difference step of an angle variable, in degrees. Production normals pass
+/// through f32, and smaller differences lose rank.
+const ANGLE_DIFFERENCE_STEP_DEG: f64 = 2e-3;
+/// The finite-difference step of a depth variable, in normalized mast units.
+const MAST_DIFFERENCE_STEP: f64 = 2e-5;
+
+/// The certified candidate `design` with the solve (and arrangement) that certified it.
+fn certified(
+    design: Design,
+    solved: Vec<SolvedTier>,
+    geometry: Option<CertifiedGeometry>,
+) -> (Design, Certified) {
+    let geometry = geometry.map(|found| CertifiedMesh {
+        planes: found.planes,
+        mesh: found.mesh,
+        metrics: found.metrics,
+    });
+    (design, Certified { solved, geometry })
+}
+
+/// Whether a trial point `next` is not finite or moves more than its `limits` from `origin`.
+///
+/// This is the explicit local trust region: angles <= 5 degrees, masts <= 10% of unit.
+fn leaves_trust_region(next: &[f64], origin: &[f64], limits: &[f64]) -> bool {
+    next.iter()
+        .zip(origin)
+        .enumerate()
+        .any(|(i, (a, b))| !a.is_finite() || (a - b).abs() > limits[i])
+}
 
 /// Project a preferred deformation without scoring it. Shift and Optimize share this path.
 ///
@@ -53,6 +98,11 @@ pub struct ProjectionReport {
     /// accepted a design, stopped before any assessment (a stale proposal, a failed capture,
     /// a cancellation) or never formed a candidate.
     pub last_probe: Option<Design>,
+    /// The refused state the projection had reached when it stopped: the seed, or the probe
+    /// its last accepted correction led to, so the one with the smallest squared residual. The
+    /// probes a projection tries after it ([`Self::last_probe`]) are steps that did not
+    /// improve it and can be far from it. `None` as for `last_probe`.
+    pub closest_probe: Option<Design>,
     /// Damped least-squares corrections started, at most twelve.
     pub iterations: u64,
 }
@@ -77,6 +127,7 @@ pub fn project_preserved_design_report(
     ProjectionReport {
         result,
         last_probe: trace.last_probe,
+        closest_probe: trace.closest_probe,
         iterations: trace.iterations,
     }
 }
@@ -87,6 +138,7 @@ struct Trace {
     /// Whether refused candidates are kept (they are cloned, which the plain entry points skip).
     record_probes: bool,
     last_probe: Option<Design>,
+    closest_probe: Option<Design>,
     iterations: u64,
 }
 
@@ -95,6 +147,14 @@ impl Trace {
     fn refused(&mut self, candidate: &Design) {
         if self.record_probes {
             self.last_probe = Some(candidate.clone());
+        }
+    }
+
+    /// Note the refused state the projection now stands at: the seed, or a probe whose
+    /// residual improved on the state before it.
+    fn reached(&mut self, candidate: &Design) {
+        if self.record_probes {
+            self.closest_probe = Some(candidate.clone());
         }
     }
 }
@@ -141,7 +201,7 @@ pub(super) fn movable_masts(
             options.vary_anchored
                 && design.tier_target(i).is_none()
                 && (options.anchored_hinge(design, i).is_some()
-                    || (design.tiers[i].angle_deg.abs() < 1e-8
+                    || (is_horizontal_angle(design.tiers[i].angle_deg)
                         && matches!(
                             design.tiers[i].constraint,
                             MeetConstraint::ScaleReference(_)
@@ -150,7 +210,8 @@ pub(super) fn movable_masts(
                     .only_tiers
                     .as_ref()
                     .is_none_or(|set| set.contains(&i))
-                && design.tiers[i].angle_deg.abs() < 89.999
+                && design.tiers[i].angle_deg.is_finite()
+                && !is_girdle_angle(design.tiers[i].angle_deg)
         })
         .collect()
 }
@@ -175,7 +236,7 @@ impl FeasibleSpace {
         space: &SearchSpace,
         cancel: Option<&AtomicBool>,
     ) -> Option<Design> {
-        self.project_solved(proposed, space, cancel)
+        self.project_certified(proposed, space, cancel)
             .map(|(design, _)| design)
     }
 
@@ -184,12 +245,26 @@ impl FeasibleSpace {
     ///
     /// The tiers belong to the returned design exactly as returned: consume them at once and
     /// never carry them across a mutation of it.
+    #[cfg(test)]
     pub(super) fn project_solved(
         &self,
         proposed: &Design,
         space: &SearchSpace,
         cancel: Option<&AtomicBool>,
-    ) -> Option<(Design, Vec<SolvedTier>)> {
+    ) -> Option<(Design, Vec<pleochroma::geometry::meet_solver::SolvedTier>)> {
+        self.project_certified(proposed, space, cancel)
+            .map(|(design, certified)| (design, certified.solved))
+    }
+
+    /// [`Self::project_solved`] that also hands back the planes, closed mesh and metrics of
+    /// the arrangement walk the gate made, so the caller does not arrange the design again.
+    /// The same validity rule holds: consume the result at once.
+    pub(super) fn project_certified(
+        &self,
+        proposed: &Design,
+        space: &SearchSpace,
+        cancel: Option<&AtomicBool>,
+    ) -> Option<(Design, Certified)> {
         self.project_controlled(
             proposed,
             space,
@@ -205,8 +280,11 @@ impl FeasibleSpace {
         space: &SearchSpace,
         control: &SolveControl<'_>,
         trace: &mut Trace,
-    ) -> Result<(Design, Vec<SolvedTier>), PreservationViolation> {
-        let _projection = self.baseline.telemetry.phase(1);
+    ) -> Result<(Design, Certified), PreservationViolation> {
+        let _projection = self.baseline.telemetry.phase_slot(PhaseSlot::Projection);
+        // Counted while the projection runs, so the helpers its corrections borrow and those
+        // of every other projection add up to the machine's threads.
+        let _working = projection_probes::Working::enter();
         let mut reason = PreservationViolation::Unrepresentable;
         let mut stage = "authoring and parameter checks";
         let result = self.project_inner(proposed, space, control, &mut reason, &mut stage, trace);
@@ -246,6 +324,22 @@ impl FeasibleSpace {
             )
     }
 
+    /// The trust region of each of the `count` variables: the angles first, then the depths.
+    ///
+    /// Degrees and normalized mast units: the same physical scales bound the complete
+    /// projection and regularize each correction, including weak columns.
+    fn trust_limits(&self, count: usize) -> Vec<f64> {
+        (0..count)
+            .map(|i| {
+                if i < self.free.len() {
+                    ANGLE_TRUST_DEG
+                } else {
+                    MAST_TRUST
+                }
+            })
+            .collect()
+    }
+
     fn project_inner(
         &self,
         proposed: &Design,
@@ -254,7 +348,7 @@ impl FeasibleSpace {
         reason: &mut PreservationViolation,
         stage: &mut &'static str,
         trace: &mut Trace,
-    ) -> Option<(Design, Vec<SolvedTier>)> {
+    ) -> Option<(Design, Certified)> {
         let cancelled = || control.is_cancelled();
         if cancelled() {
             return None;
@@ -281,9 +375,12 @@ impl FeasibleSpace {
             .baseline
             .assess(proposed, self.policy, control, Some(turn));
         let mut residual = match first.verdict {
-            Ok(_) => return first.solved.map(|solved| (proposed.clone(), solved)),
+            // A gate that handed over no solve certifies nothing. The seed is the certified
+            // design itself and nothing reads `proposed` after this return, so it moves.
+            Ok(_) => return Some(certified(seed, first.solved?, first.geometry)),
             Err(error) => {
                 trace.refused(proposed);
+                trace.reached(proposed);
                 *reason = error;
                 first.residuals
             }
@@ -291,10 +388,8 @@ impl FeasibleSpace {
         let mut x = origin.clone();
         // Degrees and normalized mast units: the same physical scales bound the
         // complete projection and regularize each correction, including weak columns.
-        let limits: Vec<_> = (0..x.len())
-            .map(|i| if i < self.free.len() { 5.0 } else { 0.1 })
-            .collect();
-        for _ in 0..12 {
+        let limits = self.trust_limits(x.len());
+        for _ in 0..MAX_CORRECTIONS {
             self.baseline.telemetry.iteration();
             trace.iterations += 1;
             if cancelled() {
@@ -305,7 +400,10 @@ impl FeasibleSpace {
             *stage = "junction residual evaluation";
             let current = residual.take()?;
             *stage = "finite-difference correction";
-            let columns = self.jacobian_columns(proposed, &x, &current, space, control)?;
+            // One independent solve per variable, shared between threads when they are slow.
+            let columns = self
+                .probes(proposed, &x, &current, space)
+                .columns(control)?;
             let mut correction = projection_step::correction(&columns, &current, &limits)?;
             *stage = "bounded correction";
             projection_step::bound_correction(&mut correction, &x, &origin, &limits)?;
@@ -319,12 +417,7 @@ impl FeasibleSpace {
                     .map(|(v, dx)| v + factor * dx)
                     .collect();
                 // Explicit local trust region: angles <= 5 degrees, masts <= 10% of unit.
-                if next
-                    .iter()
-                    .zip(&origin)
-                    .enumerate()
-                    .any(|(i, (a, b))| !a.is_finite() || (a - b).abs() > limits[i])
-                {
+                if leaves_trust_region(&next, &origin, &limits) {
                     continue;
                 }
                 let Some(probe) = self.materialize(proposed, &next, space) else {
@@ -336,7 +429,9 @@ impl FeasibleSpace {
                 match assessment.verdict {
                     // Near numerical precision a valid point need not improve squared
                     // residuals further. The authoritative gate accepts it as it is.
-                    Ok(_) => return assessment.solved.map(|solved| (probe, solved)),
+                    Ok(_) => {
+                        return Some(certified(probe, assessment.solved?, assessment.geometry));
+                    }
                     Err(error) => {
                         trace.refused(&probe);
                         let Some(r) = assessment.residuals else {
@@ -344,6 +439,7 @@ impl FeasibleSpace {
                         };
                         let after: f64 = r.iter().map(|r| r * r).sum();
                         if after < before {
+                            trace.reached(&probe);
                             accepted = Some((next, r, error));
                             break;
                         }
@@ -357,6 +453,18 @@ impl FeasibleSpace {
         }
         let candidate = self.materialize(proposed, &x, space)?;
         *stage = "iteration limit";
+        self.judged(candidate, turn, control, reason, trace)
+    }
+
+    /// The final iterate as the gate judges it: certified, or refused with its reason.
+    fn judged(
+        &self,
+        candidate: Design,
+        turn: &[f64],
+        control: &SolveControl<'_>,
+        reason: &mut PreservationViolation,
+        trace: &mut Trace,
+    ) -> Option<(Design, Certified)> {
         let assessment = self
             .baseline
             .assess(&candidate, self.policy, control, Some(turn));
@@ -365,7 +473,11 @@ impl FeasibleSpace {
             *reason = error;
             return None;
         }
-        assessment.solved.map(|solved| (candidate, solved))
+        Some(certified(
+            candidate,
+            assessment.solved?,
+            assessment.geometry,
+        ))
     }
 
     /// The proposal with every non-free, non-relation-follower angle and every
@@ -390,49 +502,22 @@ impl FeasibleSpace {
         settle_relations(&mut seed).then_some(seed)
     }
 
-    /// One finite-difference Jacobian column of the junction residuals per variable.
-    /// `None` when cancelled or when a probe's residual count differs from `current`.
-    fn jacobian_columns(
-        &self,
-        proposed: &Design,
-        x: &[f64],
-        current: &[f64],
-        space: &SearchSpace,
-        control: &SolveControl<'_>,
-    ) -> Option<Vec<Vec<f64>>> {
-        let mut columns = Vec::new();
-        for variable in 0..x.len() {
-            if control.is_cancelled() {
-                return None;
-            }
-            // Production normals pass through f32; smaller differences lose rank.
-            let h = if variable < self.free.len() {
-                2e-3
-            } else {
-                2e-5
-            };
-            // At an upper bound the forward probe is invalid. Use an inward probe
-            // instead of rejecting an otherwise feasible coupled direction.
-            let mut derivative = None;
-            for step in [h, -h] {
-                let mut next = x.to_vec();
-                next[variable] += step;
-                let Some(probe) = self.materialize(proposed, &next, space) else {
-                    continue;
-                };
-                let Some(r) = self.baseline.residuals(&probe, control) else {
-                    continue;
-                };
-                if r.len() != current.len() {
-                    return None;
-                }
-                derivative = Some(r.iter().zip(current).map(|(a, b)| (a - b) / step).collect());
-                break;
-            }
-            // A zero-width bound is a fixed variable, not a failed projection.
-            columns.push(derivative.unwrap_or_else(|| vec![0.0; current.len()]));
+    /// The finite-difference probes of one correction: the Jacobian of the junction residuals
+    /// at the iterate `x`, where they are `current`.
+    const fn probes<'a>(
+        &'a self,
+        proposed: &'a Design,
+        x: &'a [f64],
+        current: &'a [f64],
+        space: &'a SearchSpace,
+    ) -> projection_probes::Probes<'a> {
+        projection_probes::Probes {
+            feasible: self,
+            proposed,
+            x,
+            current,
+            space,
         }
-        Some(columns)
     }
 
     /// The projection variables of `design`: free angles, then normalized pinned depths.
@@ -448,7 +533,9 @@ impl FeasibleSpace {
             let MeetConstraint::ScaleReference(mast) = design.tiers[i].constraint else {
                 return None;
             };
-            values.push(mast / self.baseline.scale());
+            // The solver reads a pinned depth by its magnitude, so a stored negative sign is
+            // the same depth.
+            values.push(mast.abs() / self.baseline.scale());
         }
         Some(values)
     }
@@ -467,14 +554,15 @@ impl FeasibleSpace {
             candidate.tiers[index].angle_deg = angle;
         }
         for (&index, &mast) in self.masts.iter().zip(&values[self.free.len()..]) {
-            if !mast.is_finite() || mast <= 1e-9 {
+            if !mast.is_finite() || mast <= MIN_HINGE_MAST {
                 return None;
             }
             // A variable the projection did not move keeps the tier's exact mast: the
             // normalized round trip `(m / s) * s` is not always `m`, and a last-bit
-            // difference would list an untouched depth as a change.
+            // difference would list an untouched depth as a change. The magnitude is
+            // compared, as `parameters` reads it.
             if let MeetConstraint::ScaleReference(current) = candidate.tiers[index].constraint
-                && (current / self.baseline.scale()).to_bits() == mast.to_bits()
+                && (current.abs() / self.baseline.scale()).to_bits() == mast.to_bits()
             {
                 continue;
             }

@@ -18,7 +18,7 @@ const VARIANT_NAMES: [&str; 2] = ["Shorter Crown", "Steeper Pavilion"];
 /// How long the angle sweep may take, in seconds.
 const SWEEP_SECS: u64 = 300;
 
-/// The inspector of the Edit view as a picture.
+/// The inspector of the Design place's Tiers tab as a picture.
 fn inspector_shot(sc: &Sc<'_, '_>) -> Result<Shot, String> {
     sc.expand_inspector();
     let shot = sc.snap_main()?;

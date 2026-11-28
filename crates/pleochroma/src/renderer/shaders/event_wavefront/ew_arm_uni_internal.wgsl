@@ -21,7 +21,7 @@ fn ew_arm_uni_internal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let r = bounce_arm_uni_internal_branches(&s, &h, rc, ew.bounce, seed0, observer, true, false);
     if (r == PHASE_PARK) {
         // The transmit branch: nothing was changed, `ew_arm_uni_internal_transmit` takes the ray.
-        ray_core[i].ray_meta.z = TAG_UNI_INTERNAL_TRANSMIT;
+        ew_set_tag(i, TAG_UNI_INTERNAL_TRANSMIT);
         return;
     }
     surface_finish_event(&s, &h, rc, ew.bounce, seed0);
@@ -29,10 +29,10 @@ fn ew_arm_uni_internal(@builtin(global_invocation_id) gid: vec3<u32>) {
     ew_hit_store(i, h);
 
     if (r == PHASE_TERMINATE) {
-        ray_core[i].ray_meta.z = TAG_FINALIZE;
+        ew_set_tag(i, TAG_FINALIZE);
     } else if (h.split_mask != 0u) {
-        ray_core[i].ray_meta.z = TAG_SPLIT;
+        ew_set_tag(i, TAG_SPLIT);
     } else {
-        ray_core[i].ray_meta.z = TAG_TAIL;
+        ew_set_tag(i, TAG_TAIL);
     }
 }

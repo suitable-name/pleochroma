@@ -46,7 +46,8 @@ fn positions_in_order(haystack: &str, needles: &[&str]) -> Vec<usize> {
 fn facet_data_of_the_standard_round_brilliant_is_counted_by_hand() {
     let design = round_brilliant_design();
     let solved = design.solve().expect("every tier is pinned");
-    let layout = SheetLayout::build(&design, &solved, &[], &SheetDetails::default());
+    let layout = SheetLayout::build(&design, &solved, &[], &SheetDetails::default())
+        .expect("the solve has one entry per tier");
     let facets = layout.facets;
     assert_eq!((facets.pavilion.tiers, facets.pavilion.facets), (3, 25));
     assert_eq!((facets.girdle.tiers, facets.girdle.facets), (1, 16));
@@ -62,11 +63,13 @@ fn facet_data_of_the_standard_round_brilliant_is_counted_by_hand() {
 fn the_crown_reads_n_plus_one_when_there_is_a_table() {
     let design = round_brilliant_design();
     let solved = design.solve().expect("every tier is pinned");
-    let layout = SheetLayout::build(&design, &solved, &[], &SheetDetails::default());
+    let layout = SheetLayout::build(&design, &solved, &[], &SheetDetails::default())
+        .expect("the solve has one entry per tier");
     assert_eq!(layout.facets.crown_facets_text(), "32+1");
     assert_eq!(layout.facets.crown_tiers_text(), "3+1");
 
-    let html = cutting_sheet_html(&design, &solved, None, &[]);
+    let html =
+        cutting_sheet_html(&design, &solved, None, &[]).expect("the solve has one entry per tier");
     for row in [
         "<tr><td>Pavilion facets</td><td class=\"split\">25</td><td>Pavilion tiers</td><td>3</td></tr>",
         "<tr><td>Girdle facets</td><td class=\"split\">16</td><td>Girdle tiers</td><td>1</td></tr>",
@@ -85,7 +88,8 @@ fn the_crown_reads_n_plus_one_when_there_is_a_table() {
 fn facet_data_of_the_concave_fixture_counts_each_tool_by_its_placements() {
     let design = Design::concave_fixture();
     let solved = design.solve().expect("the fixture's flat tiers solve");
-    let layout = SheetLayout::build(&design, &solved, &[], &SheetDetails::default());
+    let layout = SheetLayout::build(&design, &solved, &[], &SheetDetails::default())
+        .expect("the solve has one entry per tier");
     let facets = layout.facets;
     assert_eq!((facets.pavilion.tiers, facets.pavilion.facets), (3, 16));
     assert_eq!((facets.girdle.tiers, facets.girdle.facets), (1, 4));
@@ -106,7 +110,9 @@ fn facet_data_of_the_concave_fixture_counts_each_tool_by_its_placements() {
 fn size_data_matches_the_existing_proportion_functions() {
     let design = round_brilliant_design();
     let solved = design.solve().expect("every tier is pinned");
-    let sizes = SheetLayout::build(&design, &solved, &[], &SheetDetails::default()).sizes;
+    let sizes = SheetLayout::build(&design, &solved, &[], &SheetDetails::default())
+        .expect("the solve has one entry per tier")
+        .sizes;
     let proportions = design
         .stone_proportions(&solved)
         .expect("the round brilliant closes");
@@ -147,7 +153,8 @@ fn size_data_matches_the_existing_proportion_functions() {
 fn size_data_prints_six_cells_with_three_decimals() {
     let design = round_brilliant_design();
     let solved = design.solve().expect("every tier is pinned");
-    let layout = SheetLayout::build(&design, &solved, &[], &SheetDetails::default());
+    let layout = SheetLayout::build(&design, &solved, &[], &SheetDetails::default())
+        .expect("the solve has one entry per tier");
     let cells = layout.sizes.cells();
     let labels: Vec<&str> = cells.iter().map(|(label, _)| *label).collect();
     assert_eq!(labels, ["L/W", "H/W", "V/W\u{b3}", "P/W", "C/W", "P/C"]);
@@ -158,7 +165,8 @@ fn size_data_prints_six_cells_with_three_decimals() {
             .unwrap_or_else(|| panic!("{label}: {value}"));
         assert_eq!(decimals.len(), 3, "{label} {value}");
     }
-    let html = cutting_sheet_html(&design, &solved, None, &[]);
+    let html =
+        cutting_sheet_html(&design, &solved, None, &[]).expect("the solve has one entry per tier");
     let row = format!(
         "<tr><td>V/W\u{b3}</td><td class=\"split\">{}</td><td>P/C</td><td>{}</td></tr>",
         cells[2].1, cells[5].1
@@ -175,7 +183,8 @@ fn size_data_is_dashes_when_the_design_does_not_measure() {
         Vec::new(),
     );
     let solved = design.solve().expect("no tiers to solve");
-    let layout = SheetLayout::build(&design, &solved, &[], &SheetDetails::default());
+    let layout = SheetLayout::build(&design, &solved, &[], &SheetDetails::default())
+        .expect("the solve has one entry per tier");
     assert!(layout.sizes.cells().iter().all(|(_, value)| value == "-"));
 }
 
@@ -198,7 +207,8 @@ fn design_data_without_the_optional_fields() {
         color_variant_override: None,
     };
     let solved = design.solve().expect("every tier is pinned");
-    let layout = SheetLayout::build(&design, &solved, &[], &SheetDetails::default());
+    let layout = SheetLayout::build(&design, &solved, &[], &SheetDetails::default())
+        .expect("the solve has one entry per tier");
     let rows: Vec<(&str, &str)> = layout
         .design_data
         .iter()
@@ -214,7 +224,8 @@ fn design_data_without_the_optional_fields() {
             ("Shape", "-"),
         ]
     );
-    let html = cutting_sheet_html(&design, &solved, None, &[]);
+    let html =
+        cutting_sheet_html(&design, &solved, None, &[]).expect("the solve has one entry per tier");
     assert!(
         html.contains("<tr><td class=\"split\">RI range</td><td>1.760 (Sapphire)</td></tr>"),
         "{html}"
@@ -248,7 +259,8 @@ fn ri_row(design: &Design, ri_range: Option<RiStatement>) -> String {
         ri_range,
         ..SheetDetails::default()
     };
-    let layout = SheetLayout::build(design, &solved, &[], &details);
+    let layout = SheetLayout::build(design, &solved, &[], &details)
+        .expect("the solve has one entry per tier");
     assert_eq!(layout.design_data[0].0, "RI range");
     layout.design_data[0].1.clone()
 }
@@ -316,7 +328,8 @@ fn the_two_lines_print_in_the_html_and_text_sheets() {
         ri_range: Some(statement(1.63, None, RiSource::Estimate)),
         ..SheetDetails::default()
     };
-    let html = cutting_sheet_html_with(&design, &solved, None, &[], &details);
+    let html = cutting_sheet_html_with(&design, &solved, None, &[], &details)
+        .expect("the solve has one entry per tier");
     assert!(
         html.contains(
             "<tr><td class=\"split\">RI range</td><td>1.63 and up<br>(Pleochroma estimate; \
@@ -324,7 +337,8 @@ fn the_two_lines_print_in_the_html_and_text_sheets() {
         ),
         "{html}"
     );
-    let text = cutting_sheet_text_with(&design, &solved, &[], &details);
+    let text = cutting_sheet_text_with(&design, &solved, &[], &details)
+        .expect("the solve has one entry per tier");
     let indent = " ".repeat("RI range".len() + 4);
     assert!(
         text.contains(&format!(
@@ -333,7 +347,8 @@ fn the_two_lines_print_in_the_html_and_text_sheets() {
         "{text}"
     );
     // Without a statement it stays one line.
-    let plain = cutting_sheet_text_with(&design, &solved, &[], &SheetDetails::default());
+    let plain = cutting_sheet_text_with(&design, &solved, &[], &SheetDetails::default())
+        .expect("the solve has one entry per tier");
     assert!(plain.contains("  RI range: 1.768 (Sapphire)\n"), "{plain}");
 }
 
@@ -377,7 +392,8 @@ fn design_data_with_the_optional_fields() {
         size_range_mm: Some((4.0, 12.5)),
         ..SheetDetails::default()
     };
-    let layout = SheetLayout::build(&design, &solved, &[], &details);
+    let layout = SheetLayout::build(&design, &solved, &[], &details)
+        .expect("the solve has one entry per tier");
     let rows: Vec<(&str, &str)> = layout
         .design_data
         .iter()
@@ -393,7 +409,8 @@ fn design_data_with_the_optional_fields() {
             ("Shape", "Round"),
         ]
     );
-    let html = cutting_sheet_html_with(&design, &solved, None, &[], &details);
+    let html = cutting_sheet_html_with(&design, &solved, None, &[], &details)
+        .expect("the solve has one entry per tier");
     for row in [
         "<tr><td class=\"split\">RI range</td><td>1.54 to 1.76<br>(Sapphire 1.768)</td></tr>",
         "<tr><td class=\"split\">Size range</td><td>4 - 12.5 mm</td></tr>",
@@ -410,7 +427,8 @@ fn the_size_range_falls_back_to_the_girdle_diameter() {
     let mut design = round_brilliant_design();
     design.girdle_diameter_mm = Some(6.5);
     let solved = design.solve().expect("every tier is pinned");
-    let layout = SheetLayout::build(&design, &solved, &[], &SheetDetails::default());
+    let layout = SheetLayout::build(&design, &solved, &[], &SheetDetails::default())
+        .expect("the solve has one entry per tier");
     assert_eq!(
         layout.design_data[1],
         ("Size range".to_string(), "6.5 mm".to_string())
@@ -426,7 +444,8 @@ fn the_size_and_carat_lines_follow_design_data() {
     design.girdle_diameter_mm = Some(6.5);
     design.material.name = Some("Diamond".to_string());
     let solved = design.solve().expect("every tier is pinned");
-    let html = cutting_sheet_html(&design, &solved, None, &[]);
+    let html =
+        cutting_sheet_html(&design, &solved, None, &[]).expect("the solve has one entry per tier");
     positions_in_order(
         &html,
         &[
@@ -437,7 +456,8 @@ fn the_size_and_carat_lines_follow_design_data() {
             "<tr><th>Carat weight (estimate)</th>",
         ],
     );
-    let text = cutting_sheet_text_with(&design, &solved, &[], &SheetDetails::default());
+    let text = cutting_sheet_text_with(&design, &solved, &[], &SheetDetails::default())
+        .expect("the solve has one entry per tier");
     positions_in_order(
         &text,
         &[
@@ -463,7 +483,8 @@ fn the_header_prints_title_subtitle_author_and_date_in_order() {
         date_text: "October 2026".to_string(),
         ..SheetDetails::default()
     };
-    let html = cutting_sheet_html_with(&design, &solved, None, &[], &details);
+    let html = cutting_sheet_html_with(&design, &solved, None, &[], &details)
+        .expect("the solve has one entry per tier");
     positions_in_order(
         &html,
         &[
@@ -484,7 +505,8 @@ fn the_header_prints_title_subtitle_author_and_date_in_order() {
 fn an_empty_header_keeps_the_default_heading_and_blank_lines() {
     let design = round_brilliant_design();
     let solved = design.solve().expect("every tier is pinned");
-    let html = cutting_sheet_html_with(&design, &solved, None, &[], &SheetDetails::default());
+    let html = cutting_sheet_html_with(&design, &solved, None, &[], &SheetDetails::default())
+        .expect("the solve has one entry per tier");
     assert!(html.contains("<h1 class=\"title\">Cutting instructions</h1>"));
     assert!(html.contains("<title>Cutting instructions</title>"));
     for class in ["subtitle", "author", "date"] {
@@ -511,7 +533,8 @@ fn the_blocks_follow_the_template_order() {
         comments: vec!["Polish on a tin lap.".to_string()],
         ..SheetDetails::default()
     };
-    let html = cutting_sheet_html_with(&design, &solved, None, &[], &details);
+    let html = cutting_sheet_html_with(&design, &solved, None, &[], &details)
+        .expect("the solve has one entry per tier");
     positions_in_order(
         &html,
         &[
@@ -534,7 +557,8 @@ fn the_blocks_follow_the_template_order() {
     // The comment is in the template's Comments only: the additional information repeats no note.
     assert_eq!(html.matches("Polish on a tin lap.").count(), 1);
 
-    let text = cutting_sheet_text_with(&design, &solved, &[], &details);
+    let text = cutting_sheet_text_with(&design, &solved, &[], &details)
+        .expect("the solve has one entry per tier");
     positions_in_order(
         &text,
         &[
@@ -558,10 +582,12 @@ fn every_comment_line_is_printed() {
         comments: vec!["First <b>".to_string(), "Second".to_string()],
         ..SheetDetails::default()
     };
-    let html = cutting_sheet_html_with(&design, &solved, None, &[], &details);
+    let html = cutting_sheet_html_with(&design, &solved, None, &[], &details)
+        .expect("the solve has one entry per tier");
     assert!(html.contains("<p>First &lt;b&gt;</p>"), "{html}");
     assert!(html.contains("<p>Second</p>"), "{html}");
-    let text = cutting_sheet_text_with(&design, &solved, &[], &details);
+    let text = cutting_sheet_text_with(&design, &solved, &[], &details)
+        .expect("the solve has one entry per tier");
     assert!(text.contains("  First <b>\n  Second\n"), "{text}");
 }
 
@@ -573,7 +599,8 @@ fn every_comment_line_is_printed() {
 fn the_sections_split_by_block_with_the_girdle_in_the_pavilion_and_the_table_last() {
     let design = round_brilliant_design();
     let solved = design.solve().expect("every tier is pinned");
-    let layout = SheetLayout::build(&design, &solved, &[], &SheetDetails::default());
+    let layout = SheetLayout::build(&design, &solved, &[], &SheetDetails::default())
+        .expect("the solve has one entry per tier");
     let pavilion: Vec<&str> = layout
         .pavilion_rows()
         .iter()
@@ -609,7 +636,8 @@ fn the_sections_split_by_block_with_the_girdle_in_the_pavilion_and_the_table_las
 fn the_section_tables_have_the_template_columns() {
     let design = round_brilliant_design();
     let solved = design.solve().expect("every tier is pinned");
-    let html = cutting_sheet_html(&design, &solved, None, &[]);
+    let html =
+        cutting_sheet_html(&design, &solved, None, &[]).expect("the solve has one entry per tier");
     assert_eq!(
         html.matches(
             "<colgroup><col class=\"code\"><col class=\"angle\"><col class=\"indices\">\
@@ -636,7 +664,8 @@ fn the_section_tables_have_the_template_columns() {
 fn the_section_lines_are_the_template_columns() {
     let design = round_brilliant_design();
     let solved = design.solve().expect("every tier is pinned");
-    let layout = SheetLayout::build(&design, &solved, &[], &SheetDetails::default());
+    let layout = SheetLayout::build(&design, &solved, &[], &SheetDetails::default())
+        .expect("the solve has one entry per tier");
     let crown = layout.crown_lines();
     let table = crown.last().expect("the table is the last crown line");
     assert_eq!(table.code, "T");
@@ -657,7 +686,8 @@ fn the_section_lines_are_the_template_columns() {
 fn the_print_rules_set_letter_and_keep_tiers_together() {
     let design = round_brilliant_design();
     let solved = design.solve().expect("every tier is pinned");
-    let html = cutting_sheet_html(&design, &solved, None, &[]);
+    let html =
+        cutting_sheet_html(&design, &solved, None, &[]).expect("the solve has one entry per tier");
     assert!(html.contains("@page { size: letter; margin: 0.4in; }"));
     assert!(html.contains("print-color-adjust: exact;"));
     assert!(html.contains("table.rows tr.shaded td { background: #d9d9d9; }"));
@@ -676,7 +706,8 @@ fn the_screen_bar_is_outside_the_template() {
         title: "Bar & Co".to_string(),
         ..SheetDetails::default()
     };
-    let html = cutting_sheet_html_with(&design, &solved, None, &[], &details);
+    let html = cutting_sheet_html_with(&design, &solved, None, &[], &details)
+        .expect("the solve has one entry per tier");
     let bar = "<header class=\"screen-bar\"><span class=\"bar-title\">Bar &amp; Co</span>\
                <span class=\"bar-what\">Cutting instructions \u{b7} Pleochroma</span></header>";
     positions_in_order(
@@ -706,7 +737,8 @@ fn the_screen_bar_is_outside_the_template() {
 fn print_hides_the_screen_only_parts() {
     let design = round_brilliant_design();
     let solved = design.solve().expect("every tier is pinned");
-    let html = cutting_sheet_html(&design, &solved, None, &[]);
+    let html =
+        cutting_sheet_html(&design, &solved, None, &[]).expect("the solve has one entry per tier");
     let (screen, print) = html
         .split_once("@media print {")
         .expect("the sheet has print rules");
@@ -741,7 +773,8 @@ fn print_hides_the_screen_only_parts() {
 fn the_mast_table_has_the_template_bands() {
     let design = round_brilliant_design();
     let solved = design.solve().expect("every tier is pinned");
-    let html = cutting_sheet_html(&design, &solved, None, &[]);
+    let html =
+        cutting_sheet_html(&design, &solved, None, &[]).expect("the solve has one entry per tier");
     for rule in [
         "table.masts tbody tr:nth-child(odd) td { background: #d9d9d9; }",
         "padding: 0 6pt 2pt; border-bottom: 1pt solid #000000;",
@@ -761,8 +794,10 @@ fn the_stone_summary_gives_the_size_in_mm_and_the_carat_scaling() {
     design.girdle_diameter_mm = Some(6.5);
     design.material.name = Some("Diamond".to_string());
     let solved = design.solve().expect("every tier is pinned");
-    let layout = SheetLayout::build(&design, &solved, &[], &SheetDetails::default());
-    let html = cutting_sheet_html(&design, &solved, None, &[]);
+    let layout = SheetLayout::build(&design, &solved, &[], &SheetDetails::default())
+        .expect("the solve has one entry per tier");
+    let html =
+        cutting_sheet_html(&design, &solved, None, &[]).expect("the solve has one entry per tier");
 
     // Width x length x total depth: a round stone is as long as it is wide.
     let length = 6.5 * layout.sizes.length_to_width.expect("measured");
@@ -812,7 +847,10 @@ fn the_stone_summary_gives_the_size_in_mm_and_the_carat_scaling() {
     assert!(html.contains(&carat_row), "{carat_row}\n{html}");
 
     // Nothing random and no date: the same design gives the same page.
-    assert_eq!(html, cutting_sheet_html(&design, &solved, None, &[]));
+    assert_eq!(
+        html,
+        cutting_sheet_html(&design, &solved, None, &[]).expect("the solve has one entry per tier")
+    );
 }
 
 /// Without a girdle diameter the summary has no millimetres and no weight, and invents none: it
@@ -821,7 +859,8 @@ fn the_stone_summary_gives_the_size_in_mm_and_the_carat_scaling() {
 fn without_a_girdle_diameter_the_summary_has_no_millimetres() {
     let design = round_brilliant_design();
     let solved = design.solve().expect("every tier is pinned");
-    let html = cutting_sheet_html(&design, &solved, None, &[]);
+    let html =
+        cutting_sheet_html(&design, &solved, None, &[]).expect("the solve has one entry per tier");
     assert!(html.contains("<h3>Stone summary</h3>\n<table class=\"summary\">\n"));
     assert!(!html.contains("<tr><th>Size (W"));
     assert!(!html.contains("<tr><th>Girdle diameter</th>"));
@@ -863,7 +902,8 @@ fn four_views_are_printed_with_their_labels() {
         Some(&views),
         &[],
         &SheetDetails::default(),
-    );
+    )
+    .expect("the solve has one entry per tier");
     positions_in_order(
         &html,
         &[
@@ -893,7 +933,8 @@ fn four_views_are_printed_with_their_labels() {
 fn without_renderings_the_template_keeps_its_line_drawings() {
     let design = round_brilliant_design();
     let solved = design.solve().expect("every tier is pinned");
-    let html = cutting_sheet_html_with(&design, &solved, None, &[], &SheetDetails::default());
+    let html = cutting_sheet_html_with(&design, &solved, None, &[], &SheetDetails::default())
+        .expect("the solve has one entry per tier");
     assert_eq!(html.matches("<figure>").count(), 0);
     assert!(!html.contains("data:image/png;base64,"));
     assert_eq!(html.matches("<div class=\"cell\"").count(), 4);
@@ -906,7 +947,8 @@ fn without_renderings_the_template_keeps_its_line_drawings() {
 fn the_document_embeds_the_four_views() {
     let design = round_brilliant_design();
     let solved = design.solve().expect("every tier is pinned");
-    let html = cutting_sheet_document(&design, &solved, &[]);
+    let html =
+        cutting_sheet_document(&design, &solved, &[]).expect("the solve has one entry per tier");
     assert_eq!(html.matches("<figure>").count(), 4);
     assert_eq!(html.matches("<div class=\"cell\"").count(), 4);
 }
@@ -962,7 +1004,8 @@ fn the_line_drawings_carry_lines_and_tier_codes() {
         "a pavilion code: {pavilion_svg}"
     );
 
-    let html = cutting_sheet_html(&design, &solved, None, &[]);
+    let html =
+        cutting_sheet_html(&design, &solved, None, &[]).expect("the solve has one entry per tier");
     assert!(html.contains(">T</text>"));
     assert!(html.contains(">CROWN</text>"));
 }
@@ -1077,7 +1120,8 @@ fn the_text_sheet_mirrors_the_html_blocks() {
         date_text: "October 2026".to_string(),
         ..SheetDetails::default()
     };
-    let text = cutting_sheet_text_with(&design, &solved, &[], &details);
+    let text = cutting_sheet_text_with(&design, &solved, &[], &details)
+        .expect("the solve has one entry per tier");
     let mut lines = text.lines();
     assert_eq!(lines.next(), Some("Plain"));
     assert_eq!(lines.next(), Some("by A. Cutter"));
@@ -1093,7 +1137,8 @@ fn the_text_sheet_mirrors_the_html_blocks() {
     // One row line per tier, in the two sections.
     assert_eq!(text.matches(" angle ").count(), design.tiers.len());
     // The rows are the codes of the HTML, in the same order.
-    let html = cutting_sheet_html_with(&design, &solved, None, &[], &details);
+    let html = cutting_sheet_html_with(&design, &solved, None, &[], &details)
+        .expect("the solve has one entry per tier");
     let mut from = 0;
     for label in label_cells(&html) {
         let at = text[from..]
@@ -1119,14 +1164,17 @@ fn a_stored_default_of_tilt_zero_prints_the_orientation_block_and_none_changes_n
     let catalogue = [material];
     let details = SheetDetails::default();
 
-    let plain = SheetLayout::build(&design, &solved, &catalogue, &details);
+    let plain = SheetLayout::build(&design, &solved, &catalogue, &details)
+        .expect("the solve has one entry per tier");
     assert!(plain.sheet.orientation.is_none());
-    let none = SheetLayout::build_with_default(&design, &solved, &catalogue, None, &details);
+    let none = SheetLayout::build_with_default(&design, &solved, &catalogue, None, &details)
+        .expect("the solve has one entry per tier");
     assert_eq!(none.sheet.header, plain.sheet.header);
 
     let stored = CrystalOrientation::from_angles(0.0, 0.0, None);
     let with =
-        SheetLayout::build_with_default(&design, &solved, &catalogue, Some(stored), &details);
+        SheetLayout::build_with_default(&design, &solved, &catalogue, Some(stored), &details)
+            .expect("the solve has one entry per tier");
     let block = with
         .sheet
         .orientation

@@ -65,7 +65,7 @@ fn pick_material_with_its_look(sim: &mut Sim, name: &str) {
 
 /// Writes the inclusion preset `name`.
 fn inclusions(sim: &mut Sim, name: &str) {
-    let chosen = InclusionEffects::of_preset(name).expect("the catalogue has the preset");
+    let chosen = InclusionEffects::of_preset(name).expect("the catalog has the preset");
     with_effects(sim, |effects| effects.inclusions = Some(chosen));
 }
 

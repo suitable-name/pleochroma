@@ -1,9 +1,20 @@
 //! The exit record: one way light can leave the stone for a cached sub-pixel position.
 //!
 //! A record stores the exit direction at the reference wavelength (octahedral, two `u16`), the
-//! direction's derivative with respect to wavelength (two `f16`), the absorption-free spectral
-//! weight at the eight comb wavelengths (eight `f16`) and three optical-depth coefficients (three
-//! `f32` as bits). It is 44 bytes, `Pod`, and read by the GPU as eleven `u32` words.
+//! octahedral step of the direction between 510 and 610 nm (two `f16`), the absorption-free
+//! spectral weight at the eight comb wavelengths (eight `f16`) and three optical-depth
+//! coefficients (three `f32` as bits). It is 44 bytes, `Pod`, and read by the GPU as eleven `u32`
+//! words.
+//!
+//! # The direction follows the refractive index
+//!
+//! An exit direction turns with the refractive index, which is strongly curved in the wavelength.
+//! The stored step is applied in units of the index step between 510 and 610 nm: the direction at
+//! `lambda` is the reference direction plus the step times [`DispersionShift::at`], which is
+//! `(n(lambda) - n(560)) / (n(610) - n(510))` for the material's base dispersion curve `n`. The
+//! shift is `-a` at 510 nm and `1 - a` at 610 nm, so both neighbour directions are reproduced.
+//! The base curve serves every record, also a branch that ends in the extraordinary mode: the two
+//! curves of a material have nearly the same shape and the shift is a ratio of index steps.
 //!
 //! # Absorption is not in the comb
 //!
@@ -16,6 +27,8 @@
 //! phase B multiplies by `exp(-tau)` at each sample's own wavelength.
 
 use glam::{Vec2, Vec3};
+
+use crate::optics::{dispersion::DispersionModel, materials::GemMaterial};
 
 /// Number of comb wavelengths a record stores a weight for.
 pub const COMB_LEN: usize = 8;
@@ -32,8 +45,64 @@ pub const REFERENCE_NM: f32 = 560.0;
 /// Index of the reference wavelength in [`COMB_NM`].
 pub const REFERENCE_SLOT: usize = 3;
 
-/// Wavelength span (nm) the stored direction derivative is expressed per.
+/// Wavelength span (nm) of the stored direction step.
+///
+/// The step is the octahedral direction at `REFERENCE_NM + DERIVATIVE_SPAN_NM / 2` minus the one at
+/// `REFERENCE_NM - DERIVATIVE_SPAN_NM / 2`, applied in units of the index step between those
+/// wavelengths ([`DispersionShift`]).
 pub const DERIVATIVE_SPAN_NM: f32 = 100.0;
+
+/// A smaller index step between the neighbour wavelengths than this marks a material without
+/// dispersion; its shift is linear in the wavelength.
+const MIN_INDEX_STEP: f32 = 1.0e-7;
+
+/// The factor that multiplies a record's direction step at a wavelength.
+///
+/// `at(lambda)` is `(n(lambda) - n(560)) / (n(610) - n(510))` for the material's base dispersion
+/// curve `n`: zero at the reference wavelength, `-a` at 510 nm and `1 - a` at 610 nm. A material
+/// whose index step between 510 and 610 nm is below `1.0e-7` has zero steps anyway and uses
+/// `(lambda - 560) / 100`. The GPU twin is the shift block of `pcb_phase_b_main` in
+/// `shaders/path_cache/phase_b.wgsl`.
+#[derive(Clone, Copy, Debug)]
+pub struct DispersionShift {
+    /// The material's base dispersion curve.
+    model: DispersionModel,
+    /// The index at the reference wavelength.
+    n_ref: f32,
+    /// One over the index step between the neighbour wavelengths.
+    inv_span: f32,
+    /// The material has no measurable dispersion: the shift is linear in the wavelength.
+    linear: bool,
+}
+
+impl DispersionShift {
+    /// The shift of `material`'s base dispersion curve.
+    #[must_use]
+    pub fn new(material: &GemMaterial) -> Self {
+        let model = material.dispersion;
+        let half_span = DERIVATIVE_SPAN_NM / 2.0;
+        let n_low = model.evaluate(REFERENCE_NM - half_span);
+        let n_high = model.evaluate(REFERENCE_NM + half_span);
+        let span = n_high - n_low;
+        let linear = span.abs() < MIN_INDEX_STEP;
+        Self {
+            model,
+            n_ref: model.evaluate(REFERENCE_NM),
+            inv_span: if linear { 0.0 } else { 1.0 / span },
+            linear,
+        }
+    }
+
+    /// The shift at `lambda_nm`.
+    #[must_use]
+    pub fn at(&self, lambda_nm: f32) -> f32 {
+        if self.linear {
+            (lambda_nm - REFERENCE_NM) / DERIVATIVE_SPAN_NM
+        } else {
+            (self.model.evaluate(lambda_nm) - self.n_ref) * self.inv_span
+        }
+    }
+}
 
 /// Number of optical-depth coefficients of a record: one per principal absorption spectrum.
 pub const DEPTH_LEN: usize = 3;
@@ -69,7 +138,8 @@ pub const BOUNCE_SHIFT: u32 = 16;
 pub struct ExitRecord {
     /// Exit direction at 560 nm, octahedral-encoded (2 x u16).
     pub dir_oct: [u16; 2],
-    /// d(octahedral position)/d(lambda) per 100 nm (2 x f16 as u16); zero for `PER_BIN` records.
+    /// Octahedral step of the direction between 510 and 610 nm (2 x f16 as u16), applied in units
+    /// of the index step between them ([`DispersionShift`]); zero for `PER_BIN` records.
     pub ddir_dlambda: [u16; 2],
     /// Absorption-free spectral weight at the [`COMB_NM`] wavelengths (8 x f16 as u16): the Stokes
     /// intensity the branch carries for unpolarized camera light, before Beer-Lambert absorption.
@@ -153,12 +223,12 @@ pub fn f16_bits_to_f32(bits: u16) -> f32 {
     sign * magnitude
 }
 
-/// The index a whole-number `f32` in `0..=7` names.
+/// The index a whole-number `f32` names, clamped to `0..=7`.
 const fn whole_index(value: f32) -> usize {
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "callers pass a whole number clamped to 0..=7"
+        reason = "the value is clamped to 0..=7 just above"
     )]
     let index = value.clamp(0.0, 7.0) as usize;
     index
@@ -189,22 +259,50 @@ pub fn oct_encode(dir: Vec3) -> Vec2 {
     let p = Vec2::new(unit.x, unit.y) / l1;
     if unit.z < 0.0 {
         Vec2::new(
-            (1.0 - p.y.abs()).copysign(p.x),
-            (1.0 - p.x.abs()).copysign(p.y),
+            signed_like(1.0 - p.y.abs(), p.x),
+            signed_like(1.0 - p.x.abs(), p.y),
         )
     } else {
         p
     }
 }
 
-/// Unit direction of an octahedral position.
+/// `magnitude` with the sign of `sign_of`, where zero (of either sign) counts as positive.
+fn signed_like(magnitude: f32, sign_of: f32) -> f32 {
+    if sign_of >= 0.0 {
+        magnitude
+    } else {
+        -magnitude
+    }
+}
+
+/// The position inside `[-1, 1]^2` that continues the octahedral map past its edge.
+///
+/// Across an outer edge the map continues at the mirrored point: `x > 1` is `(2 - x, -y)`, `y > 1`
+/// is `(-x, 2 - y)`, and likewise at `-1`. A position that is still outside afterwards is
+/// clamped. Positions inside the square are returned unchanged. The GPU twin is the start of
+/// `pcb_oct_decode` in `shaders/path_cache/phase_b.wgsl`.
+fn reflect_into_square(p: Vec2) -> Vec2 {
+    let mut q = p;
+    if q.x.abs() > 1.0 {
+        q = Vec2::new(signed_like(2.0, q.x) - q.x, -q.y);
+    }
+    if q.y.abs() > 1.0 {
+        q = Vec2::new(-q.x, signed_like(2.0, q.y) - q.y);
+    }
+    q.clamp(Vec2::NEG_ONE, Vec2::ONE)
+}
+
+/// Unit direction of an octahedral position; a position outside the square is first brought
+/// back in ([`reflect_into_square`]).
 #[must_use]
 pub fn oct_decode(p: Vec2) -> Vec3 {
+    let p = reflect_into_square(p);
     let z = 1.0 - p.x.abs() - p.y.abs();
     let v = if z < 0.0 {
         Vec3::new(
-            (1.0 - p.y.abs()).copysign(p.x),
-            (1.0 - p.x.abs()).copysign(p.y),
+            signed_like(1.0 - p.y.abs(), p.x),
+            signed_like(1.0 - p.x.abs(), p.y),
             z,
         )
     } else {
@@ -215,19 +313,27 @@ pub fn oct_decode(p: Vec2) -> Vec3 {
 
 /// Quantizes an octahedral position to two `u16`.
 #[must_use]
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "plain operations: the shader twin is contracted by the driver, so no fused result is pinned"
+)]
 pub fn oct_pack(p: Vec2) -> [u16; 2] {
     [
-        quantize_unorm16(p.x.mul_add(0.5, 0.5)),
-        quantize_unorm16(p.y.mul_add(0.5, 0.5)),
+        quantize_unorm16(p.x * 0.5 + 0.5),
+        quantize_unorm16(p.y * 0.5 + 0.5),
     ]
 }
 
 /// Inverse of [`oct_pack`].
 #[must_use]
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "plain operations: the shader twin is contracted by the driver, so no fused result is pinned"
+)]
 pub fn oct_unpack(bits: [u16; 2]) -> Vec2 {
     Vec2::new(
-        (f32::from(bits[0]) / 65535.0).mul_add(2.0, -1.0),
-        (f32::from(bits[1]) / 65535.0).mul_add(2.0, -1.0),
+        (f32::from(bits[0]) / 65535.0) * 2.0 - 1.0,
+        (f32::from(bits[1]) / 65535.0) * 2.0 - 1.0,
     )
 }
 
@@ -245,7 +351,8 @@ pub fn bin_of(lambda_nm: f32) -> usize {
 impl ExitRecord {
     /// Builds a record without absorption from its unquantized parts.
     ///
-    /// `slope` is the derivative of the octahedral position per 100 nm and `weight` the
+    /// `slope` is the octahedral step of the direction between 510 and 610 nm
+    /// ([`DERIVATIVE_SPAN_NM`] apart, centred on [`REFERENCE_NM`]) and `weight` the
     /// absorption-free comb weight. [`Self::with_depth`] adds the optical-depth coefficients.
     #[must_use]
     pub fn new(
@@ -303,9 +410,13 @@ impl ExitRecord {
     ///
     /// The GPU twin is `pcb_optical_depth` of `shaders/path_cache/phase_b.wgsl`.
     #[must_use]
+    #[expect(
+        clippy::suboptimal_flops,
+        reason = "plain operations: the shader twin is contracted by the driver, so no fused result is pinned"
+    )]
     pub fn optical_depth(&self, alphas: [f32; DEPTH_LEN]) -> f32 {
         let depth = self.depths();
-        depth[0].mul_add(alphas[0], depth[1].mul_add(alphas[1], depth[2] * alphas[2]))
+        depth[0] * alphas[0] + (depth[1] * alphas[1] + depth[2] * alphas[2])
     }
 
     /// The exit direction at the reference wavelength.
@@ -314,14 +425,21 @@ impl ExitRecord {
         oct_decode(oct_unpack(self.dir_oct))
     }
 
-    /// The exit direction at `lambda_nm`: the reference direction plus the derivative term.
+    /// The exit direction at `lambda_nm`: the reference direction plus the stored step times the
+    /// material's shift at that wavelength.
     #[must_use]
-    pub fn direction_at(&self, lambda_nm: f32) -> Vec3 {
+    pub fn direction_at(&self, lambda_nm: f32, shift: &DispersionShift) -> Vec3 {
+        self.direction_at_shift(shift.at(lambda_nm))
+    }
+
+    /// The exit direction for a wavelength whose [`DispersionShift::at`] value is `shift`: the
+    /// reference direction plus the stored step times `shift`.
+    #[must_use]
+    pub fn direction_at_shift(&self, shift: f32) -> Vec3 {
         let ddir = Vec2::new(
             f16_bits_to_f32(self.ddir_dlambda[0]),
             f16_bits_to_f32(self.ddir_dlambda[1]),
         );
-        let shift = (lambda_nm - REFERENCE_NM) / DERIVATIVE_SPAN_NM;
         oct_decode(oct_unpack(self.dir_oct) + ddir * shift)
     }
 
@@ -350,12 +468,15 @@ impl ExitRecord {
     /// sees is this times `exp(-optical_depth)` at its wavelength (`shade::Shader`); the cover
     /// test reads this value alone.
     #[must_use]
+    #[expect(
+        clippy::suboptimal_flops,
+        reason = "plain operations: the shader twin is contracted by the driver, so no fused result is pinned"
+    )]
     pub fn weight_at(&self, lambda_nm: f32) -> f32 {
-        let weights = self.weights();
         if self.is_per_bin() {
             let bin = self.bin();
             return if bin_of(lambda_nm) == bin {
-                weights[bin]
+                f16_bits_to_f32(self.weight[bin])
             } else {
                 0.0
             };
@@ -364,7 +485,20 @@ impl ExitRecord {
         let lower_whole = position.floor().min(6.0);
         let fraction = position - lower_whole;
         let lower = whole_index(lower_whole);
-        weights[lower].mul_add(1.0 - fraction, weights[lower + 1] * fraction)
+        f16_bits_to_f32(self.weight[lower]) * (1.0 - fraction)
+            + f16_bits_to_f32(self.weight[lower + 1]) * fraction
+    }
+
+    /// `true` when this record stands for the branch with the folded signature `signature` at the
+    /// hero wavelength `lambda_hero`.
+    ///
+    /// A merged record covers its branch at every wavelength. A `PER_BIN` record covers it where
+    /// the hero lies in its bin. The transmittance and the stored weight never decide the cover:
+    /// a branch absorbed to nearly nothing is still covered. The GPU twin is `pcc_covered` of
+    /// `shaders/path_cache/complete.wgsl`.
+    #[must_use]
+    pub fn covers(&self, signature: u32, lambda_hero: f32) -> bool {
+        self.signature == signature && (!self.is_per_bin() || bin_of(lambda_hero) == self.bin())
     }
 
     /// `true` when the camera ray missed the stone and the record is the direct view.

@@ -9,6 +9,10 @@
 //! flag turns it on for any design. "Keep the girdle" and "Polish" are on, as in the tab, and
 //! the yield is not part of the score.
 //!
+//! `--keep-look` is the tab's "Keep the Design's Look": the search fine-tunes angles only and
+//! every candidate keeps each facet's share, the order of the rows and the proportions. Without
+//! it each candidate is judged against the design's look and the report says whether it kept it.
+//!
 //! The figures are measured the way the tab measures them: the search scores table-up under the
 //! canonical light pose, and the start and every candidate are re-scored at full quality (the
 //! tilt averages over four axes and 181 angles). A design with no material is scored with its
@@ -35,15 +39,16 @@ use crate::{
 };
 use pleochroma::color::metrics::FaceUpTone;
 use pleochroma_cut_core::{
-    AngleChange, Design, History, ObjectiveComponents, ObjectivePreset, OptimizeCandidate,
-    OptimizeResult, SearchHooks, ToneGoal, optimize::display_score, optimize_design_with,
+    AngleChange, Design, History, LookReport, ObjectiveComponents, ObjectivePreset,
+    OptimizeCandidate, OptimizeResult, RowSearch, SearchHooks, ShapeLimitKind, ToneGoal,
+    optimize::display_score, optimize_design_with,
 };
 use pleochroma_editor::{
     EditorSession,
     optimize_view::{
-        CandidateLine, RunForm, RunPlan, apply_candidate, baseline_line, build_run_plan,
-        candidate_lines, default_vary_anchored, measure_anchor_hinges, optimize_availability,
-        optimize_run_status, tone_lighting_label,
+        CandidateLine, RunForm, RunPlan, apply_candidate, attach_look_badges, baseline_line,
+        build_run_plan, candidate_lines, default_vary_anchored, look_lines, measure_anchor_hinges,
+        optimize_availability, optimize_run_status, tone_lighting_label,
     },
     retarget::plan::tier_display_names,
     solve_policy::design_to_gpu_planes_from_solved,
@@ -56,6 +61,9 @@ const FIGURE_DECIMALS: i32 = 2;
 
 /// The decimals of an angle in JSON.
 const JSON_ANGLE_DECIMALS: i32 = 4;
+
+/// The decimals of a share, a ratio or a proportion's change in JSON.
+const SHARE_DECIMALS: i32 = 4;
 
 /// The run plan for `args` against `design`, with the hinges anchored variation needs.
 ///
@@ -89,6 +97,7 @@ fn plan_for(
         tone: 0.0,
         vary_anchored,
         keep_girdle: true,
+        keep_look: args.keep_look,
         budget_text: &budget,
         starts: args.starts,
         seed_text: &seed,
@@ -97,6 +106,7 @@ fn plan_for(
         ranges: &[],
     };
     let mut plan = build_run_plan(design, &form, args.lighting).map_err(CliError::design)?;
+    apply_look_overrides(&mut plan, args);
     if plan.options.vary_anchored {
         // The stone is solved already; the hinges are measured exactly as the desktop's
         // Optimize tab measures them (`prepare_anchor_hinges`, which solves for itself).
@@ -104,6 +114,33 @@ fn plan_for(
         measure_anchor_hinges(&mut plan.options, design, solved, None);
     }
     Ok((plan, vary_anchored))
+}
+
+/// Puts the tuning flags of a keep-look run into `plan`.
+///
+/// The flags change nothing without `--keep-look`: the plan has no look guard then, and the
+/// parser has refused the flags already. A keep-look plan has no row search of its own;
+/// `--row-search` or `--row-share` gives it one.
+const fn apply_look_overrides(plan: &mut RunPlan, args: &OptimizeArgs) {
+    let Some(guard) = plan.options.look_guard.as_mut() else {
+        return;
+    };
+    if let Some(tolerance) = args.share_tolerance {
+        guard.share_tolerance = tolerance;
+    }
+    if let Some(floor) = args.share_floor {
+        guard.share_floor = floor;
+    }
+    if let Some(view) = args.share_view {
+        guard.share_view = view;
+    }
+    if args.row_search || args.row_share.is_some() {
+        let mut rows = RowSearch::DEFAULT;
+        if let Some(share) = args.row_share {
+            rows.budget_share = share;
+        }
+        plan.options.row_search = Some(rows);
+    }
 }
 
 /// The best candidate applied to a copy of `loaded`'s design, through the editor session (so
@@ -150,8 +187,22 @@ fn change_rows(design: &Design, changes: &[AngleChange]) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// The Look cell of a row: `kept` or `changed` from the row's badge, `-` without one.
+///
+/// A keep-look run gives its candidates no badge, because every one of them passed the gates;
+/// `kept_by_run` makes their cell read `kept`. The starting stone's row is always `-`.
+fn look_cell(line: &CandidateLine, kept_by_run: bool) -> String {
+    match &line.look {
+        Some(badge) if badge.kept => "kept",
+        Some(_) => "changed",
+        None if kept_by_run && line.rank != "Start" => "kept",
+        None => "-",
+    }
+    .to_string()
+}
+
 /// One row of the candidate table.
-fn line_cells(line: &CandidateLine) -> Vec<String> {
+fn line_cells(line: &CandidateLine, kept_by_run: bool) -> Vec<String> {
     vec![
         line.rank.clone(),
         line.score.clone(),
@@ -161,6 +212,7 @@ fn line_cells(line: &CandidateLine) -> Vec<String> {
         line.yield_loss.clone(),
         line.tone.clone(),
         line.changed.clone(),
+        look_cell(line, kept_by_run),
     ]
 }
 
@@ -197,6 +249,20 @@ fn search_summary(run: &Run<'_>) -> String {
     )
 }
 
+/// One indented line per line of the tooltip of every candidate whose look changed, headed by
+/// the candidate's rank; empty when every candidate kept its look.
+fn look_change_notes(candidates: &[CandidateLine]) -> String {
+    let mut look_notes = String::new();
+    for line in candidates {
+        if let Some(badge) = line.look.as_ref().filter(|badge| !badge.kept) {
+            for text_line in badge.tooltip.lines() {
+                let _ = writeln!(look_notes, "  {}: {text_line}", line.rank);
+            }
+        }
+    }
+    look_notes
+}
+
 /// The text report.
 fn text_report(run: &Run<'_>) -> String {
     let mut text = key_values(&[
@@ -218,9 +284,14 @@ fn text_report(run: &Run<'_>) -> String {
         ),
         ("Result", run.status.clone()),
     ]);
+    let mut candidates = candidate_lines(run.result);
+    attach_look_badges(&mut candidates, run.result, &run.loaded.design);
     let mut lines = vec![baseline_line(run.result)];
-    lines.extend(candidate_lines(run.result));
-    let rows: Vec<Vec<String>> = lines.iter().map(line_cells).collect();
+    lines.extend(candidates.iter().cloned());
+    let rows: Vec<Vec<String>> = lines
+        .iter()
+        .map(|line| line_cells(line, run.result.keep_look))
+        .collect();
     text.push('\n');
     text.push_str(&table(
         &[
@@ -232,6 +303,7 @@ fn text_report(run: &Run<'_>) -> String {
             "Yield loss",
             "Tone",
             "Changed",
+            "Look",
         ],
         &[
             Align::Left,
@@ -242,12 +314,17 @@ fn text_report(run: &Run<'_>) -> String {
             Align::Right,
             Align::Right,
             Align::Right,
+            Align::Left,
         ],
         &rows,
     ));
+    let look_notes = look_change_notes(&candidates);
+    if !look_notes.is_empty() {
+        let _ = write!(text, "\nLook changes:\n{look_notes}");
+    }
     if run.result.tone_before.is_some() {
         let weighted = run.result.tone_goal.map_or_else(String::new, |goal| {
-            format!(", weighted: the search favoured a {} stone", goal.label())
+            format!(", weighted: the search favored a {} stone", goal.label())
         });
         let _ = write!(
             text,
@@ -351,7 +428,72 @@ fn candidate_json(design: &Design, rank: usize, candidate: &OptimizeCandidate) -
         "mast_changes".to_string(),
         Value::from(candidate.mast_changes.len()),
     );
+    let look = candidate
+        .look
+        .as_ref()
+        .map_or(Value::Null, |report| look_json(design, report));
+    map.insert("look".to_string(), look);
     Value::Object(map)
+}
+
+/// The tier's name as JSON, `null` for an index the design does not have.
+fn tier_name_json(names: &[String], index: usize) -> Value {
+    names.get(index).map_or(Value::Null, |name| json!(name))
+}
+
+/// The wire name of a proportion a keep-look bound is about.
+const fn shape_kind_name(kind: ShapeLimitKind) -> &'static str {
+    match kind {
+        ShapeLimitKind::MeetMovement => "meet_movement",
+        ShapeLimitKind::Aspect => "aspect",
+        ShapeLimitKind::Table => "table",
+        ShapeLimitKind::Crown => "crown",
+        ShapeLimitKind::Pavilion => "pavilion",
+        ShapeLimitKind::Girdle => "girdle",
+    }
+}
+
+/// A candidate's look report as a JSON object.
+///
+/// `lines` are the same sentences the text report prints under its table.
+fn look_json(design: &Design, report: &LookReport) -> Value {
+    let names = tier_display_names(design);
+    let largest = report.largest_share_change.map(|share| {
+        json!({
+            "tier": tier_name_json(&names, share.tier),
+            "row": share.tier + 1,
+            "before": json_number(share.before, SHARE_DECIMALS),
+            "after": json_number(share.after, SHARE_DECIMALS),
+            "ratio": json_number(share.ratio, SHARE_DECIMALS),
+        })
+    });
+    let swaps: Vec<Value> = report
+        .order_swaps
+        .iter()
+        .map(|swap| {
+            json!({
+                "steeper": tier_name_json(&names, swap.steeper),
+                "shallower": tier_name_json(&names, swap.shallower),
+                "steeper_row": swap.steeper + 1,
+                "shallower_row": swap.shallower + 1,
+                "inversion_deg": json_number(swap.inversion_deg, JSON_ANGLE_DECIMALS),
+            })
+        })
+        .collect();
+    let shape_limit = report.shape_limit.map(|hit| {
+        json!({
+            "kind": shape_kind_name(hit.kind),
+            "change": json_number(hit.change, SHARE_DECIMALS),
+            "limit": json_number(hit.limit, SHARE_DECIMALS),
+        })
+    });
+    json!({
+        "kept": report.kept,
+        "largest_share_change": largest,
+        "order_swaps": swaps,
+        "shape_limit": shape_limit,
+        "lines": look_lines(report, &names),
+    })
 }
 
 /// The JSON report.
@@ -384,6 +526,7 @@ fn json_report(run: &Run<'_>) -> String {
         "best_start": run.result.best_start,
         "seed": run.args.seed,
         "vary_anchored": run.vary_anchored,
+        "keep_look": run.result.keep_look,
         "evaluations": outcome.evaluations,
         "polish_evaluations": outcome.polish_evaluations,
         "tone_lighting": lighting_name(run.result.lighting),
@@ -408,7 +551,7 @@ fn execute(loaded: &Loaded, catalogue: &Catalogue, args: &OptimizeArgs) -> Comma
     let analysis = analyze(design);
     analysis.require_stone(design)?;
     let (plan, vary_anchored) = plan_for(design, &analysis, args)?;
-    // The face-up tone is sized by the design's girdle diameter, like the Live Render.
+    // The face-up tone is sized by the design's girdle diameter, like the live render.
     let planes = design_to_gpu_planes_from_solved(design, analysis.require_stone(design)?);
     let gem = scoring.sized_gem(design, &planes);
     let result = optimize_design_with(
@@ -480,7 +623,9 @@ mod tests {
         outcome::{EXIT_DESIGN, EXIT_OK},
         testing,
     };
-    use pleochroma_cut_core::{CANONICAL_LIGHTING_PRESET, PreformSpec, ScheduleMeta};
+    use pleochroma_cut_core::{
+        CANONICAL_LIGHTING_PRESET, LookGuard, PreformSpec, ScheduleMeta, ShareView,
+    };
     use std::path::PathBuf;
 
     fn args(budget: usize) -> OptimizeArgs {
@@ -492,6 +637,12 @@ mod tests {
             seed: 0,
             vary_anchored: false,
             candidates: 1,
+            keep_look: false,
+            share_tolerance: None,
+            share_floor: None,
+            share_view: None,
+            row_search: false,
+            row_share: None,
             lighting: CANONICAL_LIGHTING_PRESET,
             json: false,
             out: None,
@@ -521,6 +672,90 @@ mod tests {
             plan.options.min_girdle_fraction.is_some(),
             "the girdle is kept"
         );
+    }
+
+    #[test]
+    fn keep_look_and_its_tuning_reach_the_plan() {
+        let design = testing::brilliant_at_172();
+        let analysis = analyze(&design);
+        let (free, _) = plan_for(&design, &analysis, &args(30)).expect("a plan");
+        assert_eq!(free.options.look_guard, None);
+        assert_eq!(free.options.row_search, None);
+        assert!(free.options.look_badges);
+
+        let mut wanted = args(30);
+        wanted.keep_look = true;
+        let (plain, _) = plan_for(&design, &analysis, &wanted).expect("a plan");
+        assert_eq!(plain.options.look_guard, Some(LookGuard::DEFAULT));
+        assert_eq!(
+            plain.options.row_search, None,
+            "the row search is asked for"
+        );
+        assert!(!plain.options.look_badges);
+
+        wanted.row_search = true;
+        let (rows, _) = plan_for(&design, &analysis, &wanted).expect("a plan");
+        assert_eq!(rows.options.row_search, Some(RowSearch::DEFAULT));
+        assert_eq!(rows.options.look_guard, Some(LookGuard::DEFAULT));
+        wanted.row_search = false;
+
+        wanted.share_tolerance = Some(0.3);
+        wanted.share_floor = Some(0.01);
+        wanted.share_view = Some(ShareView::TrueArea);
+        wanted.row_share = Some(0.25);
+        let (tuned, _) = plan_for(&design, &analysis, &wanted).expect("a plan");
+        assert_eq!(
+            tuned.options.look_guard,
+            Some(LookGuard {
+                share_tolerance: 0.3,
+                share_floor: 0.01,
+                keep_row_order: true,
+                share_view: ShareView::TrueArea,
+            })
+        );
+        assert_eq!(
+            tuned.options.row_search,
+            Some(RowSearch { budget_share: 0.25 }),
+            "a share alone turns the row search on"
+        );
+
+        wanted.keep_look = false;
+        let (free_again, _) = plan_for(&design, &analysis, &wanted).expect("a plan");
+        assert_eq!(
+            free_again.options.row_search, None,
+            "no row search without the look guard, whatever the flags say"
+        );
+    }
+
+    #[test]
+    fn a_free_report_has_a_look_column_and_a_json_look_per_candidate() {
+        let text = execute(&loaded(), &Catalogue::default(), &args(12))
+            .expect("searches")
+            .stdout;
+        let header = text
+            .lines()
+            .find(|line| line.starts_with("Rank"))
+            .expect("the table header");
+        assert!(header.ends_with("Look"), "{header}");
+        let start = text
+            .lines()
+            .find(|line| line.starts_with("Start"))
+            .expect("a Start row");
+        assert!(start.ends_with(" -"), "the start row has no badge: {start}");
+
+        let mut wanted = args(12);
+        wanted.json = true;
+        let json: Value = serde_json::from_str(
+            &execute(&loaded(), &Catalogue::default(), &wanted)
+                .expect("searches")
+                .stdout,
+        )
+        .expect("valid JSON");
+        assert_eq!(json["keep_look"], false);
+        for candidate in json["candidates"].as_array().expect("candidates") {
+            assert!(candidate["look"]["kept"].is_boolean(), "{candidate}");
+            assert!(candidate["look"]["lines"].is_array(), "{candidate}");
+        }
     }
 
     #[test]
@@ -581,7 +816,7 @@ mod tests {
         assert!(
             outcome
                 .stdout
-                .contains("the search favoured a lighter stone"),
+                .contains("the search favored a lighter stone"),
             "{}",
             outcome.stdout
         );

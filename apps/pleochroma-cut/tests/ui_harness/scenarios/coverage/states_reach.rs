@@ -19,7 +19,7 @@
 use super::{
     super::{Piece, existing_install, main_window},
     overlay_states::{
-        Base, NONE, State, deny, edit_tab, inspector, live_tab, open_cutting_mode, parameters,
+        Base, NONE, State, deny, design_tab, edit_tab, inspector, open_cutting_mode, parameters,
         press,
     },
     overlays, state_pieces,
@@ -33,9 +33,9 @@ use crate::support::{
 };
 use pleochroma_cut::{
     BodyColorEditorModel, CuttingModeModel, DeepSolveTierRow, EditorModel, ExportModel,
-    LibraryModel, LightingPresetItem, MainWindow, OptimizeModel, PerformanceFilterRow,
-    RetargetModel, SettingsModel, TiltModel, TiltVideoExportModel, VerdictModel, VerdictReasonData,
-    ViewportModel,
+    LibraryModel, LightingPresetItem, MainWindow, OptimizeCandidateRow, OptimizeModel,
+    PerformanceFilterRow, RetargetModel, SettingsModel, TiltModel, TiltVideoExportModel,
+    VerdictModel, VerdictReasonData, ViewportModel,
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::time::Duration;
@@ -107,7 +107,7 @@ fn press_in_scope(app: &HarnessApp, scope: &str, label: &str) -> bool {
     true
 }
 
-/// Unfolds the library list when the window put it on its rail. At 1366 px the Edit view's
+/// Unfolds the library list when the window put it on its rail. At 1366 px the Design place's
 /// auto-collapse rule (`library_wants_auto_collapse` in `window_state.slint`) folds the library,
 /// and `DiagramListView` (rows, hover menu, tags, filter bar) is then not instantiated. The rail's
 /// own button is pressed (the property is the fallback), then the layout is nudged so the rows
@@ -172,6 +172,64 @@ pub(super) fn optimize_ranges_custom(a: &HarnessApp) {
     optimize.set_ranges_open(true);
     optimize.invoke_ranges_toggled(true);
     pump(250);
+}
+
+/// The Optimize tab in the Advanced interface with "Keep the Design's Look (Angles Only)" ticked,
+/// the first row of WHAT MAY CHANGE. The model flag is set the way the session start sets it.
+pub(super) fn optimize_look_kept(a: &HarnessApp) {
+    inspector(a, 2);
+    a.ui().global::<OptimizeModel>().set_keep_look(true);
+    pump(250);
+}
+
+/// One candidate row of a finished run, already formatted, with the look chip of `look_state`
+/// (1 kept, 2 changed).
+fn look_candidate_row(
+    rank: &str,
+    look_state: i32,
+    look_label: &str,
+    look_tooltip: &str,
+) -> OptimizeCandidateRow {
+    OptimizeCandidateRow {
+        rank: rank.into(),
+        score: "0.512".into(),
+        windowing: "4.1".into(),
+        brilliance: "81.2".into(),
+        extinction: "9.0".into(),
+        yield_loss: "21.0".into(),
+        changed: "2 tiers".into(),
+        look_state,
+        look_label: look_label.into(),
+        look_tooltip: look_tooltip.into(),
+        ..OptimizeCandidateRow::default()
+    }
+}
+
+/// The Optimize tab of a free run (the switch off) with a finished result list: a candidate that
+/// keeps the look and one that changed it, whose chip says "Look changed" and whose tooltip lists
+/// what moved. The rows are set through the model, as the list is filled by a long search on the
+/// render thread; no run is behind them, so picking a row selects nothing.
+pub(super) fn optimize_look_changed_badge(a: &HarnessApp) {
+    inspector(a, 2);
+    let optimize = a.ui().global::<OptimizeModel>();
+    optimize.set_keep_look(false);
+    optimize.set_baseline_row(look_candidate_row("Start", 0, "", ""));
+    optimize.set_candidate_rows(ModelRc::new(VecModel::from(vec![
+        look_candidate_row(
+            "1",
+            1,
+            "Look kept",
+            "Every facet keeps its share within a fifth and the rows keep their order.",
+        ),
+        look_candidate_row(
+            "2",
+            2,
+            "Look changed",
+            "Girdle Mains: share +46 %\nRows reordered: Break and Main\nTable +9 points",
+        ),
+    ])));
+    optimize.set_has_results(true);
+    pump(300);
 }
 
 /// The verdict popover with a reason about a tier (its "Show") and a reason with a Fix. The badge
@@ -276,7 +334,7 @@ pub(super) const DENY_PIN: &[DenyRule] = &[deny(
 
 /// The one manufacturability warning the status details state lists; it is also the label of
 /// the popup's warning button.
-const DETAILS_WARNING: &str = "Tier 1 has a facet narrower than 0.1 mm.";
+pub(super) const DETAILS_WARNING: &str = "Tier 1 has a facet narrower than 0.1 mm.";
 
 /// Fills the models behind the status details popup (deep-solve row, warning, suggestion and
 /// saved path). A solve that ends late rewrites some of them, so the state fills them again.
@@ -297,7 +355,7 @@ fn fill_status_details(ui: &MainWindow) {
         .row_data(1)
         .unwrap_or_else(|| "Sapphire".into());
     editor.set_material_suggestion_name(material.clone());
-    editor.set_material_suggestion_text(format!("The catalogue says {material}.").into());
+    editor.set_material_suggestion_text(format!("The catalog says {material}.").into());
     if let Ok(dir) = std::env::current_dir() {
         let saved = dir.join("harness_saved.psdd");
         editor.set_last_saved_path(saved.to_string_lossy().as_ref().into());
@@ -572,7 +630,7 @@ fn export_custom_size(a: &HarnessApp) {
             .iter()
             .any(|preset| !preset.built_in)
     });
-    live_tab(a);
+    design_tab(a);
     let export = a.ui().global::<ExportModel>();
     export.set_is_open(true);
     pump(300);
@@ -596,7 +654,7 @@ fn export_custom_size(a: &HarnessApp) {
 /// opener, as the size is in [`export_custom_size`].
 #[cfg(feature = "adaptive-sampling")]
 fn export_adaptive(a: &HarnessApp) {
-    live_tab(a);
+    design_tab(a);
     let export = a.ui().global::<ExportModel>();
     export.set_is_open(true);
     pump(300);
@@ -608,7 +666,7 @@ fn export_adaptive(a: &HarnessApp) {
 /// Opening the dialog reseeds its controls from the settings, so the box is ticked after the
 /// opener, as in [`export_custom_size`].
 fn export_path_cache(a: &HarnessApp) {
-    live_tab(a);
+    design_tab(a);
     let export = a.ui().global::<ExportModel>();
     export.set_is_open(true);
     pump(300);
@@ -622,7 +680,7 @@ fn export_path_cache(a: &HarnessApp) {
 /// [`export_custom_size`].
 #[cfg(feature = "beam")]
 fn export_beam(a: &HarnessApp) {
-    live_tab(a);
+    design_tab(a);
     let export = a.ui().global::<ExportModel>();
     export.set_is_open(true);
     pump(300);
@@ -634,7 +692,7 @@ fn export_beam(a: &HarnessApp) {
 /// both ticked (set after the opener, which reseeds the controls).
 #[cfg(feature = "beam")]
 fn export_keep_beams(a: &HarnessApp) {
-    live_tab(a);
+    design_tab(a);
     let export = a.ui().global::<ExportModel>();
     export.set_is_open(true);
     pump(300);
@@ -648,7 +706,7 @@ fn export_keep_beams(a: &HarnessApp) {
 /// is greyed out and the note says it needs the Path-Traced renderer.
 #[cfg(feature = "beam")]
 fn export_beam_ray_traced(a: &HarnessApp) {
-    live_tab(a);
+    design_tab(a);
     let export = a.ui().global::<ExportModel>();
     export.set_is_open(true);
     pump(300);
@@ -762,9 +820,10 @@ fn panel_states() -> Vec<State> {
             scope: Some("ParametersPanel"),
             deny: NONE,
             open: |a| {
-                // Surface glare under 100 % and the head shadow off 16 degrees show the two
-                // sliders' "Reset to ..." links (inside the Viewer fold card, which opens by
-                // itself when a value is off its default); "Reset This Tab" opens Confirm and
+                // In the Advanced interface the Viewer fold card exists: surface glare under 100 %
+                // and the head shadow off 16 degrees show the two sliders' "Reset to ..." links
+                // (the card opens by itself when a value is off its default); "Reset This Tab"
+                // opens Confirm and
                 // Cancel. "Save Current…" (the SAVED LIGHTINGS title) opens the name row
                 // (SaveNameRow's field) with the "Include the camera pose" switch.
                 let settings = a.ui().global::<SettingsModel>();
@@ -808,12 +867,13 @@ fn panel_states() -> Vec<State> {
             deny: NONE,
             open: |a| {
                 // The Stone tab's library branch ("Show the Library Design As", its color) is
-                // shown while the viewport shows a library design. Rust clears the flag when the
-                // library preview is drawn, so the state sets it after that.
+                // shown while the picture shows a library design (`view_owner` 2). Rust sets the
+                // owner when the row's planes land, so the state sets it after that: the base's
+                // click opened the row for editing, and the picture goes back to the row.
                 parameters(a, 0);
-                a.ui()
-                    .global::<ViewportModel>()
-                    .set_shows_editor_design(false);
+                let viewport = a.ui().global::<ViewportModel>();
+                viewport.set_view_owner(2);
+                viewport.set_shows_editor_design(false);
                 pump(250);
             },
         },

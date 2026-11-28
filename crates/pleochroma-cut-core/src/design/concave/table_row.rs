@@ -60,9 +60,28 @@ fn labelled(part: &str, label: &str) -> Result<f64, String> {
 }
 
 impl ConcaveTier {
+    /// The cells a library angle-table row holds for this tier, the writer
+    /// [`Self::from_table_row`] inverts: `[angle, index, tool, tool_line]`, that is the angle
+    /// with its degree sign (`-42°`), the indices joined by `", "`, the tool code (`CYL`) and the
+    /// tool line (the four columns of [`Self::second_line_fields`] joined by two spaces). The
+    /// facet name and the notes are the tier's `name` and `instructions` as they are.
+    #[must_use]
+    pub fn table_cells(&self) -> [String; 4] {
+        [
+            format!("{}\u{b0}", self.angle_deg),
+            self.indices
+                .iter()
+                .map(f64::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+            self.tool.code().to_owned(),
+            self.second_line_fields().join("  "),
+        ]
+    }
+
     /// Rebuilds a tier from an angle-table row (see the module docs for what is rounded). The
     /// result is not validated: the caller's resolver does that
-    /// ([`crate::design::resolve_tiers_on_planes`]).
+    /// ([`crate::design::resolve_tiers_on_planes_in`]).
     ///
     /// # Errors
     ///
@@ -146,18 +165,9 @@ impl ConcaveTier {
 mod tests {
     use super::*;
 
-    /// The cells the library writes for `tier` (`apply_concave_rows` in the desktop app).
+    /// The cells the library writes for `tier`: the writer itself, [`ConcaveTier::table_cells`].
     fn cells(tier: &ConcaveTier) -> (String, String, String, String) {
-        (
-            format!("{}\u{b0}", tier.angle_deg),
-            tier.indices
-                .iter()
-                .map(f64::to_string)
-                .collect::<Vec<_>>()
-                .join(", "),
-            tier.tool.code().to_owned(),
-            tier.second_line_fields().join("  "),
-        )
+        tier.table_cells().into()
     }
 
     fn read_back(tier: &ConcaveTier) -> Result<ConcaveTier, String> {

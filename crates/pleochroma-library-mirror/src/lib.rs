@@ -53,7 +53,10 @@
 //!
 //! [`run_mirror_sync`] walks a keyset cursor (`LibraryRequest::SearchPage`, `id > cursor`) to
 //! exhaustion before syncing begins, rather than `OFFSET`-based paging -- a keyset walk can't skip
-//! or duplicate a row when another design is inserted server-side mid-walk.
+//! or duplicate a row when another design is inserted server-side mid-walk. The worker is not
+//! trusted to end the walk: every page must hold ids above the cursor that was sent, in strictly
+//! ascending order, and a `next_cursor` must be the page's last id; a page that breaks a rule, or
+//! a walk past a fixed row cap, fails the sync before anything is written.
 //!
 //! # Attachments: fetched eagerly, up to a size cap
 //!

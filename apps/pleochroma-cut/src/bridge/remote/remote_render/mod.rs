@@ -55,6 +55,9 @@ pub use connection::{
     connect_and_handshake, items_fitting, set_payload_choice, spawn_final_image_request,
     spawn_remote_connection, spawn_remote_render, test_connection, verify_announced,
 };
+// Only the live-pass client of the adaptive-sampling feature reads frames through this.
+#[cfg(feature = "adaptive-sampling")]
+pub use connection::poll_stream_frame;
 pub use types::{
     RemoteConnectionHandle, RemoteError, RemoteFinalImageRequest, RemoteRenderHandle,
     RemoteRenderRequest, RemoteStream, RemoteUpdate,

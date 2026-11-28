@@ -10,10 +10,7 @@
 use glam::{DVec2, Vec2};
 
 use super::{
-    beam::{
-        GpuKeptRegion, KEPT_FLAG_SUBTREE_COMPLETE, KEPT_MAX_VERTICES, KeptRegion, Leaf, PackedKept,
-        SpectralNode,
-    },
+    beam::{GpuKeptRegion, KEPT_MAX_VERTICES, KeptRegion, Leaf, PackedKept, SpectralNode},
     primary::TileRect,
 };
 use crate::renderer::path_cache::signature::pack_sig;
@@ -48,7 +45,6 @@ fn region_of(leaf: &Leaf) -> KeptRegion {
         len: u8::try_from(count).unwrap_or(u8::MAX),
         sig: leaf.sig,
         interval: leaf.spectrum,
-        subtree_complete: false,
     }
 }
 
@@ -116,8 +112,8 @@ impl KeptIndex {
     /// The index of the kept regions of `leaves`, the leaves of `tile` in canonical order.
     ///
     /// Every leaf contributes its image polygon (at most [`KEPT_MAX_VERTICES`] vertices, the same
-    /// bound as a `ConvexPolygon`) as an `f32` polygon with its signature and node interval;
-    /// `subtree_complete` is false. The per-pixel lists are ascending in region index.
+    /// bound as a `ConvexPolygon`) as an `f32` polygon with its signature and node interval. The
+    /// per-pixel lists are ascending in region index.
     #[must_use]
     pub fn from_leaves(tile: TileRect, leaves: &[Leaf]) -> Self {
         let regions: Vec<KeptRegion> = leaves.iter().map(region_of).collect();
@@ -280,6 +276,7 @@ pub fn kept_memberships(tile: TileRect, leaves: &[Leaf]) -> u64 {
 /// `tile_size`-pixel
 /// tiles over a frame `frame_width` pixels wide, so `tile_size` is the adaptive tile and the beam
 /// tile in one. A tile without an entry gets an empty index.
+#[cfg(any(test, beam_tests))]
 #[must_use]
 pub fn batch_kept_indices<L: AsRef<[Leaf]>>(
     tiles: &[TileRect],
@@ -301,7 +298,7 @@ pub fn batch_kept_indices<L: AsRef<[Leaf]>>(
 ///
 /// The entry is empty when the tile has none; the tile index is taken in the row-major grid of
 /// `tile_size`-pixel tiles over a frame `frame_width` pixels wide. The one rule of
-/// [`batch_kept_indices`] and of the pipeline's cancellable per-tile build, for owned and lent
+/// `batch_kept_indices` and of the pipeline's cancellable per-tile build, for owned and lent
 /// (`Cow`) leaves alike.
 #[must_use]
 pub fn tile_kept_index<L: AsRef<[Leaf]>>(
@@ -331,11 +328,7 @@ fn gpu_region(region: &KeptRegion) -> GpuKeptRegion {
         len: u32::from(region.len),
         first_node: u32::from(region.interval.first),
         last_node: u32::from(region.interval.last),
-        flags: if region.subtree_complete {
-            KEPT_FLAG_SUBTREE_COMPLETE
-        } else {
-            0
-        },
+        flags: 0,
         pad: [0; 2],
     }
 }

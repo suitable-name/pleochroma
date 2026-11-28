@@ -205,8 +205,9 @@ fn a_change_of_tools_alone_is_another_job() {
     );
 }
 
-/// The Tilt sweep of a concave stone is `evaluate_all_axes_profiles_geom` with the tools
-/// (bit for bit), and differs from the flat stone's sweep.
+/// The Tilt sweep of a concave stone is `evaluate_all_axes_profiles_geom` with the tools under
+/// the tilt standard (`canonical_environment`, not the scene's lighting), bit for bit, and
+/// differs from the flat stone's sweep.
 #[test]
 fn the_tilt_sweep_scores_the_stone_with_its_tools() {
     let s = stone();
@@ -225,7 +226,7 @@ fn the_tilt_sweep_scores_the_stone_with_its_tools() {
             tools: &s.tools,
         },
         &bare,
-        environment(),
+        canonical_environment(),
     );
     assert_eq!(carved.axes.len(), direct.len());
     for (axis, want) in carved.axes.iter().zip(&direct) {

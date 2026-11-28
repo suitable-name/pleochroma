@@ -1,4 +1,4 @@
-# Built-in color variants: quartz, opal, synthetics, glass, rutile (diamond is the lead's).
+# Built-in color variants: quartz, opal, synthetics, glass, rutile (diamond is in diamond.toml).
 # Schema: see ../color_variants.toml. Research: docs/color_variants/R4_quartz_diamond_opal_synthetics_glass.md.
 # Fit records: docs/color_variants/fit_records/quartz_diamond_opal_synthetics_glass.md (lane F4).
 #
@@ -8,10 +8,10 @@
 # wavelength row); keys are <material slug>.<label slug>. An isotropic host (opal, cubic zirconia, YAG,
 # glass) stores equal o_ray / e_ray sets with pleochroic = false; a uniaxial host stores o_ray (E perpendicular
 # to c) and e_ray (E parallel to c) with pleochroic = true, equal sets where the research shows no visible
-# pleochroism (citrine, prasiolite). estimated = true where any part rests on an estimate; entries from
+# pleochroism (citrine, prasiolite). estimated = true where any part rests on an estimate; the entries from
 # measured Caltech spectra of both rays (smoky, pink crystalline, opal, rutile brownish red-orange and
-# orange) are false.
-# DIAMOND: the lead's entries go below (none here).
+# orange) are also true, because their strength is chosen for the look.
+# Diamond entries are in diamond.toml.
 #
 # Estimated flag (one rule for every data file): `estimated = true` when the spectrum shape is NOT a measured
 # spectrum of that variety, OR the strength is NOT anchored (no concentration, no published color value, a factor
@@ -31,7 +31,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "o-ray measured (Anahi, Bolivia); e-ray and strength estimated.",
-  "o-ray: G. R. Rossman, Caltech Mineral Spectroscopy Server (CC BY-NC 4.0, DOI 10.7907/jywr-qq57), Anahi Mine, Bolivia, 6.17 mm slab, E perpendicular c, http://minerals.gps.caltech.edu/FILES/Visible/quartz/ameth.bo (reference_spectra/variant_amethyst_deep_siberian_eperpc.csv); 4 energy Gaussians fitted, constant baseline 0.217 A removed, rms 0.0041 A",
+  "o-ray: G. R. Rossman, Caltech Mineral Spectroscopy Server (CC BY-NC 4.0, DOI 10.7907/jywr-qq57), Anahi Mine, Bolivia, 6.17 mm slab, E perpendicular c, http://minerals.gps.caltech.edu/FILES/Visible/quartz/ameth.bo (data/reference_spectra/variant_amethyst_deep_siberian_eperpc.csv); 4 energy Gaussians fitted, constant baseline 0.217 A removed, rms 0.0041 A",
   "e-ray: no measured spectrum; the o-ray bands times the Report weights 1.0 / 1.0 / 0.7 / 0.5 (short-wavelength, violet, 545 nm, 950 nm bands) from docs/chromophores/research-2026-10-polarized-spectra.md (secondary); estimated",
   "Band positions (357, 545, 950 nm): Cox, J. Phys. C 10, 4631 (1977), as quoted in https://www.ncbi.nlm.nih.gov/pmc/articles/PMC7483767/; strength scaled to the face-up target (4.1 x the Anahi density); estimated",
 ]
@@ -62,7 +62,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "o-ray measured (Anahi, Bolivia); e-ray and strength estimated.",
-  "o-ray: G. R. Rossman, Caltech Mineral Spectroscopy Server (CC BY-NC 4.0, DOI 10.7907/jywr-qq57), Anahi Mine, Bolivia, 6.17 mm slab, E perpendicular c, http://minerals.gps.caltech.edu/FILES/Visible/quartz/ameth.bo (reference_spectra/variant_amethyst_deep_siberian_eperpc.csv); 4 energy Gaussians fitted, constant baseline 0.217 A removed, rms 0.0041 A",
+  "o-ray: G. R. Rossman, Caltech Mineral Spectroscopy Server (CC BY-NC 4.0, DOI 10.7907/jywr-qq57), Anahi Mine, Bolivia, 6.17 mm slab, E perpendicular c, http://minerals.gps.caltech.edu/FILES/Visible/quartz/ameth.bo (data/reference_spectra/variant_amethyst_deep_siberian_eperpc.csv); 4 energy Gaussians fitted, constant baseline 0.217 A removed, rms 0.0041 A",
   "e-ray: no measured spectrum; the o-ray bands times the Report weights 1.0 / 1.0 / 0.7 / 0.5 from docs/chromophores/research-2026-10-polarized-spectra.md (secondary); estimated",
   "Same color center as Deep Siberian at 0.5 x the Anahi density (a pale grade has no spectrum of its own); estimated",
 ]
@@ -93,7 +93,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Shape refitted from a secondary table; strength estimated.",
-  "Shape: the 19-point alpha(lambda) table of reference_spectra/citrine_annealed_amethyst.csv (docs/chromophores/research-2026-10-polarized-spectra.md section 4; user-delivered, secondary, unverified), refitted here with 4 energy Gaussians (log rms 0.06, within 10 % from 350 to 635 nm)",
+  "Shape: the 19-point alpha(lambda) table of data/reference_spectra/citrine_annealed_amethyst.csv (docs/chromophores/research-2026-10-polarized-spectra.md section 4; secondary, unverified), refitted here with 4 energy Gaussians (log rms 0.06, within 10 % from 350 to 635 nm)",
   "Cause: Fe3+ in iron oxide-hydroxide aggregates, Caltech https://minerals.gps.caltech.edu/Ametrine/Index.html; no polarized spectrum exists and the pleochroism of citrine is negligible: o and e sets are equal (stored pleochroic because the host is uniaxial)",
   "Strength: 7 x the table density, set by the face-up target (Madeira = deep orange-brown); estimated",
 ]
@@ -124,7 +124,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (GRR 2918).",
-  "G. R. Rossman, Caltech Mineral Spectroscopy Server (CC BY-NC 4.0, DOI 10.7907/jywr-qq57), GRR 2918, smoky quartz, Jack Rabbit Claim, Teller County, Colorado, 5.788 mm, E perpendicular c and E parallel c: http://minerals.gps.caltech.edu/FILES/Visible/quartz/Quartz2918%20perp%20c.asc and .../Quartz2918%20parallel%20c.asc (reference_spectra/variant_quartz_smoky_eperpc.csv, ..._eparc.csv)",
+  "G. R. Rossman, Caltech Mineral Spectroscopy Server (CC BY-NC 4.0, DOI 10.7907/jywr-qq57), GRR 2918, smoky quartz, Jack Rabbit Claim, Teller County, Colorado, 5.788 mm, E perpendicular c and E parallel c: http://minerals.gps.caltech.edu/FILES/Visible/quartz/Quartz2918%20perp%20c.asc and .../Quartz2918%20parallel%20c.asc (data/reference_spectra/variant_quartz_smoky_eperpc.csv, ..._eparc.csv)",
   "Fit: 4 (o) and 5 (e) energy Gaussians on 381-1050 nm with the Fresnel reflection loss (0.040 / 0.041 A) removed, rms 0.0016 / 0.0046 A; the e-ray absorbs 1.5-1.75 x more than the o-ray (measured)",
   "Cause: Al hole center [AlO4/h+]0, https://rruff.info/doclib/MinMag/Volume_41/41-319-301.htm (bands near 365, 428, 475, 650 nm); strength scaled to 0.43 x the very dark Caltech crystal for a typical smoky gem",
 ]
@@ -156,7 +156,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (GRR 2352).",
-  "G. R. Rossman, Caltech Mineral Spectroscopy Server (CC BY-NC 4.0, DOI 10.7907/jywr-qq57), GRR 2352, crystalline pink quartz, Mount Mica, Maine, 3.681 mm, E perpendicular c and E parallel c: http://minerals.gps.caltech.edu/FILES/Visible/quartz/Pink_quartz_2352_a.txt and .../Pink_quartz_2352_c.txt (reference_spectra/variant_quartz_pink_crystalline_eperpc.csv, ..._eparc.csv)",
+  "G. R. Rossman, Caltech Mineral Spectroscopy Server (CC BY-NC 4.0, DOI 10.7907/jywr-qq57), GRR 2352, crystalline pink quartz, Mount Mica, Maine, 3.681 mm, E perpendicular c and E parallel c: http://minerals.gps.caltech.edu/FILES/Visible/quartz/Pink_quartz_2352_a.txt and .../Pink_quartz_2352_c.txt (data/reference_spectra/variant_quartz_pink_crystalline_eperpc.csv, ..._eparc.csv)",
   "Fit: 3 energy Gaussians per ray on 390-1050 nm with the Fresnel reflection loss (0.040 / 0.041 A) removed, rms 0.0017 / 0.0012 A; the o-ray absorbs 2 x more at 525 nm than the e-ray (measured)",
   "Cause: P substitution plus an O- hole center (Caltech https://minerals.gps.caltech.edu/FILES/Visible/quartz/Index.html); replaces massive Rose Quartz (dropped); 0.7 x the measured density for a light pink stone",
 ]
@@ -216,7 +216,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (GRR 1824 cherry opal).",
-  "G. R. Rossman, Caltech Mineral Spectroscopy Server (CC BY-NC 4.0, DOI 10.7907/jywr-qq57), GRR 1824, cherry opal, Opal Mountain, San Bernardino County, California, 0.537 mm and 1.282 mm plates: http://minerals.gps.caltech.edu/FILES/Visible/opal/opal1824_537um.txt and .../opal1824_1282um.txt (reference_spectra/variant_opal_fire_red_0p537mm_iso.csv, ..._1p282mm_iso.csv)",
+  "G. R. Rossman, Caltech Mineral Spectroscopy Server (CC BY-NC 4.0, DOI 10.7907/jywr-qq57), GRR 1824, cherry opal, Opal Mountain, San Bernardino County, California, 0.537 mm and 1.282 mm plates: http://minerals.gps.caltech.edu/FILES/Visible/opal/opal1824_537um.txt and .../opal1824_1282um.txt (data/reference_spectra/variant_opal_fire_red_0p537mm_iso.csv, ..._1p282mm_iso.csv)",
   "Fit: 5 energy Gaussians fitted jointly to both plates (per-millimetre consistent) on 440-1000 nm, plate baselines 0.085 / 0.10 A (reflection plus scatter) removed, rms 0.0067 A",
   "Cause: Fe3+ in sub-microscopic hematite-like domains (Rossman, https://minerals.gps.caltech.edu/FILES/Visible/opal/Index.html); isotropic; strength 0.055 x the (very dense) cherry plate, set by the face-up target",
 ]
@@ -249,7 +249,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (GRR 1824 cherry opal).",
-  "G. R. Rossman, Caltech Mineral Spectroscopy Server (CC BY-NC 4.0, DOI 10.7907/jywr-qq57), GRR 1824, cherry opal, Opal Mountain, San Bernardino County, California, 0.537 mm and 1.282 mm plates: http://minerals.gps.caltech.edu/FILES/Visible/opal/opal1824_537um.txt and .../opal1824_1282um.txt (reference_spectra/variant_opal_fire_red_0p537mm_iso.csv, ..._1p282mm_iso.csv)",
+  "G. R. Rossman, Caltech Mineral Spectroscopy Server (CC BY-NC 4.0, DOI 10.7907/jywr-qq57), GRR 1824, cherry opal, Opal Mountain, San Bernardino County, California, 0.537 mm and 1.282 mm plates: http://minerals.gps.caltech.edu/FILES/Visible/opal/opal1824_537um.txt and .../opal1824_1282um.txt (data/reference_spectra/variant_opal_fire_red_0p537mm_iso.csv, ..._1p282mm_iso.csv)",
   "Fit: 5 energy Gaussians fitted jointly to both plates on 440-1000 nm, plate baselines 0.085 / 0.10 A removed, rms 0.0067 A",
   "Cause: Fe3+ in sub-microscopic hematite-like domains; isotropic; strength 0.25 x the cherry plate, set by the face-up target",
 ]
@@ -282,7 +282,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (rutile 250-2h d).",
-  "G. R. Rossman, Caltech Mineral Spectroscopy Server (CC BY-NC 4.0, DOI 10.7907/jywr-qq57), rutile 250-2h d, North Carolina, brownish red-orange, E perpendicular c and E parallel c: http://minerals.gps.caltech.edu/FILES/Visible/Rutile/Rutile%20250-2h%20d.a.txt and .../Rutile%20250-2h%20d.c.txt (reference_spectra/variant_rutile_brownish_red_orange_eperpc.csv, ..._eparc.csv)",
+  "G. R. Rossman, Caltech Mineral Spectroscopy Server (CC BY-NC 4.0, DOI 10.7907/jywr-qq57), rutile 250-2h d, North Carolina, brownish red-orange, E perpendicular c and E parallel c: http://minerals.gps.caltech.edu/FILES/Visible/Rutile/Rutile%20250-2h%20d.a.txt and .../Rutile%20250-2h%20d.c.txt (data/reference_spectra/variant_rutile_brownish_red_orange_eperpc.csv, ..._eparc.csv)",
   "Fit: 3 energy Gaussians per ray on 450-1100 nm (edge, broad visible shoulder, NIR plateau), Fresnel loss (0.175 / 0.210 A) removed, rms 0.0054 / 0.0042 A; the e-ray edge sits redward of the o-ray edge (measured)",
   "The sample thickness is unresolved (0.269 mm in the file header, 2.69 mm on the Caltech index page): the strength is NOT taken from the thickness; it is set by the face-up target (0.05 x the header-thickness density); Cr / Fe / V / Nb on Ti sites",
 ]
@@ -311,7 +311,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (rutile DV-1).",
-  "G. R. Rossman, Caltech Mineral Spectroscopy Server (CC BY-NC 4.0, DOI 10.7907/jywr-qq57), rutile DV-1, Graves Mountain, Georgia, orange, 0.040 mm, E perpendicular c and E parallel c: http://minerals.gps.caltech.edu/FILES/Visible/Rutile/Rutile%20DV1%20G%20raves%20Mtn%20perp%20c.asc and .../Rutile%20DV1%20Graves%20Mtn%20parallel%20c.asc (reference_spectra/variant_rutile_orange_dv1_eperpc.csv, ..._eparc.csv)",
+  "G. R. Rossman, Caltech Mineral Spectroscopy Server (CC BY-NC 4.0, DOI 10.7907/jywr-qq57), rutile DV-1, Graves Mountain, Georgia, orange, 0.040 mm, E perpendicular c and E parallel c: http://minerals.gps.caltech.edu/FILES/Visible/Rutile/Rutile%20DV1%20G%20raves%20Mtn%20perp%20c.asc and .../Rutile%20DV1%20Graves%20Mtn%20parallel%20c.asc (data/reference_spectra/variant_rutile_orange_dv1_eperpc.csv, ..._eparc.csv)",
   "Fit: 3 energy Gaussians per ray on 480-1100 nm, Fresnel loss (0.175 / 0.210 A) removed, rms 0.0026 / 0.0023 A; about 1.3 % other ions (Cr~Fe>V>Nb), opaque when thicker than 0.5 mm",
   "Strength: 0.004 x the 0.040 mm plate density (a pale, gem-transparent crystal of the same chemistry), set by the face-up target",
 ]
@@ -326,7 +326,7 @@ fit_record = "docs/color_variants/fit_records/quartz_diamond_opal_synthetics_gla
   ]
   e_ray = [
     { center_nm = 432.708, width_nm = 2512.96, peak = 0.878115, shape = "energy" },
-    { center_nm = 1500.0, width_nm = 12000.0, peak = 0.0319198, shape = "energy" },
+    { center_nm = 1500.0, width_nm = 12000.0, peak = 0.0319198, shape = "energy", stand_in = true },
     { center_nm = 552.377, width_nm = 4930.94, peak = 0.0379992, shape = "energy" },
   ]
 
@@ -369,7 +369,7 @@ estimated = true
 sources = [
   "Built from published band positions; strength estimated.",
   "Report p.11 (Ce4+/Ce3+ charge-transfer edge, 8.0 cm^-1 per wt% CeO2; secondary): docs/chromophores/quartz_diamond_zoisite_synthetics_glass.md (Report; secondary, unverified); edge as the 380 nm Gaussian (sigma 4500 cm^-1) of R4 section 5.1",
-  "Yellow = 0.3 wt% CeO2 of the 380 nm edge band alone (the 500 nm shoulder of R4 appears only at the higher Ce level); estimated",
+  "Yellow = 0.3 wt% CeO2 of the 380 nm edge band alone (the 500 nm shoulder of R4 appears only at the higher Ce level); the stored peak of 0.2175 per mm is the fitted value, 0.906 times 8.0 cm^-1 x 0.3 wt% (0.24 per mm); estimated",
 ]
 fit_record = "docs/color_variants/fit_records/quartz_diamond_opal_synthetics_glass.md#cubic-zirconia-ce-yellow"
 
@@ -393,7 +393,7 @@ estimated = true
 sources = [
   "Built from published band positions; strength estimated.",
   "Report p.11 (Ce4+/Ce3+ charge-transfer edge; secondary): docs/chromophores/quartz_diamond_zoisite_synthetics_glass.md (Report; secondary, unverified); R4 section 5.1 two-Gaussian edge (380 and 500 nm)",
-  "Orange = 0.55 wt% CeO2 of the 380 nm band plus 0.07 wt% of the 500 nm band (the 500 nm weight is fitted to the orange target; with the full Report weights it would be red); estimated",
+  "Orange = 0.55 wt% CeO2 of the 380 nm band plus 0.07 wt% of the 500 nm band (the 500 nm weight is fitted to the orange target; with the full Report weights it would be red); the stored 380 nm peak of 0.39875 per mm is 0.906 times 8.0 cm^-1 x 0.55 wt% (0.44 per mm), the same factor as Ce Yellow; estimated",
 ]
 fit_record = "docs/color_variants/fit_records/quartz_diamond_opal_synthetics_glass.md#cubic-zirconia-ce-orange"
 
@@ -742,7 +742,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Built from published band positions; strength estimated.",
-  "Elemental selenium in silicate glass: extinction about 20 L/mol/cm near 485 nm (soda-lime-silica) and about 80 near 500 nm (soda-strontia-silica), https://oa.tib.eu/renate/items/4645b348-ddcf-4719-9a64-920775412cfc (via search summary); Report p.29-30 entry 500 nm, FWHM 3000 cm^-1 (estimate): docs/chromophores/quartz_diamond_zoisite_synthetics_glass.md (Report; secondary, unverified)",
+  "Elemental selenium in silicate glass: extinction about 20 L/mol/cm near 485 nm (soda-lime-silica) and about 80 near 500 nm (soda-strontia-silica), https://oa.tib.eu/renate/items/4645b348-ddcf-4719-9a64-920775412cfc; Report p.29-30 entry 500 nm, FWHM 3000 cm^-1 (estimate): docs/chromophores/quartz_diamond_zoisite_synthetics_glass.md (Report; secondary, unverified)",
   "One band at 490 nm (sigma 1274 cm^-1, FWHM 3000), peak 0.6 cm^-1 (about 30 ppm effective Se0, R4 section 6); same entry on both glasses; estimated",
 ]
 fit_record = "docs/color_variants/fit_records/quartz_diamond_opal_synthetics_glass.md#glass-n-bk7-se-pink"
@@ -872,7 +872,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Built from published band positions; strength estimated.",
-  "Elemental selenium in silicate glass: extinction about 20 L/mol/cm near 485 nm (soda-lime-silica) and about 80 near 500 nm (soda-strontia-silica), https://oa.tib.eu/renate/items/4645b348-ddcf-4719-9a64-920775412cfc (via search summary); Report p.29-30 entry 500 nm, FWHM 3000 cm^-1 (estimate): docs/chromophores/quartz_diamond_zoisite_synthetics_glass.md (Report; secondary, unverified)",
+  "Elemental selenium in silicate glass: extinction about 20 L/mol/cm near 485 nm (soda-lime-silica) and about 80 near 500 nm (soda-strontia-silica), https://oa.tib.eu/renate/items/4645b348-ddcf-4719-9a64-920775412cfc; Report p.29-30 entry 500 nm, FWHM 3000 cm^-1 (estimate): docs/chromophores/quartz_diamond_zoisite_synthetics_glass.md (Report; secondary, unverified)",
   "One band at 490 nm (sigma 1274 cm^-1, FWHM 3000), peak 0.6 cm^-1 (about 30 ppm effective Se0, R4 section 6); same entry on both glasses; estimated",
 ]
 fit_record = "docs/color_variants/fit_records/quartz_diamond_opal_synthetics_glass.md#glass-f2-se-pink"

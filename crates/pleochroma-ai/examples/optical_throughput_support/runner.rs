@@ -91,7 +91,7 @@ impl State {
                     &input.material,
                     ObjectiveFidelity::Fast,
                     LightingPreset::IsoHemisphere,
-                    input.half_width,
+                    input.extent,
                 )
                 .map_err(|e| format!("prepare request {} fixture {fixture}: {e}", self.prepared))?;
             let submitted = scorer.try_submit(&mut work).map_err(|e| e.to_string())?;

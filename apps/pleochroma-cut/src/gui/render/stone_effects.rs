@@ -76,15 +76,18 @@ pub(in crate::gui) fn effects_from_controls(
 ) -> StoneRenderEffects {
     let settings = ui.global::<SettingsModel>();
     let axis = ui.global::<CrystalAxisModel>();
-    StoneRenderEffects::from_render_values(
-        settings.get_inclusion_sigma_s(),
-        settings.get_c_axis_override_enabled(),
-        settings.get_c_axis_tilt_deg(),
-        settings.get_c_axis_azimuth_deg(),
-        second_turn_from_controls(axis.get_second_set(), axis.get_second_deg()),
-        settings.get_girdle_frosted(),
-        settings.get_edge_rounding_radius(),
-    )
+    StoneRenderEffects::from_render_values(pleochroma_cut_core::RenderValues {
+        inclusion_sigma_s: settings.get_inclusion_sigma_s(),
+        c_axis_override_enabled: settings.get_c_axis_override_enabled(),
+        c_axis_tilt_deg: settings.get_c_axis_tilt_deg(),
+        c_axis_azimuth_deg: settings.get_c_axis_azimuth_deg(),
+        c_axis_second_azimuth_deg: second_turn_from_controls(
+            axis.get_second_set(),
+            axis.get_second_deg(),
+        ),
+        girdle_frosted: settings.get_girdle_frosted(),
+        edge_rounding_radius: settings.get_edge_rounding_radius(),
+    })
     .with_physics_of(&super::physics_effects_ui::physics_from_controls(ui, base))
 }
 
@@ -342,7 +345,15 @@ mod tests {
     use pleochroma_editor::EditorSession;
 
     fn haze() -> StoneRenderEffects {
-        StoneRenderEffects::from_render_values(0.5, true, 30.0, 120.0, None, true, 0.01)
+        StoneRenderEffects::from_render_values(pleochroma_cut_core::RenderValues {
+            inclusion_sigma_s: 0.5,
+            c_axis_override_enabled: true,
+            c_axis_tilt_deg: 30.0,
+            c_axis_azimuth_deg: 120.0,
+            c_axis_second_azimuth_deg: None,
+            girdle_frosted: true,
+            edge_rounding_radius: 0.01,
+        })
     }
 
     #[test]
@@ -398,8 +409,7 @@ mod tests {
         let second = EditorSession::fresh();
         let later = settings
             .legacy_stone_defaults()
-            .map(|legacy| legacy_migration_edits(&second.design, &legacy))
-            .unwrap_or_default();
+            .map_or_default(|legacy| legacy_migration_edits(&second.design, &legacy));
         assert_eq!(later.len(), 0);
         // The legacy keys stay in the file, untouched and unread.
         assert!(settings.girdle_frosted);
@@ -458,15 +468,16 @@ mod tests {
         let (set, degrees) = second_controls_for(&loaded);
         assert!(set);
         assert_eq!(degrees.to_bits(), 41.25f32.to_bits());
-        let written_back = StoneRenderEffects::from_render_values(
-            0.0,
-            true,
-            30.0,
-            120.0,
-            second_turn_from_controls(set, degrees),
-            false,
-            0.0,
-        );
+        let written_back =
+            StoneRenderEffects::from_render_values(pleochroma_cut_core::RenderValues {
+                inclusion_sigma_s: 0.0,
+                c_axis_override_enabled: true,
+                c_axis_tilt_deg: 30.0,
+                c_axis_azimuth_deg: 120.0,
+                c_axis_second_azimuth_deg: second_turn_from_controls(set, degrees),
+                girdle_frosted: false,
+                edge_rounding_radius: 0.0,
+            });
         assert_eq!(written_back, loaded);
         // So the GUI's write-back is no edit at all, and the Second Axis stays in the design.
         let mut session = EditorSession::fresh();

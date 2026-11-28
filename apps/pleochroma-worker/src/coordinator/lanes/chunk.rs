@@ -42,9 +42,11 @@ use glam::Vec3;
 use pleochroma_dispatch::{CancelToken, marginal_rate};
 use pleochroma_net::{
     SceneState,
+    client::accumulate::frames_tile,
     messages::{
         Cancel, ClientMessage, ContentHash, FrameHeader, NetError, RenderRequest, RequestIntent,
-        StreamConfig, StreamEvent, TransferMode, ZoningPayload, hash_hex, write_asset_message,
+        StreamConfig, StreamEvent, TransferMode, ZoningPayload, hash_hex,
+        write_asset_message_with_hash,
     },
     radiance::PayloadDecoder,
 };
@@ -211,16 +213,23 @@ impl<'a, F: FnMut() -> bool> PatientReader<'a, F> {
         Ok(())
     }
 
-    /// Writes `bytes` to the connection as one `ASSET` message -- see the module doc
-    /// comment's "Forwarding an HDR map" for the pacing, deadlines and cancellation.
+    /// Writes `bytes` to the connection as one `ASSET` message named by `hash` (the
+    /// content hash of `bytes`, already known to the caller, so they are not hashed again)
+    /// -- see the module doc comment's "Forwarding an HDR map" for the pacing, deadlines
+    /// and cancellation.
     ///
     /// # Errors
     ///
     /// The write failure (including a cancel mid-transfer); the connection is then out
     /// of sync and must be discarded.
-    pub(in crate::coordinator) fn send_asset(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+    pub(in crate::coordinator) fn send_asset(
+        &mut self,
+        bytes: &[u8],
+        hash: &ContentHash,
+    ) -> std::io::Result<()> {
         let mut paced = PacedWriter { reader: self };
-        write_asset_message(&mut paced, bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
+        write_asset_message_with_hash(&mut paced, bytes, hash)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
         paced.flush()?;
         self.last_traffic = Instant::now();
         Ok(())
@@ -278,7 +287,7 @@ pub(super) struct Reply {
     pub(super) done: u32,
     /// Whether `done` is a valid PREFIX of the request (every frame so far was contiguous
     /// from its start); a frame set that is not a prefix is only usable once complete, and
-    /// then only if its frames tile the request exactly (see [`frames_tile`]).
+    /// then only if its frames tile the request exactly (see [`frames_tile`](pleochroma_net::client::accumulate::frames_tile)).
     pub(super) prefix: bool,
     /// The worker's rendering rate, if measurable: the samples between its first and its
     /// last progress report that advanced the count, over the time between those two
@@ -411,7 +420,7 @@ pub(super) fn run_request(
 /// always reads it. A Ray-Traced scene carries none (it uses the base color).
 fn write_zones<W: Write>(conn: &mut W, request: &RenderRequest) -> Result<(), NetError> {
     ZoningPayload::for_scene(request.request_id, &request.scene).map_or(Ok(()), |payload| {
-        pleochroma_net::messages::write_message(
+        pleochroma_net::messages::write_control_message(
             conn,
             &ClientMessage::ZoningPayload(Box::new(payload)),
         )
@@ -458,7 +467,7 @@ fn forward_asset<F: FnMut() -> bool>(
         hash_hex(hash),
         bytes.len()
     );
-    reader.send_asset(&bytes).map_err(|e| {
+    reader.send_asset(&bytes, hash).map_err(|e| {
         ForwardAssetError::Transport(format!(
             "forwarding HDR map {} to worker #{worker_id}: {e}",
             hash_hex(hash)
@@ -611,22 +620,6 @@ fn fold_frame(
     reply.done += header.samples;
     reply.spans.push((header.first_sample, header.samples));
     Ok(())
-}
-
-/// Whether `spans` (`(first_sample, samples)` pairs) tile `[first, first + samples)`
-/// exactly: sorted by start they are contiguous, non-overlapping, and cover the whole
-/// range.
-fn frames_tile(spans: &mut [(u32, u32)], first: u32, samples: u32) -> bool {
-    spans.sort_unstable();
-    let spans: &[(u32, u32)] = spans;
-    let mut next = u64::from(first);
-    for &(start, len) in spans {
-        if u64::from(start) != next {
-            return false;
-        }
-        next += u64::from(len);
-    }
-    next == u64::from(first) + u64::from(samples)
 }
 
 /// The worker's rendering rate for a chunk of `samples`, from its first and its last

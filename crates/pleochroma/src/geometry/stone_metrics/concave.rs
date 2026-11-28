@@ -168,6 +168,16 @@ impl Poly {
         (out.v.len() >= 3).then_some(out)
     }
 
+    /// [`Poly::clip`] by value: a polygon with every vertex inside is returned
+    /// as it is, without the distance vector and the copy.
+    fn clip_owned(self, n: DVec3, m: f64, cut: Edge) -> Option<Self> {
+        if all_inside(&self.v, n, m) {
+            Some(self)
+        } else {
+            self.clip(n, m, cut)
+        }
+    }
+
     /// Replaces every [`Edge::Cut`] by hidden/visible runs: the part of the
     /// edge inside the later planes' polytope is where the neighbour across it
     /// is the removed volume (so a different facet); the rest borders another
@@ -242,22 +252,70 @@ fn visible_interval(p: DVec3, q: DVec3, planes: &[Plane]) -> (f64, f64) {
     (t0, t1)
 }
 
+/// Who owns a polygon lying in a plane of the tool it is split against.
+#[derive(Debug, Clone, Copy)]
+enum Tie {
+    /// A facet of the stone: against a tool plane of the same orientation the tool lies
+    /// behind the facet, inside the stone, and the polygon is the opening of its pocket
+    /// (removed); against the opposite orientation the tool lies in front of the stone
+    /// and touches it only (kept).
+    Facet,
+    /// A face of another tool: against a plane of the opposite orientation the two
+    /// tools touch face to face and the polygon is interior to their union (removed);
+    /// against the same orientation both faces bound the union and the tool with the
+    /// lower index keeps its face (`keep_same`).
+    Tool { keep_same: bool },
+}
+
+/// The polygon's outward normal, the distance within which it counts as lying in a
+/// plane, and the [`Tie`] rule.
+#[derive(Debug, Clone, Copy)]
+struct Coplanar {
+    normal: DVec3,
+    tol: f64,
+    tie: Tie,
+}
+
+impl Coplanar {
+    /// `Some(outside)` when every vertex lies within `tol` of the plane `n . x = m`:
+    /// whether the polygon then counts as outside that tool plane. `None` otherwise.
+    fn outside(&self, v: &[DVec3], n: DVec3, m: f64) -> Option<bool> {
+        if !v.iter().all(|&p| (n.dot(p) - m).abs() <= self.tol) {
+            return None;
+        }
+        let same = n.dot(self.normal) > 0.0;
+        Some(match self.tie {
+            Tie::Facet => !same,
+            Tie::Tool { keep_same } => same && keep_same,
+        })
+    }
+}
+
 /// The convex pieces of `poly` outside the convex polytope: `poly n h1 n .. n
 /// h(k-1) n !hk` for `k = 1..m`, disjoint, their union `poly \ T~`.
 ///
 /// A polygon wholly outside one plane is returned as is (this is also what
-/// keeps an untouched ring's exact vertices).
-fn split_outside(poly: Poly, tool: &Polytope) -> Vec<Poly> {
-    if tool
-        .planes
-        .iter()
-        .any(|&(n, m)| poly.v.iter().all(|&p| n.dot(p) - m > 0.0))
-    {
-        return vec![poly];
+/// keeps an untouched ring's exact vertices). A polygon lying in a plane is
+/// classified by `coplanar` instead of by the sign of rounding noise.
+fn split_outside(poly: Poly, tool: &Polytope, coplanar: Coplanar) -> Vec<Poly> {
+    for &(n, m) in &tool.planes {
+        let apart = coplanar
+            .outside(&poly.v, n, m)
+            .unwrap_or_else(|| poly.v.iter().all(|&p| n.dot(p) - m > 0.0));
+        if apart {
+            return vec![poly];
+        }
     }
     let mut out = Vec::new();
     let mut rem = poly;
     for (k, &(n, m)) in tool.planes.iter().enumerate() {
+        if let Some(outside) = coplanar.outside(&rem.v, n, m) {
+            if outside {
+                out.push(rem);
+                return out;
+            }
+            continue;
+        }
         let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
         for &p in &rem.v {
             let d = n.dot(p) - m;
@@ -297,7 +355,7 @@ fn faces(pt: &Polytope) -> Vec<Poly> {
         let v = n.cross(u);
         let foot = pt.centre + n * (m - n.dot(pt.centre));
         // `u x v = n`, so this order is counter-clockwise about `n`.
-        let mut poly = Some(Poly::new(
+        let mut poly = Poly::new(
             vec![
                 foot - u * big - v * big,
                 foot + u * big - v * big,
@@ -305,21 +363,49 @@ fn faces(pt: &Polytope) -> Vec<Poly> {
                 foot - u * big + v * big,
             ],
             Edge::Hidden,
-        ));
+        );
+        // Bounding sphere of the current polygon: a plane it lies well inside of
+        // cannot clip it, so the per-vertex test is skipped.
+        let mut sphere = bounding_sphere(&poly.v);
+        let mut alive = true;
         for (j, &(n2, m2)) in pt.planes.iter().enumerate() {
-            if j != i {
-                poly = poly.and_then(|p| p.clip(n2, m2, Edge::Hidden));
+            if j == i || n2.dot(sphere.0) - m2 + sphere.1 < -1e-9 * pt.radius {
+                continue;
+            }
+            if all_inside(&poly.v, n2, m2) {
+                continue;
+            }
+            if let Some(clipped) = poly.clip(n2, m2, Edge::Hidden) {
+                poly = clipped;
+                sphere = bounding_sphere(&poly.v);
+            } else {
+                alive = false;
+                break;
             }
         }
-        if let Some(mut p) = poly
-            && p.vector_area().length() > min_area
-        {
+        if alive && poly.vector_area().length() > min_area {
             // Generated geometry, not a stone vertex: nothing to keep exact.
-            p.touched = false;
-            out.push(p);
+            poly.touched = false;
+            out.push(poly);
         }
     }
     out
+}
+
+/// Centre (the mean of the vertices) and radius (the largest distance from the
+/// centre to a vertex) of a sphere containing the polygon `v`.
+fn bounding_sphere(v: &[DVec3]) -> (DVec3, f64) {
+    let centre = centroid(v);
+    let reach = v
+        .iter()
+        .map(|&p| (p - centre).length())
+        .fold(0.0_f64, f64::max);
+    (centre, reach)
+}
+
+/// Whether every vertex of `v` satisfies `n . x <= m`.
+fn all_inside(v: &[DVec3], n: DVec3, m: f64) -> bool {
+    v.iter().all(|&p| n.dot(p) - m <= 0.0)
 }
 
 /// Volume of the tessellated tool (test support: it is the "constant" a
@@ -366,8 +452,19 @@ fn push_ring(out: &mut SolidMesh, facet: usize, ring: Vec<DVec3>, centre: DVec3,
     reason = "two passes (flat facets, tool surfaces) sharing one output mesh and snap parameters"
 )]
 pub(super) fn build(planes: &[Plane], tools: &[ToolPrimitive], mesh: &SolidMesh) -> SolidStatus {
-    let polytopes: Vec<Option<Polytope>> =
-        tools.iter().map(|t| polytope(t, TOOL_SEGMENTS)).collect();
+    // An exact repeat of an earlier tool adds no volume and would put every face of
+    // the pair on the other's planes; the first one stands.
+    let polytopes: Vec<Option<Polytope>> = tools
+        .iter()
+        .enumerate()
+        .map(|(k, t)| {
+            if tools[..k].contains(t) {
+                None
+            } else {
+                polytope(t, TOOL_SEGMENTS)
+            }
+        })
+        .collect();
 
     let (mut lo, mut hi) = (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY));
     for &p in &mesh.positions {
@@ -404,9 +501,14 @@ pub(super) fn build(planes: &[Plane], tools: &[ToolPrimitive], mesh: &SolidMesh)
             if (normal.dot(pt.centre) - offset).abs() > pt.radius {
                 continue;
             }
+            let coplanar = Coplanar {
+                normal,
+                tol: grid,
+                tie: Tie::Facet,
+            };
             pieces = pieces
                 .into_iter()
-                .flat_map(|p| split_outside(p, pt))
+                .flat_map(|p| split_outside(p, pt, coplanar))
                 .collect();
         }
         if pieces.len() == 1 && !pieces[0].touched {
@@ -436,13 +538,22 @@ pub(super) fn build(planes: &[Plane], tools: &[ToolPrimitive], mesh: &SolidMesh)
         }
         let facet = planes.len() + k;
         for face in faces(pt) {
+            // A face lying in a plane of the stone is not a surface of the carved stone:
+            // the tool's cap there is the opening of a pocket, or the tool only touches.
+            if p_planes
+                .iter()
+                .any(|&(n, m)| face.v.iter().all(|&p| (n.dot(p) - m).abs() <= grid))
+            {
+                continue;
+            }
+            let face_normal = face.vector_area().normalize_or_zero();
             // Clip to P, then keep what lies outside every other tool.
             let mut inside_p = Some(face);
             for &(n, m) in &p_planes {
                 if n.dot(pt.centre) - m < -pt.radius {
                     continue;
                 }
-                inside_p = inside_p.and_then(|p| p.clip(n, m, Edge::Visible));
+                inside_p = inside_p.and_then(|p| p.clip_owned(n, m, Edge::Visible));
             }
             let Some(inside_p) = inside_p else { continue };
             let mut pieces = vec![inside_p];
@@ -451,9 +562,14 @@ pub(super) fn build(planes: &[Plane], tools: &[ToolPrimitive], mesh: &SolidMesh)
                 if j == k || (other.centre - pt.centre).length() > other.radius + pt.radius {
                     continue;
                 }
+                let coplanar = Coplanar {
+                    normal: face_normal,
+                    tol: grid,
+                    tie: Tie::Tool { keep_same: k < j },
+                };
                 pieces = pieces
                     .into_iter()
-                    .flat_map(|p| split_outside(p, other))
+                    .flat_map(|p| split_outside(p, other, coplanar))
                     .collect();
             }
             for p in pieces.into_iter().filter_map(finalise) {
@@ -490,5 +606,129 @@ pub(super) fn build(planes: &[Plane], tools: &[ToolPrimitive], mesh: &SolidMesh)
             vertex_count: corners.len(),
             volume: volume.is_finite().then_some(volume),
         }
+    }
+}
+
+#[cfg(test)]
+mod face_clip_tests {
+    use glam::{DVec3, Vec3};
+
+    use super::{Edge, Plane, Poly, Polytope, TOOL_SEGMENTS, faces, polytope};
+    use crate::geometry::tool::{ToolPrimitive, ToolSweep};
+
+    /// The faces of `pt` by plain [`Poly::clip`] against every other plane.
+    fn faces_reference(pt: &Polytope) -> Vec<Poly> {
+        let big = 4.0 * pt.radius;
+        let min_area = 1e-14 * pt.radius * pt.radius;
+        let mut out = Vec::new();
+        for (i, &(n, m)) in pt.planes.iter().enumerate() {
+            let u = n.any_orthonormal_vector();
+            let v = n.cross(u);
+            let foot = pt.centre + n * (m - n.dot(pt.centre));
+            let mut poly = Some(Poly::new(
+                vec![
+                    foot - u * big - v * big,
+                    foot + u * big - v * big,
+                    foot + u * big + v * big,
+                    foot - u * big + v * big,
+                ],
+                Edge::Hidden,
+            ));
+            for (j, &(n2, m2)) in pt.planes.iter().enumerate() {
+                if j != i {
+                    poly = poly.and_then(|p| p.clip(n2, m2, Edge::Hidden));
+                }
+            }
+            if let Some(mut p) = poly
+                && p.vector_area().length() > min_area
+            {
+                p.touched = false;
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    fn bits(v: DVec3) -> [u64; 3] {
+        [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()]
+    }
+
+    fn assert_same_polys(a: &Poly, b: &Poly, label: &str) {
+        assert_eq!(a.v.len(), b.v.len(), "{label}: vertex count");
+        for (p, q) in a.v.iter().zip(&b.v) {
+            assert_eq!(bits(*p), bits(*q), "{label}: vertex");
+        }
+        assert_eq!(a.e, b.e, "{label}: edges");
+        assert_eq!(a.touched, b.touched, "{label}: touched");
+    }
+
+    /// `faces` returns, bit for bit, what the plain clip loop returns.
+    #[test]
+    fn faces_equal_the_faces_of_the_plain_clip_loop() {
+        let axis = Vec3::new(0.3, -0.5, 0.8).normalize();
+        let centre = Vec3::new(0.2, -0.1, 0.4);
+        let shapes = [
+            ToolPrimitive::ball(centre, 0.45),
+            ToolPrimitive::cylinder(centre, axis, 0.3, 0.8),
+            ToolPrimitive::frustum(centre, axis, 0.5, 0.2, 0.6),
+            ToolPrimitive::bicone(centre, axis, 0.5, 0.6),
+            ToolPrimitive::bicone(centre, axis, 0.5, 0.4).with_sweep(
+                ToolSweep::AlongAxis,
+                0.2,
+                Vec3::ZERO,
+            ),
+            ToolPrimitive::ball(centre, 0.4).with_sweep(ToolSweep::AcrossAxis, 0.3, Vec3::X),
+        ];
+        for tool in shapes {
+            for segments in [TOOL_SEGMENTS, 8] {
+                let pt = polytope(&tool, segments).expect("a valid tool has a polytope");
+                let want = faces_reference(&pt);
+                let got = faces(&pt);
+                assert_eq!(got.len(), want.len(), "{tool:?} at {segments}: face count");
+                for (a, b) in got.iter().zip(&want) {
+                    assert_same_polys(a, b, &format!("{tool:?} at {segments}"));
+                }
+            }
+        }
+    }
+
+    /// `clip_owned` and `clip` agree when the plane misses, cuts and removes the polygon.
+    #[test]
+    fn clip_owned_equals_clip() {
+        let square = Poly::new(
+            vec![
+                DVec3::new(-1.0, -1.0, 0.0),
+                DVec3::new(1.0, -1.0, 0.0),
+                DVec3::new(1.0, 1.0, 0.0),
+                DVec3::new(-1.0, 1.0, 0.0),
+            ],
+            Edge::Hidden,
+        );
+        let planes: [Plane; 3] = [(DVec3::X, 2.0), (DVec3::X, 0.25), (DVec3::X, -2.0)];
+        for (k, &(n, m)) in planes.iter().enumerate() {
+            let by_ref = square.clip(n, m, Edge::Visible);
+            let by_value = square.clone().clip_owned(n, m, Edge::Visible);
+            match (by_ref, by_value) {
+                (Some(a), Some(b)) => assert_same_polys(&a, &b, &format!("plane {k}")),
+                (None, None) => {}
+                _ => panic!("plane {k}: one clip kept the polygon, the other removed it"),
+            }
+        }
+        assert!(
+            square
+                .clone()
+                .clip_owned(DVec3::X, 2.0, Edge::Visible)
+                .is_some()
+        );
+        assert!(
+            square
+                .clone()
+                .clip_owned(DVec3::X, -2.0, Edge::Visible)
+                .is_none()
+        );
+        let cut = square
+            .clip_owned(DVec3::X, 0.25, Edge::Visible)
+            .expect("a cut keeps a part");
+        assert!(cut.touched);
     }
 }

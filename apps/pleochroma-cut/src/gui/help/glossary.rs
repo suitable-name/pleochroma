@@ -113,8 +113,7 @@ pub fn entries() -> &'static [GlossaryEntry] {
         manual::chapters()
             .iter()
             .find(|chapter| chapter.stem == topics::GLOSSARY)
-            .map(|chapter| parse_glossary(&chapter.parsed))
-            .unwrap_or_default()
+            .map_or_default(|chapter| parse_glossary(&chapter.parsed))
     })
 }
 

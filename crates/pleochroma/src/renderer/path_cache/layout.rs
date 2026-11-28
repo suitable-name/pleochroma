@@ -304,19 +304,19 @@ fn is_prefix_sum(offsets: &[u32], total: u32) -> bool {
 pub fn tile_rect(width: u32, height: u32, tile: u32, index: u32) -> (u32, u32, u32, u32) {
     let tile = tile.max(1);
     let tiles_x = width.div_ceil(tile).max(1);
-    let x0 = (index % tiles_x) * tile;
-    let y0 = (index / tiles_x) * tile;
+    let x0 = (index % tiles_x).saturating_mul(tile);
+    let y0 = (index / tiles_x).saturating_mul(tile);
     (
         x0.min(width),
         y0.min(height),
-        (x0 + tile).min(width),
-        (y0 + tile).min(height),
+        x0.saturating_add(tile).min(width),
+        y0.saturating_add(tile).min(height),
     )
 }
 
-/// Number of tiles of a frame.
+/// Number of tiles of a frame (saturating at `u32::MAX`).
 #[must_use]
 pub const fn tile_count(width: u32, height: u32, tile: u32) -> u32 {
     let tile = if tile == 0 { 1 } else { tile };
-    width.div_ceil(tile) * height.div_ceil(tile)
+    width.div_ceil(tile).saturating_mul(height.div_ceil(tile))
 }

@@ -89,7 +89,7 @@ const GROUP_TILT: &str = "Optics, tilt average over 4 axes and 181 angles";
 /// The heading of the tilt averages for a range of `range_deg` each way: the heading of every
 /// tilt at 90, else one that names the range and its angle count (2 x range + 1). A table of
 /// `&'static str`, because a figure's group is static.
-fn tilt_group(range_deg: u8) -> &'static str {
+const fn tilt_group(range_deg: u8) -> &'static str {
     match range_deg {
         15 => "Optics, tilt average to ±15° over 4 axes and 31 angles",
         20 => "Optics, tilt average to ±20° over 4 axes and 41 angles",
@@ -303,6 +303,11 @@ fn measure_within(
     let environment = lighting.studio(1.0, CANONICAL_LIGHT_YAW, CANONICAL_LIGHT_PITCH);
     let table_up =
         evaluate_gem_optical_metrics_finished(stone, gem, 0.0, TABLE_UP_PITCH, environment);
+    if !table_up.measured {
+        return Err(CliError::design(
+            "the stone cannot be measured: it has no facet planes",
+        ));
+    }
     let aset_grid = if aset_grid {
         evaluate_aset_spot_grid_finished(stone, gem, 0.0, TABLE_UP_PITCH, environment)
     } else {
@@ -1163,7 +1168,7 @@ mod tests {
         };
         assert_eq!(neighbour_pairs(&grid), 0);
         grid.blue[0] = Some(0.0);
-        assert_eq!(neighbour_pairs(&grid), 0, "one spot has no neighbour");
+        assert_eq!(neighbour_pairs(&grid), 0, "one spot has no neighbor");
         grid.blue[ASET_GRID] = Some(0.5);
         grid.blue[ASET_GRID + 1] = Some(1.0);
         assert_eq!(neighbour_pairs(&grid), 2);

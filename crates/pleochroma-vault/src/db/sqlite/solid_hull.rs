@@ -4,16 +4,11 @@
 //! `diagram_details`, and `crate::model::solid_hull` for the types this module encodes
 //! into it.
 
-use super::Database;
+use super::{Database, solid_extents::ids_json};
 use crate::model::solid_hull::{SOLID_HULL_VERSION, SolidHull};
 use anyhow::{Context, Result};
-use rusqlite::{Connection, Row, params, params_from_iter};
+use rusqlite::{Connection, Row, params};
 use std::collections::BTreeMap;
-
-/// Most `?` placeholders bound into one `IN (...)` list. A whole catalogue (about 3,300
-/// ids) in one statement is otherwise close to SQLite's default variable limit on older
-/// builds; one extra placeholder per statement carries the version filter.
-const ID_CHUNK: usize = 500;
 
 /// Reads one `SELECT entry_id, vertices, vertex_count` row. `None` if the vertices BLOB does
 /// not decode (bad length or a non-finite coordinate) or its vertex count disagrees with the
@@ -65,8 +60,9 @@ pub(super) fn write_hull(
 }
 
 impl Database {
-    /// Reads the cached [`SolidHull`] of every id in `ids` that has a current row, in
-    /// batches of at most 500 ids per statement (one `?` per id).
+    /// Reads the cached [`SolidHull`] of every id in `ids` that has a current row, in ONE
+    /// statement however many ids there are (the ids travel as one JSON array bound to
+    /// `json_each`).
     ///
     /// A missing row, one whose `hull_version` differs from [`SOLID_HULL_VERSION`], or one
     /// with an invalid/corrupt blob, is ABSENT from the map -- the caller treats both as
@@ -77,42 +73,42 @@ impl Database {
     ///
     /// Returns an error if preparing the statement or querying fails.
     pub fn solid_hulls_for(&self, ids: &[i64]) -> Result<BTreeMap<i64, SolidHull>> {
-        let version = i64::from(SOLID_HULL_VERSION);
         let mut found = BTreeMap::new();
-        for chunk in ids.chunks(ID_CHUNK) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let sql = format!(
+        if ids.is_empty() {
+            return Ok(found);
+        }
+        let mut stmt = self
+            .conn
+            .prepare_cached(
                 "SELECT entry_id, vertices, vertex_count
                  FROM diagram_solid_hull
-                 WHERE hull_version = ? AND entry_id IN ({placeholders})"
-            );
-            let mut stmt = self
-                .conn
-                .prepare(&sql)
-                .context("Failed to prepare the solid-hulls lookup")?;
-            let bound = std::iter::once(version).chain(chunk.iter().copied());
-            let rows = stmt
-                .query_map(params_from_iter(bound), read_row)
-                .context("Failed to query solid hulls")?;
-            for row in rows {
-                if let Some((entry_id, hull)) = row.context("Failed to read a solid-hull row")? {
-                    found.insert(entry_id, hull);
-                }
+                 WHERE hull_version = ?1 AND entry_id IN (SELECT value FROM json_each(?2))",
+            )
+            .context("Failed to prepare the solid-hulls lookup")?;
+        let rows = stmt
+            .query_map(
+                params![i64::from(SOLID_HULL_VERSION), ids_json(ids)],
+                read_row,
+            )
+            .context("Failed to query solid hulls")?;
+        for row in rows {
+            if let Some((entry_id, hull)) = row.context("Failed to read a solid-hull row")? {
+                found.insert(entry_id, hull);
             }
         }
         Ok(found)
     }
 
-    /// Persists `entry_id`'s measured convex hull in one `INSERT ... ON CONFLICT DO UPDATE`,
-    /// stamping the row with [`SOLID_HULL_VERSION`].
+    /// Test helper: persists `entry_id`'s measured convex hull alone in one
+    /// `INSERT ... ON CONFLICT DO UPDATE`, stamping the row with [`SOLID_HULL_VERSION`]. The
+    /// store the application uses is [`Self::save_solid_extents_and_hull`].
     ///
     /// # Errors
     ///
     /// Returns an error if the underlying `INSERT ... ON CONFLICT` fails (for example,
     /// `entry_id` names no `diagram_entries` row).
-    pub fn save_solid_hull(
+    #[cfg(test)]
+    pub(super) fn save_solid_hull(
         &self,
         entry_id: i64,
         hull: &SolidHull,
@@ -127,16 +123,13 @@ mod tests {
     use super::*;
     use crate::model::entry::FacetingDiagramEntry;
 
+    /// An in-memory database: nothing is written to disk, so the returned path is empty and
+    /// `cleanup` removes nothing.
     fn temp_db() -> (Database, std::path::PathBuf) {
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "pleochroma-vault-solid-hull-test-{}-{n}.sqlite",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
-        let db = Database::new(Some(path.to_str().unwrap())).unwrap();
-        (db, path)
+        (
+            Database::new(Some(":memory:")).unwrap(),
+            std::path::PathBuf::new(),
+        )
     }
 
     fn add_entry(db: &Database, label: &str) -> i64 {

@@ -135,7 +135,7 @@ enum Step {
     Next,
     /// The curves of `staged` are measured on a worker thread.
     Measure {
-        staged: RenderJobFile,
+        staged: Box<RenderJobFile>,
         axes: Vec<u32>,
         generation: u64,
     },
@@ -341,8 +341,7 @@ fn planned_output(ui: &MainWindow, job: &RenderJobFile) -> Result<PathBuf, Strin
 pub(super) fn wanted_output(job: &RenderJobFile, template_name: &str) -> PathBuf {
     let folder = Path::new(&job.output)
         .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_default();
+        .map_or_default(Path::to_path_buf);
     match &job.kind {
         JobKind::Still(_) => {
             let name = if Path::new(template_name).extension().is_none() {
@@ -366,12 +365,10 @@ pub(super) fn distinct_path(path: PathBuf, taken: &[PathBuf]) -> PathBuf {
     }
     let stem = path
         .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|stem| stem.to_string_lossy().into_owned());
     let extension = path
         .extension()
-        .map(|extension| format!(".{}", extension.to_string_lossy()))
-        .unwrap_or_default();
+        .map_or_default(|extension| format!(".{}", extension.to_string_lossy()));
     for number in 2_u32.. {
         let candidate = path.with_file_name(format!("{stem} ({number}){extension}"));
         if !taken.contains(&candidate) {
@@ -576,8 +573,7 @@ fn preview_one(
     let path = distinct_path(planned_output(ui, &staged)?, taken);
     let file_name = path
         .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|name| name.to_string_lossy().into_owned());
     let row = JobCopyPreview {
         material: material.into(),
         label: staged.label.as_str().into(),
@@ -718,7 +714,7 @@ fn run_next(ui: &MainWindow) {
                 axes,
                 generation,
             } => {
-                spawn_measure(ui, staged, axes, move |ui, result| {
+                spawn_measure(ui, *staged, axes, move |ui, result| {
                     on_measured(ui, generation, result);
                 });
                 return;
@@ -762,7 +758,7 @@ fn plan_step(ui: &MainWindow, run: &VideoRun, material: &str) -> Result<Step, St
     edit.curves = Some(placeholder_curves(axes.len()));
     let staged = apply_edit(&run.source, &edit)?;
     Ok(Step::Measure {
-        staged,
+        staged: Box::new(staged),
         axes,
         generation: run.generation,
     })

@@ -19,7 +19,7 @@ use super::{
     FINAL_TOP, PASSES, REFINE_TOP, REL_TOL,
     pareto::sanitize,
     piece::{ASSIGNMENTS, Norm, best_pick, stone_value},
-    rank::{as_layout, flatten_groups, rank_indices_within, take_indices},
+    rank::{Valuer, as_layout, flatten_groups, rank_indices_valued, take_indices},
     shaped::parallel::run_lanes_dynamic,
     tree::{Bar, Leaf, Slab, Tree, layout_from_tree, to_canonical},
     types::{
@@ -390,7 +390,10 @@ fn refine_with_pool(
         }
     }
     let refined = layout_from_tree(rough, settings, layout.cut_order, &tree, pool);
-    if refined.total_volume_mm3 > layout.total_volume_mm3 {
+    // The refinement maximised the valued sum, so it is accepted on that sum: a turn into the
+    // preferred orientation at a small loss of raw volume is an improvement.
+    let valuer = Valuer::of(pool);
+    if valuer.value(&refined) > valuer.value(layout) {
         refined
     } else {
         layout.clone()
@@ -454,6 +457,17 @@ pub fn refine_capped(
     within
 }
 
+/// [`final_ranking_valued`] without caps and without rules.
+#[cfg(test)]
+#[must_use]
+pub fn final_ranking<L: Borrow<RoughLayout>>(
+    refined: Vec<RoughLayout>,
+    flat: &[L],
+    refined_indices: &[usize],
+) -> Vec<RoughLayout> {
+    final_ranking_valued(refined, flat, refined_indices, LayoutCaps::NONE, &[])
+}
+
 /// The final ranked top 10 of `refined`.
 ///
 /// Refinement can merge two compositions into one; when fewer than
@@ -464,42 +478,19 @@ pub fn refine_capped(
 ///
 /// `flat` may hold layouts or references to them (see [`flatten_groups`]); only the layouts
 /// that end up in the result are cloned.
+///
+/// Only the layouts `caps` admits (a design cap and a stone cap) are kept, ranked by their value
+/// under the orientation rules of `designs` (see [`Valuer`]), in the refined list and in the
+/// top-up pool alike.
 #[must_use]
-pub fn final_ranking<L: Borrow<RoughLayout>>(
-    refined: Vec<RoughLayout>,
-    flat: &[L],
-    refined_indices: &[usize],
-) -> Vec<RoughLayout> {
-    final_ranking_within(refined, flat, refined_indices, LayoutCaps::NONE)
-}
-
-/// [`final_ranking`] keeping only layouts of at most `max_designs` different designs, in the
-/// refined list and in the top-up pool alike.
-#[must_use]
-pub fn final_ranking_capped<L: Borrow<RoughLayout>>(
-    refined: Vec<RoughLayout>,
-    flat: &[L],
-    refined_indices: &[usize],
-    max_designs: usize,
-) -> Vec<RoughLayout> {
-    final_ranking_within(
-        refined,
-        flat,
-        refined_indices,
-        LayoutCaps::designs_only(max_designs),
-    )
-}
-
-/// [`final_ranking`] keeping only the layouts `caps` admits (its design cap and its stone
-/// cap), in the refined list and in the top-up pool alike.
-#[must_use]
-pub fn final_ranking_within<L: Borrow<RoughLayout>>(
+pub fn final_ranking_valued<L: Borrow<RoughLayout>>(
     refined: Vec<RoughLayout>,
     flat: &[L],
     refined_indices: &[usize],
     caps: LayoutCaps,
+    designs: &[CandidateDesign],
 ) -> Vec<RoughLayout> {
-    let keep = rank_indices_within(&refined, FINAL_TOP, caps);
+    let keep = rank_indices_valued(&refined, FINAL_TOP, caps, designs);
     if keep.len() >= FINAL_TOP || refined_indices.len() >= flat.len() {
         return take_indices(refined, &keep);
     }
@@ -515,7 +506,7 @@ pub fn final_ranking_within<L: Borrow<RoughLayout>>(
         .filter(|(_, done)| !**done)
         .map(|(layout, _)| as_layout(layout));
     let pool: Vec<&RoughLayout> = refined.iter().chain(unrefined).collect();
-    rank_indices_within(&pool, FINAL_TOP, caps)
+    rank_indices_valued(&pool, FINAL_TOP, caps, designs)
         .into_iter()
         .map(|i| pool[i].clone())
         .collect()
@@ -560,7 +551,7 @@ pub fn finish_plan_lanes(
     let all = sanitize(designs);
     let (flat, group_of) = flatten_groups(groups);
     let caps = settings.caps();
-    let ranked = rank_indices_within(&flat, usize::MAX, caps);
+    let ranked = rank_indices_valued(&flat, usize::MAX, caps, &all);
     let split = ranked.len().min(REFINE_TOP);
     let refined = run_lanes_dynamic(
         (0..split).collect(),
@@ -580,5 +571,11 @@ pub fn finish_plan_lanes(
         },
         on_progress,
     )?;
-    Some(final_ranking_within(refined, &flat, &ranked[..split], caps))
+    Some(final_ranking_valued(
+        refined,
+        &flat,
+        &ranked[..split],
+        caps,
+        &all,
+    ))
 }

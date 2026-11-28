@@ -14,7 +14,7 @@ use core::{
 
 use pleochroma::geometry::plane::tier_is_crown_side;
 
-use super::{ConstraintTier, Design};
+use super::{ConstraintTier, Design, is_girdle_angle, is_horizontal_angle};
 
 mod table_row;
 
@@ -432,26 +432,22 @@ pub enum TierRef {
 }
 
 impl ConstraintTier {
-    /// Whether this is the table: a crown-side tier at exactly `+0`. A
+    /// Whether this is the table: a crown-side tier at `+0` ([`is_horizontal_angle`]). A
     /// sign-negative zero is the culet, so the sign matters
     /// ([`tier_is_crown_side`]).
     ///
     /// A method, not a field, so the many `ConstraintTier` literals stay valid.
     #[must_use]
     pub const fn is_table(&self) -> bool {
-        self.angle_deg == 0.0 && tier_is_crown_side(self.angle_deg)
+        is_horizontal_angle(self.angle_deg) && tier_is_crown_side(self.angle_deg)
     }
 
-    /// Whether this is a girdle tier: a flat tier at exactly `+-90` degrees. It is cut with the
+    /// Whether this is a girdle tier: a flat tier at `+-90` degrees ([`is_girdle_angle`]). It is cut with the
     /// pavilion ([`Design::cutting_order`]), and the first one sets the stone's size
     /// ([`Design::sizing_tier`]).
     #[must_use]
-    #[expect(
-        clippy::float_cmp,
-        reason = "a girdle is authored as exactly +-90 degrees; the exact value is the rule"
-    )]
     pub const fn is_girdle(&self) -> bool {
-        self.angle_deg.abs() == 90.0
+        is_girdle_angle(self.angle_deg)
     }
 }
 

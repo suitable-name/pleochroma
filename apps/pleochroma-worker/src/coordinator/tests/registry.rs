@@ -33,6 +33,7 @@ fn register(registry: &Registry, backend: Backend) -> (u32, TcpStream) {
             peer: None,
             label: None,
             payload_encoding: PayloadEncoding::Raw,
+            source_differs: false,
         },
         Box::new(near),
         None,

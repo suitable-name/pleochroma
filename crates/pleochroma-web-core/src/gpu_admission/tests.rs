@@ -879,7 +879,7 @@ fn scattering_spec(name: &str) -> SceneSpec {
 
 #[test]
 fn scene_needs_follow_scattering_hdr_and_frosted_facets() {
-    let plain = scene_needs(&spec_with("Diamond")).expect("a catalogue stone resolves");
+    let plain = scene_needs(&spec_with("Diamond")).expect("a catalog stone resolves");
     assert_eq!(plain.class, ISOTROPIC_CLASS);
     assert!(plain.features.is_empty());
 

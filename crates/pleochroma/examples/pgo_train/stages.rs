@@ -7,29 +7,32 @@ use crate::stages_extra::{TRAINING_N_D, procedural_hdr_map};
 use glam::{DVec3, Vec3};
 use pleochroma::{
     geometry::{
-        GpuFacetPlane, cuts::StandardGemCuts, girdle_facet_finishes, meet_solver, stone_metrics,
-        tool::StoneGeometry,
+        GpuFacetPlane,
+        cuts::StandardGemCuts,
+        girdle_facet_finishes, meet_solver, stone_metrics,
+        tool::{StoneGeometry, ToolPrimitive},
     },
     optics::{
+        fluorescence::Fluorescence,
         materials::GemMaterial,
         raytracer::{
-            Camera, EnvironmentSource, FacetFinish, HERO_WAVELENGTH_ROTATION_STREAM,
-            LightingPreset, PIXEL_JITTER_X_ROTATION_STREAM, PIXEL_JITTER_Y_ROTATION_STREAM,
-            build_plane_soa, cranley_patterson_rotate, hash_u32, low_discrepancy_base2,
-            radical_inverse_base, trace_spectral_ray_with_finish_soa,
+            Camera, EnvironmentSource, Estimator, FacetFinish, LightingPreset, build_plane_soa,
+            set_default_estimator, surface::SurfaceScene,
         },
     },
     renderer::{
+        adaptive::{AdaptiveSettings, NoiseMetric},
+        cpu_frame::{
+            render_adaptive_surface, scatter_interleaved, trace_pixels_interleaved_surface,
+        },
         denoise::{AtrousDenoiser, AtrousParams, GBuffers},
+        frame_scene::FrameScene,
         guide_pass::generate_guide_buffers_geom_with_index,
         tonemap::tonemap_to_rgba,
     },
     simd::PlanesSoA32,
 };
-use std::{
-    sync::atomic::{AtomicUsize, Ordering},
-    time::Instant,
-};
+use std::time::Instant;
 
 /// Scales `base` by `scale`, rounding to the nearest integer and never going below
 /// `min` -- every stage's frame sizes/iteration counts stay at least `min` so a tiny
@@ -39,7 +42,7 @@ use std::{
     clippy::cast_sign_loss,
     reason = "scale is a small positive PGO_SCALE factor; the rounded product is far below u32::MAX and saturating is fine"
 )]
-fn scaled(base: u32, scale: f32, min: u32) -> u32 {
+pub fn scaled(base: u32, scale: f32, min: u32) -> u32 {
     ((base as f32 * scale).round() as u32).max(min)
 }
 
@@ -47,138 +50,92 @@ fn scaled(base: u32, scale: f32, min: u32) -> u32 {
 ///
 /// `plane_soa` is built once per cut and shared by every frame traced against those
 /// `planes`, so the training run does not rebuild it per sample.
-struct TraceJob<'a> {
-    camera: &'a Camera,
-    planes: &'a [GpuFacetPlane],
-    plane_soa: &'a PlanesSoA32,
-    finishes: &'a [FacetFinish],
-    material: &'a GemMaterial,
+pub struct TraceJob<'a> {
+    pub camera: &'a Camera,
+    pub planes: &'a [GpuFacetPlane],
+    pub plane_soa: &'a PlanesSoA32,
+    pub finishes: &'a [FacetFinish],
+    pub material: &'a GemMaterial,
     /// The environment sampled on a ray miss: the analytic studio rig
     /// (`LightingPreset::studio`) or an HDR map (`EnvironmentSource::HdrMap`).
-    lighting: EnvironmentSource<'a>,
-    width: u32,
-    height: u32,
-    spp: u32,
-    max_bounces: u32,
+    pub lighting: EnvironmentSource<'a>,
+    pub width: u32,
+    pub height: u32,
+    pub spp: u32,
+    pub max_bounces: u32,
 }
 
-/// One traced row: radiance sums plus the primary-hit guide values.
-struct Row {
-    y: usize,
-    accum: Vec<Vec3>,
-    depth: Vec<f32>,
-    normal: Vec<Vec3>,
-    facet: Vec<i32>,
-}
-
-/// A traced frame: per-pixel radiance sums plus the primary-hit guide values.
-struct Frame {
-    accum: Vec<Vec3>,
-    depth: Vec<f32>,
-    normal: Vec<Vec3>,
-    facet: Vec<i32>,
-}
-
-/// Traces one row with the viewer's own seed/jitter construction.
-fn trace_row(job: &TraceJob<'_>, y: usize) -> Row {
-    let w = job.width as usize;
-    let lighting = job.lighting;
-    let mut row = Row {
-        y,
-        accum: vec![Vec3::ZERO; w],
-        depth: vec![1.0e6f32; w],
-        normal: vec![Vec3::ZERO; w],
-        facet: vec![-1i32; w],
-    };
-    let row_base = u32::try_from(y).expect("a row index fits u32") * job.width;
-    for x in 0..job.width {
-        let pixel = row_base + x;
-        let rot_across = low_discrepancy_base2(hash_u32(pixel ^ PIXEL_JITTER_X_ROTATION_STREAM));
-        let rot_down = low_discrepancy_base2(hash_u32(pixel ^ PIXEL_JITTER_Y_ROTATION_STREAM));
-        let rot_hero = low_discrepancy_base2(hash_u32(pixel ^ HERO_WAVELENGTH_ROTATION_STREAM));
-        let mut primary = None;
-        for sample in 0..job.spp {
-            let seed = hash_u32(pixel.wrapping_mul(0x9e37_79b9) ^ sample.wrapping_mul(0x85eb_ca6b));
-            let jx = cranley_patterson_rotate(low_discrepancy_base2(sample), rot_across) - 0.5;
-            let jy = cranley_patterson_rotate(radical_inverse_base(sample, 3), rot_down) - 0.5;
-            let hero = cranley_patterson_rotate(radical_inverse_base(sample, 5), rot_hero);
-            let ray = job.camera.generate_ray(
-                x as f32,
-                y as f32,
-                job.width as f32,
-                job.height as f32,
-                jx,
-                jy,
-            );
-            row.accum[x as usize] += trace_spectral_ray_with_finish_soa(
-                ray,
-                job.planes,
-                job.plane_soa,
-                job.finishes,
-                job.material,
-                job.max_bounces,
-                lighting,
-                seed,
-                hero,
-                Some(&mut primary),
-            );
-        }
-        if let Some(h) = primary {
-            row.depth[x as usize] = h.t;
-            row.normal[x as usize] = h.normal;
-            row.facet[x as usize] = i32::try_from(h.facet_idx).unwrap_or(-1);
-        }
+/// The [`FrameScene`] the apps build for `job`.
+pub const fn frame_scene<'a>(job: &TraceJob<'a>) -> FrameScene<'a> {
+    FrameScene {
+        camera: job.camera,
+        width: job.width,
+        height: job.height,
+        planes: job.planes,
+        facet_finishes: job.finishes,
+        material: job.material,
+        max_bounces: job.max_bounces,
+        environment: job.lighting,
     }
-    row
 }
 
-/// Traces every row of the frame, rows handed out through a shared counter.
-fn trace_frame(job: &TraceJob<'_>) -> Frame {
+/// Traces every pixel of the frame through the production frame loop
+/// (`cpu_frame::trace_pixels_interleaved_surface`), one interleaved partition per thread.
+///
+/// The frame uses the process default estimator: the apps' exit collection while `main`'s
+/// default stands, `Branching` inside [`train_branching_fallback`]. Returns the summed
+/// radiance per pixel.
+fn trace_frame(job: &TraceJob<'_>) -> Vec<Vec3> {
+    trace_frame_with(job, &[], SurfaceScene::IDEAL)
+}
+
+/// [`trace_frame`] for a stone with `tools` (concave tiers) and a `surface` (ground or rough
+/// facets, abraded edges), the extras the apps hand the frame loop.
+pub fn trace_frame_with(
+    job: &TraceJob<'_>,
+    tools: &[ToolPrimitive],
+    surface: SurfaceScene<'_>,
+) -> Vec<Vec3> {
     let threads = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
-    let next_row = AtomicUsize::new(0);
-    let rows: Vec<Row> = std::thread::scope(|s| {
-        let handles: Vec<_> = (0..threads)
-            .map(|_| {
-                let next_row = &next_row;
+    let stride = u32::try_from(threads).unwrap_or(u32::MAX);
+    let scene = frame_scene(job);
+    let partitions: Vec<(u32, Vec<Vec3>)> = std::thread::scope(|s| {
+        let scene = &scene;
+        #[expect(
+            clippy::needless_collect,
+            reason = "all threads must be started before the first join"
+        )]
+        let handles: Vec<_> = (0..stride)
+            .map(|first_pixel| {
                 s.spawn(move || {
-                    let mut out = Vec::new();
-                    loop {
-                        let y = next_row.fetch_add(1, Ordering::Relaxed);
-                        if y >= job.height as usize {
-                            break;
-                        }
-                        out.push(trace_row(job, y));
-                    }
-                    out
+                    let sums = trace_pixels_interleaved_surface(
+                        scene,
+                        (tools, Fluorescence::none(), surface),
+                        job.plane_soa,
+                        first_pixel,
+                        stride,
+                        0,
+                        job.spp,
+                    );
+                    (first_pixel, sums)
                 })
             })
             .collect();
         handles
             .into_iter()
-            .flat_map(|h| h.join().expect("trace thread panicked"))
+            .map(|h| h.join().expect("trace thread panicked"))
             .collect()
     });
-    let pixels = (job.width * job.height) as usize;
-    let w = job.width as usize;
-    let mut frame = Frame {
-        accum: vec![Vec3::ZERO; pixels],
-        depth: vec![1.0e6; pixels],
-        normal: vec![Vec3::ZERO; pixels],
-        facet: vec![-1; pixels],
-    };
-    for row in rows {
-        let span = row.y * w..(row.y + 1) * w;
-        frame.accum[span.clone()].copy_from_slice(&row.accum);
-        frame.depth[span.clone()].copy_from_slice(&row.depth);
-        frame.normal[span.clone()].copy_from_slice(&row.normal);
-        frame.facet[span].copy_from_slice(&row.facet);
+    let mut accum = vec![Vec3::ZERO; (job.width as usize) * (job.height as usize)];
+    for (first_pixel, sums) in &partitions {
+        scatter_interleaved(&mut accum, *first_pixel, stride, sums);
     }
-    frame
+    accum
 }
 
 /// `material` with the render's stone-size rule applied for "no size set". All training
 /// materials are `ModelUnit`, so no planes are read.
-fn sized_for_training(material: GemMaterial) -> GemMaterial {
+pub fn sized_for_training(material: GemMaterial) -> GemMaterial {
     pleochroma::render_setup::material_for_stone(material, 0.0, &[])
 }
 
@@ -222,7 +179,8 @@ pub fn train_tracer(scale: f32) -> f32 {
     let spp = std::env::var("PLEOCHROMA_SAMPLES")
         .ok()
         .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or_else(|| scaled(16, scale, 1));
+        .unwrap_or_else(|| scaled(16, scale, 1))
+        .max(1);
     let max_bounces = scaled(24, scale.max(0.5), 4);
 
     let cuts = [
@@ -260,25 +218,24 @@ pub fn train_tracer(scale: f32) -> f32 {
                     max_bounces,
                 };
                 let t0 = Instant::now();
-                let frame = trace_frame(&job);
-                let avg: Vec<Vec3> = frame.accum.iter().map(|v| *v / spp as f32).collect();
-                // Every second preset denoises with a path signature (the `frame_denoise`
-                // path); the other keeps the signature-less early-return branch covered.
-                let guides = (i == 1).then(|| {
-                    generate_guide_buffers_geom_with_index(
-                        width,
-                        height,
-                        &camera,
-                        StoneGeometry::planes_only(planes),
-                        TRAINING_N_D,
-                    )
-                });
+                let accum = trace_frame(&job);
+                let avg: Vec<Vec3> = accum.iter().map(|v| *v / spp as f32).collect();
+                // The guide prepass the apps run; every second preset denoises with its path
+                // signature (the `frame_denoise` path), the other keeps the signature-less
+                // early-return branch covered.
+                let guides = generate_guide_buffers_geom_with_index(
+                    width,
+                    height,
+                    &camera,
+                    StoneGeometry::planes_only(planes),
+                    TRAINING_N_D,
+                );
                 let g = GBuffers {
                     color: &avg,
-                    depth: &frame.depth,
-                    normal: &frame.normal,
-                    facet_id: &frame.facet,
-                    path_sig: guides.as_ref().map(|g| g.path_sig.as_slice()),
+                    depth: &guides.depth,
+                    normal: &guides.normal,
+                    facet_id: &guides.facet_id,
+                    path_sig: (i == 1).then_some(guides.path_sig.as_slice()),
                     width: width as usize,
                     height: height as usize,
                     spp,
@@ -304,9 +261,11 @@ pub fn train_tracer(scale: f32) -> f32 {
 /// Lighting-model coverage: every [`LightingPreset::ALL`] entry, covering all four
 /// `LightingModel`s, plus one synthetic HDR map through [`EnvironmentSource::HdrMap`].
 ///
-/// These are the two branches of `trace_spectral_ray_with_finish_soa`'s ray-miss lookup.
-/// [`train_tracer`] visits only `RingLights` and `Incandescent`, chosen for material coverage. Uses
-/// one diamond round brilliant with no finishes, at a smaller frame size.
+/// These are the two branches of the tracer's ray-miss lookup. An HDR map and the Daylight + Sun
+/// rig turn next-event estimation on, so those frames run the branching fallback inside the
+/// production loop. [`train_tracer`] visits only `RingLights` and `Incandescent`, chosen for
+/// material coverage. Uses one diamond round brilliant with no finishes, at a smaller frame
+/// size.
 pub fn train_lighting(scale: f32) -> f32 {
     let width = scaled(160, scale, 16);
     let height = scaled(120, scale, 12);
@@ -332,9 +291,7 @@ pub fn train_lighting(scale: f32) -> f32 {
             spp,
             max_bounces,
         };
-        let frame = trace_frame(&job);
-        checksum = frame
-            .accum
+        checksum = trace_frame(&job)
             .iter()
             .map(|v| v.x + v.y + v.z)
             .sum::<f32>()
@@ -358,9 +315,7 @@ pub fn train_lighting(scale: f32) -> f32 {
         spp,
         max_bounces,
     };
-    let frame = trace_frame(&job);
-    checksum = frame
-        .accum
+    checksum = trace_frame(&job)
         .iter()
         .map(|v| v.x + v.y + v.z)
         .sum::<f32>()
@@ -368,6 +323,97 @@ pub fn train_lighting(scale: f32) -> f32 {
     println!("  lighting: synthetic HDR map: {:.2?}", t0.elapsed());
 
     checksum
+}
+
+/// Stage `branching`: one frame per training material through the `Branching` estimator.
+///
+/// The apps run exit collection by default, but a frame with tools, fluorescence, a ground or
+/// rough facet, Tray Reflection or next-event estimation falls back to `Branching`, and a path
+/// cache or beam run uses it by choice. The process default is switched for this stage and set
+/// back to [`Estimator::APP_DEFAULT`] when it ends.
+pub fn train_branching_fallback(scale: f32) -> f32 {
+    let width = scaled(128, scale, 16);
+    let height = scaled(96, scale, 12);
+    let spp = scaled(8, scale, 1);
+    let max_bounces = scaled(24, scale.max(0.5), 4);
+
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let plane_soa = build_plane_soa(&planes);
+    let girdle = girdle_facet_finishes(&planes);
+    let camera = Camera::new(0.6, 0.45, 2.4, 42.0);
+    let mut checksum = 0.0f32;
+    set_default_estimator(Estimator::Branching);
+    for (name, material, frosted) in &training_materials() {
+        let finishes: &[FacetFinish] = if *frosted { &girdle } else { &[] };
+        let t0 = Instant::now();
+        let job = TraceJob {
+            camera: &camera,
+            planes: &planes,
+            plane_soa: &plane_soa,
+            finishes,
+            material,
+            lighting: LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
+            width,
+            height,
+            spp,
+            max_bounces,
+        };
+        checksum = trace_frame(&job)
+            .iter()
+            .map(|v| v.x + v.y + v.z)
+            .sum::<f32>()
+            .mul_add(1e-6, checksum);
+        println!("  branching: {name}: {:.2?}", t0.elapsed());
+    }
+    set_default_estimator(Estimator::APP_DEFAULT);
+    checksum
+}
+
+/// Stage `adaptive`: the adaptive CPU render the apps run (`render_adaptive_surface`) over a
+/// diamond round brilliant under the studio rig, with the app's exit collection.
+pub fn train_adaptive(scale: f32) -> f32 {
+    let width = scaled(160, scale, 16);
+    let height = scaled(120, scale, 16);
+    let max_spp = scaled(48, scale, 4).max(4);
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let plane_soa = build_plane_soa(&planes);
+    let material = GemMaterial::diamond();
+    let camera = Camera::new(0.6, 0.45, 2.4, 42.0);
+    let scene = FrameScene {
+        camera: &camera,
+        width,
+        height,
+        planes: &planes,
+        facet_finishes: &[],
+        material: &material,
+        max_bounces: scaled(24, scale.max(0.5), 4),
+        environment: LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
+    };
+    let settings = AdaptiveSettings {
+        target_noise: 0.02,
+        metric: NoiseMetric::RelativeLstar,
+        min_spp: 4,
+        max_spp,
+        pass_spp: 2,
+        tile: 16,
+    };
+    let tools: &[ToolPrimitive] = &[];
+    let t0 = Instant::now();
+    let image = render_adaptive_surface(
+        &scene,
+        (tools, Fluorescence::none(), SurfaceScene::IDEAL),
+        &plane_soa,
+        &settings,
+        0,
+        1.0,
+    )
+    .expect("the training adaptive settings are valid");
+    println!(
+        "  adaptive: {width}x{height}, {} samples: {:.2?}",
+        image.samples_traced,
+        t0.elapsed()
+    );
+    image.pixels.iter().map(|v| v.x + v.y + v.z).sum::<f32>() * 1e-6
 }
 
 const SCHEDULES: [&str; 3] = [
@@ -398,12 +444,12 @@ const SCHEDULES: [&str; 3] = [
 
 /// Real `.asc` designs trained alongside [`SCHEDULES`]: the CrackOtto-Step cost-probe fixture
 /// (205 facet-plane instances, the heaviest design here) and the four designs that
-/// `tests/optics_geometry_tests/asc_designs.rs` also uses. Both share the same
-/// `include_str!`'d fixtures.
+/// `tests/optics_geometry_tests/asc_designs.rs` also uses. All five are `include_str!`'d from
+/// `tests/fixtures/asc/` inside this crate.
 const REAL_DESIGNS: [(&str, &str); 5] = [
     (
         "CrackOtto-Step",
-        include_str!("../../../pleochroma-cut-core/src/optimize_cost_probe_crackotto_step.asc"),
+        include_str!("../../tests/fixtures/asc/crackotto_step.asc"),
     ),
     (
         "Round Trichecker-12",

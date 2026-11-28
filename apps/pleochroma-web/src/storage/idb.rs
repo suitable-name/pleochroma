@@ -272,7 +272,6 @@ pub(super) async fn open_db() -> Result<IdbDatabase, String> {
 /// # Errors
 ///
 /// The open failed, or `work` did.
-#[expect(clippy::future_not_send, reason = "wasm is single-threaded")]
 pub(super) async fn with_db<T, F, Fut>(work: F) -> Result<T, String>
 where
     F: FnOnce(IdbDatabase) -> Fut,

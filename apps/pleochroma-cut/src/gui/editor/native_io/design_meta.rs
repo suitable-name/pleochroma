@@ -51,7 +51,7 @@ pub(super) struct PreparedExtras {
 
 /// `value` trimmed, or `""` for an absent one.
 fn plain(value: Option<&str>) -> String {
-    value.map(str::trim).unwrap_or_default().to_string()
+    value.map_or_default(str::trim).to_string()
 }
 
 /// Formats Unix seconds as ISO-8601 UTC (`2026-10-02T09:30:00Z`).
@@ -124,28 +124,46 @@ pub(super) fn assemble_metadata(
     meta
 }
 
-/// `name` as a valid attachment name: path separators and control characters become
-/// `_`, over-long names are cut on a character boundary, an empty one becomes
+/// `name` as a valid attachment name: path separators, `:` and control characters become
+/// `_`, a Windows device name (`NUL`, `CON.pdf`, `COM1`) gets a leading `_`, over-long names are
+/// cut on a character boundary, a trailing dot or space is dropped, an empty one becomes
 /// `attachment`.
 fn safe_name(name: &str) -> String {
     let mut cleaned: String = name
         .trim()
         .chars()
         .map(|c| {
-            if c == '/' || c == '\\' || c.is_control() {
+            if c == '/' || c == '\\' || c == ':' || c.is_control() {
                 '_'
             } else {
                 c
             }
         })
         .collect();
+    if is_device_name(&cleaned) {
+        cleaned.insert(0, '_');
+    }
     while cleaned.len() > 255 {
         cleaned.pop();
     }
+    let kept = cleaned.trim_end_matches(['.', ' ']).len();
+    cleaned.truncate(kept);
     if cleaned.is_empty() {
         "attachment".to_string()
     } else {
         cleaned
+    }
+}
+
+/// Whether `name` is a Windows device name (`NUL`, `CON.pdf`, `COM1`, ...), which names the
+/// device whatever the extension and the case; the design file refuses such an attachment name.
+fn is_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default().trim_end();
+    let upper = stem.to_ascii_uppercase();
+    match upper.as_bytes() {
+        b"CON" | b"PRN" | b"AUX" | b"NUL" => true,
+        [b'C', b'O', b'M', digit] | [b'L', b'P', b'T', digit] => matches!(*digit, b'1'..=b'9'),
+        _ => false,
     }
 }
 
@@ -183,7 +201,10 @@ pub(super) fn row_attachments(
     for file in files.iter().filter(|f| !is_design_file_name(&f.name)) {
         let name = safe_name(&file.name);
         let role = role_for_name(&name);
-        let duplicate = out.iter().any(|b| b.name == name);
+        // Names that differ only in case are one file on a Windows file system, and the design
+        // file refuses them.
+        let key = name.to_lowercase();
+        let duplicate = out.iter().any(|b| b.name.to_lowercase() == key);
         let second_asc =
             role == AttachmentRole::Asc && out.iter().any(|b| b.role == AttachmentRole::Asc);
         if duplicate || second_asc {
@@ -197,7 +218,8 @@ pub(super) fn row_attachments(
         && !data.is_empty()
     {
         let name = safe_name(name);
-        out.retain(|b| b.name != name);
+        let key = name.to_lowercase();
+        out.retain(|b| b.name.to_lowercase() != key);
         out.push(AttachmentBlob::new(
             name,
             AttachmentRole::DiagramImage,
@@ -224,12 +246,14 @@ pub(super) fn merge_attachments(
             !(drop_asc && b.role == AttachmentRole::Asc
                 || drop_image && b.role == AttachmentRole::DiagramImage)
         })
-        .map(|b| (b.name.clone(), b.clone()))
+        .map(|b| (b.name.to_lowercase(), b.clone()))
         .collect();
     for blob in row {
-        by_name.insert(blob.name.clone(), blob);
+        by_name.insert(blob.name.to_lowercase(), blob);
     }
-    by_name.into_values().collect()
+    let mut merged: Vec<AttachmentBlob> = by_name.into_values().collect();
+    merged.sort_by(|a, b| a.name.cmp(&b.name));
+    merged
 }
 
 /// Refuses a set of attachments the file format cannot hold, before any of it is

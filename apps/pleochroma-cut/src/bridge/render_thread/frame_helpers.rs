@@ -233,7 +233,7 @@ fn track_trace_activity<T: TraceActivitySink>(ui: &T, flags: FrameActivityFlags)
 }
 
 /// Pushes just this iteration's gemological metrics to the UI thread, with no image.
-/// Invisible 3D tabs (e.g. the Edit tab's Solid view) keep updating the HUD and tilt-dialog
+/// An invisible picture (e.g. the Solid view while the traced one is held) keeps updating the HUD and tilt-dialog
 /// metrics without denoise, tone-map or framebuffer copies. No `RedrawGate`: this path is
 /// not image-bound, so bursts do not pile up.
 pub(super) fn push_metrics_to_ui<T, M>(
@@ -318,7 +318,7 @@ pub(super) fn update_accumulation_state(
 }
 
 /// Whether the render loop should skip tracing this iteration: an explicit user pause,
-/// the 3D tab not being visible, a remote worker SOLELY owning the displayed image
+/// the picture not being visible, a remote worker SOLELY owning the displayed image
 /// (`remote_suspends` -- see its own doc comment for why this isn't simply
 /// `RenderContext::remote_active`), or a running high-resolution export.
 ///
@@ -353,7 +353,7 @@ impl SuspensionFlags {
     }
 
     /// Whether gemological METRICS evaluation should be skipped, distinct from
-    /// full path-tracing suspension. An invisible 3D tab must not freeze HUD
+    /// full path-tracing suspension. An invisible picture must not freeze HUD
     /// metrics while the cutter edits. Only explicit pause, remote/export handoff
     /// blocks metrics, since those mean "nothing should compute now" versus just
     /// "nothing is on screen".

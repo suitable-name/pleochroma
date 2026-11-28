@@ -36,7 +36,7 @@
 //! The arithmetic parser is generic over what a name stands for ([`Expr`]), so the
 //! editor's number fields reuse it for plain sums such as `41 + 0.5`.
 
-use super::{Design, TierId};
+use super::{Design, TierId, is_girdle_angle, is_horizontal_angle};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -52,8 +52,10 @@ pub use tree::snap_noise;
 pub const MAX_RELATION_CHARS: usize = 256;
 
 /// The longest canonical relation text a file may hold, in characters. Larger than
-/// [`MAX_RELATION_CHARS`] because a name such as `P1` becomes an id such as `@12345`.
-pub const MAX_CANONICAL_CHARS: usize = 1024;
+/// [`MAX_RELATION_CHARS`] because a name such as `P1` becomes an id such as `@12345`, and
+/// large enough for any tree [`RelationExpr::validate`] accepts: 1,024 nodes written with
+/// the longest ids and numbers take about 15,000 characters.
+pub const MAX_CANONICAL_CHARS: usize = 16 * 1024;
 
 /// The deepest nesting of parentheses and unary minus signs the parser accepts.
 pub const MAX_NESTING: usize = 32;
@@ -63,12 +65,6 @@ const MAX_NODES: usize = 1024;
 
 /// The largest number a relation may contain.
 const MAX_NUMBER: f64 = 1e9;
-
-/// Below this angle magnitude a tier counts as horizontal (a table or a culet).
-const HORIZONTAL_EPSILON_DEG: f64 = 1e-9;
-
-/// Within this of 90 degrees a tier counts as a girdle tier, the solver's own rule.
-const GIRDLE_EPSILON_DEG: f64 = 1e-6;
 
 /// The largest angle magnitude a tier can have.
 const MAX_ANGLE_DEG: f64 = 90.0;
@@ -333,14 +329,27 @@ impl std::error::Error for RelationError {}
 
 impl Design {
     /// Whether both designs give every tier slot the same relation -- [`Self::eq`]'s
-    /// building block, comparing by position so id numbering does not matter.
+    /// building block, comparing by position so id numbering does not matter: the leaves of
+    /// an expression are compared as the positions of the tiers they read.
     pub(super) fn tier_relations_eq(&self, other: &Self) -> bool {
         if self.tier_relations.is_empty() && other.tier_relations.is_empty() {
             return true;
         }
         self.tiers.len() == other.tiers.len()
             && (0..self.tiers.len())
-                .all(|index| self.tier_relation(index) == other.tier_relation(index))
+                .all(|index| self.relation_by_position(index) == other.relation_by_position(index))
+    }
+
+    /// The relation driving the tier at `index` with every leaf replaced by the position of
+    /// the tier it reads (`Err(id)` for a tier that is not in the design), so two designs
+    /// that number their tiers differently still compare equal.
+    fn relation_by_position(&self, index: usize) -> Option<Expr<Result<usize, TierId>>> {
+        let relation = self.tier_relation(index)?;
+        let by_position = relation.angle.clone().try_map_refs(&mut |id| {
+            Ok::<_, std::convert::Infallible>(self.index_of_tier_id(id).ok_or(id))
+        });
+        let Ok(expr) = by_position;
+        Some(expr)
     }
 
     /// The relation driving the tier CURRENTLY at `index`, if any.
@@ -430,12 +439,11 @@ impl Design {
         let Some(tier) = self.tiers.get(index) else {
             return Err(RelationError::NoSuchTier { index });
         };
-        let magnitude = tier.angle_deg.abs();
-        if magnitude < HORIZONTAL_EPSILON_DEG {
+        if is_horizontal_angle(tier.angle_deg) {
             Err(RelationError::HorizontalTier {
                 tier: self.relation_label(index),
             })
-        } else if (magnitude - MAX_ANGLE_DEG).abs() < GIRDLE_EPSILON_DEG {
+        } else if is_girdle_angle(tier.angle_deg) {
             Err(RelationError::GirdleTier {
                 tier: self.relation_label(index),
             })

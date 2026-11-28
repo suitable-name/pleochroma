@@ -167,6 +167,8 @@ pub(super) fn finish_metrics(
         extinction_pct,
         doubling_arcmin: acc.doubling.arcmin(),
         aset: Some(acc.aset.finish(n_total)),
+        measured: true,
+        fire_and_scintillation_measured: wanted.fire_and_scintillation,
     }
 }
 

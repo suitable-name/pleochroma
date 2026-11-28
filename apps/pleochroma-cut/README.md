@@ -130,7 +130,8 @@ cache folder of its own, `<cache>/pleochroma-cut/mesa-shader-cache-nosched`. GPU
 about 10 % slower and the first GPU render after switching it on recompiles the shaders once.
 Change it later in Preferences > Graphics Driver (**Restart Now** restarts at once). A restart
 passes the same arguments plus `--restarted-from=<pid>`; the new instance waits for the old
-one to exit before it opens the library. An `ACO_DEBUG` you set yourself is never overridden.
+one to exit before it opens the library. An `ACO_DEBUG` you set yourself is never overridden
+(and a restart keeps it); when it already contains `nosched` the shader cache folder still moves.
 It only concerns Mesa's AMD driver. The headless worker has the same switch:
 `--radv-workaround on|off` or `PLEOCHROMA_RADV_WORKAROUND`.
 

@@ -4,7 +4,10 @@
 use core::mem::offset_of;
 
 use crate::{
-    optics::raytracer::{DEFAULT_HEAD_SHADOW_COSINES, Estimator, TentParams},
+    optics::raytracer::{
+        DEFAULT_HEAD_SHADOW_COSINES, Estimator, MAX_TRACER_BOUNCES, TentParams,
+        environment::clamp_surface_glare,
+    },
     renderer::env_map::EnvRotation,
 };
 
@@ -67,8 +70,9 @@ pub struct GpuTransportParams {
     pub studio_use_d65: u32,
     /// Which environment model to sample -- see [`studio_model`].
     pub studio_model: u32,
-    /// Radiance of the backdrop card a camera ray sees where it misses the stone
-    /// (`0.0`: none) -- mirrors `EnvironmentSource::Studio::backdrop`.
+    /// Radiance (at exposure 1) of the lit tray that every escape and every camera ray sees
+    /// below the girdle plane (`0.0`: the preset's own ground) -- mirrors
+    /// `EnvironmentSource::Studio::backdrop`.
     pub backdrop: f32,
     /// Scale of the stone's first-surface specular reflection, `0.0..=1.0` (`1.0`:
     /// unchanged) -- mirrors `EnvironmentSource::Studio::surface_glare`.
@@ -184,7 +188,12 @@ impl GpuTransportParams {
     ) -> Self {
         Self {
             num_pixels,
-            max_bounces,
+            // `Ord::min` is not `const`.
+            max_bounces: if max_bounces < MAX_TRACER_BOUNCES {
+                max_bounces
+            } else {
+                MAX_TRACER_BOUNCES
+            },
             sample_offset,
             env_mode,
             l0,
@@ -350,8 +359,8 @@ impl GpuTransportParams {
 
     /// Returns a copy that samples the tabulated CIE D65 measured spectrum instead of
     /// `blackbody_spectrum` at `studio_temp_k` -- see [`Self::studio_use_d65`]'s doc
-    /// comment. Only callers whose `EnvironmentSource::Studio` preset is
-    /// `LightingPreset::Daylight` should pass `true` here.
+    /// comment. Callers pass `true` exactly when their `EnvironmentSource::Studio` preset
+    /// satisfies `LightingPreset::uses_d65` (Daylight and several other presets).
     #[must_use]
     pub const fn with_studio_use_d65(mut self, use_d65: bool) -> Self {
         self.studio_use_d65 = if use_d65 { 1 } else { 0 };
@@ -376,13 +385,7 @@ impl GpuTransportParams {
     /// [`Self::surface_glare`]), clamped to `0.0..=1.0`; NaN means `1.0`.
     #[must_use]
     pub const fn with_surface_glare(mut self, surface_glare: f32) -> Self {
-        self.surface_glare = if surface_glare >= 1.0 || surface_glare.is_nan() {
-            1.0
-        } else if surface_glare > 0.0 {
-            surface_glare
-        } else {
-            0.0
-        };
+        self.surface_glare = clamp_surface_glare(surface_glare);
         self
     }
 

@@ -206,8 +206,7 @@ pub fn hold_for_cutting(ctx: &Ctx) -> Option<HeldView> {
             multi_selected: app
                 .design
                 .as_ref()
-                .map(|design| design.session.multi_selected.clone())
-                .unwrap_or_default(),
+                .map_or_default(|design| design.session.multi_selected.clone()),
             tier_cutoff: solid.get_tier_cutoff(),
         };
         let radius = app

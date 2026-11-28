@@ -27,12 +27,14 @@ use super::{
     capability::RemoteCapability,
     dispatch::{CANCEL_WAIT_TIMEOUT, liveness_deadline},
 };
-use crate::bridge::remote::remote_render::{RemoteStream, connect_and_handshake};
+use crate::bridge::remote::remote_render::{
+    RemoteStream, connect_and_handshake, poll_stream_frame,
+};
 use glam::Vec3;
 use pleochroma::renderer::adaptive::LiveTiles;
 use pleochroma_net::{
     SceneState,
-    framing::{self, LEN_PREFIX_BYTES, MAX_CONTROL_FRAME_LEN, MAX_FRAME_LEN},
+    framing::{self, MAX_CONTROL_FRAME_LEN, MAX_FRAME_LEN},
     messages::{
         Cancel, ClientMessage, LivePassHeader, LivePassRequest, LiveTileSet, MAX_LIVE_PASS_PIXELS,
         StreamEvent, ZoningPayload, decode_control_frame, decode_live_sums,
@@ -101,16 +103,6 @@ impl fmt::Display for LivePassFailure {
     }
 }
 
-/// `true` for the errors a read timeout produces (a TLS stream reports it as `WriteZero`).
-fn is_timeout(error: &std::io::Error) -> bool {
-    matches!(
-        error.kind(),
-        std::io::ErrorKind::WouldBlock
-            | std::io::ErrorKind::TimedOut
-            | std::io::ErrorKind::WriteZero
-    )
-}
-
 /// One `StreamEvent` with the raw payload frame that followed it, if any.
 pub(super) type EventWithPayload = (StreamEvent, Option<Vec<u8>>);
 
@@ -121,21 +113,24 @@ pub(super) fn read_event<S: LiveStream>(
     stream: &mut S,
     poll: Duration,
 ) -> Result<Option<EventWithPayload>, String> {
-    stream
-        .set_read_poll(Some(poll))
-        .map_err(|e| format!("could not arm the read deadline: {e}"))?;
-    let mut prefix = [0_u8; LEN_PREFIX_BYTES];
-    let read = match stream.read(&mut prefix) {
-        Ok(0) => return Err("the worker closed the connection".to_owned()),
-        Ok(read) => read,
-        Err(e) if is_timeout(&e) => return Ok(None),
-        Err(e) => return Err(format!("reading the worker's reply failed: {e}")),
+    let Some(header) = poll_stream_frame(
+        stream,
+        MAX_CONTROL_FRAME_LEN,
+        poll,
+        FRAME_REMAINDER_TIMEOUT,
+        LiveStream::set_read_poll,
+    )
+    .map_err(|e| match &e {
+        // The end of the stream between two frames: the worker hung up. An end inside a frame
+        // is a truncated frame and reads as a failed read.
+        framing::FramingError::Io(io) if io.kind() == std::io::ErrorKind::UnexpectedEof => {
+            "the worker closed the connection".to_owned()
+        }
+        _ => format!("reading the worker's reply failed: {e}"),
+    })?
+    else {
+        return Ok(None);
     };
-    stream
-        .set_read_poll(Some(FRAME_REMAINDER_TIMEOUT))
-        .map_err(|e| format!("could not arm the read deadline: {e}"))?;
-    let header = framing::read_frame_continuing(stream, &prefix[..read], MAX_CONTROL_FRAME_LEN)
-        .map_err(|e| format!("reading the worker's reply failed: {e}"))?;
     let event: StreamEvent = decode_control_frame(&header)
         .map_err(|e| format!("the worker sent an undecodable reply: {e}"))?;
     let payload = match event.payload_len() {

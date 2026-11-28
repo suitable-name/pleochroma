@@ -3,7 +3,10 @@
 //!
 //! Everything here is written only when set, so a design that does not use the features keeps
 //! its bytes. A name this build does not know (an inclusion preset, a pattern, a grade) reads as
-//! "not set" for that part; the rest of the file still loads.
+//! "not set" for that part; the rest of the file still loads. The table the name came from is
+//! kept on the design ([`super::UnknownFileKeys`]) and written back by a save while the design
+//! still holds what was read from it: the `*_held_whole` functions say whether a table needs
+//! keeping, the `*_to_write` functions pick between the kept table and the design's own value.
 
 use crate::design::{
     Design, InclusionEffects, StructureEffects, SurfaceFinish, SurfaceGrade, TierSurface,
@@ -44,6 +47,36 @@ pub(super) fn inclusions_from_table(table: &InclusionEffectsTable) -> Option<Inc
     )
 }
 
+/// Whether the design reads all of `table`: no word this build does not know, no number it
+/// brings into range and no unknown key, so that writing the design's value back gives `table`.
+pub(super) fn inclusions_held_whole(table: &InclusionEffectsTable) -> bool {
+    inclusions_from_table(table)
+        .map(|effects| inclusion_table(&effects))
+        .as_ref()
+        == Some(table)
+}
+
+/// The `[render_effects.inclusions]` table a save writes for `effects`. `parked` is the table
+/// the opened file held when this build could not read all of it: it is written back as read
+/// while `effects` is still what was read from it, and only its unknown keys stay once the
+/// inclusions have changed. Clearing inclusions that were readable clears the table.
+pub(super) fn inclusions_to_write(
+    effects: Option<&InclusionEffects>,
+    parked: Option<&InclusionEffectsTable>,
+) -> Option<InclusionEffectsTable> {
+    let table = effects.map(inclusion_table);
+    let Some(parked) = parked else {
+        return table;
+    };
+    if inclusions_from_table(parked).as_ref() == effects {
+        return Some(parked.clone());
+    }
+    table.map(|mut table| {
+        table.unknown.clone_from(&parked.unknown);
+        table
+    })
+}
+
 /// The file table of a play-of-color choice.
 pub(super) fn structure_table(effects: &StructureEffects) -> StructureEffectsTable {
     StructureEffectsTable {
@@ -72,6 +105,33 @@ pub(super) fn structure_from_table(table: &StructureEffectsTable) -> Option<Stru
         }
         .sanitised(),
     )
+}
+
+/// Whether the design reads all of `table`; see [`inclusions_held_whole`].
+pub(super) fn structure_held_whole(table: &StructureEffectsTable) -> bool {
+    structure_from_table(table)
+        .map(|effects| structure_table(&effects))
+        .as_ref()
+        == Some(table)
+}
+
+/// The `[render_effects.structure]` table a save writes for `effects`; see
+/// [`inclusions_to_write`].
+pub(super) fn structure_to_write(
+    effects: Option<&StructureEffects>,
+    parked: Option<&StructureEffectsTable>,
+) -> Option<StructureEffectsTable> {
+    let table = effects.map(structure_table);
+    let Some(parked) = parked else {
+        return table;
+    };
+    if structure_from_table(parked).as_ref() == effects {
+        return Some(parked.clone());
+    }
+    table.map(|mut table| {
+        table.unknown.clone_from(&parked.unknown);
+        table
+    })
 }
 
 /// The values of one finish as file columns: `(grade word, Rq, angle, anisotropy, no sweep,
@@ -147,6 +207,25 @@ pub(super) fn surface_columns(surface: Option<&TierSurface>) -> SurfaceColumns {
                 }
             })
             .collect(),
+    }
+}
+
+/// Whether the design reads all of `columns`: writing the surface it reads from them gives
+/// `columns` again (no grade label this build does not know, no value brought into range).
+pub(super) fn surface_columns_held_whole(columns: &SurfaceColumns) -> bool {
+    surface_columns(tier_surface_from_columns(columns).as_ref()) == *columns
+}
+
+/// The surface columns a save writes for a tier whose surface is `surface`. `parked` holds the
+/// columns the opened file had for this tier when this build could not read all of them: they
+/// are written back as read while `surface` is still what was read from them.
+pub(super) fn surface_columns_to_write(
+    surface: Option<&TierSurface>,
+    parked: Option<&SurfaceColumns>,
+) -> SurfaceColumns {
+    match parked {
+        Some(parked) if tier_surface_from_columns(parked).as_ref() == surface => parked.clone(),
+        _ => surface_columns(surface),
     }
 }
 

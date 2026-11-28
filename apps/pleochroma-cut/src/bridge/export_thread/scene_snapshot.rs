@@ -60,8 +60,8 @@ pub struct SceneSnapshot {
     /// Where the stone sits in the picture (`RenderContext::camera_pan`, image half-heights in the
     /// picture's axes), frozen with the viewport pose; `[0.0, 0.0]` is centred.
     pub camera_pan: [f32; 2],
-    /// The stone's pose on the tray (`RenderContext::stone_pose`, the Live Render pose even when
-    /// the capture is made from the Edit tab): the identity is the stone as designed. The planes,
+    /// The stone's pose on the tray (`RenderContext::stone_pose`, clamped, whichever tab the
+    /// capture is made from): the identity is the stone as designed. The planes,
     /// tools and material of this snapshot stay as designed; the local tracer turns them with
     /// [`Self::posed`], and a remote worker or a job file receives the pose beside them.
     pub stone_pose: StonePose,
@@ -372,7 +372,7 @@ impl SceneSnapshot {
         let engine = engine.unwrap_or(guard.engine);
         let materials = GemMaterial::all_materials();
         // The export uses the same RI/custom material override as the live viewport, so it
-        // does not fall back to the by-name lookup. The override also carries the Live Render
+        // does not fall back to the by-name lookup. The override also carries the picture
         // toolbar's view-only color, so the export, tilt video and remote workers match the
         // cutter's choice.
         let material_override = guard.tinted_material_override();
@@ -427,8 +427,8 @@ impl SceneSnapshot {
             pitch: guard.pitch,
             camera_roll: guard.camera_roll,
             camera_pan: guard.camera_pan,
-            // The Live Render pose whichever tab the capture is made from: an export or a queued
-            // job shows what the Live Render tab shows.
+            // The clamped pose, the one both tabs show: an export or a queued job shows what the
+            // viewport shows.
             stone_pose: guard.stone_pose.clamped(),
             distance: guard.distance,
             light_yaw: guard.light_yaw,
@@ -926,8 +926,8 @@ mod tests {
         assert_eq!(panned.camera_pan, [0.4, -0.25]);
     }
 
-    /// The export takes the Live Render pose from the context, also while the Edit tab is shown,
-    /// and an untouched context captures the stone as designed.
+    /// The export takes the clamped Stone Pose from the context, and an untouched context
+    /// captures the stone as designed.
     #[test]
     fn capture_carries_the_stone_pose_into_the_exported_scene() {
         let plain = SceneSnapshot::capture(&Mutex::new(RenderContext::default()))
@@ -943,15 +943,21 @@ mod tests {
             turn_deg: 30.0,
             spin_deg: 10.0,
         };
-        for live_tab_shown in [true, false] {
-            let posed = SceneSnapshot::capture(&Mutex::new(RenderContext {
-                stone_pose: pose,
-                live_tab_shown,
-                ..Default::default()
-            }))
-            .expect("default resolves");
-            assert_eq!(posed.stone_pose, pose, "live tab shown: {live_tab_shown}");
-        }
+        let posed = SceneSnapshot::capture(&Mutex::new(RenderContext {
+            stone_pose: pose,
+            ..Default::default()
+        }))
+        .expect("default resolves");
+        assert_eq!(posed.stone_pose, pose);
+        let beyond = SceneSnapshot::capture(&Mutex::new(RenderContext {
+            stone_pose: StonePose {
+                tilt_deg: 400.0,
+                ..pose
+            },
+            ..Default::default()
+        }))
+        .expect("default resolves");
+        assert_eq!(beyond.stone_pose.tilt_deg.to_bits(), 180.0f32.to_bits());
     }
 
     /// A tilt scene shows the stone as designed.
@@ -1244,7 +1250,7 @@ mod tests {
         );
     }
 
-    /// The Live Render toolbar's view-only color must reach the export, and the tilt video and
+    /// The picture toolbar's view-only color must reach the export, and the tilt video and
     /// remote workers with it. It stays out while the linked open design supplies the color.
     #[test]
     fn capture_carries_the_view_only_colour_into_the_exported_scene() {

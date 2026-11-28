@@ -27,15 +27,18 @@ pub(super) fn set_swept_angle(
     Ok(())
 }
 
-/// Counts the vanishing and undersized facets of a row and says so in its notes.
+/// Counts the vanishing and undersized facets of a row and says so in its notes. A vanishing
+/// finding covers all of a tier's cut-away facets, so it counts `vanished` facets
+/// ([`ManufacturabilityWarning::problem_facets`]), not one.
 pub(super) fn count_warnings(
     warnings: &[ManufacturabilityWarning],
     notes: &mut Vec<String>,
 ) -> usize {
-    let vanishing = warnings
+    let vanishing: usize = warnings
         .iter()
         .filter(|warning| matches!(warning, ManufacturabilityWarning::VanishingFacet { .. }))
-        .count();
+        .map(ManufacturabilityWarning::problem_facets)
+        .sum();
     let undersized = warnings
         .iter()
         .filter(|warning| matches!(warning, ManufacturabilityWarning::UndersizedFacet { .. }))

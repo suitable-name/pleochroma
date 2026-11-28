@@ -8,7 +8,12 @@
 //! every pose, on any thread, only reads it. Each field is a pure function of
 //! `(planes, tools, finishes, material, environment)`, so building it once changes no result.
 
-use super::{birefringent::Modes, fan::FanGeometry, lighting::ExitLighting, ray_trace::StoneArena};
+use super::{
+    birefringent::Modes,
+    fan::FanGeometry,
+    lighting::ExitLighting,
+    ray_trace::{SELF_INTERSECTION_OFFSET, StoneArena},
+};
 use crate::{
     color::principal_axes::PrincipalFrame,
     geometry::tool::{StoneGeometry, ToolPrimitive},
@@ -33,6 +38,8 @@ pub(super) struct PreparedEval<'a> {
     finishes: &'a [FacetFinish],
     /// Where the fan's rays start, scaled to the stone.
     pub(super) fan: FanGeometry,
+    /// The self-intersection offset of an interior segment in model units, scaled to the stone.
+    interior_offset: f32,
     /// Refractive index at the d-line (clamped to at least 1.1).
     pub(super) nd: f32,
     /// Refractive index at the F-line, clamped defensively like `nd` so the entry
@@ -85,6 +92,9 @@ impl<'a> PreparedEval<'a> {
         let nd = material.dispersion.evaluate(589.3).max(1.1);
         let n_f = material.dispersion.evaluate(486.1).max(1.001);
         let n_c = material.dispersion.evaluate(656.3).max(1.001);
+        // The fan is scaled to the stone once (the measurement itself is also reused
+        // while the design is unchanged -- see `FanGeometry`).
+        let fan = FanGeometry::for_planes(planes);
         Some(Self {
             plane_soa: build_plane_soa(planes),
             tools: geom.tools,
@@ -93,9 +103,8 @@ impl<'a> PreparedEval<'a> {
             } else {
                 &[]
             },
-            // The fan is scaled to the stone once (the measurement itself is also reused
-            // while the design is unchanged -- see `FanGeometry`).
-            fan: FanGeometry::for_planes(planes),
+            fan,
+            interior_offset: SELF_INTERSECTION_OFFSET * fan.half_width(),
             nd,
             n_f,
             n_c,
@@ -117,6 +126,7 @@ impl<'a> PreparedEval<'a> {
             finishes: self.finishes,
             modes: self.modes.anisotropic(),
             principal: None,
+            offset: self.interior_offset,
         }
     }
 
@@ -130,6 +140,7 @@ impl<'a> PreparedEval<'a> {
             finishes: self.finishes,
             modes: self.modes.anisotropic(),
             principal: self.principal,
+            offset: self.interior_offset,
         }
     }
 

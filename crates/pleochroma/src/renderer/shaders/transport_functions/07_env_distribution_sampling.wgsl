@@ -8,11 +8,16 @@
 @group(0) @binding(65) var<storage, read> dist_test_hdr_texels: array<vec4<f32>>;
 @group(0) @binding(66) var<uniform> dist_test_hdr_dims: HdrEnvDims;
 
-fn tf_dist1d_find_bucket(cdf_start: u32, count: u32, u: f32) -> u32 {
+// The `tf_dist*` functions below are the megakernel's `dist1d_*` / `dist2d_*` functions of
+// `transport_bounce/06_nee_sampling.wgsl` with this unit's own bindings. A host test
+// (`transport_check::nee::twin_text_tests`) holds their statements equal to the production text
+// after renaming the bindings and the `tf_` names, and `rot` for `hdr_rot()`.
+
+fn tf_dist1d_find_bucket(cdf_start: u32, n: u32, u: f32) -> u32 {
     var first: u32 = 0u;
-    var len: u32 = count + 1u;
+    var len: u32 = n + 1u;
     while (len > 0u) {
-        let half = len >> 1u;
+        let half = len / 2u;
         let middle = first + half;
         if (dist_test_cdf[cdf_start + middle] <= u) {
             first = middle + 1u;
@@ -29,49 +34,43 @@ fn tf_dist1d_find_bucket(cdf_start: u32, count: u32, u: f32) -> u32 {
     if (first > 0u) {
         offset = first - 1u;
     }
-    return min(offset, count - 1u);
+    return min(offset, n - 1u);
 }
 
-fn tf_dist1d_bucket_pdf(func_start: u32, func_int: f32, offset: u32) -> f32 {
+fn tf_dist1d_bucket_pdf(func_start: u32, offset: u32, func_int: f32) -> f32 {
     if (func_int > 0.0) {
         return max(dist_test_func[func_start + offset], 0.0) / func_int;
     }
     return 1.0;
 }
 
-fn tf_dist1d_sample_continuous(
-    func_start: u32,
-    cdf_start: u32,
-    count: u32,
-    func_int: f32,
-    u_in: f32,
-) -> Dist1dSample {
+fn tf_dist1d_sample_continuous(cdf_start: u32, func_start: u32, n: u32, func_int: f32, u_in: f32) -> Dist1dSample {
     let u = clamp(u_in, 0.0, 0.99999994);
-    let offset = tf_dist1d_find_bucket(cdf_start, count, u);
-    let span = dist_test_cdf[cdf_start + offset + 1u] - dist_test_cdf[cdf_start + offset];
+    let offset = tf_dist1d_find_bucket(cdf_start, n, u);
+    let cdf0 = dist_test_cdf[cdf_start + offset];
+    let cdf1 = dist_test_cdf[cdf_start + offset + 1u];
+    let span = cdf1 - cdf0;
     var du: f32 = 0.0;
     if (span > 0.0) {
-        du = (u - dist_test_cdf[cdf_start + offset]) / span;
+        du = (u - cdf0) / span;
     }
-    let sample = clamp((f32(offset) + du) / f32(count), 0.0, 0.99999994);
-    let pdf = tf_dist1d_bucket_pdf(func_start, func_int, offset);
-
-    var res: Dist1dSample;
-    res.sample = sample;
-    res.pdf = pdf;
-    res.offset = offset;
-    return res;
+    let sample = clamp((f32(offset) + du) / f32(n), 0.0, 0.99999994);
+    let pdf = tf_dist1d_bucket_pdf(func_start, offset, func_int);
+    return Dist1dSample(sample, pdf, offset);
 }
 
-fn tf_dist1d_pdf(func_start: u32, count: u32, func_int: f32, x_in: f32) -> f32 {
-    let x = clamp(x_in, 0.0, 0.99999994);
-    let offset = min(u32(x * f32(count)), count - 1u);
-    return tf_dist1d_bucket_pdf(func_start, func_int, offset);
+fn tf_dist1d_pdf(func_start: u32, n: u32, func_int: f32, x: f32) -> f32 {
+    let offset = min(u32(clamp(x, 0.0, 0.99999994) * f32(n)), n - 1u);
+    return tf_dist1d_bucket_pdf(func_start, offset, func_int);
+}
+
+fn tf_hdr_texel(x: u32, y: u32, width: u32) -> vec3<f32> {
+    return dist_test_hdr_texels[y * width + x].xyz;
 }
 
 fn tf_hdr_env_sample_bilinear(u_in: f32, v_in: f32) -> vec3<f32> {
-    let width = dist_test_hdr_dims.width;
-    let height = dist_test_hdr_dims.height;
+    let width = max(dist_test_hdr_dims.width, 1u);
+    let height = max(dist_test_hdr_dims.height, 1u);
     let width_i = i32(width);
     let height_i = i32(height);
 
@@ -90,10 +89,10 @@ fn tf_hdr_env_sample_bilinear(u_in: f32, v_in: f32) -> vec3<f32> {
     let y0i = hdr_clamp_y(i32(y0), height_i);
     let y1i = hdr_clamp_y(i32(y0) + 1, height_i);
 
-    let p00 = dist_test_hdr_texels[u32(y0i) * width + u32(x0i)].xyz;
-    let p10 = dist_test_hdr_texels[u32(y0i) * width + u32(x1i)].xyz;
-    let p01 = dist_test_hdr_texels[u32(y1i) * width + u32(x0i)].xyz;
-    let p11 = dist_test_hdr_texels[u32(y1i) * width + u32(x1i)].xyz;
+    let p00 = tf_hdr_texel(x0i, y0i, width);
+    let p10 = tf_hdr_texel(x1i, y0i, width);
+    let p01 = tf_hdr_texel(x0i, y1i, width);
+    let p11 = tf_hdr_texel(x1i, y1i, width);
 
     // Same blend order as `hdr_env_sample_bilinear` in the megakernel and
     // `EnvironmentMap::radiance_at`, so a mismatch can only come from the shared math.
@@ -109,28 +108,28 @@ const TF_HDR_IDENTITY_ROT = vec2<f32>(1.0, 0.0);
 fn tf_dist2d_sample(u0: f32, u1: f32, rot: vec2<f32>) -> Dist2dSample {
     let width = dist_test_dims.width;
     let height = dist_test_dims.height;
-    let marginal_func_start = width * height;
     let marginal_cdf_start = height * (width + 1u);
+    let marginal_func_start = width * height;
     let marginal_func_int = dist_test_dims.marginal_func_int;
 
-    let v_sample = tf_dist1d_sample_continuous(marginal_func_start, marginal_cdf_start, height, marginal_func_int, u1);
-    let row = v_sample.offset;
+    let s_v = tf_dist1d_sample_continuous(marginal_cdf_start, marginal_func_start, height, marginal_func_int, u1);
+    let row = s_v.offset;
+    let v = s_v.sample;
+    let pdf_v = s_v.pdf;
 
-    let cond_func_start = row * width;
     let cond_cdf_start = row * (width + 1u);
+    let cond_func_start = row * width;
     let cond_func_int = dist_test_func[marginal_func_start + row];
-    let u_sample = tf_dist1d_sample_continuous(cond_func_start, cond_cdf_start, width, cond_func_int, u0);
 
-    let dir = hdr_map_to_world(hdr_uv_to_direction(u_sample.sample, v_sample.sample), rot);
-    let rgb = tf_hdr_env_sample_bilinear(u_sample.sample, v_sample.sample);
-    let pdf_uv = u_sample.pdf * v_sample.pdf;
-    let pdf = pdf_uv_to_solid_angle(pdf_uv, v_sample.sample);
+    let s_u = tf_dist1d_sample_continuous(cond_cdf_start, cond_func_start, width, cond_func_int, u0);
+    let u = s_u.sample;
+    let pdf_u = s_u.pdf;
 
-    var res: Dist2dSample;
-    res.dir = dir;
-    res.rgb = rgb;
-    res.pdf = pdf;
-    return res;
+    let dir = hdr_map_to_world(hdr_uv_to_direction(u, v), rot);
+    let rgb = tf_hdr_env_sample_bilinear(u, v);
+    let pdf = pdf_uv_to_solid_angle(pdf_u * pdf_v, v);
+
+    return Dist2dSample(dir, rgb, pdf);
 }
 
 fn tf_dist2d_pdf_uv(u: f32, v: f32) -> f32 {

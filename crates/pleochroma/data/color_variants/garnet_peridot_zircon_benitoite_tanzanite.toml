@@ -29,8 +29,8 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (GRR 131 rhodolite).",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57): GRR 131 rhodolite (Mg1.82 Fe0.99 Ca0.16 Mn0.04 Al2.00, 2.007 mm), http://minerals.gps.caltech.edu/FILES/Visible/garnet/grr131, crates/pleochroma/data/reference_spectra/variant_pyrope_rhodolite_iso.csv; GRR 83 (Umba) agrees per almandine fraction",
-  "docs/color_variants/R3_garnet_peridot_zircon_benitoite_tanzanite.md, section 2.1.1 (Fe2+ 504 / 527 / 576 nm over an absorption edge below 400 nm, Fe2+-Fe3+ IVCT continuum; Fe2+-Fe3+ IVCT band near 21 700 cm^-1 in Fe-rich garnets: Taran, Dyar and Matsyuk 2007, Am. Mineral. 92, 753-760 (the DOI formerly cited here could not be verified and is dropped))",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57): GRR 131 rhodolite (Mg1.82 Fe0.99 Ca0.16 Mn0.04 Al2.00, 2.007 mm), http://minerals.gps.caltech.edu/FILES/Visible/garnet/grr131, data/reference_spectra/variant_pyrope_rhodolite_iso.csv; GRR 83 (Umba) agrees per almandine fraction",
+  "docs/color_variants/R3_garnet_peridot_zircon_benitoite_tanzanite.md, section 2.1.1 (Fe2+ 504 / 527 / 576 nm over an absorption edge below 400 nm, Fe2+-Fe3+ IVCT continuum; Fe2+-Fe3+ IVCT band near 21 700 cm^-1 in Fe-rich garnets: Taran, Dyar and Matsyuk 2007, Am. Mineral. 92, 753-760)",
 ]
 fit_record = "docs/color_variants/fit_records/garnet_peridot_zircon_benitoite_tanzanite.md#f3-01-pyrope-garnet-rhodolite"
 
@@ -68,7 +68,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (GRR 1055 pyrope).",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57): GRR 1055 pyrope, Moses Rock, Utah (Ca0.33 Mn0.02 Mg2.13 Fe0.54 Al1.95 Cr0.07, 0.840 mm), http://minerals.gps.caltech.edu/FILES/Visible/garnet/Pyrope_grr1055.txt, crates/pleochroma/data/reference_spectra/variant_pyrope_chrome_iso.csv",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57): GRR 1055 pyrope, Moses Rock, Utah (Ca0.33 Mn0.02 Mg2.13 Fe0.54 Al1.95 Cr0.07, 0.840 mm), http://minerals.gps.caltech.edu/FILES/Visible/garnet/Pyrope_grr1055.txt, data/reference_spectra/variant_pyrope_chrome_iso.csv",
   "docs/color_variants/R3_garnet_peridot_zircon_benitoite_tanzanite.md, section 2.1.2 (Cr3+ 415 and 571 nm plus Fe2+ 504 / 527 nm; GIA Gems & Gemology Winter 2015 pink pyrope)",
 ]
 fit_record = "docs/color_variants/fit_records/garnet_peridot_zircon_benitoite_tanzanite.md#f3-02-pyrope-garnet-chrome-pyrope"
@@ -105,7 +105,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (GRR 1776 almandine).",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57): GRR 1776 almandine ([Fe2.5 Mg0.3 Mn0.2 Ca0.1]Al2.0(SiO4)3, 0.213 mm, merged file), crates/pleochroma/data/reference_spectra/variant_almandine_purplish_iso.csv",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57): GRR 1776 almandine ([Fe2.5 Mg0.3 Mn0.2 Ca0.1]Al2.0(SiO4)3, 0.213 mm, merged file), data/reference_spectra/variant_almandine_purplish_iso.csv",
   "docs/color_variants/R3_garnet_peridot_zircon_benitoite_tanzanite.md, section 2.2.1 (Fe2+ 504 / 527 / 576 nm over a strong absorption edge rising through the blue, Fe2+-Fe3+ IVCT)",
 ]
 fit_record = "docs/color_variants/fit_records/garnet_peridot_zircon_benitoite_tanzanite.md#f3-03-almandine-garnet-purplish"
@@ -133,7 +133,7 @@ fit_record = "docs/color_variants/fit_records/garnet_peridot_zircon_benitoite_ta
     { center_nm = 692.92, width_nm = 792.2, peak = 0.0919, shape = "energy" },
   ]
 
-# Spessartine Garnet, Reddish Orange: Mn2+ spin-forbidden bands (429, 462, 482, 524 nm) with Fe2+; Fe- and Mn-rich, deeper than the Material Default (GRR 43, near end-member).
+# Spessartine Garnet, Reddish Orange: Mn2+ spin-forbidden bands (429, 462, 482, 524 nm) with Fe2+; Mn-rich with a little Fe, deeper than the Material Default (GRR 43, near end-member).
 # Fit record: docs/color_variants/fit_records/garnet_peridot_zircon_benitoite_tanzanite.md#f3-04-spessartine-garnet-reddish-orange
 [[variant]]
 material = "Spessartine Garnet"
@@ -144,7 +144,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (GRR 72 spessartine).",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57): GRR 72 spessartine, Rutherford Mine, Virginia (Mn2.79 Fe0.07 Mg0.04 Ca0.03 Al2.00, 3.446 mm), crates/pleochroma/data/reference_spectra/variant_spessartine_reddishorange_iso.csv (the file starts at 430 nm)",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57): GRR 72 spessartine, Rutherford Mine, Virginia (Mn2.79 Fe0.07 Mg0.04 Ca0.03 Al2.00, 3.446 mm), data/reference_spectra/variant_spessartine_reddishorange_iso.csv (the file starts at 430 nm)",
   "docs/color_variants/R3_garnet_peridot_zircon_benitoite_tanzanite.md, section 2.3.1 (Mn2+ 429 / 462 / 486 / 523 nm; Taran et al. 2023, Am. Min. 108)",
 ]
 fit_record = "docs/color_variants/fit_records/garnet_peridot_zircon_benitoite_tanzanite.md#f3-04-spessartine-garnet-reddish-orange"
@@ -189,24 +189,24 @@ fit_record = "docs/color_variants/fit_records/garnet_peridot_zircon_benitoite_ta
   [variant.absorption]
   pleochroic = false
   o_ray = [
-    { center_nm = 320.00, width_nm = 2982.4, peak = 1.107, shape = "energy" },
-    { center_nm = 411.00, width_nm = 236.1, peak = 0.5734, shape = "energy" },
-    { center_nm = 421.00, width_nm = 177.9, peak = 0.2673, shape = "energy" },
-    { center_nm = 429.00, width_nm = 279.9, peak = 0.3328, shape = "energy" },
-    { center_nm = 462.00, width_nm = 658.6, peak = 0.09006, shape = "energy" },
-    { center_nm = 485.00, width_nm = 344.4, peak = 0.06421, shape = "energy" },
-    { center_nm = 523.00, width_nm = 837.0, peak = 0.0634, shape = "energy" },
-    { center_nm = 590.00, width_nm = 1274.0, peak = 0.005331, shape = "energy" },
+    { center_nm = 320.00, width_nm = 2982.4, peak = 1.246, shape = "energy" },
+    { center_nm = 411.00, width_nm = 236.1, peak = 0.6454, shape = "energy" },
+    { center_nm = 421.00, width_nm = 177.9, peak = 0.3009, shape = "energy" },
+    { center_nm = 429.00, width_nm = 279.9, peak = 0.3746, shape = "energy" },
+    { center_nm = 462.00, width_nm = 658.6, peak = 0.1014, shape = "energy" },
+    { center_nm = 485.00, width_nm = 344.4, peak = 0.07227, shape = "energy" },
+    { center_nm = 523.00, width_nm = 837.0, peak = 0.07136, shape = "energy" },
+    { center_nm = 590.00, width_nm = 1274.0, peak = 0.006, shape = "energy" },
   ]
   e_ray = [
-    { center_nm = 320.00, width_nm = 2982.4, peak = 1.107, shape = "energy" },
-    { center_nm = 411.00, width_nm = 236.1, peak = 0.5734, shape = "energy" },
-    { center_nm = 421.00, width_nm = 177.9, peak = 0.2673, shape = "energy" },
-    { center_nm = 429.00, width_nm = 279.9, peak = 0.3328, shape = "energy" },
-    { center_nm = 462.00, width_nm = 658.6, peak = 0.09006, shape = "energy" },
-    { center_nm = 485.00, width_nm = 344.4, peak = 0.06421, shape = "energy" },
-    { center_nm = 523.00, width_nm = 837.0, peak = 0.0634, shape = "energy" },
-    { center_nm = 590.00, width_nm = 1274.0, peak = 0.005331, shape = "energy" },
+    { center_nm = 320.00, width_nm = 2982.4, peak = 1.246, shape = "energy" },
+    { center_nm = 411.00, width_nm = 236.1, peak = 0.6454, shape = "energy" },
+    { center_nm = 421.00, width_nm = 177.9, peak = 0.3009, shape = "energy" },
+    { center_nm = 429.00, width_nm = 279.9, peak = 0.3746, shape = "energy" },
+    { center_nm = 462.00, width_nm = 658.6, peak = 0.1014, shape = "energy" },
+    { center_nm = 485.00, width_nm = 344.4, peak = 0.07227, shape = "energy" },
+    { center_nm = 523.00, width_nm = 837.0, peak = 0.07136, shape = "energy" },
+    { center_nm = 590.00, width_nm = 1274.0, peak = 0.006, shape = "energy" },
   ]
 
 # Grossular Garnet (Tsavorite), Mint: V3+ (traces of Cr3+) on the Y site, light type.
@@ -228,18 +228,18 @@ fit_record = "docs/color_variants/fit_records/garnet_peridot_zircon_benitoite_ta
   [variant.absorption]
   pleochroic = false
   o_ray = [
-    { center_nm = 393.00, width_nm = 1583.6, peak = 0.1263, shape = "energy" },
-    { center_nm = 436.00, width_nm = 994.1, peak = 0.1217, shape = "energy" },
-    { center_nm = 490.00, width_nm = 1061.7, peak = 0.01961, shape = "energy" },
-    { center_nm = 606.00, width_nm = 1158.1, peak = 0.05283, shape = "energy" },
-    { center_nm = 666.00, width_nm = 495.2, peak = 0.01171, shape = "energy" },
+    { center_nm = 393.00, width_nm = 1583.6, peak = 0.1422, shape = "energy" },
+    { center_nm = 436.00, width_nm = 994.1, peak = 0.137, shape = "energy" },
+    { center_nm = 490.00, width_nm = 1061.7, peak = 0.02207, shape = "energy" },
+    { center_nm = 606.00, width_nm = 1158.1, peak = 0.05946, shape = "energy" },
+    { center_nm = 666.00, width_nm = 495.2, peak = 0.01318, shape = "energy" },
   ]
   e_ray = [
-    { center_nm = 393.00, width_nm = 1583.6, peak = 0.1263, shape = "energy" },
-    { center_nm = 436.00, width_nm = 994.1, peak = 0.1217, shape = "energy" },
-    { center_nm = 490.00, width_nm = 1061.7, peak = 0.01961, shape = "energy" },
-    { center_nm = 606.00, width_nm = 1158.1, peak = 0.05283, shape = "energy" },
-    { center_nm = 666.00, width_nm = 495.2, peak = 0.01171, shape = "energy" },
+    { center_nm = 393.00, width_nm = 1583.6, peak = 0.1422, shape = "energy" },
+    { center_nm = 436.00, width_nm = 994.1, peak = 0.137, shape = "energy" },
+    { center_nm = 490.00, width_nm = 1061.7, peak = 0.02207, shape = "energy" },
+    { center_nm = 606.00, width_nm = 1158.1, peak = 0.05946, shape = "energy" },
+    { center_nm = 666.00, width_nm = 495.2, peak = 0.01318, shape = "energy" },
   ]
 
 # Grossular Garnet (Tsavorite), Hessonite: Fe3+ charge-transfer edge and a weak 440 nm Fe3+ band plus a broad band near 490 nm (assignment estimated).
@@ -253,7 +253,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (GRR 1386 brown grossular).",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57): GRR 1386 brown grossular, Lalatema Hills, Kenya (4.126 mm, composition unpublished), crates/pleochroma/data/reference_spectra/variant_grossular_hessonite_iso.csv; GRR 1113 as cross-check",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57): GRR 1386 brown grossular, Lalatema Hills, Kenya (4.126 mm, composition unpublished), data/reference_spectra/variant_grossular_hessonite_iso.csv; GRR 1113 as cross-check",
   "docs/color_variants/R3_garnet_peridot_zircon_benitoite_tanzanite.md, section 2.4.2 (Fe3+ edge; the Caltech index calls the orange-brown grossulars hessonite)",
 ]
 fit_record = "docs/color_variants/fit_records/garnet_peridot_zircon_benitoite_tanzanite.md#f3-07-grossular-garnet-tsavorite-hessonite"
@@ -284,7 +284,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (GRR 48 andradite).",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57): GRR 48 andradite, Val Malenco, Italy (Ca3.0 Mg0.01 Fe1.98, 99 mol% andradite, 1.026 mm), http://minerals.gps.caltech.edu/FILES/Visible/garnet/grr48, crates/pleochroma/data/reference_spectra/variant_andradite_topazolite_iso.csv",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57): GRR 48 andradite, Val Malenco, Italy (Ca3.0 Mg0.01 Fe1.98, 99 mol% andradite, 1.026 mm), http://minerals.gps.caltech.edu/FILES/Visible/garnet/grr48, data/reference_spectra/variant_andradite_topazolite_iso.csv",
   "docs/color_variants/R3_garnet_peridot_zircon_benitoite_tanzanite.md, section 2.5.1 (Fe3+ only, no Cr3+: charge-transfer edge and the 441 nm 6A1 -> 4A1,4E(G) band)",
 ]
 fit_record = "docs/color_variants/fit_records/garnet_peridot_zircon_benitoite_tanzanite.md#f3-08-andradite-garnet-demantoid-topazolite"
@@ -323,7 +323,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (GRR 2225).",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57): GRR 2225 pyrope-spessartine, Tunduru, Tanzania (about 0.6 wt% V, 2.426 mm, 412-1101 nm), http://minerals.gps.caltech.edu/FILES/Visible/garnet/Pyrope2225.asc, crates/pleochroma/data/reference_spectra/variant_colorchange_tunduru_iso.csv",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57): GRR 2225 pyrope-spessartine, Tunduru, Tanzania (about 0.6 wt% V, 2.426 mm, 412-1101 nm), http://minerals.gps.caltech.edu/FILES/Visible/garnet/Pyrope2225.asc, data/reference_spectra/variant_colorchange_tunduru_iso.csv",
   "docs/color_variants/R3_garnet_peridot_zircon_benitoite_tanzanite.md, section 2.6.1 (V3+ / Cr3+ 4T2 band near 580 nm between a blue-green and a red window; GIA Gems & Gemology Winter 2015)",
 ]
 fit_record = "docs/color_variants/fit_records/garnet_peridot_zircon_benitoite_tanzanite.md#f3-09-color-change-garnet-tunduru"
@@ -360,7 +360,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (GRR 1267).",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57): GRR 1267 pyrope-spessartine, Kenya (composition unpublished, 1.686 mm), http://minerals.gps.caltech.edu/FILES/Visible/garnet/GRR1267b.txt, crates/pleochroma/data/reference_spectra/variant_colorchange_malaya_iso.csv",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57): GRR 1267 pyrope-spessartine, Kenya (composition unpublished, 1.686 mm), http://minerals.gps.caltech.edu/FILES/Visible/garnet/GRR1267b.txt, data/reference_spectra/variant_colorchange_malaya_iso.csv",
   "docs/color_variants/R3_garnet_peridot_zircon_benitoite_tanzanite.md, section 2.6.3 (Mn2+ lines and Fe2+ over a plateau; enough Fe2+ to fill the 480-520 nm window, so no color change)",
 ]
 fit_record = "docs/color_variants/fit_records/garnet_peridot_zircon_benitoite_tanzanite.md#f3-10-color-change-garnet-malaya"
@@ -481,31 +481,31 @@ fit_record = "docs/color_variants/fit_records/garnet_peridot_zircon_benitoite_ta
   [variant.absorption]
   pleochroic = true
   o_ray = [
-    { center_nm = 345.00, width_nm = 4287.4, peak = 0.7604, shape = "energy" },
-    { center_nm = 455.00, width_nm = 598.8, peak = 0.07491, shape = "energy" },
-    { center_nm = 490.00, width_nm = 917.3, peak = 0.06219, shape = "energy" },
-    { center_nm = 637.00, width_nm = 732.1, peak = 0.1131, shape = "energy" },
-    { center_nm = 840.00, width_nm = 1391.2, peak = 0.6728, shape = "energy" },
-    { center_nm = 1000.00, width_nm = 1076.1, peak = 4.975, shape = "energy" },
+    { center_nm = 345.00, width_nm = 4287.4, peak = 0.8559, shape = "energy" },
+    { center_nm = 455.00, width_nm = 598.8, peak = 0.08432, shape = "energy" },
+    { center_nm = 490.00, width_nm = 917.3, peak = 0.07, shape = "energy" },
+    { center_nm = 637.00, width_nm = 732.1, peak = 0.1273, shape = "energy" },
+    { center_nm = 840.00, width_nm = 1391.2, peak = 0.7573, shape = "energy" },
+    { center_nm = 1000.00, width_nm = 1076.1, peak = 5.6, shape = "energy" },
   ]
   e_ray = [
-    { center_nm = 376.00, width_nm = 1408.6, peak = 0.6742, shape = "energy" },
-    { center_nm = 440.00, width_nm = 1245.5, peak = 0.3166, shape = "energy" },
-    { center_nm = 500.00, width_nm = 1274.0, peak = 0.1117, shape = "energy" },
-    { center_nm = 627.00, width_nm = 1061.7, peak = 0.1088, shape = "energy" },
-    { center_nm = 840.00, width_nm = 1698.6, peak = 0.3307, shape = "energy" },
-    { center_nm = 1000.00, width_nm = 1555.5, peak = 1.795, shape = "energy" },
+    { center_nm = 376.00, width_nm = 1408.6, peak = 0.7589, shape = "energy" },
+    { center_nm = 440.00, width_nm = 1245.5, peak = 0.3564, shape = "energy" },
+    { center_nm = 500.00, width_nm = 1274.0, peak = 0.1257, shape = "energy" },
+    { center_nm = 627.00, width_nm = 1061.7, peak = 0.1225, shape = "energy" },
+    { center_nm = 840.00, width_nm = 1698.6, peak = 0.3722, shape = "energy" },
+    { center_nm = 1000.00, width_nm = 1555.5, peak = 2.02, shape = "energy" },
   ]
   beta_ray = [
-    { center_nm = 341.00, width_nm = 5095.9, peak = 0.9583, shape = "energy" },
-    { center_nm = 465.00, width_nm = 1072.7, peak = 0.1512, shape = "energy" },
-    { center_nm = 500.00, width_nm = 1274.0, peak = 0.06643, shape = "energy" },
-    { center_nm = 635.00, width_nm = 1061.7, peak = 0.188, shape = "energy" },
-    { center_nm = 840.00, width_nm = 1698.6, peak = 0.6007, shape = "energy" },
-    { center_nm = 1000.00, width_nm = 1019.6, peak = 4.975, shape = "energy" },
+    { center_nm = 341.00, width_nm = 5095.9, peak = 1.079, shape = "energy" },
+    { center_nm = 465.00, width_nm = 1072.7, peak = 0.1702, shape = "energy" },
+    { center_nm = 500.00, width_nm = 1274.0, peak = 0.07477, shape = "energy" },
+    { center_nm = 635.00, width_nm = 1061.7, peak = 0.2116, shape = "energy" },
+    { center_nm = 840.00, width_nm = 1698.6, peak = 0.6761, shape = "energy" },
+    { center_nm = 1000.00, width_nm = 1019.6, peak = 5.6, shape = "energy" },
   ]
 
-# Zircon, Blue: A heat-induced centre near U4+: a broad band near 640 nm (FWHM 3700 cm^-1) polarized along E perpendicular to c, e-ray absorption below 0.01 per mm in the visible.
+# Zircon, Blue: A heat-induced centre near U4+: a broad band near 640 nm (FWHM 3700 cm^-1) polarized along E perpendicular to c, e-ray absorption weak in the visible (peaks 0.008 to 0.024 per mm; a 387 nm band of 0.12 per mm).
 # Fit record: docs/color_variants/fit_records/garnet_peridot_zircon_benitoite_tanzanite.md#f3-14-zircon-blue
 [[variant]]
 material = "Zircon"
@@ -516,7 +516,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color (3.5 times the slab); spectrum measured (GRR 1898).",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57): GRR 1898 zircon, Burma near the Thai border, blue, probably heat treated (2.65 mm, E perp c and E parallel c), http://minerals.gps.caltech.edu/FILES/Visible/zircon/Zir1898.a and Zir1898.c, crates/pleochroma/data/reference_spectra/variant_zircon_blue_eperpc.csv and variant_zircon_blue_eparc.csv",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57): GRR 1898 zircon, Burma near the Thai border, blue, probably heat treated (2.65 mm, E perp c and E parallel c), http://minerals.gps.caltech.edu/FILES/Visible/zircon/Zir1898.a and Zir1898.c, data/reference_spectra/variant_zircon_blue_eperpc.csv and data/reference_spectra/variant_zircon_blue_eparc.csv",
   "docs/color_variants/R3_garnet_peridot_zircon_benitoite_tanzanite.md, section 4.1 (heat-induced electron-trap centre near U4+, 650 nm band along E perp c; GIA Lab Notes Summer 2015; Report p. 19)",
 ]
 fit_record = "docs/color_variants/fit_records/garnet_peridot_zircon_benitoite_tanzanite.md#f3-14-zircon-blue"
@@ -552,7 +552,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (GRR 3106 brown region).",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57): GRR 3106 zircon, Mogok, Myanmar, light brown region (3.806 mm), http://minerals.gps.caltech.edu/FILES/Visible/zircon/Zircon3106-brown_a.asc and _c.asc, crates/pleochroma/data/reference_spectra/variant_zircon_golden_eperpc.csv and variant_zircon_golden_eparc.csv",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57): GRR 3106 zircon, Mogok, Myanmar, light brown region (3.806 mm), http://minerals.gps.caltech.edu/FILES/Visible/zircon/Zircon3106-brown_a.asc and _c.asc, data/reference_spectra/variant_zircon_golden_eperpc.csv and data/reference_spectra/variant_zircon_golden_eparc.csv",
   "docs/color_variants/R3_garnet_peridot_zircon_benitoite_tanzanite.md, section 4.2 (radiation-damage continuum over weak U4+ lines)",
 ]
 fit_record = "docs/color_variants/fit_records/garnet_peridot_zircon_benitoite_tanzanite.md#f3-15-zircon-golden-brown"
@@ -591,7 +591,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (GRR 1844).",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57): GRR 1844 zircon, Chanthaburi, Thailand, brownish red, radiation damage (1.519 mm), http://minerals.gps.caltech.edu/FILES/Visible/zircon/zi1844.a and zi1844.c, crates/pleochroma/data/reference_spectra/variant_zircon_redbrown_eperpc.csv and variant_zircon_redbrown_eparc.csv",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57): GRR 1844 zircon, Chanthaburi, Thailand, brownish red, radiation damage (1.519 mm), http://minerals.gps.caltech.edu/FILES/Visible/zircon/zi1844.a and zi1844.c, data/reference_spectra/variant_zircon_redbrown_eperpc.csv and data/reference_spectra/variant_zircon_redbrown_eparc.csv",
   "docs/color_variants/R3_garnet_peridot_zircon_benitoite_tanzanite.md, section 4.3 (alpha-recoil damage band near 485 nm, Report p. 19)",
 ]
 fit_record = "docs/color_variants/fit_records/garnet_peridot_zircon_benitoite_tanzanite.md#f3-16-zircon-red-brown"
@@ -621,7 +621,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (GRR 3106 green region).",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57): GRR 3106 zircon, Mogok, Myanmar, green region (2.592 mm, E perp c and E parallel c), http://minerals.gps.caltech.edu/FILES/Visible/zircon/Zircon3106-GREEN_a.asc and _c.asc, crates/pleochroma/data/reference_spectra/variant_zircon_green_eperpc.csv and variant_zircon_green_eparc.csv",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57): GRR 3106 zircon, Mogok, Myanmar, green region (2.592 mm, E perp c and E parallel c), http://minerals.gps.caltech.edu/FILES/Visible/zircon/Zircon3106-GREEN_a.asc and _c.asc, data/reference_spectra/variant_zircon_green_eperpc.csv and data/reference_spectra/variant_zircon_green_eparc.csv",
   "docs/color_variants/R3_garnet_peridot_zircon_benitoite_tanzanite.md, section 4.4 (U4+ lines 482.8, 515.7, 537.2, 562.3, 589.7, 653.4, 690.9 nm over a damage continuum)",
 ]
 fit_record = "docs/color_variants/fit_records/garnet_peridot_zircon_benitoite_tanzanite.md#f3-17-zircon-green"
@@ -681,7 +681,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength estimated (2 percent of the dark zone); spectrum shape measured (GRR 561-D4).",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57): GRR 561-D4 benitoite, dark blue zone, The Gem Mine, San Benito County (0.997 mm), http://minerals.gps.caltech.edu/FILES/Visible/benitoite/benitoite561-D4D.A.txt and .C.txt, crates/pleochroma/data/reference_spectra/variant_benitoite_lightblue_eperpc.csv and variant_benitoite_lightblue_eparc.csv (shape only)",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57): GRR 561-D4 benitoite, dark blue zone, The Gem Mine, San Benito County (0.997 mm), http://minerals.gps.caltech.edu/FILES/Visible/benitoite/benitoite561-D4D.A.txt and .C.txt, data/reference_spectra/variant_benitoite_lightblue_eperpc.csv and data/reference_spectra/variant_benitoite_lightblue_eparc.csv (shape only)",
   "docs/color_variants/R3_garnet_peridot_zircon_benitoite_tanzanite.md, section 5.1; Laurs, Rohtert and Gray, Gems & Gemology 33(3), 1997, 166-187 (the cause of color is unresolved; blue FeO 0.20 wt%, colorless 0.04 wt%)",
 ]
 fit_record = "docs/color_variants/fit_records/garnet_peridot_zircon_benitoite_tanzanite.md#f3-19-benitoite-light-blue"
@@ -707,7 +707,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (GRR 1265).",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57): GRR 1265 zoisite, Tanzania (V2O3 0.35, FeO 0.027), one crystal, alpha / beta / gamma at 3.00 mm normalized, http://minerals.gps.caltech.edu/FILES/Visible/zoisite/zo1265.a, .b, .c, crates/pleochroma/data/reference_spectra/variant_tanzanite_unheated_alpha.csv, _beta.csv, _gamma.csv",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57): GRR 1265 zoisite, Tanzania (V2O3 0.35, FeO 0.027), one crystal, alpha / beta / gamma at 3.00 mm normalized, http://minerals.gps.caltech.edu/FILES/Visible/zoisite/zo1265.a, .b, .c, data/reference_spectra/variant_tanzanite_unheated_alpha.csv, _beta.csv, _gamma.csv",
   "docs/color_variants/R3_garnet_peridot_zircon_benitoite_tanzanite.md, section 6.1 (V3+ bands near 600 and 740 nm plus the Fe2+-Ti4+ IVCT band near 440 nm along gamma; Hurlbut, Am. Min. 54, 702, 1969; Schwarzinger, Ulatowski and Rossman, IGC 2025; Pluthametwisute et al., Molecules 25, 3743, 2020)",
 ]
 fit_record = "docs/color_variants/fit_records/garnet_peridot_zircon_benitoite_tanzanite.md#f3-20-tanzanite-unheated"
@@ -751,7 +751,7 @@ reference_path_mm = 7.0
 estimated = true
 sources = [
   "Strength chosen for a typical face-up color; spectrum measured (CIT-16940 zoisite).",
-  "Caltech Mineral Spectroscopy Server (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57): CIT-16940 zoisite, Alchuri, Shigar Valley, Pakistan, alpha 6.75 mm / beta 5.585 mm / gamma 6.275 mm, http://minerals.gps.caltech.edu/FILES/Visible/zoisite/Zoisite16940_a.txt, _b.txt, _c.txt, crates/pleochroma/data/reference_spectra/variant_zoisite_green_alpha.csv, _beta.csv, _gamma.csv",
+  "Caltech Mineral Spectroscopy Server (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57): CIT-16940 zoisite, Alchuri, Shigar Valley, Pakistan, alpha 6.75 mm / beta 5.585 mm / gamma 6.275 mm, http://minerals.gps.caltech.edu/FILES/Visible/zoisite/Zoisite16940_a.txt, _b.txt, _c.txt, data/reference_spectra/variant_zoisite_green_alpha.csv, _beta.csv, _gamma.csv",
   "docs/color_variants/R3_garnet_peridot_zircon_benitoite_tanzanite.md, section 6.2 (V3+ with Fe-Ti IVCT or Cr3+; Caltech zoisite page: green varieties contain Fe3+)",
 ]
 fit_record = "docs/color_variants/fit_records/garnet_peridot_zircon_benitoite_tanzanite.md#f3-21-tanzanite-green-zoisite"

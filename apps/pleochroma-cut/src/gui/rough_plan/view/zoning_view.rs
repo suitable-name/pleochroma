@@ -69,12 +69,23 @@ pub(in crate::gui::rough_plan) fn prepare(
     };
     let posed = posed_layout(layout, job.layout_index, &job.inputs.choices);
     let placements: RefCell<BTreeMap<i64, Option<DesignPlacement>>> = RefCell::default();
-    let colours = stone_colours(&job.inputs, &posed, &|entry_id| {
-        *placements
-            .borrow_mut()
-            .entry(entry_id)
-            .or_insert_with(|| meshes.placement(entry_id))
-    });
+    let heights: RefCell<BTreeMap<i64, Option<f64>>> = RefCell::default();
+    let colours = stone_colours(
+        &job.inputs,
+        &posed,
+        &|entry_id| {
+            *placements
+                .borrow_mut()
+                .entry(entry_id)
+                .or_insert_with(|| meshes.placement(entry_id))
+        },
+        &|entry_id| {
+            *heights
+                .borrow_mut()
+                .entry(entry_id)
+                .or_insert_with(|| meshes.height_units(entry_id))
+        },
+    );
     (posed, colours)
 }
 

@@ -98,8 +98,8 @@ impl Rect {
         Self {
             x: self.x - margin,
             y: self.y - margin,
-            w: self.w + 2.0 * margin,
-            h: self.h + 2.0 * margin,
+            w: 2.0f32.mul_add(margin, self.w),
+            h: 2.0f32.mul_add(margin, self.h),
         }
     }
 
@@ -137,6 +137,24 @@ pub fn rect_of(view: &WindowView, component: &str) -> Result<Rect, String> {
     find_inherits(view, component)
         .map(|element| Rect::of(&element))
         .ok_or_else(|| format!("the component {component} is not on screen"))
+}
+
+/// The rectangle of the Design place's side panel: its tab row and the open tab.
+///
+/// # Errors
+///
+/// The panel is not on screen.
+pub fn panel_rect(view: &WindowView) -> Result<Rect, String> {
+    rect_of(view, "DesignPanel")
+}
+
+/// The picture and the side panel of the Design place as one rectangle.
+///
+/// # Errors
+///
+/// The picture or the panel is not on screen.
+pub fn place_rect(view: &WindowView) -> Result<Rect, String> {
+    Ok(rect_of(view, "SolidViewportView")?.union(panel_rect(view)?))
 }
 
 /// The card of a modal dialog: the largest element below the dialog's root that lies inside it
@@ -300,6 +318,19 @@ impl Sc<'_, '_> {
     /// Shrinks the main window to [`SMALL_SIZE`] (the `_640` shots), at [`SCALE`].
     pub fn small(&self) {
         size_window(self.ctx.app.ui(), SMALL_SIZE);
+    }
+
+    /// [`Self::small`], then the picture's pane.
+    ///
+    /// At [`SMALL_SIZE`] the Design place shows one pane at a time: the side panel once a design
+    /// is open, and the pane switch of the status strip picks the picture. A shot of something
+    /// in the picture (the figures card, the side-by-side comparison) asks for that pane the way
+    /// the switch does (`EditorModel.request_pane`).
+    pub fn small_on_picture(&self) {
+        self.small();
+        pump(300);
+        self.ui().global::<EditorModel>().invoke_request_pane(0);
+        pump(300);
     }
 
     /// A strong handle on the main window.

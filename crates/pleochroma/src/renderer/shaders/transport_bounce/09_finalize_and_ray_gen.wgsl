@@ -102,18 +102,13 @@ fn transport_generate_ray(idx: u32) -> GeneratedRay {
 
     let channel_width = SPECTRUM_SPAN / f32(NUM_CHANNELS);
     let lambda_hero = fma(hero_rand, SPECTRUM_SPAN, SPECTRUM_MIN);
-    var lambdas: array<f32, 8>;
+    var lambdas: array<f32, 8> = array<f32, 8>();
     for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
         let offset = fma(f32(k), channel_width, lambda_hero - SPECTRUM_MIN);
         lambdas[k] = SPECTRUM_MIN + (offset % SPECTRUM_SPAN);
     }
 
-    var result: GeneratedRay;
-    result.origin = raygen.origin;
-    result.dir = raygen.dir;
-    result.lambdas = lambdas;
-    result.seed0 = seed0;
-    return result;
+    return GeneratedRay(raygen.origin, raygen.dir, lambdas, seed0);
 }
 
 // Per-ray constants that depend only on `lambdas`, `material`, `MATERIAL_CLASS` and `params`,
@@ -193,7 +188,7 @@ fn transport_hoist_ray_constants(lambdas: array<f32, 8>) -> RayConstants {
     // Hero extraordinary index, as `GemMaterial::extraordinary_index_at`: the material's own
     // e-ray dispersion curve when it has one (Quartz/Amethyst/Citrine/Rutile), else
     // `n_o_hero_seed + birefringence_delta`.
-    var n_e_hero_seed: f32;
+    var n_e_hero_seed: f32 = 0.0;
     if (EXTRAORDINARY_DISPERSION && material.has_extraordinary_dispersion != 0u) {
         n_e_hero_seed = extraordinary_dispersion_evaluate(material.extraordinary_model_type, material.extraordinary_param_a, material.extraordinary_param_b, lambdas[0]);
     } else {
@@ -202,19 +197,24 @@ fn transport_hoist_ray_constants(lambdas: array<f32, 8>) -> RayConstants {
 
     // `n_o` and the per-channel absorption coefficients depend only on `lambdas[k]` and the
     // material's dispersion and band data.
-    var n_o_hoisted: array<f32, 8>;
-    var alpha_o_hoisted: array<f32, 8>;
-    var alpha_e_hoisted: array<f32, 8>;
-    var alpha_beta_hoisted: array<f32, 8>;
+    var n_o_hoisted: array<f32, 8> = array<f32, 8>();
+    var alpha_o_hoisted: array<f32, 8> = array<f32, 8>();
+    var alpha_e_hoisted: array<f32, 8> = array<f32, 8>();
+    var alpha_beta_hoisted: array<f32, 8> = array<f32, 8>();
     for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
         n_o_hoisted[k] = dispersion_evaluate(material.dispersion.model_type, material.dispersion.param_a, material.dispersion.param_b, lambdas[k]);
         alpha_o_hoisted[k] = spectral_absorption(material.o_ray_bands, material.o_ray_band_count, lambdas[k]);
         alpha_e_hoisted[k] = spectral_absorption(material.e_ray_bands, material.e_ray_band_count, lambdas[k]);
-        alpha_beta_hoisted[k] = 0.0;
     }
+    // The middle principal coefficient of a biaxial stone: the beta band set, or the ordinary
+    // coefficient when the absorption has none (the tensor `AbsorptionTensor::uniaxial` builds).
     if (is_biaxial) {
         for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-            alpha_beta_hoisted[k] = spectral_absorption(material.beta_ray_bands, material.beta_ray_band_count, lambdas[k]);
+            if (material.has_beta_ray != 0u) {
+                alpha_beta_hoisted[k] = spectral_absorption(material.beta_ray_bands, material.beta_ray_band_count, lambdas[k]);
+            } else {
+                alpha_beta_hoisted[k] = alpha_o_hoisted[k];
+            }
         }
     }
 
@@ -224,7 +224,7 @@ fn transport_hoist_ray_constants(lambdas: array<f32, 8>) -> RayConstants {
     let studio_fill_dir = studio_rig_fill_dir(params.studio_light_yaw, params.studio_light_pitch);
     let studio_sin_lp = sin(params.studio_light_pitch);
 
-    var result: RayConstants;
+    var result = RayConstants();
     result.c_axis = c_axis;
     result.birefringence_delta = birefringence_delta;
     result.is_anisotropic = is_anisotropic;

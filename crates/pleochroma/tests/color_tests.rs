@@ -319,8 +319,11 @@ fn transfer_functions_are_monotonically_increasing() {
 /// `ACEScg` has no encoding curve: it is scene-linear by design.
 #[test]
 fn aces_cg_transfer_function_is_identity() {
+    let transfer = ColorSpace::AcesCg.transfer_function();
     for i in 0..=10 {
         let x = i as f32 / 10.0;
+        assert_eq!(transfer.encode(x), x);
+        assert_eq!(transfer.decode(x), x);
         assert_eq!(TransferFunction::Linear.encode(x), x);
         assert_eq!(TransferFunction::Linear.decode(x), x);
     }
@@ -546,8 +549,19 @@ fn aces_highlight_clipping_desaturates_instead_of_clamping_one_channel() {
     let old_clamped = old_toned.clamp(Vec3::ZERO, Vec3::ONE);
     let old_sat = (old_clamped.max_element() - old_clamped.min_element())
         / old_clamped.max_element().max(1e-6);
+    // The projected color has a zero channel, so the hard-clamp scheme is fully saturated;
+    // the comparison below is against that fixed value.
+    assert!(
+        old_sat > 0.999,
+        "test setup: the hard-clamp scheme should leave a zero channel (saturation {old_sat})"
+    );
 
-    let new_rgb = ColorSpace::Srgb.encode(xyz, ToneMap::AcesFilmic { exposure: 1.0 });
+    // The whitening rule is the one this test is about; the process default may differ.
+    let new_rgb = ColorSpace::Srgb.encode_with(
+        xyz,
+        ToneMap::AcesFilmic { exposure: 1.0 },
+        HighlightRule::Whiten,
+    );
     let new_sat = u8_saturation(new_rgb);
 
     assert!(

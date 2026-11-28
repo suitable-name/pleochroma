@@ -558,6 +558,7 @@ mod tests {
                 }),
                 windowing: [10.0; 181],
                 extinction: [20.0; 181],
+                measured: true,
             })
             .collect()
     }

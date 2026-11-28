@@ -46,7 +46,7 @@ pub(super) const MAX_PATH_HALF_WIDTHS: f32 = 12.0;
 ///
 /// Lab values are relative to the illuminant's own white, so a colourless stone is
 /// neutral (`l_star` 100, `chroma` 0) under every lighting preset; the `srgb` swatch is
-/// adapted to the screen's D65 the way the Live Render white-balances that preset.
+/// adapted to the screen's D65 the way the live render white-balances that preset.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FaceUpTone {
     /// CIELAB lightness: 100 = colourless, 0 = black (no returned light at all).
@@ -242,7 +242,7 @@ impl ToneAccumulator {
             path_len,
             principal_path,
         });
-        self.weighted_path = path_len.mul_add(transmittance, self.weighted_path);
+        self.weighted_path += path_len * transmittance;
         self.weight_sum += transmittance;
         self.returned += 1;
     }
@@ -262,7 +262,7 @@ impl ToneAccumulator {
         )]
         let bin = ((path_len / self.bin_width) as usize).min(PATH_BINS - 1);
         self.bins[bin] += transmittance;
-        self.weighted_path = path_len.mul_add(transmittance, self.weighted_path);
+        self.weighted_path += path_len * transmittance;
         self.weight_sum += transmittance;
         self.returned += 1;
     }
@@ -308,7 +308,7 @@ impl ToneAccumulator {
         let mixture = |alpha: f64| -> f64 {
             occupied
                 .iter()
-                .fold(0.0, |acc, &(w, path)| w.mul_add((-alpha * path).exp(), acc))
+                .fold(0.0, |acc, &(w, path)| acc + w * (-alpha * path).exp())
         };
 
         let tensor = &material.absorption;
@@ -319,7 +319,7 @@ impl ToneAccumulator {
                 || {
                     if tensor.is_pleochroic {
                         let t_e = mixture(alpha_of(&tensor.e_ray, lambda));
-                        2.0f64.mul_add(t_o, t_e) / 3.0
+                        (2.0 * t_o + t_e) / 3.0
                     } else {
                         t_o
                     }
@@ -391,14 +391,10 @@ pub(super) fn principal_transmittance(
     let (sum, weight_sum) = rays.iter().fold((0.0f64, 0.0f64), |(sum, weights), ray| {
         let w = f64::from(ray.weight);
         let depth = scale
-            * alpha[2].mul_add(
-                f64::from(ray.principal_path[2]),
-                alpha[1].mul_add(
-                    f64::from(ray.principal_path[1]),
-                    alpha[0] * f64::from(ray.principal_path[0]),
-                ),
-            );
-        (w.mul_add((-depth).exp(), sum), weights + w)
+            * (alpha[2] * f64::from(ray.principal_path[2])
+                + (alpha[1] * f64::from(ray.principal_path[1])
+                    + alpha[0] * f64::from(ray.principal_path[0])));
+        (sum + w * (-depth).exp(), weights + w)
     });
     if weight_sum > 0.0 {
         sum / weight_sum

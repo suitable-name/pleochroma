@@ -4,86 +4,106 @@
 
 use crate::{
     design::{ConstraintTier, Design, ScheduleMeta},
+    optimize::{AngleChange, ObjectiveComponents, ObjectiveWeights, OptimizeOutcome},
     preform::PreformSpec,
 };
-use pleochroma::geometry::meet_solver::{
-    Block, MeetConstraint, classify_blocks, meet_tier_inputs_from_asc,
-};
+use pleochroma::geometry::meet_solver::MeetConstraint;
 
 /// "RBC-445" (PC 13.156), 12 tiers, with real prose `G` instructions ("G TCP"/"G PCP")
-/// and named references that partially resolve. Copied from the `real_fixtures` module in
-/// `design/tests/fixtures.rs`, which is private to that module. Small enough for repeated
-/// search tests; the 103-tier CrackOtto-Step file is reserved for the cost probe.
-pub(super) const RBC_445: &str = "GemCad 5.0\ng 96 0.0\ny 3 y\nI 1.54\n\
-     H PC 13.156  RBC-445\n\
-     H Richard B Conley, Facets, Oct 2013 p10\n\
-     a -50.400000 0.61624001 92 n 1 68 60 36 28 4 G TCP\n\
-     a -48.900000 0.63552822 88 n 2 72 56 40 24 8 G TCP\n\
-     a -90.000000 0.91252100 92 n 3 68 60 36 28 4\n\
-     a -90.000000 0.96225045 88 n 4 72 56 40 24 8\n\
-     a -47.200000 0.59908304 95 n 5 65 63 33 31 1\n\
-     a -43.000000 0.64485570 86 n 6 74 54 42 22 10 G PCP\n\
-     a -47.266965 0.63949242 87 n 7 73 55 41 23 9\n\
-     a 31.000000 0.62509296 4 n A 28 36 60 68 92\n\
-     a 29.000000 0.62477630 8 n B 24 40 56 72 88\n\
-     a 28.100000 0.60078994 2 n C 30 34 62 66 94\n\
-     a 20.940747 0.56272062 14 n D 18 46 50 78 82\n\
-     a 0.000000 0.40674031 96 n E\n";
+/// and named references that partially resolve. The text lives in one data file that the
+/// `candidate_eval` bench reads too. Small enough for repeated search tests; the 103-tier
+/// CrackOtto-Step file is reserved for the cost probe.
+pub(super) const RBC_445: &str = include_str!("../../../tests/data/optimize_rbc_445.asc");
 
 /// Builds a real [`Design`] with meet-derived structure from a raw `.asc` text. Every tier
 /// keeps its file's own [`MeetConstraint`] (`MeetExisting`/`MeetNamed`), except that each
-/// crown, pavilion and girdle [`Block`] present gets exactly one bootstrapped
+/// crown, pavilion and girdle block present gets exactly one bootstrapped
 /// [`MeetConstraint::ScaleReference`], using that block's first tier's recorded mast when
-/// the file gives no anchor. Without one, [`Design::solve`] could not produce a mast for
-/// the block.
+/// the file gives no anchor ([`Design::from_asc_schedule_with_meets`]). Without one,
+/// [`Design::solve`] could not produce a mast for the block.
 pub(super) fn design_with_real_meet_structure(text: &str) -> Design {
     let schedule = pleochroma_formats::asc::parse_asc(text).expect("fixture must parse");
-    let mut inputs = meet_tier_inputs_from_asc(&schedule);
-    let blocks = classify_blocks(&inputs);
-    for block in [Block::Crown, Block::Pavilion, Block::Girdle] {
-        let anchored = inputs
-            .iter()
-            .zip(&blocks)
-            .any(|(t, &b)| b == block && matches!(t.constraint, MeetConstraint::ScaleReference(_)));
-        if anchored {
-            continue;
-        }
-        if let Some(i) = (0..inputs.len()).find(|&i| blocks[i] == block) {
-            inputs[i].constraint = MeetConstraint::ScaleReference(schedule.tiers[i].mast);
-        }
-    }
-    let tiers = inputs
-        .into_iter()
-        .zip(&schedule.tiers)
-        .map(|(input, original)| ConstraintTier {
-            angle_deg: input.angle_deg,
-            name: original.name.clone(),
-            indices: input.indices,
-            constraint: input.constraint,
-            imported_meet: None,
-            original_notes: None,
-            detached: Vec::new(),
-        })
-        .collect();
+    Design::from_asc_schedule_with_meets(PreformSpec::block(2.0, 1.0, 2.0), &schedule)
+}
+
+/// The standard round brilliant in a rough deep enough that the preform never touches it.
+///
+/// Shared by every test module of the optimizer that needs a small, fully authored stone,
+/// whether it sits under `tests` or beside the code it tests.
+pub(in crate::optimize) fn brilliant() -> Design {
     Design::new(
-        PreformSpec::block(2.0, 1.0, 2.0),
-        ScheduleMeta {
-            gemcad_version: schedule.gemcad_version.clone(),
-            gear_teeth: schedule.gear_teeth,
-            gear_reference_angle: schedule.gear_reference_angle,
-            symmetry_order: schedule.symmetry_order,
-            mirror: schedule.mirror,
-            refractive_index: schedule.refractive_index,
-            headers: schedule.headers.clone(),
-            footnotes: schedule.footnotes,
-        },
-        tiers,
+        PreformSpec::block(2.0, 1.0, 4.0),
+        ScheduleMeta::standard_round_brilliant(),
+        ConstraintTier::standard_round_brilliant(),
     )
+}
+
+/// The weights of a yield-only objective: the three optical weights are zero, so a score is
+/// pure geometry and the fast score a search accepts on equals the full score its result is
+/// gated on.
+pub(in crate::optimize) fn yield_only_weights() -> ObjectiveWeights {
+    ObjectiveWeights {
+        windowing: 0.0,
+        extinction: 0.0,
+        tilt_brilliance: 0.0,
+        yield_weight: 1.0,
+        ..ObjectiveWeights::default()
+    }
+}
+
+/// An outcome that proposes `changes` and carries no provenance: not certified against any
+/// network, so applying it must be refused.
+pub(in crate::optimize) fn uncertified_outcome(
+    evaluations: usize,
+    changes: Vec<AngleChange>,
+) -> OptimizeOutcome {
+    OptimizeOutcome {
+        provenance: None,
+        before: ObjectiveComponents {
+            windowing_pct: 10.0,
+            extinction_pct: 10.0,
+            tilt_brilliance_pct: 80.0,
+        },
+        before_score: 10.0,
+        before_yield_loss_pct: 0.0,
+        after: ObjectiveComponents {
+            windowing_pct: 5.0,
+            extinction_pct: 10.0,
+            tilt_brilliance_pct: 80.0,
+        },
+        after_score: 5.0,
+        after_yield_loss_pct: 0.0,
+        evaluations,
+        changes,
+        cancelled: false,
+        polish_evaluations: 0,
+        polish_improvement: 0.0,
+    }
+}
+
+/// The bits of the three figures of `components`, for a comparison that must be exact.
+pub(in crate::optimize) fn component_bits(components: &ObjectiveComponents) -> [u32; 3] {
+    [
+        components.windowing_pct.to_bits(),
+        components.extinction_pct.to_bits(),
+        components.tilt_brilliance_pct.to_bits(),
+    ]
+}
+
+/// The pinned `ScaleReference` mast of tier `index` of `design`.
+///
+/// # Panics
+/// When the tier is not a `ScaleReference` tier.
+pub(in crate::optimize) fn pinned_mast(design: &Design, index: usize) -> f64 {
+    let MeetConstraint::ScaleReference(mast) = design.tiers[index].constraint else {
+        panic!("tier {index} must be a ScaleReference tier");
+    };
+    mast
 }
 
 /// [`design_with_real_meet_structure`] applied to [`RBC_445`] -- the small
 /// meet-derived fixture most of this module's tests exercise.
-pub(super) fn rbc_445() -> Design {
+pub(in crate::optimize) fn rbc_445() -> Design {
     design_with_real_meet_structure(RBC_445)
 }
 

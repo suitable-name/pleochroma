@@ -3,13 +3,16 @@
 
 use super::{
     super::{
-        CANONICAL_LIGHTING_PRESET, ObjectiveFidelity, ObjectiveWeights, ScoringSetup, candidate,
-        evaluate_objective_under, objective, score_finished_design,
+        CANONICAL_LIGHTING_PRESET, ObjectiveFidelity, ObjectiveWeights, OptimizeConfig,
+        OptimizeOptions, ScoringSetup, SearchHooks, apply_optimize_candidate, candidate,
+        evaluate_objective_under, objective, optimize_design_with, score_finished_design,
     },
-    fixtures::rbc_445,
+    anchored::anchored_options,
+    fixtures::{rbc_445, yield_only_weights},
 };
 use crate::{
     design::Design,
+    edit::History,
     manufacturability::{DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2, check_manufacturability},
 };
 use pleochroma::{
@@ -46,7 +49,8 @@ fn a_flat_design_is_scored_on_exactly_its_planes() {
         &material,
         ObjectiveFidelity::Fast,
         CANONICAL_LIGHTING_PRESET,
-    );
+    )
+    .expect("a stone has planes");
     assert_eq!(via_stone, direct);
     assert!(tone.is_none(), "an unweighted Fast score measures no tone");
 }
@@ -78,7 +82,8 @@ fn a_concave_design_is_scored_on_the_stone_with_its_tools() {
         &material,
         ObjectiveFidelity::Fast,
         CANONICAL_LIGHTING_PRESET,
-    );
+    )
+    .expect("a stone has planes");
     assert_ne!(
         with_tools, shell,
         "the grooves and dimples change the figures"
@@ -122,6 +127,99 @@ fn a_concave_design_is_scored_on_the_stone_with_its_tools() {
         score_of(&design).to_bits(),
         "scoring is deterministic"
     );
+}
+
+/// A carve that closed at the start must keep closing: the gate reads it from the stone, and
+/// a baseline that recorded a closed carve refuses a candidate whose carve does not close,
+/// while one that recorded none refuses nothing.
+#[test]
+fn a_carve_that_closed_at_the_start_must_keep_closing() {
+    let design = Design::concave_fixture();
+    let solved = design.solve().expect("the fixture pins every mast");
+    let planes = design.planes_from_solved(&solved);
+    let flat = measure_solid(&planes);
+    let stone = candidate::ScoredStone::of(&design, &solved, &planes);
+    let (_, closes) = stone.yield_metrics_checked(&planes, flat.as_ref());
+    assert!(closes, "the fixture's tools leave a closed stone");
+
+    let flat_stone = candidate::ScoredStone::of(&without_tools(&design), &solved, &planes);
+    assert!(
+        flat_stone.yield_metrics_checked(&planes, flat.as_ref()).1,
+        "a stone without tools has no carve to lose"
+    );
+
+    let counts = candidate::BaselineWarningCounts::count(&check_manufacturability(
+        &design,
+        &solved,
+        DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2,
+    ))
+    .with_carve_closed(true);
+    assert!(counts.carve_regressed(false));
+    assert!(!counts.carve_regressed(true));
+    assert!(
+        !candidate::BaselineWarningCounts::default().carve_regressed(false),
+        "no recorded carve, nothing to hold a candidate to"
+    );
+
+    // The closed carve of the start passes the candidate path with the carve recorded.
+    let material = GemMaterial::diamond();
+    let outcome = candidate::evaluate_candidate(
+        &design,
+        &material,
+        &ObjectiveWeights::default(),
+        &counts,
+        CANONICAL_LIGHTING_PRESET,
+        None,
+        None,
+        candidate::preform_volume(&design),
+    );
+    assert!(matches!(
+        outcome,
+        candidate::CandidateOutcome::Accepted { .. }
+    ));
+}
+
+/// A search on a concave design scores the carved stone, and everything it returns keeps the
+/// carve closed: the baseline records that the tools leave a closed stone, and every candidate,
+/// applied, still does. The run may find nothing to change; what it must do is finish with a
+/// stamped result that reads no worse than the start.
+#[test]
+fn a_search_on_a_concave_design_returns_only_states_whose_carve_closes() {
+    let design = Design::concave_fixture();
+    let options = OptimizeOptions {
+        keep_candidates: 2,
+        ..anchored_options(&design)
+    };
+    let config = OptimizeConfig {
+        weights: yield_only_weights(),
+        seed: 3,
+        max_evaluations: 6,
+        polish_start_step_deg: None,
+        ..OptimizeConfig::default()
+    };
+    let result = optimize_design_with(
+        &design,
+        &GemMaterial::diamond(),
+        &config,
+        &options,
+        &SearchHooks::default(),
+    )
+    .expect("the concave fixture solves");
+    assert!(result.outcome.after_score <= result.outcome.before_score);
+    assert!(result.outcome.provenance.is_some(), "the result is stamped");
+    for kept in &result.candidates {
+        let mut applied = design.clone();
+        apply_optimize_candidate(&mut History::new(), &mut applied, kept)
+            .expect("a candidate applies to the design it was computed from");
+        let solved = applied.solve().expect("the applied design solves");
+        let planes = applied.planes_from_solved(&solved);
+        let flat = measure_solid(&planes);
+        let stone = candidate::ScoredStone::of(&applied, &solved, &planes);
+        assert!(
+            stone.yield_metrics_checked(&planes, flat.as_ref()).1,
+            "a candidate's carve closes, as the start's does"
+        );
+    }
 }
 
 /// The yield term reads the carved volume (a groove costs material), and a flat design's

@@ -1,6 +1,8 @@
 //! The beam tracer's data types (beam guide §6.1, §6.4, §11.1, §14.7): beams, sample states,
 //! spectral intervals, leaves, fragments, tile buffers, kept regions and the GPU leaf layout.
 
+use std::collections::BTreeMap;
+
 use bytemuck::{Pod, Zeroable};
 use glam::{DMat3, DVec2, DVec3, Vec2, Vec3};
 
@@ -94,10 +96,10 @@ impl SpectralInterval {
         }
     }
 
-    /// The number of nodes.
+    /// The number of nodes (one for a hand-built interval with `last < first`).
     #[must_use]
     pub const fn len(self) -> usize {
-        (self.last - self.first) as usize + 1
+        self.last.saturating_sub(self.first) as usize + 1
     }
 
     /// Always `false`: an interval holds at least one node.
@@ -109,7 +111,7 @@ impl SpectralInterval {
     /// The centre node, the hero of the shared `expand` calls (§9.2): `(first + last) / 2`.
     #[must_use]
     pub const fn centre(self) -> u16 {
-        self.first + (self.last - self.first) / 2
+        self.first + self.last.saturating_sub(self.first) / 2
     }
 
     /// `true` when `node` lies in the interval.
@@ -220,7 +222,7 @@ impl BranchPrefix {
     /// The used steps.
     #[must_use]
     pub fn steps(&self) -> &[u32] {
-        &self.steps[..usize::from(self.len)]
+        &self.steps[..usize::from(self.len).min(MAX_PREFIX)]
     }
 
     /// This prefix plus one step; `None` when it is full.
@@ -345,8 +347,6 @@ pub struct KeptRegion {
     pub sig: [u32; 2],
     /// The nodes the region keeps.
     pub interval: SpectralInterval,
-    /// Every branch below this one is kept too (nothing of its subtree went to the residual).
-    pub subtree_complete: bool,
 }
 
 /// The GPU leaf header (§14.7 item 1), 32 bytes.
@@ -452,12 +452,6 @@ pub enum BoundaryKind {
         /// The facet.
         facet: u32,
     },
-    /// A mode-relabelling or topology split (§10.2).
-    Mode,
-    /// A seam between two halves of one branch with different apexes.
-    Seam,
-    /// A tile edge.
-    TileEdge,
 }
 
 /// The canonical key of one snapped value, computed once and shared (§7.4 steps 2, 3, 6, §13.3).
@@ -466,50 +460,42 @@ pub enum BoundaryKind {
 /// neighbours build the same key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SnapKey {
-    /// 0: endpoint on a parent edge; 1: junction; 2: seam crossing; 3: tile-edge crossing;
+    /// 0: endpoint on a parent edge; 1: junction; 3: crossing on a tile-rectangle edge;
     /// 4: chord crossing.
     pub kind: u8,
     /// The key words (bit patterns of canonical endpoints, ids, crossing ordinals).
     pub words: [u64; 4],
 }
 
-/// Snapped values by key: a sorted `Vec` (no hash iteration), shared by the siblings of a beam.
+/// Snapped values by key, in an ordered map (cheap insertion, no hash iteration), one per tile and
+/// shared by every beam of the tile.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SeamStore {
-    entries: Vec<(SnapKey, DVec2)>,
+    entries: BTreeMap<SnapKey, DVec2>,
 }
 
 impl SeamStore {
     /// The stored value of `key`.
     #[must_use]
     pub fn get(&self, key: &SnapKey) -> Option<DVec2> {
-        self.entries
-            .binary_search_by(|(k, _)| k.cmp(key))
-            .ok()
-            .map(|i| self.entries[i].1)
+        self.entries.get(key).copied()
     }
 
     /// Stores `value` under `key` unless the key is present, and returns the stored value (the
     /// first one wins, so every user of a key sees one value).
     pub fn get_or_insert(&mut self, key: SnapKey, value: DVec2) -> DVec2 {
-        match self.entries.binary_search_by(|(k, _)| k.cmp(&key)) {
-            Ok(i) => self.entries[i].1,
-            Err(i) => {
-                self.entries.insert(i, (key, value));
-                value
-            }
-        }
+        *self.entries.entry(key).or_insert(value)
     }
 
     /// The number of stored values.
     #[must_use]
-    pub const fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.entries.len()
     }
 
     /// `true` when nothing is stored.
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 }
@@ -537,14 +523,11 @@ pub struct GpuKeptRegion {
     pub first_node: u32,
     /// The last kept node (inclusive).
     pub last_node: u32,
-    /// Bit 0: subtree complete (§12.4 prefix early-out).
+    /// Reserved flag bits; always zero (the kept-region shader does not read them).
     pub flags: u32,
     /// Padding to 128 bytes.
     pub pad: [u32; 2],
 }
-
-/// [`GpuKeptRegion::flags`] bit: every branch below the region is kept too.
-pub const KEPT_FLAG_SUBTREE_COMPLETE: u32 = 1;
 
 /// A batch's kept regions in the GPU layout with the per-pixel CSR of overlapping regions
 /// (§14.7 item 3).
@@ -706,3 +689,45 @@ impl BeamMode {
 /// `θ_axis`: sample-point k-vectors within this angle of an optic axis stop subdividing and go to
 /// the residual (§10.2), matching `expand`'s scalar switch `|k × c|² ≤ 1e-6`.
 pub const OPTIC_AXIS_GUARD_RAD: f64 = 1e-3;
+
+#[cfg(test)]
+#[cfg(beam_tests)]
+mod tests {
+    use super::*;
+
+    fn key(kind: u8, word: u64) -> SnapKey {
+        SnapKey {
+            kind,
+            words: [word, 0, 0, 0],
+        }
+    }
+
+    /// The first value stored under a key wins, whatever the insertion order of the keys.
+    #[test]
+    fn the_seam_store_keeps_the_first_value_of_a_key() {
+        let mut store = SeamStore::default();
+        assert!(store.is_empty());
+        for word in [9_u64, 3, 7, 1, 5] {
+            let value = DVec2::new(f64::from(u32::try_from(word).unwrap_or(0)), 0.0);
+            assert_eq!(store.get_or_insert(key(4, word), value), value);
+        }
+        assert_eq!(store.len(), 5);
+        let other = DVec2::new(-1.0, -1.0);
+        assert_eq!(store.get_or_insert(key(4, 7), other), DVec2::new(7.0, 0.0));
+        assert_eq!(store.get(&key(4, 7)), Some(DVec2::new(7.0, 0.0)));
+        assert_eq!(store.get(&key(3, 7)), None);
+        assert_eq!(store.len(), 5);
+    }
+
+    /// A hand-built interval with `last < first` and a prefix with a public `len` past the array
+    /// never panic.
+    #[test]
+    fn broken_public_fields_do_not_panic() {
+        let backwards = SpectralInterval { first: 5, last: 2 };
+        assert_eq!(backwards.len(), 1);
+        assert_eq!(backwards.centre(), 5);
+        let mut prefix = BranchPrefix::EMPTY;
+        prefix.len = u8::MAX;
+        assert_eq!(prefix.steps().len(), MAX_PREFIX);
+    }
+}

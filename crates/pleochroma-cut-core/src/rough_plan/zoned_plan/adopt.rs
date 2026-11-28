@@ -78,7 +78,7 @@ fn name_stem(text: &str, max_chars: usize, fallback: &str) -> String {
 /// trimmed; a blank plan name gives `"Rough"` and a blank design title `"design"`, so the name
 /// is never empty (`"Rough - design color"` at worst).
 #[must_use]
-pub fn adopted_material_name(rough_name: &str, design_title: &str) -> String {
+pub(crate) fn adopted_material_name(rough_name: &str, design_title: &str) -> String {
     let plan = name_stem(rough_name, MAX_ROUGH_NAME_CHARS, DEFAULT_STEM);
     let design = name_stem(design_title, MAX_DESIGN_TITLE_CHARS, DEFAULT_DESIGN_STEM);
     format!("{plan}{NAME_SEPARATOR}{design}{ADOPTED_SUFFIX}")
@@ -87,7 +87,7 @@ pub fn adopted_material_name(rough_name: &str, design_title: &str) -> String {
 /// What adopting one planned stone produces.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdoptedColour {
-    /// The custom material's name, see [`adopted_material_name`] (`"<plan> - <design> color"`).
+    /// The custom material's name (`"<plan> - <design> color"`, see [`adopt_colour`]).
     pub material_name: String,
     /// The zones in the stone frame (mm, the design's own model origin and axes); stored in
     /// `material_zoning` with `relative_to_stone = false`.
@@ -103,7 +103,8 @@ pub struct AdoptedColour {
 /// material name and the real stone width.
 ///
 /// `rough_name` is the plan's name and `design_title` the stone's design's title; they make the
-/// material's name ([`adopted_material_name`]). `stone_width_mm` is the stone's girdle width at
+/// material's name (`"<plan> - <design> color"`, both stems cleaned and cut to 40 characters; a
+/// blank one gives `"Rough"` or `"design"`). `stone_width_mm` is the stone's girdle width at
 /// its planned size (the design's axis-aligned width in model units times
 /// `StonePose::mm_per_unit`, which is what the editor's girdle diameter measures). `None` when
 /// the placement is not usable, the zones are invalid, or the width is not positive.
@@ -140,20 +141,23 @@ pub fn base_zone_bands(base: &ZoneAbsorption) -> Vec<[f32; 3]> {
     rows_from_bands(&base.tensor.o_ray)
 }
 
-/// The adopted stone's material for rendering: `host` renamed, with the stone-frame zones
+/// The adopted stone's material for rendering.
+///
+/// It is `host` renamed, with the stone-frame zones
 /// installed and the absorption scale set to the stone's real size (`mm_per_unit`
-/// millimetres per model unit).
+/// millimetres per model unit; a value that is not positive and finite leaves the scale as the
+/// host has it).
 #[must_use]
 pub fn adopted_material(
     host: &GemMaterial,
     adopted: &AdoptedColour,
     mm_per_unit: f32,
 ) -> GemMaterial {
-    let mut material = host.clone().with_zoning(adopted.zoning.clone());
+    let mut material = host
+        .clone()
+        .with_zoning(adopted.zoning.clone())
+        .with_absorption_path_scale(mm_per_unit);
     material.name.clone_from(&adopted.material_name);
-    if mm_per_unit.is_finite() && mm_per_unit > 0.0 {
-        material = material.with_absorption_path_scale(mm_per_unit);
-    }
     material
 }
 

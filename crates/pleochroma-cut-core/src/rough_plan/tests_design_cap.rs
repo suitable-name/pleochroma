@@ -4,6 +4,7 @@
 
 use super::{
     pareto::sanitize,
+    rank::{least_contributing_design, second_least_contributing_design},
     tests::{Lcg, box_design, close, plan, random_designs, settings_with},
     *,
 };
@@ -24,7 +25,9 @@ pub(super) fn mixed_best(
             plan_rough_for_order(&grid, &table, &front, order, &mut |_| true).expect("order"),
         );
     }
-    let best = best_layout(&mixed).expect("a feasible layout").clone();
+    let best = best_layout_valued(&mixed, &[])
+        .expect("a feasible layout")
+        .clone();
     (grid, best)
 }
 
@@ -113,12 +116,27 @@ fn a_cap_of_two_leaves_only_layouts_of_at_most_two_designs() {
     for pair in limited.windows(2) {
         assert!(pair[0].total_volume_mm3 >= pair[1].total_volume_mm3 * (1.0 - 1e-9));
     }
-    // A cap can only cost volume.
+    assert_ne!(unconstrained.len(), 0);
+    // A cap can only cost volume. The final plans are refined by a heuristic that refines a
+    // different top 20 under each cap, so the order is checked on the DP layouts: the free mixed
+    // optimum against the best layout of at most two designs the chain finds.
+    let (grid, mixed) = mixed_best(&rough, &wide, &designs);
+    let groups = plan_design_cap(&grid, &sanitize(&designs), &mixed, 2, 1, &mut |_| true)
+        .expect("not cancelled");
+    let capped_best = groups
+        .iter()
+        .filter_map(|group| best_layout_valued(&group.layouts, &[]))
+        .filter(|layout| layout.design_count() <= 2)
+        .map(|layout| layout.total_volume_mm3)
+        .fold(0.0, f64::max);
     assert!(
-        unconstrained[0].total_volume_mm3 >= limited[0].total_volume_mm3 * (1.0 - 1e-9),
-        "{} vs {}",
-        unconstrained[0].total_volume_mm3,
-        limited[0].total_volume_mm3
+        capped_best > 0.0,
+        "the chain found no layout within the cap"
+    );
+    assert!(
+        mixed.total_volume_mm3 >= capped_best * (1.0 - 1e-9),
+        "{} vs {capped_best}",
+        mixed.total_volume_mm3
     );
 }
 
@@ -133,7 +151,7 @@ fn the_design_cap_chain_ends_in_a_group_whose_best_layout_is_within_the_cap() {
     let groups = plan_design_cap(&grid, &clean, &best, 2, 1, &mut |_| true).expect("not cancelled");
     assert_ne!(groups.len(), 0);
     let last = groups.last().expect("a group");
-    let last_best = best_layout(&last.layouts).expect("a layout");
+    let last_best = best_layout_valued(&last.layouts, &[]).expect("a layout");
     assert!(
         last_best.design_count() <= 2,
         "{}",
@@ -159,6 +177,38 @@ fn the_design_cap_chain_ends_in_a_group_whose_best_layout_is_within_the_cap() {
     assert_eq!(threaded, groups);
     // Nothing runs when the best layout is already within the cap.
     let none = plan_design_cap(&grid, &clean, &best, best.design_count(), 1, &mut |_| true)
+        .expect("not cancelled");
+    assert_eq!(none, Vec::new());
+}
+
+#[test]
+fn the_second_branch_of_the_chain_starts_by_dropping_the_second_least_contributing_design() {
+    let (rough, designs) = three_design_fixture();
+    let wide = settings_with(99, 0.3, 0.2, 0.5);
+    let (grid, best) = mixed_best(&rough, &wide, &designs);
+    let clean = sanitize(&designs);
+    let least = least_contributing_design(&best).expect("a design");
+    let second = second_least_contributing_design(&best).expect("a second design");
+    assert_ne!(least, second);
+
+    let main = plan_design_cap(&grid, &clean, &best, 2, 1, &mut |_| true).expect("not cancelled");
+    let branch =
+        plan_design_cap_branch(&grid, &clean, &best, 2, 1, &mut |_| true).expect("not cancelled");
+    assert_ne!(branch.len(), 0);
+    // The main chain drops the least contributing design first, the branch the second least.
+    let has = |group: &LayoutGroup, id: i64| group.pool.iter().any(|d| d.entry_id == id);
+    assert!(!has(&main[0], least) && has(&main[0], second));
+    assert!(!has(&branch[0], second) && has(&branch[0], least));
+    // It ends like the main chain: its last best layout is within the cap.
+    let tail = branch.last().expect("a group");
+    let tail_best = best_layout_valued(&tail.layouts, &[]).expect("a layout");
+    assert!(
+        tail_best.design_count() <= 2,
+        "{}",
+        tail_best.design_count()
+    );
+    // Nothing runs when the best layout is within the cap.
+    let none = plan_design_cap_branch(&grid, &clean, &best, best.design_count(), 1, &mut |_| true)
         .expect("not cancelled");
     assert_eq!(none, Vec::new());
 }

@@ -122,8 +122,9 @@ pub fn linear_image(values: &[[f32; 3]], width: usize, height: usize, gain: f32)
 }
 
 /// The mask flags in the order they are drawn (the first match wins), with their colour and name.
-pub const FLAG_COLOURS: [(u8, [u8; 3], &str); 7] = [
+pub const FLAG_COLOURS: [(u8, [u8; 3], &str); 8] = [
     (flag::USER, [255, 0, 255], "Your brush"),
+    (flag::HOLDER, [200, 60, 60], "Holder"),
     (flag::INCLUSION, [255, 140, 0], "Inclusion"),
     (flag::GHOST, [160, 90, 255], "Ghost of an inclusion"),
     (flag::SATURATED, [255, 255, 0], "Saturated"),
@@ -368,6 +369,7 @@ mod tests {
             flag::INCLUSION,
             flag::GHOST,
             flag::USER,
+            flag::HOLDER,
         ] {
             assert!(FLAG_COLOURS.iter().any(|(f, _, _)| *f == bit));
         }

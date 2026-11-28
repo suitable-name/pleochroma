@@ -5,9 +5,12 @@
 //! measurements; this module only gives it a typed, bounds-safe lookup.
 
 use super::tier::{BandwidthTier, TIER_COUNT};
-use crate::messages::{
-    DisplayEncoding, PayloadEncoding,
-    encoding_matrix::{DISPLAY_MATRIX, PAYLOAD_MATRIX},
+use crate::{
+    messages::{
+        DisplayEncoding, PayloadEncoding,
+        encoding_matrix::{DISPLAY_MATRIX, PAYLOAD_MATRIX},
+    },
+    radiance::BYTES_PER_PIXEL,
 };
 
 /// Raw payloads below this many bytes are [`SizeClass::Small`].
@@ -19,9 +22,6 @@ pub const MEDIUM_LIMIT_BYTES: usize = 16 << 20;
 
 /// Number of size classes (rows of the matrix).
 pub const SIZE_CLASS_COUNT: usize = 3;
-
-/// Bytes per pixel of a radiance payload (three `f32`).
-const RADIANCE_BYTES_PER_PIXEL: usize = 12;
 
 /// A payload size class, by RAW (uncompressed) payload bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -55,7 +55,7 @@ impl SizeClass {
     /// view share a row.
     #[must_use]
     pub const fn of_pixels(pixels: usize) -> Self {
-        Self::of_payload_bytes(pixels.saturating_mul(RADIANCE_BYTES_PER_PIXEL))
+        Self::of_payload_bytes(pixels.saturating_mul(BYTES_PER_PIXEL))
     }
 
     /// Row index into the matrix.

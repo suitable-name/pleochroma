@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use glam::DVec3;
 
-use super::{Face, HullError, first_tetrahedron};
+use super::{Face, HullError, first_tetrahedron, tolerance_of};
 
 /// One face of the hull under construction.
 struct Node {
@@ -78,13 +78,7 @@ pub(super) fn tolerance(points: &[DVec3]) -> Result<f64, HullError> {
     if points.iter().any(|p| !p.is_finite()) {
         return Err(HullError::NotFinite);
     }
-    let lo = points
-        .iter()
-        .fold(DVec3::splat(f64::INFINITY), |m, &p| m.min(p));
-    let hi = points
-        .iter()
-        .fold(DVec3::splat(f64::NEG_INFINITY), |m, &p| m.max(p));
-    Ok(1e-9 * (hi - lo).max_element().max(1e-12))
+    Ok(tolerance_of(points))
 }
 
 /// The triangles of the convex hull of `pts`, outward wound, in creation order; `None` when
@@ -92,7 +86,9 @@ pub(super) fn tolerance(points: &[DVec3]) -> Result<f64, HullError> {
 /// this may and may not be used for.
 pub(super) fn quick_hull_faces(pts: &[DVec3], eps: f64) -> Option<Vec<Face>> {
     let (seed, seed_faces) = first_tetrahedron(pts, eps)?;
-    let mut nodes: Vec<Node> = Vec::with_capacity(pts.len() * 6);
+    // No room is reserved up front: a node is 96 bytes and the points inside the hull make
+    // none, so a reservation per point would be gigabytes for a scan that is refused anyway.
+    let mut nodes: Vec<Node> = Vec::new();
     // The directed edge (a, b) of a live face, to that face: the neighbour across it is the
     // owner of (b, a).
     let mut edges: BTreeMap<(usize, usize), usize> = BTreeMap::new();
@@ -271,6 +267,37 @@ mod tests {
         reversed.reverse();
         let back = quick_hull_faces(&reversed, eps).expect("a volume");
         same_planes(&distinct_planes(&first, eps), &distinct_planes(&back, eps));
+    }
+
+    /// The outline corners of a design whose float hull used to double its faces without end:
+    /// clusters of nearly coincident, nearly coplanar points.
+    ///
+    /// Every round of the quickhull removes the apex's point from the lists, so it ends after
+    /// at most one round per point; the faces it returns are triangles of the input's points.
+    #[test]
+    fn the_quick_hull_of_a_stuck_outline_ends_with_triangles_of_its_points() {
+        let points: Vec<DVec3> = include_str!("testdata/stuck_design_outline.txt")
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                let xyz: Vec<f64> = line
+                    .split_whitespace()
+                    .map(|word| word.parse().expect("a number"))
+                    .collect();
+                DVec3::new(xyz[0], xyz[1], xyz[2])
+            })
+            .collect();
+        let eps = tolerance(&points).expect("finite");
+        let faces = quick_hull_faces(&points, eps).expect("the outline has volume");
+        assert!(faces.len() >= 4, "{} faces", faces.len());
+        for face in &faces {
+            assert!(
+                face.v.iter().all(|&i| i < points.len()),
+                "a face names a point that is not there: {:?}",
+                face.v
+            );
+            assert!(face.n.is_finite() && face.d.is_finite(), "{:?}", face.v);
+        }
     }
 
     #[test]

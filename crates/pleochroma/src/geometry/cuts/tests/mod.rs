@@ -5,5 +5,6 @@
 //! table or culet lands on.
 
 mod azimuth;
+mod database_angles;
 mod dedup;
 mod zero_angle_side;

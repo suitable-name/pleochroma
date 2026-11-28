@@ -251,15 +251,16 @@ pub fn check_interval(
     Ok(())
 }
 
-/// The `diverged` rule (§8.5) from the counters: `Err(Diverged)` when a piece was dropped as
-/// `Diverged` between the snapshots `before` and `after`.
+/// The `diverged` rule (§8.5) from the counters.
+///
+/// `Err(Diverged)` when a piece was dropped as `Diverged` since `before`, the `Diverged` drop
+/// count (`drops[DropReason::Diverged.slot()]`) of the snapshot, and `after` is the counters now.
 ///
 /// # Errors
 ///
 /// [`IntervalSplit::Diverged`].
-pub const fn check_diverged(before: &BeamStats, after: &BeamStats) -> Result<(), IntervalSplit> {
-    let slot = DropReason::Diverged.slot();
-    if after.drops[slot] > before.drops[slot] {
+pub const fn check_diverged(before: u64, after: &BeamStats) -> Result<(), IntervalSplit> {
+    if after.drops[DropReason::Diverged.slot()] > before {
         Err(IntervalSplit::Diverged)
     } else {
         Ok(())
@@ -337,6 +338,10 @@ fn crossing(
 ) -> f64 {
     let at = |s: f64| follower.follows(n.mul_add(DVec2::splat(s), p), lambda);
     let h0 = BRACKET_CHORDS * chord;
+    // The bracket loops double `s` from `h0`: a zero or NaN step would never move them.
+    if !(h0 > 0.0 && h0.is_finite()) {
+        return 0.0;
+    }
     let reach = reach.max(h0);
     let (mut false_end, mut true_end) = match (at(-h0), at(h0)) {
         (false, true) => (-h0, h0),

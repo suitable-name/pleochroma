@@ -116,7 +116,7 @@ impl AdaptiveEncoderPolicy {
             }
             AdaptiveMode::Adaptive if self.loopback => DisplayEncoding::Rgba8,
             AdaptiveMode::Adaptive => {
-                let pixels = width as usize * height as usize;
+                let pixels = (width as usize).saturating_mul(height as usize);
                 let wanted = self
                     .matrix
                     .display_choice(SizeClass::of_pixels(pixels), tier);
@@ -137,12 +137,14 @@ impl AdaptiveEncoderPolicy {
 
 /// A sender's encoder: applies an [`AdaptiveEncoderPolicy`] frame by frame.
 ///
-/// It keeps ONE [`PayloadEncoder`] (scratch buffers and zstd context) and rebuilds it when
-/// the chosen encoding changes, which the tier hysteresis makes rare.
+/// It keeps one [`PayloadEncoder`] (scratch buffers and zstd context) for each encoding it
+/// has been asked for, so a stream that alternates between two encodings (a large `FRAME`
+/// and a small `PREVIEW` can map to zstd levels 3 and 1) reuses both instead of rebuilding
+/// one every frame.
 #[derive(Debug)]
 pub struct AdaptiveEncoder {
     policy: AdaptiveEncoderPolicy,
-    encoder: PayloadEncoder,
+    encoders: Vec<PayloadEncoder>,
 }
 
 impl AdaptiveEncoder {
@@ -151,7 +153,7 @@ impl AdaptiveEncoder {
     pub const fn new(policy: AdaptiveEncoderPolicy) -> Self {
         Self {
             policy,
-            encoder: PayloadEncoder::new(PayloadEncoding::Raw),
+            encoders: Vec::new(),
         }
     }
 
@@ -161,23 +163,38 @@ impl AdaptiveEncoder {
         &self.policy
     }
 
-    /// Drops the scratch buffers and the compression context (up to about twice the
-    /// payload size at 4K) while keeping the chosen encoding; the next compressed payload
-    /// allocates them again. Call it when a request ends or the link stays on `Raw`.
-    /// Switching to a different encoding already frees them, since the encoder is rebuilt.
+    /// Drops the scratch buffers and the compression contexts (up to about twice the
+    /// payload size at 4K each); the next compressed payload allocates them again. Call it
+    /// when a request ends or the link stays on `Raw`.
     pub fn release_buffers(&mut self) {
-        self.encoder = PayloadEncoder::new(self.encoder.encoding());
+        self.encoders = Vec::new();
+    }
+
+    /// How many encoders (one per encoding asked for) currently hold buffers.
+    #[must_use]
+    pub const fn encoder_count(&self) -> usize {
+        self.encoders.len()
     }
 
     /// Encodes one `FRAME`/`PREVIEW` payload for a link at `tier`. The returned
     /// [`EncodedPayload::encoding`] is what the header must carry (`Raw` when the
     /// chosen codec did not shrink this payload).
     pub fn encode<'a>(&'a mut self, raw: &'a [u8], tier: BandwidthTier) -> EncodedPayload<'a> {
-        let wanted = self.policy.choose_payload(raw.len(), tier);
-        if self.encoder.encoding() != wanted {
-            self.encoder = PayloadEncoder::new(wanted);
-        }
-        self.encoder.encode(raw)
+        let chosen = self.policy.choose_payload(raw.len(), tier);
+        // `PayloadEncoder::new` turns an unsupported encoding into `Raw`; look up by the
+        // encoding it will actually hold.
+        let wanted = if chosen.is_supported() {
+            chosen
+        } else {
+            PayloadEncoding::Raw
+        };
+        let index = if let Some(index) = self.encoders.iter().position(|e| e.encoding() == wanted) {
+            index
+        } else {
+            self.encoders.push(PayloadEncoder::new(wanted));
+            self.encoders.len() - 1
+        };
+        self.encoders[index].encode(raw)
     }
 
     /// Encodes one RGBA8 picture for a link at `tier`, returning the encoding the header

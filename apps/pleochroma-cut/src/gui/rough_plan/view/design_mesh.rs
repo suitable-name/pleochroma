@@ -82,6 +82,20 @@ impl DesignMesh {
         }
         if high >= low { high - low } else { 0.0 }
     }
+
+    /// The mesh's extent along y, the stone's height from table to culet, in model units (`0`
+    /// without faces).
+    #[must_use]
+    pub(super) fn caliper_height(&self) -> f64 {
+        let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+        for facet in &self.facets {
+            for point in &facet.ring {
+                low = low.min(point.y);
+                high = high.max(point.y);
+            }
+        }
+        if high >= low { high - low } else { 0.0 }
+    }
 }
 
 /// Why a design has no mesh.
@@ -552,6 +566,14 @@ impl MeshLibrary {
             .collect();
         let start = resolved.preform_plane_count.min(halfspaces.len());
         design_placement_from_planes(&halfspaces[start..], &resolved.tools)
+    }
+
+    /// The height of design `entry_id` from table to culet in model units, or `None` when it
+    /// has no mesh or no measurable height. Millimetres per unit of a pose turn it into the
+    /// stone's own height, which a freely tilted stone does not share with its bounding box.
+    pub(in crate::gui::rough_plan) fn height_units(&self, entry_id: i64) -> Option<f64> {
+        let height = self.mesh(entry_id).ok()?.caliper_height();
+        (height.is_finite() && height > 0.0).then_some(height)
     }
 }
 

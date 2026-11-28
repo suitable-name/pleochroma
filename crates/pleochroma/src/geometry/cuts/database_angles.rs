@@ -8,6 +8,10 @@ use tracing::warn;
 use super::{FacetSpec, StandardGemCuts};
 use crate::geometry::{brep::GemPolyhedron, plane::GpuFacetPlane};
 
+/// The largest `N` accepted from an `"N girdle facets"` index text, a bound well above
+/// any cutting gear's tooth count (the corpus maximum is 96).
+const MAX_GIRDLE_FACETS: u32 = 400;
+
 impl StandardGemCuts {
     /// Classifies whether a `FacetSpec` row belongs to the crown (true) or pavilion (false)
     /// side of the stone, using only the markers present in the scraped facetdiagrams.org rows:
@@ -33,6 +37,11 @@ impl StandardGemCuts {
         }
         if facet.eq_ignore_ascii_case("t") && angle_deg.abs() < 0.5 {
             return true;
+        }
+
+        // GemCad's pavilion convention writes the pavilion angle with a minus sign.
+        if angle_deg < 0.0 {
+            return false;
         }
 
         if item.notes.to_lowercase().contains("crown") {
@@ -78,12 +87,18 @@ impl StandardGemCuts {
 
     /// Recognizes the `"N girdle facets"` / `"N girdle facet"` form seen in
     /// `angle_settings.index_val` (e.g. "48 girdle facets", "96 girdle facets") and extracts `N`.
+    /// A count above [`MAX_GIRDLE_FACETS`] is not recognised.
     fn parse_girdle_facet_count(index_val: &str) -> Option<u32> {
         let trimmed = index_val.trim();
         if !trimmed.to_lowercase().contains("girdle facet") {
             return None;
         }
-        trimmed.split_whitespace().next()?.parse::<u32>().ok()
+        trimmed
+            .split_whitespace()
+            .next()?
+            .parse::<u32>()
+            .ok()
+            .filter(|n| *n <= MAX_GIRDLE_FACETS)
     }
 
     /// Reconstructs facet planes from parsed angle rows, with realistic gemological proportions.
@@ -130,8 +145,10 @@ impl StandardGemCuts {
                 );
                 continue;
             };
-            let theta = angle_deg.to_radians();
             let is_crown = Self::classify_is_crown(item, angle_deg, tier_idx, angles.len());
+            // The sign only classifies the side; the geometry uses the magnitude.
+            let angle_deg = angle_deg.abs();
+            let theta = angle_deg.to_radians();
 
             // Table, culet and girdle-plane entries are flat; other facets taper from the girdle.
             let offset = if angle_deg >= 88.0 {

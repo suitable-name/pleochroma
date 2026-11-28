@@ -23,9 +23,10 @@ use crate::{
     renderer::{
         accel::CacheCompression,
         path_cache::{
-            CacheKey, CacheKeyInputs, CacheMeta, KeyFolder,
+            CacheKey, CacheKeyInputs, CacheMeta, KeyFolder, PersistError, RebuildReason,
             key::{beam_cache_key, beam_canonical_bytes},
             lru,
+            persist::META_FILE_NAME,
             positions::BuildSettings,
         },
     },
@@ -357,8 +358,17 @@ fn a_missing_or_stray_chunk_rebuilds_silently() {
 fn another_beam_format_version_rebuilds_silently() {
     let stored = Stored::new("version", CacheCompression::Zstd, vec![batch(1), batch(2)]);
     let folder = stored.open();
+    // A valid payload under the other version: only the version check can reject it.
+    let valid = folder
+        .read_beam_chunk(0, BEAM_CACHE_FORMAT_VERSION)
+        .expect("the stored chunk reads under the current version");
     folder
-        .write_beam_chunk(0, 2, BEAM_CACHE_FORMAT_VERSION + 1, &[0, 0, 0, 0])
+        .write_beam_chunk(
+            0,
+            valid.batch_count,
+            BEAM_CACHE_FORMAT_VERSION + 1,
+            &valid.words,
+        )
         .expect("write");
     assert!(
         LeafCache::load(&folder, u64::MAX)
@@ -366,6 +376,237 @@ fn another_beam_format_version_rebuilds_silently() {
             .is_none()
     );
     assert!(!stored.dir().exists());
+}
+
+/// Damages chunk 0 of a stored two-batch cache with `damage` and asserts the load rebuilds
+/// silently: `Ok(None)` and the key folder discarded.
+fn assert_rebuilds_after(
+    compression: CacheCompression,
+    label: &str,
+    damage: impl FnOnce(Vec<u8>) -> Vec<u8>,
+) {
+    let stored = Stored::new("damage", compression, vec![batch(1), batch(2)]);
+    let folder = stored.open();
+    let path = folder.tile_path(0);
+    let bytes = fs::read(&path).expect("chunk");
+    fs::write(&path, damage(bytes)).expect("write back");
+    assert!(
+        LeafCache::load(&folder, u64::MAX)
+            .expect("no error")
+            .is_none(),
+        "{label}: the damage went unnoticed"
+    );
+    assert!(!stored.dir().exists(), "{label}: the folder was kept");
+}
+
+#[test]
+fn a_truncated_empty_or_padded_chunk_rebuilds_for_every_compression() {
+    for compression in MODES {
+        assert_rebuilds_after(compression, "half the chunk", |mut bytes| {
+            bytes.truncate(bytes.len() / 2);
+            bytes
+        });
+        assert_rebuilds_after(compression, "a cut inside the header", |mut bytes| {
+            bytes.truncate(10);
+            bytes
+        });
+        assert_rebuilds_after(compression, "an empty file", |_| Vec::new());
+        assert_rebuilds_after(compression, "trailing bytes", |mut bytes| {
+            bytes.extend([0xAA; 8]);
+            bytes
+        });
+    }
+}
+
+/// A flipped payload byte of a compressed chunk never yields other data. The checksum covers the
+/// uncompressed words, so a flip that decodes to the same words loads the stored data; every
+/// other flip rebuilds silently. Both outcomes occur for each compression.
+#[test]
+fn a_flipped_payload_byte_never_yields_other_data() {
+    for compression in [CacheCompression::Zstd, CacheCompression::Lz4] {
+        let probe = Stored::new("payload_probe", compression, vec![batch(1), batch(2)]);
+        let length = fs::read(probe.open().tile_path(0)).expect("chunk").len();
+        drop(probe);
+        let mut detected = 0_usize;
+        let mut identical = 0_usize;
+        for at in (48..length).step_by(11).chain([length - 1]) {
+            let stored = Stored::new("damage", compression, vec![batch(1), batch(2)]);
+            let folder = stored.open();
+            let path = folder.tile_path(0);
+            let mut bytes = fs::read(&path).expect("chunk");
+            bytes[at] ^= 0x01;
+            fs::write(&path, bytes).expect("write back");
+            match LeafCache::load(&folder, u64::MAX).expect("no error") {
+                None => {
+                    assert!(
+                        !stored.dir().exists(),
+                        "payload byte {at}: the folder was kept"
+                    );
+                    detected += 1;
+                }
+                Some(loaded) => {
+                    let (before, after) = (
+                        stored.cache.persist_test_batches(),
+                        loaded.persist_test_batches(),
+                    );
+                    assert_eq!(before.len(), after.len(), "payload byte {at}");
+                    for (a, b) in before.iter().zip(after) {
+                        assert_same(a, b);
+                    }
+                    identical += 1;
+                }
+            }
+        }
+        assert!(
+            detected > 0,
+            "{compression:?}: no flipped payload byte was detected ({identical} loaded as stored)"
+        );
+    }
+}
+
+#[test]
+fn a_frame_grid_load_accepts_the_stored_grid_and_refuses_another_without_deleting() {
+    for compression in MODES {
+        let stored = Stored::new("grid", compression, vec![batch(1), batch(2)]);
+        let folder = stored.open();
+        // The two stored tiles are the 4 x 4 tiles of an 8 x 4 frame.
+        let loaded = LeafCache::load_for_frame(&folder, u64::MAX, (8, 4), 4)
+            .expect("no error")
+            .expect("the stored grid");
+        assert_eq!(loaded.persist_test_batches().len(), 2);
+        // The same frame cut into 8 pixel tiles is another grid: refused, the cache stays.
+        assert!(
+            LeafCache::load_for_frame(&folder, u64::MAX, (8, 4), 8)
+                .expect("no error")
+                .is_none()
+        );
+        assert!(stored.dir().exists(), "an off-grid cache is not corrupt");
+    }
+}
+
+/// A finished cache of `batches` under another key (a sapphire cube) in `root`.
+fn foreign_folder(root: &Path, batches: Vec<RetainedBatch>) -> KeyFolder {
+    let rig = BeamRig::cube(sapphire());
+    let (key, meta) = beam_meta(&rig, &BeamSettings::default(), CacheCompression::Zstd);
+    let folder = KeyFolder::create(root, &key, meta).expect("create the foreign folder");
+    LeafCache::persist_test_cache(batches)
+        .store(&folder)
+        .expect("store");
+    folder
+}
+
+#[test]
+fn a_damaged_or_foreign_meta_discards_the_folder() {
+    let probe = Stored::new("meta_text", CacheCompression::Zstd, vec![batch(1)]);
+    let valid = probe.open().meta().to_json();
+    let key_text = probe.key.to_string();
+    drop(probe);
+    let variants = [
+        ("an empty file", String::new()),
+        ("not json", "{ not json".to_owned()),
+        ("cut in half", valid[..valid.len() / 2].to_owned()),
+        (
+            "another key",
+            valid.replace(&key_text, &"0".repeat(key_text.len())),
+        ),
+    ];
+    for (label, text) in variants {
+        let stored = Stored::new("meta", CacheCompression::Zstd, vec![batch(1)]);
+        fs::write(stored.dir().join(META_FILE_NAME), text).expect("write meta.json");
+        assert_eq!(
+            KeyFolder::open(stored.root.path(), &stored.key).err(),
+            Some(RebuildReason::BadMeta),
+            "{label}"
+        );
+        assert!(!stored.dir().exists(), "{label}: the folder was kept");
+    }
+}
+
+#[test]
+fn an_unfinished_folder_is_kept_while_young_and_discarded_when_old() {
+    let rig = BeamRig::cube(glass());
+    let (key, meta) = beam_meta(&rig, &BeamSettings::default(), CacheCompression::Zstd);
+    let root = TempDir::new("unfinished");
+    let dir = KeyFolder::folder_path(root.path(), &key);
+    // Last used at Unix second 1000: far past the grace period, so the folder is deleted.
+    KeyFolder::create(root.path(), &key, meta.clone()).expect("create");
+    assert_eq!(
+        KeyFolder::open(root.path(), &key).err(),
+        Some(RebuildReason::Incomplete)
+    );
+    assert!(!dir.exists(), "an old unfinished folder is deleted");
+    // Stamped just now it may be another process's work in progress: reported, left alone.
+    let mut young = KeyFolder::create(root.path(), &key, meta).expect("create");
+    young.mark_used().expect("stamp");
+    assert_eq!(
+        KeyFolder::open(root.path(), &key).err(),
+        Some(RebuildReason::Incomplete)
+    );
+    assert!(dir.is_dir(), "a young unfinished folder is kept");
+}
+
+#[test]
+fn a_chunk_from_another_keys_folder_is_judged_by_its_header_alone() {
+    let foreign_root = TempDir::new("foreign");
+    // The foreign cache has three batches, so its chunk 0 claims three: the load then meets the
+    // own chunk 1, which counts two, and rebuilds.
+    let foreign = foreign_folder(foreign_root.path(), vec![batch(7), batch(8), batch(9)]);
+    let own = Stored::new("own", CacheCompression::Zstd, vec![batch(1), batch(2)]);
+    let folder = own.open();
+    fs::copy(foreign.tile_path(0), folder.tile_path(0)).expect("copy");
+    assert!(
+        LeafCache::load(&folder, u64::MAX)
+            .expect("no error")
+            .is_none()
+    );
+    assert!(!own.dir().exists());
+    assert!(
+        foreign.dir().is_dir(),
+        "the other key's folder is not touched"
+    );
+
+    // A chunk of the same shape names no key: only its folder binds it, so it loads as this key's
+    // batch.
+    let same_shape = foreign_folder(foreign_root.path(), vec![batch(7), batch(8)]);
+    let own = Stored::new("own_same", CacheCompression::Zstd, vec![batch(1), batch(2)]);
+    let folder = own.open();
+    fs::copy(same_shape.tile_path(1), folder.tile_path(1)).expect("copy");
+    let loaded = LeafCache::load(&folder, u64::MAX)
+        .expect("no error")
+        .expect("a cache");
+    assert_eq!(loaded.persist_test_batches().len(), 2);
+    assert_same(&loaded.persist_test_batches()[0], &batch(1));
+    assert_same(&loaded.persist_test_batches()[1], &batch(8));
+}
+
+#[test]
+fn an_io_error_other_than_a_missing_chunk_is_returned_and_keeps_the_folder() {
+    let stored = Stored::new("io", CacheCompression::Zstd, vec![batch(1), batch(2)]);
+    let folder = stored.open();
+    // A folder where chunk 1 should be: reading it fails, and the error is not `NotFound`.
+    fs::remove_file(folder.tile_path(1)).expect("remove");
+    fs::create_dir(folder.tile_path(1)).expect("a folder in the chunk's place");
+    let Err(error) = LeafCache::load(&folder, u64::MAX) else {
+        panic!("an unreadable chunk must be an error, not a rebuild");
+    };
+    match error {
+        PersistError::Io(io_error) => assert_ne!(io_error.kind(), std::io::ErrorKind::NotFound),
+        other => panic!("expected an I/O error, got {other}"),
+    }
+    assert!(stored.dir().is_dir(), "a transient error keeps the folder");
+    assert!(folder.tile_path(0).is_file());
+
+    // Chunk 0 unreadable as a file: no cache, nothing deleted.
+    let stored = Stored::new("io_first", CacheCompression::Zstd, vec![batch(1), batch(2)]);
+    let folder = stored.open();
+    fs::remove_file(folder.tile_path(0)).expect("remove");
+    fs::create_dir(folder.tile_path(0)).expect("a folder in the chunk's place");
+    assert!(
+        LeafCache::load(&folder, u64::MAX)
+            .expect("no error")
+            .is_none()
+    );
+    assert!(stored.dir().is_dir());
 }
 
 #[test]

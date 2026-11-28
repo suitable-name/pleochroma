@@ -13,13 +13,18 @@
 //! candidate, relations included).
 
 mod candidate_apply;
+mod look_badge;
 mod plan;
 mod ranges;
 mod ranking;
 
 pub use candidate_apply::{
     apply_candidate, build_candidate_preview_design, candidate_edits, edits_for_relation_session,
-    try_build_candidate_preview_design,
+    optimize_step_label, try_build_candidate_preview_design,
+};
+pub use look_badge::{
+    KEEP_LOOK_LABEL, KEEP_LOOK_TOOLTIP, LOOK_CHANGED, LOOK_KEPT, LOOK_KEPT_TOOLTIP, LookBadge,
+    attach_look_badges, look_badge, look_lines,
 };
 pub use plan::{
     CUSTOM_PRESET_INDEX, DEFAULT_BUDGET, DEFAULT_CANDIDATES, DEFAULT_GIRDLE_FRACTION,
@@ -683,6 +688,9 @@ pub fn optimize_progress_status(
         ),
         SearchStage::Polish => format!(
             "Optimizing (polish)... {which}{evaluations} of ~{max_evaluations} evaluations, {elapsed_secs:.1}s elapsed"
+        ),
+        SearchStage::Rows => format!(
+            "Optimizing (rows)... {which}{evaluations} of ~{max_evaluations} evaluations, {elapsed_secs:.1}s elapsed"
         ),
         SearchStage::FinalFull => {
             format!("Optimizing... scoring the result at full fidelity, {elapsed_secs:.1}s elapsed")

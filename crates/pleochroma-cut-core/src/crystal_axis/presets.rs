@@ -8,8 +8,8 @@
 //! worked out with each principal direction through the table
 //! ([`pleochroma::optics::materials::face_up_swatch`]) and the three results are ranked.
 //!
-//! - Tanzanite: the lowest-hue result is **Best Blue Face-Up**, the highest-hue one
-//!   **Violet Face-Up**.
+//! - Tanzanite: the result nearest the blue end of the blue-to-violet hue scale is **Best Blue
+//!   Face-Up**, the one nearest the violet end **Violet Face-Up**.
 //! - Alexandrite: the result whose color moves most between daylight and incandescent light is
 //!   **Strongest Color Change**.
 //! - Andalusite: the result closest to green is **Best Green Face-Up**, offered only when a
@@ -18,7 +18,10 @@
 //!
 //! Peridot and every other material get none (its pleochroism is weak).
 
-use std::sync::{Mutex, OnceLock};
+use std::{
+    borrow::Cow,
+    sync::{Mutex, OnceLock},
+};
 
 use glam::Vec3;
 use pleochroma::{
@@ -294,13 +297,19 @@ pub fn color_presets(material: &GemMaterial) -> Vec<ColorPreset> {
     }
     // The presets never read the material's own frame (every choice replaces it), so the cache
     // key is the material with the frame reset. The six spectral integrations then run once
-    // per distinct material, not once per stone row, sheet or Verdict.
-    let mut key = material.clone();
-    key.c_axis = Vec3::Y;
-    key.alpha_axis = None;
+    // per distinct material, not once per stone row, sheet or Verdict. A material that already
+    // has the default frame is its own key and is not copied.
+    let key = if material.c_axis == Vec3::Y && material.alpha_axis.is_none() {
+        Cow::Borrowed(material)
+    } else {
+        let mut reset = material.clone();
+        reset.c_axis = Vec3::Y;
+        reset.alpha_axis = None;
+        Cow::Owned(reset)
+    };
     let cache = PRESET_CACHE.get_or_init(|| Mutex::new(Vec::new()));
     if let Ok(entries) = cache.lock()
-        && let Some((_, presets)) = entries.iter().find(|(cached, _)| *cached == key)
+        && let Some((_, presets)) = entries.iter().find(|(cached, _)| cached == key.as_ref())
     {
         return presets.clone();
     }
@@ -309,7 +318,7 @@ pub fn color_presets(material: &GemMaterial) -> Vec<ColorPreset> {
         if entries.len() >= PRESET_CACHE_LIMIT {
             entries.clear();
         }
-        entries.push((key, presets.clone()));
+        entries.push((key.into_owned(), presets.clone()));
     }
     presets
 }
@@ -323,8 +332,20 @@ static PRESET_CACHE: OnceLock<Mutex<PresetCacheEntries>> = OnceLock::new();
 /// The cached presets, one entry per material.
 type PresetCacheEntries = Vec<(GemMaterial, Vec<ColorPreset>)>;
 
+/// The hue at the middle of the blue to violet range (CIELAB h*ab, degrees).
+const BLUE_VIOLET_HUE_DEG: f64 = 280.0;
+
+/// How far `hue_deg` runs past the blue-violet middle, degrees in `[-180, 180)`: negative toward
+/// blue, positive toward violet. Ranking by this keeps two hues that straddle 0/360 in their
+/// real order, which the plain hue angle would not.
+fn blue_to_violet_offset(hue_deg: f64) -> f64 {
+    (hue_deg - BLUE_VIOLET_HUE_DEG + 180.0).rem_euclid(360.0) - 180.0
+}
+
 fn compute_color_presets(material: &GemMaterial) -> Vec<ColorPreset> {
-    let by_hue = |a: &&Choice, b: &&Choice| a.hue_deg.total_cmp(&b.hue_deg);
+    let by_hue = |a: &&Choice, b: &&Choice| {
+        blue_to_violet_offset(a.hue_deg).total_cmp(&blue_to_violet_offset(b.hue_deg))
+    };
     match material.name.as_str() {
         "Tanzanite" => {
             let all = choices(material);
@@ -333,7 +354,9 @@ fn compute_color_presets(material: &GemMaterial) -> Vec<ColorPreset> {
                 return Vec::new();
             };
             let mut presets = vec![preset_of(ColorPresetId::BestBlueFaceUp, blue)];
-            if violet.hue_deg - blue.hue_deg >= MIN_HUE_SPREAD_DEG {
+            if blue_to_violet_offset(violet.hue_deg) - blue_to_violet_offset(blue.hue_deg)
+                >= MIN_HUE_SPREAD_DEG
+            {
                 presets.push(preset_of(ColorPresetId::VioletFaceUp, violet));
             }
             presets
@@ -342,8 +365,9 @@ fn compute_color_presets(material: &GemMaterial) -> Vec<ColorPreset> {
             let all = choices(material);
             all.iter()
                 .max_by(|a, b| a.change.total_cmp(&b.change))
-                .map(|change| vec![preset_of(ColorPresetId::StrongestColorChange, change)])
-                .unwrap_or_default()
+                .map_or_default(|change| {
+                    vec![preset_of(ColorPresetId::StrongestColorChange, change)]
+                })
         }
         "Andalusite" => {
             // Only a green direction counts. Andalusite's built-in has one, so it gets the preset.
@@ -357,8 +381,7 @@ fn compute_color_presets(material: &GemMaterial) -> Vec<ColorPreset> {
                     hue_distance(a.hue_deg, GREEN_HUE_DEG)
                         .total_cmp(&hue_distance(b.hue_deg, GREEN_HUE_DEG))
                 })
-                .map(|green| vec![preset_of(ColorPresetId::BestGreenFaceUp, green)])
-                .unwrap_or_default()
+                .map_or_default(|green| vec![preset_of(ColorPresetId::BestGreenFaceUp, green)])
         }
         _ => Vec::new(),
     }
@@ -463,6 +486,34 @@ mod tests {
         assert_ne!(presets[0].swatch_srgb, presets[1].swatch_srgb);
     }
 
+    /// The hue the built-in Tanzanite's face-up color has for the direction a preset puts
+    /// through the table. "Best Blue Face-Up" must be a blue (CIELAB h*ab 220 to 300 degrees,
+    /// from a greenish blue to the blue-violet middle) and "Violet Face-Up" a violet (280 to 350
+    /// degrees, from the blue-violet middle to a purple), with the violet the larger offset.
+    #[test]
+    fn tanzanites_best_blue_is_blue_and_its_violet_is_violet() {
+        let tanzanite = material("Tanzanite");
+        let all = choices(&tanzanite);
+        let hue_of = |id: ColorPresetId| {
+            let preset = color_preset(&tanzanite, id).expect("Tanzanite offers the preset");
+            all.iter()
+                .find(|choice| choice.direction == preset.through_table)
+                .expect("the preset's direction is one of the three")
+                .hue_deg
+        };
+        let blue = hue_of(ColorPresetId::BestBlueFaceUp);
+        let violet = hue_of(ColorPresetId::VioletFaceUp);
+        assert!(
+            (220.0..=300.0).contains(&blue),
+            "Best Blue Face-Up has hue {blue}, which is not a blue"
+        );
+        assert!(
+            (280.0..=350.0).contains(&violet),
+            "Violet Face-Up has hue {violet}, which is not a violet"
+        );
+        assert!(blue_to_violet_offset(blue) < blue_to_violet_offset(violet));
+    }
+
     #[test]
     fn the_other_trichroic_materials_get_one_name_each_and_the_rest_none() {
         let alexandrite = color_presets(&material("Alexandrite"));
@@ -492,6 +543,16 @@ mod tests {
         assert!(!is_green(111.0, 3.0), "nearly colorless");
         assert!(!is_green(41.0, 39.0), "a red-orange ray");
         assert!(!is_green(105.0, 30.0), "35 degrees from green");
+    }
+
+    #[test]
+    fn blue_and_violet_rank_in_their_real_order_across_zero_degrees() {
+        // 350 and 10 are twenty degrees apart, 350 on the blue side.
+        assert!(blue_to_violet_offset(350.0) < blue_to_violet_offset(10.0));
+        let spread = blue_to_violet_offset(10.0) - blue_to_violet_offset(350.0);
+        assert!((spread - 20.0).abs() < 1e-9, "{spread}");
+        // Inside the usual range it is the plain hue order.
+        assert!(blue_to_violet_offset(260.0) < blue_to_violet_offset(300.0));
     }
 
     #[test]

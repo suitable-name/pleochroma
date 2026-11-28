@@ -133,7 +133,7 @@ export component LchEditor inherits Rectangle {
         LchRow {
             enabled: root.enabled;
             label: "Saturation";
-            hint: "How rich the color is (CIE C*, 0 grey). Very rich colors are not all reachable at every size; the badge says so.";
+            hint: "How rich the color is (CIE C*, 0 gray). Very rich colors are not all reachable at every size; the badge says so.";
             minimum: 0.0;
             maximum: 130.0;
             value <=> BodyColorEditorModel.chroma;

@@ -358,9 +358,7 @@ impl EditorState {
     /// produced. A result that was already stale stays stale.
     pub(in crate::gui::editor) fn keep_results_current(&mut self, generation_before: u64) {
         let now = self.session.current_generation();
-        if self.deep_solve_result_generation == Some(generation_before) {
-            self.deep_solve_result_generation = Some(now);
-        }
+        self.keep_deep_solve_current(generation_before);
         let mut pending = self
             .pending_optimize
             .lock()
@@ -369,6 +367,20 @@ impl EditorState {
             && *started == generation_before
         {
             *started = now;
+        }
+    }
+
+    /// Re-stamps a finished Deep Solve verdict as current after an edit that moved no geometry
+    /// (a finish-only edit, see `Edit::keeps_masts`). Deep Solve checks the masts against the
+    /// printed proportions, so a haze, frosting, surface or material edit cannot change what it
+    /// found. Optimize scores optics, so its result is deliberately not touched here
+    /// ([`Self::keep_results_current`] is the RI-range variant that moves both).
+    ///
+    /// `generation_before` is the generation the edit started from; a verdict stamped with
+    /// anything else was already stale and stays so.
+    pub(in crate::gui::editor) fn keep_deep_solve_current(&mut self, generation_before: u64) {
+        if self.deep_solve_result_generation == Some(generation_before) {
+            self.deep_solve_result_generation = Some(self.session.current_generation());
         }
     }
 

@@ -7,26 +7,51 @@
 //! (megakernel vs. wavefront, and the wavefront pipeline against itself), and
 //! [`run_specialisation_equivalence`] (GPU dispatch determinism for each specialised
 //! material-class pipeline). Every function here needs a real `wgpu` adapter (via the
-//! `renderer` the caller passes in) but is otherwise plain library code, not `#[cfg(test)]`.
-//! The `gpu_equivalence_harness` example runs them.
+//! `renderer` the caller passes in). The module is compiled only with the cargo feature
+//! `gpu-self-test` and in this crate's unit tests. The `gpu_equivalence_harness` example runs
+//! the checks.
+//!
+//! Each check pins the engine switches it depends on (the plain megakernel, no staged ends, no
+//! sorted wavefront, the branching estimator) and gives the process defaults back at the end, so
+//! the result does not depend on `PLEOCHROMA_STAGED`, `PLEOCHROMA_SORTED` or the process
+//! estimator.
 
 use glam::Vec3;
 
 use crate::optics::{
     materials::GemMaterial,
-    raytracer::{Camera, LightingPreset},
+    raytracer::{Camera, Estimator, LightingPreset},
 };
 
 use super::{
     CHUNK_BUDGET_BYTES, FLOATS_PER_TUPLE, GpuFrameScene, GpuPipelineKind, SortedSwitch,
-    classify_material, dispatch::chunk_pixels_for, material_class, renderer::GpuFrameRenderer,
+    classify_material, material_class, renderer::GpuFrameRenderer,
 };
 use crate::renderer::gpu::event_wavefront::compare::{FrameDiff, TwinTier, compare_frames};
 
+/// Pins the plain production megakernel on `renderer`: no staged ends, no sorted wavefront, and
+/// the branching estimator, whatever the process switches say.
+///
+/// The staged kernel and the sorted wavefront would ignore the pipelines a check swaps in, and the
+/// exit-collection estimator would make the megakernel and the bounce wavefront render different
+/// things. [`release_engine_pins`] gives the process defaults back.
+pub(super) fn pin_plain_megakernel(renderer: &mut GpuFrameRenderer) {
+    renderer.set_stage_ends(Some(Vec::new()));
+    renderer.set_sorted(SortedSwitch::Off);
+    renderer.set_estimator(Some(Estimator::Branching));
+}
+
+/// Gives the process defaults of the engine switches back after [`pin_plain_megakernel`].
+pub(super) fn release_engine_pins(renderer: &mut GpuFrameRenderer) {
+    renderer.set_estimator(None);
+    renderer.set_stage_ends(None);
+    renderer.set_sorted(SortedSwitch::Process);
+}
+
 /// Result of [`run_chunk_equivalence`].
 pub struct ChunkEquivalenceResult {
-    /// How many chunks the deliberately-small budget forced. A run where this is 1
-    /// proves nothing, so [`Self::passed`] requires more.
+    /// How many chunks the deliberately-small budget made the renderer dispatch, counted by the
+    /// renderer. A run where this is 1 proves nothing, so [`Self::passed`] requires more.
     pub chunks_forced: usize,
     /// Pixels whose accumulated XYZ differed between the two runs, in raw bits.
     pub differing_pixels: usize,
@@ -86,6 +111,7 @@ pub fn run_chunk_equivalence(renderer: &mut GpuFrameRenderer) -> ChunkEquivalenc
         environment: LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
     };
 
+    pin_plain_megakernel(renderer);
     let mut whole = vec![Vec3::ZERO; num_pixels];
     renderer.set_chunk_budget_bytes(CHUNK_BUDGET_BYTES);
     renderer
@@ -95,15 +121,15 @@ pub fn run_chunk_equivalence(renderer: &mut GpuFrameRenderer) -> ChunkEquivalenc
     // Small enough to force several chunks, and deliberately NOT a divisor of the pixel
     // count, so the last chunk is short and a boundary lands mid-row.
     let budget = 700 * FLOATS_PER_TUPLE * size_of::<f32>();
-    let chunk_pixels = chunk_pixels_for(budget, spp, num_pixels);
-    let chunks_forced = num_pixels.div_ceil(chunk_pixels);
-
     let mut chunked = vec![Vec3::ZERO; num_pixels];
     renderer.set_chunk_budget_bytes(budget);
+    let dispatched_before = renderer.chunks_dispatched();
     renderer
         .accumulate(&scene, 0, spp, &mut chunked)
         .expect("a cubic material under the studio rig is GPU-supported");
+    let chunks_forced = renderer.chunks_dispatched() - dispatched_before;
     renderer.set_chunk_budget_bytes(CHUNK_BUDGET_BYTES);
+    release_engine_pins(renderer);
 
     let mut differing_pixels = 0usize;
     let mut max_abs_diff = 0.0f32;
@@ -160,12 +186,19 @@ pub struct PipelineEquivalenceResult {
     pub tier: TwinTier,
     /// One report per scene ([`run_event_wavefront_equivalence`] only; empty otherwise).
     pub scenes: Vec<SceneTwinReport>,
+    /// Whether the rule is bit-exactness (one kernel against itself): [`Self::passed`] then
+    /// accepts no differing pixel at all.
+    pub bit_exact: bool,
 }
 
 impl PipelineEquivalenceResult {
-    /// Bit-exact equality, a handful of ULPs (`<= 5e-6`), or every scene passing its rule.
+    /// Bit-exact equality for a one-kernel check; else bit-exact equality, a handful of ULPs
+    /// (`<= 5e-6`), or every scene passing its rule.
     #[must_use]
     pub fn passed(&self) -> bool {
+        if self.bit_exact {
+            return self.tol_passed;
+        }
         self.differing_pixels == 0 || self.max_abs_diff <= 5e-6 || self.tol_passed
     }
 
@@ -181,6 +214,7 @@ impl PipelineEquivalenceResult {
             tol_passed: tier != TwinTier::Failed,
             tier,
             scenes: Vec::new(),
+            bit_exact: false,
         }
     }
 }
@@ -204,7 +238,8 @@ impl PipelineEquivalenceResult {
 ///
 /// Panics if the scene's material is not GPU-supported or its environment is
 /// unsupported -- both are fixed here (a cubic stone under the studio rig), so either
-/// would be a bug in this function, not a runtime condition.
+/// would be a bug in this function, not a runtime condition. Also panics when the device cannot
+/// run the wavefront pipeline: the comparison would then set the megakernel against itself.
 #[must_use]
 pub fn run_pipeline_equivalence(renderer: &mut GpuFrameRenderer) -> PipelineEquivalenceResult {
     use crate::geometry::cuts::StandardGemCuts;
@@ -227,6 +262,7 @@ pub fn run_pipeline_equivalence(renderer: &mut GpuFrameRenderer) -> PipelineEqui
         environment: LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
     };
 
+    pin_plain_megakernel(renderer);
     renderer.set_pipeline_kind(GpuPipelineKind::Megakernel);
     let mut megakernel = vec![Vec3::ZERO; num_pixels];
     renderer
@@ -234,11 +270,17 @@ pub fn run_pipeline_equivalence(renderer: &mut GpuFrameRenderer) -> PipelineEqui
         .expect("a cubic material under the studio rig is GPU-supported");
 
     renderer.set_pipeline_kind(GpuPipelineKind::Wavefront);
+    assert!(
+        renderer.pipeline_kind() == GpuPipelineKind::Wavefront,
+        "this device cannot run the wavefront pipeline, so the comparison would set the \
+         megakernel against itself"
+    );
     let mut wavefront = vec![Vec3::ZERO; num_pixels];
     renderer
         .accumulate(&scene, 0, spp, &mut wavefront)
         .expect("a cubic material under the studio rig is GPU-supported");
     renderer.set_pipeline_kind(GpuPipelineKind::Megakernel);
+    release_engine_pins(renderer);
 
     let diff = compare_frames(&megakernel, &wavefront, spp);
     PipelineEquivalenceResult::of_one_scene(&diff, num_pixels)
@@ -254,6 +296,8 @@ pub fn run_pipeline_equivalence(renderer: &mut GpuFrameRenderer) -> PipelineEqui
 /// workgroup it lands in, or the order `wavefront_compact_*` processes rays in -- so two
 /// runs against byte-identical input must agree to the bit, exactly as the megakernel's
 /// own no-cross-thread-communication guarantee already does.
+///
+/// The rule is bit-exactness: any differing pixel fails ([`PipelineEquivalenceResult::passed`]).
 ///
 /// # Panics
 ///
@@ -280,7 +324,13 @@ pub fn run_wavefront_determinism(renderer: &mut GpuFrameRenderer) -> PipelineEqu
         environment: LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
     };
 
+    pin_plain_megakernel(renderer);
     renderer.set_pipeline_kind(GpuPipelineKind::Wavefront);
+    assert!(
+        renderer.pipeline_kind() == GpuPipelineKind::Wavefront,
+        "this device cannot run the wavefront pipeline, so the determinism check would run the \
+         megakernel instead"
+    );
     let mut first = vec![Vec3::ZERO; num_pixels];
     renderer
         .accumulate(&scene, 0, spp, &mut first)
@@ -290,39 +340,14 @@ pub fn run_wavefront_determinism(renderer: &mut GpuFrameRenderer) -> PipelineEqu
         .accumulate(&scene, 0, spp, &mut second)
         .expect("a cubic material under the studio rig is GPU-supported");
     renderer.set_pipeline_kind(GpuPipelineKind::Megakernel);
+    release_engine_pins(renderer);
 
-    let mut differing_pixels = 0usize;
-    let mut max_abs_diff = 0.0f32;
-    for (a, b) in first.iter().zip(&second) {
-        if a.to_array()
-            .iter()
-            .zip(b.to_array().iter())
-            .any(|(x, y)| x.to_bits() != y.to_bits())
-        {
-            differing_pixels += 1;
-            max_abs_diff = max_abs_diff.max((*a - *b).abs().max_element());
-        }
-    }
-
-    let tol_passed = differing_pixels == 0 || max_abs_diff <= 5e-6;
-    let tol_failing_pixels = if tol_passed { 0 } else { differing_pixels };
-
-    PipelineEquivalenceResult {
-        differing_pixels,
-        total_pixels: num_pixels,
-        max_abs_diff,
-        tol_failing_pixels,
-        rounding_failing_pixels: tol_failing_pixels,
-        tol_passed,
-        tier: if differing_pixels == 0 {
-            TwinTier::Exact
-        } else if tol_passed {
-            TwinTier::Golden
-        } else {
-            TwinTier::Failed
-        },
-        scenes: Vec::new(),
-    }
+    // One kernel twice over identical input: the twin tiers collapse to exact or failed.
+    let diff = compare_frames(&first, &second, spp);
+    let mut result = PipelineEquivalenceResult::of_one_scene(&diff, num_pixels);
+    result.tol_passed = result.tier == TwinTier::Exact;
+    result.bit_exact = true;
+    result
 }
 
 /// One material's result within [`SpecialisationEquivalenceResult`].
@@ -422,6 +447,7 @@ pub fn run_specialisation_equivalence(
 
     let representative_materials = ["Diamond", "Zircon", "Alexandrite"];
 
+    pin_plain_megakernel(renderer);
     let mut cases = Vec::with_capacity(representative_materials.len());
     for name in representative_materials {
         // Bare built-in material, without the `material_for_stone` colour scale: only GPU
@@ -495,6 +521,7 @@ pub fn run_specialisation_equivalence(
         });
     }
 
+    release_engine_pins(renderer);
     SpecialisationEquivalenceResult { cases }
 }
 
@@ -534,7 +561,9 @@ pub fn run_event_wavefront_equivalence(
 
     let cases = ew_cases::equivalence_cases(class, studio_env, &frosted_finishes, &synthetic_hdr);
 
-    let mut mega_renderer = GpuFrameRenderer::new().expect("acquire renderer for megakernel");
+    let mut mega_renderer = GpuFrameRenderer::with_context(ctx.clone())
+        .expect("the device runs the megakernel renderer");
+    pin_plain_megakernel(&mut mega_renderer);
     let mut ew_renderer = EventWavefrontRenderer::new_diagnostic(ctx.clone());
 
     let mut total_differing = 0usize;
@@ -594,6 +623,7 @@ pub fn run_event_wavefront_equivalence(
         tol_passed: worst_tier != TwinTier::Failed,
         tier: worst_tier,
         scenes,
+        bit_exact: false,
     }
 }
 
@@ -633,12 +663,12 @@ pub fn diagnose_event_wavefront(ctx: &crate::renderer::gpu::GpuContext, class: u
     }
     let cases = ew_cases::equivalence_cases(class, studio_env, &frosted_finishes, &synthetic_hdr);
 
-    let mut mega_renderer = GpuFrameRenderer::new().expect("acquire renderer for megakernel");
+    let mut mega_renderer = GpuFrameRenderer::with_context(ctx.clone())
+        .expect("the device runs the megakernel renderer");
     // Always the plain megakernel, whatever `PLEOCHROMA_STAGED` or `PLEOCHROMA_SORTED` say:
     // the staged kernel and the sorted wavefront would ignore the pipeline that
     // `megakernel_frame_with_recomputed_arm_setups` swaps in.
-    mega_renderer.set_stage_ends(Some(Vec::new()));
-    mega_renderer.set_sorted(SortedSwitch::Off);
+    pin_plain_megakernel(&mut mega_renderer);
     let mut ew_renderer = EventWavefrontRenderer::new_diagnostic(ctx.clone());
     let mut lines = Vec::new();
     for case in cases {
@@ -871,8 +901,7 @@ pub fn run_gated_loop_equivalence(renderer: &mut GpuFrameRenderer) -> GatedLoopE
     // Always the plain megakernel, whatever `PLEOCHROMA_STAGED` or `PLEOCHROMA_SORTED` say:
     // the staged kernel and the sorted wavefront would ignore the pipelines swapped in below.
     // The process's switches are restored at the end.
-    renderer.set_stage_ends(Some(Vec::new()));
-    renderer.set_sorted(SortedSwitch::Off);
+    pin_plain_megakernel(renderer);
     let render = |renderer: &mut GpuFrameRenderer, gated: bool| {
         let pipeline = renderer.build_specialised_pipeline(class, gated);
         renderer.pipelines_specialised.insert(class, pipeline);
@@ -886,8 +915,7 @@ pub fn run_gated_loop_equivalence(renderer: &mut GpuFrameRenderer) -> GatedLoopE
     let gated_2 = render(renderer, true);
     let ungated = render(renderer, false);
     renderer.pipelines_specialised.remove(&class);
-    renderer.set_stage_ends(None);
-    renderer.set_sorted(SortedSwitch::Process);
+    release_engine_pins(renderer);
 
     let differs = |a: &Vec3, b: &Vec3| {
         a.to_array()

@@ -168,8 +168,13 @@ pub(super) fn progress_stems(
     if frosting.is_empty() {
         return progress_file_stems("", &design);
     }
-    design_to_string(&design, None, &DesignExtras::default())
-        .map_or_else(|_| Vec::new(), |text| stems_of_native_text(&text))
+    match design_to_string(&design, None, &DesignExtras::default()) {
+        Ok(text) => stems_of_native_text(&text),
+        Err(error) => {
+            tracing::warn!(%error, "the design's done-mark names could not be worked out: it cannot be written");
+            Vec::new()
+        }
+    }
 }
 
 /// The done-mark file names of the design a native design file's `text` holds.

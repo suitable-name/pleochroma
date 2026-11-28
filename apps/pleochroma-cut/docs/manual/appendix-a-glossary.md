@@ -7,7 +7,7 @@ terms are introduced fully in Chapter 3; optical terms in Chapters 2 and 6.
 instructions**, not "cutting schedule" (an older, dated phrase that means
 different things in different Commonwealth countries), and **faceting
 diagram**, not "facet diagram" (a pre-1960s term for the plain top/bottom
-views of a stone). The catalogue database file keeps its historical name,
+views of a stone). The catalog database file keeps its historical name,
 `facet_diagrams.sqlite`, purely for compatibility with existing installs —
 that file name is not a statement about which term is preferred.
 
@@ -67,7 +67,7 @@ B–G figure. Both are computed from the same index curve of the material
 (Chapter 6).
 
 **Backdrop** — The lit tray under the stone: a matte surface of a chosen reflectance
-(**White** 90 %, **Grey** 18 %, **Black** 2 %) lying under the stone out to the horizon
+(**White** 90 %, **Gray** 18 %, **Black** 2 %) lying under the stone out to the horizon
 and lit by the lighting rig, or **As Lit**, the lighting's own ground (nothing below the
 girdle for the Grading tray). It is seen around the stone and through its windows
 alike; an HDR environment map ignores it. It never changes the metrics (Chapter 2).
@@ -90,7 +90,7 @@ those two indices at the sodium D line. Zero for an isotropic material.
 stone; one of the app's optical performance readouts.
 
 **Cauchy equation** — A short formula for a refractive-index curve:
-n = A + B/λ² + C/λ^4, with the wavelength λ in micrometres. It describes a
+n = A + B/λ² + C/λ^4, with the wavelength λ in micrometers. It describes a
 transparent material well across the visible range, and it is what the
 Material Editor builds from a refractive index and a dispersion slider
 value. You can also type its A, B and C yourself (Chapter 29).
@@ -141,7 +141,7 @@ estimates from published band positions (they say "Estimated"); you can save you
 
 **Compare (to Baseline)** — The dialog that diffs the current design's
 tiers and masts against the Baseline (Chapter
-14). Not a comparison against the catalogue's printed proportions — see
+14). Not a comparison against the catalog's printed proportions — see
 Deep Solve for that.
 
 **Contrast** — A number from 0 to 100 that says how finely the viewer's own shadow is
@@ -170,7 +170,7 @@ axis apply in that order (Chapter 25).
 pavilion facets meet at (or near) a point.
 
 **Deep Solve** — A slow, read-only diagnostic that checks a solved design's
-geometry against the catalogue's own printed proportions. Never modifies
+geometry against the catalog's own printed proportions. Never modifies
 the design (Chapter 8).
 
 **Detach / Reattach** — The item in a tier row's "..." menu that exempts a tier's index positions
@@ -204,7 +204,7 @@ stone returns face-up, worked out from how far that light travelled through the
 body color, under the lighting rig of the run. Shown in the Optimize tab's
 Tone column and swatches.
 
-**Faceting machine** — In the program, your machine's description in the Preferences: whether the dop arm points at the lap centre or the mast stands to the side, the arm offset, the lap radius and the sweep range. It decides the direction of the polishing scratches (Chapters 17 and 26).
+**Faceting machine** — In the program, your machine's description in the Preferences: whether the dop arm points at the lap center or the mast stands to the side, the arm offset, the lap radius and the sweep range. It decides the direction of the polishing scratches (Chapters 17 and 26).
 
 **Facet** — One flat cut face of a stone. A single tier normally describes
 a whole symmetric family of identical facets (an orbit), not just one.
@@ -277,7 +277,7 @@ Frosted Girdle and Edge Rounding, Inclusions, Abraded Edges and
 Play-of-Color. A new design starts with all of them off (Chapter 2). The
 Surface Finish of a tier is saved with the tier (Chapter 26).
 
-**Mast** — The solved distance of a facet's plane from the centre, along
+**Mast** — The solved distance of a facet's plane from the center, along
 its own normal — the number a cutting machine's mast gauge would read.
 Always a solver output, never something you type in directly.
 
@@ -299,7 +299,7 @@ with its Knoop hardness (Chapter 6).
 **Noise threshold** — How far a figure has to move before the program calls it a
 real change. Brilliance, Windowing and Extinction: 2 points; Scintillation: 3;
 Fire: 5 % (at least half an index point); tilt averages: 1 point. A change under it
-is "about the same" and shows grey in the Baseline strip, the Trials table and the
+is "about the same" and shows gray in the Baseline strip, the Trials table and the
 Angle Sweep readout (Chapter 14).
 
 **Optical character** — Whether a material's index behaviour is isotropic
@@ -321,11 +321,6 @@ plan, a design or a stone, with a Reason (Chapter 25).
 **Output defaults** — The settings the Export and Tilt Video dialogs open with: the
 ones of your last run (size, samples, bounces, color space, compute, transfer). Shown
 in the Render & Output tab and remembered whenever a run starts (Chapter 9).
-
-**Parameters dock** — The right-hand panel with three tabs: Stone, Lighting &
-Environment and Render & Output. Open from the toolbar buttons, the View menu, the
-command palette or Ctrl+Alt+1/2/3, in the Live Render view and in the Edit view
-(Chapter 2).
 
 **Parting** — A break along a plane, like cleavage, but only where the crystal is
 twinned or stressed, so a given stone may or may not show it (the Gem Data lists
@@ -421,10 +416,15 @@ stone's three colors faces up through the table. **Not Set** keeps the material'
 
 **Sellmeier equation** — The standard formula for the refractive-index curve
 of glass and crystals: n² = 1 + the sum of B·λ²/(λ² − C), one term per
-resonance (usually one or three), with the wavelength λ in micrometres. Each
+resonance (usually one or three), with the wavelength λ in micrometers. Each
 B is a strength and each C is a resonance wavelength squared, in µm². The
 built-in Diamond, Sapphire and glass entries use it, and the Material
 Editor accepts one-term and three-term fits (Chapter 29).
+
+**Side panel** — The panel beside the picture of the Design place, with four tabs:
+Tiers, Stone, Lighting and Render. A fold button, Ctrl+E or the View menu's
+**Fold the Side Panel Away** puts it on a rail of four buttons, so the picture takes
+the room. Ctrl+Alt+1/2/3 open its Stone, Lighting and Render tabs (Chapter 2).
 
 **Silk Turn** — A turn, from 0 to 180 degrees, of a stone's inclusions about its Crystal Axis. For a uniaxial material it is the stored Second Axis used only to orient the silk (Chapters 25 and 27).
 
@@ -432,11 +432,11 @@ Editor accepts one-term and three-term fits (Chapter 29).
 against its current tier list; it becomes "stale" the moment any further
 edit changes that tier list, until Solve runs again (Chapter 5).
 
-**Stone Pose** — The position the stone is stood in on the tray for a picture, set by Tilt (0° to 180°), Turn and Spin (0° to 360°) in the Lighting tab. The stone rests on the tray at its lowest point; the lights, the tray and the camera stay put. It changes the Live Render picture, exports and render jobs, not the design, the metrics or the Edit tab (Chapter 2).
+**Stone Pose** — The position the stone is stood in on the tray for a picture, set by Tilt (0° to 180°), Turn and Spin (0° to 360°) in the Lighting tab. The stone rests on the tray at its lowest point; the lights, the tray and the camera stay put. It changes the picture, exports and render jobs, not the design, the Diagram or the metrics (Chapter 2).
 
 **Stone Shadow** — The optional shadow and colored caustic light cast by the stone onto a backdrop touching its culet. Studio lights only; off by default.
 
-**Stone width** — The width of the stone across the girdle in millimetres: the
+**Stone width** — The width of the stone across the girdle in millimeters: the
 design's girdle diameter, set in the Stone tab (the same value as the Preform tab's
 Girdle Diameter). It sets how deep a colored stone's color looks; when it is not set
 the colors are shown for 7 mm (Chapters 2 and 6).

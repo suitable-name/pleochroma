@@ -11,6 +11,7 @@ use crate::rough_plan::shape::sampling::{sphere_directions, unit_circle};
 
 /// The number of directions [`sphere_directions`] returns at `level`: the lattice points
 /// with `|i| + |j| + |k| = level` (`4 level^2 + 2`; 66 at level 4, 258 at level 8).
+#[cfg(test)]
 #[must_use]
 pub const fn direction_count(level: usize) -> usize {
     4 * level * level + 2
@@ -22,6 +23,7 @@ pub const SCREEN_LEVEL: usize = 4;
 pub const SCREEN_SPINS: usize = 16;
 /// Orientations of the octahedral screening grid (66 * 16 = 1,056). The screening table
 /// ([`screening_orientations`]) adds the proxy's own directions on top of these.
+#[cfg(test)]
 pub const SCREEN_ORIENTATIONS: usize = direction_count(SCREEN_LEVEL) * SCREEN_SPINS;
 
 /// Octahedron subdivision level for exact directions (258 directions).
@@ -29,6 +31,7 @@ pub const EXACT_LEVEL: usize = 8;
 /// Number of spins around the table normal for exact search.
 pub const EXACT_SPINS: usize = 32;
 /// Total number of orientations in the exact set (258 * 32 = 8,256).
+#[cfg(test)]
 pub const EXACT_ORIENTATIONS: usize = direction_count(EXACT_LEVEL) * EXACT_SPINS;
 
 /// Private quaternion for exact-fit 3D orientations.

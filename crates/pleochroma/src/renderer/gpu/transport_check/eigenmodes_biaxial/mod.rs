@@ -6,8 +6,9 @@
 //! biaxial section for the WGSL port these exercise.
 //!
 //! Split into one file per case bank: [`wave_indices`], [`eigen_polarization`],
-//! [`mode_poynting`], [`resolve_entry_mode`], [`pleochroic`], [`assigned_mode_alpha`]
-//! (the assigned-mode absorption branch), and [`curves`] (the per-wavelength principal
+//! [`mode_poynting`], [`resolve_entry_mode`], [`assigned_mode_alpha`]
+//! (the assigned-mode absorption branch), [`uniaxial_absorption`] (a biaxial stone without a beta
+//! band set, through the megakernel's own hoist), and [`curves`] (the per-wavelength principal
 //! indices of a material with per-axis curves). This file keeps only the fixtures every
 //! bank shares: [`biaxial_test_indicatrices`] and the
 //! [`biaxial_test_directions`]/[`biaxial_test_directions_index_stable`] direction sweeps.
@@ -20,16 +21,16 @@ mod assigned_mode_alpha;
 mod curves;
 mod eigen_polarization;
 mod mode_poynting;
-mod pleochroic;
 mod resolve_entry_mode;
+mod uniaxial_absorption;
 mod wave_indices;
 
 pub use assigned_mode_alpha::{AssignedModeAlphaBiaxialCase, run_assigned_mode_alpha_biaxial};
 pub use curves::{BiaxialCurvesCase, run_biaxial_curves};
 pub use eigen_polarization::{BiaxialEigenPolarizationCase, run_biaxial_eigen_polarization};
 pub use mode_poynting::{BiaxialModePoyntingCase, run_biaxial_mode_poynting};
-pub use pleochroic::{BiaxialPleochroicCase, run_biaxial_pleochroic};
 pub use resolve_entry_mode::{BiaxialResolveEntryModeCase, run_biaxial_resolve_entry_mode};
+pub use uniaxial_absorption::{UniaxialAbsorptionBiaxialCase, run_uniaxial_absorption_biaxial};
 pub use wave_indices::{BiaxialWaveIndicesCase, run_biaxial_wave_indices};
 
 /// The three principal indices and gamma axis of every real biaxial built-in (Alexandrite,
@@ -97,7 +98,10 @@ fn biaxial_test_directions(n_alpha: f32, n_beta: f32, n_gamma: f32, gamma_axis: 
 /// Stricter filter for `wave_indices`, which loses precision near the two optic axes.
 ///
 /// The discriminant cancels there. See [`biaxial_test_directions`] for the looser filter the
-/// other banks use.
+/// other banks use. The threshold is a quarter of the material's own total separation
+/// (`(n_gamma - n_alpha) / n_beta`), at most 2 %: the synthetic indicatrix keeps 2 %, while a
+/// real gem, whose whole separation is below 1 %, keeps the directions that are as far from an
+/// optic axis as the synthetic ones are.
 ///
 /// `alpha_axis` is the frame the cases are evaluated in (`None`: the gamma-only
 /// completion). Turning alpha about gamma moves the optic axes, so the filter has to see
@@ -109,7 +113,15 @@ fn biaxial_test_directions_index_stable(
     gamma_axis: Vec3,
     alpha_axis: Option<Vec3>,
 ) -> Vec<Vec3> {
-    biaxial_test_directions_filtered(n_alpha, n_beta, n_gamma, gamma_axis, alpha_axis, 0.02)
+    let min_relative_mode_separation = (0.25 * (n_gamma - n_alpha) / n_beta).min(0.02);
+    biaxial_test_directions_filtered(
+        n_alpha,
+        n_beta,
+        n_gamma,
+        gamma_axis,
+        alpha_axis,
+        min_relative_mode_separation,
+    )
 }
 
 fn biaxial_test_directions_filtered(

@@ -30,7 +30,7 @@ use pleochroma::{
     geometry::plane::GpuFacetPlane,
     optics::{materials::GemMaterial, raytracer::LightingPreset},
 };
-use pleochroma_vault::{db::sqlite::Database, model::material_match::RiPresetCandidate};
+use pleochroma_vault::model::material_match::{RiPresetCandidate, pick_ri_preset_by};
 
 /// Camera pitches the candidates are measured at, in degrees: table-up, then two tilts.
 const SCORE_PITCHES_DEG: [f32; 3] = [90.0, 60.0, 30.0];
@@ -40,23 +40,20 @@ const SCORE_PRESET: LightingPreset = LightingPreset::IsoHemisphere;
 
 /// `material`'s balanced loss on `planes` (0-100, LOWER is better): the mean over
 /// [`SCORE_PITCHES_DEG`] of the equal-weight mean of windowing, extinction and
-/// `100 - brilliance`.
+/// `100 - brilliance`. Infinite for a stone with no planes, which has no measured figures.
 #[must_use]
 pub fn balanced_loss(planes: &[GpuFacetPlane], material: &GemMaterial) -> f32 {
     let environment = SCORE_PRESET.studio(1.0, PREVIEW_LIGHT_YAW, PREVIEW_LIGHT_PITCH);
-    let total: f32 = SCORE_PITCHES_DEG
-        .iter()
-        .map(|pitch| {
-            let m = evaluate_gem_optical_metrics(
-                planes,
-                material,
-                0.0,
-                pitch.to_radians(),
-                environment,
-            );
-            (m.windowing_pct + m.extinction_pct + (100.0 - m.brilliance_pct)) / 3.0
-        })
-        .sum();
+    let mut total = 0.0_f32;
+    for pitch in SCORE_PITCHES_DEG {
+        let m =
+            evaluate_gem_optical_metrics(planes, material, 0.0, pitch.to_radians(), environment);
+        if !m.measured {
+            // No geometry: the figures are placeholders, so no candidate has a loss.
+            return f32::INFINITY;
+        }
+        total += (m.windowing_pct + m.extinction_pct + (100.0 - m.brilliance_pct)) / 3.0;
+    }
     total / SCORE_PITCHES_DEG.len() as f32
 }
 
@@ -78,25 +75,21 @@ pub fn best_balanced(planes: &[GpuFacetPlane], shortlist: &[&RiPresetCandidate])
     best.0
 }
 
-/// `Database::ensure_preview_material` with the balanced choice among equally fitting
-/// materials. Measures nothing when the design already has a material or only one fits.
+/// The name of the material that fits `target_ri` best among `candidates`, the balanced choice
+/// among equally fitting ones. Measures nothing when only one fits; `None` for no candidates.
 ///
-/// # Errors
-///
-/// The database error of the underlying call.
-pub fn ensure_balanced_material(
-    db: &Database,
-    entry_id: i64,
+/// It touches no database: the caller reads what is already stored, calls this WITHOUT holding
+/// the database lock (the measuring is ray tracing), then persists the answer under the lock
+/// (`Database::ensure_preview_material_by`, see `super::catalogue_material::catalogue_material`).
+#[must_use]
+pub fn pick_balanced_material(
     target_ri: f64,
     candidates: &[RiPresetCandidate],
     tolerance: f64,
     planes: &[GpuFacetPlane],
-) -> anyhow::Result<Option<String>> {
-    db.ensure_preview_material_by(
-        entry_id,
-        target_ri,
-        candidates,
-        tolerance,
-        &mut |shortlist| best_balanced(planes, shortlist),
-    )
+) -> Option<String> {
+    pick_ri_preset_by(target_ri, candidates, tolerance, &mut |shortlist| {
+        best_balanced(planes, shortlist)
+    })
+    .map(|picked| picked.name.clone())
 }

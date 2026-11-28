@@ -232,7 +232,7 @@ Winter 2024) and Cr:Al2O3 \
             dispersion: "Alexandrite's Walling et al. (1980) Sellmeier shape with only the \
                 leading constant retargeted, so that n_d is this variety's 1.746 (see \
                 Alexandrite)",
-            absorption: "Farrell & Newnham, Am. Mineral. 50 (1972), for the Fe3+ bands; beta and \
+            absorption: "Farrell & Newnham, Am. Mineral. 50 (1965), for the Fe3+ bands; beta and \
                 gamma from the Caltech spectra of GRR 171 (Minas Gerais, 1.193 mm); alpha was \
                 never measured and is estimated as the mean of beta and gamma; mixed with a \
                 part of the Alexandrite Cr3+ spectrum (GRR 874)",
@@ -511,14 +511,14 @@ Winter 2024) and Cr:Al2O3 \
     (
         "Nanosital",
         OpticsProvenance {
-            dispersion: "n_d = 1.620, the centre of the measured RI 1.60-1.63 of Soonthorntantikul, \r
-                Vertriest & Avakyan, Glass-ceramics as imitation gemstones, Gems & Gemology 62(2), \r
-                164-176 (2026); the dispersion is the manufacturer's B-G figure 0.015 (Russian \r
-                Jeweller, 2016), not measured independently, converted to F-C with the ratio 0.579 \r
-                into a 2-parameter Cauchy curve. A manufactured glass-ceramic imitation, not a \r
+            dispersion: "n_d = 1.620, the center of the measured RI 1.60-1.63 of Soonthorntantikul, \
+                Vertriest & Avakyan, Glass-ceramics as imitation gemstones, Gems & Gemology 62(2), \
+                164-176 (2026); the dispersion is the manufacturer's B-G figure 0.015 (Russian \
+                Jeweller, 2016), not measured independently, converted to F-C with the ratio 0.579 \
+                into a 2-parameter Cauchy curve. A manufactured glass-ceramic imitation, not a \
                 mineral",
-            absorption: "Cobalt blue: the three Co2+ bands at 545, 585 and 625 nm of the blue \r
-                glass-ceramics in Gems & Gemology 62(2) (2026), figure 8; widths and strengths are \r
+            absorption: "Cobalt blue: the three Co2+ bands at 545, 585 and 625 nm of the blue \
+                glass-ceramics in Gems & Gemology 62(2) (2026), figure 8; widths and strengths are \
                 the estimated Co Blue of the silicate glass host (0.06 wt% CoO)",
             absorption_estimated: true,
         },

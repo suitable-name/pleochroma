@@ -82,6 +82,8 @@ pub(super) fn apply_uniaxial_internal_bounce(
     if rng_bounce < r_branch {
         apply_uniaxial_internal_reflect_channels(ubctx, &hero_solve, state);
         let new_k = k_hat - 2.0 * k_hat.dot(normal) * normal;
+        // The energy direction is the wave normal here. The caller derives the mode's
+        // Poynting direction from `new_k` once the mode re-coupling has settled the label.
         (new_k, new_k, true, None, Some(p_o_exact))
     } else {
         // Exit transmission into isotropic air -- Snell geometry matching
@@ -129,9 +131,7 @@ pub(super) fn solve_hero_internal(
     let c_axis = ctx.c_axis;
     let n_inc_hero = geo.n1_ch[hero];
     let n_o_hero = geo.n_o_ch[hero];
-    let n_e_hero = ctx
-        .material
-        .extraordinary_index_at(ctx.lambdas[hero], n_o_hero);
+    let n_e_hero = geo.n_e_ch[hero];
 
     let sol_hero = uniaxial_fresnel::internal_solve(
         n_inc_hero,
@@ -158,21 +158,17 @@ pub(super) fn solve_hero_internal(
     )
 }
 
-/// Each channel's transmitted intensity out of the gem at a uniaxial internal event, with no
-/// selection probability divided out: the leaf the exit-collection estimator collects.
-///
-/// `0.0` for a channel that cannot transmit at this angle (`sin2_t_ch > 1`). The same per-channel
-/// `internal_solve` and [`compute_uniaxial_exit_transmission`] the exit branch of
-/// [`apply_uniaxial_internal_transmit_channels`] runs, called with `r_branch = 0`.
-#[expect(
-    clippy::similar_names,
-    reason = "n_o/n_e are the established ordinary/extraordinary index names"
-)]
-pub(super) fn uniaxial_exit_leaf_intensities(
+/// Every channel's [`uniaxial_fresnel::internal_solve`] result at one uniaxial internal event.
+pub(super) type InternalChannelSolves =
+    [uniaxial_fresnel::InternalPolarizationSolution; NUM_CHANNELS];
+
+/// Solves every channel's internal boundary system once, reusing the hero's solve. A caller that
+/// runs both the exit leaves and the reflect loop on one event (the exit-collection path) shares
+/// the result between them.
+pub(super) fn solve_internal_channels(
     ubctx: &UniaxialBounceContext<'_, '_>,
     hero_solve: &HeroInternalSolve,
-    stokes: &[StokesVector; NUM_CHANNELS],
-) -> [f32; NUM_CHANNELS] {
+) -> InternalChannelSolves {
     let (ctx, geo, frame) = (ubctx.ctx, ubctx.geo, ubctx.frame);
     let &HeroInternalSolve {
         hero,
@@ -180,26 +176,41 @@ pub(super) fn uniaxial_exit_leaf_intensities(
         sol_hero,
         ..
     } = hero_solve;
+    std::array::from_fn(|k| {
+        if k == hero {
+            sol_hero
+        } else {
+            uniaxial_fresnel::internal_solve(
+                geo.n1_ch[k],
+                geo.n_o_ch[k],
+                geo.n_e_ch[k],
+                ctx.c_axis,
+                frame,
+                !is_extraordinary,
+            )
+        }
+    })
+}
+
+/// Each channel's transmitted intensity out of the gem at a uniaxial internal event, with no
+/// selection probability divided out: the leaf the exit-collection estimator collects.
+///
+/// `0.0` for a channel that cannot transmit at this angle (`sin2_t_ch > 1`). The same per-channel
+/// `internal_solve` result (`solves`, see [`solve_internal_channels`]) and
+/// [`compute_uniaxial_exit_transmission`] the exit branch of
+/// [`apply_uniaxial_internal_transmit_channels`] runs, called with `r_branch = 0`.
+pub(super) fn uniaxial_exit_leaf_intensities(
+    ubctx: &UniaxialBounceContext<'_, '_>,
+    solves: &InternalChannelSolves,
+    stokes: &[StokesVector; NUM_CHANNELS],
+) -> [f32; NUM_CHANNELS] {
+    let geo = ubctx.geo;
     let mut intensities = [0.0f32; NUM_CHANNELS];
     for k in 0..NUM_CHANNELS {
         if geo.sin2_t_ch[k] > 1.0 {
             continue;
         }
-        let sol = if k == hero {
-            sol_hero
-        } else {
-            let n_o_k = geo.n_o_ch[k];
-            let n_e_k = ctx.material.extraordinary_index_at(ctx.lambdas[k], n_o_k);
-            uniaxial_fresnel::internal_solve(
-                geo.n1_ch[k],
-                n_o_k,
-                n_e_k,
-                ctx.c_axis,
-                frame,
-                !is_extraordinary,
-            )
-        };
-        let (transmitted, _) = compute_uniaxial_exit_transmission(sol, 0.0, stokes[k].i);
+        let (transmitted, _) = compute_uniaxial_exit_transmission(solves[k], 0.0, stokes[k].i);
         intensities[k] = transmitted.intensity();
     }
     intensities
@@ -209,46 +220,30 @@ pub(super) fn uniaxial_exit_leaf_intensities(
 /// same magnitude-only simplification `apply_tir_bounce`'s own uniaxial branch uses
 /// (see its doc comment), just importance-sampling-corrected by `1 / r_branch` since
 /// this reflect event is NOT forced (probability `r_branch`, not 1).
-#[expect(
-    clippy::similar_names,
-    reason = "n_o/n_e are the established ordinary/extraordinary index names"
-)]
 pub(super) fn apply_uniaxial_internal_reflect_channels(
     ubctx: &UniaxialBounceContext<'_, '_>,
     hero_solve: &HeroInternalSolve,
     state: &mut BounceState<'_>,
 ) {
-    let ctx = ubctx.ctx;
+    let solves = solve_internal_channels(ubctx, hero_solve);
+    apply_uniaxial_internal_reflect_solved(ubctx, hero_solve.r_branch, &solves, state);
+}
+
+/// [`apply_uniaxial_internal_reflect_channels`] on solves the caller already has.
+///
+/// A channel past its own critical angle reflects all of its energy, so its `path_pdf` factor is
+/// exactly 1, as in the other reflect paths.
+pub(super) fn apply_uniaxial_internal_reflect_solved(
+    ubctx: &UniaxialBounceContext<'_, '_>,
+    r_branch: f32,
+    solves: &InternalChannelSolves,
+    state: &mut BounceState<'_>,
+) {
     let geo = ubctx.geo;
-    let frame = ubctx.frame;
-    let c_axis = ctx.c_axis;
-    let &HeroInternalSolve {
-        hero,
-        is_extraordinary,
-        sol_hero,
-        r_branch,
-    } = hero_solve;
     let stokes = &mut *state.stokes;
     let path_pdf = &mut *state.path_pdf;
     for k in 0..NUM_CHANNELS {
-        // The caller already solved the hero channel's own boundary system once, to
-        // decide `r_branch` -- reuse it here instead of solving the identical system
-        // again.
-        let sol = if k == hero {
-            sol_hero
-        } else {
-            let n_inc_k = geo.n1_ch[k];
-            let n_o_k = geo.n_o_ch[k];
-            let n_e_k = ctx.material.extraordinary_index_at(ctx.lambdas[k], n_o_k);
-            uniaxial_fresnel::internal_solve(
-                n_inc_k,
-                n_o_k,
-                n_e_k,
-                c_axis,
-                frame,
-                !is_extraordinary,
-            )
-        };
+        let sol = solves[k];
         let flux_inc = sol.flux_inc.max(1e-12);
         let r_total_k = (sol
             .r_e
@@ -257,7 +252,9 @@ pub(super) fn apply_uniaxial_internal_reflect_channels(
             / flux_inc)
             .min(1.0);
         stokes[k] = stokes[k].scale(r_total_k / r_branch);
-        path_pdf[k] *= r_total_k.clamp(R_UNPOL_PDF_MIN, R_UNPOL_PDF_MAX);
+        if geo.sin2_t_ch[k] <= 1.0 {
+            path_pdf[k] *= r_total_k.clamp(R_UNPOL_PDF_MIN, R_UNPOL_PDF_MAX);
+        }
     }
 }
 
@@ -380,7 +377,7 @@ pub(super) fn apply_uniaxial_internal_transmit_channels(
             sol_hero
         } else {
             let n_o_k = geo.n_o_ch[k];
-            let n_e_k = ctx.material.extraordinary_index_at(ctx.lambdas[k], n_o_k);
+            let n_e_k = geo.n_e_ch[k];
             uniaxial_fresnel::internal_solve(
                 n_inc_k,
                 n_o_k,

@@ -78,13 +78,7 @@ fn retarget_angles_rejects_an_out_of_range_index_without_mutating_the_design() {
             changes: vec![(0, -40.0, -42.0), (5, -10.0, -12.0)],
         })
         .expect_err("index 5 is out of range");
-    assert_eq!(
-        err,
-        EditError {
-            index: 5,
-            tier_count: 1
-        }
-    );
+    assert_eq!(err, EditError::at(5, 1));
     assert_eq!(
         design, before,
         "a rejected multi-tier edit must not partially apply"

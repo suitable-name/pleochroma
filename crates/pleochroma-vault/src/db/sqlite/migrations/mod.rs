@@ -16,13 +16,15 @@
 //!
 //! The column-level migrations stay here, in declaration/run order.
 
-use super::{DEFAULT_SHAPES, Database, LEGACY_SOURCE_ID};
+use super::{DEFAULT_SHAPES, Database, LEGACY_SOURCE_ID, base_schema::SHAPE_VOCABULARY_TABLE_SQL};
 use anyhow::{Context, Result};
 use rusqlite::params;
+use std::collections::HashSet;
 use tracing::{debug, info};
 
 mod blob_order;
 mod helpers;
+mod render_job_revision;
 mod schema;
 mod tables;
 
@@ -42,26 +44,48 @@ impl Database {
     /// splits `facets_count` (e.g. `"55+6"`) into new `facets`/`girdle_facets` INTEGER
     /// columns, leaving `facets_count` in place for display.
     ///
-    /// Idempotent: gated on `refractive_index`'s ACTUAL column type, read via `PRAGMA
-    /// table_info` ([`Self::column_sql_type`]), not on whether `facets` exists. A fresh
+    /// Idempotent: gated on each retyped column's ACTUAL column type, read via `PRAGMA
+    /// table_info` ([`Self::column_sql_type`]), and on `facets`/`girdle_facets` existing, not
+    /// on whether `facets` exists alone. A fresh
     /// database already declares `refractive_index`/`lw_ratio`/`volume`/`index_gear` as
     /// REAL/INTEGER and has `facets`/`girdle_facets`. Gating on column presence alone would
     /// run the DROP-COLUMN/RENAME-COLUMN retype cycle (`retype_text_column_to_numeric`)
     /// against columns that were never TEXT. Gating on the type makes that a no-op read,
-    /// while a database whose columns are still TEXT still migrates. Runs in one transaction,
+    /// while a database whose columns are still TEXT still migrates. Each step is gated on its
+    /// own column, so a table that an earlier, non-transactional build left half-way (some
+    /// columns retyped, `facets` not yet added) is completed. Runs in one transaction,
     /// rolling back on failure.
     ///
     /// # Errors
     ///
-    /// Returns an error if checking `refractive_index`'s column type, or any migration
-    /// step, fails.
+    /// Returns an error if checking a column type, or any migration step, fails.
     pub(super) fn migrate_numeric_columns(&self) -> Result<()> {
-        if Self::column_sql_type(&self.conn, "diagram_details", "refractive_index")?
-            .is_some_and(|sql_type| !sql_type.eq_ignore_ascii_case("text"))
-        {
+        const RETYPED: [(&str, &str); 4] = [
+            ("refractive_index", "REAL"),
+            ("lw_ratio", "REAL"),
+            ("volume", "REAL"),
+            ("index_gear", "INTEGER"),
+        ];
+        let mut to_retype = Vec::new();
+        for (column, sql_type) in RETYPED {
+            if Self::column_sql_type(&self.conn, "diagram_details", column)?
+                .is_none_or(|current| current.eq_ignore_ascii_case("text"))
+            {
+                to_retype.push((column, sql_type));
+            }
+        }
+        let missing_split_columns: Vec<&str> = ["facets", "girdle_facets"]
+            .into_iter()
+            .filter_map(|column| {
+                Self::column_exists(&self.conn, "diagram_details", column)
+                    .map(|exists| (!exists).then_some(column))
+                    .transpose()
+            })
+            .collect::<Result<_>>()?;
+        if to_retype.is_empty() && missing_split_columns.is_empty() {
             debug!(
-                "Numeric column migration already applied (refractive_index is already typed); \
-                 skipping."
+                "Numeric column migration already applied (the columns are already typed and \
+                 split); skipping."
             );
             return Ok(());
         }
@@ -72,17 +96,19 @@ impl Database {
             .unchecked_transaction()
             .context("Failed to start numeric-column migration transaction")?;
 
-        retype_text_column_to_numeric(&tx, "refractive_index", "REAL")?;
-        retype_text_column_to_numeric(&tx, "lw_ratio", "REAL")?;
-        retype_text_column_to_numeric(&tx, "volume", "REAL")?;
-        retype_text_column_to_numeric(&tx, "index_gear", "INTEGER")?;
+        for (column, sql_type) in to_retype {
+            retype_text_column_to_numeric(&tx, column, sql_type)?;
+        }
 
-        tx.execute_batch(
-            "ALTER TABLE diagram_details ADD COLUMN facets INTEGER;
-             ALTER TABLE diagram_details ADD COLUMN girdle_facets INTEGER;",
-        )
-        .context("Failed to add facets/girdle_facets columns")?;
-        split_facets_count_column(&tx)?;
+        for column in &missing_split_columns {
+            tx.execute_batch(&format!(
+                "ALTER TABLE diagram_details ADD COLUMN {column} INTEGER;"
+            ))
+            .with_context(|| format!("Failed to add the {column} column"))?;
+        }
+        if !missing_split_columns.is_empty() {
+            split_facets_count_column(&tx)?;
+        }
 
         tx.commit()
             .context("Failed to commit numeric-column migration")?;
@@ -253,9 +279,9 @@ impl Database {
     /// [`SEARCH_INDEXES_SQL`] for which, and why.
     ///
     /// `CREATE INDEX IF NOT EXISTS` is naturally idempotent, so this always runs rather
-    /// than checking first, the same way [`Database::migrate_shape_vocabulary`] does.
-    /// Must run AFTER [`Database::migrate_tag_tables`], since `diagram_tag_links` may
-    /// not exist yet on a database old enough to predate it.
+    /// than checking first. `create_tables_if_not_exist` has already run the same text, so the
+    /// tables it names (`diagram_tag_links` among them) exist whatever the file's age; it is
+    /// kept after [`Database::migrate_tag_tables`] for the reader's sake only.
     ///
     /// # Errors
     ///
@@ -270,33 +296,60 @@ impl Database {
     /// Creates `shape_vocabulary` for a database created before it existed, and seeds
     /// (or re-seeds) it from [`DEFAULT_SHAPES`].
     ///
-    /// `CREATE TABLE IF NOT EXISTS` and `INSERT OR IGNORE` (keyed on `name`) are each
-    /// naturally idempotent, so this always runs both rather than checking first: a
-    /// second run always re-seeds harmlessly, since `OR IGNORE` never overwrites an
-    /// existing row (a hand-edit survives).
+    /// The table comes from the same SQL text as a fresh database's
+    /// ([`SHAPE_VOCABULARY_TABLE_SQL`]) and is only created when it is missing. The seed
+    /// reads the names the table holds in one `SELECT` and inserts only the missing ones, in
+    /// one transaction: a library that already holds every name is not written to, so
+    /// opening it needs no write lock (and works on a read-only medium). An existing row is
+    /// never overwritten, so a hand-edit survives.
     ///
     /// # Errors
     ///
-    /// Returns an error if creating the table or inserting any of
+    /// Returns an error if creating the table, reading it or inserting any of
     /// [`DEFAULT_SHAPES`]'s entries fails.
     pub(super) fn migrate_shape_vocabulary(&self) -> Result<()> {
-        self.conn
-            .execute_batch(
-                "CREATE TABLE IF NOT EXISTS shape_vocabulary (
-                     name TEXT PRIMARY KEY,
-                     sort_order INTEGER NOT NULL
-                 );",
-            )
-            .context("Failed to create shape_vocabulary table")?;
-
-        let mut stmt = self
-            .conn
-            .prepare("INSERT OR IGNORE INTO shape_vocabulary (name, sort_order) VALUES (?1, ?2)")
-            .context("Failed to prepare shape_vocabulary seed insert")?;
-        for (order, shape) in DEFAULT_SHAPES.iter().enumerate() {
-            stmt.execute(params![shape, i64::try_from(order).unwrap_or(i64::MAX)])
-                .with_context(|| format!("Failed to seed shape_vocabulary entry '{shape}'"))?;
+        if !Self::table_exists(&self.conn, "shape_vocabulary")? {
+            self.conn
+                .execute_batch(SHAPE_VOCABULARY_TABLE_SQL)
+                .context("Failed to create shape_vocabulary table")?;
         }
+
+        let present: HashSet<String> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT name FROM shape_vocabulary")
+                .context("Failed to prepare the shape_vocabulary read")?;
+            stmt.query_map([], |row| row.get(0))
+                .context("Failed to read shape_vocabulary")?
+                .collect::<rusqlite::Result<_>>()
+                .context("Failed to read a shape_vocabulary row")?
+        };
+        let missing: Vec<(usize, &&str)> = DEFAULT_SHAPES
+            .iter()
+            .enumerate()
+            .filter(|(_, shape)| !present.contains(**shape))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .context("Failed to start the shape_vocabulary seed transaction")?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT OR IGNORE INTO shape_vocabulary (name, sort_order) VALUES (?1, ?2)",
+                )
+                .context("Failed to prepare shape_vocabulary seed insert")?;
+            for (order, shape) in missing {
+                stmt.execute(params![shape, i64::try_from(order).unwrap_or(i64::MAX)])
+                    .with_context(|| format!("Failed to seed shape_vocabulary entry '{shape}'"))?;
+            }
+        }
+        tx.commit()
+            .context("Failed to commit the shape_vocabulary seed")?;
         Ok(())
     }
 
@@ -327,6 +380,51 @@ impl Database {
             )
             .context("Failed to add diagram_entries.ignored column")?;
         info!("ignored column migration complete.");
+        Ok(())
+    }
+
+    /// Adds `diagram_entries.hand_edits` and `diagram_entries.file_fields` (`INTEGER NOT NULL
+    /// DEFAULT 0` each), the two [`crate::model::FieldSet`] columns a re-import reads: the
+    /// fields the owner edited by hand, and the fields the file imported last supplied.
+    ///
+    /// They sit on the entry, not on `diagram_details`, because `save_diagram_detail` deletes
+    /// and re-inserts the detail row. `0` (no field) is the right backfill for every existing
+    /// design: such a row behaves as before until its next import.
+    ///
+    /// Each column is gated on its own `column_exists` and both are added in one transaction,
+    /// so running the migration twice, or after an interrupted run, changes nothing more. It
+    /// runs before [`Self::migrate_blob_columns_last`], as every column-add does.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if probing or adding a column fails; nothing is committed then.
+    pub(super) fn migrate_import_identity_columns(&self) -> Result<()> {
+        const COLUMNS: [&str; 2] = ["hand_edits", "file_fields"];
+        let mut missing = Vec::new();
+        for column in COLUMNS {
+            if !Self::column_exists(&self.conn, "diagram_entries", column)? {
+                missing.push(column);
+            }
+        }
+        if missing.is_empty() {
+            debug!("The import identity columns are already present; skipping.");
+            return Ok(());
+        }
+
+        info!("Adding the diagram_entries import identity columns...");
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .context("Failed to start the import identity column migration")?;
+        for column in missing {
+            tx.execute_batch(&format!(
+                "ALTER TABLE diagram_entries ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0;"
+            ))
+            .with_context(|| format!("Failed to add diagram_entries.{column}"))?;
+        }
+        tx.commit()
+            .context("Failed to commit the import identity column migration")?;
+        info!("Import identity column migration complete.");
         Ok(())
     }
 
@@ -377,9 +475,10 @@ impl Database {
     ///
     /// Each column is gated on its own `column_exists`, inside one transaction, so a
     /// database an interrupted build left with half of them still ends up with all
-    /// four, and an already-migrated (or fresh) database is a no-op. Must run before
-    /// [`Self::migrate_blob_columns_last`], whose rebuild names `diagram_details`'
-    /// columns explicitly and would otherwise drop the new ones.
+    /// four, and an already-migrated (or fresh) database is a no-op. Runs before
+    /// [`Self::migrate_blob_columns_last`], so that rebuild puts the new `diagram_details`
+    /// columns ahead of the image BLOB in the same pass. A column added after the rebuild
+    /// lands behind the BLOB, and the next open would rebuild the table again.
     ///
     /// # Errors
     ///

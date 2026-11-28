@@ -76,6 +76,8 @@ fn evaluate_survivors_with_no_survivors_needs_no_thread_scope_and_matches_the_ol
         guard: None,
         shape_target: None,
         preform_volume: None,
+        look_gate: None,
+        look_badges: None,
     };
     let result = candidate::evaluate_survivors(Vec::new(), &ctx, f32::MAX);
     assert_eq!(result.best, None);
@@ -108,6 +110,8 @@ fn evaluate_survivors_with_one_survivor_evaluates_it_inline() {
         guard: None,
         shape_target: None,
         preform_volume: candidate::preform_volume(&design),
+        look_gate: None,
+        look_badges: None,
     };
     let result = candidate::evaluate_survivors(survivors, &ctx, f32::MAX);
     assert_eq!(result.evaluations, 1);
@@ -139,6 +143,8 @@ fn evaluate_survivors_with_two_survivors_evaluates_both() {
         guard: None,
         shape_target: None,
         preform_volume: candidate::preform_volume(&design),
+        look_gate: None,
+        look_badges: None,
     };
     let result = candidate::evaluate_survivors(survivors, &ctx, f32::MAX);
     assert_eq!(result.evaluations, 2);
@@ -149,7 +155,7 @@ fn evaluate_survivors_with_two_survivors_evaluates_both() {
         .iter()
         .map(|(_, score)| *score)
         .min_by(f32::total_cmp);
-    assert_eq!(result.best.map(|(_, score)| score), lowest);
+    assert_eq!(result.best.map(|index| result.accepted[index].1), lowest);
 }
 
 /// The lighting preset the search is configured with must reach the objective call:

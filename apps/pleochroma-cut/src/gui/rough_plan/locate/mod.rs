@@ -51,8 +51,7 @@ pub(super) fn close_windows() {
 /// The camera rigs stored in the settings file.
 fn stored_rigs() -> Vec<RigProfile> {
     SettingsPersister::installed_for_this_thread()
-        .map(|persister| persister.snapshot().rig_profiles)
-        .unwrap_or_default()
+        .map_or_default(|persister| persister.snapshot().rig_profiles)
 }
 
 /// Changes the stored rigs through the settings persister (the only writer of the file).

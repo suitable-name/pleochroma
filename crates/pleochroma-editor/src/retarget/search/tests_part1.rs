@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     retarget::{
-        CrownShift, apply_with_anchors, build_plan,
+        CrownShift, apply_with_anchors, build_plan, build_shift_plan,
         check::best_attempt,
         validity::ValidityStatus,
         view::{FOLLOWS_LABEL, plan_row_view},
@@ -354,7 +354,10 @@ fn the_owners_sapphire_case_gives_valid_options_no_worse_than_the_start() {
         "{:?}",
         report.shift_validity.reasons
     );
+    // A change this small keeps the design's look too, so the search has no reason to leave the
+    // Shift result for a part of it.
     assert_eq!(report.start, StartPoint::Shift);
+    assert!(!report.look_start);
     assert!(
         report.free_tiers > 0,
         "every pinned facet must be searchable"
@@ -377,11 +380,8 @@ fn the_owners_sapphire_case_gives_valid_options_no_worse_than_the_start() {
     let best = report.best().expect("a best option");
     assert!(best.numbers.score <= report.start_numbers.score + 1e-3);
     assert!(
-        report
-            .candidates
-            .windows(2)
-            .all(|pair| pair[0].numbers.score <= pair[1].numbers.score),
-        "best first"
+        listed_in_order(&report),
+        "the options that keep the look first, each group best first"
     );
 }
 
@@ -430,7 +430,13 @@ fn the_owners_emerald_shift_with_the_girdle_allowance_never_loses_its_corners_si
     let report = run(&design, &plan, &settings).expect("the search runs");
     let figures = report.shift_validity.figures;
     if report.shift_validity.status == ValidityStatus::Valid {
-        assert_eq!(report.start, StartPoint::Shift);
+        // The start, unless the Shift result changes the look and the search left it for a
+        // part that keeps it.
+        assert!(
+            report.start == StartPoint::Shift || report.look_start,
+            "{:?}",
+            report.start
+        );
         // `None` means valid at rung 0: the outline hinge kept the corners, nothing thickened.
         if let Some(percent) = figures.girdle_thickened_percent {
             assert!(
@@ -521,7 +527,13 @@ fn the_owners_emerald_shift_keeps_its_corners_and_the_search_starts_from_it_when
         report.shift_validity.reasons
     );
     if report.shift_validity.status == ValidityStatus::Valid {
-        assert_eq!(report.start, StartPoint::Shift);
+        // With "Keep the design's look" a valid Shift result that changes the look is left for
+        // the largest part of the Shift change that keeps it.
+        assert!(
+            report.start == StartPoint::Shift || report.look_start,
+            "{:?}",
+            report.start
+        );
     } else {
         assert_ne!(report.start, StartPoint::Shift);
         assert!(

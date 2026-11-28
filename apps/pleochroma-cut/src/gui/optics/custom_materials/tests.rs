@@ -29,6 +29,11 @@ fn ruby_mode() -> ColorMode {
     ColorMode::physics(recipe, [0.1, 0.2, 0.3])
 }
 
+/// `mode` as the JSON the vault row keeps.
+fn json_of(mode: &ColorMode) -> String {
+    mode.try_to_json().expect("the mode serialises")
+}
+
 fn form(name: &str, color_idx: i32, json: &str) -> CustomMaterialForm {
     CustomMaterialForm {
         name: SharedString::from(name),
@@ -172,7 +177,7 @@ fn a_physics_save_stores_both_payloads_and_flags_the_material() {
     apply_custom_material_save(
         &db,
         &ctx,
-        form("Physics Ruby", CUSTOM_KEEP_COLOR_INDEX, &mode.to_json()),
+        form("Physics Ruby", CUSTOM_KEEP_COLOR_INDEX, &json_of(&mode)),
     )
     .expect("saves");
     let row = stored(&db, "Physics Ruby");
@@ -212,12 +217,12 @@ fn saving_in_fantasy_mode_keeps_the_recipe_and_unflags_the_material() {
     apply_custom_material_save(
         &db,
         &ctx,
-        form("Parked", CUSTOM_KEEP_COLOR_INDEX, &mode.to_json()),
+        form("Parked", CUSTOM_KEEP_COLOR_INDEX, &json_of(&mode)),
     )
     .expect("saves");
     // Physics -> fantasy -> save: the preset (2 = Red) is the fantasy payload now.
     mode.switch_to_fantasy();
-    apply_custom_material_save(&db, &ctx, form("Parked", 2, &mode.to_json())).expect("saves");
+    apply_custom_material_save(&db, &ctx, form("Parked", 2, &json_of(&mode))).expect("saves");
     let row = stored(&db, "Parked");
     let back = ColorMode::from_json(row.color_recipe_json.as_deref().unwrap()).unwrap();
     assert_eq!(back.active, ActiveColor::Fantasy);
@@ -238,7 +243,7 @@ fn custom_keep_uses_the_stored_fantasy_payload_not_the_old_row() {
     apply_custom_material_save(
         &db,
         &ctx,
-        form("Keep", CUSTOM_KEEP_COLOR_INDEX, &mode.to_json()),
+        form("Keep", CUSTOM_KEEP_COLOR_INDEX, &json_of(&mode)),
     )
     .expect("saves");
     assert_eq!(stored(&db, "Keep").absorption_rgb, [0.4, 0.5, 0.6]);
@@ -274,7 +279,7 @@ fn opening_and_saving_a_physics_material_untouched_keeps_it_byte_identical() {
         apply_custom_material_save(
             &db,
             &ctx,
-            form("Hidden Editor", CUSTOM_KEEP_COLOR_INDEX, &mode.to_json()),
+            form("Hidden Editor", CUSTOM_KEEP_COLOR_INDEX, &json_of(&mode)),
         )
         .expect("saves");
         let before = stored(&db, "Hidden Editor");
@@ -320,7 +325,7 @@ fn a_color_text_nobody_changed_is_written_back_verbatim() {
     let pretty = serde_json::to_string_pretty(&mode).expect("serialises");
     assert_ne!(
         pretty,
-        mode.to_json(),
+        json_of(&mode),
         "the test needs a non-canonical text"
     );
     apply_custom_material_save(
@@ -339,7 +344,7 @@ fn a_color_text_nobody_changed_is_written_back_verbatim() {
     let row = stored(&db, "Verbatim");
     let back = ColorMode::from_json(row.color_recipe_json.as_deref().unwrap()).unwrap();
     assert_eq!(back.fantasy_rgb, super::absorption_rgb_for_color_index(2));
-    assert_eq!(row.color_recipe_json, Some(back.to_json()));
+    assert_eq!(row.color_recipe_json, Some(json_of(&back)));
 }
 
 /// Picking a color over a stored recipe (editor hidden) saves a fixed color, keeps the recipe in
@@ -352,7 +357,7 @@ fn picking_a_color_over_a_stored_recipe_saves_a_fixed_color_and_keeps_the_recipe
     apply_custom_material_save(
         &db,
         &ctx,
-        form("Picked Over", CUSTOM_KEEP_COLOR_INDEX, &mode.to_json()),
+        form("Picked Over", CUSTOM_KEEP_COLOR_INDEX, &json_of(&mode)),
     )
     .expect("saves");
     let stored_json = stored(&db, "Picked Over")
@@ -470,7 +475,7 @@ fn deleting_a_material_clears_its_physics_flag() {
     apply_custom_material_save(
         &db,
         &ctx,
-        form("Gone", CUSTOM_KEEP_COLOR_INDEX, &ruby_mode().to_json()),
+        form("Gone", CUSTOM_KEEP_COLOR_INDEX, &json_of(&ruby_mode())),
     )
     .expect("saves");
     super::apply_custom_material_delete(&db, &ctx, "Gone").expect("deletes");
@@ -522,7 +527,7 @@ fn a_physics_recipe_wins_over_bands() {
         ..form(
             "Physics Banded",
             CUSTOM_KEEP_COLOR_INDEX,
-            &ruby_mode().to_json(),
+            &json_of(&ruby_mode()),
         )
     };
     apply_custom_material_save(&db, &ctx, form).expect("saves");
@@ -588,7 +593,7 @@ fn per_direction_rows_that_do_not_fit_are_not_stored() {
         ..form(
             "Physics Rays",
             CUSTOM_KEEP_COLOR_INDEX,
-            &ruby_mode().to_json(),
+            &json_of(&ruby_mode()),
         )
     };
     apply_custom_material_save(&db, &ctx, physics).expect("saves");
@@ -652,6 +657,7 @@ fn entered_gem_data() -> GemDataForm {
         fracture: "Conchoidal".into(),
         care: "Avoid sudden temperature changes while dopping.".into(),
         source: "My notes, 2026".into(),
+        origin: String::new(),
     }
 }
 
@@ -764,6 +770,65 @@ fn blank_gem_data_fields_clear_what_was_stored() {
     );
 }
 
+/// Stores `name` with the gem data text `gem_data` as a newer build would have written it.
+fn store_with_gem_data(db: &Arc<Mutex<Database>>, name: &str, gem_data: &str) {
+    db.lock()
+        .unwrap()
+        .save_custom_material(&pleochroma_vault::db::sqlite::CustomMaterialParams {
+            name,
+            refractive_index: 1.5,
+            dispersion: 0.01,
+            birefringence: 0.0,
+            absorption_rgb: [0.0, 0.0, 0.0],
+            crystal_system: None,
+            optical_character: None,
+            biaxial_delta_beta_alpha: None,
+            per_axis_dispersion_json: None,
+            specific_gravity: None,
+            color_recipe_json: None,
+            dispersion_model_json: None,
+            absorption_bands_json: None,
+            c_axis_tilt_deg: None,
+            c_axis_azimuth_deg: None,
+            c_axis_second_azimuth_deg: None,
+            inclusion_families_json: None,
+            structure_json: None,
+            gem_data_json: Some(gem_data),
+        })
+        .expect("the row is stored");
+}
+
+#[test]
+fn a_save_under_a_new_name_carries_the_keys_of_the_material_the_dialog_was_filled_from() {
+    let (db, ctx) = setup();
+    store_with_gem_data(
+        &db,
+        "Origin Probe",
+        r#"{"mohs":[7.0,8.0],"future_key":"kept"}"#,
+    );
+    let copy = |name: &str, origin: &str| CustomMaterialForm {
+        gem_data: Some(GemDataForm {
+            care: "Dry with a cloth".into(),
+            origin: origin.into(),
+            ..GemDataForm::default()
+        }),
+        ..form(name, 3, "")
+    };
+
+    apply_custom_material_save(&db, &ctx, copy("Origin Copy", "origin probe")).expect("saves");
+    let json = stored_gem_json(&db, "Origin Copy").expect("gem data stored");
+    assert!(json.contains("future_key"), "{json}");
+    let table: pleochroma_formats::native::CustomGemDataTable =
+        serde_json::from_str(&json).expect("the stored text is a gem data table");
+    assert_eq!(table.care.as_deref(), Some("Dry with a cloth"));
+    assert_eq!(table.mohs, None, "only the unread keys come over");
+
+    // A dialog filled empty has no source and keeps nothing.
+    apply_custom_material_save(&db, &ctx, copy("Empty Copy", "")).expect("saves");
+    let json = stored_gem_json(&db, "Empty Copy").expect("gem data stored");
+    assert!(!json.contains("future_key"), "{json}");
+}
+
 #[test]
 fn a_mohs_figure_off_the_scale_refuses_the_save_and_writes_nothing() {
     let (db, ctx) = setup();
@@ -778,12 +843,9 @@ fn a_mohs_figure_off_the_scale_refuses_the_save_and_writes_nothing() {
         .err()
         .expect("refused");
     assert!(error.contains("Mohs"), "{error}");
-    assert!(
-        db.lock()
-            .unwrap()
-            .get_custom_materials()
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        db.lock().unwrap().get_custom_materials().unwrap(),
+        [] as [pleochroma_vault::model::material::CustomMaterialRow; 0]
     );
 }
 

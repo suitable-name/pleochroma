@@ -18,7 +18,7 @@ use pleochroma::geometry::{
     plane::tier_is_crown_side,
 };
 
-use super::{ConstraintTier, Design, TierRef};
+use super::{ConstraintTier, Design, TierRef, is_girdle_angle, is_horizontal_angle};
 
 /// The section of the flat pavilion tiers and the girdle tiers.
 const PAVILION_SECTION: usize = 0;
@@ -31,11 +31,11 @@ const SECTION_COUNT: usize = 3;
 
 /// Where a flat tier is cut.
 const fn section_of(tier: &ConstraintTier) -> usize {
-    if tier.is_table() {
+    if is_horizontal_angle(tier.angle_deg) && tier_is_crown_side(tier.angle_deg) {
         TABLE_SECTION
-    } else if !tier_is_crown_side(tier.angle_deg) || tier.is_girdle() {
-        // A flat tier with `|angle| == 90` is a girdle and is cut with the pavilion
-        // even though `+90` reads as crown-side.
+    } else if !tier_is_crown_side(tier.angle_deg) || is_girdle_angle(tier.angle_deg) {
+        // A flat tier at `+-90` degrees ([`is_girdle_angle`]) is a girdle and is cut with the
+        // pavilion even though `+90` reads as crown-side.
         PAVILION_SECTION
     } else {
         CROWN_SECTION
@@ -223,7 +223,7 @@ impl Design {
     /// and the one `.asc` line, that says "Set stone size.".
     ///
     /// The fantasy-cut template's convention: the first girdle tier
-    /// ([`ConstraintTier::is_girdle`]) in cutting order that is pinned to an explicit depth
+    /// ([`is_girdle_angle`]) in cutting order that is pinned to an explicit depth
     /// ([`MeetConstraint::ScaleReference`]). A pavilion cut before it to the centerpoint only
     /// fixes the angles, so the girdle is where the size is set (`P1 Cut to centerpoint.`,
     /// `G1 Set stone size.`). A design with no such girdle tier falls back to the first
@@ -239,7 +239,7 @@ impl Design {
             |tier: &ConstraintTier| matches!(tier.constraint, MeetConstraint::ScaleReference(_));
         self.tiers
             .iter()
-            .position(|tier| pinned(tier) && tier.is_girdle())
+            .position(|tier| pinned(tier) && is_girdle_angle(tier.angle_deg))
             .or_else(|| {
                 (0..SECTION_COUNT).find_map(|section| {
                     self.tiers

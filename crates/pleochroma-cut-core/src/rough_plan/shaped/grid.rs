@@ -6,11 +6,10 @@
 //! For example, a 20 mm cube yields a resolution of 16 x 16 x 16 cells, fitting within the
 //! 2,600,000 piece table entry cap.
 
-use super::parallel::{even_chunks, run_lanes};
 use crate::rough_plan::{
     CandidateDesign, CutOrder, Grid, OP_CAP, PieceTable, PlanProgress, PlanSettings, RoughBlock,
     build_piece_table, choose_grid,
-    piece::{Norm, best_pick, usable_rough},
+    piece::{build_piece_table_lanes, usable_rough},
 };
 
 /// Maximum grid cells along any single axis in shaped rough planning.
@@ -45,12 +44,13 @@ pub struct ShapedGrid {
     pub usable_mm: [f64; 3],
     /// Extents of the solid's bounding box in mm, before the skin.
     pub extents_mm: [f64; 3],
-    /// Rough skin trimmed off every outer face, in mm.
-    pub skin_mm: f64,
     /// Saw kerf in mm.
     pub kerf_mm: f64,
-    /// Preforming and polishing allowance per side in mm.
-    pub allowance_mm: f64,
+    /// `true` when the cell counts are below what the rough's size asks for, because of
+    /// [`SHAPED_MAX_CELLS`] or a cap on the table or the DP. Cut positions of the DP are then
+    /// multiples of the unit, coarser than the plain planner's; only the refinement moves a
+    /// cut off the grid.
+    pub resolution_capped: bool,
 }
 
 impl ShapedGrid {
@@ -88,10 +88,6 @@ impl ShapedGrid {
     /// lane count. Reports [`PlanProgress::Grid`] once per x-plane (`done` is the plane,
     /// 1-based; the events of different lanes interleave) on the calling thread; `None`
     /// when cancelled. With one lane nothing is spawned.
-    ///
-    /// # Panics
-    /// Panics if a design index exceeds `u32::MAX` or an orientation index exceeds
-    /// `u8::MAX`, which the bounded design pool and the six orientations never produce.
     pub fn size_table_lanes(
         &self,
         settings: &PlanSettings,
@@ -100,55 +96,7 @@ impl ShapedGrid {
         on_progress: &mut dyn FnMut(PlanProgress) -> bool,
     ) -> Option<PieceTable> {
         let grid = Grid::with_cells(&self.block(), settings, self.cells);
-        let norms: Vec<Norm> = front.iter().map(Norm::of).collect();
-        let [nx, ny, nz] = self.cells;
-        let parts = run_lanes(
-            even_chunks(nx, lanes),
-            |planes, report| {
-                let cells = planes.len() * ny * nz;
-                let mut part = PieceTable {
-                    cells: self.cells,
-                    values: Vec::with_capacity(cells),
-                    design: Vec::with_capacity(cells),
-                    orient: Vec::with_capacity(cells),
-                };
-                for plane in planes {
-                    let gx = plane + 1;
-                    for gy in 1..=ny {
-                        for gz in 1..=nz {
-                            let p = grid.stone_box([gx, gy, gz]);
-                            let (d, o, v) = best_pick(&norms, p, settings.min_width_mm)
-                                .unwrap_or((0, 0, f64::NEG_INFINITY));
-                            part.values.push(v);
-                            part.design
-                                .push(u32::try_from(d).expect("a design index fits u32"));
-                            part.orient
-                                .push(u8::try_from(o).expect("an orientation index is below 6"));
-                        }
-                    }
-                    if !report(PlanProgress::Grid {
-                        done: gx,
-                        total: nx,
-                    }) {
-                        return None;
-                    }
-                }
-                Some(part)
-            },
-            on_progress,
-        )?;
-        let mut table = PieceTable {
-            cells: self.cells,
-            values: Vec::with_capacity(nx * ny * nz),
-            design: Vec::with_capacity(nx * ny * nz),
-            orient: Vec::with_capacity(nx * ny * nz),
-        };
-        for part in parts {
-            table.values.extend(part.values);
-            table.design.extend(part.design);
-            table.orient.extend(part.orient);
-        }
-        Some(table)
+        build_piece_table_lanes(&grid, front, lanes, on_progress)
     }
 
     /// Number of cell ranges `0 <= start < end <= G` along `axis`.
@@ -226,18 +174,14 @@ pub fn shaped_op_estimate(cells: [usize; 3]) -> f64 {
     total
 }
 
-/// Chooses the unit grid for a rough whose bounding box starts at the origin
-/// and has `extents`; see [`choose_shaped_grid_at`].
-#[must_use]
-pub fn choose_shaped_grid(extents: [f64; 3], settings: &PlanSettings) -> ShapedGrid {
-    choose_shaped_grid_at([0.0; 3], extents, settings)
-}
-
 /// Chooses the unit grid over the bounding box `[min_corner, min_corner + extents]`
 /// of the solid rough (the box of the cut solid, not of the uncut base).
 ///
-/// Starts from the cells computed by [`choose_grid`] clamped to [`SHAPED_MAX_CELLS`],
-/// then shrinks each axis by 5% until both [`SHAPED_PIECE_CAP`] and [`SHAPED_OP_CAP`] hold.
+/// Starts from the cells computed by [`choose_grid`] clamped to [`SHAPED_MAX_CELLS`], then
+/// removes one cell at a time from the axis whose cells are finest (smallest unit) until both
+/// [`SHAPED_PIECE_CAP`] and [`SHAPED_OP_CAP`] hold. With at most [`SHAPED_MAX_CELLS`] cells
+/// an axis the op cap holds with room to spare, so the piece cap is the one that binds.
+/// [`ShapedGrid::resolution_capped`] tells whether the grid ended below the asked-for cells.
 #[must_use]
 pub fn choose_shaped_grid_at(
     min_corner: [f64; 3],
@@ -264,23 +208,25 @@ pub fn choose_shaped_grid_capped(
         z_mm: extents[2],
     };
     let base_grid = choose_grid(&block, settings);
+    let usable = usable_rough(&block, settings.skin_mm);
+    let unit_of =
+        |cells: [usize; 3], axis: usize| (usable[axis] + settings.kerf_mm) / cells[axis] as f64;
     let mut cells = base_grid.cells().map(|g| g.min(SHAPED_MAX_CELLS));
 
-    loop {
-        let pieces = piece_count(cells);
-        let ops = shaped_op_estimate(cells);
-        if pieces <= piece_cap && ops <= SHAPED_OP_CAP {
+    // While a cap is exceeded, the axis with the finest cells (the smallest unit; the lowest
+    // axis on a tie) loses one cell, so the cap is spent on the axes that need it least.
+    // An axis keeps at least two cells.
+    while piece_count(cells) > piece_cap || shaped_op_estimate(cells) > SHAPED_OP_CAP {
+        let finest = (0..3)
+            .filter(|&axis| cells[axis] > 2)
+            .min_by(|&a, &b| unit_of(cells, a).total_cmp(&unit_of(cells, b)));
+        let Some(axis) = finest else {
             break;
-        }
-        let next = cells.map(|g| (g * 19 / 20).max(2));
-        if next == cells {
-            break;
-        }
-        cells = next;
+        };
+        cells[axis] -= 1;
     }
 
-    let usable = usable_rough(&block, settings.skin_mm);
-    let unit = [0, 1, 2].map(|i| (usable[i] + settings.kerf_mm) / cells[i] as f64);
+    let unit = [0, 1, 2].map(|axis| unit_of(cells, axis));
     let origin_mm = min_corner.map(|c| c + settings.skin_mm);
 
     ShapedGrid {
@@ -289,8 +235,7 @@ pub fn choose_shaped_grid_capped(
         origin_mm,
         usable_mm: usable,
         extents_mm: extents,
-        skin_mm: settings.skin_mm,
         kerf_mm: settings.kerf_mm,
-        allowance_mm: settings.allowance_mm,
+        resolution_capped: cells != base_grid.cells(),
     }
 }

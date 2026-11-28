@@ -10,8 +10,8 @@
 //! List Menu". Each menu is a popup window, whose items report their place inside the popup, so
 //! every item is looked up through `PopupGeometry`, which maps it to the main window.
 //!
-//! A row fits the dock's width, so the table does not scroll sideways. `Film::reveal_table_button`
-//! keeps its sideways wheel turns as a fallback for a control that is not on view.
+//! A row fits the dock's width, so the table does not scroll sideways. `Film::unturn_table` turns
+//! a table back that a route has moved sideways.
 
 use crate::{
     debug_log,
@@ -51,14 +51,6 @@ const NUDGE_HOLD: Duration = Duration::from_millis(350);
 
 /// How far one sideways wheel turn moves the tier table, in logical pixels.
 const SIDEWAYS_TURN: f32 = 120.0;
-
-/// How many sideways turns are made before a button is given up on. The row buttons are pinned in
-/// the ACTIONS group and need none; the turns are a fallback for a button that is not on view.
-const SIDEWAYS_TURNS: usize = 8;
-
-/// How many vertical turns are made to bring a row that is cut off at the top or bottom of the
-/// table's scrolling area whole into it, before the sideways turns.
-const VERTICAL_TURNS: usize = 6;
 
 impl Film<'_> {
     /// Safe click and wheel area of the tier table: its scroll view clipped to the editor dock and
@@ -303,60 +295,8 @@ impl Film<'_> {
         })
     }
 
-    /// Turns the wheel over the tier table until `find` names a button that is on view, and
-    /// returns that button with the number of turns it took. `find` gets the table's safe area
-    /// and usually calls [`Self::tier_row_control`], which checks the button is on view. The
-    /// table is looked at before the first turn, so a visible button costs no scrolling; the
-    /// pinned ACTIONS buttons normally need none.
-    ///
-    /// `row` is the tier row the button belongs to. The pinned buttons never scroll sideways, so
-    /// a button that is not on view may belong to a row cut off at the top or bottom of the
-    /// table (under the sideways bar, say): the wheel is then turned vertically, by about the
-    /// cut-off distance, until the row is whole, before any sideways turn.
-    pub(crate) fn reveal_table_button(
-        &mut self,
-        row: i32,
-        find: impl Fn(&Self, &Spot) -> Option<Spot>,
-    ) -> Result<(Spot, usize), String> {
-        let mut turns = 0;
-        let mut vertical_turns = 0;
-        loop {
-            let viewport = self.safe_tier_table_viewport()?;
-            if let Some(button) = find(self, &viewport) {
-                return Ok((button, turns));
-            }
-            if vertical_turns < VERTICAL_TURNS
-                && let Ok(spot) = self.tier_row_spot(row)
-            {
-                let above = viewport.y - spot.y;
-                let below = (spot.y + spot.h) - (viewport.y + viewport.h);
-                if above > 0.5 || below > 0.5 {
-                    // Positive turns the content down (a row cut off above comes in), negative up.
-                    let delta = if above > 0.5 {
-                        (above + 4.0).clamp(8.0, 80.0)
-                    } else {
-                        -(below + 4.0).clamp(8.0, 80.0)
-                    };
-                    self.wheel_over(&viewport, delta)?;
-                    pump(40);
-                    vertical_turns += 1;
-                    continue;
-                }
-            }
-            if turns == SIDEWAYS_TURNS {
-                return Err(format!(
-                    "the button is not on view in the tier table after {SIDEWAYS_TURNS} \
-                     sideways turns of the wheel"
-                ));
-            }
-            self.wheel_across(&viewport, -SIDEWAYS_TURN)?;
-            pump(40);
-            turns += 1;
-        }
-    }
-
-    /// Turns the tier table back by `turns` sideways turns ([`Self::reveal_table_button`] reports
-    /// them), so that a later route finds its first columns where it left them.
+    /// Turns the tier table back by `turns` sideways turns, so that a later route finds its first
+    /// columns where it left them.
     pub(crate) fn unturn_table(&mut self, turns: usize) -> Result<(), String> {
         if turns == 0 {
             return Ok(());

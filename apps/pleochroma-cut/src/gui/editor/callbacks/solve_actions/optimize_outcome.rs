@@ -41,25 +41,25 @@ const OPTIMIZE_TAB: i32 = 2;
 /// Where the cutter is when an Optimize run lands, for [`landing_shows_optimize_tab`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LandingPlace {
-    /// The 3D tab's Edit view is the page on screen.
+    /// The Design place is the page on screen.
     edit_view_showing: bool,
     /// The inspector is folded to its header.
     inspector_collapsed: bool,
     /// The inspector's tab (`EditorModel.inspector_tab`).
     inspector_tab: i32,
-    /// A text field of the Edit view has the keyboard focus.
+    /// A text field of the Design place has the keyboard focus.
     text_focus: bool,
 }
 
 /// Whether a run that landed with something to apply puts the inspector on the Optimize tab.
 ///
 /// A run takes a while, and the cutter may have gone on to other work. The tab is switched
-/// only where that replaces nothing in use: the Edit view is not on screen (the tab is ready
+/// only where that replaces nothing in use: the Design place is not on screen (the tab is ready
 /// on return), the inspector is folded, or the Optimize tab is the open one already. It is
 /// never switched while a text field has the focus: a value is being typed. The toast reports
 /// the result in every case.
 #[must_use]
-const fn landing_shows_optimize_tab(place: &LandingPlace) -> bool {
+const fn landing_shows_optimize_tab(place: LandingPlace) -> bool {
     !place.text_focus
         && (!place.edit_view_showing
             || place.inspector_collapsed
@@ -77,7 +77,7 @@ fn show_landed_result(ui: &MainWindow) {
         inspector_tab: editor.get_inspector_tab(),
         text_focus: editor.get_text_focus(),
     };
-    if landing_shows_optimize_tab(&place) {
+    if landing_shows_optimize_tab(place) {
         editor.set_inspector_tab(OPTIMIZE_TAB);
         editor.set_inspector_collapsed(false);
         crate::gui::commands::show_optimize_search_view(ui);
@@ -497,7 +497,7 @@ fn run_optimize_preview(preview: &Rc<OptimizePreview>, retries_left: u8) {
 mod tests {
     use super::*;
 
-    /// The cutter on the Edit view, the inspector open on the Tier tab, no field in use.
+    /// The cutter in the Design place, the inspector open on the Tier tab, no field in use.
     const WORKING_ON_TIERS: LandingPlace = LandingPlace {
         edit_view_showing: true,
         inspector_collapsed: false,
@@ -507,8 +507,8 @@ mod tests {
 
     #[test]
     fn a_landed_run_does_not_replace_the_tab_the_cutter_is_using() {
-        assert!(!landing_shows_optimize_tab(&WORKING_ON_TIERS));
-        assert!(!landing_shows_optimize_tab(&LandingPlace {
+        assert!(!landing_shows_optimize_tab(WORKING_ON_TIERS));
+        assert!(!landing_shows_optimize_tab(LandingPlace {
             inspector_tab: 4,
             ..WORKING_ON_TIERS
         }));
@@ -517,18 +517,18 @@ mod tests {
     #[test]
     fn a_landed_run_shows_the_optimize_tab_where_nothing_is_replaced() {
         // The Optimize tab is the open one already.
-        assert!(landing_shows_optimize_tab(&LandingPlace {
+        assert!(landing_shows_optimize_tab(LandingPlace {
             inspector_tab: OPTIMIZE_TAB,
             ..WORKING_ON_TIERS
         }));
         // The inspector is folded: unfolding it on the result hides nothing.
-        assert!(landing_shows_optimize_tab(&LandingPlace {
+        assert!(landing_shows_optimize_tab(LandingPlace {
             inspector_collapsed: true,
             ..WORKING_ON_TIERS
         }));
-        // The Edit view is off screen (Live Render, Cutting Instructions, Files): the tab is
+        // The Design place is off screen (Cutting Instructions, Files): the tab is
         // ready when the cutter comes back.
-        assert!(landing_shows_optimize_tab(&LandingPlace {
+        assert!(landing_shows_optimize_tab(LandingPlace {
             edit_view_showing: false,
             ..WORKING_ON_TIERS
         }));
@@ -550,7 +550,7 @@ mod tests {
                 ..WORKING_ON_TIERS
             },
         ] {
-            assert!(!landing_shows_optimize_tab(&LandingPlace {
+            assert!(!landing_shows_optimize_tab(LandingPlace {
                 text_focus: true,
                 ..place
             }));

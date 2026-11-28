@@ -12,6 +12,7 @@ use super::{
     interact::{
         InteractKit, IntervalHeroes, internal_hit, mirror_apex, model_circle, split_tir, tir_flags,
     },
+    leaf::GROUP_HERO,
     primary::{TileRect, image_polygon, primary_beams},
     propagate::{partition, project_to},
     retrace::{RetraceKit, exact_ray, exact_ray_at, is_total_reflection},
@@ -86,7 +87,7 @@ fn with_kit<R>(
     let full = SpectralInterval::all(N_LAMBDA);
     let heroes: Vec<HeroContext<'_>> = (0..full.groups())
         .map(|g| {
-            let (ctx, cache) = prepared.ray_context(full.group_lambdas(g, N_LAMBDA), 3);
+            let (ctx, cache) = prepared.ray_context(full.group_lambdas(g, N_LAMBDA), GROUP_HERO);
             HeroContext { ctx, cache }
         })
         .collect();
@@ -513,7 +514,7 @@ fn expansion_at(kit: &InteractKit<'_, '_>, beam: &Beam, state: &SampleState) -> 
 }
 
 #[test]
-fn the_children_of_every_sample_point_conserve_the_incoming_energy() {
+fn the_expansion_at_every_sample_point_conserves_the_incoming_energy() {
     let found = found();
     require_straddling(found);
     with_kit(BeamRig::brilliant, glass(), MAX_BOUNCES, |kit, _| {
@@ -621,8 +622,27 @@ fn reflected_children_carry_the_mirror_apex_and_the_exact_reflection() {
                     );
                 }
             }
-            // The two modes of a uniaxial stone would each cover the beam; glass has one.
-            assert!(area <= beam.polygon.area() * (1.0 + 1e-9), "{area}");
+            // Glass has one mode, so the reflected children (partial and total) cover the beam
+            // once, less the pieces `internal_hit` drops on purpose: slivers of the critical-curve
+            // cut (`build_pieces`) and pieces that stay below the interpolation check or the split
+            // floor next to the curve (`Run::subdivide`). A drop records its energy in `stats`,
+            // not its area, so the balance is one-sided: never more than the beam, at least 90
+            // percent of it, and a shortfall comes with a counted drop.
+            let whole = beam.polygon.area();
+            assert!(
+                area <= whole * (1.0 + 1e-9),
+                "reflected area {area} exceeds beam {whole}"
+            );
+            assert!(
+                area >= 0.9 * whole,
+                "reflected area {area} against beam {whole}"
+            );
+            if area < whole * (1.0 - 1e-9) {
+                assert!(
+                    stats.drops.iter().sum::<u64>() > 0,
+                    "reflected area {area} of beam {whole} with no counted drop"
+                );
+            }
         }
     });
 }

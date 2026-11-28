@@ -29,6 +29,8 @@ mod tests;
 #[cfg(test)]
 mod tests_brute;
 #[cfg(test)]
+mod tests_common;
+#[cfg(test)]
 mod tests_dp;
 #[cfg(test)]
 mod tests_grid_cap;
@@ -43,25 +45,29 @@ mod tests_min_width;
 #[cfg(test)]
 mod tests_plan;
 #[cfg(test)]
+mod tests_rules;
+#[cfg(test)]
+mod tests_solver_perf;
+#[cfg(test)]
 mod tests_stone_cap;
+#[cfg(test)]
+mod tests_timing_uniform;
 
 pub use clip::{
     BuildClipParams, CLASS_EXTERIOR, CLASS_INTERIOR, CLASS_PARTIAL, CLIP_SHORTLIST,
     CLIP_SHORTLIST_MAX, ClippedTable, GRID_POLL_PIECES, PLANE_EPS_MM, a_range_entry_range,
     a_range_jobs, build_clipped_a_range, build_clipped_table, build_clipped_table_jobs,
-    build_clipped_table_lanes, classify_box, classify_box_in, classify_box_into, grid_poll_events,
-    slice_entry_range,
+    classify_box_in, classify_box_into, grid_poll_events, slice_entry_range,
 };
 pub use ctx::ShapedCtx;
 pub use dp::{
     ShapedAltParams, ShapedOrderDp, plan_shaped_alternatives, plan_shaped_design_cap,
-    plan_shaped_for_order,
+    plan_shaped_design_cap_branch, plan_shaped_for_order, plan_shaped_single_designs,
 };
 pub use grid::{
     SHAPED_MAX_CELLS, SHAPED_MESH_PIECE_CAP, SHAPED_OP_CAP, SHAPED_PIECE_CAP, ShapedGrid,
-    choose_shaped_grid, choose_shaped_grid_at, choose_shaped_grid_capped, piece_count,
-    shaped_op_estimate,
+    choose_shaped_grid_at, choose_shaped_grid_capped, piece_count, shaped_op_estimate,
 };
-pub use refine::{refine_shaped, refine_shaped_capped};
+pub use refine::{refine_shaped_cancellable, refine_shaped_capped_cancellable};
 pub use tree::layout_from_tree_shaped;
 pub use uniform::shaped_uniform_layouts;

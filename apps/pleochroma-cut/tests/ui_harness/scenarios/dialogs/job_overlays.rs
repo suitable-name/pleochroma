@@ -210,14 +210,12 @@ fn jobs_window_states(ctx: &mut Ctx<'_>) {
     ctx.check_health("Render Jobs window states");
 }
 
-/// The Load Job View banner on the live view: a title, a subtitle, a note and Update switched
+/// The Load Job View banner on the Design place: a title, a subtitle, a note and Update switched
 /// off with its reason. Only the model is filled; no job view is loaded and nothing is pressed.
 fn job_view_banner(ctx: &mut Ctx<'_>) {
     let ui = ctx.app.ui().clone_strong();
     ui.set_active_tab(0);
     ui.invoke_active_tab_changed(0);
-    ui.set_render_view_tab(0);
-    ui.invoke_render_view_tab_changed(0);
     pump(500);
     let jobs = ui.global::<RenderJobsModel>();
     jobs.set_job_view_title("Showing the view of job 1".into());

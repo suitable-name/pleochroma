@@ -22,6 +22,20 @@ const ZONE_TWO_PI: f32 = 6.2831855;
 const ZONE_F32_MAX: f32 = 3.4028234e38;
 // Breakpoint capacity: BP_SOFT = 2 + MAX_ZONES * (2 * SPAN_CAP * 2 + 1) = 38 (>= BP_SHARP = 18).
 const ZONE_BP_CAP: u32 = 38u;
+// Most sides of a prism zone (`optics::zoning::MAX_PRISM_SIDES`) and the most Gauss-Legendre
+// pieces of one soft band; a corrupt table value cannot make a loop longer than these.
+const ZONE_MAX_SIDES: u32 = 12u;
+const ZONE_MAX_SUBDIV: u32 = 64u;
+// The softness range `validate` accepts (`optics::zoning::MIN_SOFTNESS_MM`, `MAX_SOFTNESS_MM`).
+const ZONE_MIN_SOFTNESS: f32 = 1.0e-6;
+const ZONE_MAX_SOFTNESS: f32 = 1.0e3;
+
+// Per-segment tables, filled once by `zone_lengths_local` before any kernel function reads them.
+// `ZONE_SIDES[j * ZONE_MAX_SIDES + k]` is the `(cos, sin)` of side `k` of prism zone `j`;
+// `ZONE_Q[j]` is `(q0.x, q0.y, qd.x, qd.y)` of the segment about the axis of zone `j` (soft
+// kernel only). Private, so no function-scope array is passed around.
+var<private> ZONE_SIDES: array<vec2<f32>, 48> = array<vec2<f32>, 48>();
+var<private> ZONE_Q: array<vec4<f32>, 4> = array<vec4<f32>, 4>();
 
 // 8-point Gauss-Legendre nodes on [-1, 1] (ascending) and weights (sum 2), as in `k32`.
 var<private> ZONE_GL_X: array<f32, 8> = array<f32, 8>(
@@ -186,16 +200,44 @@ fn zone_disc(q0: vec2<f32>, qd: vec2<f32>, r: f32) -> ZSpans {
     return zs_one(tc - half_len, tc + half_len);
 }
 
-// { t : gauge(q0 + t qd) <= r } for the regular polygon of apothem r.
-fn zone_polygon(q0: vec2<f32>, qd: vec2<f32>, n_sides: u32, phase: f32, r: f32) -> ZSpans {
+// Fills `ZONE_SIDES` with the `(cos, sin)` of every side normal angle `phase + 2 pi k / n_sides`
+// of every prism zone, once per segment.
+fn zone_prepare_sides(count: u32) {
+    for (var j: u32 = 0u; j < count; j = j + 1u) {
+        let z = material.zones.shapes[j];
+        if (z.kind != ZONE_KIND_PRISM) {
+            continue;
+        }
+        let n_sides = min(z.n_sides, ZONE_MAX_SIDES);
+        for (var k: u32 = 0u; k < n_sides; k = k + 1u) {
+            let ang = z.x.z + ZONE_TWO_PI * f32(k) / f32(z.n_sides);
+            ZONE_SIDES[j * ZONE_MAX_SIDES + k] = vec2<f32>(cos(ang), sin(ang));
+        }
+    }
+}
+
+// Fills `ZONE_Q` with the segment's 2-D position about the axis of every axial zone, once per
+// segment.
+fn zone_prepare_q(p0: vec3<f32>, dv: vec3<f32>, count: u32) {
+    for (var j: u32 = 0u; j < count; j = j + 1u) {
+        let z = material.zones.shapes[j];
+        if (z.kind == ZONE_KIND_CYL || z.kind == ZONE_KIND_PRISM || z.kind == ZONE_KIND_SECTOR) {
+            let qq = zone_q_of(z, p0, dv);
+            ZONE_Q[j] = vec4<f32>(qq.q0.x, qq.q0.y, qq.qd.x, qq.qd.y);
+        }
+    }
+}
+
+// { t : gauge(q0 + t qd) <= r } for the regular polygon of apothem r of zone `zi`.
+fn zone_polygon(q0: vec2<f32>, qd: vec2<f32>, zi: u32, n_sides: u32, r: f32) -> ZSpans {
     if (r <= 0.0) {
         return zs_empty();
     }
     var s = zs_full();
-    for (var k: u32 = 0u; k < n_sides; k = k + 1u) {
-        let ang = phase + ZONE_TWO_PI * f32(k) / f32(n_sides);
-        let sa = sin(ang);
-        let ca = cos(ang);
+    for (var k: u32 = 0u; k < min(n_sides, ZONE_MAX_SIDES); k = k + 1u) {
+        let side = ZONE_SIDES[zi * ZONE_MAX_SIDES + k];
+        let ca = side.x;
+        let sa = side.y;
         let m0 = ca * q0.x + sa * q0.y;
         let md = ca * qd.x + sa * qd.y;
         s = zs_intersect(s, zone_ge0(r - m0, -md));
@@ -203,11 +245,11 @@ fn zone_polygon(q0: vec2<f32>, qd: vec2<f32>, n_sides: u32, phase: f32, r: f32) 
     return s;
 }
 
-fn zone_polygon_gauge(q: vec2<f32>, n_sides: u32, phase: f32) -> f32 {
+fn zone_polygon_gauge(q: vec2<f32>, zi: u32, n_sides: u32) -> f32 {
     var g = -ZONE_F32_MAX;
-    for (var k: u32 = 0u; k < n_sides; k = k + 1u) {
-        let ang = phase + ZONE_TWO_PI * f32(k) / f32(n_sides);
-        let m = cos(ang) * q.x + sin(ang) * q.y;
+    for (var k: u32 = 0u; k < min(n_sides, ZONE_MAX_SIDES); k = k + 1u) {
+        let side = ZONE_SIDES[zi * ZONE_MAX_SIDES + k];
+        let m = side.x * q.x + side.y * q.y;
         if (m > g) {
             g = m;
         }
@@ -234,7 +276,7 @@ fn zone_q_of(z: GpuZoneShape, p0: vec3<f32>, dv: vec3<f32>) -> ZoneQ {
 }
 
 // { t in [0, 1] : depth_z(p(t)) >= c }; c = 0 is the sharp zone.
-fn zone_spans(z: GpuZoneShape, p0: vec3<f32>, dv: vec3<f32>, c: f32) -> ZSpans {
+fn zone_spans(z: GpuZoneShape, zi: u32, p0: vec3<f32>, dv: vec3<f32>, c: f32) -> ZSpans {
     let x0 = z.x.x;
     let x1 = z.x.y;
     if (z.kind == ZONE_KIND_HALF) {
@@ -247,18 +289,18 @@ fn zone_spans(z: GpuZoneShape, p0: vec3<f32>, dv: vec3<f32>, c: f32) -> ZSpans {
     }
     if (z.kind == ZONE_KIND_CYL || z.kind == ZONE_KIND_PRISM) {
         let qq = zone_q_of(z, p0, dv);
-        var outer: ZSpans;
+        var outer = zs_empty();
         if (z.kind == ZONE_KIND_CYL) {
             outer = zone_disc(qq.q0, qq.qd, x1 - c);
         } else {
-            outer = zone_polygon(qq.q0, qq.qd, z.n_sides, z.x.z, x1 - c);
+            outer = zone_polygon(qq.q0, qq.qd, zi, z.n_sides, x1 - c);
         }
         if (x0 > 0.0 && x0 + c > 0.0) {
-            var inner: ZSpans;
+            var inner = zs_empty();
             if (z.kind == ZONE_KIND_CYL) {
                 inner = zone_disc(qq.q0, qq.qd, x0 + c);
             } else {
-                inner = zone_polygon(qq.q0, qq.qd, z.n_sides, z.x.z, x0 + c);
+                inner = zone_polygon(qq.q0, qq.qd, zi, z.n_sides, x0 + c);
             }
             return zs_subtract(outer, inner);
         }
@@ -287,8 +329,9 @@ fn zone_spans(z: GpuZoneShape, p0: vec3<f32>, dv: vec3<f32>, c: f32) -> ZSpans {
     return zs_empty();
 }
 
-// Signed depth into the zone at p(t) (positive inside, zero on the boundary).
-fn zone_depth(z: GpuZoneShape, p0: vec3<f32>, dv: vec3<f32>, t: f32) -> f32 {
+// Signed depth into zone `zi` at p(t) (positive inside, zero on the boundary). Reads `ZONE_Q`
+// and `ZONE_SIDES`, so `zone_prepare_q` and `zone_prepare_sides` run first.
+fn zone_depth(z: GpuZoneShape, zi: u32, p0: vec3<f32>, dv: vec3<f32>, t: f32) -> f32 {
     let x0 = z.x.x;
     let x1 = z.x.y;
     if (z.kind == ZONE_KIND_HALF) {
@@ -301,13 +344,13 @@ fn zone_depth(z: GpuZoneShape, p0: vec3<f32>, dv: vec3<f32>, t: f32) -> f32 {
         return min(s - x0, x1 - s);
     }
     if (z.kind == ZONE_KIND_CYL || z.kind == ZONE_KIND_PRISM) {
-        let qq = zone_q_of(z, p0, dv);
-        let q = vec2<f32>(qq.q0.x + t * qq.qd.x, qq.q0.y + t * qq.qd.y);
-        var g: f32;
+        let qv = ZONE_Q[zi];
+        let q = vec2<f32>(qv.x + t * qv.z, qv.y + t * qv.w);
+        var g: f32 = 0.0;
         if (z.kind == ZONE_KIND_CYL) {
             g = sqrt(q.x * q.x + q.y * q.y);
         } else {
-            g = zone_polygon_gauge(q, z.n_sides, z.x.z);
+            g = zone_polygon_gauge(q, zi, z.n_sides);
         }
         let outer = x1 - g;
         if (x0 > 0.0) {
@@ -319,8 +362,8 @@ fn zone_depth(z: GpuZoneShape, p0: vec3<f32>, dv: vec3<f32>, t: f32) -> f32 {
         if ((z.flags & ZONE_FLAG_FULL) != 0u) {
             return ZONE_F32_MAX;
         }
-        let qq = zone_q_of(z, p0, dv);
-        let q = vec2<f32>(qq.q0.x + t * qq.qd.x, qq.q0.y + t * qq.qd.y);
+        let qv = ZONE_Q[zi];
+        let q = vec2<f32>(qv.x + t * qv.z, qv.y + t * qv.w);
         let e0 = z.e.xy;
         let e1 = z.e.zw;
         if ((z.flags & ZONE_FLAG_WIDE) != 0u) {
@@ -361,21 +404,15 @@ fn zone_sort_bp(bp: ptr<function, array<f32, 38>>, nb: u32) {
 
 // Sharp lengths as fractions of the segment, in the zone frame.
 fn zone_fractions_sharp(p0: vec3<f32>, dv: vec3<f32>, count: u32) -> array<f32, 5> {
-    // Function-scope arrays are zeroed explicitly, because some GPU compilers ignore WGSL's
+    // Function-scope arrays are initialised explicitly, because some GPU compilers ignore WGSL's
     // implicit zero-init of `var` arrays. `bp[0]`, the segment start, is read without ever
     // being written.
-    var spans: array<ZSpans, 4>;
-    for (var s: u32 = 0u; s < 4u; s = s + 1u) {
-        spans[s] = zs_empty();
-    }
-    var bp: array<f32, 38>;
-    for (var s: u32 = 0u; s < ZONE_BP_CAP; s = s + 1u) {
-        bp[s] = 0.0;
-    }
+    var spans = array<ZSpans, 4>();
+    var bp = array<f32, 38>();
     bp[1] = 1.0;
     var nb: u32 = 2u;
     for (var j: u32 = 0u; j < count; j = j + 1u) {
-        spans[j] = zone_spans(material.zones.shapes[j], p0, dv, 0.0);
+        spans[j] = zone_spans(material.zones.shapes[j], j, p0, dv, 0.0);
         for (var i: u32 = 0u; i < spans[j].n; i = i + 1u) {
             let sp = zs_get(spans[j], i);
             bp[nb] = sp.x;
@@ -384,10 +421,7 @@ fn zone_fractions_sharp(p0: vec3<f32>, dv: vec3<f32>, count: u32) -> array<f32, 
         }
     }
     zone_sort_bp(&bp, nb);
-    var out: array<f32, 5>;
-    for (var s: u32 = 0u; s < 5u; s = s + 1u) {
-        out[s] = 0.0;
-    }
+    var out = array<f32, 5>();
     for (var i: u32 = 0u; i + 1u < nb; i = i + 1u) {
         let a = max(bp[i], 0.0);
         let b = min(bp[i + 1u], 1.0);
@@ -408,14 +442,14 @@ fn zone_fractions_sharp(p0: vec3<f32>, dv: vec3<f32>, count: u32) -> array<f32, 
 
 // Soft lengths as fractions of the segment, in the zone frame.
 fn zone_fractions_soft(p0: vec3<f32>, dv: vec3<f32>, count: u32) -> array<f32, 5> {
-    let softness = material.zones.header.softness;
+    // `validate` bounds the softness to this range; the clamp keeps a corrupt table value from
+    // making `inv_width` infinite.
+    let softness = clamp(material.zones.header.softness, ZONE_MIN_SOFTNESS, ZONE_MAX_SOFTNESS);
     let half_w = 0.5 * softness;
     let inv_width = 1.0 / softness;
+    zone_prepare_q(p0, dv, count);
     // Explicit zeros, as in `zone_fractions_sharp`: `bp[0]` is read without being written.
-    var bp: array<f32, 38>;
-    for (var s: u32 = 0u; s < ZONE_BP_CAP; s = s + 1u) {
-        bp[s] = 0.0;
-    }
+    var bp = array<f32, 38>();
     bp[1] = 1.0;
     var nb: u32 = 2u;
     for (var j: u32 = 0u; j < count; j = j + 1u) {
@@ -425,7 +459,7 @@ fn zone_fractions_soft(p0: vec3<f32>, dv: vec3<f32>, count: u32) -> array<f32, 5
             if (level == 1u) {
                 c = half_w;
             }
-            let s = zone_spans(z, p0, dv, c);
+            let s = zone_spans(z, j, p0, dv, c);
             for (var i: u32 = 0u; i < s.n; i = i + 1u) {
                 let sp = zs_get(s, i);
                 bp[nb] = sp.x;
@@ -444,10 +478,10 @@ fn zone_fractions_soft(p0: vec3<f32>, dv: vec3<f32>, count: u32) -> array<f32, 5
                 }
             }
         } else if (z.kind == ZONE_KIND_CYL) {
-            let qq = zone_q_of(z, p0, dv);
-            let a = qq.qd.x * qq.qd.x + qq.qd.y * qq.qd.y;
+            let qv = ZONE_Q[j];
+            let a = qv.z * qv.z + qv.w * qv.w;
             if (a > 0.0) {
-                let t = -(qq.q0.x * qq.qd.x + qq.q0.y * qq.qd.y) / a;
+                let t = -(qv.x * qv.z + qv.y * qv.w) / a;
                 if (t > 0.0 && t < 1.0) {
                     bp[nb] = t;
                     nb = nb + 1u;
@@ -457,12 +491,9 @@ fn zone_fractions_soft(p0: vec3<f32>, dv: vec3<f32>, count: u32) -> array<f32, 5
     }
     zone_sort_bp(&bp, nb);
 
-    let subdiv = max(material.zones.header.soft_subdiv, 1u);
+    let subdiv = clamp(material.zones.header.soft_subdiv, 1u, ZONE_MAX_SUBDIV);
     // The accumulator is read-modify-written from its first use, so it must start at zero.
-    var acc: array<f32, 5>;
-    for (var s: u32 = 0u; s < 5u; s = s + 1u) {
-        acc[s] = 0.0;
-    }
+    var acc = array<f32, 5>();
     for (var i: u32 = 0u; i + 1u < nb; i = i + 1u) {
         let a = max(bp[i], 0.0);
         let b = min(bp[i + 1u], 1.0);
@@ -472,7 +503,7 @@ fn zone_fractions_soft(p0: vec3<f32>, dv: vec3<f32>, count: u32) -> array<f32, 5
         let mid = 0.5 * (a + b);
         var banded = false;
         for (var j: u32 = 0u; j < count; j = j + 1u) {
-            if (abs(zone_depth(material.zones.shapes[j], p0, dv, mid)) < half_w) {
+            if (abs(zone_depth(material.zones.shapes[j], j, p0, dv, mid)) < half_w) {
                 banded = true;
             }
         }
@@ -487,10 +518,10 @@ fn zone_fractions_soft(p0: vec3<f32>, dv: vec3<f32>, count: u32) -> array<f32, 5
                 let t = centre + 0.5 * h * ZONE_GL_X[g];
                 let wgt = 0.5 * h * ZONE_GL_W[g];
                 // Only `w[0..count]` is ever read, and every one of those is written here first.
-                var w: array<f32, 4>;
+                var w = array<f32, 4>();
                 for (var j: u32 = 0u; j < count; j = j + 1u) {
                     w[j] = zone_smoothstep_weight(
-                        zone_depth(material.zones.shapes[j], p0, dv, t),
+                        zone_depth(material.zones.shapes[j], j, p0, dv, t),
                         inv_width,
                     );
                 }
@@ -510,10 +541,7 @@ fn zone_fractions_soft(p0: vec3<f32>, dv: vec3<f32>, count: u32) -> array<f32, 5
 // Per-zone lengths of the segment p0 -> p0 + dv, both in the zone frame.
 fn zone_lengths_local(p0: vec3<f32>, dv: vec3<f32>) -> array<f32, 5> {
     // Explicit zeros, as in `zone_fractions_sharp`: the degenerate-segment return reads them all.
-    var out: array<f32, 5>;
-    for (var s: u32 = 0u; s < 5u; s = s + 1u) {
-        out[s] = 0.0;
-    }
+    var out = array<f32, 5>();
     let len = sqrt(dot(dv, dv));
     if (!(len > 0.0)) {
         return out;
@@ -522,7 +550,8 @@ fn zone_lengths_local(p0: vec3<f32>, dv: vec3<f32>) -> array<f32, 5> {
     // from indexing the fixed `array<_, 4>` locals below out of range.
     let count = min(material.zones.header.zone_count, ZONE_MAX);
     // Both branches assign the whole array before it is read.
-    var frac: array<f32, 5>;
+    var frac = array<f32, 5>();
+    zone_prepare_sides(count);
     if (material.zones.header.softness > 0.0) {
         frac = zone_fractions_soft(p0, dv, count);
     } else {

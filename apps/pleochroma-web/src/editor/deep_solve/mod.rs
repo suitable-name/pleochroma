@@ -82,6 +82,24 @@ thread_local! {
     static POLL: Timer = Timer::default();
 }
 
+/// The generation a shown result carries after a finish-only edit moved the design from `before`
+/// to `now`: `now` when the result was current at `before`, else unchanged (it was already stale).
+const fn restamped(shown: u64, before: u64, now: u64) -> u64 {
+    if shown == before { now } else { shown }
+}
+
+/// Keeps the shown result current after a finish-only edit (`Edit::keeps_masts`: effects,
+/// material, frosting, surface, note, RI range) took the design from generation `before` to
+/// `now`. Deep Solve checks geometry against the printed proportions, so such an edit cannot
+/// change its verdict, and its Pin buttons stay usable. Optimize scores optics and is not touched.
+pub fn keep_current(before: u64, now: u64) {
+    RUNTIME.with(|rt| {
+        if let Some(shown) = rt.borrow_mut().shown.as_mut() {
+            shown.generation = restamped(shown.generation, before, now);
+        }
+    });
+}
+
 /// What Run captured from the app.
 struct Start {
     toml: String,
@@ -392,8 +410,7 @@ fn pin(ctx: &Ctx, tier_index: i32) {
             rt.shown.as_ref().map(|shown| shown.generation),
             rt.shown
                 .as_ref()
-                .map(|shown| shown.masts.clone())
-                .unwrap_or_default(),
+                .map_or_default(|shown| shown.masts.clone()),
         )
     });
     let current = ctx.state.borrow().generation();
@@ -523,4 +540,17 @@ pub fn wire(ui: &AppWindow, ctx: &Ctx) {
         timer.start(TimerMode::Repeated, POLL_INTERVAL, move || refresh(&c));
     });
     refresh(ctx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::restamped;
+
+    /// A verdict that was current when a finish-only edit landed follows it; a stale one stays so.
+    #[test]
+    fn a_finish_edit_moves_only_a_current_verdict() {
+        assert_eq!(restamped(4, 4, 5), 5);
+        assert_eq!(restamped(3, 4, 5), 3, "already stale");
+        assert_eq!(restamped(6, 4, 5), 6, "ahead of the edit");
+    }
 }

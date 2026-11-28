@@ -271,15 +271,8 @@ fn a_frosted_girdle_reaches_the_metrics_request() {
         crate::design_props::set_frosted_girdle(&mut state, true),
         Ok(true)
     );
-    let job = begin_solve(&mut state).expect("the edit needs a new solve");
-    let response = run_solve(&job, &AtomicBool::new(false));
-    let installed = install(
-        &mut state,
-        job.generation,
-        response,
-        Duration::from_millis(5),
-    );
-    assert_eq!(installed, Installed::Applied);
+    // A finish edit moves no mast: the solve stays current and needs no new job.
+    assert!(begin_solve(&mut state).is_none());
 
     let frosted = scene_inputs(&state).expect("a solved design");
     assert_ne!(frosted.spec.finishes, FinishSpec::AllPolished);

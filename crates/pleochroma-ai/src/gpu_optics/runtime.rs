@@ -211,7 +211,7 @@ impl CudaState {
             }
             let stone = c.stone();
             let fan = c.fan;
-            let material = prepare::material_params(&c.material);
+            let material = prepare::material_params(&c.material, fan);
             let modes = if material[0] == 0.0 { 1 } else { 2 };
             let end = ray_count + self.cell_count * 5 * modes;
             let nf = if c.finishes.contains(&FacetFinish::Frosted) {
@@ -394,7 +394,7 @@ impl CudaState {
         if stone.geom.planes.is_empty() {
             return Ok(empty_score());
         }
-        let device = self.upload_candidate(stone, material)?;
+        let device = self.upload_candidate(stone, material, fan)?;
         let poses = prepare::poses(fidelity);
         let (rows, tone) = self.evaluate_poses(
             material,
@@ -433,6 +433,7 @@ impl CudaState {
         &mut self,
         stone: FinishedStone<'_>,
         material: &GemMaterial,
+        fan: FanGeometry,
     ) -> Result<DeviceCandidate, OpticalError> {
         self.context.bind_to_thread().map_err(runtime_error)?;
         let packed_planes: Vec<f32> = stone
@@ -447,7 +448,7 @@ impl CudaState {
             &mut self.buffers.tools,
             &tools::pack(stone.geom.tools),
         )?;
-        let params = prepare::material_params(material);
+        let params = prepare::material_params(material, fan);
         let modes = if params[0] == 0.0 { 1 } else { 2 };
         buffers::upload(&self.stream, &mut self.buffers.material, &params)?;
         buffers::upload(

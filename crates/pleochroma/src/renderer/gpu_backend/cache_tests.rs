@@ -260,12 +260,12 @@ fn a_prepared_slab_splits_the_live_pixels_without_loss() {
         let local = ((y - (y / TILE) * TILE) * TILE + (x - (x / TILE) * TILE)) as usize;
         assert!(!tile.pixel_positions(local).is_empty());
     }
-    // Per tile the cached pixels come in row-major order.
-    assert!(
-        host.pixels
-            .windows(2)
-            .all(|w| w[0] / FRAME.0 / TILE <= w[1] / FRAME.0 / TILE)
-    );
+    // Ascending by tile, then row-major inside a tile.
+    let key = |pixel: u32| {
+        let (x, y) = (pixel % FRAME.0, pixel / FRAME.0);
+        (cache_frame.tile_of((x, y)), y, x)
+    };
+    assert!(host.pixels.windows(2).all(|w| key(w[0]) < key(w[1])));
 }
 
 #[test]
@@ -274,7 +274,8 @@ fn prefetch_workers_leave_the_plan_and_the_value_of_the_body_alone() {
     let scene = fixture.scene();
     let cache_frame = frame(&scene, &fixture.soa);
     let cache = GpuPathCache::new(&cache_frame, CacheTier::SystemRam).with_slab_budget_bytes(1);
-    let planned = cache.with_prefetch(TILES - 1, || {
+    let never_cancel = AtomicBool::new(false);
+    let planned = cache.with_prefetch(TILES - 1, &never_cancel, || {
         for index in 0..TILES as usize {
             cache.slab(index).expect("slab");
         }
@@ -283,7 +284,35 @@ fn prefetch_workers_leave_the_plan_and_the_value_of_the_body_alone() {
     assert_eq!(planned, TILES as usize);
     assert_eq!(cache_frame.built_tiles(), TILES as usize);
     // Every tile planned: no thread starts and the body still runs.
-    assert_eq!(cache.with_prefetch(TILES - 1, || 7), 7);
+    assert_eq!(cache.with_prefetch(TILES - 1, &never_cancel, || 7), 7);
+}
+
+#[test]
+fn a_cancelled_prefetch_builds_no_tile_and_still_runs_the_body() {
+    let fixture = Fixture::new();
+    let scene = fixture.scene();
+    let cache_frame = frame(&scene, &fixture.soa);
+    let cache = GpuPathCache::new(&cache_frame, CacheTier::SystemRam).with_slab_budget_bytes(1);
+    let cancelled = AtomicBool::new(true);
+    assert_eq!(cache.with_prefetch(TILES - 1, &cancelled, || 7), 7);
+    assert_eq!(cache_frame.built_tiles(), 0);
+}
+
+#[test]
+fn a_fired_entry_outside_the_slab_is_dropped() {
+    let fixture = Fixture::new();
+    let scene = fixture.scene();
+    let cache_frame = frame(&scene, &fixture.soa);
+    let cache = GpuPathCache::new(&cache_frame, CacheTier::Vram);
+    let live = LiveTiles::all(FRAME.0, FRAME.1, TILE);
+    let host = cache.prepare_slab(0, &live).expect("slab 0");
+    let past_the_end = u32::try_from(host.pixels.len()).expect("a small slab");
+
+    let mut fired = vec![[1, 2, 0, 0], [past_the_end, 3, 0, 0], [u32::MAX, 4, 0, 0]];
+    let completed = cache.complete_residuals(&host, FRAME.0, &mut fired);
+    let keys: Vec<(usize, u32)> = completed.iter().map(|&(v, s, _)| (v, s)).collect();
+    assert_eq!(keys, vec![(1, 2)], "only entries of a slab pixel survive");
+    assert!(completed.iter().all(|&(v, _, _)| v < host.pixels.len()));
 }
 
 #[test]

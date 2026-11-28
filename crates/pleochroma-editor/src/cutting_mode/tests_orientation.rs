@@ -80,7 +80,7 @@ fn a_custom_materials_default_axis_shows_when_the_catalogue_is_given() {
     let solved = design.solve().expect("every flat tier solves");
 
     let without = build_plan(&design, &solved, &[]).expect("a plan");
-    assert!(without.orientation.is_none(), "the catalogue is unknown");
+    assert!(without.orientation.is_none(), "the catalog is unknown");
     let with = build_plan(&design, &solved, &[material]).expect("a plan");
     let block = with
         .orientation

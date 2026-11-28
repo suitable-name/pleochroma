@@ -4,43 +4,12 @@
 // Echoes every field of `GpuTransportParams` to an output buffer, so `layout_check` can compare
 // raw bytes (padding included) against the `#[repr(C)]` offsets in `renderer::buffers`.
 // Same mechanism as `layout_echo.wgsl` and `phase1_layout_echo.wgsl`.
-
-struct GpuTransportParams {
-    num_pixels: u32,
-    max_bounces: u32,
-    sample_offset: u32,
-    env_mode: u32,
-    l0: f32,
-    studio_temp_k: f32,
-    studio_spot_mult: f32,
-    studio_exposure: f32,
-    studio_light_yaw: f32,
-    studio_light_pitch: f32,
-    // Echoed explicitly: vec3 alignment padding would hide an offset bug here.
-    pixel_offset: u32,
-    write_debug_buffers: u32,
-    white_balance: vec3<f32>,
-    // Reused from the trailing `_pad2`; echoed explicitly for the same reason as above.
-    studio_use_d65: u32,
-    studio_model: u32,
-    backdrop: f32,
-    surface_glare: f32,
-    head_shadow_outer_cos: f32,
-    head_shadow_inner_cos: f32,
-    tent_flat: f32,
-    _pad_head_shadow1: u32,
-    // `hdr_exposure` at offset 92.
-    hdr_exposure: f32,
-    tent_walls: f32,
-    tent_cards: f32,
-    tent_spark: f32,
-    tent_ground: f32,
-    // The HDR map's yaw row at offsets 112..128.
-    hdr_rot_cos: f32,
-    hdr_rot_sin: f32,
-    _pad_hdr_rot0: u32,
-    _pad_hdr_rot1: u32,
-}
+//
+// `build.rs` prepends the declarations: `GpuTransportParams` from
+// `transport_bounce/02_scene_bindings.wgsl`, `GpuReduceParams` from `reduce_xyz.wgsl`,
+// `GpuWavefrontParams` (`WavefrontParams` there) from `wavefront_transport.wgsl`, and
+// `GpuHdrEnvDims` (`HdrEnvDims` there) and `GpuDistDims` from
+// `transport_physics/05_nee_env_sampling.wgsl`.
 
 @group(0) @binding(0) var<storage, read> in_params: GpuTransportParams;
 @group(0) @binding(1) var<storage, read_write> out_params: GpuTransportParams;
@@ -67,7 +36,7 @@ fn echo_transport_params() {
     out_params.head_shadow_outer_cos = in_params.head_shadow_outer_cos;
     out_params.head_shadow_inner_cos = in_params.head_shadow_inner_cos;
     out_params.tent_flat = in_params.tent_flat;
-    out_params._pad_head_shadow1 = in_params._pad_head_shadow1;
+    out_params.num_tools = in_params.num_tools;
     out_params.hdr_exposure = in_params.hdr_exposure;
     out_params.tent_walls = in_params.tent_walls;
     out_params.tent_cards = in_params.tent_cards;
@@ -83,13 +52,6 @@ fn echo_transport_params() {
 // `GpuWavefrontParams`, `GpuHdrEnvDims` and `GpuDistDims`. Each has its own binding pair and entry
 // point, as for `GpuTransportParams`.
 
-struct GpuReduceParams {
-    num_pixels: u32,
-    num_samples: u32,
-    _pad0: u32,
-    _pad1: u32,
-}
-
 @group(0) @binding(2) var<storage, read> in_reduce_params: GpuReduceParams;
 @group(0) @binding(3) var<storage, read_write> out_reduce_params: GpuReduceParams;
 
@@ -99,13 +61,6 @@ fn echo_reduce_params() {
     out_reduce_params.num_samples = in_reduce_params.num_samples;
     out_reduce_params._pad0 = in_reduce_params._pad0;
     out_reduce_params._pad1 = in_reduce_params._pad1;
-}
-
-struct GpuWavefrontParams {
-    chunk_rays: u32,
-    active_count: u32,
-    bounce: u32,
-    workgroup_count: u32,
 }
 
 @group(0) @binding(4) var<storage, read> in_wavefront_params: GpuWavefrontParams;
@@ -119,13 +74,6 @@ fn echo_wavefront_params() {
     out_wavefront_params.workgroup_count = in_wavefront_params.workgroup_count;
 }
 
-struct GpuHdrEnvDims {
-    width: u32,
-    height: u32,
-    _pad0: u32,
-    _pad1: u32,
-}
-
 @group(0) @binding(6) var<storage, read> in_hdr_env_dims: GpuHdrEnvDims;
 @group(0) @binding(7) var<storage, read_write> out_hdr_env_dims: GpuHdrEnvDims;
 
@@ -135,13 +83,6 @@ fn echo_hdr_env_dims() {
     out_hdr_env_dims.height = in_hdr_env_dims.height;
     out_hdr_env_dims._pad0 = in_hdr_env_dims._pad0;
     out_hdr_env_dims._pad1 = in_hdr_env_dims._pad1;
-}
-
-struct GpuDistDims {
-    width: u32,
-    height: u32,
-    marginal_func_int: f32,
-    _pad0: f32,
 }
 
 @group(0) @binding(8) var<storage, read> in_dist_dims: GpuDistDims;

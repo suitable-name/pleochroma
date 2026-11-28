@@ -57,34 +57,24 @@ pub fn poll_raw_client_message<S: Read + TimeoutRead>(
     poll_timeout: Duration,
     timeouts: &mut TimeoutCache,
 ) -> Result<RawPoll, NetError> {
-    timeouts
-        .apply(stream, Some(poll_timeout))
-        .map_err(|e| NetError::Framing(pleochroma_net::framing::FramingError::Io(e)))?;
-
-    let mut len_bytes = [0u8; pleochroma_net::framing::LEN_PREFIX_BYTES];
-    let n = match stream.read(&mut len_bytes) {
-        Ok(0) => return Ok(RawPoll::Closed),
-        Ok(n) => n,
-        Err(e) if super::super::is_stream_timeout(&e) => {
-            return Ok(RawPoll::Pending);
-        }
-        Err(e) => {
-            return Err(NetError::Framing(
-                pleochroma_net::framing::FramingError::Io(e),
-            ));
-        }
-    };
-
-    // At least one byte has arrived -- commit to reading the rest under a bounded
-    // timeout, not `None`: a stall here is a protocol error, not "nothing new yet".
-    timeouts
-        .apply(stream, Some(super::super::FRAME_REMAINDER_TIMEOUT))
-        .map_err(|e| NetError::Framing(pleochroma_net::framing::FramingError::Io(e)))?;
-    let payload = pleochroma_net::framing::read_frame_continuing(
+    // Once a byte has arrived the rest is read under a bounded timeout, not `None`: a stall
+    // there is a protocol error, not "nothing new yet".
+    let frame = crate::poll::poll_control_frame(
         stream,
-        &len_bytes[..n],
-        pleochroma_net::framing::MAX_CONTROL_FRAME_LEN,
-    )?;
+        poll_timeout,
+        super::super::FRAME_REMAINDER_TIMEOUT,
+        |stream, timeout| timeouts.apply(stream, timeout),
+    );
+    let payload = match frame {
+        Ok(None) => return Ok(RawPoll::Pending),
+        Ok(Some(payload)) => payload,
+        Err(pleochroma_net::framing::FramingError::Io(e))
+            if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+        {
+            return Ok(RawPoll::Closed);
+        }
+        Err(e) => return Err(NetError::Framing(e)),
+    };
     Ok(RawPoll::Message(
         pleochroma_net::messages::decode_control_frame(&payload)?,
     ))
@@ -151,6 +141,14 @@ pub(in crate::stream_emit) fn poll_for_client_message<S: Read + TimeoutRead>(
             tracing::debug!(
                 "received a TiltCurvesRequest while request_id={request_id} was streaming -- \
                  TILT_CURVES is not serviced mid-stream in this phase; ignoring"
+            );
+            ClientPoll::Stale
+        }
+        // RI_RANGE supports no pipelining either; dropped like TILT_CURVES.
+        ClientMessage::RiRangeRequest(_) => {
+            tracing::debug!(
+                "received a RiRangeRequest while request_id={request_id} was streaming -- \
+                 RI_RANGE is not serviced mid-stream; ignoring"
             );
             ClientPoll::Stale
         }

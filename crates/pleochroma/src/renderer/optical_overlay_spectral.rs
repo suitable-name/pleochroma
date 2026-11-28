@@ -10,10 +10,10 @@
 
 use super::{
     attribution_map::{
-        AttributionMap, AttributionPixel, CLASS_GLARE, CLASS_KILLED, CLASS_RETURNED, CLASS_SHADOW,
-        CLASS_WINDOWED,
+        AttributionMap, AttributionPixel, AttributionTotals, CLASS_GLARE, CLASS_KILLED,
+        CLASS_RETURNED, CLASS_SHADOW, CLASS_WINDOWED,
     },
-    optical_overlay::{OpticalPresentation, palette},
+    optical_overlay::{OpticalPresentation, on_anti_diagonal, on_diagonal, palette},
 };
 
 /// Which estimator the shares come from.
@@ -132,8 +132,8 @@ pub fn attribution_rgba(
                 continue;
             }
             let pattern = match k {
-                0 => (x + y).is_multiple_of(7),
-                1 => (x + 7 - y % 7).is_multiple_of(7) || (x + y).is_multiple_of(7),
+                0 => on_diagonal(x, y, 7),
+                1 => on_anti_diagonal(x, y, 7) || on_diagonal(x, y, 7),
                 _ => x.is_multiple_of(7) && y.is_multiple_of(7),
             };
             let layer_shade = if pattern { 0.6 } else { 1.0 };
@@ -144,7 +144,7 @@ pub fn attribution_rgba(
         }
         if any_class {
             let glare = class_share(p, CLASS_GLARE, share);
-            let glare_shade = if (x + y).is_multiple_of(5) { 0.6 } else { 1.0 };
+            let glare_shade = if on_diagonal(x, y, 5) { 0.6 } else { 1.0 };
             selected += glare;
             for c in 0..3 {
                 rgb[c] += glare * GLARE_COLOR[c] * glare_shade;
@@ -185,9 +185,24 @@ pub fn attribution_rgba(
     out
 }
 
+/// The share of the map totals in class `k` under `share`.
+fn total_share(total: &AttributionTotals, k: usize, share: ShareMode) -> f32 {
+    match share {
+        ShareMode::Probability => total.probability_share(k),
+        ShareMode::Energy => total.energy_share(k),
+    }
+}
+
 /// The share of `total` in class `k` under `share`, as a whole percent.
-fn percent(total: &AttributionPixel, k: usize, share: ShareMode) -> f32 {
-    100.0 * class_share(total, k, share)
+fn percent(total: &AttributionTotals, k: usize, share: ShareMode) -> f32 {
+    100.0 * total_share(total, k, share)
+}
+
+/// The summed share of the extinction classes of the map totals.
+fn total_extinction_share(total: &AttributionTotals, share: ShareMode) -> f32 {
+    (CLASS_SHADOW..=CLASS_KILLED)
+        .map(|k| total_share(total, k, share))
+        .sum()
 }
 
 /// One line for the overlay's summary: the whole map's shares and its sample depth.
@@ -207,7 +222,7 @@ pub fn attribution_summary(map: &AttributionMap, share: ShareMode) -> String {
         "Spectral Shares: W {:.0}% \u{b7} R {:.0}% \u{b7} E {:.0}% \u{b7} Glare {:.0}% | {samples:.0} samples",
         percent(&total, CLASS_WINDOWED, share),
         percent(&total, CLASS_RETURNED, share),
-        100.0 * extinction_share(&total, share),
+        100.0 * total_extinction_share(&total, share),
         percent(&total, CLASS_GLARE, share),
     )
 }

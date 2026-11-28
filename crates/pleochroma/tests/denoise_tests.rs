@@ -650,6 +650,14 @@ fn mismatched_buffer_lengths_degrade_gracefully() {
 
     assert_eq!(filtered.len(), len);
     assert!(all_finite(&filtered));
+    // A uniform input stays uniform under any normalised weighting, so graceful degradation
+    // returns the input color, not zeros or garbage.
+    for v in &filtered {
+        assert!(
+            (*v - Vec3::ONE).length() < 1e-3,
+            "a uniform color must survive mismatched buffers, got {v:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------------

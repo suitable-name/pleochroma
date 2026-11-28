@@ -86,6 +86,12 @@ pub struct OperationState {
     next_run: u64,
     token: Option<OperationToken>,
     phase: Option<OperationPhase>,
+    /// The selected operation's result depends on geometry only (Deep Solve), so a
+    /// finish-only edit may re-stamp it instead of staling it.
+    geometry_only: bool,
+    /// The generation a geometry-only result was last re-stamped to; an edit refresh for
+    /// exactly that generation keeps it ([`Self::invalidate_after_edit`]).
+    kept_for: Option<u64>,
 }
 
 impl Default for OperationState {
@@ -95,6 +101,8 @@ impl Default for OperationState {
             next_run: 0,
             token: None,
             phase: None,
+            geometry_only: false,
+            kept_for: None,
         }
     }
 }
@@ -127,7 +135,84 @@ impl OperationState {
         };
         self.token = Some(token.clone());
         self.phase = Some(OperationPhase::Preparing);
+        self.geometry_only = false;
+        self.kept_for = None;
         token
+    }
+
+    /// Declares the operation begun last as geometry-only: its result stays valid across
+    /// an edit that moves no mast (see [`Self::hold_geometry_result`]).
+    pub const fn mark_geometry_only(&mut self) {
+        self.geometry_only = true;
+    }
+
+    /// The token of a completed, live geometry-only result, to hand back to
+    /// [`Self::restamp`] after a finish-only edit. Take it before anything invalidates.
+    #[must_use]
+    pub fn hold_geometry_result(&self) -> Option<OperationToken> {
+        if !self.geometry_only || self.phase != Some(OperationPhase::Completed) {
+            return None;
+        }
+        self.token
+            .as_ref()
+            .filter(|token| !token.is_cancelled())
+            .cloned()
+    }
+
+    /// The identity this run carries now: a re-stamped result keeps its document and run
+    /// but moves to a newer generation and fingerprint. Any other identity comes back
+    /// unchanged.
+    #[must_use]
+    pub fn current_identity_of(&self, original: OperationIdentity) -> OperationIdentity {
+        self.token
+            .as_ref()
+            .map(|token| token.identity)
+            .filter(|now| now.document == original.document && now.run == original.run)
+            .unwrap_or(original)
+    }
+
+    /// Re-stamps the `held` geometry-only result (taken before the edit) to `generation`
+    /// and `inputs`, completed again, even when an invalidation ran in between. `false`
+    /// (nothing changes) when the held run is no longer the selected one.
+    pub fn restamp(
+        &mut self,
+        held: &OperationToken,
+        generation: u64,
+        inputs: InputFingerprint,
+    ) -> bool {
+        let same_run = self.geometry_only
+            && self.token.as_ref().is_some_and(|token| {
+                token.identity.document == held.identity.document
+                    && token.identity.run == held.identity.run
+            });
+        if !same_run {
+            return false;
+        }
+        self.token = Some(OperationToken {
+            identity: OperationIdentity {
+                generation,
+                inputs,
+                ..held.identity
+            },
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        self.phase = Some(OperationPhase::Completed);
+        self.kept_for = Some(generation);
+        true
+    }
+
+    /// [`Self::invalidate`] for the refresh after an edit, except that a geometry-only
+    /// result re-stamped to `generation` stays.
+    pub fn invalidate_after_edit(&mut self, generation: u64) {
+        let kept = self.kept_for == Some(generation)
+            && self.phase == Some(OperationPhase::Completed)
+            && self
+                .token
+                .as_ref()
+                .is_some_and(|token| token.identity.generation == generation);
+        if !kept {
+            self.invalidate();
+        }
     }
 
     #[must_use]
@@ -245,6 +330,7 @@ impl OperationState {
 
     /// Called for edits, Undo/Redo, input changes and lifecycle interruption.
     pub fn invalidate(&mut self) {
+        self.kept_for = None;
         self.cancel();
         if self.token.is_some() {
             self.phase = Some(OperationPhase::Stale);

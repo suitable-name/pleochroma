@@ -17,10 +17,12 @@ use super::{
     GpuFrameRenderer, GpuFrameScene, GpuPipelineKind, classify_material,
     classify_material_with_tables, material_class,
     sorted::{
-        DEFAULT_POOL_MIB, GpuSortedParams, MAX_POOL_SLOTS, MAX_ROUNDS, MIB, PREPARE_SHADER_SRC,
-        PREPARE_SLOTS, SLOT_BYTES, SORTED_SHADER_SRC, SW_COUNTERS, SW_FLAG_CHECK, SW_I_ARM,
-        SW_I_DRAIN, SW_I_FRONT, SW_INDIRECTS, SW_QUEUES, SortedArm, SortedDecline, SortedSettings,
-        SortedSwitch, TRANSPORT_SLOTS, pool_slots_for, rounds_for, sorted_arms, sorted_decline,
+        GpuSortedParams, PREPARE_SHADER_SRC, PREPARE_SLOTS, SORTED_SHADER_SRC, TRANSPORT_SLOTS,
+    },
+    sorted_plan::{
+        DEFAULT_POOL_MIB, MAX_POOL_SLOTS, MAX_ROUNDS, MIB, SLOT_BYTES, SW_COUNTERS, SW_FLAG_CHECK,
+        SW_I_ARM, SW_I_DRAIN, SW_I_FRONT, SW_INDIRECTS, SW_QUEUES, SortedArm, SortedDecline,
+        SortedSettings, SortedSwitch, pool_slots_for, rounds_for, sorted_arms, sorted_decline,
         sorted_requested,
     },
 };
@@ -431,6 +433,19 @@ fn assert_finished_once(name: &str, counters: &[u32]) {
     );
 }
 
+/// Whether the device itself declines the sorted wavefront (too few bindings, no indirect
+/// dispatch), and the test of `test_name` therefore skips with a printed note.
+///
+/// A decline for any other reason is a failure of the test, not a skip.
+fn device_declines_sorted(renderer: &GpuFrameRenderer, test_name: &str) -> bool {
+    let device_bits = SortedDecline::DeviceLimits.bit() | SortedDecline::NoIndirectDispatch.bit();
+    let declines = renderer.sorted_declined() & device_bits != 0;
+    if declines {
+        println!("skipping {test_name}: this device declines the sorted wavefront");
+    }
+    declines
+}
+
 /// The sorted wavefront against the megakernel on `material`: a twin, the same bits when
 /// repeated, every tuple finished once, and every path finished in the rounds (the pool holds
 /// the whole frame, so the rounds give every tuple a whole path).
@@ -449,6 +464,9 @@ fn sorted_twin(test_name: &str, material_name: &str) {
     );
     let on = SortedSwitch::On(checked());
     let sorted = frame(&mut renderer, &material, class, daylight(), on);
+    if device_declines_sorted(&renderer, test_name) {
+        return;
+    }
     let counters = renderer.sorted_counters().expect("a sorted chunk ran");
     let again = frame(&mut renderer, &material, class, daylight(), on);
     assert_twins(material_name, &megakernel, &sorted);
@@ -531,6 +549,9 @@ fn every_tuple_is_finished_once_with_regeneration_and_the_drain() {
             daylight(),
             SortedSwitch::On(settings),
         );
+        if device_declines_sorted(&renderer, name) {
+            return;
+        }
         let counters = renderer.sorted_counters().expect("a sorted chunk ran");
         assert_finished_once(label, &counters);
         assert_eq!(counters[C_ROUND], rounds, "{label}: rounds");
@@ -592,6 +613,9 @@ fn the_sorted_wavefront_collects_like_the_megakernel() {
         lights,
         SortedSwitch::On(checked()),
     );
+    if device_declines_sorted(&renderer, name) {
+        return;
+    }
     let counters = renderer.sorted_counters().expect("a sorted chunk ran");
     assert_finished_once("collect", &counters);
     assert_twins("collect", &megakernel, &sorted);

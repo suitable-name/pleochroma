@@ -11,6 +11,7 @@ use super::{
         polygon::ConvexPolygon,
     },
     interact::{InteractKit, IntervalHeroes},
+    leaf::GROUP_HERO,
     primary::{TileRect, camera_state, primary_beams, primary_beams_counted},
     propagate::{
         VERTEX_SNAP_REL, max_model_distortion, partition, project_to, reset_model_distortion,
@@ -61,7 +62,7 @@ fn with_kit<R>(
     let full = SpectralInterval::all(N_LAMBDA);
     let heroes: Vec<HeroContext<'_>> = (0..full.groups())
         .map(|g| {
-            let (ctx, cache) = prepared.ray_context(full.group_lambdas(g, N_LAMBDA), 3);
+            let (ctx, cache) = prepared.ray_context(full.group_lambdas(g, N_LAMBDA), GROUP_HERO);
             HeroContext { ctx, cache }
         })
         .collect();
@@ -853,5 +854,8 @@ fn the_cube_has_the_facets_the_tests_assume() {
     let stone = BeamStone::new(&rig.planes, false).expect("a stone");
     assert_eq!(stone.facet_count(), 6);
     let planes: &[GpuFacetPlane] = &rig.planes;
+    assert_eq!(planes[PLUS_X as usize].normal, [1.0, 0.0, 0.0]);
+    assert_eq!(planes[MINUS_X as usize].normal, [-1.0, 0.0, 0.0]);
     assert_eq!(planes[TOP as usize].normal, [0.0, 1.0, 0.0]);
+    assert_eq!(planes[BOTTOM as usize].normal, [0.0, -1.0, 0.0]);
 }

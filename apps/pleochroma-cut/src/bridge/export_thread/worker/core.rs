@@ -72,6 +72,36 @@ fn frame_scene_of<'a>(
     }
 }
 
+/// The finish list of the Ray-Traced frame of `scene`.
+///
+/// It is the scene's own list with every ground surface word of `surface` folded in as a frosted
+/// facet, which is how that engine reads a ground facet; borrowed, and free, unless a ground word
+/// is missing from the scene's own list.
+fn ray_finishes_of<'a>(
+    scene: &'a SceneSnapshot,
+    surface: pleochroma::optics::raytracer::surface::SurfaceScene<'_>,
+) -> std::borrow::Cow<'a, [pleochroma::optics::raytracer::FacetFinish]> {
+    pleochroma::optics::raytracer::surface::merged_facet_finishes(
+        &scene.facet_finishes,
+        surface.facet_surfaces,
+    )
+}
+
+/// [`frame_scene_of`] for the Ray-Traced engine: the scene's own material, and `finishes` (from
+/// [`ray_finishes_of`]) as the finish list.
+fn ray_frame_of<'a>(
+    scene: &'a SceneSnapshot,
+    camera: &'a Camera,
+    size: (u32, u32),
+    environment: EnvironmentSource<'a>,
+    finishes: &'a [pleochroma::optics::raytracer::FacetFinish],
+) -> FrameScene<'a> {
+    FrameScene {
+        facet_finishes: finishes,
+        ..frame_scene_of(scene, camera, size, &scene.material, environment)
+    }
+}
+
 /// The Whitted preparation of `frame` when `scene` renders with the ray engine, `None` for every
 /// other engine, or the reason the ray engine declines the scene.
 fn whitted_prep_of<'a>(
@@ -458,7 +488,7 @@ fn with_export_ctx_taps<R>(
     shadow_progress: &mut dyn FnMut(f32),
     f: impl FnOnce(Result<&ExportCtx<'_>, String>) -> R,
 ) -> R {
-    // The stone as it stands on the tray (the scene's Live Render pose; the scene itself is
+    // The stone as it stands on the tray (the scene's Stone Pose; the scene itself is
     // untouched for the identity). The shadow, the mirror, the camera frame, the planes and tools
     // of every local lane, the path cache and the material all read this posed scene, with the
     // material and the finishes resolved first. A remote lane sends the original scene and its
@@ -522,13 +552,8 @@ fn with_export_ctx_taps<R>(
     let facet_surfaces = scene.facet_surfaces();
     let surface = scene.surface_scene(&facet_surfaces);
     let gpu = gpu_for_scene(gpu, &no_gpu, scene, &traced, environment);
-    let ray_frame = frame_scene_of(
-        scene,
-        &camera,
-        (width, height),
-        &scene.material,
-        environment,
-    );
+    let ray_finishes = ray_finishes_of(scene, surface);
+    let ray_frame = ray_frame_of(scene, &camera, (width, height), environment, &ray_finishes);
     let ray_prep = match whitted_prep_of(scene, &ray_frame) {
         Ok(prep) => prep,
         Err(reason) => return f(Err(reason)),

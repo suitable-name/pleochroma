@@ -28,7 +28,9 @@ pub fn hash_planes(planes: &[GpuFacetPlane]) -> u64 {
 /// invalidated.
 ///
 /// Tools are `Pod` like planes, so this is again one byte-slice hash; `DefaultHasher::new()`
-/// has fixed keys (no `RandomState`), which keeps the key deterministic across runs.
+/// has fixed keys (no `RandomState`), so the key is the same on every run of one build. The
+/// algorithm is not specified across Rust releases: the key is for in-memory caches only,
+/// never for anything stored.
 #[must_use]
 pub fn hash_geometry(geom: StoneGeometry<'_>) -> u64 {
     let bytes: &[u8] = bytemuck::cast_slice(geom.planes);

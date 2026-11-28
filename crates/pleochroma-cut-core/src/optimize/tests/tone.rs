@@ -3,8 +3,10 @@
 
 use super::{
     super::{
-        FaceUpTone, ObjectivePreset, ObjectiveWeights, OptimizeConfig, OptimizeOptions,
-        OptimizeResult, SearchHooks, ToneGoal, optimize_design_with,
+        CANONICAL_LIGHTING_PRESET, FaceUpTone, ObjectiveFidelity, ObjectivePreset,
+        ObjectiveWeights, OptimizeCandidate, OptimizeConfig, OptimizeOptions, OptimizeResult,
+        ScoringSetup, SearchHooks, ToneGoal, materialize_candidate, optimize_design_with,
+        score_finished_design,
     },
     fixtures::rbc_445,
 };
@@ -53,6 +55,33 @@ fn bits(tone: &FaceUpTone) -> [u32; 3] {
         tone.chroma.to_bits(),
         tone.mean_path_units.to_bits(),
     ]
+}
+
+/// The face-up tone of `candidate` applied to RBC-445, measured afresh at `Full` under the
+/// run's canonical lighting: a figure the gate that kept the candidate did not produce.
+fn applied_tone(
+    candidate: &OptimizeCandidate,
+    material: &GemMaterial,
+    weights: &ObjectiveWeights,
+) -> FaceUpTone {
+    let (applied, _, _) = materialize_candidate(&rbc_445(), candidate)
+        .expect("a candidate applies to the design it was computed from");
+    let solved = applied.solve().expect("the applied design solves");
+    let planes = applied.planes_from_solved(&solved);
+    score_finished_design(
+        &applied,
+        &solved,
+        &planes,
+        material,
+        ScoringSetup {
+            weights,
+            fidelity: ObjectiveFidelity::Full,
+            lighting: CANONICAL_LIGHTING_PRESET,
+        },
+        None,
+    )
+    .tone
+    .expect("a Full scoring reports the tone")
 }
 
 #[test]
@@ -140,8 +169,10 @@ fn lighten_dark_rough_ends_no_darker_than_it_starts() {
     let result = run(&dark, &config(weights, 80));
     assert_eq!(result.tone_goal, Some(ToneGoal::Lighter));
     let before = result.tone_before.expect("the start is toned");
-    if let Some(best) = result.best_candidate() {
-        let after = best.tone.expect("a candidate is toned");
+    // The run may find nothing; every candidate it does return, measured afresh on the
+    // applied design, ends no darker than the start.
+    for kept in &result.candidates {
+        let after = applied_tone(kept, &dark, &weights);
         assert!(
             after.l_star >= before.l_star - 1e-3,
             "L* went from {} to {}",
@@ -161,8 +192,10 @@ fn intensify_pale_rough_ends_no_paler_than_it_starts() {
     let result = run(&pale, &config(weights, 80));
     assert_eq!(result.tone_goal, Some(ToneGoal::Deeper));
     let before = result.tone_before.expect("the start is toned");
-    if let Some(best) = result.best_candidate() {
-        let after = best.tone.expect("a candidate is toned");
+    // The run may find nothing; every candidate it does return, measured afresh on the
+    // applied design, ends no paler than the start.
+    for kept in &result.candidates {
+        let after = applied_tone(kept, &pale, &weights);
         assert!(
             after.chroma >= before.chroma - 1e-3,
             "C* went from {} to {}",

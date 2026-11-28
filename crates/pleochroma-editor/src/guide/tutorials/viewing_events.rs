@@ -16,8 +16,8 @@
 /// clicked in the Solid or Diagram view.
 pub const TIER_SELECTED: &str = "tier_selected";
 
-/// A facet that belongs to a tier was clicked in any Edit mode of the Solid viewport (Solid,
-/// Path-Traced, Ray-Traced or their Solid combinations) or in the Diagram view.
+/// A facet that belongs to a tier was clicked in the picture's Solid layer (Solid, Solid + Path,
+/// Solid + Ray) or in the Diagram view.
 pub const FACET_PICKED: &str = "facet_picked";
 
 /// The Snap pill was clicked.
@@ -69,7 +69,8 @@ pub const DIAGRAM_EXPORTED: &str = "diagram_exported";
 /// The design was saved to its `.psdd` file.
 pub const DESIGN_SAVED: &str = "design_saved";
 
-/// A different design replaced the open one: New Design, Load Selected or Open.
+/// A different design replaced the open one: New Design, a click on a library design, Load
+/// Selected or Open.
 pub const DESIGN_REPLACED: &str = "design_replaced";
 
 /// Designs were imported into the library.
@@ -162,10 +163,10 @@ pub const PATTERN_TEMPLATE_PICKED: &str = "pattern_template_picked";
 /// (`gui/color_pattern/actions.rs`).
 pub const PATTERN_SAVED: &str = "pattern_saved";
 
-/// The Live Render tab was shown.
+/// The Design place was shown with the picture left as it was (`commands::show_design_picture`).
 pub const LIVE_RENDER_OPENED: &str = "live_render_opened";
 
-/// A lighting rig was chosen, in the Live Render toolbar or the Lighting & Environment tab.
+/// A lighting rig was chosen in the Lighting tab.
 pub const LIGHTING_PRESET_CHOSEN: &str = "lighting_preset_chosen";
 
 /// The lighting on screen was saved for the open design.
@@ -254,7 +255,7 @@ pub const HELP_OPENED: &str = "help_opened";
 /// The glossary opened.
 pub const GLOSSARY_OPENED: &str = "glossary_opened";
 
-/// The export dialog of Live Render opened (`gui/render/render_export/wiring.rs`).
+/// The picture's export dialog opened (`gui/render/render_export/wiring.rs`).
 pub const RENDER_EXPORT_OPENED: &str = "render_export_opened";
 
 /// Add to Queue stored a picture or a tilt video as a render job (`gui/render_jobs`).

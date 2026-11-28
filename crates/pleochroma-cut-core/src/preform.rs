@@ -25,6 +25,13 @@ use glam::DVec3;
 use pleochroma::geometry::stone_metrics::measure_solid;
 use std::sync::Arc;
 
+/// The fewest walls a [`PreformShape::Cylinder`] has: a triangular prism.
+pub const MIN_CYLINDER_SIDES: usize = 3;
+
+/// The most walls a [`PreformShape::Cylinder`] has: the bound a design file's preform is
+/// read with.
+pub const MAX_CYLINDER_SIDES: usize = 720;
+
 /// A convex plane set that is a preform of its own.
 ///
 /// It is the piece of rough a planned stone comes from (the Rough Planner's sawn piece box,
@@ -52,8 +59,9 @@ pub enum PreformShape {
     /// ellipse, generalizing the "circumscribed polygon" construction
     /// `StandardGemCuts::standard_round_brilliant` uses for its 16-facet girdle wall.
     ///
-    /// `sides` should be at least 3; [`PreformSpec::planes`] clamps a smaller value
-    /// up rather than producing a degenerate/unbounded arrangement, since an editor
+    /// `sides` should be between [`MIN_CYLINDER_SIDES`] and [`MAX_CYLINDER_SIDES`];
+    /// [`PreformSpec::planes`] clamps a value outside that into it rather than producing a
+    /// degenerate/unbounded arrangement or one with a plane per tooth of an absurd gear, since an editor
     /// calling this mid-keystroke (e.g. a "fold count" field being typed) should
     /// never see a crash or an empty viewport.
     Cylinder { sides: usize },
@@ -174,12 +182,17 @@ impl PreformSpec {
     /// convention [`pleochroma::geometry::stone_metrics::measure_solid`] and
     /// [`pleochroma::geometry::stone_metrics::build_solid_mesh`] take.
     ///
-    /// Always a valid, finite, closed solid on its own (at least a
-    /// triangular prism, 5 planes) -- this is the property
+    /// A finite, closed solid on its own (at least a triangular prism, 5 planes) when the
+    /// three sizes are finite and above zero ([`Self::sizes_usable`]) -- this is the property
     /// [`crate::design::Design`] relies on to guarantee a fresh design (no
-    /// facets yet) already renders as a real stone. A [`PreformShape::Planes`]
+    /// facets yet) already renders as a real stone. A size that is zero, negative or not a
+    /// number gives planes that do not close, which the solid status reports like any other
+    /// open arrangement. A [`PreformShape::Planes`]
     /// preform returns its set as it is (closed by construction,
     /// [`Self::from_planes`] checks), with no `+Y`/`-Y` planes added.
+    ///
+    /// A [`PreformShape::Cylinder`] has between [`MIN_CYLINDER_SIDES`] and
+    /// [`MAX_CYLINDER_SIDES`] walls: a side count outside that is clamped.
     #[must_use]
     pub fn planes(&self) -> Vec<(DVec3, f64)> {
         let half_length = self.half_width * self.length_over_width;
@@ -193,8 +206,8 @@ impl PreformSpec {
                 (DVec3::NEG_Z, half_length),
             ],
             PreformShape::Cylinder { sides } => {
-                let sides = (*sides).max(3);
-                let mut walls = Vec::with_capacity(sides);
+                let sides = (*sides).clamp(MIN_CYLINDER_SIDES, MAX_CYLINDER_SIDES);
+                let mut walls = Vec::with_capacity(sides + 2);
                 for i in 0..sides {
                     let phi = std::f64::consts::TAU * (i as f64) / (sides as f64);
                     let (sin_phi, cos_phi) = phi.sin_cos();
@@ -211,6 +224,30 @@ impl PreformSpec {
         planes.push((DVec3::Y, half_depth));
         planes.push((DVec3::NEG_Y, half_depth));
         planes
+    }
+
+    /// How many planes [`Self::planes`] returns, without building them.
+    #[must_use]
+    pub fn plane_count(&self) -> usize {
+        match &self.shape {
+            PreformShape::Planes(set) => set.planes.len(),
+            PreformShape::Block => 6,
+            PreformShape::Cylinder { sides } => {
+                (*sides).clamp(MIN_CYLINDER_SIDES, MAX_CYLINDER_SIDES) + 2
+            }
+        }
+    }
+
+    /// Whether the three size fields are finite numbers above zero: the sizes
+    /// [`Self::planes`] closes a solid for.
+    #[must_use]
+    pub const fn sizes_usable(&self) -> bool {
+        self.half_width.is_finite()
+            && self.half_width > 0.0
+            && self.length_over_width.is_finite()
+            && self.length_over_width > 0.0
+            && self.depth.is_finite()
+            && self.depth > 0.0
     }
 
     /// [`Self::planes`], but with the rough's vertical (`y`) span shifted by
@@ -407,6 +444,43 @@ mod tests {
         assert_eq!(set.source(), Some("plan 'x'"));
         assert_eq!(block.source(), None);
         assert_eq!(PreformSpec::cylinder(8, 1.0, 1.0, 1.0).source(), None);
+    }
+
+    /// `plane_count` is the length of `planes` for every shape, and a side count above the
+    /// bound is clamped down to it.
+    #[test]
+    fn plane_count_is_the_number_of_planes() {
+        let block = PreformSpec::block(1.0, 1.0, 1.0);
+        let set = PreformSpec::from_planes(block.planes(), String::new()).unwrap();
+        for preform in [
+            block,
+            set,
+            PreformSpec::cylinder(0, 1.0, 1.0, 1.0),
+            PreformSpec::cylinder(96, 1.0, 1.0, 1.0),
+            PreformSpec::cylinder(MAX_CYLINDER_SIDES + 1, 1.0, 1.0, 1.0),
+            PreformSpec::cylinder(usize::MAX, 1.0, 1.0, 1.0),
+        ] {
+            assert_eq!(preform.plane_count(), preform.planes().len());
+            assert_eq!(preform.plane_count(), preform.planes_offset(0.1).len());
+        }
+        assert_eq!(
+            PreformSpec::cylinder(usize::MAX, 1.0, 1.0, 1.0).plane_count(),
+            MAX_CYLINDER_SIDES + 2
+        );
+    }
+
+    /// Only finite sizes above zero are usable sizes.
+    #[test]
+    fn sizes_are_usable_when_finite_and_above_zero() {
+        assert!(PreformSpec::block(1.0, 1.5, 0.8).sizes_usable());
+        for bad in [
+            PreformSpec::block(0.0, 1.0, 1.0),
+            PreformSpec::block(1.0, -1.0, 1.0),
+            PreformSpec::block(1.0, 1.0, f64::NAN),
+            PreformSpec::cylinder(8, f64::INFINITY, 1.0, 1.0),
+        ] {
+            assert!(!bad.sizes_usable(), "{bad:?}");
+        }
     }
 
     /// A degenerate side count (0, 1, 2) must be clamped up to a valid

@@ -80,7 +80,7 @@ pub(super) fn start_remote_render(
     // A material that does not resolve makes the capture fail, so the wrong stone is never
     // sent to a worker. The render loop shows the refusal; here the dispatch is skipped and
     // the next settle retries.
-    let Ok(snapshot) = capture_live(render_ctx) else {
+    let Ok(snapshot) = SceneSnapshot::capture(render_ctx) else {
         return;
     };
     let scene = scene_state_from_snapshot(&snapshot, width, height);
@@ -266,16 +266,6 @@ pub(super) fn connection_is_stale(
     }
 }
 
-/// The scene a live chunk traces: [`SceneSnapshot::capture`] with the stone pose the Live Render
-/// tab shows ([`RenderContext::effective_stone_pose`]), so a settle while the Edit tab's traced
-/// mode is shown dispatches the stone as designed, as the local tracer draws it. An export takes
-/// the raw Live Render pose instead.
-fn capture_live(render_ctx: &Arc<Mutex<RenderContext>>) -> Result<SceneSnapshot, String> {
-    let mut snapshot = SceneSnapshot::capture(render_ctx)?;
-    snapshot.stone_pose = RenderContext::lock(render_ctx).effective_stone_pose();
-    Ok(snapshot)
-}
-
 /// Builds the fully resolved `pleochroma_net::SceneState` a remote worker renders from a
 /// local `SceneSnapshot` and the session's resolution. Every field is a resolved value,
 /// since the worker cannot look up names or ids (see `pleochroma_net::scene::SceneState`).
@@ -375,29 +365,31 @@ mod tests {
         );
     }
 
-    /// The live chunks carry the pose the Live Render tab shows, and the stone as designed while
-    /// the Edit tab is shown; the planes stay as designed either way (the worker turns them).
+    /// The live chunks carry the Stone Pose the viewport shows, whichever tab asks; the planes stay
+    /// as designed (the worker turns them), and an unposed stone sends the identity.
     #[test]
-    fn the_live_dispatch_scene_carries_the_stone_pose_of_the_live_tab_only() {
+    fn the_live_dispatch_scene_carries_the_stone_pose_beside_the_designed_planes() {
         let pose = pleochroma::render_setup::StonePose {
             tilt_deg: 60.0,
             turn_deg: 30.0,
             spin_deg: 5.0,
         };
         let planes = pleochroma::geometry::cuts::StandardGemCuts::standard_round_brilliant();
-        let scene_for = |live_tab_shown: bool| {
-            let ctx = Arc::new(Mutex::new(RenderContext {
-                stone_pose: pose,
-                live_tab_shown,
+        let scene_for = |stone_pose| {
+            let ctx = Mutex::new(RenderContext {
+                stone_pose,
                 ..Default::default()
-            }));
-            let snapshot = capture_live(&ctx).expect("default resolves");
+            });
+            let snapshot = SceneSnapshot::capture(&ctx).expect("default resolves");
             scene_state_from_snapshot(&snapshot, 64, 64)
         };
-        let live = scene_for(true);
-        assert_eq!(live.stone_pose, pose.to_array());
-        assert_eq!(live.planes, planes, "the planes stay as designed");
-        assert_eq!(scene_for(false).stone_pose, [0.0, 0.0, 0.0]);
+        let posed = scene_for(pose);
+        assert_eq!(posed.stone_pose, pose.to_array());
+        assert_eq!(posed.planes, planes, "the planes stay as designed");
+        assert_eq!(
+            scene_for(pleochroma::render_setup::StonePose::IDENTITY).stone_pose,
+            [0.0, 0.0, 0.0]
+        );
     }
 
     #[test]

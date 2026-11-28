@@ -1,4 +1,4 @@
-//! Golden capture scenes: fixed list of 11 scenes used for GPU golden image capture
+//! Golden capture scenes: fixed list of 13 scenes used for GPU golden image capture
 //! and equivalence verification against baseline megakernel runs.
 //!
 //! Every scene returns a [`SceneBundle`] specifying:
@@ -7,6 +7,8 @@
 //! - 12 maximum bounces (except Scene 10, which forces 3 max bounces to test survivors)
 //! - Scene 11 is the only scene that combines an HDR environment with scattering: Studio
 //!   scenes have next-event estimation off, so scenes 5 and 6 cannot see NEE or MIS bugs.
+//! - Scenes 12 and 13 are scenes 1 and 3 with exit collection, the estimator every application
+//!   runs by default; every other scene runs `Branching`, the library default.
 //! - Sample offset 0
 //! - Standard round brilliant cut (57 facets)
 //! - Standard camera pose: `Camera::new(0.35, 0.28, 5.0, 18.0)`
@@ -15,7 +17,7 @@ use pleochroma::{
     geometry::{GpuFacetPlane, StandardGemCuts, girdle_facet_finishes},
     optics::{
         materials::GemMaterial,
-        raytracer::{Camera, EnvironmentSource, FacetFinish, LightingPreset},
+        raytracer::{Camera, EnvironmentSource, Estimator, FacetFinish, LightingPreset},
     },
     renderer::{env_map::EnvironmentMap, frame_scene::FrameScene},
 };
@@ -73,6 +75,9 @@ pub struct SceneBundle {
     pub sample_offset: u32,
     /// Lighting environment source.
     pub environment: SceneEnvironment,
+    /// The estimator the renderer is asked for: the golden of `Branching` keeps its values,
+    /// exit collection has its own scenes.
+    pub estimator: Estimator,
 }
 
 impl SceneBundle {
@@ -118,6 +123,7 @@ pub fn synthetic_harness_hdr_map() -> EnvironmentMap {
 pub fn scene_01_diamond_daylight() -> SceneBundle {
     SceneBundle {
         name: "scene01_diamond_daylight",
+        estimator: Estimator::Branching,
         description: "Diamond, Studio Daylight",
         camera: default_camera(),
         width: DEFAULT_WIDTH,
@@ -137,6 +143,7 @@ pub fn scene_01_diamond_daylight() -> SceneBundle {
 pub fn scene_02_spinel_preset4() -> SceneBundle {
     SceneBundle {
         name: "scene02_spinel_preset4",
+        estimator: Estimator::Branching,
         description: "Spinel, Studio Preset 4 (Window Daylight)",
         camera: default_camera(),
         width: DEFAULT_WIDTH,
@@ -156,6 +163,7 @@ pub fn scene_02_spinel_preset4() -> SceneBundle {
 pub fn scene_03_zircon() -> SceneBundle {
     SceneBundle {
         name: "scene03_zircon",
+        estimator: Estimator::Branching,
         description: "Zircon (Uniaxial)",
         camera: default_camera(),
         width: DEFAULT_WIDTH,
@@ -175,6 +183,7 @@ pub fn scene_03_zircon() -> SceneBundle {
 pub fn scene_04_biaxial() -> SceneBundle {
     SceneBundle {
         name: "scene04_topaz_biaxial",
+        estimator: Estimator::Branching,
         description: "Topaz (Biaxial)",
         camera: default_camera(),
         width: DEFAULT_WIDTH,
@@ -194,6 +203,7 @@ pub fn scene_04_biaxial() -> SceneBundle {
 pub fn scene_05_scattering() -> SceneBundle {
     SceneBundle {
         name: "scene05_ruby_scattering",
+        estimator: Estimator::Branching,
         description: "Ruby with Scattering (sigma_s = 1.0, g = 0.3)",
         camera: default_camera(),
         width: DEFAULT_WIDTH,
@@ -217,6 +227,7 @@ pub fn scene_06_spinel_frosted_girdle() -> SceneBundle {
     let facet_finishes = girdle_facet_finishes(&planes);
     SceneBundle {
         name: "scene06_spinel_frosted_girdle",
+        estimator: Estimator::Branching,
         description: "Spinel with Frosted Girdle",
         camera: default_camera(),
         width: DEFAULT_WIDTH,
@@ -236,6 +247,7 @@ pub fn scene_06_spinel_frosted_girdle() -> SceneBundle {
 pub fn scene_07_diamond_hdr() -> SceneBundle {
     SceneBundle {
         name: "scene07_diamond_hdr",
+        estimator: Estimator::Branching,
         description: "Diamond under Synthetic HDR Map",
         camera: default_camera(),
         width: DEFAULT_WIDTH,
@@ -255,6 +267,7 @@ pub fn scene_07_diamond_hdr() -> SceneBundle {
 pub fn scene_08_moissanite_dispersion() -> SceneBundle {
     SceneBundle {
         name: "scene08_moissanite_dispersion",
+        estimator: Estimator::Branching,
         description: "Synthetic Moissanite (Dispersion and Exit Splits)",
         camera: default_camera(),
         width: DEFAULT_WIDTH,
@@ -275,6 +288,7 @@ pub fn scene_08_moissanite_dispersion() -> SceneBundle {
 pub fn scene_09_zoned() -> SceneBundle {
     SceneBundle {
         name: "scene09_zoned_bicolor",
+        estimator: Estimator::Branching,
         description: "Zoned Stone (Bicolor)",
         camera: default_camera(),
         width: DEFAULT_WIDTH,
@@ -294,6 +308,7 @@ pub fn scene_09_zoned() -> SceneBundle {
 pub fn scene_10_diamond_max_bounces_3() -> SceneBundle {
     SceneBundle {
         name: "scene10_diamond_max_bounces_3",
+        estimator: Estimator::Branching,
         description: "Diamond with Max Bounces 3 (Forces Survivors)",
         camera: default_camera(),
         width: DEFAULT_WIDTH,
@@ -315,6 +330,7 @@ pub fn scene_10_diamond_max_bounces_3() -> SceneBundle {
 pub fn scene_11_scattering_hdr() -> SceneBundle {
     SceneBundle {
         name: "scene11_ruby_scattering_hdr",
+        estimator: Estimator::Branching,
         description: "Ruby with Scattering under Synthetic HDR Map (sigma_s = 1.0, g = 0.3)",
         camera: default_camera(),
         width: DEFAULT_WIDTH,
@@ -331,7 +347,30 @@ pub fn scene_11_scattering_hdr() -> SceneBundle {
     }
 }
 
-/// Returns the fixed list of all 11 scenes.
+/// Scene 12: scene 1 with exit collection, the estimator the applications run by default. A
+/// convex stone under a studio rig takes the collect variant of every pipeline.
+#[must_use]
+pub fn scene_12_diamond_collect() -> SceneBundle {
+    SceneBundle {
+        name: "scene12_diamond_collect",
+        description: "Diamond, Studio Daylight, Exit Collection",
+        estimator: Estimator::ExitCollection,
+        ..scene_01_diamond_daylight()
+    }
+}
+
+/// Scene 13: scene 3 (Zircon, uniaxial) with exit collection.
+#[must_use]
+pub fn scene_13_zircon_collect() -> SceneBundle {
+    SceneBundle {
+        name: "scene13_zircon_collect",
+        description: "Zircon (Uniaxial), Exit Collection",
+        estimator: Estimator::ExitCollection,
+        ..scene_03_zircon()
+    }
+}
+
+/// Returns the fixed list of all 13 scenes.
 #[must_use]
 pub fn all_scenes() -> Vec<SceneBundle> {
     vec![
@@ -346,6 +385,8 @@ pub fn all_scenes() -> Vec<SceneBundle> {
         scene_09_zoned(),
         scene_10_diamond_max_bounces_3(),
         scene_11_scattering_hdr(),
+        scene_12_diamond_collect(),
+        scene_13_zircon_collect(),
     ]
 }
 
@@ -356,7 +397,7 @@ mod tests {
     #[test]
     fn scene_names_are_unique_and_count_matches_the_documentation() {
         let scenes = all_scenes();
-        assert_eq!(scenes.len(), 11);
+        assert_eq!(scenes.len(), 13);
         let mut names: Vec<_> = scenes.iter().map(|s| s.name).collect();
         names.sort_unstable();
         names.dedup();
@@ -368,6 +409,20 @@ mod tests {
         let s = scene_11_scattering_hdr();
         assert!(matches!(s.environment, SceneEnvironment::Hdr(_)));
         assert!(s.material.scattering_sigma_s > 0.0);
+    }
+
+    #[test]
+    fn exit_collection_has_its_own_scenes_and_the_rest_stay_branching() {
+        let scenes = all_scenes();
+        let collecting: Vec<&str> = scenes
+            .iter()
+            .filter(|s| s.estimator == Estimator::ExitCollection)
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(
+            collecting,
+            ["scene12_diamond_collect", "scene13_zircon_collect"]
+        );
     }
 
     #[test]

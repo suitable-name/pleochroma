@@ -177,8 +177,7 @@ fn follow_selection(window: &AppWindow, state: &Shared) {
         let selected = app.selected_tier;
         let name = selected
             .and_then(|tier| app.session.design.tiers.get(tier))
-            .map(|found| found.name.clone())
-            .unwrap_or_default();
+            .map_or_default(|found| found.name.clone());
         (selected, name)
     };
     ui::with(|ui| ui.sheet = selected);

@@ -1,4 +1,4 @@
-//! Initial main-window size that fits the monitor it opens on, plus the Edit sub-tab's
+//! Initial main-window size that fits the monitor it opens on, plus the side panel's
 //! per-screen layout default that rides along with it.
 //!
 //! `ui/app.slint` asks for a 1600 x 900 logical window, which is the comfortable
@@ -11,7 +11,7 @@
 //! around (see the sizing notes at the top of `ui/app.slint`).
 //!
 //! The same fit pass also decides whether the resulting window is small enough that
-//! the Edit sub-tab should start with its inspector collapsed and its dock narrower --
+//! the Tiers tab should start with its inspector collapsed and its dock narrower --
 //! see [`apply_small_screen_layout_default`].
 
 use crate::{EditorModel, MainWindow};
@@ -28,20 +28,20 @@ const PREFERRED_HEIGHT: f32 = 900.0;
 const MAX_WIDTH_FRACTION: f32 = 0.94;
 const MAX_HEIGHT_FRACTION: f32 = 0.88;
 
-/// Below this fitted window height, the Edit sub-tab starts with its inspector
+/// Below this fitted window height, the Tiers tab starts with its inspector
 /// collapsed and its dock narrower -- a laptop/small-monitor default so a shorter
 /// combined viewport+dock column leads with the tier table, not the inspector's own
 /// fixed-height panel. Applied only once (at startup) and only while the user has
 /// never adjusted the layout themselves -- see [`apply_small_screen_layout_default`].
 const SMALL_SCREEN_HEIGHT_THRESHOLD: f32 = 820.0;
-/// The Edit sub-tab's dock width applied under [`SMALL_SCREEN_HEIGHT_THRESHOLD`] --
+/// The Tiers tab's dock width applied under [`SMALL_SCREEN_HEIGHT_THRESHOLD`] --
 /// narrower than `AppSettings::DEFAULT_EDITOR_DOCK_WIDTH` (640px) so the viewport
 /// still gets reasonable room on a shorter/narrower monitor.
 const SMALL_SCREEN_DOCK_WIDTH: f32 = 600.0;
 
 /// Shrinks the freshly shown main window so it fits its monitor.
 ///
-/// It also (see [`apply_small_screen_layout_default`]) applies the Edit sub-tab's small-screen
+/// It also (see [`apply_small_screen_layout_default`]) applies the Tiers tab's small-screen
 /// layout default if this is a small enough screen and the user has never touched the
 /// layout themselves.
 ///
@@ -103,7 +103,7 @@ pub fn fit_initial_window_size(ui: &MainWindow, editor_layout_touched: bool) {
     });
 }
 
-/// Applies the Edit sub-tab's small-screen layout default -- inspector collapsed,
+/// Applies the Tiers tab's small-screen layout default -- inspector collapsed,
 /// dock narrowed to [`SMALL_SCREEN_DOCK_WIDTH`] -- when `fitted_height` is below
 /// [`SMALL_SCREEN_HEIGHT_THRESHOLD`] and `editor_layout_touched` is `false`. A no-op
 /// once the user has ever dragged a split handle or toggled a section themselves

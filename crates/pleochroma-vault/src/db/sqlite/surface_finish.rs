@@ -13,13 +13,17 @@
 //! `diagram_details` re-sync leaves them alone. A design without a row has the ideal polish
 //! everywhere, which is also what every design that predates the tables reads as.
 
-use super::Database;
+use super::{
+    Database,
+    preview_axis::{DesignFileTables, tolerate_missing_table},
+};
 use crate::model::surface_finish::{
     StoredEdgeAbrasion, StoredSurfaceFinish, StoredSurfaceGrade, StoredTierSurface,
 };
 use anyhow::{Context, Result};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
+use tracing::warn;
 
 /// The `slot` of a row that holds the tier's own grade rather than a facet's.
 const TIER_SLOT: i64 = -1;
@@ -27,7 +31,7 @@ const TIER_SLOT: i64 = -1;
 /// The `CREATE TABLE IF NOT EXISTS` text of both tables. No BLOB column, so no `__reordered`
 /// variant. `slot` is [`TIER_SLOT`] for the tier's own grade, else the facet's slot in the
 /// tier's index list.
-const SURFACE_FINISH_TABLES_SQL: &str = "
+pub(super) const SURFACE_FINISH_TABLES_SQL: &str = "
     CREATE TABLE IF NOT EXISTS diagram_surface_finish (
         entry_id INTEGER NOT NULL,
         tier INTEGER NOT NULL,
@@ -59,60 +63,20 @@ impl Database {
     /// nothing to any existing table; naturally idempotent via `CREATE TABLE IF NOT EXISTS`.
     ///
     /// When this call creates the tables, they are filled once from the design files the
-    /// library stores ([`Self::backfill_surface_finish`]), so existing renders show the finish
-    /// their design file states.
+    /// library stores, so existing renders show the finish their design file states. Creating
+    /// and filling are one transaction, in the pass that `Self::migrate_preview_axis_table`
+    /// documents (which has normally created and filled these tables already).
     ///
     /// # Errors
     ///
     /// Returns an error if creating the tables fails. A design file that cannot be read is
-    /// skipped (it states no finish), not an error.
+    /// logged and skipped (it states no finish), not an error.
     pub(in crate::db::sqlite) fn migrate_surface_finish_tables(&self) -> Result<()> {
-        let existed = self.surface_finish_table_exists()?;
-        self.conn
-            .execute_batch(SURFACE_FINISH_TABLES_SQL)
-            .context("Failed to create the surface finish tables")?;
-        if !existed {
-            self.backfill_surface_finish()?;
-        }
-        Ok(())
-    }
-
-    /// Records the surface finish of every entry whose stored design file (an attached `.psdd`;
-    /// the first one, in attachment order) states one. Entries without a design
-    /// file, or whose file states none, get no row.
-    fn backfill_surface_finish(&self) -> Result<()> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT dd.entry_id, af.name, af.content
-                 FROM attached_files af
-                 JOIN diagram_details dd ON dd.id = af.detail_id
-                 WHERE lower(af.name) LIKE '%.psdd'
-                 ORDER BY dd.entry_id, af.id",
-            )
-            .context("Failed to prepare the surface-finish backfill query")?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
-                ))
-            })
-            .context("Failed to run the surface-finish backfill query")?;
-        let mut done = std::collections::BTreeSet::new();
-        for row in rows {
-            let (entry_id, name, content) =
-                row.context("Failed to read a design file for the surface-finish backfill")?;
-            if !crate::local::is_native_design_name(&name) || !done.insert(entry_id) {
-                continue;
-            }
-            let finish = crate::local::surface_finish_of_bytes(&content);
-            if !finish.is_empty() {
-                self.set_diagram_surface_finish(entry_id, &finish)?;
-            }
-        }
-        Ok(())
+        self.migrate_design_file_tables(DesignFileTables {
+            axes: false,
+            finish: true,
+            effects: false,
+        })
     }
 
     /// Replaces the surface finish of design `entry_id` with `finish`; an empty finish makes
@@ -132,44 +96,11 @@ impl Database {
         entry_id: i64,
         finish: &StoredSurfaceFinish,
     ) -> Result<()> {
-        let finish = finish.clone().normalised();
         let tx = self
             .conn
             .unchecked_transaction()
             .context("Failed to start the surface finish transaction")?;
-        tx.execute(
-            "DELETE FROM diagram_surface_finish WHERE entry_id = ?1",
-            params![entry_id],
-        )
-        .with_context(|| {
-            format!("Failed to clear the surface finish of diagram entry {entry_id}")
-        })?;
-        tx.execute(
-            "DELETE FROM diagram_edge_abrasion WHERE entry_id = ?1",
-            params![entry_id],
-        )
-        .with_context(|| {
-            format!("Failed to clear the edge abrasion of diagram entry {entry_id}")
-        })?;
-        for tier in &finish.tiers {
-            let position = i64::from(tier.tier);
-            if !tier.grade.is_ideal() {
-                insert_grade(&tx, entry_id, position, TIER_SLOT, &tier.grade)?;
-            }
-            for (slot, grade) in &tier.facets {
-                insert_grade(&tx, entry_id, position, i64::from(*slot), grade)?;
-            }
-        }
-        if let Some(edge) = finish.edge {
-            tx.execute(
-                "INSERT INTO diagram_edge_abrasion (entry_id, width, alpha, halo_rq_nm)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![entry_id, edge.width, edge.alpha, edge.halo_rq_nm],
-            )
-            .with_context(|| {
-                format!("Failed to store the edge abrasion of diagram entry {entry_id}")
-            })?;
-        }
+        write_surface_finish(&tx, entry_id, finish)?;
         tx.commit().with_context(|| {
             format!("Failed to store the surface finish of diagram entry {entry_id}")
         })
@@ -185,30 +116,33 @@ impl Database {
     ///
     /// Returns an error if preparing or running an underlying query fails.
     pub fn diagram_surface_finish(&self, entry_id: i64) -> Result<StoredSurfaceFinish> {
-        if !self.surface_finish_table_exists()? {
+        let Some(rows) = tolerate_missing_table(
+            self.conn
+                .prepare_cached(
+                    "SELECT entry_id, tier, slot, surface, rq_nm, lap_deg, aniso, no_sweep, ground_alpha
+                     FROM diagram_surface_finish WHERE entry_id = ?1 ORDER BY tier, slot",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_map(params![entry_id], grade_of_row)?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .map(Some),
+            None,
+        )
+        .with_context(|| format!("Failed to read the surface finish of entry {entry_id}"))?
+        else {
             return Ok(StoredSurfaceFinish::default());
-        }
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT entry_id, tier, slot, surface, rq_nm, lap_deg, aniso, no_sweep, ground_alpha
-                 FROM diagram_surface_finish WHERE entry_id = ?1 ORDER BY tier, slot",
-            )
-            .context("Failed to prepare the surface finish query")?;
-        let rows = stmt
-            .query_map(params![entry_id], grade_of_row)
-            .with_context(|| format!("Failed to run the surface finish query of entry {entry_id}"))?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .with_context(|| format!("Failed to read the surface finish of entry {entry_id}"))?;
-        let edge = self
-            .conn
-            .query_row(
-                "SELECT width, alpha, halo_rq_nm FROM diagram_edge_abrasion WHERE entry_id = ?1",
-                params![entry_id],
-                edge_of_row,
-            )
-            .optional()
-            .with_context(|| format!("Failed to read the edge abrasion of entry {entry_id}"))?;
+        };
+        let edge = tolerate_missing_table(
+            self.conn
+                .prepare_cached(
+                    "SELECT width, alpha, halo_rq_nm FROM diagram_edge_abrasion
+                     WHERE entry_id = ?1",
+                )
+                .and_then(|mut stmt| stmt.query_row(params![entry_id], edge_of_row).optional()),
+            None,
+        )
+        .with_context(|| format!("Failed to read the edge abrasion of entry {entry_id}"))?;
         Ok(
             assemble(rows, edge.map(|edge| (entry_id, edge)).into_iter())
                 .remove(&entry_id)
@@ -226,61 +160,107 @@ impl Database {
     ///
     /// Returns an error if preparing or running an underlying query fails.
     pub fn all_diagram_surface_finish(&self) -> Result<BTreeMap<i64, StoredSurfaceFinish>> {
-        if !self.surface_finish_table_exists()? {
+        let Some(rows) = tolerate_missing_table(
+            self.conn
+                .prepare_cached(
+                    "SELECT entry_id, tier, slot, surface, rq_nm, lap_deg, aniso, no_sweep, ground_alpha
+                     FROM diagram_surface_finish ORDER BY entry_id, tier, slot",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_map([], grade_of_row)?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .map(Some),
+            None,
+        )
+        .context("Failed to read the stored surface finish")?
+        else {
             return Ok(BTreeMap::new());
-        }
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT entry_id, tier, slot, surface, rq_nm, lap_deg, aniso, no_sweep, ground_alpha
-                 FROM diagram_surface_finish ORDER BY entry_id, tier, slot",
-            )
-            .context("Failed to prepare the all-surface-finish query")?;
-        let rows = stmt
-            .query_map([], grade_of_row)
-            .context("Failed to run the all-surface-finish query")?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .context("Failed to read the stored surface finish")?;
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT width, alpha, halo_rq_nm, entry_id FROM diagram_edge_abrasion
-                 ORDER BY entry_id",
-            )
-            .context("Failed to prepare the all-edge-abrasion query")?;
-        let edges = stmt
-            .query_map([], |row| Ok((row.get::<_, i64>(3)?, edge_of_row(row)?)))
-            .context("Failed to run the all-edge-abrasion query")?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .context("Failed to read the stored edge abrasion")?;
+        };
+        let edges = tolerate_missing_table(
+            self.conn
+                .prepare_cached(
+                    "SELECT width, alpha, halo_rq_nm, entry_id FROM diagram_edge_abrasion
+                     ORDER BY entry_id",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_map([], |row| Ok((row.get::<_, i64>(3)?, edge_of_row(row)?)))?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                }),
+            Vec::new(),
+        )
+        .context("Failed to read the stored edge abrasion")?;
         Ok(assemble(rows, edges.into_iter()))
     }
+}
 
-    /// Whether `diagram_surface_finish` exists in this database (`diagram_edge_abrasion` is
-    /// created in the same step).
-    fn surface_finish_table_exists(&self) -> Result<bool> {
-        let found: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'diagram_surface_finish'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .context("Failed to look for the diagram_surface_finish table")?;
-        Ok(found.is_some())
+/// Replaces the surface finish of design `entry_id` on `conn`, which holds a transaction (or
+/// a savepoint of one): the old rows go, then `finish`, normalised, is written. A number of the
+/// finish that is not finite is stored as "not set", and an edge abrasion with a number that
+/// is not finite is left out (the `NOT NULL` columns would refuse it, and with it the whole
+/// finish).
+pub(super) fn write_surface_finish(
+    conn: &Connection,
+    entry_id: i64,
+    finish: &StoredSurfaceFinish,
+) -> Result<()> {
+    let finish = finish.clone().normalised();
+    conn.execute(
+        "DELETE FROM diagram_surface_finish WHERE entry_id = ?1",
+        params![entry_id],
+    )
+    .with_context(|| format!("Failed to clear the surface finish of diagram entry {entry_id}"))?;
+    conn.execute(
+        "DELETE FROM diagram_edge_abrasion WHERE entry_id = ?1",
+        params![entry_id],
+    )
+    .with_context(|| format!("Failed to clear the edge abrasion of diagram entry {entry_id}"))?;
+    for tier in &finish.tiers {
+        let position = i64::from(tier.tier);
+        if !tier.grade.is_ideal() {
+            insert_grade(conn, entry_id, position, TIER_SLOT, &tier.grade)?;
+        }
+        for (slot, grade) in &tier.facets {
+            insert_grade(conn, entry_id, position, i64::from(*slot), grade)?;
+        }
     }
+    if let Some(edge) = finish.edge {
+        if [edge.width, edge.alpha, edge.halo_rq_nm]
+            .iter()
+            .all(|value| value.is_finite())
+        {
+            conn.execute(
+                "INSERT INTO diagram_edge_abrasion (entry_id, width, alpha, halo_rq_nm)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![entry_id, edge.width, edge.alpha, edge.halo_rq_nm],
+            )
+            .with_context(|| {
+                format!("Failed to store the edge abrasion of diagram entry {entry_id}")
+            })?;
+        } else {
+            warn!(
+                "the edge abrasion of diagram entry {entry_id} has a number that is not finite and is not stored"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A stored number that is finite, else "not set": SQLite turns a bound NaN into `NULL`
+/// silently, so the reading is made here.
+fn finite(value: Option<f64>) -> Option<f64> {
+    value.filter(|v| v.is_finite())
 }
 
 /// Writes one grade row.
 fn insert_grade(
-    tx: &rusqlite::Transaction<'_>,
+    conn: &Connection,
     entry_id: i64,
     tier: i64,
     slot: i64,
     grade: &StoredSurfaceGrade,
 ) -> Result<()> {
-    tx.execute(
+    conn.execute(
         "INSERT INTO diagram_surface_finish
             (entry_id, tier, slot, surface, rq_nm, lap_deg, aniso, no_sweep, ground_alpha)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -289,11 +269,11 @@ fn insert_grade(
             tier,
             slot,
             grade.surface,
-            grade.rq_nm,
-            grade.lap_deg,
-            grade.aniso,
+            finite(grade.rq_nm),
+            finite(grade.lap_deg),
+            finite(grade.aniso),
             i64::from(grade.no_sweep),
-            grade.ground_alpha
+            finite(grade.ground_alpha)
         ],
     )
     .with_context(|| {
@@ -330,7 +310,8 @@ fn edge_of_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredEdgeAbrasion> 
 }
 
 /// The finishes the grade rows and the edge rows describe, keyed by entry id and normalised. A
-/// row with a tier or slot outside the stored ranges is skipped.
+/// row with a tier or slot outside the stored ranges is skipped and logged: the ideal polish
+/// it leaves in its place is the one reading that never claims a finish the file did not state.
 fn assemble(
     rows: Vec<GradeRow>,
     edges: impl Iterator<Item = (i64, StoredEdgeAbrasion)>,
@@ -338,6 +319,19 @@ fn assemble(
     let mut by_entry: BTreeMap<i64, BTreeMap<u32, StoredTierSurface>> = BTreeMap::new();
     for (entry_id, tier, slot, grade) in rows {
         let Ok(tier) = u32::try_from(tier) else {
+            warn!(
+                "a surface finish row of entry {entry_id} has the tier {tier}, which is out of range, and is skipped"
+            );
+            continue;
+        };
+        let slot = if slot == TIER_SLOT {
+            None
+        } else if let Ok(slot) = u32::try_from(slot) {
+            Some(slot)
+        } else {
+            warn!(
+                "a surface finish row of entry {entry_id} has the slot {slot}, which is out of range, and is skipped"
+            );
             continue;
         };
         let entry = by_entry
@@ -348,10 +342,9 @@ fn assemble(
                 tier,
                 ..StoredTierSurface::default()
             });
-        if slot == TIER_SLOT {
-            entry.grade = grade;
-        } else if let Ok(slot) = u32::try_from(slot) {
-            entry.facets.push((slot, grade));
+        match slot {
+            None => entry.grade = grade,
+            Some(slot) => entry.facets.push((slot, grade)),
         }
     }
     let mut finishes: BTreeMap<i64, StoredSurfaceFinish> = by_entry

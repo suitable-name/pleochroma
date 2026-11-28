@@ -10,10 +10,14 @@ use super::{
 use crate::{
     geometry::tool::ToolPrimitive,
     optics::{
-        fluorescence::Fluorescence,
+        absorption::AbsorptionBand,
+        fluorescence::{EmissionBand, Fluorescence, FluorescentEmitter},
+        inclusions::{FamilyKind, InclusionSet, ResolvedFamily},
         materials::GemMaterial,
         raytracer::{
-            FacetFinish, pixel_rotations,
+            FacetFinish,
+            environment::{TRAY_SHADOW_BANDS, TrayMirror, TrayShadowKey, TrayShadowMap},
+            pixel_rotations,
             surface::{EdgeAbrasion, FacetSurface, SurfaceScene},
         },
     },
@@ -272,6 +276,93 @@ fn opal_frosted_and_concave_stones_get_no_cache_and_render_as_if_off() {
         (&tools, fluorescence, SurfaceScene::IDEAL),
         PathCacheOff::ConcaveTiers,
         "concave",
+    );
+}
+
+/// The reason `PathCacheFrame::new` refuses `scene`, if it does.
+fn refusal(rig: &Rig, scene: &FrameScene<'_>, fluorescence: &Fluorescence) -> Option<PathCacheOff> {
+    PathCacheFrame::new(
+        scene,
+        &rig.soa,
+        (&[], fluorescence, SurfaceScene::IDEAL),
+        CacheOptions::default(),
+    )
+    .err()
+}
+
+/// The rules of the scene and of the material that `check_eligibility` does not read: the stone
+/// shadow and the tray reflection of the environment, oriented inclusions, and fluorescence.
+#[test]
+fn the_frame_refuses_a_stone_shadow_a_tray_reflection_inclusions_and_fluorescence() {
+    let rig = Rig::brilliant(glass());
+    let none = Fluorescence::none();
+    assert_eq!(refusal(&rig, &rig.scene(SIZE, 8), none), None);
+
+    let map = TrayShadowMap::from_parts(
+        -1.0,
+        [0.0; 2],
+        3.0,
+        1,
+        vec![1.0; TRAY_SHADOW_BANDS],
+        vec![[1.0; 3]],
+        TrayShadowKey(1),
+    );
+    let mirror = TrayMirror::new(-1.0, 0.04).expect("a valid mirror");
+    let shadowed = FrameScene {
+        environment: rig.scene(SIZE, 8).environment.with_tray_shadow(Some(&map)),
+        ..rig.scene(SIZE, 8)
+    };
+    assert_eq!(
+        refusal(&rig, &shadowed, none),
+        Some(PathCacheOff::StoneShadow)
+    );
+
+    let reflecting = FrameScene {
+        environment: rig
+            .scene(SIZE, 8)
+            .environment
+            .with_tray_mirror(Some(mirror)),
+        ..rig.scene(SIZE, 8)
+    };
+    assert_eq!(
+        refusal(&rig, &reflecting, none),
+        Some(PathCacheOff::TrayReflection)
+    );
+
+    // With both, the shadow is the first rule that fails.
+    let both = FrameScene {
+        environment: rig
+            .scene(SIZE, 8)
+            .environment
+            .with_tray_shadow(Some(&map))
+            .with_tray_mirror(Some(mirror)),
+        ..rig.scene(SIZE, 8)
+    };
+    assert_eq!(refusal(&rig, &both, none), Some(PathCacheOff::StoneShadow));
+
+    let needles = glass().with_inclusions(InclusionSet::new(&[ResolvedFamily {
+        kind: FamilyKind::Needle,
+        dir: Vec3::Y,
+        sigma: 0.5,
+        p: 0,
+        lobe: 0.3,
+        rho: 0.0,
+    }]));
+    assert!(needles.oriented_inclusions().is_some(), "the premise");
+    let included = scene_with(&rig, &[], &needles);
+    assert_eq!(
+        refusal(&rig, &included, none),
+        Some(PathCacheOff::OrientedInclusions)
+    );
+
+    let glowing = Fluorescence::new(vec![FluorescentEmitter {
+        excitation: vec![AbsorptionBand::new(400.0, 20.0, 1.0)],
+        emission: vec![EmissionBand::new(560.0, 20.0, 1.0)],
+        quantum_yield: 0.5,
+    }]);
+    assert_eq!(
+        refusal(&rig, &rig.scene(SIZE, 8), &glowing),
+        Some(PathCacheOff::Fluorescence)
     );
 }
 

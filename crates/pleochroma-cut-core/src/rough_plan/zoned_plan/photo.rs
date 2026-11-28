@@ -10,16 +10,18 @@
 //!
 //! | kind | channels | encoding | content |
 //! |---|---|---|---|
-//! | `transmittance` | 3 | `f16le` | camera RGB relative to the empty rig |
+//! | `transmittance` | 3 | `f32le` | camera RGB relative to the empty rig |
 //! | `variance` | 3 | `f32le` | its variance (infinite where nothing valid lay under a pixel) |
 //! | `coverage` | 1 | `f16le` | the valid share of each footprint |
 //! | `mask` | 1 | `u8` | the pixel flags (`photometry::flag`) |
 //! | `grid` | - | `json` | the working grid (size, origin, scale) |
 //!
 //! The blobs are stored uncompressed (the vault has no compressor): a 384 x 384 view is about
-//! 0.9 MB for the transmittance, 1.8 MB for the variance, 0.3 MB for the coverage and 0.1 MB
-//! for the mask. Half precision costs at most 0.05 % relative error on a transmittance in
-//! `[0, 1]`, far below the photo noise.
+//! 1.8 MB for the transmittance, 1.8 MB for the variance, 0.3 MB for the coverage and 0.1 MB
+//! for the mask. The transmittance is kept in single precision because half precision (up to
+//! 0.05 % relative error) is a quarter of the photo noise of a well exposed pixel and the stored
+//! variance does not include it; a view stored with half-float transmittance is still read.
+//! Every blob carries the size of the grid, and a blob whose size differs is refused.
 
 use crate::rough_plan::photometry::{PixelMask, ResampledImage, WorkingGrid};
 use std::fmt;
@@ -119,6 +121,15 @@ pub enum PhotoCodecError {
     Encoding(&'static str),
     /// The grid text is not usable.
     Grid(String),
+    /// A blob's stored size differs from the working grid's.
+    Dimensions {
+        /// The blob.
+        kind: &'static str,
+        /// The grid's size, width and height.
+        expected: (usize, usize),
+        /// The blob's size, width and height.
+        found: (u32, u32),
+    },
     /// The image is larger than a cache can hold.
     TooLarge,
 }
@@ -137,6 +148,15 @@ impl fmt::Display for PhotoCodecError {
             ),
             Self::Encoding(kind) => write!(f, "the cached {kind} image has an unexpected encoding"),
             Self::Grid(message) => write!(f, "the cached working grid is not usable: {message}"),
+            Self::Dimensions {
+                kind,
+                expected,
+                found,
+            } => write!(
+                f,
+                "the cached {kind} image is {} x {} pixels, the working grid is {} x {}",
+                found.0, found.1, expected.0, expected.1
+            ),
             Self::TooLarge => write!(f, "the working image is too large to cache"),
         }
     }
@@ -145,12 +165,12 @@ impl fmt::Display for PhotoCodecError {
 impl std::error::Error for PhotoCodecError {}
 
 /// The most pixels a cached view may have (a working grid is about 384 x 384).
-pub const MAX_CACHED_PIXELS: usize = 4096 * 4096;
+pub(crate) const MAX_CACHED_PIXELS: usize = 4096 * 4096;
 
 /// The IEEE binary16 bits of `value`, rounded to nearest even. Overflow gives infinity, and
 /// infinities and `NaN`s survive.
 #[must_use]
-pub const fn f32_to_f16_bits(value: f32) -> u16 {
+pub(crate) const fn f32_to_f16_bits(value: f32) -> u16 {
     let bits = value.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exponent = ((bits >> 23) & 0xff).cast_signed();
@@ -196,7 +216,7 @@ pub const fn f32_to_f16_bits(value: f32) -> u16 {
 
 /// The value of IEEE binary16 bits.
 #[must_use]
-pub fn f16_bits_to_f32(half: u16) -> f32 {
+pub(crate) fn f16_bits_to_f32(half: u16) -> f32 {
     let sign = u32::from(half & 0x8000) << 16;
     let exponent = u32::from((half >> 10) & 0x1f);
     let mantissa = u32::from(half & 0x03ff);
@@ -222,19 +242,25 @@ const fn clamped_byte(value: f32) -> u8 {
     value.round().clamp(0.0, 255.0) as u8
 }
 
-/// `samples` as bytes in `encoding` (`Json` is not a sample encoding and gives no bytes).
-/// `U8` rounds and clamps to `0..=255`.
-#[must_use]
-pub fn encode_samples(samples: &[f32], encoding: PhotoEncoding) -> Vec<u8> {
-    match encoding {
+/// `samples` as bytes in `encoding`. `U8` rounds and clamps to `0..=255`.
+///
+/// # Errors
+///
+/// [`PhotoCodecError::Encoding`] for `Json`, which is not a sample encoding.
+pub(crate) fn encode_samples(
+    samples: &[f32],
+    encoding: PhotoEncoding,
+    kind: &'static str,
+) -> Result<Vec<u8>, PhotoCodecError> {
+    Ok(match encoding {
         PhotoEncoding::F16 => samples
             .iter()
             .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
             .collect(),
         PhotoEncoding::F32 => samples.iter().flat_map(|v| v.to_le_bytes()).collect(),
         PhotoEncoding::U8 => samples.iter().map(|&v| clamped_byte(v)).collect(),
-        PhotoEncoding::Json => Vec::new(),
-    }
+        PhotoEncoding::Json => return Err(PhotoCodecError::Encoding(kind)),
+    })
 }
 
 /// The samples of `bytes`, `count` of them.
@@ -243,7 +269,7 @@ pub fn encode_samples(samples: &[f32], encoding: PhotoEncoding) -> Vec<u8> {
 ///
 /// [`PhotoCodecError::Size`] when the byte count does not match, [`PhotoCodecError::Encoding`]
 /// for `Json`.
-pub fn decode_samples(
+pub(crate) fn decode_samples(
     bytes: &[u8],
     encoding: PhotoEncoding,
     count: usize,
@@ -299,6 +325,7 @@ fn grid_from_text(text: &[u8]) -> Result<WorkingGrid, PhotoCodecError> {
             .get(key)
             .and_then(serde_json::Value::as_u64)
             .and_then(|v| usize::try_from(v).ok())
+            .filter(|&v| v > 0)
             .ok_or_else(|| bad(key))
     };
     let number = |v: &serde_json::Value| v.as_f64().filter(|n| n.is_finite());
@@ -329,9 +356,15 @@ fn dimension(value: usize) -> Result<u32, PhotoCodecError> {
 ///
 /// # Errors
 ///
-/// [`PhotoCodecError::TooLarge`] for an image above [`MAX_CACHED_PIXELS`] and
-/// [`PhotoCodecError::Size`] when the image's arrays do not match its grid.
+/// [`PhotoCodecError::TooLarge`] for an image of more than 4096 x 4096 pixels,
+/// [`PhotoCodecError::Grid`] for a grid without pixels and [`PhotoCodecError::Size`] when the
+/// image's arrays do not match its grid.
 pub fn blobs_from_resampled(image: &ResampledImage) -> Result<Vec<PhotoBlob>, PhotoCodecError> {
+    if image.grid.width == 0 || image.grid.height == 0 {
+        return Err(PhotoCodecError::Grid(
+            "the working grid has no pixels".to_owned(),
+        ));
+    }
     let pixels = image
         .grid
         .width
@@ -363,28 +396,27 @@ pub fn blobs_from_resampled(image: &ResampledImage) -> Result<Vec<PhotoBlob>, Ph
         encoding,
         data,
     };
-    let mask: Vec<f32> = image.mask.bits().iter().map(|&b| f32::from(b)).collect();
     Ok(vec![
         blob(
             kind::TRANSMITTANCE,
-            PhotoEncoding::F16,
-            encode_samples(&flat(&image.values), PhotoEncoding::F16),
+            PhotoEncoding::F32,
+            encode_samples(
+                &flat(&image.values),
+                PhotoEncoding::F32,
+                kind::TRANSMITTANCE,
+            )?,
         ),
         blob(
             kind::VARIANCE,
             PhotoEncoding::F32,
-            encode_samples(&flat(&image.variance), PhotoEncoding::F32),
+            encode_samples(&flat(&image.variance), PhotoEncoding::F32, kind::VARIANCE)?,
         ),
         blob(
             kind::COVERAGE,
             PhotoEncoding::F16,
-            encode_samples(&image.coverage, PhotoEncoding::F16),
+            encode_samples(&image.coverage, PhotoEncoding::F16, kind::COVERAGE)?,
         ),
-        blob(
-            kind::MASK,
-            PhotoEncoding::U8,
-            encode_samples(&mask, PhotoEncoding::U8),
-        ),
+        blob(kind::MASK, PhotoEncoding::U8, image.mask.bits().to_vec()),
         blob(
             kind::GRID,
             PhotoEncoding::Json,
@@ -397,7 +429,8 @@ pub fn blobs_from_resampled(image: &ResampledImage) -> Result<Vec<PhotoBlob>, Ph
 ///
 /// # Errors
 ///
-/// A missing blob, a wrong encoding or size, or an unusable grid.
+/// A missing blob, a wrong encoding or size, a blob whose stored size differs from the grid's,
+/// or an unusable grid.
 pub fn resampled_from_blobs(blobs: &[PhotoBlob]) -> Result<ResampledImage, PhotoCodecError> {
     let find = |kind: &'static str| {
         blobs
@@ -415,12 +448,31 @@ pub fn resampled_from_blobs(blobs: &[PhotoBlob]) -> Result<ResampledImage, Photo
         .checked_mul(grid.height)
         .filter(|&p| p <= MAX_CACHED_PIXELS)
         .ok_or(PhotoCodecError::TooLarge)?;
-    let samples = |kind: &'static str, expected: PhotoEncoding, channels: usize| {
+    for kind in [
+        kind::TRANSMITTANCE,
+        kind::VARIANCE,
+        kind::COVERAGE,
+        kind::MASK,
+        kind::GRID,
+    ] {
+        if let Some(blob) = blobs.iter().find(|b| b.kind == kind)
+            && (usize::try_from(blob.width).ok() != Some(grid.width)
+                || usize::try_from(blob.height).ok() != Some(grid.height))
+        {
+            return Err(PhotoCodecError::Dimensions {
+                kind,
+                expected: (grid.width, grid.height),
+                found: (blob.width, blob.height),
+            });
+        }
+    }
+    // `allowed` lists the encodings a blob of this kind may have; the blob's own is used.
+    let samples = |kind: &'static str, allowed: &[PhotoEncoding], channels: usize| {
         let blob = find(kind)?;
-        if blob.encoding != expected {
+        if !allowed.contains(&blob.encoding) {
             return Err(PhotoCodecError::Encoding(kind));
         }
-        decode_samples(&blob.data, expected, pixels * channels, kind)
+        decode_samples(&blob.data, blob.encoding, pixels * channels, kind)
     };
     let rgb = |flat: Vec<f32>| -> Vec<[f32; 3]> {
         flat.as_chunks::<3>()
@@ -429,20 +481,29 @@ pub fn resampled_from_blobs(blobs: &[PhotoBlob]) -> Result<ResampledImage, Photo
             .map(|c| [c[0], c[1], c[2]])
             .collect()
     };
-    let values = rgb(samples(kind::TRANSMITTANCE, PhotoEncoding::F16, 3)?);
-    let variance = rgb(samples(kind::VARIANCE, PhotoEncoding::F32, 3)?);
-    let coverage = samples(kind::COVERAGE, PhotoEncoding::F16, 1)?;
-    let mask_bytes = samples(kind::MASK, PhotoEncoding::U8, 1)?;
+    // A transmittance stored by an older build is half precision.
+    let values = rgb(samples(
+        kind::TRANSMITTANCE,
+        &[PhotoEncoding::F32, PhotoEncoding::F16],
+        3,
+    )?);
+    let variance = rgb(samples(kind::VARIANCE, &[PhotoEncoding::F32], 3)?);
+    let coverage = samples(kind::COVERAGE, &[PhotoEncoding::F16], 1)?;
+    let mask_blob = find(kind::MASK)?;
+    if mask_blob.encoding != PhotoEncoding::U8 {
+        return Err(PhotoCodecError::Encoding(kind::MASK));
+    }
+    if mask_blob.data.len() != pixels {
+        return Err(PhotoCodecError::Size {
+            kind: kind::MASK,
+            expected: pixels,
+            found: mask_blob.data.len(),
+        });
+    }
     let mut mask = PixelMask::new(grid.width, grid.height);
-    for (index, &flags) in mask_bytes.iter().enumerate() {
-        if flags > 0.0 {
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "flags were decoded from U8 samples, so they are whole numbers in 1..=255"
-            )]
-            let flag_bits = flags as u8;
-            mask.set(index % grid.width, index / grid.width, flag_bits);
+    for (index, &flags) in mask_blob.data.iter().enumerate() {
+        if flags > 0 {
+            mask.set(index % grid.width, index / grid.width, flags);
         }
     }
     Ok(ResampledImage {

@@ -3,10 +3,13 @@
 //! The geometry gate solves the design it judges itself, and can hand that solve back when the
 //! caller needs the tiers of the design it just certified.
 
-use super::{MeetPreservationBaseline, blame_candidate};
+use super::{MeetPreservationBaseline, SolvedGeometry, blame_candidate};
 use crate::{
     design::Design,
-    meet_preservation::{PreservationFacts, PreservationPolicy, PreservationViolation, provenance},
+    meet_preservation::{
+        PreservationFacts, PreservationPolicy, PreservationViolation, provenance,
+        telemetry::PhaseSlot,
+    },
 };
 use pleochroma::geometry::meet_solver::{SolveControl, SolvedTier};
 
@@ -25,6 +28,24 @@ impl MeetPreservationBaseline {
         policy: PreservationPolicy,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(PreservationFacts, Vec<SolvedTier>), PreservationViolation> {
+        self.validate_and_solve_with_geometry(candidate, policy, cancel)
+            .map(|certified| (certified.facts, certified.solved))
+    }
+
+    /// [`Self::validate_and_solve_with`] that also returns the plane list, the closed mesh and
+    /// the metrics of the certified design, all from the one arrangement walk the gate made,
+    /// so the caller arranges the design no second time.
+    ///
+    /// The facts and the refusals are those of [`Self::validate_and_solve_with`].
+    ///
+    /// # Errors
+    /// As [`Self::validate_with`].
+    pub fn validate_and_solve_with_geometry(
+        &self,
+        candidate: &Design,
+        policy: PreservationPolicy,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<SolvedGeometry, PreservationViolation> {
         self.validate_geometry_solved(
             candidate,
             policy,
@@ -42,30 +63,36 @@ impl MeetPreservationBaseline {
         check_authoring: bool,
     ) -> Result<PreservationFacts, PreservationViolation> {
         self.validate_geometry_solved(candidate, policy, control, check_authoring)
-            .map(|(facts, _)| facts)
+            .map(|certified| certified.facts)
     }
 
-    /// The gate proper: solve `candidate`, judge the solve, return both.
+    /// The gate proper: solve `candidate`, judge the solve, return everything it measured.
     fn validate_geometry_solved(
         &self,
         candidate: &Design,
         policy: PreservationPolicy,
         control: &SolveControl<'_>,
         check_authoring: bool,
-    ) -> Result<(PreservationFacts, Vec<SolvedTier>), PreservationViolation> {
+    ) -> Result<SolvedGeometry, PreservationViolation> {
         if control.is_cancelled() {
             return Err(PreservationViolation::Cancelled);
         }
         if check_authoring && !provenance::same_authoring(self.original(), candidate) {
             return Err(PreservationViolation::StaleCandidate);
         }
-        let _validation = self.telemetry.phase(3);
+        let _validation = self.telemetry.phase_slot(PhaseSlot::Validation);
         let solved = {
-            let _solve = self.telemetry.phase(2);
+            let _solve = self.telemetry.phase_slot(PhaseSlot::Solve);
             crate::meet_preservation::solve_checked_controlled(candidate, control)
                 .map_err(blame_candidate)?
         };
-        let facts = self.validate_solved(candidate, &solved, policy, control, None)?;
-        Ok((facts, solved))
+        let (facts, geometry) = self.validate_solved(candidate, &solved, policy, control, None)?;
+        Ok(SolvedGeometry {
+            facts,
+            solved,
+            planes: geometry.planes,
+            mesh: geometry.mesh,
+            metrics: geometry.metrics,
+        })
     }
 }

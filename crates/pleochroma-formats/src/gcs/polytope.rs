@@ -6,10 +6,11 @@
 //! half-space in input order (Sutherland-Hodgman). No hashing, no sorting by
 //! floating-point keys: the output depends only on the input order.
 
-/// Points within this signed distance outside a half-space count as inside.
+/// Points within this signed distance outside a half-space count as inside, for a
+/// solid of reach 1 (see [`polytope_faces`]: the tolerance scales with the reach).
 const CLIP_EPS: f64 = 1e-10;
 
-/// Consecutive polygon points closer than this are merged.
+/// Consecutive polygon points closer than this are merged, for a solid of reach 1.
 const MERGE_EPS: f64 = 1e-9;
 
 /// One half-space `normal·x <= offset` with a unit `normal`.
@@ -76,14 +77,15 @@ fn start_square(plane: HalfSpace, half: f64) -> Vec<[f64; 3]> {
         .collect()
 }
 
-/// Clips `polygon` to the half-space `clip` (Sutherland-Hodgman).
-fn clip_polygon(polygon: &[[f64; 3]], clip: HalfSpace) -> Vec<[f64; 3]> {
+/// Clips `polygon` to the half-space `clip` (Sutherland-Hodgman), counting a point up to
+/// `eps` outside as inside.
+fn clip_polygon(polygon: &[[f64; 3]], clip: HalfSpace, eps: f64) -> Vec<[f64; 3]> {
     let mut out = Vec::with_capacity(polygon.len() + 1);
     for (k, &current) in polygon.iter().enumerate() {
         let previous = polygon[(k + polygon.len() - 1) % polygon.len()];
         let d_cur = dot(clip.normal, current) - clip.offset;
         let d_prev = dot(clip.normal, previous) - clip.offset;
-        let (cur_in, prev_in) = (d_cur <= CLIP_EPS, d_prev <= CLIP_EPS);
+        let (cur_in, prev_in) = (d_cur <= eps, d_prev <= eps);
         if cur_in != prev_in {
             let t = d_prev / (d_prev - d_cur);
             out.push(add(
@@ -105,16 +107,16 @@ fn clip_polygon(polygon: &[[f64; 3]], clip: HalfSpace) -> Vec<[f64; 3]> {
     out
 }
 
-/// Drops consecutive (and first/last) points closer than [`MERGE_EPS`], and
-/// anything with fewer than three points left.
-fn merge_close_points(polygon: Vec<[f64; 3]>) -> Vec<[f64; 3]> {
+/// Drops consecutive (and first/last) points closer than `eps`, and anything with fewer
+/// than three points left.
+fn merge_close_points(polygon: Vec<[f64; 3]>, eps: f64) -> Vec<[f64; 3]> {
     let mut out: Vec<[f64; 3]> = Vec::with_capacity(polygon.len());
     for p in polygon {
-        if out.last().is_none_or(|&q| distance(p, q) > MERGE_EPS) {
+        if out.last().is_none_or(|&q| distance(p, q) > eps) {
             out.push(p);
         }
     }
-    while out.len() > 1 && distance(out[0], out[out.len() - 1]) <= MERGE_EPS {
+    while out.len() > 1 && distance(out[0], out[out.len() - 1]) <= eps {
         out.pop();
     }
     if out.len() < 3 { Vec::new() } else { out }
@@ -123,6 +125,9 @@ fn merge_close_points(polygon: Vec<[f64; 3]>) -> Vec<[f64; 3]> {
 /// The faces of `∩ {n_k·x <= d_k}`: one polygon per half-space, in input order,
 /// counter-clockwise about its outward normal. A half-space that does not touch the
 /// polytope (a redundant plane) gets an empty polygon.
+///
+/// The starting square and both tolerances scale with the largest `|offset|` (at least
+/// 1), so a solid far from unit size is clipped and merged at its own resolution.
 ///
 /// # Errors
 ///
@@ -134,15 +139,16 @@ pub(super) fn polytope_faces(planes: &[HalfSpace]) -> Result<Vec<Vec<[f64; 3]>>,
         .map(|p| p.offset.abs())
         .fold(1.0_f64, f64::max);
     let half = 1e3 * reach;
+    let (clip_eps, merge_eps) = (CLIP_EPS * reach, MERGE_EPS * reach);
     let mut faces = Vec::with_capacity(planes.len());
     for (k, &plane) in planes.iter().enumerate() {
         let mut polygon = start_square(plane, half);
         for (j, &other) in planes.iter().enumerate() {
             if j != k && !polygon.is_empty() {
-                polygon = clip_polygon(&polygon, other);
+                polygon = clip_polygon(&polygon, other, clip_eps);
             }
         }
-        let polygon = merge_close_points(polygon);
+        let polygon = merge_close_points(polygon, merge_eps);
         if polygon
             .iter()
             .any(|p| p.iter().any(|c| c.abs() > 0.5 * half))

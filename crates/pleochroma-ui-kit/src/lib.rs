@@ -8,13 +8,20 @@
 //!
 //! An app's build script registers the kit as the Slint library [`LIBRARY`]:
 //!
-//! ```ignore
+//! ```text
 //! slint_build::CompilerConfiguration::new()
 //!     .with_library_paths(pleochroma_ui_kit::library_paths())
 //! ```
 //!
 //! and its `.slint` files import from it, for example
 //! `import { Theme } from "@pleochroma-kit/theme.slint";`.
+//!
+//! The map holds one entry, the library name and the folder of the `.slint` files:
+//!
+//! ```
+//! let paths = pleochroma_ui_kit::library_paths();
+//! assert_eq!(paths[pleochroma_ui_kit::LIBRARY], pleochroma_ui_kit::ui_dir());
+//! ```
 
 use std::{collections::HashMap, path::PathBuf};
 

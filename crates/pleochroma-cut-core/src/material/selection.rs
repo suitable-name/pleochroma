@@ -10,9 +10,12 @@ use super::{
     variant_choice::VariantChoice,
 };
 use crate::optics_hints::critical_angle_deg;
-use pleochroma::optics::{
-    dispersion::DispersionModel,
-    materials::{GemMaterial, body_color::preset_label_for_rgb},
+use pleochroma::{
+    optics::{
+        dispersion::DispersionModel,
+        materials::{GemMaterial, body_color::preset_label_for_rgb},
+    },
+    render_setup::PHYSICS_DEFAULT_STONE_WIDTH_MM,
 };
 
 /// A design's material choice for the carat-weight estimate.
@@ -172,12 +175,22 @@ impl MaterialSelection {
         self
     }
 
-    /// Whether this selection recolors its material: a color variant (see
-    /// [`Self::color_variant_override`]) or a legacy triple (see
-    /// [`Self::body_color_override`]; the N-band form always travels with a triple).
+    /// Whether a plain color recolors this selection's material, as
+    /// [`Self::apply_overrides_at_width`] renders it: a color variant (see
+    /// [`Self::color_variant_override`]), an N-band color (see
+    /// [`Self::body_color_bands_override`]; an empty list does not count) or a legacy triple
+    /// (see [`Self::body_color_override`]). A stone pattern wins over every plain color, so
+    /// while one is set the plain colors recolor nothing and this is `false`. (A zoned
+    /// material ignores the plain colors as well; the selection does not know the material.)
     #[must_use]
-    pub const fn has_body_color_override(&self) -> bool {
-        self.body_color_override.is_some() || self.color_variant_override.is_some()
+    pub fn has_body_color_override(&self) -> bool {
+        self.color_pattern_override.is_none()
+            && (self.body_color_override.is_some()
+                || self.color_variant_override.is_some()
+                || self
+                    .body_color_bands_override
+                    .as_ref()
+                    .is_some_and(|bands| !bands.is_empty()))
     }
 
     /// A short label for [`Self::body_color_override`]: the matching preset's own
@@ -195,10 +208,15 @@ impl MaterialSelection {
 
     /// The label of whatever recolors this stone: the color variant's own label
     /// (`"Padparadscha"`) when one is set, else [`Self::body_color_label`]; `None` when the
-    /// stone keeps its material's own color. Used to name a recolored material in the undo
-    /// history (`Sapphire (Padparadscha)`) and the render readout.
+    /// stone keeps its material's own color, and also while a stone pattern is set, since the
+    /// pattern wins over every plain color (see [`Self::has_body_color_override`]). Used to name
+    /// a recolored material in the undo history (`Sapphire (Padparadscha)`) and the render
+    /// readout.
     #[must_use]
     pub fn color_label(&self) -> Option<String> {
+        if self.color_pattern_override.is_some() {
+            return None;
+        }
         self.color_variant_override
             .as_ref()
             .map(|choice| choice.label.clone())
@@ -234,7 +252,7 @@ impl MaterialSelection {
     /// dependence of the indices is lost.
     #[must_use]
     pub fn apply_overrides(&self, gem: GemMaterial) -> GemMaterial {
-        self.apply_overrides_at_width(gem, 7.0)
+        self.apply_overrides_at_width(gem, f64::from(PHYSICS_DEFAULT_STONE_WIDTH_MM))
     }
 
     /// Applies this stone's overrides at its physical width in millimetres.
@@ -248,13 +266,10 @@ impl MaterialSelection {
     /// fields replace the whole tensor with an isotropic one.
     #[must_use]
     pub fn apply_overrides_at_width(&self, mut gem: GemMaterial, width_mm: f64) -> GemMaterial {
-        if let Some(n_d) = self.refractive_index_override {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "f32 is the material storage precision; a refractive index is in the normal float range"
-            )]
-            let a = n_d as f32;
-            gem.dispersion = DispersionModel::Cauchy { a, b: 0.0, c: 0.0 };
+        // An override the dispersion model refuses (a number that is not finite, or an index at
+        // or below 1) is ignored: the material keeps its own curve.
+        if let Some(model) = self.refractive_index_override.and_then(flat_cauchy) {
+            gem.dispersion = model;
             // The override is one typed index with no dispersion data: every principal curve goes
             // flat with it. The D-line spreads (`birefringence_delta`, `biaxial_delta_beta_alpha`)
             // are kept, so a uniaxial stone keeps its sign and size of birefringence and a biaxial
@@ -322,7 +337,16 @@ impl MaterialSelection {
         }
     }
 
-    /// The specific gravity actually in effect: the override when present, else the
+    /// The specific-gravity override when it is a number a weight can come from: finite and
+    /// above zero. A zero, negative or non-finite override is ignored, so the preset's own figure
+    /// (or none) stays in effect instead of a zero or negative carat weight.
+    fn usable_specific_gravity_override(&self) -> Option<f64> {
+        self.specific_gravity_override
+            .filter(|sg| sg.is_finite() && *sg > 0.0)
+    }
+
+    /// The specific gravity actually in effect: the override when it is usable (finite and above
+    /// zero), else the
     /// selected preset's own representative figure, else `None` (nothing to estimate
     /// a carat weight from -- see [`crate::yield_metrics::YieldReport`]).
     ///
@@ -330,7 +354,7 @@ impl MaterialSelection {
     /// catalogue-aware version that also resolves a CUSTOM material's own SG.
     #[must_use]
     pub fn effective_specific_gravity(&self) -> Option<f64> {
-        self.specific_gravity_override.or_else(|| {
+        self.usable_specific_gravity_override().or_else(|| {
             self.name
                 .as_deref()
                 .and_then(built_in_specific_gravity)
@@ -345,7 +369,7 @@ impl MaterialSelection {
     /// everything, exactly as in the built-ins-only path.
     #[must_use]
     pub fn effective_specific_gravity_with(&self, catalogue: &dyn MaterialLookup) -> Option<f64> {
-        self.specific_gravity_override.or_else(|| {
+        self.usable_specific_gravity_override().or_else(|| {
             self.name
                 .as_deref()
                 .and_then(|name| catalogue.specific_gravity(name))
@@ -366,8 +390,10 @@ impl MaterialSelection {
             .as_deref()
             .and_then(|name| catalogue.lookup(name))
             .unwrap_or_else(GemMaterial::diamond);
+        // The override that [`Self::apply_overrides_at_width`] applies: a refused one is ignored.
         let n_d = self
             .refractive_index_override
+            .filter(|&n_d| flat_cauchy(n_d).is_some())
             .unwrap_or_else(|| n_d_of(&gem));
         ResolvedMaterial {
             critical_angle_deg: critical_angle_deg(n_d),
@@ -375,6 +401,18 @@ impl MaterialSelection {
             gem,
         }
     }
+}
+
+/// The flat Cauchy model at exactly the typed index `n_d`, or `None` when
+/// `DispersionModel::validate` refuses it (not finite, or not above 1 once stored as `f32`).
+fn flat_cauchy(n_d: f64) -> Option<DispersionModel> {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "f32 is the material storage precision; a refractive index is in the normal float range"
+    )]
+    let a = n_d as f32;
+    let model = DispersionModel::Cauchy { a, b: 0.0, c: 0.0 };
+    model.validate().is_ok().then_some(model)
 }
 
 /// A material's refractive index at the sodium D line (589.3nm), read from its own
@@ -399,8 +437,14 @@ pub(in crate::material) fn n_d_of(gem: &GemMaterial) -> f64 {
 /// caller wants); this crate's own material resolution needs the stricter one.
 #[must_use]
 pub fn built_in_material_by_exact_name(name: &str) -> Option<GemMaterial> {
-    GemMaterial::all_materials()
-        .into_iter()
+    built_in_ref_by_exact_name(name).cloned()
+}
+
+/// [`built_in_material_by_exact_name`] without the copy: the entry of the table that is built
+/// once per process ([`GemMaterial::built_in`]).
+pub(in crate::material) fn built_in_ref_by_exact_name(name: &str) -> Option<&'static GemMaterial> {
+    GemMaterial::built_in()
+        .iter()
         .find(|m| m.name.eq_ignore_ascii_case(name))
 }
 
@@ -414,7 +458,7 @@ pub fn built_in_material_by_exact_name(name: &str) -> Option<GemMaterial> {
 /// absent or unrecognized.
 #[must_use]
 pub fn built_in_refractive_index(material_name: &str) -> Option<f64> {
-    built_in_material_by_exact_name(material_name).map(|gem| n_d_of(&gem))
+    built_in_ref_by_exact_name(material_name).map(n_d_of)
 }
 
 /// Resolves a preset NAME to a real [`GemMaterial`].
@@ -439,9 +483,12 @@ pub trait MaterialLookup {
     }
 }
 
-/// A [`MaterialLookup`] over exactly `pleochroma::optics::materials::GemMaterial`'s
-/// own built-in preset table, no custom/catalogue materials at all -- via
-/// [`GemMaterial::by_name`].
+/// A [`MaterialLookup`] over the built-in preset table alone.
+///
+/// It reads exactly `pleochroma::optics::materials::GemMaterial`'s
+/// own built-in preset table, no custom/catalogue materials at all -- by exact name, ASCII case
+/// ignored ([`built_in_material_by_exact_name`]), so a custom name that merely contains a
+/// built-in name is unknown here, like for the specific-gravity and index lookups.
 ///
 /// Lets a caller with no real catalogue on hand resolve a [`MaterialSelection`]
 /// immediately.
@@ -450,7 +497,7 @@ pub struct BuiltinMaterials;
 
 impl MaterialLookup for BuiltinMaterials {
     fn lookup(&self, name: &str) -> Option<GemMaterial> {
-        GemMaterial::by_name(name)
+        built_in_material_by_exact_name(name)
     }
 
     fn specific_gravity(&self, name: &str) -> Option<f64> {

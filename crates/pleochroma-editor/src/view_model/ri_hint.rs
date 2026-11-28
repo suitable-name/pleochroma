@@ -6,7 +6,7 @@ use pleochroma_cut_core::optics_hints::GeometricRiHint;
 ///
 /// A value within a rounding error of a whole hundredth stays on it (`1.5` is not `1.51`).
 fn index_text(n_geo: f64) -> String {
-    let hundredths = (n_geo * 100.0 - 1e-6).ceil();
+    let hundredths = n_geo.mul_add(100.0, -1e-6).ceil();
     format!("{:.2}", hundredths / 100.0)
 }
 

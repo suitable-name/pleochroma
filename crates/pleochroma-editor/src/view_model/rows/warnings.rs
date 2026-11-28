@@ -66,6 +66,93 @@ enum WarningTarget {
 struct Finding {
     target: WarningTarget,
     text: String,
+    /// How many real facets the Baseline's "Problem Facets" figure counts for it: the facets that
+    /// vanish or come out very small (`ManufacturabilityWarning::problem_facets`).
+    problem_facets: usize,
+}
+
+/// How many manufacturability findings a pass holds, and how many of them are problem facets.
+///
+/// The status strip reads "N manufacturability warnings (M facets)" from it. `findings` counts
+/// every finding, those about flat tiers, concave tiers and the design as a whole alike, and the
+/// Log lists the same findings ([`manufacturability_warnings_counted`] returns all of them), so the
+/// two agree. `problem_facets` is the number the Baseline strip's "Problem Facets" figure shows:
+/// the real facets that vanish or come out very small, so a tier whose whole orbit of 8 facets is
+/// cut away adds 8, not one. It is `0` for a pass without a solve, whose mast-free checks raise
+/// neither.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WarningCounts {
+    /// Every finding of the pass.
+    pub findings: usize,
+    /// The vanishing and undersized facets behind them, counted as facets.
+    pub problem_facets: usize,
+}
+
+/// The row index [`manufacturability_warnings_counted`] gives a finding about the design as a
+/// whole: no tier row to select.
+pub const NO_ROW: usize = usize::MAX;
+
+/// The Log's tier index for `row` from [`manufacturability_warnings_counted`]: `-1` for
+/// [`NO_ROW`] (a plain line), else the table row to select.
+#[must_use]
+pub fn log_row_index(row: usize) -> i32 {
+    if row == NO_ROW {
+        -1
+    } else {
+        i32::try_from(row).unwrap_or(i32::MAX)
+    }
+}
+
+/// EVERY finding of the pass as `(table row, text)` pairs, with the [`WarningCounts`] of the same
+/// pass. The row is the flat tier's index, the concave tier's row past the flat tiers
+/// (`design.tiers.len() + index`), or [`NO_ROW`] for a finding about the whole design. One pass
+/// feeds both, since its mesh checks are the costly part.
+fn counted(design: &Design, findings: Vec<Finding>) -> (Vec<(usize, String)>, WarningCounts) {
+    let counts = WarningCounts {
+        findings: findings.len(),
+        problem_facets: findings.iter().map(|finding| finding.problem_facets).sum(),
+    };
+    let flat_rows = design.tiers.len();
+    let listed = findings
+        .into_iter()
+        .map(|finding| {
+            let row = match finding.target {
+                WarningTarget::Flat(index) => index,
+                WarningTarget::Concave(index) => flat_rows.saturating_add(index),
+                WarningTarget::Design => NO_ROW,
+            };
+            (row, finding.text)
+        })
+        .collect();
+    (listed, counts)
+}
+
+/// Every finding of the pass over `design`, with the [`WarningCounts`] of the same pass.
+///
+/// The design is solved as `solved`; the findings are `(table row, text)` pairs (see
+/// `counted`). Unlike
+/// [`manufacturability_warnings_tagged`] it keeps the findings about concave tiers and the whole
+/// design, so the Log lists as many as the status strip counts.
+#[must_use]
+pub fn manufacturability_warnings_counted(
+    design: &Design,
+    solved: Option<&[SolvedTier]>,
+) -> (Vec<(usize, String)>, WarningCounts) {
+    counted(design, tagged_findings(design, solved))
+}
+
+/// [`manufacturability_warnings_counted`] for a caller on a UI thread: the findings come from
+/// `warnings`, the full pass a worker ran, as for [`manufacturability_warnings_tagged_with`].
+#[must_use]
+pub fn manufacturability_warnings_counted_with(
+    design: &Design,
+    solved: &[SolvedTier],
+    warnings: Option<&[ManufacturabilityWarning]>,
+) -> (Vec<(usize, String)>, WarningCounts) {
+    let Some(warnings) = warnings else {
+        return manufacturability_warnings_counted(design, without_tool_checks(design, solved));
+    };
+    counted(design, findings_of(warnings))
 }
 
 /// [`pleochroma_cut_core::manufacturability::check_manufacturability_available`]'s findings
@@ -106,6 +193,7 @@ fn findings_of(warnings: &[ManufacturabilityWarning]) -> Vec<Finding> {
                 (_, None) => WarningTarget::Design,
             },
             text: warning.to_string(),
+            problem_facets: warning.problem_facets(),
         })
         .collect()
 }

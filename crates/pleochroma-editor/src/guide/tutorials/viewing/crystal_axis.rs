@@ -36,7 +36,7 @@ pub fn guides() -> Vec<Guide> {
 fn pick_material(material: &str, intro: &'static str, why: &'static str) -> GuideStep {
     GuideStep::new(format!("Choose {material}"), intro)
         .actions([
-            "Open the Stone tab of the Parameters dock (View > Stone Properties, or Ctrl+Alt+1)."
+            "Open the Stone tab of the side panel (View > Stone Properties, or Ctrl+Alt+1)."
                 .to_owned(),
             format!("Set Material to {material}. It applies at once."),
         ])

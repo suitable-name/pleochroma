@@ -22,7 +22,10 @@ use crate::{
         editor::{
             body_color_combo, guide,
             state::{EditorState, tiers_incomplete_under_proposed_symmetry},
-            view::{SolidLastSolved, refresh_editor_panel_stale, submit_preview_replan},
+            view::{
+                SolidLastSolved, refresh_editor_panel_finish_only, refresh_editor_panel_stale,
+                submit_preview_replan,
+            },
         },
         render::{material::ExplicitApply, render_body_color},
         show_toast,
@@ -54,6 +57,18 @@ fn symmetry_order_from_text(text: &str) -> Option<u32> {
     )]
     let order = whole as u32;
     Some(order)
+}
+
+/// The message the design's own edit gives when it refuses `edit` (a gear or a symmetry order
+/// outside the bounds of the file format, for instance), found by applying it to a copy; `None`
+/// when the edit applies. Asked before a preview or a confirmation is built, so a mistyped order
+/// is refused with the edit's own words before anything is counted over it.
+pub(super) fn edit_refusal(design: &Design, edit: Edit) -> Option<String> {
+    design
+        .clone()
+        .apply_edit(edit)
+        .err()
+        .map(|error| error.to_string())
 }
 
 /// The design settings panel's material combo, RI override field and color combo. Applies
@@ -120,8 +135,8 @@ pub(in crate::gui::editor) fn setup_apply_design_material_callback(
                     let edit = material_pick_edit(&st.design, material);
                     match st.apply(edit) {
                         Ok(()) => {
-                            // A material change never moves a tier's own mast.
-                            refresh_editor_panel_stale(&ui, &render_ctx, &st, &BTreeSet::new());
+                            // A material change never moves a mast: a solved design stays solved.
+                            refresh_editor_panel_finish_only(&ui, &render_ctx, &mut st);
                             // A pending Load Selected suggestion describes the material the design
                             // had at load time, so an explicit pick clears it.
                             ui.global::<EditorModel>()
@@ -346,10 +361,16 @@ pub(super) fn apply_explicit_edits(
     } else {
         Edit::Batch(edits)
     };
+    let finish_only = edit.keeps_masts(&st.design);
     match st.apply(edit) {
         Ok(()) => {
-            // Neither a material, a girdle diameter nor a preform moves a tier's own mast.
-            refresh_editor_panel_stale(ui, render_ctx, &st, &BTreeSet::new());
+            // Neither a material, a girdle diameter nor a preform moves a tier's own mast. Only
+            // a finish-only apply (a material alone) keeps a solved design solved.
+            if finish_only {
+                refresh_editor_panel_finish_only(ui, render_ctx, &mut st);
+            } else {
+                refresh_editor_panel_stale(ui, render_ctx, &st, &BTreeSet::new());
+            }
             if choice.name.is_some() {
                 // A Load Selected suggestion banner describes the material the design HAD;
                 // this explicit pick must not leave that offer to overwrite it.
@@ -449,8 +470,8 @@ pub(in crate::gui::editor) fn setup_material_guess_set_callback(
                 material: Box::new(material),
             }) {
                 Ok(()) => {
-                    // A material name change never moves a tier's own mast.
-                    refresh_editor_panel_stale(&ui, &render_ctx, &st, &BTreeSet::new());
+                    // A material name change never moves a mast: a solved design stays solved.
+                    refresh_editor_panel_finish_only(&ui, &render_ctx, &mut st);
                     // same reasoning as `setup_apply_design_material_callback`'s
                     // matching clear -- this is a second path that sets the design's
                     // material directly, so a stale Load Selected suggestion banner
@@ -554,6 +575,20 @@ pub(in crate::gui::editor) fn setup_apply_symmetry_callback(
                 return;
             };
             let st = state_preview.borrow();
+            // An order the edit refuses is never counted over: the orbit count below grows with
+            // the square of the order.
+            if let Some(message) = edit_refusal(
+                &st.design,
+                Edit::SetSchedule {
+                    gear_teeth: st.design.meta.gear_teeth,
+                    symmetry_order,
+                    mirror,
+                },
+            ) {
+                ui.global::<EditorModel>()
+                    .set_symmetry_preview_text(message.into());
+                return;
+            }
             let incomplete =
                 tiers_incomplete_under_proposed_symmetry(&st.design, symmetry_order, mirror);
             let text = if incomplete == 0 {
@@ -657,10 +692,10 @@ mod tests {
             color_pattern_override: Some(stone_pattern()),
             color_variant_override: Some(stone_variant()),
         };
-        let next = named_material(&current, 1.77, "Ruby colour");
+        let next = named_material(&current, 1.77, "Ruby color");
         assert_eq!(next.color_pattern_override, None);
         assert_eq!(next.color_variant_override, None);
-        assert_eq!(next.name.as_deref(), Some("Ruby colour"));
+        assert_eq!(next.name.as_deref(), Some("Ruby color"));
         assert_eq!(next.specific_gravity_override, Some(4.0));
         assert_eq!(next.body_color_override, None);
         assert_eq!(next.body_color_bands_override, None);
@@ -777,17 +812,17 @@ mod tests {
             Vec::new(),
         )));
         let mut zoned = GemMaterial::diamond().with_zoning(zoning);
-        zoned.name = "Rough colour".to_string();
+        zoned.name = "Rough color".to_string();
         let mut plain = GemMaterial::diamond();
         plain.name = "Plain custom".to_string();
         let list = vec![zoned, plain];
-        assert!(names_zoned_material(&list, Some("rough COLOUR")));
+        assert!(names_zoned_material(&list, Some("rough COLOR")));
         assert!(!names_zoned_material(&list, Some("Plain custom")));
         assert!(!names_zoned_material(&list, Some("Sapphire")));
         assert!(!names_zoned_material(&list, None));
 
         let mut material = MaterialSelection {
-            name: Some("Rough colour".to_string()),
+            name: Some("Rough color".to_string()),
             specific_gravity_override: Some(4.0),
             refractive_index_override: None,
             body_color_override: Some([0.2, 0.4, 2.8]),

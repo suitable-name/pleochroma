@@ -5,6 +5,7 @@ use crate::{
     bridge::render_thread::RenderContext,
     gui::{
         editor::{
+            callbacks::adoption_notice::{self, Adopted},
             stall_guard::stall_guard,
             state::EditorState,
             view::{SolidLastSolved, refresh_editor_panel_stale, submit_preview_replan},
@@ -13,6 +14,7 @@ use crate::{
         solid_preview::preview_state::SolidPreviewState,
     },
 };
+use pleochroma_editor::adoption::AdoptionBaseline;
 use slint::ComponentHandle;
 use std::{
     cell::RefCell,
@@ -26,11 +28,18 @@ use std::{
 /// edit. It is a no-op if the tier has nothing to adopt or the index is stale. `EditorView`
 /// shows the button only when `imported_meet_text` is set, so this only guards a race.
 ///
+/// A tier that is the last one of its block pinned to a depth is not adopted: the block would
+/// have no fixed depth left and the design no solve. Its row offers no Adopt
+/// (`pleochroma_editor::adoption::adoptable`); a click that still arrives is refused with the
+/// reason, shown as an error toast.
+///
 /// It calls `refresh_editor_panel_stale` (with `dirty = {index}`) rather than a full `refresh_all`
-/// solve. The adopted value is the one the tier already showed after the last solve, so a
-/// whole-schedule solve would only re-confirm it. The panel updates from the cached solve, and
-/// the background dirty-set replan confirms the tier through `resolve_dirty`, as the per-row
-/// "Pin" action does (`callbacks::tier_actions::setup_pin_to_mast_callback`).
+/// solve: the panel shows the tier as stale at once, and the background dirty-set replan solves
+/// it through `resolve_dirty`, as the per-row "Pin" action does
+/// (`callbacks::tier_actions::setup_pin_to_mast_callback`).
+///
+/// The meet the solver finds can land at another depth than the one the tier was pinned to.
+/// [`adoption_notice::announce`] says how far, in a toast, once the design is solved.
 pub(in crate::gui::editor) fn setup_adopt_meet_callback(
     ui: &MainWindow,
     state: &Rc<RefCell<EditorState>>,
@@ -52,6 +61,8 @@ pub(in crate::gui::editor) fn setup_adopt_meet_callback(
                 return;
             };
             let mut st = state.borrow_mut();
+            // The pinned depth, read before the edit replaces it.
+            let baseline = AdoptionBaseline::capture_one(&st.design, index);
             // The lookup of the imported meet and the one `Edit::SetConstraint` live in
             // `EditorSession::adopt_imported_meet` (shared with the web app).
             match st.adopt_imported_meet(index) {
@@ -68,6 +79,10 @@ pub(in crate::gui::editor) fn setup_adopt_meet_callback(
                         dirty,
                         false,
                     );
+                    let design = st.design.clone();
+                    let generation = st.current_generation();
+                    drop(st);
+                    adoption_notice::announce(&ui, design, generation, baseline, Adopted::Tier);
                 }
                 Err(e) => show_toast(&ui, &e.to_string(), "error"),
             }

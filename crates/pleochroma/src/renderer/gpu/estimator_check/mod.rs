@@ -400,10 +400,29 @@ fn dispatch_transport_for_class(
     scene: SceneBuffersForDispatch<'_>,
     total_tuples: usize,
 ) -> TransportDispatch {
-    // The oriented estimator is compiled in exactly when the uploaded material uses it, as
-    // `classify_material` decides for a production render (GENERIC included, so the
-    // self-tests run the same kernel shape as production).
-    let class = (material.class & frame::material_class::KIND_MASK)
+    let class = dispatch_class(material, &scene);
+    dispatch_transport_with_pipeline_class(
+        ctx,
+        camera_params,
+        params,
+        (material.encoded, class),
+        scene,
+        total_tuples,
+    )
+}
+
+/// The complete `MATERIAL_CLASS` pipeline constant of a dispatch of `material` over `scene`.
+///
+/// The feature bits (the oriented estimator among them) are compiled in exactly when the
+/// uploaded material uses them, as `classify_material` decides for a production render
+/// (GENERIC included, so the self-tests run the same kernel shape as production). The
+/// optics-table bit (`OPTICS_TABLES`) is not derived: no check uploads the tables, so the
+/// kernels run their direct-evaluation path.
+const fn dispatch_class(
+    material: MaterialForDispatch<'_>,
+    scene: &SceneBuffersForDispatch<'_>,
+) -> u32 {
+    (material.class & frame::material_class::KIND_MASK)
         | frame::material_class::feature_bits(material.encoded)
         | if scene.tray_shadow.is_some() {
             frame::material_class::TRAY_SHADOW
@@ -414,15 +433,45 @@ fn dispatch_transport_for_class(
             frame::material_class::TRAY_MIRROR
         } else {
             0
-        };
-    dispatch_transport_with_pipeline_class(
-        ctx,
-        camera_params,
-        params,
-        (material.encoded, class),
-        scene,
-        total_tuples,
-    )
+        }
+}
+
+/// [`dispatch_transport`] `RUNS` times with the same inputs and ONE compiled pipeline.
+fn dispatch_transport_repeated<const RUNS: usize>(
+    ctx: &crate::renderer::gpu::GpuContext,
+    camera_params: &GpuCameraParams,
+    params: &GpuTransportParams,
+    material: &GpuGemMaterial,
+    planes: &[GpuFacetPlane],
+    facet_finishes: &[u32],
+    total_tuples: usize,
+) -> [TransportDispatch; RUNS] {
+    let scene = SceneBuffersForDispatch {
+        planes,
+        facet_finishes,
+        hdr_env: None,
+        tray_shadow: None,
+        tray_mirror: None,
+    };
+    let class = dispatch_class(
+        MaterialForDispatch {
+            encoded: material,
+            class: frame::material_class::GENERIC,
+        },
+        &scene,
+    );
+    let pipeline = transport_pipeline(ctx, class);
+    std::array::from_fn(|_| {
+        dispatch_with_pipeline(
+            ctx,
+            &pipeline,
+            camera_params,
+            params,
+            material,
+            scene,
+            total_tuples,
+        )
+    })
 }
 
 /// [`dispatch_transport_for_class`] with the pipeline's complete class value (kind AND feature
@@ -440,8 +489,42 @@ fn dispatch_transport_with_pipeline_class(
     total_tuples: usize,
 ) -> TransportDispatch {
     let (material, class) = encoded_and_class;
+    let pipeline = transport_pipeline(ctx, class);
+    dispatch_with_pipeline(
+        ctx,
+        &pipeline,
+        camera_params,
+        params,
+        material,
+        scene,
+        total_tuples,
+    )
+}
+
+/// Compiles `transport_main` with the `MATERIAL_CLASS` pipeline constants of `class`.
+fn transport_pipeline(ctx: &crate::renderer::gpu::GpuContext, class: u32) -> wgpu::ComputePipeline {
     let source =
         frame::tray_shadow_source::megakernel_source_for(class).expect("variant anchors match");
+    compute::create_compute_pipeline_with_constants(
+        &ctx.device,
+        "transport_main",
+        &source,
+        "transport_main",
+        &frame::material_class::pipeline_constants(class),
+    )
+}
+
+/// Dispatches `transport_main` on an already compiled `pipeline` in pieces of whole pixels and
+/// reads the outputs back.
+fn dispatch_with_pipeline(
+    ctx: &crate::renderer::gpu::GpuContext,
+    pipeline: &wgpu::ComputePipeline,
+    camera_params: &GpuCameraParams,
+    params: &GpuTransportParams,
+    material: &GpuGemMaterial,
+    scene: SceneBuffersForDispatch<'_>,
+    total_tuples: usize,
+) -> TransportDispatch {
     // Binding 190: the shadow map, the mirror header words or both (`pack_gpu_words_with_mirror`
     // is `pack_gpu_words` exactly when there is no mirror).
     let shadow_buffer = (scene.tray_shadow.is_some() || scene.tray_mirror.is_some()).then(|| {
@@ -455,13 +538,6 @@ fn dispatch_transport_with_pipeline_class(
             wgpu::BufferUsages::STORAGE,
         )
     });
-    let pipeline = compute::create_compute_pipeline_with_constants(
-        &ctx.device,
-        "transport_main",
-        &source,
-        "transport_main",
-        &frame::material_class::pipeline_constants(class),
-    );
     let dummy_hdr = scene
         .hdr_env
         .is_none()
@@ -482,7 +558,7 @@ fn dispatch_transport_with_pipeline_class(
     let chunk_tuples = if whole_pixels {
         (SELF_TEST_CHUNK_TUPLES / spp).max(1) * spp
     } else {
-        // Any other shape of self-test: one dispatch, as before.
+        // Any other shape of self-test: one dispatch.
         total_tuples
     };
     let mut result = TransportDispatch {
@@ -506,7 +582,7 @@ fn dispatch_transport_with_pipeline_class(
         frame::encode_and_dispatch(
             &frame::TransportDispatchArgs {
                 ctx,
-                pipeline: &pipeline,
+                pipeline,
                 camera_params,
                 params: &chunk_params,
                 material,
@@ -522,17 +598,23 @@ fn dispatch_transport_with_pipeline_class(
             compute::readback::<f32>(&ctx.device, &ctx.queue, buffer, len)
         };
         result.xyz.extend(read(outputs.xyz(), tuples * 3));
-        result.radiance.extend(read(outputs.radiance(), tuples * 8));
-        result.lambdas.extend(read(outputs.lambdas(), tuples * 8));
-        result.path_pdf.extend(read(outputs.path_pdf(), tuples * 8));
-        result.compat.extend(compute::readback::<u32>(
-            &ctx.device,
-            &ctx.queue,
-            outputs.compat(),
-            tuples * 8,
-        ));
+        // The four per-channel debug buffers hold data only when the kernel was told to write
+        // them (`GpuTransportParams::DEBUG_WRITES_BIT`); a check that does not read them clears
+        // the bit and skips their 32 floats a tuple.
+        if params.write_debug_buffers & GpuTransportParams::DEBUG_WRITES_BIT != 0 {
+            result.radiance.extend(read(outputs.radiance(), tuples * 8));
+            result.lambdas.extend(read(outputs.lambdas(), tuples * 8));
+            result.path_pdf.extend(read(outputs.path_pdf(), tuples * 8));
+            result.compat.extend(compute::readback::<u32>(
+                &ctx.device,
+                &ctx.queue,
+                outputs.compat(),
+                tuples * 8,
+            ));
+        }
         done += tuples;
     }
+    ctx.assert_no_failure("estimator_check::dispatch_transport");
     result
 }
 

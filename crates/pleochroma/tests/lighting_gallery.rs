@@ -329,12 +329,12 @@ mod gallery {
     };
 
     const INDEX_HEADER: &str = "\
-Lighting gallery -- the standard round brilliant on GemRay's grey backdrop card,
+Lighting gallery -- the standard round brilliant on Pleochroma's grey backdrop card,
 rendered on the GPU by crates/pleochroma/tests/lighting_gallery.rs. Look for:
   * Gem Studio Ring Lights (reference, the old look): black stone with hard white
     flashes and rainbow speckle, nothing in between.
   * ISO hemisphere: evenly white facets, black leakage, and the dark
-    head-shadow pattern in the table -- the GemRay ISO picture.
+    head-shadow pattern in the table -- the ISO picture.
   * Light tent + black cards: grey-to-white gradation across the facets, black card
     reflections for contrast, one hard spark; Rutile keeps its pale straw body color
     (lab-grown rutile, since 2026-11-04) with dark facets; Sapphire stays deep blue.
@@ -347,11 +347,19 @@ the two controls the editor exposes.
 
 ";
 
-    fn describe(shot: &Shot) -> String {
+    /// The file name of `shot` at `size` pixels and `samples_per_pixel`: a gallery run at
+    /// other settings never mistakes an image of an earlier run for its own.
+    fn image_name(shot: &Shot, size: u32, samples_per_pixel: u32) -> String {
+        let name = shot.file_name();
+        let stem = name.strip_suffix(".png").unwrap_or(&name);
+        format!("{stem}_{size}px_{samples_per_pixel}spp.png")
+    }
+
+    fn describe(shot: &Shot, size: u32, samples_per_pixel: u32) -> String {
         format!(
-            "{}  ->  {} on the standard round brilliant, {} view (camera yaw {:.2} rad, pitch {:.2} rad), \
+            "{}  ->  {} on the standard round brilliant, {size} px, {samples_per_pixel} spp, {} view (camera yaw {:.2} rad, pitch {:.2} rad), \
              lighting \"{}\", exposure {:.1}x, key light azimuth {:.0} deg / elevation {:.0} deg",
-            shot.file_name(),
+            image_name(shot, size, samples_per_pixel),
             shot.material,
             shot.view.name,
             shot.view.yaw,
@@ -514,15 +522,19 @@ the two controls the editor exposes.
         let shots = gallery_shots();
         let (mut rendered, mut kept) = (0usize, 0usize);
         for (n, entry) in shots.iter().enumerate() {
-            let path = dir.join(entry.file_name());
+            let path = dir.join(image_name(entry, size, samples_per_pixel));
             if path.exists() && !force {
                 kept += 1;
                 println!("[{}/{}] kept {}", n + 1, shots.len(), path.display());
             } else {
                 let started = Instant::now();
                 let rgb = render_gpu_resilient(&mut gpu, entry, size, samples_per_pixel);
-                fs::write(&path, png_bytes(size, size, &rgb))
+                // Written under a temporary name and renamed, so an interrupted write never
+                // leaves a half-written image that a rerun would keep.
+                let partial = path.with_extension("png.partial");
+                fs::write(&partial, png_bytes(size, size, &rgb))
                     .expect("gallery image must be writable");
+                fs::rename(&partial, &path).expect("gallery image must be renameable");
                 rendered += 1;
                 println!(
                     "[{}/{}] wrote {} ({:.0} s)",
@@ -532,7 +544,7 @@ the two controls the editor exposes.
                     started.elapsed().as_secs_f32()
                 );
             }
-            index.push_str(&describe(entry));
+            index.push_str(&describe(entry, size, samples_per_pixel));
             index.push('\n');
             // Rewritten after every image, so an interrupted run still leaves a complete
             // index for what is on disk.
@@ -555,23 +567,79 @@ fn render_lighting_gallery() {
     );
 }
 
-/// The gallery pipeline end to end at postage-stamp size on the CPU: a valid PNG, and
-/// a face-up diamond in the light tent shows both dark and bright pixels.
+/// The gallery pipeline end to end at postage-stamp size on the CPU: the test's own PNG
+/// writer produces a well-formed signature and end chunk (this checks the test's encoder, not
+/// the production one), and the stone of a face-up diamond in the light tent shows both dark
+/// and bright pixels.
 #[test]
-fn light_tent_render_is_a_valid_png_with_contrast() {
+fn light_tent_render_has_a_png_frame_and_stone_contrast() {
+    const SIZE: u32 = 24;
     let shot = Shot::standard("Diamond", TOP, LightingPreset::LightTent);
-    let rgb = render_cpu(&shot, 24, 2);
-    let png = png_bytes(24, 24, &rgb);
+    let rgb = render_cpu(&shot, SIZE, 2);
+    let png = png_bytes(SIZE, SIZE, &rgb);
     assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
     assert!(png.ends_with(&[b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]));
 
+    // Only the stone counts: the disc of 8 pixels around the centre lies inside the stone's
+    // outline at this camera, away from the grey card in the corners.
     let (pixels, _) = rgb.as_chunks::<3>();
+    let half = SIZE as f32 / 2.0;
     let (min, max) = pixels
         .iter()
-        .map(|p| p.iter().copied().max().unwrap_or(0))
+        .enumerate()
+        .filter(|(i, _)| {
+            let (x, y) = (
+                (i % SIZE as usize) as f32 + 0.5,
+                (i / SIZE as usize) as f32 + 0.5,
+            );
+            let (dx, dy) = (x - half, y - half);
+            dy.mul_add(dy, dx * dx) <= 64.0
+        })
+        .map(|(_, p)| p.iter().copied().max().unwrap_or(0))
         .fold((u8::MAX, u8::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
     assert!(
-        max - min > 60,
+        max > min && max - min > 60,
         "a face-up diamond in the light tent must show dark and bright facets (min {min}, max {max})"
+    );
+}
+
+/// With the `hdr` feature an independent decoder (the `image` crate) reads the pictures back. PNG
+/// is lossless, so the test's own encoder and the production `encode_png_with_icc` must both
+/// decode to exactly the pixels they were given: the gallery's file format is checked by more than
+/// its own signature and end chunk.
+#[cfg(feature = "hdr")]
+#[test]
+fn gallery_pngs_decode_to_the_rendered_pixels() {
+    const SIZE: u32 = 24;
+    let shot = Shot::standard("Diamond", TOP, LightingPreset::LightTent);
+    let rgb = render_cpu(&shot, SIZE, 2);
+    let decode = |png: &[u8]| {
+        image::load_from_memory_with_format(png, image::ImageFormat::Png)
+            .expect("the bytes are a PNG")
+            .to_rgb8()
+            .into_raw()
+    };
+    assert_eq!(
+        decode(&png_bytes(SIZE, SIZE, &rgb)),
+        rgb,
+        "the test's own encoder must round-trip the rendered pixels"
+    );
+    let rgba: Vec<u8> = rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255])
+        .collect();
+    let production = pleochroma::render_setup::encode_png_with_icc(
+        &rgba,
+        SIZE,
+        SIZE,
+        pleochroma::color::ColorSpace::Srgb,
+    )
+    .expect("the production encoder takes a well-formed buffer");
+    assert_eq!(
+        decode(&production),
+        rgb,
+        "the production encoder must round-trip the rendered pixels"
     );
 }

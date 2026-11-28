@@ -36,8 +36,8 @@ pub(super) struct ApertureSampleContext<'a> {
 }
 
 /// How one aperture-sample ray was classified. `Returned` carries the qualifying Fire sample's
-/// raw `(angle_deg, weight)` pair. The caller folds it into the Fire accumulator, not here:
-/// its fixed `f32::mul_add` chain keeps the result bit-exact.
+/// raw `(angle_deg, weight)` pair. The caller folds it into the Fire accumulator, not here,
+/// so the sum runs in cell order across the grid.
 pub(super) enum RayClassification {
     /// Non-finite diagnostic path; retained as unknown, never extinction.
     Invalid,

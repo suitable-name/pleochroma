@@ -88,7 +88,7 @@ component InclusionSection inherits VerticalLayout {
                     current_index <=> RoughPlanModel.mesh_unit_index;
                     enabled: root.editable;
                     label: "Unit of the Numbers in the Inclusion's File";
-                    hint: "The unit the numbers in the inclusion's mesh file are in. The planner scales them to millimetres. A 3D scan of the rough uses the same setting.";
+                    hint: "The unit the numbers in the inclusion's mesh file are in. The planner scales them to millimeters. A 3D scan of the rough uses the same setting.";
                 }
             }
 
@@ -99,8 +99,8 @@ component InclusionSection inherits VerticalLayout {
                     label: "Position X";
                     alabel: "Position X (mm)";
                     unit: "mm";
-                    hint: "Where the centre of the inclusion is along X, in millimetres from the corner of the rough. Leave it empty for the middle of the rough.";
-                    placeholder: "centre";
+                    hint: "Where the center of the inclusion is along X, in millimeters from the corner of the rough. Leave it empty for the middle of the rough.";
+                    placeholder: "center";
                     editable: root.editable;
                     value <=> RoughPlanModel.inclusion_x_mm;
                 }
@@ -108,8 +108,8 @@ component InclusionSection inherits VerticalLayout {
                     label: "Position Y";
                     alabel: "Position Y (mm)";
                     unit: "mm";
-                    hint: "Where the centre of the inclusion is along Y, in millimetres from the corner of the rough. Leave it empty for the middle of the rough.";
-                    placeholder: "centre";
+                    hint: "Where the center of the inclusion is along Y, in millimeters from the corner of the rough. Leave it empty for the middle of the rough.";
+                    placeholder: "center";
                     editable: root.editable;
                     value <=> RoughPlanModel.inclusion_y_mm;
                 }
@@ -117,16 +117,16 @@ component InclusionSection inherits VerticalLayout {
                     label: "Position Z";
                     alabel: "Position Z (mm)";
                     unit: "mm";
-                    hint: "Where the centre of the inclusion is along Z, in millimetres from the corner of the rough. Leave it empty for the middle of the rough.";
-                    placeholder: "centre";
+                    hint: "Where the center of the inclusion is along Z, in millimeters from the corner of the rough. Leave it empty for the middle of the rough.";
+                    placeholder: "center";
                     editable: root.editable;
                     value <=> RoughPlanModel.inclusion_z_mm;
                 }
             }
             if RoughPlanModel.inclusion_placement_possible: WrapText {
-                text: "Position is the centre of the inclusion, in mm from the corner of the rough. An empty field is the middle of the rough"
+                text: "Position is the center of the inclusion, in mm from the corner of the rough. An empty field is the middle of the rough"
                     + (RoughPlanModel.inclusion_centre_text != "" ? " (" + RoughPlanModel.inclusion_centre_text + ")." : ".")
-                    + (RoughPlanModel.inclusion_kind_index == 0 ? " A mesh file is placed by the centre of its bounding box." : "");
+                    + (RoughPlanModel.inclusion_kind_index == 0 ? " A mesh file is placed by the center of its bounding box." : "");
                 font_size: 11px;
                 text_color: Theme.text-muted;
             }
@@ -138,7 +138,7 @@ component InclusionSection inherits VerticalLayout {
                     label: "Diameter";
                     alabel: "Diameter (mm)";
                     unit: "mm";
-                    hint: "How wide the sphere is across, in millimetres. There is no default: type it.";
+                    hint: "How wide the sphere is across, in millimeters. There is no default: type it.";
                     placeholder: "e.g. 3.0";
                     editable: root.editable;
                     value <=> RoughPlanModel.inclusion_size_x_mm;
@@ -152,8 +152,8 @@ component InclusionSection inherits VerticalLayout {
                     alabel: RoughPlanModel.inclusion_kind_index == 2 ? "Axis X (mm)" : "Edge X (mm)";
                     unit: "mm";
                     hint: RoughPlanModel.inclusion_kind_index == 2
-                        ? "The full length of the ellipsoid along X, in millimetres (not the half length). There is no default: type it."
-                        : "The length of the box along X, in millimetres. There is no default: type it.";
+                        ? "The full length of the ellipsoid along X, in millimeters (not the half length). There is no default: type it."
+                        : "The length of the box along X, in millimeters. There is no default: type it.";
                     placeholder: "e.g. 3.0";
                     editable: root.editable;
                     value <=> RoughPlanModel.inclusion_size_x_mm;
@@ -163,8 +163,8 @@ component InclusionSection inherits VerticalLayout {
                     alabel: RoughPlanModel.inclusion_kind_index == 2 ? "Axis Y (mm)" : "Edge Y (mm)";
                     unit: "mm";
                     hint: RoughPlanModel.inclusion_kind_index == 2
-                        ? "The full length of the ellipsoid along Y, in millimetres (not the half length). There is no default: type it."
-                        : "The length of the box along Y, in millimetres. There is no default: type it.";
+                        ? "The full length of the ellipsoid along Y, in millimeters (not the half length). There is no default: type it."
+                        : "The length of the box along Y, in millimeters. There is no default: type it.";
                     placeholder: "e.g. 2.0";
                     editable: root.editable;
                     value <=> RoughPlanModel.inclusion_size_y_mm;
@@ -174,8 +174,8 @@ component InclusionSection inherits VerticalLayout {
                     alabel: RoughPlanModel.inclusion_kind_index == 2 ? "Axis Z (mm)" : "Edge Z (mm)";
                     unit: "mm";
                     hint: RoughPlanModel.inclusion_kind_index == 2
-                        ? "The full length of the ellipsoid along Z, in millimetres (not the half length). There is no default: type it."
-                        : "The length of the box along Z, in millimetres. There is no default: type it.";
+                        ? "The full length of the ellipsoid along Z, in millimeters (not the half length). There is no default: type it."
+                        : "The length of the box along Z, in millimeters. There is no default: type it.";
                     placeholder: "e.g. 1.5";
                     editable: root.editable;
                     value <=> RoughPlanModel.inclusion_size_z_mm;
@@ -188,9 +188,9 @@ component InclusionSection inherits VerticalLayout {
                     horizontal-stretch: 0;
                     preferred-width: 110px;
                     label: "Margin";
-                    alabel: "Margin of a New Inclusion in Millimetres";
+                    alabel: "Margin of a New Inclusion in Millimeters";
                     unit: "mm";
-                    hint: "How far stones keep away from the inclusion, in millimetres, because the edge of a real inclusion is uncertain. Leave it empty for 0.3. It is applied when you add the inclusion.";
+                    hint: "How far stones keep away from the inclusion, in millimeters, because the edge of a real inclusion is uncertain. Leave it empty for 0.3. It is applied when you add the inclusion.";
                     editable: root.editable;
                     value <=> RoughPlanModel.inclusion_margin;
                 }
@@ -207,7 +207,7 @@ component InclusionSection inherits VerticalLayout {
                             : (!RoughPlanModel.inclusion_placement_possible
                                 ? "Pick a mesh file (OBJ, STL or PLY) of a closed shape inside the rough, such as a crack or a crystal of another mineral. Stones keep clear of it, and the weight and the yield count it as material. The file uses the same coordinates and unit as the scan's file."
                             : (RoughPlanModel.inclusion_kind_index == 0
-                                ? "Pick a mesh file (OBJ, STL or PLY) of a closed shape, such as a crack or a crystal of another mineral. Its numbers are in the File units above, and its bounding box has its centre at the position above. Stones keep clear of it, and the weight and the yield count it as material."
+                                ? "Pick a mesh file (OBJ, STL or PLY) of a closed shape, such as a crack or a crystal of another mineral. Its numbers are in the File units above, and its bounding box has its center at the position above. Stones keep clear of it, and the weight and the yield count it as material."
                                 : "Add the shape at the position and size above. Stones keep clear of it, and the weight and the yield count it as material.")));
                         clicked => { RoughPlanModel.add_inclusion(); }
                     }
@@ -278,7 +278,7 @@ export component RoughForm inherits VerticalLayout {
         ShapeTile {
             d: KitIcons.block;
             text: "Block";
-            hint: "A rectangular block of rough. You give its three sizes in millimetres.";
+            hint: "A rectangular block of rough. You give its three sizes in millimeters.";
             on: RoughPlanModel.base_kind == 0;
             enabled: root.editable;
             picked => { RoughPlanModel.set_base(0); }
@@ -294,7 +294,7 @@ export component RoughForm inherits VerticalLayout {
         ShapeTile {
             d: KitIcons.pebble;
             text: "Pebble";
-            hint: "A rounded, pebble-shaped rough. You give its three sizes in millimetres.";
+            hint: "A rounded, pebble-shaped rough. You give its three sizes in millimeters.";
             on: RoughPlanModel.base_kind == 2;
             enabled: root.editable;
             picked => { RoughPlanModel.set_base(2); }
@@ -320,7 +320,7 @@ export component RoughForm inherits VerticalLayout {
             label: "Rough X";
             alabel: "Rough X (mm)";
             unit: "mm";
-            hint: "The size of the rough along the X axis, in millimetres.";
+            hint: "The size of the rough along the X axis, in millimeters.";
             placeholder: "e.g. 18.4";
             editable: !RoughPlanModel.running;
             value <=> RoughPlanModel.rough_x;
@@ -330,7 +330,7 @@ export component RoughForm inherits VerticalLayout {
             label: "Rough Y";
             alabel: "Rough Y (mm)";
             unit: "mm";
-            hint: "The size of the rough along the Y axis, in millimetres.";
+            hint: "The size of the rough along the Y axis, in millimeters.";
             placeholder: "e.g. 11.0";
             editable: !RoughPlanModel.running;
             value <=> RoughPlanModel.rough_y;
@@ -340,7 +340,7 @@ export component RoughForm inherits VerticalLayout {
             label: "Rough Z";
             alabel: "Rough Z (mm)";
             unit: "mm";
-            hint: "The size of the rough along the Z axis, in millimetres.";
+            hint: "The size of the rough along the Z axis, in millimeters.";
             placeholder: "e.g. 9.6";
             editable: !RoughPlanModel.running;
             value <=> RoughPlanModel.rough_z;
@@ -357,7 +357,7 @@ export component RoughForm inherits VerticalLayout {
                 label: "Diameter";
                 alabel: "Diameter (mm)";
                 unit: "mm";
-                hint: "How wide the round rough is across, in millimetres.";
+                hint: "How wide the round rough is across, in millimeters.";
                 placeholder: "e.g. 10.0";
                 editable: !RoughPlanModel.running;
                 value <=> RoughPlanModel.cyl_diameter;
@@ -367,7 +367,7 @@ export component RoughForm inherits VerticalLayout {
                 label: "Length";
                 alabel: "Length (mm)";
                 unit: "mm";
-                hint: "How long the rough is along its axis, in millimetres.";
+                hint: "How long the rough is along its axis, in millimeters.";
                 placeholder: "e.g. 24.0";
                 editable: !RoughPlanModel.running;
                 value <=> RoughPlanModel.cyl_length;

@@ -4,7 +4,7 @@
 
 use super::*;
 use pleochroma::geometry::meet_solver::MeetConstraint;
-use pleochroma_cut_core::PreformSpec;
+use pleochroma_cut_core::{ConstraintTier, EditRefusal, PreformSpec};
 use pleochroma_formats::asc::is_asc_safe_tier_name;
 
 fn tier(name: &str, angle_deg: f64, constraint: MeetConstraint) -> ConstraintTier {
@@ -203,16 +203,91 @@ fn move_stops_at_the_ends() {
     assert_eq!(session.design.tiers[1].name, "C1");
 }
 
+/// C1, C2 and C3 (crown) and P1 (the pavilion's only tier), all pinned to a depth; C1, C2 and
+/// P1 with a meet their file stated.
+fn session_with_imported_tiers() -> EditorSession {
+    let mut session = fresh_session();
+    for (name, angle_deg, mast, stated) in [
+        ("C1", 41.0, 0.5, true),
+        ("C2", 30.0, 0.4, true),
+        ("C3", 20.0, 0.3, false),
+        ("P1", -41.0, 0.9, true),
+    ] {
+        let mut added = tier(name, angle_deg, MeetConstraint::ScaleReference(mast));
+        if stated {
+            added.imported_meet = Some(MeetConstraint::MeetExisting);
+        }
+        session.design.tiers.push(added);
+    }
+    session
+}
+
+/// Which tiers of the session are pinned to a depth, in tier order.
+fn pinned(session: &EditorSession) -> Vec<bool> {
+    session
+        .design
+        .tiers
+        .iter()
+        .map(|tier| matches!(tier.constraint, MeetConstraint::ScaleReference(_)))
+        .collect()
+}
+
 #[test]
 fn adopt_switches_only_tiers_with_an_imported_meet() {
-    let mut session = session_with_two_tiers();
-    session.multi_selected.insert(1);
+    let mut session = session_with_imported_tiers();
+    // C3 has no meet its file stated.
+    session.multi_selected.insert(2);
     assert_eq!(session.adopt_selected_imported_meets().unwrap(), 0);
-    assert_eq!(session.adopt_all_imported_meets().unwrap(), 1);
+    // C1 and C2 switch and C3 keeps the crown's depth. P1 is the pavilion's only tier, so it
+    // stays pinned and is not counted.
+    assert_eq!(session.adopt_all_imported_meets().unwrap(), 2);
+    assert_eq!(pinned(&session), [false, false, true, true]);
     assert_eq!(
         session.design.tiers[0].constraint,
         MeetConstraint::MeetExisting
     );
+}
+
+#[test]
+fn adopt_all_leaves_the_first_pinned_tier_of_a_block_it_would_empty() {
+    let mut session = session_with_imported_tiers();
+    // Without C3 every pinned crown tier has a meet to adopt.
+    drop(session.design.tiers.remove(2));
+    assert_eq!(session.adopt_all_imported_meets().unwrap(), 1);
+    assert_eq!(pinned(&session), [true, false, true]);
+    // Only the depths the blocks keep are left: a second Adopt All says so and changes nothing.
+    let refused = session
+        .adopt_all_imported_meets()
+        .expect_err("only the kept depths are left");
+    assert_eq!(refused.reason, EditRefusal::LastFixedDepth);
+    assert_eq!(
+        refused.to_string(),
+        "Nothing is adopted: C1 and P1 are the only fixed depths of their blocks, and every \
+         block needs one."
+    );
+    assert_eq!(pinned(&session), [true, false, true]);
+}
+
+#[test]
+fn a_rows_adopt_is_refused_on_the_last_pinned_tier_of_its_block() {
+    let mut session = session_with_imported_tiers();
+    let refused = session
+        .adopt_imported_meet(3)
+        .expect_err("the pavilion would lose its only depth");
+    assert_eq!(refused.reason, EditRefusal::LastFixedDepth);
+    assert_eq!(
+        refused.to_string(),
+        "P1 stays pinned: it is the only fixed depth of the pavilion, and every block needs \
+         one. To adopt it, pin another pavilion tier to a depth first."
+    );
+    assert_eq!(pinned(&session), [true, true, true, true]);
+    // C1 adopts: C2 and C3 stay pinned.
+    assert!(session.adopt_imported_meet(0).unwrap());
+    assert_eq!(pinned(&session), [false, true, true, true]);
+    // Nothing to adopt: a tier that follows its meet, one without a meet, one that is not there.
+    assert!(!session.adopt_imported_meet(0).unwrap());
+    assert!(!session.adopt_imported_meet(2).unwrap());
+    assert!(!session.adopt_imported_meet(9).unwrap());
 }
 
 #[test]

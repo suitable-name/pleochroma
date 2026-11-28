@@ -112,6 +112,8 @@ impl CameraRayCase {
 /// combinations (`{-0.499, 0.0, 0.499}` on both axes) = 15 ray cases per pose, for
 /// 14,580 dense cases.
 ///
+/// Non-square frames (96 x 48, 48 x 96, 128 x 32) are appended too, so the aspect term is tested.
+///
 /// Adversarial (appended, not sampled from the grid):
 /// - `pitch` within `1e-4` of `Camera::new`'s `world_up` branch boundary (`cos_p.abs() <
 ///   1e-4`) on both sides, at `yaw = 0` and `yaw = PI` -- the branch itself.
@@ -235,6 +237,39 @@ fn adversarial_cases() -> Vec<CameraRayCase> {
         }
     }
 
+    // Non-square frames: the aspect term of `generate_ray` is `width / height`, which every
+    // square case leaves at 1.
+    for &(width, height) in &[(96.0f32, 48.0f32), (48.0, 96.0), (128.0, 32.0)] {
+        for &fov_deg in &[30.0f32, 90.0] {
+            for &(sx, sy) in &[
+                (0.0f32, 0.0f32),
+                (width - 1.0, 0.0),
+                (0.0, height - 1.0),
+                (width - 1.0, height - 1.0),
+                (width * 0.5, height * 0.5),
+            ] {
+                for &(jx, jy) in &[(0.0f32, 0.0f32), (0.4999, -0.5)] {
+                    cases.push(CameraRayCase::new(
+                        CameraPose {
+                            yaw: 0.6,
+                            pitch: 0.4,
+                            distance: 5.0,
+                            fov_deg,
+                        },
+                        ScreenSample {
+                            screen_x: sx,
+                            screen_y: sy,
+                            width,
+                            height,
+                            jitter_x: jx,
+                            jitter_y: jy,
+                        },
+                    ));
+                }
+            }
+        }
+    }
+
     // Adversarial: extreme fields of view.
     for &fov_deg in &[1.0f32, 170.0] {
         cases.push(CameraRayCase::new(
@@ -325,17 +360,18 @@ pub const CAMERA_RAY_ULP_BUDGET: u32 = 64;
 ///
 /// At `yaw = PI` (an adversarial case in [`build_cases`]), `origin.x` is a product with
 /// `sin(PI_as_f32)`, which is about 8.7e-8 rather than zero. CPU and GPU trig round it to
-/// opposite sides of `0.0`, and an ULP distance through zero reports billions of ULP for a
-/// few millionths of absolute error. `1e-4` stays far below the scale of any position or
-/// direction component in the crate's scenes (camera distances of 1-8 units, unit directions).
-pub const CAMERA_RAY_ABS_FLOOR: f32 = 1e-4;
+/// opposite sides of `0.0`, and an ULP distance through zero reports billions of ULP for under a
+/// millionth of absolute error (8.7e-8 times a camera distance of at most 8). `1e-6` covers that
+/// and is about 17 ULP at `0.5` and 8 at `1.0`, so for components of order one the ULP budget
+/// above still decides; a floor of `1e-4` would be about 1700 ULP there and make it inert.
+pub const CAMERA_RAY_ABS_FLOOR: f32 = 1e-6;
 
 /// Runs the camera ray-generation self-test against a live GPU.
 ///
 /// # Panics
 ///
-/// Panics on `wgpu` API misuse (see [`crate::renderer::gpu::layout_check::run`]'s doc
-/// comment for the same rationale).
+/// Panics if the context recorded a GPU failure, and on `wgpu` API misuse (see
+/// [`crate::renderer::gpu::layout_check::run`]'s doc comment for the same rationale).
 #[must_use]
 pub fn run(ctx: &crate::renderer::gpu::GpuContext) -> CameraRayCheckResult {
     let cases = build_cases();
@@ -372,6 +408,7 @@ pub fn run(ctx: &crate::renderer::gpu::GpuContext) -> CameraRayCheckResult {
     );
 
     let gpu_rays: Vec<GpuRay> = compute::readback(&ctx.device, &ctx.queue, &out_buf, total);
+    ctx.assert_no_failure("camera_check::run");
 
     let mut max_ulp = 0u32;
     let mut max_raw_ulp = 0u32;

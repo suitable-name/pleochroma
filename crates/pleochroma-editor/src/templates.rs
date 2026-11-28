@@ -10,10 +10,11 @@
 //!   own index so the grouping never changes what an index means;
 //! - decides what a dialog choice builds ([`create_from_template`]): the template on
 //!   its default preform, remapped to the chosen gear, in the chosen material, at the
-//!   chosen stone width -- with the pavilion angles adapted by the retarget engine
-//!   (its default policy: the crown stays as authored) when the material's index
-//!   differs from the one the template was designed for, and kept as authored when
-//!   the adapted stone would not be valid. An adapted template keeps its meet points:
+//!   chosen stone width -- with the pavilion angles adapted by the retarget engine's
+//!   Shift (the pavilion moves only as far as safety asks, the crown follows it) when
+//!   the material's index differs from the one the template was designed for and a
+//!   facet would otherwise lose its margin, and kept as authored when no angle has to
+//!   move or the adapted stone would not be valid. An adapted template keeps its meet points:
 //!   the retarget engine puts every tier that met a point back on the point of the same
 //!   planes and judges that stone (`retarget::keep_meets`), and `adapt_keeping_meets` says
 //!   so when it could not.
@@ -27,7 +28,7 @@ use crate::{
         CrownShift,
         check::{CheckInputs, check_retarget},
         keep_meets::meets_kept,
-        plan::build_plan_from,
+        plan::{build_shift_plan_from, shift_part},
         validity::ValidityStatus,
         view::resolved_material_from_selection,
     },
@@ -244,8 +245,17 @@ pub enum AngleAdaptation {
     /// The material's index matches the one the template was designed for: the
     /// template's angles are untouched.
     NotNeeded,
-    /// The pavilion angles were shifted to the material's index (the crown stays as authored)
-    /// and the validity gate passed.
+    /// The material's index differs, but no angle has to move: no pavilion facet has to get
+    /// steeper to stay safe in the material (the Shift's rule,
+    /// `retarget::plan::shift_part`). The template's angles are untouched.
+    SafeAsAuthored {
+        /// The index the template was designed for.
+        n_from: f64,
+        /// The material's index.
+        n_to: f64,
+    },
+    /// The pavilion angles were shifted as far as the material's index asks (the crown follows
+    /// the pavilion) and the validity gate passed.
     Adapted {
         /// The index the template was designed for.
         n_from: f64,
@@ -272,13 +282,18 @@ impl AngleAdaptation {
     pub fn message(&self) -> Option<String> {
         match self {
             Self::NotNeeded => None,
+            Self::SafeAsAuthored { n_from, n_to } => Some(format!(
+                "The template's angles are used as authored: it was designed for n {n_from:.3}, \
+                 and no pavilion facet has to get steeper to stay safe at n {n_to:.3}. \
+                 Retarget's Optimize can look for more brilliance."
+            )),
             Self::Adapted {
                 n_from,
                 n_to,
                 headline,
             } => Some(format!(
-                "Pavilion angles adapted from n {n_from:.3} to n {n_to:.3}; the crown is as \
-                 authored. {headline}"
+                "Pavilion angles adapted from n {n_from:.3} to n {n_to:.3}, as far as they \
+                 need to stay safe; the crown follows the pavilion. {headline}"
             )),
             Self::KeptTemplateAngles {
                 n_from,
@@ -296,6 +311,13 @@ impl AngleAdaptation {
     #[must_use]
     pub const fn adapted(&self) -> bool {
         matches!(self, Self::Adapted { .. })
+    }
+
+    /// Whether an adaptation was wanted and refused, so the template's angles were kept
+    /// against the Shift's rule: the one outcome a front end reports as a warning.
+    #[must_use]
+    pub const fn refused(&self) -> bool {
+        matches!(self, Self::KeptTemplateAngles { .. })
     }
 }
 
@@ -336,11 +358,18 @@ pub fn material_note(spec: &TemplateSpec, chosen_label: &str, chosen_n_d: f64) -
         "Designed for {} (n {:.3}).",
         spec.default_material, spec.design_ri
     );
-    if adaptation_needed(spec.design_ri, chosen_n_d) {
+    if adaptation_needed(spec.design_ri, chosen_n_d) && chosen_n_d > spec.design_ri {
         format!(
-            "{designed} {chosen_label} has n {chosen_n_d:.3}, so the pavilion angles are adapted \
-             when the design is created (the crown stays as authored) -- if the adapted stone \
-             stays valid; otherwise the template's angles are kept and you are told."
+            "{designed} {chosen_label} has n {chosen_n_d:.3}, a smaller critical angle: every \
+             pavilion facet is safer than it was, so the angles are used as authored."
+        )
+    } else if adaptation_needed(spec.design_ri, chosen_n_d) {
+        format!(
+            "{designed} {chosen_label} has n {chosen_n_d:.3}, a larger critical angle: where a \
+             pavilion facet would lose its margin, the pavilion angles are adapted when the \
+             design is created, only as far as they need to stay safe, and the crown follows \
+             -- if the adapted stone stays valid; otherwise the template's angles are kept and \
+             you are told."
         )
     } else {
         format!("{designed} {chosen_label} has n {chosen_n_d:.3}: the angles are used as authored.")
@@ -378,7 +407,7 @@ fn adapt_angles(
     n_from: f64,
     target: &ResolvedMaterial,
 ) -> Result<String, String> {
-    let plan = build_plan_from(design, n_from, target, CrownShift::default());
+    let plan = build_shift_plan_from(design, n_from, target, CrownShift::default());
     if plan.is_empty() {
         return Err("none of the template's angles move".to_string());
     }
@@ -456,7 +485,10 @@ fn target_material(design: &Design, custom: &[GemMaterial]) -> ResolvedMaterial 
 /// 3. The stone width written as the design's `girdle_diameter_mm`.
 /// 4. If the material's index differs from the template's
 ///    ([`TemplateSpec::design_ri`]) by more than [`RI_TOLERANCE`], the facet angles are
-///    shifted with the retarget engine and the result is kept only when its validity
+///    shifted with the retarget engine's Shift, which moves the pavilion only as far as
+///    safety asks. When that is no angle at all (always so for a smaller critical angle)
+///    the template is used as authored ([`AngleAdaptation::SafeAsAuthored`]). Otherwise
+///    the result is kept only when its validity
 ///    gate says the stone is valid; otherwise the template's angles stay
 ///    ([`AngleAdaptation::KeptTemplateAngles`]). An adapted design keeps the template's
 ///    meet points: every tier that met a point when it was cut is put back through the
@@ -512,9 +544,20 @@ pub fn create_from_template(choice: &NewDesignChoice) -> Result<CreatedDesign, S
         .girdle_diameter_mm
         .filter(|mm| mm.is_finite() && *mm > 0.0);
     let target = target_material(&session.design, &choice.custom_materials);
-    let adaptation = settle_adaptation(spec.design_ri, target.n_d, || {
-        adapt_keeping_meets(&mut session.design, spec.design_ri, &target)
-    });
+    // Nothing to shift is neither an adaptation nor a refusal: the Shift moves the pavilion
+    // only as far as safety asks, and a material with a smaller critical angle asks nothing.
+    let adaptation = if adaptation_needed(spec.design_ri, target.n_d)
+        && shift_part(&session.design, spec.design_ri, target.n_d) <= 0.0
+    {
+        AngleAdaptation::SafeAsAuthored {
+            n_from: spec.design_ri,
+            n_to: target.n_d,
+        }
+    } else {
+        settle_adaptation(spec.design_ri, target.n_d, || {
+            adapt_keeping_meets(&mut session.design, spec.design_ri, &target)
+        })
+    };
     Ok(CreatedDesign {
         session,
         adaptation,

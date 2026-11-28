@@ -1,7 +1,7 @@
 //! PGO training workload for the `FRAME`/`PREVIEW` payload codecs of `pleochroma-net`.
 //!
-//! `pleochroma-net` depends on `pleochroma`, so `pleochroma`'s own `pgo_train` example cannot
-//! link it, and `scene_roundtrip` only exercises the postcard scene codec. This example
+//! `pleochroma`'s own `pgo_train` example does not exercise this crate, and `scene_roundtrip`
+//! only exercises the postcard scene codec. This example
 //! covers the rest of the wire hot path under the same instrumentation: the byte shuffle,
 //! zstd and LZ4 encode, and the decode both as a fresh buffer (`PREVIEW`) and summed onto an
 //! accumulator (`FRAME` delta), at 1080p on a sparse gem-shaped frame and a dense noisy
@@ -9,11 +9,13 @@
 //! cached zstd contexts are trained too.
 //!
 //! The data is deterministic (fixed seeds, no files, no clock). Every round trip is checked
-//! bit for bit; a mismatch exits non-zero so the PGO script stops instead of training on a
-//! broken codec.
+//! bit for bit (the bytes of the decoded pixels against the bytes that were encoded); a
+//! mismatch exits non-zero so the PGO script stops instead of training on a broken codec.
+//!
+//! The example uses only the always-compiled codec modules, so no feature is needed:
 //!
 //! ```text
-//! cargo build --release -p pleochroma-net --features render --example pgo_codecs
+//! cargo build --release -p pleochroma-net --example pgo_codecs
 //! ```
 
 #![allow(
@@ -138,7 +140,7 @@ fn round_trip(
         let preview = decoder
             .decode_to_vec(payload.encoding, payload.raw_len, payload.bytes, w, h)
             .map_err(|e| format!("{encoding:?} decode_to_vec: {e:?}"))?;
-        if preview.as_slice() != pixels {
+        if radiance::as_bytes(&preview) != raw {
             return Err(format!("{encoding:?}: decode_to_vec is not bit-identical"));
         }
         let mut acc = vec![Vec3::ZERO; pixels.len()];
@@ -152,7 +154,7 @@ fn round_trip(
                 &mut acc,
             )
             .map_err(|e| format!("{encoding:?} decode_and_add: {e:?}"))?;
-        if dropped != 0 || acc.as_slice() != pixels {
+        if dropped != 0 || radiance::as_bytes(&acc) != raw {
             return Err(format!("{encoding:?}: decode_and_add is not bit-identical"));
         }
     }

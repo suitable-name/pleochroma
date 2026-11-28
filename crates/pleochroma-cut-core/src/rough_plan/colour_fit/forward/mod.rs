@@ -2,7 +2,7 @@
 //!
 //! For every working pixel of every view it traces paths through the scanned mesh once and
 //! stores them as absorption-free records, so any candidate absorption is evaluated afterwards
-//! as a sum of exponentials ([`evaluate`], [`evaluate_with_jacobian`]) without tracing again.
+//! as a sum of exponentials ([`evaluate`], [`for_each_pixel_jacobian`]) without tracing again.
 //!
 //! # Pipeline
 //!
@@ -113,6 +113,7 @@
 //! core-minutes, i.e. 1 to 3 minutes on 16 cores for a frosted rough with `trace_dispersion`;
 //! by default (one bin) 8 times less. Compression adds roughly 10 to 30 percent.
 
+mod assemble;
 pub mod cache;
 mod compress;
 mod evaluate;
@@ -137,8 +138,8 @@ use pleochroma::optics::{
 };
 
 pub use evaluate::{
-    JacobianEvaluation, PixelJacobian, SpectralModel, ViewJacobian, ViewPrediction, evaluate,
-    evaluate_with_jacobian, fold_pixel_jacobian, for_each_pixel_jacobian,
+    PixelJacobian, SpectralModel, ViewPrediction, evaluate, fold_pixel_jacobian,
+    for_each_pixel_jacobian, for_each_pixel_jacobian_in_view,
 };
 pub use lighting::{ExitLight, LightModel, PanelGeom, RigLighting, WhiteFrame};
 pub use records::{
@@ -150,13 +151,14 @@ pub use surface::{MIN_ROUGHNESS, SurfaceClass, SurfaceMap};
 
 use super::ColourRig;
 use crate::rough_plan::{
-    camera_spectral::{BacklightSpectrum, CameraResponse, GRID_FIRST_NM, GRID_LEN, GRID_STEP_NM},
+    camera_spectral::{BacklightSpectrum, CameraResponse},
     locate::{InclusionShell, RigError, Rigid, Scene},
-    photometry::{PixelMask, WorkingGrid, flag},
+    photometry::{PhotometryError, PixelMask, WorkingGrid, flag},
     shape::{MeshError, RoughMesh},
 };
-use parallel::{run_indexed, thread_count};
-use trace::{PixelScratch, TraceCtx, trace_working_pixel};
+use assemble::{ChunkOut, assemble_views, plan_chunks, trace_chunk};
+use parallel::run_indexed;
+use trace::{TraceCtx, Transform, view_frames};
 
 /// Why a trace could not run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,7 +183,7 @@ pub enum ForwardError {
     /// The camera response or backlight has no signal in the wavelength range.
     BadSpectrum(String),
     /// A photometry error while building a white frame.
-    Photometry(String),
+    Photometry(PhotometryError),
     /// The assembled records broke an invariant (a bug, not bad input): the message names the
     /// view (index into the request) and the invariant.
     Internal(String),
@@ -201,9 +203,8 @@ impl fmt::Display for ForwardError {
             Self::BadOptions(what) => write!(f, "invalid option: {what}"),
             Self::BadZoning(e) => write!(f, "{e}"),
             Self::BadInclusion(i, e) => write!(f, "inclusion {}: {e}", i + 1),
-            Self::BadLighting(what) | Self::BadSpectrum(what) | Self::Photometry(what) => {
-                write!(f, "{what}")
-            }
+            Self::BadLighting(what) | Self::BadSpectrum(what) => write!(f, "{what}"),
+            Self::Photometry(e) => write!(f, "{e}"),
             Self::Internal(what) => write!(f, "internal error in the forward trace: {what}"),
         }
     }
@@ -260,7 +261,11 @@ pub struct ForwardOptions {
     pub samples: usize,
     /// Wavelength bins (default 8).
     pub bins: usize,
-    /// The wavelength range the bins cover, nm (default 400 to 700).
+    /// The wavelength range the bins cover, nm (default 400 to 700). The camera response and the
+    /// backlight are integrated over this range only (midpoint rule), while a calibrated camera
+    /// response is normalised over the whole 380 to 780 nm grid (trapezoid rule): the share of
+    /// the response below 400 and above 700 nm is left out of the prediction unless the range is
+    /// widened to the grid's.
     pub lambda_range_nm: [f64; 2],
     /// Wavelengths per bin where the absorption is evaluated (default 8, 4.7 nm over 400 to
     /// 700 nm with 8 bins): the paths are traced per bin, the spectral integral is finer. The
@@ -299,11 +304,12 @@ pub struct ForwardOptions {
     /// (default 0.3).
     pub inclusion_limit: f64,
     /// Mask flags that exclude a pixel from tracing (default: outside the outline, inclusion,
-    /// ghost, user, saturated, below noise).
+    /// ghost, holder, user, saturated, below noise).
     pub skip_flags: u8,
     /// The random seed (default 0).
     pub seed: u64,
-    /// Worker threads; 0 means all cores. Does not change the result.
+    /// Worker threads of the trace; 0 means all cores. Does not change the result. It bounds
+    /// [`trace_rig`] only: [`evaluate`] always uses all cores.
     pub threads: usize,
     /// Pixels per scheduling chunk. Does not change the result.
     pub chunk_pixels: usize,
@@ -328,6 +334,7 @@ impl Default for ForwardOptions {
             skip_flags: flag::OUTSIDE_OUTLINE
                 | flag::INCLUSION
                 | flag::GHOST
+                | flag::HOLDER
                 | flag::USER
                 | flag::SATURATED
                 | flag::BELOW_NOISE,
@@ -447,22 +454,6 @@ pub struct ForwardInput<'a> {
     pub cache_dir: Option<&'a Path>,
 }
 
-/// Linear interpolation of a curve on the 380 to 780 nm, 5 nm grid; 0 outside.
-fn interpolate(values: &[f64; GRID_LEN], lambda_nm: f64) -> f64 {
-    let position = (lambda_nm - GRID_FIRST_NM) / GRID_STEP_NM;
-    if !(0.0..=(GRID_LEN - 1) as f64).contains(&position) {
-        return 0.0;
-    }
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "position is within 0..=(GRID_LEN - 1) by the range check above"
-    )]
-    let lo = (position.floor() as usize).min(GRID_LEN - 2);
-    let t = position - lo as f64;
-    (values[lo + 1] - values[lo]).mul_add(t, values[lo])
-}
-
 fn build_spectral(input: &ForwardInput<'_>) -> Result<SpectralSetup, ForwardError> {
     let opts = input.options;
     let traced_bins = if input.index.is_dispersive() && opts.trace_dispersion {
@@ -481,7 +472,7 @@ fn build_spectral(input: &ForwardInput<'_>) -> Result<SpectralSetup, ForwardErro
             let source = input.backlight.spectral_power(lambda_nm);
             let mut weight = [0.0_f64; 3];
             for c in 0..3 {
-                weight[c] = interpolate(&input.camera.sensitivity()[c], lambda_nm) * source * step;
+                weight[c] = input.camera.sensitivity_at(c, lambda_nm) * source * step;
                 reference[c] += weight[c];
             }
             points.push(EvalPoint {
@@ -515,7 +506,8 @@ fn validate(input: &ForwardInput<'_>) -> Result<(), ForwardError> {
     if input.views.is_empty() {
         return Err(ForwardError::NoViews);
     }
-    input.rig.validate()?;
+    let requested: Vec<usize> = input.views.iter().map(|v| v.view).collect();
+    input.rig.validate_for_views(&requested)?;
     if let Some(zones) = input.zones {
         zones.validate().map_err(ForwardError::BadZoning)?;
     }
@@ -551,193 +543,6 @@ fn validate(input: &ForwardInput<'_>) -> Result<(), ForwardError> {
     Ok(())
 }
 
-/// A run of pixels of one view that one task traces.
-struct Chunk {
-    slot: usize,
-    first: usize,
-    last: usize,
-}
-
-/// What a task returns: its pixels' results in pixel order.
-#[derive(Default)]
-struct ChunkOut {
-    pixels: Vec<u32>,
-    status: Vec<u8>,
-    samples: Vec<u16>,
-    mc_mean: Vec<f32>,
-    mc_variance: Vec<f32>,
-    mc_mean_clear: Vec<f32>,
-    mc_variance_clear: Vec<f32>,
-    loss: Vec<PixelLoss>,
-    counts: Vec<u8>,
-    /// The flat records: `n_zones + 1` floats each.
-    records: Vec<f32>,
-    /// Three chroma codes per record (always stored here; a view of grey records drops them when
-    /// it is assembled).
-    chroma: Vec<u8>,
-    total_samples: u64,
-    max_range_mm: f32,
-}
-
-/// The pixels to trace in every view (row-major indices, masked pixels left out) and the tasks
-/// that share them out.
-fn plan_chunks(input: &ForwardInput<'_>) -> (Vec<Vec<u32>>, Vec<Chunk>) {
-    let opts = input.options;
-    let mut actives: Vec<Vec<u32>> = Vec::with_capacity(input.views.len());
-    let mut chunks: Vec<Chunk> = Vec::new();
-    let chunk_pixels = opts.chunk_pixels.max(1);
-    for (slot, v) in input.views.iter().enumerate() {
-        let (w, h) = (v.grid.width, v.grid.height);
-        let list: Vec<u32> = (0..w * h)
-            .filter(|&p| {
-                v.mask
-                    .is_none_or(|m| m.get(p % w, p / w) & opts.skip_flags == 0)
-            })
-            .map(|p| u32::try_from(p).expect("a view has fewer than 2^32 pixels"))
-            .collect();
-        for first in (0..list.len()).step_by(chunk_pixels) {
-            chunks.push(Chunk {
-                slot,
-                first,
-                last: (first + chunk_pixels).min(list.len()),
-            });
-        }
-        actives.push(list);
-    }
-    (actives, chunks)
-}
-
-/// Traces the pixels `pixels` (row-major indices) of one view: one task of [`trace_rig`].
-fn trace_chunk(ctx: &TraceCtx<'_>, view: &ViewTraceInput<'_>, pixels: &[u32]) -> ChunkOut {
-    let width = view.grid.width;
-    let mut scratch = PixelScratch::new(ctx.traced_bins);
-    let mut out = ChunkOut::default();
-    for &pixel_id in pixels {
-        let p = pixel_id as usize;
-        let target = view
-            .rel_error_targets
-            .and_then(|t| t.get(p))
-            .copied()
-            .filter(|t| t.is_finite() && *t > 0.0)
-            .map_or(ctx.opts.target_rel_error, f64::from);
-        let px = trace_working_pixel(
-            ctx,
-            view.view,
-            &view.grid,
-            p % width,
-            p / width,
-            target,
-            &mut scratch,
-            &mut out.records,
-            &mut out.chroma,
-            &mut out.counts,
-        );
-        out.pixels.push(pixel_id);
-        out.status.push(px.status);
-        out.samples.push(px.samples);
-        out.mc_mean.push(px.mc_mean);
-        out.mc_variance.push(px.mc_variance);
-        out.mc_mean_clear.push(px.mc_mean_clear);
-        out.mc_variance_clear.push(px.mc_variance_clear);
-        out.loss.push(px.loss);
-        out.total_samples += u64::from(px.samples);
-        out.max_range_mm = out.max_range_mm.max(px.max_range_mm);
-    }
-    out
-}
-
-/// Assembles the task outputs in view, then pixel order: the records of every view, the total
-/// sample count and the largest cluster range. Every view's store is allocated once at its final
-/// size, each chunk's buffer is freed as soon as it is moved, and the CSR invariants of the result
-/// are checked before it is returned.
-fn assemble_views(
-    input: &ForwardInput<'_>,
-    chunks: &[Chunk],
-    outputs: &mut [Option<ChunkOut>],
-    traced_bins: usize,
-    n_zones: usize,
-) -> Result<(Vec<ViewRecords>, u64, f32), ForwardError> {
-    let mut views = Vec::with_capacity(input.views.len());
-    let mut total_samples = 0_u64;
-    let mut max_range = 0.0_f32;
-    for (slot, v) in input.views.iter().enumerate() {
-        let n = v.grid.width * v.grid.height;
-        let floats: usize = chunks
-            .iter()
-            .zip(outputs.iter())
-            .filter(|(chunk, _)| chunk.slot == slot)
-            .map(|(_, out)| out.as_ref().map_or(0, |o| o.records.len()))
-            .sum();
-        let mut view = ViewRecords {
-            view: v.view,
-            grid: v.grid,
-            status: vec![status::SKIPPED; n],
-            samples: vec![0; n],
-            mc_mean: vec![0.0; n],
-            mc_variance: vec![0.0; n],
-            mc_mean_clear: vec![0.0; n],
-            mc_variance_clear: vec![0.0; n],
-            loss: vec![PixelLoss::default(); n],
-            offsets: Vec::with_capacity(n * traced_bins + 1),
-            stride: n_zones + 1,
-            records: Vec::with_capacity(floats),
-            chroma: Vec::with_capacity(floats / (n_zones + 1) * 3),
-        };
-        view.offsets.push(0);
-        let mut running = 0_u32;
-        let mut next_pixel = 0_usize;
-        for (task, chunk) in chunks.iter().enumerate() {
-            if chunk.slot != slot {
-                continue;
-            }
-            let Some(mut out) = outputs[task].take() else {
-                return Err(ForwardError::Cancelled);
-            };
-            for (k, &p) in out.pixels.iter().enumerate() {
-                let p = p as usize;
-                while next_pixel < p {
-                    for _ in 0..traced_bins {
-                        view.offsets.push(running);
-                    }
-                    next_pixel += 1;
-                }
-                view.status[p] = out.status[k];
-                view.samples[p] = out.samples[k];
-                view.mc_mean[p] = out.mc_mean[k];
-                view.mc_variance[p] = out.mc_variance[k];
-                view.mc_mean_clear[p] = out.mc_mean_clear[k];
-                view.mc_variance_clear[p] = out.mc_variance_clear[k];
-                view.loss[p] = out.loss[k];
-                for b in 0..traced_bins {
-                    running = running
-                        .checked_add(u32::from(out.counts[k * traced_bins + b]))
-                        .ok_or(ForwardError::BadOptions("too many records for one view"))?;
-                    view.offsets.push(running);
-                }
-                next_pixel = p + 1;
-            }
-            view.records.append(&mut out.records);
-            view.chroma.append(&mut out.chroma);
-            total_samples += out.total_samples;
-            max_range = max_range.max(out.max_range_mm);
-        }
-        while next_pixel < n {
-            for _ in 0..traced_bins {
-                view.offsets.push(running);
-            }
-            next_pixel += 1;
-        }
-        // A view whose light is grey keeps no codes: the evaluator then runs the grey arithmetic.
-        if view.chroma.iter().all(|&code| code == CHROMA_NEUTRAL) {
-            view.chroma = Vec::new();
-        }
-        view.check_offsets(traced_bins, input.options.max_records)
-            .map_err(|what| ForwardError::Internal(format!("view {}: {what}", slot + 1)))?;
-        views.push(view);
-    }
-    Ok((views, total_samples, max_range))
-}
-
 /// Traces the rig: path records for every requested view.
 ///
 /// `cancel` is polled between chunks of pixels; `progress` receives the finished fraction in
@@ -771,8 +576,11 @@ pub fn trace_rig(
     }
     let scene = Scene::new(input.mesh, &input.rig.rig, input.alignment);
     let n_zones = 1 + input.zones.map_or(0, |z| z.zones.len().min(MAX_ZONES));
+    let requested: Vec<usize> = input.views.iter().map(|v| v.view).collect();
     let ctx = TraceCtx {
         scene,
+        transform: Transform::new(&input.alignment),
+        frames: view_frames(&input.rig.rig, &input.rig.lighting, &requested),
         lighting: &input.rig.lighting,
         surfaces: input.surfaces,
         index: input.index,
@@ -797,9 +605,8 @@ pub fn trace_rig(
     };
 
     let total = chunks.len().max(1);
-    let threads = thread_count(opts.threads, chunks.len());
     let mut report = |done: usize| progress(done as f32 / total as f32);
-    let mut outputs = run_indexed(chunks.len(), threads, cancel, &work, &mut report);
+    let mut outputs = run_indexed(chunks.len(), opts.threads, cancel, &work, &mut report);
     if outputs.iter().any(Option::is_none) {
         return Err(ForwardError::Cancelled);
     }

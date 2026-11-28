@@ -223,7 +223,7 @@ fn a_drag_mid_chunk_cancels_and_nothing_leaks_into_the_next_epoch() {
     // A late FRAME for request 1 reaching the new chunk's accumulator is stale.
     let buf = vec![Vec3::splat(99.0); 4];
     let bytes = radiance::encode(&buf);
-    let stale = StreamEvent::Frame(FrameHeader::for_payload(1, 0, 3, &bytes));
+    let stale = StreamEvent::Frame(FrameHeader::for_payload_sized(1, 0, 3, (2, 2), &bytes));
     let outcome = chunk2
         .accumulator
         .lock()

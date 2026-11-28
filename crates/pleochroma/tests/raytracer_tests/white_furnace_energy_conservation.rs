@@ -3,22 +3,53 @@
 //!
 //! Covers a birefringent gem with a polished and with a frosted girdle, and a
 //! concave, dispersive stone.
+//!
+//! Every mean is taken over the pixels whose primary ray enters the stone (a ray that
+//! misses returns the environment exactly and would dilute an energy error), and each test
+//! asserts how many such pixels, and for the frosted girdle how many girdle entries, it
+//! reached.
 
 use glam::Vec3;
 use pleochroma::{
-    geometry::{StoneGeometry, ToolPrimitive, cuts::StandardGemCuts},
+    geometry::{StoneGeometry, cuts::StandardGemCuts},
     optics::{
         fluorescence::Fluorescence,
         materials::GemMaterial,
         raytracer::{
-            EnvironmentSource, refraction::exit_split_truncated_energy_take, trace_spectral_ray,
+            EnvironmentSource, intersect_polyhedron, intersect_stone,
+            refraction::exit_split_truncated_energy_take, trace_spectral_ray,
             trace_spectral_ray_geom, trace_spectral_ray_with_finish,
         },
     },
     renderer::env_map::EnvironmentMap,
 };
 
-use crate::fixtures::{bruted_girdle_finishes, furnace_mean_xyz, uniform_furnace_target};
+use crate::fixtures::{
+    MIN_GIRDLE_PIXELS, bruted_girdle_finishes, concave_groove_tools, furnace_stone_run,
+    uniform_furnace_target,
+};
+
+/// Samples per pixel of the birefringent anchor.
+pub const BIREFRINGENT_SAMPLES_PER_PIXEL: u32 = 64;
+/// Lowest bounce cap of the birefringent anchor, the one `furnace_noise_floor` measures.
+pub const BIREFRINGENT_CAP: u32 = 12;
+/// Largest allowed relative error of each cap's mean against the analytic target.
+pub const BIREFRINGENT_ANALYTIC_TOLERANCE: f32 = 0.03;
+/// Largest allowed drift of a higher-cap mean from the cap-12 mean.
+pub const BIREFRINGENT_CROSS_CAP_TOLERANCE: f32 = 0.03;
+/// Samples per pixel of the frosted-girdle birefringent anchor.
+pub const FROSTED_BIREFRINGENT_SAMPLES_PER_PIXEL: u32 = 1024;
+/// Bounce cap of the frosted-girdle birefringent anchor.
+pub const FROSTED_BIREFRINGENT_CAP: u32 = 256;
+/// Largest allowed relative error of the frosted-girdle birefringent mean.
+pub const FROSTED_BIREFRINGENT_TOLERANCE: f32 = 0.02;
+/// Samples per pixel of the concave anchor.
+pub const CONCAVE_SAMPLES_PER_PIXEL: u32 = 1024;
+/// Bounce cap of the concave anchor.
+pub const CONCAVE_CAP: u32 = 64;
+/// Largest allowed relative error of the concave mean, after the dropped exit-split energy
+/// is added back.
+pub const CONCAVE_TOLERANCE: f32 = 0.04;
 
 /// Birefringent (uniaxial) colorless gem in a spatially uniform environment, traced at
 /// several bounce caps.
@@ -35,23 +66,23 @@ use crate::fixtures::{bruted_girdle_finishes, furnace_mean_xyz, uniform_furnace_
 #[test]
 fn birefringent_white_furnace_energy_conservation_holds() {
     const L0: f32 = 2.5;
-    const SAMPLES_PER_PIXEL: u32 = 64;
+    const SAMPLES_PER_PIXEL: u32 = BIREFRINGENT_SAMPLES_PER_PIXEL;
     // Largest allowed drift of a higher-cap mean from the cap-12 mean, relative to the
-    // cap-12 value per XYZ component. Covers the cap-12 truncation (about 1.3 percent:
-    // paths still inside the gem at the cap are dropped) and sampling noise (about 0.1
-    // percent), with five standard deviations of headroom. A compounding gain exceeds it
-    // by orders of magnitude.
-    const CROSS_CAP_TOLERANCE: f32 = 0.02;
-    // Largest allowed relative error of each cap's mean against the analytic target: the
-    // same cap-12 truncation and noise, with five standard deviations of headroom. Far
+    // cap-12 value per XYZ component. Measured over the stone pixels at cap 12 and 64
+    // samples per pixel: bias -0.0233, noise 0.0013. The loss is the truncation at cap 12
+    // (paths still inside the gem at the cap are dropped); it is zero at cap 256, and the
+    // drift to cap 256 justifies 0.030. A compounding gain exceeds it by orders of
+    // magnitude.
+    const CROSS_CAP_TOLERANCE: f32 = BIREFRINGENT_CROSS_CAP_TOLERANCE;
+    // Largest allowed relative error of each cap's mean against the analytic target. Far
     // below the ~48-50 percent error of an unguarded entry-split regression, and tight
     // enough to catch a branch mis-weighted by a few percent.
-    const ANALYTIC_TOLERANCE: f32 = 0.02;
+    const ANALYTIC_TOLERANCE: f32 = BIREFRINGENT_ANALYTIC_TOLERANCE;
     // Generous finite bound on plausible brightness: above the analytic target, far below
     // what an unbounded per-bounce gain reaches at high caps.
     const SANITY_CEILING: f32 = 50.0 * L0;
     // Truncated (12), moderately deep (64) and effectively untruncated (256) caps.
-    const BOUNCE_CAPS: [u32; 3] = [12, 64, 256];
+    const BOUNCE_CAPS: [u32; 3] = [BIREFRINGENT_CAP, 64, 256];
 
     let planes = StandardGemCuts::standard_round_brilliant();
     // Colorless, non-dispersive and uniaxial: a nonzero `birefringence_delta` selects the
@@ -77,18 +108,24 @@ fn birefringent_white_furnace_energy_conservation_holds() {
     let mut means: Vec<(u32, Vec3)> = Vec::with_capacity(BOUNCE_CAPS.len());
     for &max_bounces in &BOUNCE_CAPS {
         // `trace_spectral_ray` always enables internal mode coupling, as production does.
-        let (mean, count) = furnace_mean_xyz(SAMPLES_PER_PIXEL, 0x4257_4946, |ray, seed, hero| {
-            trace_spectral_ray(
-                ray,
-                &planes,
-                &material,
-                max_bounces,
-                EnvironmentSource::hdr(&env_map),
-                seed,
-                hero,
-                None,
-            )
-        });
+        let run = furnace_stone_run(
+            SAMPLES_PER_PIXEL,
+            0x4257_4946,
+            |ray| intersect_polyhedron(ray, &planes).map(|hit| hit.facet_idx),
+            |ray, seed, hero| {
+                trace_spectral_ray(
+                    ray,
+                    &planes,
+                    &material,
+                    max_bounces,
+                    EnvironmentSource::hdr(&env_map),
+                    seed,
+                    hero,
+                    None,
+                )
+            },
+        );
+        let (mean, count) = (run.mean, run.samples);
         let rel_err = |v: f32, t: f32| (v - t).abs() / t.abs().max(1e-6);
         let (ex, ey, ez) = (
             rel_err(mean.x, target.x),
@@ -98,7 +135,8 @@ fn birefringent_white_furnace_energy_conservation_holds() {
         println!(
             "[birefringent furnace] max_bounces={max_bounces} mean={mean:?} \
              analytic_target={target:?} rel_err_vs_target=({ex:.4}, {ey:.4}, {ez:.4}) over \
-             {count} samples",
+             {count} samples over {} stone pixels",
+            run.stone_pixels
         );
         assert!(
             mean.x.is_finite() && mean.y.is_finite() && mean.z.is_finite(),
@@ -152,10 +190,14 @@ fn birefringent_white_furnace_energy_conservation_holds() {
 #[test]
 fn frosted_girdle_birefringent_white_furnace_energy_conservation_holds() {
     const L0: f32 = 2.5;
-    const SAMPLES_PER_PIXEL: u32 = 64;
-    // Measured at this sample budget: 1.65 percent truncation loss at cap 12 (none at
-    // cap 256) plus about 0.15 percent noise; five standard deviations of headroom.
-    const ANALYTIC_TOLERANCE: f32 = 0.025;
+    const SAMPLES_PER_PIXEL: u32 = FROSTED_BIREFRINGENT_SAMPLES_PER_PIXEL;
+    // At cap 256 no path is dropped at the cap, so the mean carries no truncation loss
+    // (measured bias over the stone pixels: -0.0022). Only 5 of the 84 stone pixels enter
+    // through the girdle, so the mean is noisy: 0.0027 measured at 1024 samples per pixel.
+    // The value is the bias plus four times that noise (0.015), with room to 0.02;
+    // `furnace_noise_floor` measures it at these settings. A girdle entry weighted wrong by
+    // half shifts the mean by about 3 percent and fails this.
+    const ANALYTIC_TOLERANCE: f32 = FROSTED_BIREFRINGENT_TOLERANCE;
 
     let planes = StandardGemCuts::standard_round_brilliant();
     let finishes = bruted_girdle_finishes(planes.len());
@@ -173,19 +215,32 @@ fn frosted_girdle_birefringent_white_furnace_energy_conservation_holds() {
     );
     let env_map = EnvironmentMap::uniform(1, 1, [L0, L0, L0]);
 
-    let (mean, count) = furnace_mean_xyz(SAMPLES_PER_PIXEL, 0x4652_4247, |ray, seed, hero| {
-        trace_spectral_ray_with_finish(
-            ray,
-            &planes,
-            &finishes,
-            &material,
-            12,
-            EnvironmentSource::hdr(&env_map),
-            seed,
-            hero,
-            None,
-        )
-    });
+    let run = furnace_stone_run(
+        SAMPLES_PER_PIXEL,
+        0x4652_4247,
+        |ray| intersect_polyhedron(ray, &planes).map(|hit| hit.facet_idx),
+        |ray, seed, hero| {
+            trace_spectral_ray_with_finish(
+                ray,
+                &planes,
+                &finishes,
+                &material,
+                FROSTED_BIREFRINGENT_CAP,
+                EnvironmentSource::hdr(&env_map),
+                seed,
+                hero,
+                None,
+            )
+        },
+    );
+    let (mean, count) = (run.mean, run.samples);
+    // The test is about the girdle's entry split: enough pixels must enter through it.
+    assert!(
+        run.girdle_pixels >= MIN_GIRDLE_PIXELS,
+        "only {} furnace pixels enter through the frosted girdle, the test would not reach \
+         the anisotropic frosted entry",
+        run.girdle_pixels
+    );
 
     // Analytic radiance of the uniform environment.
     let target = uniform_furnace_target(L0);
@@ -198,7 +253,9 @@ fn frosted_girdle_birefringent_white_furnace_energy_conservation_holds() {
     );
     println!(
         "[frosted-girdle birefringent furnace] mean={mean:?} target={target:?} \
-         rel_err=({ex:.4}, {ey:.4}, {ez:.4}) over {count} samples"
+         rel_err=({ex:.4}, {ey:.4}, {ez:.4}) over {count} samples, {} stone pixels, {} \
+         girdle entries",
+        run.stone_pixels, run.girdle_pixels
     );
     assert!(
         ex <= ANALYTIC_TOLERANCE && ey <= ANALYTIC_TOLERANCE && ez <= ANALYTIC_TOLERANCE,
@@ -216,31 +273,26 @@ fn frosted_girdle_birefringent_white_furnace_energy_conservation_holds() {
 /// The stone must return the uniform environment's radiance. A missed re-entry across the
 /// groove (bounce loop, HG probe, NEE shadow, exit-split probe) shows up as lost energy.
 ///
-/// The fixture is built from [`ToolPrimitive::cylinder`]: the groove runs along X, its
-/// axis 0.12 above the table plane (y = 0.32), radius 0.3, removing a 0.18-deep, about
-/// 0.55-wide channel across the table.
+/// The fixture is `concave_groove_tools`: the groove runs along X, its axis 0.12 above the
+/// table plane (y = 0.32), radius 0.3, removing a 0.18-deep, about 0.55-wide channel across
+/// the table.
 ///
-/// The gate is the analytic tolerance plus the exit-split truncation.
-/// `try_split_exit_channel` drops a dispersive channel whose exit ray re-enters the stone,
-/// which is common across a groove. The dropped energy is printed and added to the bound.
-/// The truncated fraction is the dropped intensity per traced sample over the eight
-/// channels that share a sample's unit throughput. The counter exists in debug builds
-/// only, so a release build reports `0` and gets the bare tolerance.
+/// The gate is a fixed analytic tolerance on the mean with the exit-split truncation added
+/// back. `try_split_exit_channel` drops a dispersive channel whose exit ray re-enters the
+/// stone, which is common across a groove. The truncated fraction is the dropped intensity
+/// per traced stone sample over the eight channels that share a sample's unit throughput;
+/// that share of the environment's radiance is added to the mean, and the corrected mean must
+/// meet the bare tolerance. The counter exists in debug builds only, so a release build
+/// reports `0` and adds nothing.
 #[test]
 fn concave_fixture_white_furnace_energy_conservation_holds() {
     const L0: f32 = 2.5;
-    const SAMPLES_PER_PIXEL: u32 = 64;
-    // Cap 64 has no truncation, so this bound is generous for the planar facets.
-    const ANALYTIC_TOLERANCE: f32 = 0.025;
-    const MAX_BOUNCES: u32 = 64;
+    const SAMPLES_PER_PIXEL: u32 = CONCAVE_SAMPLES_PER_PIXEL;
+    const ANALYTIC_TOLERANCE: f32 = CONCAVE_TOLERANCE;
+    const MAX_BOUNCES: u32 = CONCAVE_CAP;
 
     let planes = StandardGemCuts::standard_round_brilliant();
-    let tools = [ToolPrimitive::cylinder(
-        Vec3::new(0.0, 0.32 + 0.12, 0.0),
-        Vec3::X,
-        0.3,
-        2.0,
-    )];
+    let tools = concave_groove_tools();
     let geom = StoneGeometry {
         planes: &planes,
         tools: &tools,
@@ -254,37 +306,45 @@ fn concave_fixture_white_furnace_energy_conservation_holds() {
     let target = uniform_furnace_target(L0);
 
     let _ = exit_split_truncated_energy_take();
-    let (mean, count) = furnace_mean_xyz(SAMPLES_PER_PIXEL, 0x434F_4E43, |ray, seed, hero| {
-        trace_spectral_ray_geom(
-            ray,
-            geom,
-            &material,
-            Fluorescence::none(),
-            MAX_BOUNCES,
-            EnvironmentSource::hdr(&env_map),
-            seed,
-            hero,
-            None,
-        )
-    });
+    let run = furnace_stone_run(
+        SAMPLES_PER_PIXEL,
+        0x434F_4E43,
+        |ray| intersect_stone(ray, geom).map(|hit| hit.facet_idx),
+        |ray, seed, hero| {
+            trace_spectral_ray_geom(
+                ray,
+                geom,
+                &material,
+                Fluorescence::none(),
+                MAX_BOUNCES,
+                EnvironmentSource::hdr(&env_map),
+                seed,
+                hero,
+                None,
+            )
+        },
+    );
+    let (mean, count) = (run.mean, run.samples);
     let truncated = exit_split_truncated_energy_take();
     #[expect(
         clippy::cast_possible_truncation,
         reason = "the truncated-energy fraction is a small ratio compared in f32"
     )]
     let truncated_fraction = (truncated / (f64::from(count) * 8.0)) as f32;
+    // The dropped energy would have returned the environment's radiance.
+    let corrected = mean + target * truncated_fraction;
 
     let rel_err = |v: f32, t: f32| (v - t).abs() / t.abs().max(1e-6);
     let (ex, ey, ez) = (
-        rel_err(mean.x, target.x),
-        rel_err(mean.y, target.y),
-        rel_err(mean.z, target.z),
+        rel_err(corrected.x, target.x),
+        rel_err(corrected.y, target.y),
+        rel_err(corrected.z, target.z),
     );
-    let tolerance = ANALYTIC_TOLERANCE + truncated_fraction;
     println!(
-        "[concave furnace] mean={mean:?} target={target:?} rel_err=({ex:.4}, {ey:.4}, {ez:.4}) \
-         over {count} samples; exit-split truncated energy={truncated:.1} \
-         (~{:.2}% of throughput), tolerance={tolerance:.4}",
+        "[concave furnace] mean={mean:?} corrected={corrected:?} target={target:?} \
+         rel_err=({ex:.4}, {ey:.4}, {ez:.4}) over {count} samples from {} stone pixels; \
+         exit-split truncated energy={truncated:.1} (~{:.2}% of throughput)",
+        run.stone_pixels,
         truncated_fraction * 100.0
     );
     assert!(
@@ -292,10 +352,11 @@ fn concave_fixture_white_furnace_energy_conservation_holds() {
         "concave furnace mean must stay finite, got {mean:?}"
     );
     assert!(
-        ex <= tolerance && ey <= tolerance && ez <= tolerance,
+        ex <= ANALYTIC_TOLERANCE && ey <= ANALYTIC_TOLERANCE && ez <= ANALYTIC_TOLERANCE,
         "concave furnace should converge to the uniform environment's radiance \
-         (mean={mean:?}, target={target:?}, rel_err=({ex}, {ey}, {ez}), tolerance={tolerance}, \
-         exit-split truncation={truncated_fraction}) -- a residual beyond the measured \
-         truncation is a missed re-entry or a double-counted exit in the concave transport"
+         (mean={mean:?}, corrected for the exit-split truncation {truncated_fraction} \
+         to {corrected:?}, target={target:?}, rel_err=({ex}, {ey}, {ez}), \
+         tolerance={ANALYTIC_TOLERANCE}) -- a residual beyond the dropped energy is a missed \
+         re-entry or a double-counted exit in the concave transport"
     );
 }

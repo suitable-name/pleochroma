@@ -47,8 +47,7 @@
 //! Only compiled under this crate's `render` feature, like `LivePassRequest`.
 
 use super::{
-    ClientMessage, StreamEvent,
-    codec::{NetError, decode_control_frame},
+    StreamEvent,
     live_pass::{LivePassError, LiveTileSet, MAX_LIVE_PASS_PIXELS},
     stream::{BeamTileStats, BeamTilesHeader},
 };
@@ -76,6 +75,13 @@ pub const MAX_BEAM_TILE_PIXELS: u64 = MAX_LIVE_PASS_PIXELS;
 /// what the worker would refuse.
 pub const MAX_BEAM_TILE_SPP: u32 = 65_536;
 
+/// The most bytes a [`BeamTileRequest`] may ask for in `beam.leaf_cache_bytes` or
+/// `beam.memory_cap_bytes` (16 GiB each).
+///
+/// [`BeamSettings::validate`] accepts up to a terabyte, which lets the sender of a request pick
+/// the worker's memory cap; the worker serves a request from the wire only below this.
+pub const MAX_BEAM_TILE_MEMORY_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
 /// Why a [`BeamTileRequest`] or its reply cannot be used.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BeamTileError {
@@ -101,10 +107,6 @@ pub enum BeamTileError {
     },
     /// A reply holds a non-finite X, Y or Z.
     BadValue,
-    /// The bytes are not a decodable client message.
-    Undecodable,
-    /// The client message decoded, but it is not a [`BeamTileRequest`].
-    NotABeamTileRequest,
     /// The stream event is not a [`StreamEvent::BeamTiles`].
     NotABeamTilesReply,
 }
@@ -129,8 +131,6 @@ impl std::fmt::Display for BeamTileError {
                 "the beam-tile payload has {actual} bytes, its pixels need {expected}"
             ),
             Self::BadValue => write!(f, "the beam-tile payload holds a non-finite color value"),
-            Self::Undecodable => write!(f, "the bytes are not a decodable client message"),
-            Self::NotABeamTileRequest => write!(f, "the client message is not a beam-tile request"),
             Self::NotABeamTilesReply => write!(f, "the stream event is not a beam-tiles reply"),
         }
     }
@@ -138,8 +138,7 @@ impl std::fmt::Display for BeamTileError {
 
 impl std::error::Error for BeamTileError {}
 
-/// `-> BEAM_TILE_REQUEST`: render the `tiles` of `scene`'s frame whole, beams and residual -- see
-/// the module doc for the reply.
+/// `-> BEAM_TILE_REQUEST`: render the `tiles` of `scene`'s frame whole (see the module doc).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BeamTileRequest {
     /// Client-chosen id, echoed on every reply.
@@ -167,13 +166,25 @@ impl BeamTileRequest {
     /// (`spectral_nodes` a multiple of 8 within 8..=1024, a zero `batch_tiles`, a non-positive
     /// tolerance, ...), impossible adaptive settings, `max_spp` over [`MAX_BEAM_TILE_SPP`], a
     /// tile set that is empty, outside the frame or of a bad tile edge, or more than
-    /// [`MAX_BEAM_TILE_PIXELS`] pixels.
+    /// [`MAX_BEAM_TILE_PIXELS`] pixels, or a cache or memory cap over
+    /// [`MAX_BEAM_TILE_MEMORY_BYTES`].
     pub fn live_tiles(&self) -> Result<LiveTiles, BeamTileError> {
         self.beam.validate().map_err(|error| match error {
             BeamSettingsError::SpectralNodes(nodes) => BeamTileError::SpectralNodes(nodes),
             BeamSettingsError::Zero("batch_tiles") => BeamTileError::BatchTiles,
             other => BeamTileError::Settings(other),
         })?;
+        for (field, value) in [
+            ("leaf_cache_bytes", self.beam.leaf_cache_bytes),
+            ("memory_cap_bytes", self.beam.memory_cap_bytes),
+        ] {
+            if value > MAX_BEAM_TILE_MEMORY_BYTES {
+                return Err(BeamTileError::Settings(BeamSettingsError::TooLargeBytes {
+                    field,
+                    max: MAX_BEAM_TILE_MEMORY_BYTES,
+                }));
+            }
+        }
         self.adaptive.validate().map_err(BeamTileError::Adaptive)?;
         if self.adaptive.max_spp > MAX_BEAM_TILE_SPP {
             return Err(BeamTileError::MaxSpp(self.adaptive.max_spp));
@@ -201,36 +212,7 @@ pub struct BeamTilePixel {
     pub samples: u32,
 }
 
-/// The bytes of `request` as a tagged `ClientMessage::BeamTileRequest`, the content of one frame
-/// (a writer such as `framing::write_frame` adds the length prefix).
-///
-/// # Errors
-///
-/// [`NetError::Postcard`] if the request fails to serialize.
-pub fn encode_beam_tile_request(request: BeamTileRequest) -> Result<Vec<u8>, NetError> {
-    Ok(postcard::to_allocvec(&ClientMessage::BeamTileRequest(
-        Box::new(request),
-    ))?)
-}
-
-/// The request in the bytes of one frame written by [`encode_beam_tile_request`].
-///
-/// The request is decoded, not validated; call [`BeamTileRequest::live_tiles`].
-///
-/// # Errors
-///
-/// [`BeamTileError::Undecodable`] if `bytes` are not a client message, or
-/// [`BeamTileError::NotABeamTileRequest`] if they are another one.
-pub fn decode_beam_tile_request(bytes: &[u8]) -> Result<BeamTileRequest, BeamTileError> {
-    match decode_control_frame::<ClientMessage>(bytes) {
-        Ok(ClientMessage::BeamTileRequest(request)) => Ok(*request),
-        Ok(_) => Err(BeamTileError::NotABeamTileRequest),
-        Err(_) => Err(BeamTileError::Undecodable),
-    }
-}
-
-/// The reply payload of `pixels`: [`BEAM_TILE_PIXEL_BYTES`] bytes per pixel -- see the module
-/// doc.
+/// The reply payload of `pixels`: [`BEAM_TILE_PIXEL_BYTES`] bytes per pixel (see the module doc).
 #[must_use]
 pub fn encode_beam_tile_pixels(pixels: &[BeamTilePixel]) -> Vec<u8> {
     let mut out = Vec::with_capacity(pixels.len() * BEAM_TILE_PIXEL_BYTES);
@@ -322,7 +304,8 @@ pub fn beam_tiles_reply(
 /// [`BeamTileError::NotABeamTilesReply`] for another event, [`BeamTileError::PayloadLength`] if
 /// the payload is not the size the header declares or `pixels * 16`, or
 /// [`BeamTileError::BadValue`] for a non-finite color.
-pub fn decode_beam_tiles_reply(
+#[cfg(test)]
+pub(crate) fn decode_beam_tiles_reply(
     event: &StreamEvent,
     payload: &[u8],
 ) -> Result<(BeamTilesHeader, Vec<BeamTilePixel>), BeamTileError> {
@@ -340,11 +323,102 @@ pub fn decode_beam_tiles_reply(
     Ok((*header, decode_beam_tile_pixels(payload, pixels)?))
 }
 
+/// The layout pins of the messages of every `render` build; they run without `--cfg beam_tests`.
 #[cfg(test)]
-#[cfg(beam_tests)]
+mod layout_tests {
+    use super::{
+        super::{read_stream_event, write_stream_event},
+        *,
+    };
+
+    fn pixels() -> Vec<BeamTilePixel> {
+        (0_u8..10)
+            .map(|i| {
+                let f = f32::from(i);
+                BeamTilePixel {
+                    xyz: Vec3::new(f, f + 0.5, f * 2.0),
+                    samples: u32::from(i) * 100 + 7,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_payload_layout_is_x_y_z_then_the_count_little_endian() {
+        assert_eq!(BEAM_TILE_PIXEL_BYTES, 16);
+        let pixels = pixels();
+        let bytes = encode_beam_tile_pixels(&pixels);
+        assert_eq!(bytes.len(), pixels.len() * BEAM_TILE_PIXEL_BYTES);
+        let fourth = &bytes[3 * BEAM_TILE_PIXEL_BYTES..4 * BEAM_TILE_PIXEL_BYTES];
+        assert_eq!(fourth[0..4], 3.0_f32.to_le_bytes());
+        assert_eq!(fourth[4..8], 3.5_f32.to_le_bytes());
+        assert_eq!(fourth[8..12], 6.0_f32.to_le_bytes());
+        assert_eq!(fourth[12..16], 307_u32.to_le_bytes());
+        assert_eq!(
+            decode_beam_tile_pixels(&bytes, pixels.len()).unwrap(),
+            pixels
+        );
+    }
+
+    #[test]
+    fn the_reply_event_has_a_pinned_header_and_round_trips() {
+        let stats = BeamTileStats {
+            beams: 1,
+            leaves: 2,
+            fragments: 3,
+            drops: 4,
+            residual_samples: 5,
+        };
+        let pixels = pixels();
+        let (event, payload) = beam_tiles_reply(5, 3, stats, &pixels).unwrap();
+        let tagged = postcard::to_allocvec(&event).unwrap();
+        // Tag 15 (after LivePass, 14), request 5, offset 3, 10 pixels, the five counters,
+        // then the 160-byte payload length as a two-byte varint.
+        assert_eq!(tagged, [15, 5, 3, 10, 1, 2, 3, 4, 5, 0xA0, 0x01]);
+        // The reader's bound is the payload of the largest legal request.
+        assert_eq!(
+            event.max_payload_len().map(u64::from),
+            Some(MAX_BEAM_TILE_PIXELS * BEAM_TILE_PIXEL_BYTES as u64)
+        );
+
+        let mut wire = Vec::new();
+        write_stream_event(&mut wire, &event, Some(&payload)).unwrap();
+        let (decoded, body) = read_stream_event(&mut std::io::Cursor::new(wire)).unwrap();
+        assert_eq!(decoded, event);
+        let (header, got) = decode_beam_tiles_reply(&decoded, &body.unwrap()).unwrap();
+        assert_eq!(header.payload_len, 160);
+        assert_eq!(got, pixels);
+    }
+
+    #[test]
+    fn a_bad_reply_is_refused() {
+        let pixels = pixels();
+        let (event, payload) = beam_tiles_reply(1, 0, BeamTileStats::default(), &pixels).unwrap();
+        assert_eq!(
+            decode_beam_tile_pixels(&payload[..payload.len() - 1], pixels.len()),
+            Err(BeamTileError::PayloadLength {
+                expected: 160,
+                actual: 159
+            })
+        );
+        let mut broken = payload.clone();
+        broken[8..12].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert_eq!(
+            decode_beam_tiles_reply(&event, &broken),
+            Err(BeamTileError::BadValue)
+        );
+        assert_eq!(
+            decode_beam_tiles_reply(&StreamEvent::Pong { nonce: 1 }, &payload),
+            Err(BeamTileError::NotABeamTilesReply)
+        );
+    }
+}
+
+#[cfg(all(test, beam_tests))]
 mod tests {
     use super::{
         super::{
+            ClientMessage,
             codec::{read_message, write_message},
             read_stream_event, write_stream_event,
         },
@@ -353,45 +427,11 @@ mod tests {
     use pleochroma::renderer::accel_beam::{RegionMode, ResidualMode};
 
     fn scene(width: u32, height: u32) -> SceneState {
-        use pleochroma::{
-            geometry::cuts::StandardGemCuts,
-            optics::{materials::GemMaterial, raytracer::LightingPreset},
-        };
-        SceneState {
-            engine: pleochroma::renderer::engine::EngineSpec::default(),
-            width,
-            height,
-            yaw: 0.4,
-            camera_roll: 0.0,
-            stone_shadow: false,
-            tray_reflection: 0.0,
-            hdr_orientation: pleochroma::renderer::env_map::HdrOrientation::default(),
-            estimator: pleochroma::optics::raytracer::Estimator::Branching,
-            pitch: 0.3,
-            distance: 3.0,
-            light_yaw: 0.85,
-            light_pitch: 0.95,
-            exposure: 1.0,
-            max_bounces: 4,
-            lighting_preset: LightingPreset::Daylight,
-            material: GemMaterial::diamond(),
-            planes: StandardGemCuts::standard_round_brilliant(),
-            girdle_frosted: false,
-            backdrop: 0.0,
-            environment: crate::scene::SceneEnvironment::Studio,
-            surface_glare: 1.0,
-            tools: Vec::new(),
-            fluorescence: pleochroma::optics::fluorescence::Fluorescence::default(),
-            head_shadow_deg: 16.0,
-            frosted_planes: Vec::new(),
-            effects: crate::scene::effects::SceneEffects::default(),
-            camera_pan: [0.0, 0.0],
-            stone_pose: [0.0, 0.0, 0.0],
-        }
+        crate::messages::test_scene::scene(width, height)
     }
 
     /// Every field of the settings off its default.
-    fn odd_beam() -> BeamSettings {
+    const fn odd_beam() -> BeamSettings {
         BeamSettings {
             dir_tolerance_rad: 2.5e-3,
             chord_tolerance_px: 5e-4,
@@ -434,25 +474,6 @@ mod tests {
         assert_eq!(decoded, request);
         assert_eq!(decoded.beam, odd_beam());
         assert_eq!(decoded.live_tiles().unwrap().indices(), [0, 3, 7, 29]);
-    }
-
-    #[test]
-    fn the_codec_functions_round_trip_the_request() {
-        let request = request(48, 40, vec![1, 2]);
-        let bytes = encode_beam_tile_request(request.clone()).unwrap();
-        assert_eq!(decode_beam_tile_request(&bytes).unwrap(), request);
-        assert_eq!(
-            decode_beam_tile_request(&bytes[..bytes.len() / 2]),
-            Err(BeamTileError::Undecodable)
-        );
-        let cancel = postcard::to_allocvec(&ClientMessage::Cancel(super::super::Cancel {
-            request_id: 3,
-        }))
-        .unwrap();
-        assert_eq!(
-            decode_beam_tile_request(&cancel),
-            Err(BeamTileError::NotABeamTileRequest)
-        );
     }
 
     #[test]

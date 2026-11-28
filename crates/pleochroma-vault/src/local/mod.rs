@@ -2,6 +2,20 @@
 //!
 //! Everything here only reads a file the user handed it directly. Nothing in this module
 //! touches the network; see the crate doc for why that boundary is deliberate.
+//!
+//! # The key of a local design
+//!
+//! A local design's catalogue key is its file name: `local://<file_name>`. Content never enters
+//! the key. An import settles what a file is against the row of its name with
+//! [`reconcile_import`]: the same design again replaces the row (the owner's hand edits kept),
+//! another design under a taken name is [`ImportTarget::OtherDesign`] and its caller stores it
+//! under a free numbered name ([`free_local_name`], [`ImportedAsc::renamed`]). Names that differ
+//! only in letter case or in the Unicode form of an accent are one name
+//! (`Database::local_entry_id_for_file_name`).
+//!
+//! What stays as it is: a design imported again from a renamed file, or once as `.asc` and once
+//! as `.psdd` under different names, gets a second row. Closing that needs an identity stored
+//! with the row, which would change the urls and the derived ids of existing libraries.
 
 use crate::model::{
     angle::AngleSetting, detail::FacetingDiagramDetail, entry::FacetingDiagramEntry,
@@ -17,8 +31,12 @@ mod design_file;
 mod importer;
 mod inclusion_effects;
 mod measure;
+mod naming;
 mod native_design;
 mod reimport;
+#[cfg(test)]
+mod reimport_tests;
+mod same_design;
 pub mod search;
 mod surface_finish;
 
@@ -31,19 +49,18 @@ pub use inclusion_effects::{inclusion_effects_of, inclusion_effects_of_bytes};
 pub use measure::{
     SolidMeasure, SolidSource, apply_measured_metadata, classify_shape_by_sides, fill_designer_info,
 };
+pub use naming::{file_name_key, free_local_name, numbered_name};
 #[cfg(feature = "sqlite")]
 pub use native_design::apply_imported_extras;
-#[cfg(feature = "sqlite")]
-pub(crate) use native_design::preview_axis_of_bytes;
 #[cfg(test)]
 pub(crate) use native_design::tests::oriented_design_text;
 pub use native_design::{
-    apply_design_file_meta, import_native_design, is_native_design_name,
-    native_design_attachment_position,
+    apply_verified_design_file_meta, extras_of_bytes, import_native_design, is_native_design_name,
+    native_design_attachment_position, preview_axis_of, preview_axis_of_bytes,
 };
 pub use reimport::{
-    ExistingRow, holds_same_file, merge_reimport_metadata, primary_design_attachment,
-    reconcile_with_existing,
+    ImportTarget, holds_same_file, is_design_file_name, primary_design_attachment,
+    reconcile_import, supplied_fields,
 };
 // Used only by the SQLite store's tests (`db::sqlite::tests::surface_finish`).
 #[cfg(all(test, feature = "sqlite"))]
@@ -91,23 +108,44 @@ pub struct ImportedExtras {
     pub ignored: bool,
     /// The design is excluded from the Rough Planner's candidate set.
     pub planner_excluded: bool,
+    /// Which of the four render-state fields below the source file can state at all; see
+    /// [`ExtrasStated`]. [`apply_imported_extras`] writes only the fields the source states.
+    pub stated: ExtrasStated,
     /// The frosted tiers and facets the source file states, by tier position and facet slot
     /// (`.asc` has no notation for it): a `.gcs` file's, or a design file's own. Unlike the
-    /// marks above, [`apply_imported_extras`] REPLACES the row's frosting with it, so a
-    /// re-import that states no frosting clears the old one.
+    /// marks above, [`apply_imported_extras`] REPLACES the row's frosting with it when
+    /// [`Self::stated`] covers it, so a re-import that states no frosting clears the old one.
     pub frosting: Vec<StoredTierFrosting>,
-    /// The crystal axis the design file sets for its stone (`None` while its override is off,
-    /// and for a source that has none). [`apply_imported_extras`] REPLACES the row's with it,
-    /// like the frosting, so the cached-render fingerprints follow the file.
+    /// The crystal axis the design file sets for its stone (`None` while its override is off).
+    /// [`apply_imported_extras`] REPLACES the row's with it when [`Self::stated`] is
+    /// [`ExtrasStated::Design`], like the frosting, so the cached-render fingerprints follow the
+    /// file.
     pub preview_axis: Option<PreviewAxis>,
     /// The surface finish the design file states for its tiers and facet edges (empty while it
-    /// states none, and for a source that has none). [`apply_imported_extras`] REPLACES the
-    /// row's with it, like the frosting, so a library thumbnail follows the file.
+    /// states none). [`apply_imported_extras`] REPLACES the row's with it when [`Self::stated`] is
+    /// [`ExtrasStated::Design`], like the frosting, so a library thumbnail follows the file.
     pub surface_finish: StoredSurfaceFinish,
     /// The text of the inclusion and play-of-color choice the design file states (`None` while it
-    /// states neither, and for a source that has none). [`apply_imported_extras`] REPLACES the
-    /// row's with it, like the surface finish, so a library thumbnail follows the file.
+    /// states neither). [`apply_imported_extras`] REPLACES the row's with it when
+    /// [`Self::stated`] is [`ExtrasStated::Design`], like the surface finish, so a library
+    /// thumbnail follows the file.
     pub inclusion_effects: Option<String>,
+}
+
+/// How much of a row's render state an import's source file can state.
+///
+/// A source that cannot state a field must not clear what the row already holds for it: a plain
+/// `.asc` has no notation for frosting, the crystal axis, the surface finish or the inclusion
+/// choice, so re-importing one over a row the editor saved leaves all four alone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ExtrasStated {
+    /// The source states none of the four (a plain `.asc`).
+    #[default]
+    Nothing,
+    /// The source states the frosting only (a `.gcs` file).
+    Frosting,
+    /// The source is a design file: it states all four, an empty one meaning "none".
+    Design,
 }
 
 impl ImportedAsc {
@@ -117,6 +155,41 @@ impl ImportedAsc {
     #[must_use]
     pub fn with_frosting(mut self, frosting: &[(usize, GcsTierFrosting)]) -> Self {
         self.extras.frosting = StoredTierFrosting::from_gcs(frosting);
+        self.extras.stated = self.extras.stated.max(ExtrasStated::Frosting);
+        self
+    }
+
+    /// This import under another file name: the url becomes `local://<new_file_name>` and the
+    /// attachments that carry the old name carry the new one. That is the attachment holding the
+    /// original file and, for a converted `.gem` or `.gcs`, the generated `.asc` beside it (named
+    /// after the new file as [`converted_asc_file_name`] names it); a `gem_file` naming the old
+    /// file names the new one. Nothing else changes: the title, the angle table and the bytes stay.
+    ///
+    /// An import whose file is another design under a taken name ([`ImportTarget::OtherDesign`])
+    /// is stored this way under the name [`free_local_name`] found.
+    #[must_use]
+    pub fn renamed(mut self, new_file_name: &str) -> Self {
+        let old_file_name = self
+            .entry
+            .url
+            .strip_prefix("local://")
+            .unwrap_or(&self.entry.url)
+            .to_owned();
+        let converted = DesignFileKind::from_file_name(&old_file_name)
+            .is_some_and(|kind| kind != DesignFileKind::Asc);
+        let old_converted = converted_asc_file_name(&old_file_name);
+        let new_converted = converted_asc_file_name(new_file_name);
+        for file in &mut self.detail.attached_files {
+            if file.name == old_file_name {
+                new_file_name.clone_into(&mut file.name);
+            } else if converted && file.name == old_converted {
+                file.name.clone_from(&new_converted);
+            }
+        }
+        if self.detail.gem_file.as_deref() == Some(old_file_name.as_str()) {
+            self.detail.gem_file = Some(new_file_name.to_owned());
+        }
+        self.entry.url = format!("local://{new_file_name}");
         self
     }
 }
@@ -166,7 +239,8 @@ pub fn parse_source_entry_footnote(footnotes: &[String]) -> Option<i64> {
 ///
 /// The synthetic `url` (`local://<file_name>`) is what `diagram_entries.url`'s `UNIQUE`
 /// constraint dedupes against, so re-importing a file with the same name updates that
-/// design in place, as a remote source's page URL does on a re-sync.
+/// design in place, as a remote source's page URL does on a re-sync. [`reconcile_import`]
+/// tells the same design from another one that only shares the name.
 ///
 /// `design_file`, when the caller found a `<stem>.psdd` design file beside the `.asc` on
 /// disk, is attached as a second [`AttachedFile`]. Without it an import loses every field
@@ -183,7 +257,7 @@ pub fn import_asc(
     content: &str,
     design_file: Option<(&str, &[u8])>,
 ) -> Result<ImportedAsc, String> {
-    build_import(file_name, content, content.as_bytes(), design_file)
+    build_import(file_name, content, content.as_bytes(), design_file).map(|(imported, _)| imported)
 }
 
 /// [`import_asc`] for a file's raw `bytes`: parses the text [`asc::decode_asc_bytes`]
@@ -206,18 +280,33 @@ pub fn import_asc_bytes(
     bytes: &[u8],
     design_file: Option<(&str, &[u8])>,
 ) -> Result<ImportedAsc, String> {
+    import_asc_bytes_noted(file_name, bytes, design_file).map(|(imported, _)| imported)
+}
+
+/// [`import_asc_bytes`], and the notes the `.asc` reader made while reading the file: the
+/// lines it skipped and the records it saw twice (`AscSchedule::warnings`).
+///
+/// # Errors
+///
+/// Exactly [`import_asc`]'s.
+fn import_asc_bytes_noted(
+    file_name: &str,
+    bytes: &[u8],
+    design_file: Option<(&str, &[u8])>,
+) -> Result<(ImportedAsc, Vec<String>), String> {
     let content = asc::decode_asc_bytes(bytes);
     build_import(file_name, &content, bytes, design_file)
 }
 
 /// The shared body of [`import_asc`]/[`import_asc_bytes`]: parses `content` and stores
-/// `attachment` (the bytes the `.asc` attachment row keeps) beside the parsed metadata.
+/// `attachment` (the bytes the `.asc` attachment row keeps) beside the parsed metadata. The
+/// second value is the reader's own warnings about the file.
 fn build_import(
     file_name: &str,
     content: &str,
     attachment: &[u8],
     design_file: Option<(&str, &[u8])>,
-) -> Result<ImportedAsc, String> {
+) -> Result<(ImportedAsc, Vec<String>), String> {
     let schedule = asc::parse_asc(content).map_err(|e| e.to_string())?;
 
     let mut attached_files = vec![AttachedFile {
@@ -232,12 +321,13 @@ fn build_import(
             content: design_content.to_vec(),
         });
     }
-    Ok(catalogue_rows(
+    let imported = catalogue_rows(
         file_name,
         strip_asc_extension(file_name),
         &schedule,
         attached_files,
-    ))
+    );
+    Ok((imported, schedule.warnings))
 }
 
 /// The entry and detail rows for a design whose cutting data is `schedule` and whose
@@ -266,7 +356,7 @@ fn catalogue_rows(
         attached_files,
         refractive_index: Some(schedule.refractive_index.to_string()),
         index_gear: Some(schedule.gear_teeth_abs().to_string()),
-        facets_count: Some(schedule.facet_plane_count().to_string()),
+        facets_count: Some(facets_count_text(&schedule.tiers)),
         symmetry_order: Some(schedule.symmetry_order.to_string()),
         mirror_symmetry: Some(schedule.mirror),
         ..FacetingDiagramDetail::default()
@@ -279,11 +369,57 @@ fn catalogue_rows(
     }
 }
 
+/// `file_name` without a trailing `.asc`, whatever its letter case; the whole name otherwise.
 fn strip_asc_extension(file_name: &str) -> &str {
     file_name
-        .strip_suffix(".asc")
-        .or_else(|| file_name.strip_suffix(".ASC"))
-        .unwrap_or(file_name)
+        .len()
+        .checked_sub(".asc".len())
+        .filter(|&at| file_name.is_char_boundary(at))
+        .filter(|&at| file_name[at..].eq_ignore_ascii_case(".asc"))
+        .map_or(file_name, |at| &file_name[..at])
+}
+
+/// Whether `tier` is a girdle tier: it carries the exact 90.0 angle from the file, and any
+/// other angle is a crown or pavilion tier.
+#[expect(
+    clippy::float_cmp,
+    reason = "a girdle tier carries the exact 90.0 angle from the file"
+)]
+fn is_girdle_tier(tier: &AscTier) -> bool {
+    tier.angle_deg.abs() == 90.0
+}
+
+/// The facet-count text a catalogue row stores for `tiers`: the main planes, a plus sign and
+/// the girdle planes (`"57+16"`), or the bare main count for a design without girdle tiers.
+///
+/// A tier with no index counts as one plane, as [`AscSchedule::facet_plane_count`] counts it.
+fn facets_count_text(tiers: &[AscTier]) -> String {
+    let planes = |tier: &AscTier| tier.indices.len().max(1);
+    let girdle: usize = tiers
+        .iter()
+        .filter(|tier| is_girdle_tier(tier))
+        .map(planes)
+        .sum();
+    let main: usize = tiers
+        .iter()
+        .filter(|tier| !is_girdle_tier(tier))
+        .map(planes)
+        .sum();
+    if girdle == 0 {
+        main.to_string()
+    } else {
+        format!("{main}+{girdle}")
+    }
+}
+
+/// The angle text a row stores for `tier`: the magnitude with a degree sign, and a minus sign
+/// in front of a pavilion tier so the side survives the round trip through the table.
+fn angle_text(tier: &AscTier) -> String {
+    if tier.angle_deg < 0.0 && !is_girdle_tier(tier) {
+        format!("-{}\u{b0}", tier.angle_deg.abs())
+    } else {
+        format!("{}\u{b0}", tier.angle_deg.abs())
+    }
 }
 
 fn angle_settings_from_tiers(tiers: &[AscTier]) -> Vec<AngleSetting> {
@@ -294,8 +430,7 @@ fn angle_settings_from_tiers(tiers: &[AscTier]) -> Vec<AngleSetting> {
         .iter()
         .enumerate()
         .map(|(order_index, tier)| {
-            #[expect(clippy::float_cmp, reason = "a girdle tier carries the exact 90.0 angle from the file; any other angle is a crown or pavilion tier")]
-            let is_girdle = tier.angle_deg.abs() == 90.0;
+            let is_girdle = is_girdle_tier(tier);
             let is_culet = tier.is_culet();
             let is_table = tier.angle_deg == 0.0 && !is_culet;
             let is_crown = tier.angle_deg > 0.0;
@@ -333,20 +468,15 @@ fn angle_settings_from_tiers(tiers: &[AscTier]) -> Vec<AngleSetting> {
                     } else {
                         tier.name.clone()
                     }
-                } else if is_table
-                    || trimmed.eq_ignore_ascii_case("table")
-                    || trimmed.eq_ignore_ascii_case("t")
-                {
+                } else if is_table {
                     "Table".to_string()
                 } else if is_culet || trimmed.eq_ignore_ascii_case("culet") {
                     "Culet".to_string()
                 } else if is_crown {
                     c_count += 1;
-                    if is_single_letter {
-                        let letter = trimmed.chars().next().unwrap().to_ascii_uppercase();
-                        let idx = (letter as u8).saturating_sub(b'A') + 1;
-                        format!("C{idx}")
-                    } else if is_digits {
+                    // A bare digit or letter is a position, not a name: both count the crown
+                    // tiers in file order, so "1" and "A" cannot give the same label.
+                    if is_single_letter || is_digits {
                         format!("C{c_count}")
                     } else {
                         tier.name.clone()
@@ -365,7 +495,7 @@ fn angle_settings_from_tiers(tiers: &[AscTier]) -> Vec<AngleSetting> {
             AngleSetting {
                 order_index: u32::try_from(order_index).expect("a design never has 2^32 tiers"),
                 facet,
-                angle: format!("{}\u{b0}", tier.angle_deg.abs()),
+                angle: angle_text(tier),
                 index: tier
                     .indices
                     .iter()
@@ -379,46 +509,84 @@ fn angle_settings_from_tiers(tiers: &[AscTier]) -> Vec<AngleSetting> {
         .collect()
 }
 
-/// Rebuilds an [`AscSchedule`] from a saved design's angle-settings table.
+/// What [`reconstruct_asc_schedule_checked`] rebuilds a schedule from: the stored columns of
+/// one design.
+#[derive(Debug, Clone, Copy)]
+pub struct ReconstructInput<'a> {
+    /// The design's title, written as the schedule's first header.
+    pub title: &'a str,
+    /// The refractive index column, `None` when the row has none.
+    pub refractive_index: Option<&'a str>,
+    /// The index the schedule carries when the row has none. The caller picks it and tells
+    /// the user: it must be finite and above 1, or the call is an error.
+    pub fallback_refractive_index: f64,
+    /// The gear-tooth count column.
+    pub index_gear: Option<&'a str>,
+    /// The symmetry-order column; a missing, unparsable or out-of-range value reads as `1`.
+    pub symmetry_order: Option<&'a str>,
+    /// The mirror-symmetry column; a missing value reads as `false`.
+    pub mirror: Option<bool>,
+    /// The angle-settings table.
+    pub angle_settings: &'a [AngleSetting],
+}
+
+/// A schedule rebuilt by [`reconstruct_asc_schedule_checked`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReconstructedSchedule {
+    /// The schedule, marked with [`asc::mark_reconstructed`].
+    pub schedule: AscSchedule,
+    /// `true` when the row had no refractive index and the schedule carries the caller's
+    /// fallback instead.
+    pub refractive_index_missing: bool,
+}
+
+/// Rebuilds an [`AscSchedule`] from a saved design's angle-settings table, for a caller that
+/// writes the result out or opens it: the schedule it returns always writes and parses back
+/// through the `.asc` reader.
 ///
 /// This is for exporting a design that has no original `.asc` attachment (for example one
 /// whose schedule came from a scraped HTML table).
 ///
 /// Mast distances are not recoverable from an angle/index table (only a real `.asc` file's
 /// `a` records carry them; see the `pleochroma_formats::asc` module doc). Every tier's `mast`
-/// is therefore `0.0`, and index-wheel and symmetry metadata beyond the gear-tooth count are
-/// defaulted. The schedule is always marked via [`asc::mark_reconstructed`], so it cannot
-/// pass for a verified, hand-authored one.
+/// is therefore `0.0`, and index-wheel metadata beyond the gear-tooth count is defaulted. The
+/// schedule is always marked via [`asc::mark_reconstructed`], so it cannot pass for a verified,
+/// hand-authored one.
 ///
-/// Returns `Ok(None)` when `angle_settings` is empty (nothing to export).
+/// Returns `Ok(None)` when `angle_settings` holds no flat row (nothing to export).
 ///
-/// # A tier's angle, and the refractive index, must parse or this errors out
+/// A missing refractive index takes [`ReconstructInput::fallback_refractive_index`] and is
+/// reported in [`ReconstructedSchedule::refractive_index_missing`], so the caller can say so.
+/// The symmetry order and mirror flag come from the row's columns. A pavilion tier's side is read
+/// from the sign the import stored on its angle text. Index lists split on `,`, space and `;`,
+/// and a run joined by `-` (scraped index wheels) is cut at the dashes; an index with a leading
+/// `-` keeps its sign.
 ///
-/// An unparsable tier angle or refractive index is an error naming the tier or the text,
-/// never a silent `0.0`: a fabricated angle would give a schedule that looks real and is
-/// not. Index lists split on `,`, space, `;` and `-`, since scraped index wheels use `-`.
-///
-/// A missing (`None`) refractive index is a genuinely unknown value, not an error, and falls
-/// back to `0.0`. That is the same blank-is-not-an-error contract as
-/// `crate::model::metadata_update::parse_optional_numeric`.
-///
-/// The gear-tooth count falls back to `96` (`GemCad`'s usual index wheel) without an error.
-/// The index-wheel metadata is a placeholder anyway, and the tier geometry is what this
-/// function must get right.
+/// The gear-tooth count falls back to `96` (`GemCad`'s usual index wheel) without an error when
+/// the text is missing or not a number. A count the `.asc` reader refuses (zero, or above
+/// [`asc::AscParseError::MAX_GEAR_TEETH`]) is an error.
 ///
 /// # Errors
 ///
 /// Returns `Err` naming the offending tier (facet name and order index) if that tier's
 /// `angle` text fails to parse, or naming the offending text if `refractive_index` is
-/// present but fails to parse. Never fails for a missing/unparsable `index_gear`, or
-/// for an individual index within a tier's index-wheel text that fails to parse (each
-/// such index is simply dropped, same as before).
-pub fn reconstruct_asc_schedule(
-    title: &str,
-    refractive_index: Option<&str>,
-    index_gear: Option<&str>,
-    angle_settings: &[AngleSetting],
-) -> Result<Option<AscSchedule>, String> {
+/// present but is not a finite number above 1. Also an error when the fallback refractive index
+/// is not a finite number above 1, and for a gear count of zero or beyond the reader's limit.
+/// Never fails for a missing or unparsable `index_gear`, or for an individual index within a
+/// tier's index-wheel text that fails to parse: that index is left out and named in the
+/// schedule's `warnings`.
+pub fn reconstruct_asc_schedule_checked(
+    input: &ReconstructInput<'_>,
+) -> Result<Option<ReconstructedSchedule>, String> {
+    let ReconstructInput {
+        title,
+        refractive_index,
+        fallback_refractive_index,
+        index_gear,
+        symmetry_order,
+        mirror,
+        angle_settings,
+    } = *input;
     // A concave row (one that carries a tool) is not a flat facet: reading it as one
     // would invent a plane the stone does not have.
     let mut flat = angle_settings
@@ -428,69 +596,62 @@ pub fn reconstruct_asc_schedule(
     if flat.peek().is_none() {
         return Ok(None);
     }
-
-    let mut tiers = Vec::with_capacity(angle_settings.len());
-    for a in flat {
-        let angle_deg = parse_angle_deg(&a.angle).ok_or_else(|| {
-            format!(
-                "tier '{}' (order index {}): angle '{}' is not a valid number",
-                a.facet, a.order_index, a.angle
-            )
-        })?;
-        // A zero angle is the table unless its sign says culet (see
-        // `AscTier::angle_deg`); the scraped table marks a culet by its index or
-        // facet text instead, so carry that onto the sign.
-        let is_culet_row = a.index.trim().eq_ignore_ascii_case("culet")
-            || a.facet.to_ascii_lowercase().contains("culet");
-        let is_pavilion_row = a.facet.trim().to_ascii_uppercase().starts_with("PF")
-            || (a.facet.trim().to_ascii_uppercase().starts_with('P')
-                && a.facet
-                    .trim()
-                    .chars()
-                    .nth(1)
-                    .is_some_and(|c| c.is_ascii_digit()))
-            || a.facet.to_ascii_lowercase().contains("pavilion");
-        let angle_deg = if angle_deg == 0.0 && is_culet_row {
-            -0.0
-        } else if angle_deg > 0.0 && angle_deg < 90.0 && is_pavilion_row {
-            -angle_deg
-        } else {
-            angle_deg
-        };
-        tiers.push(AscTier {
-            angle_deg,
-            mast: 0.0,
-            name: a.facet.clone(),
-            indices: a
-                .index
-                .split([',', ' ', ';', '-'])
-                .filter_map(|s| s.trim().parse::<f64>().ok())
-                .collect(),
-            index_names: Vec::new(),
-            notes: a.notes.clone(),
-        });
+    if !valid_refractive_index(fallback_refractive_index) {
+        return Err(format!(
+            "the stand-in refractive index {fallback_refractive_index} is not a number above 1"
+        ));
     }
 
+    let mut tiers = Vec::with_capacity(angle_settings.len());
+    let mut warnings = Vec::new();
+    for a in flat {
+        tiers.push(reconstructed_tier(a, &mut warnings)?);
+    }
+
+    let refractive_index_missing = refractive_index.is_none();
     let refractive_index = match refractive_index {
-        None => 0.0,
-        Some(r) => r
-            .parse::<f64>()
-            .map_err(|_| format!("refractive index '{r}' is not a valid number"))?,
+        None => fallback_refractive_index,
+        Some(r) => {
+            let value = r
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| format!("refractive index '{r}' is not a valid number"))?;
+            if !valid_refractive_index(value) {
+                return Err(format!(
+                    "refractive index '{r}' is not a finite number above 1"
+                ));
+            }
+            value
+        }
     };
+
+    // A missing/unparsable gear-tooth count is deliberately NOT an error here -- see this
+    // function's doc comment -- but a parsed one the `.asc` reader refuses is.
+    let gear_teeth = index_gear
+        .and_then(|g| g.trim().parse::<i32>().ok())
+        .unwrap_or(96);
+    if gear_teeth == 0 || gear_teeth.unsigned_abs() > asc::AscParseError::MAX_GEAR_TEETH {
+        return Err(format!(
+            "gear tooth count {gear_teeth} is not between 1 and {}",
+            asc::AscParseError::MAX_GEAR_TEETH
+        ));
+    }
+    let symmetry_order = symmetry_order
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|order| (1..=asc::AscParseError::MAX_GEAR_TEETH).contains(order))
+        .unwrap_or(1);
 
     let mut schedule = AscSchedule {
         gemcad_version: "5.0".to_string(),
-        // A missing/unparsable gear-tooth count is deliberately NOT an error here --
-        // see this function's own doc comment.
-        gear_teeth: index_gear.and_then(|g| g.parse().ok()).unwrap_or(96),
+        gear_teeth,
         gear_reference_angle: 0.0,
-        symmetry_order: 1,
-        mirror: false,
+        symmetry_order,
+        mirror: mirror.unwrap_or(false),
         refractive_index,
         headers: vec![title.to_string()],
         footnotes: Vec::new(),
         tiers,
-        warnings: Vec::new(),
+        warnings,
         line_ending: asc::AscLineEnding::default(),
     };
     asc::mark_reconstructed(
@@ -499,7 +660,100 @@ pub fn reconstruct_asc_schedule(
          distances and index-wheel/symmetry metadata beyond the gear-tooth count were \
          not part of that table and are placeholders",
     );
-    Ok(Some(schedule))
+    Ok(Some(ReconstructedSchedule {
+        schedule,
+        refractive_index_missing,
+    }))
+}
+
+/// The `.asc` tier of one flat angle-settings row, with the sign of its angle settled.
+///
+/// Returns `Err` naming the tier when its angle text is not a number. An index the row holds
+/// that is not a number goes to `warnings` instead.
+fn reconstructed_tier(a: &AngleSetting, warnings: &mut Vec<String>) -> Result<AscTier, String> {
+    let angle_deg = parse_angle_deg(&a.angle).ok_or_else(|| {
+        format!(
+            "tier '{}' (order index {}): angle '{}' is not a valid number",
+            a.facet, a.order_index, a.angle
+        )
+    })?;
+    // A zero angle is the table unless its sign says culet (see
+    // `AscTier::angle_deg`); the scraped table marks a culet by its index or
+    // facet text instead, so carry that onto the sign.
+    let is_culet_row = a.index.trim().eq_ignore_ascii_case("culet")
+        || a.facet.to_ascii_lowercase().contains("culet");
+    let is_pavilion_row = a.facet.trim().to_ascii_uppercase().starts_with("PF")
+        || (a.facet.trim().to_ascii_uppercase().starts_with('P')
+            && a.facet
+                .trim()
+                .chars()
+                .nth(1)
+                .is_some_and(|c| c.is_ascii_digit()))
+        || a.facet.to_ascii_lowercase().contains("pavilion");
+    let angle_deg = if angle_deg == 0.0 && is_culet_row {
+        -0.0
+    } else if angle_deg > 0.0 && angle_deg < 90.0 && is_pavilion_row {
+        -angle_deg
+    } else {
+        angle_deg
+    };
+    Ok(AscTier {
+        angle_deg,
+        mast: 0.0,
+        name: a.facet.clone(),
+        indices: parse_index_list(a, warnings),
+        index_names: Vec::new(),
+        notes: a.notes.clone(),
+    })
+}
+
+/// The indices a row's index text names.
+///
+/// Entries are separated by `,`, a space or `;`. An entry that is a number keeps its sign, so
+/// `-3` is the negative index. An entry that is not a number on its own and holds `-` between
+/// digits is a scraped wheel run (`96-08-16`) and is cut at each `-`; a leading `-` of such an
+/// entry is the sign of its first index. An entry of dashes alone is a separator. Anything else
+/// that is not a finite number is left out and named in `warnings`.
+fn parse_index_list(a: &AngleSetting, warnings: &mut Vec<String>) -> Vec<f64> {
+    let mut indices = Vec::new();
+    let mut note_unreadable = |text: &str| {
+        warnings.push(format!(
+            "tier '{}' (order index {}): index '{text}' is not a number and was left out",
+            a.facet, a.order_index
+        ));
+    };
+    let entries = a.index.split([',', ' ', ';']).map(str::trim);
+    for entry in entries.filter(|s| !s.is_empty()) {
+        if let Ok(value) = entry.parse::<f64>() {
+            if value.is_finite() {
+                indices.push(value);
+            } else {
+                note_unreadable(entry);
+            }
+            continue;
+        }
+        let (negative, body) = entry
+            .strip_prefix('-')
+            .map_or((false, entry), |rest| (true, rest));
+        for (position, part) in body.split('-').filter(|p| !p.is_empty()).enumerate() {
+            match part.parse::<f64>() {
+                Ok(value) if value.is_finite() => {
+                    indices.push(if negative && position == 0 {
+                        -value
+                    } else {
+                        value
+                    });
+                }
+                _ => note_unreadable(part),
+            }
+        }
+    }
+    indices
+}
+
+/// Whether `value` is a refractive index the `.asc` reader accepts: finite and above 1.
+fn valid_refractive_index(value: f64) -> bool {
+    value.is_finite() && value > 1.0
 }
 
 fn parse_angle_deg(angle: &str) -> Option<f64> {
@@ -507,236 +761,4 @@ fn parse_angle_deg(angle: &str) -> Option<f64> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const SAMPLE_ASC: &str = "GemCad 5.0\n\
-g 96 0.0\n\
-y 6 y\n\
-I 1.72\n\
-H Round Trichecker-12\n\
-a -41.000000 0.64991234 92 n 1 84 76 68 60\n\
-a 41.000000 0.5 92 n T\n";
-
-    #[test]
-    fn import_asc_parses_headers_into_title_and_tiers_into_angle_settings() {
-        let imported = import_asc("trichecker.asc", SAMPLE_ASC, None).expect("valid .asc");
-        assert_eq!(imported.entry.title, "Round Trichecker-12");
-        assert_eq!(imported.entry.url, "local://trichecker.asc");
-        assert_eq!(imported.detail.angle_settings_table.len(), 2);
-        assert_eq!(imported.detail.angle_settings_table[0].facet, "P1");
-        assert_eq!(imported.detail.angle_settings_table[0].angle, "41\u{b0}");
-        assert_eq!(imported.detail.refractive_index.as_deref(), Some("1.72"));
-        assert_eq!(imported.detail.index_gear.as_deref(), Some("96"));
-        assert_eq!(imported.detail.attached_files.len(), 1);
-        assert_eq!(imported.detail.attached_files[0].name, "trichecker.asc");
-    }
-
-    #[test]
-    fn import_asc_rejects_invalid_content() {
-        assert!(import_asc("bad.asc", "not an asc file", None).is_err());
-    }
-
-    /// A `.asc` as `GemCad` for Windows writes it: a Windows-1252 `e`-acute and degree
-    /// sign (bytes `0xE9`, `0xB0`) in the header, which are not valid UTF-8.
-    fn windows_1252_asc_bytes() -> Vec<u8> {
-        b"GemCad 5.0\ng 96 0.0\ny 6 y\nI 1.72\nH Caf\xE9 \xB0 Round\n\
-a -41.000000 0.64991234 92 n 1 84 76 68 60\n\
-a 41.000000 0.5 92 n T\n"
-            .to_vec()
-    }
-
-    #[test]
-    fn import_asc_bytes_attaches_the_original_bytes_and_parses_the_decoded_text() {
-        let raw = windows_1252_asc_bytes();
-        assert!(
-            std::str::from_utf8(&raw).is_err(),
-            "the fixture must not be valid UTF-8"
-        );
-        let imported = import_asc_bytes("cafe.asc", &raw, None).expect("valid .asc");
-        assert_eq!(imported.entry.title, "Caf\u{e9} \u{b0} Round");
-        assert_eq!(imported.detail.attached_files.len(), 1);
-        assert_eq!(
-            imported.detail.attached_files[0].content, raw,
-            "the attachment must be the file's bytes, not a UTF-8 re-encoding"
-        );
-        assert_eq!(
-            asc::decode_asc_bytes(&imported.detail.attached_files[0].content),
-            "GemCad 5.0\ng 96 0.0\ny 6 y\nI 1.72\nH Caf\u{e9} \u{b0} Round\n\
-a -41.000000 0.64991234 92 n 1 84 76 68 60\n\
-a 41.000000 0.5 92 n T\n"
-        );
-    }
-
-    #[test]
-    fn import_asc_bytes_keeps_a_byte_order_mark_and_classic_mac_line_endings_in_the_attachment() {
-        let mut raw = vec![0xEF, 0xBB, 0xBF];
-        raw.extend_from_slice(SAMPLE_ASC.replace('\n', "\r").as_bytes());
-        let imported = import_asc_bytes("mac.asc", &raw, None).expect("valid .asc");
-        assert_eq!(imported.entry.title, "Round Trichecker-12");
-        assert_eq!(imported.detail.attached_files[0].content, raw);
-    }
-
-    #[test]
-    fn import_asc_attaches_the_utf8_encoding_of_the_text() {
-        let imported = import_asc("trichecker.asc", SAMPLE_ASC, None).expect("valid .asc");
-        assert_eq!(
-            imported.detail.attached_files[0].content,
-            SAMPLE_ASC.as_bytes()
-        );
-    }
-
-    #[test]
-    fn import_asc_has_no_provenance_without_a_source_entry_footnote() {
-        let imported = import_asc("trichecker.asc", SAMPLE_ASC, None).expect("valid .asc");
-        assert_eq!(imported.derived_from_entry_id, None);
-    }
-
-    #[test]
-    fn import_asc_recovers_provenance_from_a_source_entry_footnote() {
-        let text = format!("{SAMPLE_ASC}F {}\n", format_source_entry_footnote(42));
-        let imported = import_asc("trichecker.asc", &text, None).expect("valid .asc");
-        assert_eq!(imported.derived_from_entry_id, Some(42));
-    }
-
-    #[test]
-    fn parse_source_entry_footnote_ignores_unrelated_footnotes_and_garbage() {
-        assert_eq!(
-            parse_source_entry_footnote(&["Cut to TCP".to_string()]),
-            None
-        );
-        assert_eq!(
-            parse_source_entry_footnote(&[format!("{SOURCE_ENTRY_FOOTNOTE_PREFIX}not-a-number")]),
-            None
-        );
-        assert_eq!(
-            parse_source_entry_footnote(&[format_source_entry_footnote(7)]),
-            Some(7)
-        );
-    }
-
-    #[test]
-    fn import_asc_attaches_a_design_file_as_a_second_attached_file() {
-        let design_bytes = b"format = \"pleochroma-design\"\n";
-        let imported = import_asc(
-            "trichecker.asc",
-            SAMPLE_ASC,
-            Some(("trichecker.psdd", design_bytes)),
-        )
-        .expect("valid .asc");
-        assert_eq!(imported.detail.attached_files.len(), 2);
-        assert_eq!(imported.detail.attached_files[0].name, "trichecker.asc");
-        assert_eq!(imported.detail.attached_files[1].name, "trichecker.psdd");
-        assert_eq!(imported.detail.attached_files[1].content, design_bytes);
-    }
-
-    #[test]
-    fn reconstruct_asc_schedule_round_trips_through_to_asc_string() {
-        let settings = vec![AngleSetting {
-            order_index: 0,
-            facet: "T".to_string(),
-            angle: "0\u{b0}".to_string(),
-            index: "0, 24, 48, 72".to_string(),
-            notes: String::new(),
-            ..Default::default()
-        }];
-        let schedule = reconstruct_asc_schedule("Test Design", Some("1.76"), Some("96"), &settings)
-            .expect("must not error")
-            .expect("non-empty angle settings must produce a schedule");
-        assert!(schedule.headers[0].starts_with("RECONSTRUCTED"));
-        assert_eq!(schedule.tiers.len(), 1);
-        assert_eq!(schedule.tiers[0].indices, vec![0.0, 24.0, 48.0, 72.0]);
-
-        let text = asc::to_asc_string(&schedule).expect("facet name \"T\" has no whitespace");
-        let reparsed = asc::parse_asc(&text).expect("reconstructed schedule must re-parse");
-        assert_eq!(reparsed.tiers.len(), 1);
-    }
-
-    #[test]
-    fn reconstruct_asc_schedule_returns_none_for_no_angle_settings() {
-        assert!(
-            reconstruct_asc_schedule("Empty", None, None, &[])
-                .expect("must not error")
-                .is_none()
-        );
-    }
-
-    /// Scraped index-wheel text separates its indices with `-`, as in
-    /// `"96-08-16-24-32-40-48-56-64-72-80-88"`.
-    #[test]
-    fn reconstruct_asc_schedule_splits_hyphen_separated_indices() {
-        let settings = vec![AngleSetting {
-            order_index: 0,
-            facet: "C1".to_string(),
-            angle: "41\u{b0}".to_string(),
-            index: "96-08-16-24-32-40-48-56-64-72-80-88".to_string(),
-            notes: String::new(),
-            ..Default::default()
-        }];
-        let schedule = reconstruct_asc_schedule("Hyphen Test", Some("1.76"), Some("96"), &settings)
-            .expect("must not error")
-            .expect("non-empty angle settings must produce a schedule");
-        assert_eq!(
-            schedule.tiers[0].indices,
-            vec![
-                96.0, 8.0, 16.0, 24.0, 32.0, 40.0, 48.0, 56.0, 64.0, 72.0, 80.0, 88.0
-            ]
-        );
-    }
-
-    /// An unparsable tier angle is a hard error naming the tier, never a silent `0.0`.
-    #[test]
-    fn reconstruct_asc_schedule_errors_on_an_unparsable_angle_naming_the_tier() {
-        let settings = vec![AngleSetting {
-            order_index: 3,
-            facet: "P2".to_string(),
-            angle: "not-a-number".to_string(),
-            index: "0".to_string(),
-            notes: String::new(),
-            ..Default::default()
-        }];
-        let err = reconstruct_asc_schedule("Bad Angle", Some("1.76"), Some("96"), &settings)
-            .expect_err("an unparsable angle must be a hard error, never a silent 0.0");
-        assert!(
-            err.contains("P2"),
-            "error must name the offending tier: {err}"
-        );
-    }
-
-    /// An unparsable refractive index is a hard error naming the offending text, never a
-    /// silent `0.0`.
-    #[test]
-    fn reconstruct_asc_schedule_errors_on_an_unparsable_refractive_index() {
-        let settings = vec![AngleSetting {
-            order_index: 0,
-            facet: "T".to_string(),
-            angle: "0\u{b0}".to_string(),
-            index: "0".to_string(),
-            notes: String::new(),
-            ..Default::default()
-        }];
-        let err = reconstruct_asc_schedule("Bad RI", Some("garbage"), Some("96"), &settings)
-            .expect_err("an unparsable refractive index must be a hard error, never a silent 0.0");
-        assert!(
-            err.contains("garbage"),
-            "error should mention the offending text: {err}"
-        );
-    }
-
-    /// A missing (not merely unparsable) refractive index is an unknown value, not an error.
-    #[test]
-    fn reconstruct_asc_schedule_defaults_a_missing_refractive_index_to_zero() {
-        let settings = vec![AngleSetting {
-            order_index: 0,
-            facet: "T".to_string(),
-            angle: "0\u{b0}".to_string(),
-            index: "0".to_string(),
-            notes: String::new(),
-            ..Default::default()
-        }];
-        let schedule = reconstruct_asc_schedule("No RI", None, Some("96"), &settings)
-            .expect("a missing refractive index must not error")
-            .expect("non-empty angle settings must produce a schedule");
-        assert!((schedule.refractive_index - 0.0).abs() < f64::EPSILON);
-    }
-}
+mod tests;

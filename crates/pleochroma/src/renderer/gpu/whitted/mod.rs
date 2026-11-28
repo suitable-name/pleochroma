@@ -13,6 +13,8 @@ pub use native_dispatch::{WhittedGpuRange, WhittedGpuTurnLimits};
 mod pipeline;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
+#[cfg(target_arch = "wasm32")]
+mod web_dispatch;
 
 pub use buffers::WhittedGpuScene;
 pub use pipeline::WhittedGpuRenderer;
@@ -49,11 +51,16 @@ pub async fn acquire_whitted_context() -> Result<super::GpuContext, super::GpuAc
 pub enum WhittedGpuError {
     Declined(String),
     DeviceLost(String),
+    /// The kernel ran and read back, but a value is NaN or infinite: the scene produced it (a
+    /// non-finite camera or HDR texel), not a lost device, so the renderer stays in use.
+    NonFinite(String),
 }
 impl std::fmt::Display for WhittedGpuError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Declined(text) | Self::DeviceLost(text) => f.write_str(text),
+            Self::Declined(text) | Self::DeviceLost(text) | Self::NonFinite(text) => {
+                f.write_str(text)
+            }
         }
     }
 }

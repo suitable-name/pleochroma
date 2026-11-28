@@ -66,7 +66,9 @@ fn import_path_merges_hand_entered_metadata_and_invalidates_stale_preview_on_col
 
     let second = import_path(&db, &dir, false, |_, _| {});
     assert!(
-        second.summary.contains("replaced"),
+        second
+            .summary
+            .contains("the design an existing entry holds"),
         "summary must report the collision: {}",
         second.summary
     );

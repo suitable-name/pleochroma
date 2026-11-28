@@ -65,7 +65,8 @@
 //! emerald (indices in steps of 12) keeps them all on every gear it offers; the oval, the cushion
 //! and the princess keep their stones intact on gears 80 and 64, but some of their breaks, mains
 //! and stars float there, by at most about 0.1 mm at 10 mm, inside the default reach of Snap to
-//! Meets. Their girdle line is then not level.
+//! Meets. Their girdle line is then not level. The three round brilliants have the same
+//! one-tooth breaks (95, 1, 11, 13, ...) and float in the same way on those gears.
 //!
 //! # Metadata
 //!
@@ -82,13 +83,14 @@
 
 use crate::{
     design::{
-        ConcaveTier, ConcaveTool, ConstraintTier, Design, FreshDesignSpec, ScheduleMeta, ToolMotion,
+        ConstraintTier, Design, FreshDesignSpec, ScheduleMeta,
+        tier::{BREAK_INDICES, GIRDLE_INDICES, MAIN_INDICES, STAR_INDICES, scale_tier},
     },
     edit::remap_ratio,
     material::MaterialSelection,
     preform::PreformSpec,
 };
-use pleochroma::geometry::meet_solver::MeetConstraint;
+use pleochroma_formats::asc::AscParseError;
 
 /// The outline family a template belongs to -- what the gallery and the shape
 /// verdicts group by.
@@ -187,13 +189,7 @@ impl TemplateSpec {
     pub fn default_material_selection(&self) -> MaterialSelection {
         MaterialSelection {
             name: Some(self.default_material.to_string()),
-            specific_gravity_override: None,
-            refractive_index_override: None,
-            body_color_override: None,
-            body_color_bands_override: None,
-            absorption_path_scale_override: None,
-            color_pattern_override: None,
-            color_variant_override: None,
+            ..MaterialSelection::none()
         }
     }
 
@@ -201,9 +197,10 @@ impl TemplateSpec {
     ///
     /// - `gear` is the template's own gear (always allowed), or
     /// - `gear` is a multiple of the symmetry order (so the repeats still land on whole
-    ///   teeth), no scaled position falls exactly half way between two teeth (such a tie
-    ///   rounds an index and its mirror image differently and breaks the mirror), and no
-    ///   two positions of one tier land on the same tooth.
+    ///   teeth), is no more than the largest index gear a design file holds
+    ///   ([`AscParseError::MAX_GEAR_TEETH`]), no scaled position falls exactly half way between
+    ///   two teeth (such a tie rounds an index and its mirror image differently and breaks the
+    ///   mirror), and no two positions of one tier land on the same tooth.
     ///
     /// The rule uses the same arithmetic as `Edit::RemapIndices` with nearest rounding.
     /// Whether the remapped stone still has every facet is checked by this module's
@@ -216,7 +213,11 @@ impl TemplateSpec {
         let Ok(teeth) = u32::try_from(gear) else {
             return false;
         };
-        if teeth == 0 || self.symmetry_order == 0 || !teeth.is_multiple_of(self.symmetry_order) {
+        if teeth == 0
+            || teeth > AscParseError::MAX_GEAR_TEETH
+            || self.symmetry_order == 0
+            || !teeth.is_multiple_of(self.symmetry_order)
+        {
             return false;
         }
         let ratio = remap_ratio(self.gear_teeth, gear);
@@ -273,44 +274,10 @@ impl TemplateSpec {
             gear_reference_angle: 0.0,
             symmetry_order: self.symmetry_order,
             mirror: self.mirror,
-            refractive_index: 1.54,
+            refractive_index: Design::LEGACY_DEFAULT_REFRACTIVE_INDEX,
             headers: Vec::new(),
             footnotes: Vec::new(),
         }
-    }
-}
-
-/// Index-wheel positions of the 96-tooth, 8-fold layout of
-/// [`ConstraintTier::standard_round_brilliant`], copied because that function keeps its own
-/// copies private.
-mod indices {
-    /// The 16 girdle-band facet positions on a 96-tooth wheel.
-    pub const GIRDLE: [f64; 16] = [
-        0.0, 6.0, 12.0, 18.0, 24.0, 30.0, 36.0, 42.0, 48.0, 54.0, 60.0, 66.0, 72.0, 78.0, 84.0,
-        90.0,
-    ];
-    /// The 16 upper-/lower-girdle ("break") facet positions on a 96-tooth wheel.
-    pub const BREAK: [f64; 16] = [
-        95.0, 1.0, 11.0, 13.0, 23.0, 25.0, 35.0, 37.0, 47.0, 49.0, 59.0, 61.0, 71.0, 73.0, 83.0,
-        85.0,
-    ];
-    /// The 8 crown-/pavilion-main facet positions on a 96-tooth wheel.
-    pub const MAIN: [f64; 8] = [0.0, 12.0, 24.0, 36.0, 48.0, 60.0, 72.0, 84.0];
-    /// The 8 star facet positions on a 96-tooth wheel.
-    pub const STAR: [f64; 8] = [6.0, 18.0, 30.0, 42.0, 54.0, 66.0, 78.0, 90.0];
-}
-
-/// Builds one `ScaleReference`-pinned tier. A copy of the private helper of
-/// [`ConstraintTier::standard_round_brilliant`].
-fn scale_tier(name: &str, angle_deg: f64, indices: &[f64], mast: f64) -> ConstraintTier {
-    ConstraintTier {
-        angle_deg,
-        name: name.to_string(),
-        indices: indices.to_vec(),
-        constraint: MeetConstraint::ScaleReference(mast),
-        imported_meet: None,
-        original_notes: None,
-        detached: Vec::new(),
     }
 }
 
@@ -339,13 +306,13 @@ fn round_brilliant_crown() -> [ConstraintTier; 4] {
         scale_tier(
             "Upper Girdle",
             41.0,
-            &indices::BREAK,
+            &BREAK_INDICES,
             0.690_757_432_895_065_9,
         ),
         // Meets Girdle and Upper Girdle at the kite's lower point.
-        scale_tier("Crown Main", 34.5, &indices::MAIN, 0.605_830_002_977_678_6),
+        scale_tier("Crown Main", 34.5, &MAIN_INDICES, 0.605_830_002_977_678_6),
         // Meets Upper Girdle and Crown Main at the star's point.
-        scale_tier("Star", 27.0, &indices::STAR, 0.548_005_339_109_188_4),
+        scale_tier("Star", 27.0, &STAR_INDICES, 0.548_005_339_109_188_4),
         // Meets Crown Main and Star at the top of each kite.
         scale_tier("Table", 0.0, &[], 0.354_003_743_907_870_76),
     ]
@@ -373,14 +340,14 @@ const CULET_ABOVE_THE_MAINS_POINT: f64 = 5e-5;
 fn round_brilliant_tiers() -> Vec<ConstraintTier> {
     let mut tiers = vec![
         // Nothing to meet yet: the first tier.
-        scale_tier("Pavilion Main", -41.0, &indices::MAIN, 0.67),
+        scale_tier("Pavilion Main", -41.0, &MAIN_INDICES, 0.67),
         // Set stone size.
-        scale_tier("Girdle", 90.0, &indices::GIRDLE, 1.0),
+        scale_tier("Girdle", 90.0, &GIRDLE_INDICES, 1.0),
         // Meets Pavilion Main and Girdle at the girdle-face corners.
         scale_tier(
             "Lower Girdle",
             -42.5,
-            &indices::BREAK,
+            &BREAK_INDICES,
             0.696_551_802_061_467_2,
         ),
         // Meets Pavilion Main where the mains meet.
@@ -407,16 +374,16 @@ fn shallow_pavilion_tiers() -> Vec<ConstraintTier> {
         scale_tier(
             "Pavilion Main",
             -38.0,
-            &indices::MAIN,
+            &MAIN_INDICES,
             0.630_217_613_472_574_4,
         ),
         // Set stone size.
-        scale_tier("Girdle", 90.0, &indices::GIRDLE, 1.0),
+        scale_tier("Girdle", 90.0, &GIRDLE_INDICES, 1.0),
         // Meets Pavilion Main and Girdle at the girdle-face corners.
         scale_tier(
             "Lower Girdle",
             -40.0,
-            &indices::BREAK,
+            &BREAK_INDICES,
             0.663_924_057_952_181_6,
         ),
         // Meets Pavilion Main where the mains meet.
@@ -439,19 +406,14 @@ fn shallow_pavilion_tiers() -> Vec<ConstraintTier> {
 fn deep_pavilion_tiers() -> Vec<ConstraintTier> {
     let mut tiers = vec![
         // Nothing to meet yet: the first tier, cut to the standard template's girdle line.
-        scale_tier(
-            "Pavilion Main",
-            -43.5,
-            &indices::MAIN,
-            0.701_753_705_723_322,
-        ),
+        scale_tier("Pavilion Main", -43.5, &MAIN_INDICES, 0.701_753_705_723_322),
         // Set stone size.
-        scale_tier("Girdle", 90.0, &indices::GIRDLE, 1.0),
+        scale_tier("Girdle", 90.0, &GIRDLE_INDICES, 1.0),
         // Meets Pavilion Main and Girdle at the girdle-face corners.
         scale_tier(
             "Lower Girdle",
             -44.5,
-            &indices::BREAK,
+            &BREAK_INDICES,
             0.721_702_178_718_296_9,
         ),
         // Meets Pavilion Main where the mains meet.
@@ -473,8 +435,8 @@ fn deep_pavilion_tiers() -> Vec<ConstraintTier> {
 /// order: pavilion main, girdle, table.
 fn simple_teaching_tiers() -> Vec<ConstraintTier> {
     vec![
-        scale_tier("Pavilion Main", -40.0, &indices::MAIN, 0.70),
-        scale_tier("Girdle", 90.0, &indices::GIRDLE, 1.0),
+        scale_tier("Pavilion Main", -40.0, &MAIN_INDICES, 0.70),
+        scale_tier("Girdle", 90.0, &GIRDLE_INDICES, 1.0),
         scale_tier("Table", 0.0, &[], 0.30),
     ]
 }
@@ -485,9 +447,9 @@ fn simple_teaching_tiers() -> Vec<ConstraintTier> {
 /// no star/break rings.
 fn rich_teaching_tiers() -> Vec<ConstraintTier> {
     vec![
-        scale_tier("Pavilion Main", -40.0, &indices::MAIN, 0.70),
-        scale_tier("Girdle", 90.0, &indices::GIRDLE, 1.0),
-        scale_tier("Crown Main", 34.5, &indices::MAIN, 0.60),
+        scale_tier("Pavilion Main", -40.0, &MAIN_INDICES, 0.70),
+        scale_tier("Girdle", 90.0, &GIRDLE_INDICES, 1.0),
+        scale_tier("Crown Main", 34.5, &MAIN_INDICES, 0.60),
         scale_tier("Table", 0.0, &[], 0.30),
     ]
 }
@@ -684,78 +646,9 @@ pub const TEMPLATES: &[TemplateSpec] = &[
     },
 ];
 
-impl Design {
-    /// The concave-facet fixture that tests pin their numbers against.
-    ///
-    /// A five-tier 16-tooth round brilliant on a 2 x 1 x 2 block, plus two concave tiers:
-    ///
-    /// - `Groove`: `CYL`, φ = −42, the eight even indices, θ = 0,
-    ///   X = 0, Y = 0.15, Z = 0.03, D = 0.25, reciprocating;
-    /// - `Dimple`: `SPH`, φ = +36, indices 0/4/8/12, X = Y = 0, Z = 0.02,
-    ///   D = 0.1, plunge (a crown-side dimple).
-    ///
-    /// **Frozen**: tests in other crates pin geometry, hashes and text against these exact
-    /// numbers, so change them only by adding a second fixture. Not a template for users. The
-    /// concave tiers use the provisional `v0` frame conventions.
-    ///
-    /// # Panics
-    ///
-    /// Never in practice: the embedded `.asc` text is a constant that parses.
-    #[must_use]
-    pub fn concave_fixture() -> Self {
-        const ASC: &str = "GemCad 5.0\n\
-             g 16 0.0\n\
-             y 4 n\n\
-             I 1.54\n\
-             a 90.000000 1.00000000 0 4 8 12 G Set girdle thickness\n\
-             a -42.000000 0.60000000 0 4 8 12 G Set stone size\n\
-             a -38.000000 0.55000000 2 6 10 14 G Set stone size\n\
-             a 32.000000 0.45000000 0 4 8 12 G Set stone size\n\
-             a 40.000000 0.40000000 2 6 10 14 G Set stone size\n";
-        let schedule =
-            pleochroma_formats::asc::parse_asc(ASC).expect("the fixture's .asc text must parse");
-        let mut design = Self::from_asc_schedule(PreformSpec::block(2.0, 1.0, 2.0), &schedule);
-        design.girdle_diameter_mm = Some(6.5);
-        design.material = MaterialSelection {
-            name: Some("Diamond".to_string()),
-            specific_gravity_override: None,
-            refractive_index_override: Some(1.54),
-            body_color_override: None,
-            body_color_bands_override: None,
-            absorption_path_scale_override: None,
-            color_pattern_override: None,
-            color_variant_override: None,
-        };
-        design.concave_tiers = vec![
-            ConcaveTier {
-                name: "Groove".to_owned(),
-                angle_deg: -42.0,
-                indices: (0..8).map(|i| f64::from(2 * i)).collect(),
-                instructions: String::new(),
-                tool: ConcaveTool::Cylinder,
-                tool_azimuth_deg: 0.0,
-                displacement: [0.0, 0.15, 0.03],
-                diameter_ratio: 0.25,
-                tool_angle_deg: None,
-                motion: ToolMotion::Reciprocating,
-            },
-            ConcaveTier {
-                name: "Dimple".to_owned(),
-                angle_deg: 36.0,
-                indices: vec![0.0, 4.0, 8.0, 12.0],
-                instructions: String::new(),
-                tool: ConcaveTool::Sphere,
-                tool_azimuth_deg: 0.0,
-                displacement: [0.0, 0.0, 0.02],
-                diameter_ratio: 0.1,
-                tool_angle_deg: None,
-                motion: ToolMotion::Plunge,
-            },
-        ];
-        design.ensure_concave_tier_ids();
-        design
-    }
-}
+/// `Design::concave_fixture`, built for this crate's tests and the `test-fixtures` feature only.
+#[cfg(any(test, feature = "test-fixtures"))]
+mod concave_fixture;
 
 #[cfg(test)]
 mod tests;

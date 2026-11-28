@@ -311,7 +311,7 @@ pub(in crate::bridge::export_thread) fn record_split_rates(
 /// # Errors
 ///
 /// A human-readable message when no picture arrived, its size differs from the
-/// request, or the payload does not decode (`pleochroma_net::display::decode_rgba8`'s
+/// request, or the payload does not decode (`pleochroma_net::display::decode_rgba8_cow`'s
 /// bounded checks).
 pub(in crate::bridge::export_thread) fn decode_final_picture(
     accumulator: &Accumulator,
@@ -327,7 +327,8 @@ pub(in crate::bridge::export_thread) fn decode_final_picture(
             picture.width, picture.height
         ));
     }
-    pleochroma_net::display::decode_rgba8(picture.encoding, width, height, &picture.bytes)
+    pleochroma_net::display::decode_rgba8_cow(picture.encoding, width, height, &picture.bytes)
+        .map(std::borrow::Cow::into_owned)
         .map_err(|e| format!("the remote's picture did not decode: {e}"))
 }
 

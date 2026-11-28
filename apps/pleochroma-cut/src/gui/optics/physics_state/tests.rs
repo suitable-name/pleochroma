@@ -26,7 +26,7 @@ fn garnet_host() -> &'static HostData {
                 .count()
                 >= 2
         })
-        .expect("the catalogue has an end-member host with several colored end members")
+        .expect("the catalog has an end-member host with several colored end members")
 }
 
 #[test]
@@ -363,7 +363,9 @@ fn swatches_come_from_the_stored_resolved_bands() {
     refresh(&mut ruby, cat());
     let mut stored = ColorRecipe::new("corundum", cat().data_version);
     stored.resolved_bands = ruby.resolved_bands.clone();
-    let json = ColorMode::physics(stored, [0.0; 3]).to_json();
+    let json = ColorMode::physics(stored, [0.0; 3])
+        .try_to_json()
+        .expect("serialises");
     let s = PhysicsState::open(&json, [0.0; 3], "x", 0.0, cat(), 0);
     let swatch = s.view(cat()).d65.expect("swatches").unpol;
     let tensor = ruby.resolved_bands.to_tensor();
@@ -385,7 +387,9 @@ fn an_older_data_version_shows_the_badge_and_updating_is_explicit() {
     refresh(&mut recipe, cat());
     recipe.data_version = cat().data_version.saturating_sub(1);
     let before = recipe.resolved_bands.clone();
-    let json = ColorMode::physics(recipe, [0.0; 3]).to_json();
+    let json = ColorMode::physics(recipe, [0.0; 3])
+        .try_to_json()
+        .expect("serialises");
     let mut s = PhysicsState::open(&json, [0.0; 3], "x", 0.0, cat(), 0);
     let view = s.view(cat());
     assert!(view.data_updated);
@@ -424,10 +428,7 @@ fn state_for(host_id: &str) -> PhysicsState {
     let mut s = PhysicsState::open("", [0.0; 3], "x", 0.0, cat(), 0);
     s.set_mode(true, None, cat());
     s.solving = false;
-    assert!(
-        s.select_host(host_id, cat()),
-        "{host_id} is a catalogue host"
-    );
+    assert!(s.select_host(host_id, cat()), "{host_id} is a catalog host");
     s
 }
 
@@ -576,7 +577,9 @@ fn this_build_decides_the_view_with_its_own_feature_flag() {
 #[test]
 fn opening_a_physics_material_and_saving_without_a_color_change_keeps_the_json() {
     for fantasy_rgb in [[0.1, 0.2, 0.3], [0.0; 3]] {
-        let json = stored_physics_mode(fantasy_rgb).to_json();
+        let json = stored_physics_mode(fantasy_rgb)
+            .try_to_json()
+            .expect("serialises");
         let s = PhysicsState::open(&json, fantasy_rgb, "Ruby", 0.0, cat(), 0);
         assert!(s.is_physics(), "the stored mode is kept as it is");
         assert!(!s.is_dirty(), "opening is no change");
@@ -613,7 +616,11 @@ fn an_untouched_open_hands_back_the_stored_text_verbatim() {
             s.set_strength(2.0, cat());
             s.release();
             assert_ne!(s.mode_json(), text);
-            assert_eq!(s.mode_json(), s.mode.to_json());
+            assert_eq!(
+                Some(s.mode_json()),
+                s.mode.try_to_json(),
+                "the shown text is the mode's own JSON"
+            );
             assert!(s.undo());
             assert_eq!(s.mode_json(), text, "back at the opened state");
         }
@@ -623,7 +630,7 @@ fn an_untouched_open_hands_back_the_stored_text_verbatim() {
 #[test]
 fn choosing_a_fixed_color_over_a_recipe_switches_to_fantasy_and_keeps_the_recipe() {
     let stored = stored_physics_mode([0.1, 0.2, 0.3]);
-    let json = stored.to_json();
+    let json = stored.try_to_json().expect("serialises");
     // "Clear" (all zero) is an explicit pick: it is never re-seeded from the recipe.
     for pick in [[0.0; 3], [0.4, 0.5, 0.6]] {
         let mut s = PhysicsState::open(&json, [0.1, 0.2, 0.3], "Ruby", 0.0, cat(), 0);
@@ -649,7 +656,8 @@ fn choosing_a_fixed_color_over_a_recipe_switches_to_fantasy_and_keeps_the_recipe
 #[test]
 fn choosing_keep_over_a_recipe_seeds_a_fixed_color_from_it() {
     let stored = stored_physics_mode([0.0; 3]);
-    let mut s = PhysicsState::open(&stored.to_json(), [0.0; 3], "Ruby", 0.0, cat(), 0);
+    let json = stored.try_to_json().expect("serialises");
+    let mut s = PhysicsState::open(&json, [0.0; 3], "Ruby", 0.0, cat(), 0);
     s.choose_fixed_color(None);
     assert!(!s.is_physics());
     assert_ne!(
@@ -662,7 +670,8 @@ fn choosing_keep_over_a_recipe_seeds_a_fixed_color_from_it() {
 #[test]
 fn a_free_pick_over_a_recipe_switches_to_fantasy_and_keeps_the_recipe() {
     let stored = stored_physics_mode([0.1, 0.2, 0.3]);
-    let mut s = PhysicsState::open(&stored.to_json(), [0.1, 0.2, 0.3], "Ruby", 0.0, cat(), 0);
+    let json = stored.try_to_json().expect("serialises");
+    let mut s = PhysicsState::open(&json, [0.1, 0.2, 0.3], "Ruby", 0.0, cat(), 0);
     s.set_fantasy_pick([0.2, 1.0, 2.0]);
     let saved = ColorMode::from_json(&s.mode_json()).expect("the pick is saved");
     assert_eq!(saved.active, ActiveColor::Fantasy);
@@ -690,4 +699,125 @@ fn a_free_fantasy_pick_is_saved_even_without_a_recipe() {
     assert_eq!(mode.fantasy_rgb, [0.2, 1.0, 2.0]);
     assert!(mode.last_recipe.is_none());
     assert_eq!(mode.active, ActiveColor::Fantasy);
+}
+
+#[test]
+fn a_new_corundum_recipe_starts_with_growth_chemistry() {
+    let s = ruby_state();
+    assert!(s.recipe().is_some_and(|r| r.fermi.is_some()));
+    let view = s.view(cat());
+    let growth = view.growth.expect("corundum has a Fermi model");
+    assert!(growth.on && !growth.fixed);
+    assert!(growth.verdict_text.starts_with("Crystal: "));
+    // A host without a Fermi model has no section.
+    let host = cat()
+        .hosts
+        .iter()
+        .find(|h| h.fermi.is_none())
+        .expect("most hosts have no Fermi model");
+    let mut other = ruby_state();
+    assert!(other.select_host(&host.id, cat()));
+    assert!(other.view(cat()).growth.is_none());
+}
+
+#[test]
+fn growth_chemistry_off_keeps_the_five_classic_elements_in_one_undo_step() {
+    let mut s = ruby_state();
+    assert!(s.add_item("Ni", cat()));
+    assert!(s.add_item("Cr", cat()));
+    s.set_growth_chemistry(false, cat());
+    let r = s.recipe().expect("recipe");
+    assert!(r.fermi.is_none());
+    assert!(r.entries.iter().all(|e| e.id != "Ni"), "Ni needs the model");
+    assert!(r.entries.iter().any(|e| e.id == "Cr"));
+    let view = s.view(cat());
+    assert!(view.add_options.iter().all(|o| o.id != "Ni"));
+    assert!(!view.growth.expect("section").on);
+    assert!(s.undo());
+    let r = s.recipe().expect("recipe");
+    assert!(r.fermi.is_some());
+    assert!(r.entries.iter().any(|e| e.id == "Ni"));
+}
+
+#[test]
+fn growth_choices_are_undoable_edits_and_fixed_starts_at_the_current_level() {
+    let mut s = ruby_state();
+    assert!(s.add_item("Ni", cat()));
+    s.set_atmosphere(Atmosphere::Oxidizing, cat());
+    s.set_growth(Growth::Flux, cat());
+    let input = s.recipe().and_then(|r| r.fermi).expect("growth chemistry");
+    assert_eq!(input.atmosphere, Atmosphere::Oxidizing);
+    assert_eq!(input.growth, Growth::Flux);
+    let natural = s.view(cat()).growth.expect("section").fermi_ev;
+    s.set_fermi_fixed(true, cat());
+    let growth = s.view(cat()).growth.expect("section");
+    assert!(growth.fixed);
+    assert!((growth.fermi_ev - natural).abs() < 0.01 + 1e-9);
+    // A slider drag is one undo step, clamped into the gap.
+    s.set_fermi_level(1e9, cat());
+    s.set_fermi_level(2.0, cat());
+    s.release();
+    let growth = s.view(cat()).growth.expect("section");
+    assert!((growth.fermi_ev - 2.0).abs() < 1e-9);
+    assert!(s.undo());
+    assert!((s.view(cat()).growth.expect("section").fermi_ev - natural).abs() < 0.01 + 1e-9);
+}
+
+#[test]
+fn the_chart_has_a_column_per_element_and_the_shares_follow_the_amounts() {
+    let mut s = ruby_state();
+    assert!(s.add_item("Ni", cat()));
+    assert!(s.add_item("Fe", cat()));
+    let growth = s.view(cat()).growth.expect("section");
+    let names: Vec<&str> = growth.columns.iter().map(|c| c.element.as_str()).collect();
+    assert!(names.contains(&"Ni") && names.contains(&"Fe"), "{names:?}");
+    assert!(
+        growth
+            .levels
+            .iter()
+            .all(|l| l.column < growth.columns.len())
+    );
+    assert!(growth.levels.iter().all(|l| l.label.contains('/')));
+    // The shares are shares of the dopant atoms: they add up to 1 and the total moves on its own.
+    let view = s.view(cat());
+    let sum: f64 = view.rows.iter().map(|r| r.fraction).sum();
+    assert!((sum - 1.0).abs() < 1e-9);
+    let total_before = growth.total_text.clone();
+    assert!(total_before.starts_with("Total "), "{total_before}");
+    s.set_total_pos(0.3, cat());
+    s.release();
+    let moved = s.view(cat());
+    let sum: f64 = moved.rows.iter().map(|r| r.fraction).sum();
+    assert!((sum - 1.0).abs() < 1e-9);
+    assert_ne!(moved.growth.expect("section").total_text, total_before);
+}
+
+#[test]
+fn the_tier_words_follow_the_confidence_of_the_data() {
+    assert_eq!(tier_label("measured"), Some("Measured"));
+    assert_eq!(tier_label("derived"), Some("Estimated"));
+    assert_eq!(tier_label("transferred"), Some("Estimated"));
+    assert_eq!(tier_label("described"), Some("From a grower's description"));
+    assert_eq!(tier_label("secondary"), None);
+    assert!(confidence_rank("described") < confidence_rank("transferred"));
+    assert!(confidence_rank("transferred") < confidence_rank("measured"));
+}
+
+#[test]
+fn an_anneal_says_how_it_re_sets_the_charge_states() {
+    let s = ruby_state();
+    let view = s.view(cat());
+    let anneal = view
+        .treatments
+        .iter()
+        .find(|t| t.id == "oxidizing_anneal")
+        .expect("the oxidizing anneal sets growth conditions");
+    assert!(
+        anneal
+            .conditions
+            .starts_with("Re-sets the charge states at"),
+        "{}",
+        anneal.conditions
+    );
+    assert!(anneal.conditions.contains('\u{b0}'));
 }

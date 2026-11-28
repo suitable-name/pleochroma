@@ -52,13 +52,16 @@ use super::{
     },
     NeeContext,
     delta_tracking::maybe_scatter_oriented_bragg,
-    hg::{ScatterStepOutcome, henyey_greenstein_phase, sample_henyey_greenstein_direction},
+    hg::{
+        ScatterStepOutcome, clamped_asymmetry, clamped_sigma_s, henyey_greenstein_phase,
+        sample_henyey_greenstein_direction,
+    },
     hg_nee::{ShadowAlphas, nee_contribution_oriented_scatter},
     oriented_zoned::{maybe_scatter_oriented_zoned, maybe_scatter_oriented_zoned_bragg},
 };
 use crate::optics::{
     inclusions::{
-        FamilyKind, InclusionSet, MAX_FAMILIES, ResolvedFamily,
+        FamilyKind, InclusionSet, MAX_FAMILIES, NEEDLE_LOBE_FLOOR, ResolvedFamily,
         needle::{needle_pdf, needle_sample},
         platelet::{platelet_pdf, platelet_sample},
         spectral::spectral_factor,
@@ -125,21 +128,26 @@ pub(super) fn stream_draw(rng_seed: u32, bounce: u32, stream: u32) -> f32 {
     (hash_u32(rng_seed ^ hash_u32(bounce ^ stream)) as f32) / 4_294_967_295.0
 }
 
-/// The extinction of one family for the propagation direction `w` at `lambda_nm`, per model
-/// unit.
+/// The direction-dependent factor of a family's extinction for the propagation direction `w`:
+/// the same for every wavelength.
 #[expect(
     clippy::suboptimal_flops,
     reason = "the WGSL twin and the pinned goldens use this exact arithmetic"
 )]
-fn family_extinction(family: &ResolvedFamily, w: Vec3, lambda_nm: f32) -> f32 {
-    let shape = match family.kind {
+fn family_shape(family: &ResolvedFamily, w: Vec3) -> f32 {
+    match family.kind {
         FamilyKind::Needle => {
             let along = w.dot(family.dir);
             (1.0 - along * along).max(0.0).sqrt()
         }
         FamilyKind::Platelet => w.dot(family.dir).abs(),
         FamilyKind::RandomNeedle => FRAC_PI_4,
-    };
+    }
+}
+
+/// The extinction of one family at `lambda_nm`, per model unit, given its
+/// [`family_shape`] for the propagation direction.
+fn family_extinction(family: &ResolvedFamily, shape: f32, lambda_nm: f32) -> f32 {
     family.sigma * spectral_factor(lambda_nm, family.p) * shape
 }
 
@@ -196,12 +204,19 @@ pub(crate) fn random_needle_sample(
     needle_sample(w_i, RANDOM_AXES[chosen], beta, rho, u1, u2)
 }
 
+/// The lobe width of a needle family as the sampler and the density read it: never below
+/// [`NEEDLE_LOBE_FLOOR`], because an ideal cone (`lobe <= 0`, or NaN) has no density at the
+/// direction it samples.
+const fn needle_lobe(family: &ResolvedFamily) -> f32 {
+    family.lobe.max(NEEDLE_LOBE_FLOOR)
+}
+
 /// The phase function of one family, per steradian.
 fn family_phase(family: &ResolvedFamily, w_i: Vec3, w_o: Vec3) -> f32 {
     match family.kind {
-        FamilyKind::Needle => needle_pdf(w_i, family.dir, family.lobe, family.rho, w_o),
+        FamilyKind::Needle => needle_pdf(w_i, family.dir, needle_lobe(family), family.rho, w_o),
         FamilyKind::Platelet => platelet_pdf(w_i, family.dir, family.lobe, w_o),
-        FamilyKind::RandomNeedle => random_needle_phase(w_i, family.lobe, family.rho, w_o),
+        FamilyKind::RandomNeedle => random_needle_phase(w_i, needle_lobe(family), family.rho, w_o),
     }
 }
 
@@ -219,17 +234,53 @@ impl OrientedMedium<'_> {
     /// Per-component extinction for direction `w` at `lambda_nm`, per model unit: the haze at
     /// index 0, the families after it (unused slots are zero).
     pub(crate) fn extinctions(&self, w: Vec3, lambda_nm: f32) -> [f32; COMPONENTS] {
+        self.extinctions_for_shapes(&self.shapes(w), lambda_nm)
+    }
+
+    /// The [`family_shape`] of every family for direction `w` (unused slots are zero).
+    fn shapes(&self, w: Vec3) -> [f32; MAX_FAMILIES] {
+        let mut shapes = [0.0f32; MAX_FAMILIES];
+        for (slot, family) in shapes.iter_mut().zip(self.set.families()) {
+            *slot = family_shape(family, w);
+        }
+        shapes
+    }
+
+    /// [`Self::extinctions`] for precomputed [`Self::shapes`].
+    fn extinctions_for_shapes(
+        &self,
+        shapes: &[f32; MAX_FAMILIES],
+        lambda_nm: f32,
+    ) -> [f32; COMPONENTS] {
         let mut sig = [0.0f32; COMPONENTS];
         sig[0] = self.sigma_hg_model.max(0.0);
-        for (slot, family) in sig[1..].iter_mut().zip(self.set.families()) {
-            *slot = family_extinction(family, w, lambda_nm);
+        for ((slot, family), shape) in sig[1..].iter_mut().zip(self.set.families()).zip(shapes) {
+            *slot = family_extinction(family, *shape, lambda_nm);
         }
         sig
     }
 
+    /// The extinctions of every channel for direction `w`, each at its own wavelength.
+    pub(crate) fn extinctions_channels(&self, w: Vec3) -> [[f32; COMPONENTS]; NUM_CHANNELS] {
+        let shapes = self.shapes(w);
+        std::array::from_fn(|k| self.extinctions_for_shapes(&shapes, self.lambdas[k]))
+    }
+
     /// The total scattering coefficient for direction `w` at `lambda_nm`, per model unit.
+    #[cfg_attr(
+        not(any(test, feature = "gpu-self-test")),
+        expect(
+            dead_code,
+            reason = "used by the tests and the GPU transport checks only"
+        )
+    )]
     pub(crate) fn sigma_s(&self, w: Vec3, lambda_nm: f32) -> f32 {
         self.extinctions(w, lambda_nm).iter().sum()
+    }
+
+    /// The total scattering coefficient of every channel for direction `w`, per model unit.
+    pub(crate) fn sigma_s_channels(&self, w: Vec3) -> [f32; NUM_CHANNELS] {
+        self.extinctions_channels(w).map(|sig| sig.iter().sum())
     }
 
     /// The phase function of every component for the turn `w_i -> w_o`.
@@ -256,8 +307,8 @@ impl OrientedMedium<'_> {
     /// hero's, for the turn `w_i -> w_o`.
     pub(crate) fn channel_phases(&self, w_i: Vec3, w_o: Vec3) -> (f32, [f32; NUM_CHANNELS]) {
         let phases = self.phases(w_i, w_o);
-        let per_channel: [f32; NUM_CHANNELS] =
-            std::array::from_fn(|k| mixture(&self.extinctions(w_i, self.lambdas[k]), &phases));
+        let sig = self.extinctions_channels(w_i);
+        let per_channel: [f32; NUM_CHANNELS] = std::array::from_fn(|k| mixture(&sig[k], &phases));
         (per_channel[self.hero_idx], per_channel)
     }
 
@@ -290,10 +341,12 @@ impl OrientedMedium<'_> {
         }
         let family = &self.set.families()[chosen - 1];
         match family.kind {
-            FamilyKind::Needle => needle_sample(w_i, family.dir, family.lobe, family.rho, u1, u2),
+            FamilyKind::Needle => {
+                needle_sample(w_i, family.dir, needle_lobe(family), family.rho, u1, u2)
+            }
             FamilyKind::Platelet => platelet_sample(w_i, family.dir, family.lobe, u1, u2),
             FamilyKind::RandomNeedle => {
-                random_needle_sample(w_i, family.lobe, family.rho, local, u1, u2)
+                random_needle_sample(w_i, needle_lobe(family), family.rho, local, u1, u2)
             }
         }
     }
@@ -338,8 +391,7 @@ pub(crate) fn maybe_scatter_oriented(
     let hero = medium.hero_idx;
     let path_scale = medium.path_scale;
     // Per absorption-length unit, like `alphas`.
-    let sigma_s: [f32; NUM_CHANNELS] =
-        std::array::from_fn(|k| medium.sigma_s(ray_dir, medium.lambdas[k]) / path_scale);
+    let sigma_s: [f32; NUM_CHANNELS] = medium.sigma_s_channels(ray_dir).map(|s| s / path_scale);
     let sigma_t_hero = (alphas[hero] + sigma_s[hero]).max(1e-12);
 
     let dist_rand = stream_draw(rng_seed, bounce, DISTANCE_SAMPLE_STREAM);
@@ -438,8 +490,8 @@ pub(in super::super) fn try_scatter_step_oriented(
     let alphas = channel_absorption_alphas_assigned(mat_ctx, cache, *current_k, is_extraordinary);
     let medium = OrientedMedium {
         set,
-        sigma_hg_model: material.scattering_sigma_s,
-        g: material.scattering_g,
+        sigma_hg_model: clamped_sigma_s(material.scattering_sigma_s),
+        g: clamped_asymmetry(material.scattering_g),
         lambdas,
         hero_idx: mat_ctx.hero_idx,
         path_scale: material.absorption_path_scale,
@@ -451,7 +503,10 @@ pub(in super::super) fn try_scatter_step_oriented(
         .zoned
         .as_ref()
         .map(|zoned| zoned.zone_alphas(mat_ctx, cache, *current_k, is_extraordinary));
-    let nee = if zoned_alphas.is_some() {
+    // A play-of-color structure reflects along the segment by delta tracking; the shadow ray's
+    // transmittance has no such term, so a light sample would add light the structure took away:
+    // scattering-point NEE is off for every scatter of a stone with a structure.
+    let nee = if zoned_alphas.is_some() || set.structure().is_some() {
         NeeContext {
             enabled: false,
             ..nee
@@ -459,9 +514,6 @@ pub(in super::super) fn try_scatter_step_oriented(
     } else {
         nee
     };
-    // A Bragg reflection (opal, labradorite) is a specular event with a mosaic lobe: no
-    // scattering-point NEE, no phase MIS partner (see `delta_tracking`).
-    let mut bragg_event = false;
     let event = match (cache.zoned.as_ref(), zoned_alphas.as_ref()) {
         // A zoned host keeps its zones' absorption per segment; with a Bragg structure the
         // structure reflects on top of it (`maybe_scatter_oriented_zoned_bragg`).
@@ -478,10 +530,7 @@ pub(in super::super) fn try_scatter_step_oriented(
                 stokes,
                 path_pdf,
             )
-            .map(|found| {
-                bragg_event = found.bragg;
-                found.scatter
-            }),
+            .map(|found| found.scatter),
             None => maybe_scatter_oriented_zoned(
                 &medium,
                 zoned,
@@ -506,10 +555,7 @@ pub(in super::super) fn try_scatter_step_oriented(
                 stokes,
                 path_pdf,
             )
-            .map(|found| {
-                bragg_event = found.bragg;
-                found.scatter
-            }),
+            .map(|found| found.scatter),
             None => maybe_scatter_oriented(
                 &medium,
                 &alphas,
@@ -524,14 +570,6 @@ pub(in super::super) fn try_scatter_step_oriented(
     };
     let Some(scatter) = event else {
         return ScatterStepOutcome::ReachedBoundary;
-    };
-    let nee = if bragg_event {
-        NeeContext {
-            enabled: false,
-            ..nee
-        }
-    } else {
-        nee
     };
     let old_dir = current_ray.dir;
     let scatter_point = current_ray.origin + scatter.t_free_model * old_dir;

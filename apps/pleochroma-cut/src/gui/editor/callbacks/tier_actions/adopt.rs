@@ -9,6 +9,7 @@ use std::{
 
 use pleochroma::geometry::meet_solver::{MeetConstraint, SolveStrategy, SolvedTier};
 use pleochroma_cut_core::Edit;
+use pleochroma_editor::adoption::AdoptionBaseline;
 use slint::ComponentHandle;
 
 use crate::{
@@ -16,6 +17,7 @@ use crate::{
     bridge::render_thread::RenderContext,
     gui::{
         editor::{
+            callbacks::adoption_notice::{self, Adopted},
             stall_guard::stall_guard,
             state::EditorState,
             view::{
@@ -32,8 +34,16 @@ use crate::{
 /// `solve_actions`. Undo reverses it all, and only one re-solve runs. A no-op when nothing is
 /// left to adopt.
 ///
-/// It calls [`refresh_all_now`], not `refresh_editor_panel_stale`: every adopted value is what
-/// the last real solve already produced, so re-solving costs no more than that solve did.
+/// It calls [`refresh_all_now`], not `refresh_editor_panel_stale`: every adopted tier gets a new
+/// depth, so the whole design is solved again.
+///
+/// The meets the solver finds can land at other depths than the ones the tiers were pinned to.
+/// [`adoption_notice::announce`] says how far, in the toast, once the design is solved.
+///
+/// Every block keeps one tier pinned to a depth, so the design keeps its solve: where every
+/// pinned tier of a block has a meet to adopt, the first stays pinned, is not counted, and the
+/// toast names it. When those are the only tiers left to adopt, the session refuses with the
+/// reason, shown as an error toast.
 ///
 /// Wired to `EditorModel.adopt_all()` (declared in `ui/models/editor.slint`). The "Adopt all"
 /// button in `editor_tier_table.slint` calls it.
@@ -58,11 +68,15 @@ pub(super) fn setup_adopt_all_callback(
                 return;
             };
             let mut st = state.borrow_mut();
+            // The pinned depths, read before the edit replaces them.
+            let baseline = AdoptionBaseline::capture(&st.design, None);
             // One `Edit::Batch` of `Edit::SetConstraint`s, or nothing when no tier
             // has an imported meet left -- `EditorSession::adopt_all_imported_meets`.
             match st.adopt_all_imported_meets() {
                 Ok(0) => {}
                 Ok(count) => {
+                    let design = st.design.clone();
+                    let generation = st.current_generation();
                     drop(st);
                     refresh_all_now(
                         &ui,
@@ -72,11 +86,12 @@ pub(super) fn setup_adopt_all_callback(
                         &state,
                         false,
                     );
-                    let plural = if count == 1 { "" } else { "s" };
-                    show_toast(
+                    adoption_notice::announce(
                         &ui,
-                        &format!("Adopted {count} imported meet{plural}"),
-                        "info",
+                        design,
+                        generation,
+                        baseline,
+                        Adopted::All(count),
                     );
                 }
                 Err(e) => show_toast(&ui, &e.to_string(), "error"),
@@ -111,11 +126,15 @@ pub(super) fn setup_adopt_selected_callback(
                 return;
             };
             let mut st = state.borrow_mut();
+            // The pinned depths of the selection, read before the edit replaces them.
+            let baseline = AdoptionBaseline::capture(&st.design, Some(&st.multi_selected));
             // The same batch restricted to the multi-selection --
             // `EditorSession::adopt_selected_imported_meets`.
             match st.adopt_selected_imported_meets() {
                 Ok(0) => {}
                 Ok(count) => {
+                    let design = st.design.clone();
+                    let generation = st.current_generation();
                     drop(st);
                     refresh_all_now(
                         &ui,
@@ -125,11 +144,12 @@ pub(super) fn setup_adopt_selected_callback(
                         &state,
                         false,
                     );
-                    let plural = if count == 1 { "" } else { "s" };
-                    show_toast(
+                    adoption_notice::announce(
                         &ui,
-                        &format!("Adopted {count} imported meet{plural} from the selection"),
-                        "info",
+                        design,
+                        generation,
+                        baseline,
+                        Adopted::Selection(count),
                     );
                 }
                 Err(e) => show_toast(&ui, &e.to_string(), "error"),

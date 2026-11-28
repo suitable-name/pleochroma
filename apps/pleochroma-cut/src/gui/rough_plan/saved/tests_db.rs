@@ -295,7 +295,10 @@ fn a_name_collision_is_an_exact_match_and_a_replace_leaves_one_plan_with_the_nam
     assert_eq!(store::plan_ids_named(&db, "Pebble").unwrap(), vec![first]);
 
     let replaced = store::replace_plan(&db, "Pebble", &text).expect("replaced");
-    assert_ne!(replaced, first);
+    assert_eq!(
+        replaced, first,
+        "the one plan of that name is replaced in place"
+    );
     assert_eq!(
         store::plan_ids_named(&db, "Pebble").unwrap(),
         vec![replaced]
@@ -446,7 +449,7 @@ pub(super) fn add_design(library: &Mutex<Database>, title: &str, width: f64) -> 
             "local-import",
         )
         .expect("entry saved");
-    db.save_solid_extents(
+    db.save_solid_extents_and_hull(
         id,
         Some(SolidExtents {
             width_caliper: width,
@@ -457,6 +460,7 @@ pub(super) fn add_design(library: &Mutex<Database>, title: &str, width: f64) -> 
             volume: 0.9 * width * width * width,
         }),
         SolidExtentsSource::DesignFile,
+        None,
         1,
     )
     .expect("extents saved");

@@ -37,10 +37,11 @@ a 0.00000 0.68812 96 n t G Meet b
 F This design works for R.I. 1.76 - 2.16
 ";
 
-/// The Pentalume Sapphire design (`designs/Pentalume_Sapphire/Pentalume_Sapphire.asc`), whose
-/// depths an optimizer set freely, so a cutter finds some of its tiers float. Inlined verbatim,
-/// line endings aside.
-const PENTALUME: &str = "\
+/// An earlier Pentalume Sapphire design, whose depths an optimizer set freely, so a cutter
+/// finds some of its tiers float. It is not the published
+/// `designs/Pentalume_Sapphire/Pentalume_Sapphire.asc`, which holds the meet-point re-issue
+/// (see `place_tests`). Inlined (the crate has no fixtures folder).
+pub(super) const PENTALUME_FREED: &str = "\
 GemCad 5.0
 g 80 0
 y 5 y
@@ -73,7 +74,7 @@ const TABLE: usize = 8;
 const PENTALUME_WIDTH: f64 = 2.1029;
 
 /// `mm` on Pentalume at a 10 mm width, in design units.
-const fn units(mm: f64) -> f64 {
+pub(super) const fn units(mm: f64) -> f64 {
     mm / 10.0 * PENTALUME_WIDTH
 }
 
@@ -124,7 +125,8 @@ fn row_text(sheet: &CuttingSheet, code: &str) -> (String, Option<f64>) {
 /// (the girdle) sets the stone size; tier 2 sets the girdle line, since the girdle's vertical
 /// facets form no point yet; tier a sets the girdle width. The twelve mains of tier 5 end in the
 /// culet point, but they meet tiers 3 and 4 ("Meet 3"), so they are not "cut to centerpoint".
-/// The sheet still prints the recorded notes verbatim.
+/// The sheet prints the recorded notes, with the tiers a note names by their file names written
+/// as the codes of the rows ("Meet 2" is "Meet P1"); a note that names no tier stays verbatim.
 #[test]
 fn cams_portuguese_meets_on_the_stone_cut_so_far() {
     let design = design_from_asc(CAMS_PORTUGUESE);
@@ -148,7 +150,9 @@ fn cams_portuguese_meets_on_the_stone_cut_so_far() {
     // The largest extent is the width across the twelve girdle flats.
     assert!((meets.size - 2.1465).abs() < 1e-3, "{}", meets.size);
 
-    let sheet = design.cutting_sheet(&solved);
+    let sheet = design
+        .try_cutting_sheet(&solved)
+        .expect("the solve has one entry per tier");
     let printed: Vec<&str> = sheet
         .rows
         .iter()
@@ -160,27 +164,31 @@ fn cams_portuguese_meets_on_the_stone_cut_so_far() {
             "Set the size and shape",
             "Set the girdle line",
             "Meet the girdle line",
-            "Meet 2",
-            "Meet 3",
+            "Meet P1",
+            "Meet P2",
             "Set the girdle width",
             "Meet the girdle",
-            "Meet a",
-            "Meet b",
+            "Meet C1",
+            "Meet C2",
         ]
     );
 }
 
 /// Without its notes, Cam's Portuguese gets them back from the stone cut so far: the sheet's
 /// computed instructions say what the designer wrote, by code (tier 1 is G1, tiers 2 to 5 are
-/// P1 to P4, tiers a to c are C1 to C3, t is T).
+/// P1 to P4, tiers a to c are C1 to C3, t is T). P2 and C2 meet where the girdle tier G1 meets the
+/// tier before them, on the girdle line, so they print "Cut to level girdle."; the other meets
+/// print their codes.
 #[test]
-fn cams_portuguese_without_notes_prints_its_meets_by_code() {
+fn cams_portuguese_without_notes_prints_its_computed_meets() {
     let mut design = design_from_asc(CAMS_PORTUGUESE);
     for tier in &mut design.tiers {
         tier.original_notes = None;
     }
     let solved = design.solve().expect("every imported tier is pinned");
-    let sheet = design.cutting_sheet(&solved);
+    let sheet = design
+        .try_cutting_sheet(&solved)
+        .expect("the solve has one entry per tier");
     let printed: Vec<(&str, &str)> = sheet
         .rows
         .iter()
@@ -191,11 +199,11 @@ fn cams_portuguese_without_notes_prints_its_meets_by_code() {
         [
             ("G1", "Set stone size."),
             ("P1", "Set girdle line."),
-            ("P2", "Meet G1, P1"),
+            ("P2", "Cut to level girdle."),
             ("P3", "Meet P1, P2"),
             ("P4", "Meet P2, P3"),
             ("C1", "Set girdle width."),
-            ("C2", "Meet G1, C1"),
+            ("C2", "Cut to level girdle."),
             ("C3", "Meet C1, C2"),
             ("T", "Meet C2, C3"),
         ]
@@ -218,7 +226,9 @@ fn the_simple_teaching_design_sets_the_girdle_width_with_its_table() {
             CutMeet::Anchor(CutMeetAnchor::SetGirdleWidth),
         ]
     );
-    let sheet = design.cutting_sheet(&solved);
+    let sheet = design
+        .try_cutting_sheet(&solved)
+        .expect("the solve has one entry per tier");
     assert_eq!(
         instructions(&sheet),
         [
@@ -248,7 +258,9 @@ fn the_rich_teaching_design_sets_the_table_size_with_its_table() {
         ]
     );
     assert_eq!(meets.floating(&design), [] as [(usize, f64); 0]);
-    let sheet = design.cutting_sheet(&solved);
+    let sheet = design
+        .try_cutting_sheet(&solved)
+        .expect("the solve has one entry per tier");
     assert_eq!(
         instructions(&sheet),
         [
@@ -266,7 +278,7 @@ fn the_rich_teaching_design_sets_the_table_size_with_its_table() {
 /// the tiers listed.
 #[test]
 fn pentalume_floats_where_the_cutter_found_no_meet_point() {
-    let design = design_from_asc(PENTALUME);
+    let design = design_from_asc(PENTALUME_FREED);
     let solved = design.solve().expect("every imported tier is pinned");
     let meets = design.cut_meets(&solved).expect("the stone closes");
     assert_eq!(meets.tiers.len(), 9);
@@ -318,26 +330,31 @@ fn pentalume_floats_where_the_cutter_found_no_meet_point() {
 
 /// The sheet prints a floating tier's depth alone, in millimetres once a girdle diameter gives
 /// them, else as a mast; the editor's Checks, not the sheet, name the tiers with no meet point.
-/// The anchors and the meeting C2 print their computed instructions; G1 prints its recorded note.
+/// The anchors print their computed instructions, C2, which is cut to the level girdle, prints
+/// that; G1 prints its recorded note.
 #[test]
 fn pentalume_sheet_gives_the_floating_tiers_their_depth() {
-    let mut design = design_from_asc(PENTALUME);
+    let mut design = design_from_asc(PENTALUME_FREED);
     let solved = design.solve().expect("every imported tier is pinned");
-    let unanchored = design.cutting_sheet(&solved);
+    let unanchored = design
+        .try_cutting_sheet(&solved)
+        .expect("the solve has one entry per tier");
     assert_eq!(row_text(&unanchored, "P2").0, "Set to mast depth 0.7662");
     assert_eq!(row_text(&unanchored, "T").0, "Set to mast depth 0.3500");
 
     design.girdle_diameter_mm = Some(10.0);
-    let sheet = design.cutting_sheet(&solved);
+    let sheet = design
+        .try_cutting_sheet(&solved)
+        .expect("the solve has one entry per tier");
     for code in ["P2", "P3", "G2", "C3", "T"] {
         let (text, depth_mm) = row_text(&sheet, code);
-        let mm = depth_mm.expect("a girdle diameter gives millimetres");
+        let mm = depth_mm.expect("a girdle diameter gives millimeters");
         assert_eq!(text, format!("Cut to depth {mm:.2} mm."), "{code}");
     }
     assert_eq!(row_text(&sheet, "P1").0, "Cut to centerpoint.");
     assert_eq!(row_text(&sheet, "G1").0, "Set stone size.");
     assert_eq!(row_text(&sheet, "C1").0, "Set girdle width.");
-    assert_eq!(row_text(&sheet, "C2").0, "Meet G1, G2, C1");
+    assert_eq!(row_text(&sheet, "C2").0, "Cut to level girdle.");
 }
 
 /// Snapping Pentalume with a 0.3 mm limit, in cutting order:
@@ -351,7 +368,7 @@ fn pentalume_sheet_gives_the_floating_tiers_their_depth() {
 /// After a re-solve the walk agrees, and a second snap at the default limit moves nothing.
 #[test]
 fn snapping_pentalume_moves_the_tiers_a_point_is_within_reach_of() {
-    let mut design = design_from_asc(PENTALUME);
+    let mut design = design_from_asc(PENTALUME_FREED);
     let solved = design.solve().expect("every imported tier is pinned");
     let max_move = units(0.3);
     let report = design
@@ -423,12 +440,131 @@ fn snapping_pentalume_moves_the_tiers_a_point_is_within_reach_of() {
     assert_eq!(again.still_floating, [P3, TABLE]);
 }
 
+/// A tier whose depth is derived follows the tiers the snap moves: with C2 cut to the corners of
+/// G1, G2 and C1, moving G2 moves C2's corners with it, so C2 does not float afterwards and is
+/// not left in the report as floating against its old depth.
+#[test]
+fn snapping_follows_a_tier_whose_depth_is_derived() {
+    let mut design = design_from_asc(PENTALUME_FREED);
+    let names: Vec<String> = [G1, G2, C1]
+        .iter()
+        .map(|&tier| design.tiers[tier].name.clone())
+        .collect();
+    design.tiers[C2].constraint = MeetConstraint::MeetNamed(names);
+    let solved = design.solve().expect("the named meet solves");
+    let max_move = units(0.3);
+    let report = design
+        .snap_depths_to_meets(&solved, max_move)
+        .expect("the stone closes");
+    assert!(
+        !report.still_floating.contains(&C2),
+        "C2 follows G2: {report:?}"
+    );
+    assert!(!report.moved.iter().any(|snap| snap.tier == C2));
+
+    let resolved = design.solve().expect("the snapped design solves");
+    let after = design.cut_meets(&resolved).expect("the stone closes");
+    assert!(
+        after
+            .floating(&design)
+            .iter()
+            .all(|&(tier, miss)| tier != C2 && miss > max_move),
+        "{:?}",
+        after.floating(&design)
+    );
+}
+
+/// With every tier pinned, no depth follows from another tier, so the snap does not solve the
+/// design again after a move: it solves nothing, and its report and the tiers' depths equal those
+/// of the full path (which solves after every move and every put-back), bit for bit.
+#[test]
+fn skipping_the_solve_gives_the_report_of_the_full_path() {
+    let design = design_from_asc(PENTALUME_FREED);
+    let solved = design.solve().expect("every imported tier is pinned");
+    assert!(design.depths_are_all_explicit(&solved));
+    let max_move = units(0.3);
+
+    let mut skipped = design.clone();
+    let before = Design::solve_call_count();
+    let skipped_report = skipped
+        .snap_depths_to_meets(&solved, max_move)
+        .expect("the stone closes");
+    assert_eq!(
+        Design::solve_call_count(),
+        before,
+        "the snap solved nothing"
+    );
+
+    let mut full = design;
+    let before = Design::solve_call_count();
+    let full_report = full
+        .snap_depths_resolving(&solved, max_move, true)
+        .expect("the stone closes");
+    assert!(
+        Design::solve_call_count() > before,
+        "the full path solves after each move"
+    );
+
+    assert!(!skipped_report.moved.is_empty(), "the snap moves a tier");
+    assert_eq!(skipped_report, full_report);
+    assert_eq!(skipped.tiers, full.tiers);
+    let masts = |design: &Design| -> Vec<u64> {
+        design
+            .tiers
+            .iter()
+            .map(|tier| match tier.constraint {
+                MeetConstraint::ScaleReference(mast) => mast.to_bits(),
+                _ => panic!("every tier stays pinned"),
+            })
+            .collect()
+    };
+    assert_eq!(masts(&skipped), masts(&full));
+    for snap in &skipped_report.moved {
+        assert_eq!(
+            full_report
+                .moved
+                .iter()
+                .find(|other| other.tier == snap.tier)
+                .map(|other| other.new_mast.to_bits()),
+            Some(snap.new_mast.to_bits())
+        );
+    }
+}
+
+/// A design with a derived tier, or a mast list that is not the design's own, keeps the solve
+/// (the derived tier's own test is `snapping_follows_a_tier_whose_depth_is_derived`, which runs
+/// the full path and checks the derived tier follows the move).
+#[test]
+fn the_solve_is_kept_unless_every_depth_is_explicit() {
+    let mut design = design_from_asc(PENTALUME_FREED);
+    let solved = design.solve().expect("every imported tier is pinned");
+    assert!(design.depths_are_all_explicit(&solved));
+    assert!(!design.depths_are_all_explicit(&solved[..3]));
+
+    let mut stale = solved.clone();
+    stale[P2].mast *= 0.5;
+    assert!(!design.depths_are_all_explicit(&stale));
+
+    let names: Vec<String> = [G1, G2, C1]
+        .iter()
+        .map(|&tier| design.tiers[tier].name.clone())
+        .collect();
+    design.tiers[C2].constraint = MeetConstraint::MeetNamed(names);
+    let derived = design.solve().expect("the named meet solves");
+    assert!(!design.depths_are_all_explicit(&derived));
+
+    let mut negative = design_from_asc(PENTALUME_FREED);
+    negative.tiers[P2].constraint = MeetConstraint::ScaleReference(-solved[P2].mast);
+    let signed = negative.solve().expect("a negative mast solves");
+    assert!(!negative.depths_are_all_explicit(&signed));
+}
+
 /// A mast list that does not belong to the design gives no answer, and the snap moves nothing.
 #[test]
 fn a_misaligned_solve_gives_no_answer() {
-    let mut design = design_from_asc(PENTALUME);
+    let mut design = design_from_asc(PENTALUME_FREED);
     let solved = design.solve().expect("every imported tier is pinned");
     assert_eq!(design.cut_meets(&solved[..3]), None);
     assert_eq!(design.snap_depths_to_meets(&solved[..3], 1.0), None);
-    assert_eq!(design.tiers, design_from_asc(PENTALUME).tiers);
+    assert_eq!(design.tiers, design_from_asc(PENTALUME_FREED).tiers);
 }

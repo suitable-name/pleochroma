@@ -6,7 +6,7 @@
 //! `prepare` closure because its own relaunch wipes the database.
 
 use super::{
-    Piece, Scenario, existing_install,
+    Piece, Scenario, dialogs, existing_install,
     main_window::{click, select_top_tab},
 };
 use crate::support::{
@@ -14,7 +14,7 @@ use crate::support::{
     app::{pump, wait_until},
     sample_designs, seed_library,
 };
-use pleochroma_cut::{LibraryModel, MainWindow};
+use pleochroma_cut::{EditorModel, LibraryModel, MainWindow, ParametersModel, ViewportModel};
 use slint::{ComponentHandle, Model};
 use std::time::Duration;
 use uiprobe::{AccessibleRole, backend::wait_until_labeled};
@@ -148,6 +148,12 @@ pub fn pieces() -> Vec<Piece> {
             name: "library_select_shows_detail",
             seed: existing_install,
             run: library_select_shows_detail,
+        }
+        .into(),
+        Scenario {
+            name: "library_click_opens_design",
+            seed: existing_install,
+            run: library_click_opens_design,
         }
         .into(),
     ];
@@ -431,6 +437,109 @@ fn library_select_shows_detail(ctx: &mut Ctx<'_>) {
         );
     }
     ctx.check_health("second design selected");
+}
+
+/// A click on a library row opens the design for editing by itself once the selection has rested,
+/// without moving the place or the side panel's open tab. With unsaved changes in the open design
+/// the next click is held back: the row is shown view-only (`view_only_reason` 1), the editor
+/// keeps its design, and "Back to <name>" (`edit_view_entered`) hands the picture back.
+fn library_click_opens_design(ctx: &mut Ctx<'_>) {
+    const OPEN_BOUND: Duration = Duration::from_secs(30);
+    let designs = sample_designs();
+    if !ctx.relaunch_with_library(&designs) {
+        return;
+    }
+    ensure_library_open(ctx);
+    let ui = ctx.app.ui().clone_strong();
+    let viewport = ui.global::<ViewportModel>();
+    let editor = ui.global::<EditorModel>();
+    let panel = ui.global::<ParametersModel>();
+    // The Lighting tab is the one open: a click on a row keeps it.
+    panel.invoke_show_panel(2);
+    pump(200);
+    let Some((first_id, _)) = select_row(ctx.app, 0) else {
+        ctx.expect(false, "library-select", "the library list is empty");
+        return;
+    };
+    if !ctx.wait_for("the clicked design opens in the editor", OPEN_BOUND, || {
+        viewport.get_view_owner() == 1 && editor.get_tiers().row_count() > 0
+    }) {
+        return;
+    }
+    ctx.expect(
+        ui.get_active_tab() == 0 && panel.get_panel_tab() == 2,
+        "click-keeps-place-and-tab",
+        format!(
+            "a click on a row moved the place to {} or the side panel to tab {} (expected 0 and 2)",
+            ui.get_active_tab(),
+            panel.get_panel_tab()
+        ),
+    );
+    ctx.expect(
+        ui.global::<LibraryModel>().get_selected_entry_id() == first_id
+            && viewport.get_view_only_reason() == 0,
+        "click-opens-clean",
+        "the opened design is not the clicked row's, or a hold-back reason is still set",
+    );
+    ctx.check_health("library click opened the design");
+    ctx.sweep_main_at_sizes("library click opened the design");
+
+    // An unsaved change holds the next click back.
+    if !ctx.expect(
+        dialogs::nudge_first_tier(&ui),
+        "edit-design",
+        "nudging tier 0 did not change the design (setup of the scenario failed)",
+    ) {
+        return;
+    }
+    let edited = dialogs::design_signature(&ui);
+    if select_row(ctx.app, 1).is_none() {
+        ctx.expect(false, "library-select", "the library has no second row");
+        return;
+    }
+    ctx.wait_for(
+        "the second click is held back as view-only (reason 1)",
+        Duration::from_secs(10),
+        || viewport.get_view_only_reason() == 1,
+    );
+    ctx.expect(
+        dialogs::design_signature(&ui) == edited,
+        "click-keeps-unsaved-design",
+        "the editor's design changed although it had unsaved changes",
+    );
+    ctx.check_health("library click held back");
+    ctx.sweep_main_at_sizes("library click held back: view-only line");
+
+    // "Back to <name>" hands the picture back without loading anything.
+    ui.invoke_edit_view_entered();
+    let back_reached = ctx.wait_for(
+        "Back to the open design shows the editor's design again",
+        Duration::from_secs(10),
+        || viewport.get_view_owner() == 1 && viewport.get_view_only_reason() == 0,
+    );
+    if !back_reached {
+        // Names the cause of a timeout: a refresh that is still on its way (solve running), a
+        // library row that took the picture again (owner 2), or a Back that found nothing to
+        // hand back (owner 1 with the reason still set).
+        ctx.report.note(format!(
+            "library: Back did not restore the picture: view_owner {}, view_only_reason {}, \
+             selected entry {}, has_design {}, solve_running {}, deep_solve_running {}, \
+             optimize_running {}",
+            viewport.get_view_owner(),
+            viewport.get_view_only_reason(),
+            ui.global::<LibraryModel>().get_selected_entry_id(),
+            editor.get_has_design(),
+            editor.get_solve_running(),
+            editor.get_deep_solve_running(),
+            editor.get_optimize_running(),
+        ));
+    }
+    ctx.expect(
+        dialogs::design_signature(&ui) == edited,
+        "back-keeps-design",
+        "Back to the design changed the editor's design",
+    );
+    ctx.check_health("library click, back to the design");
 }
 
 /// Shuts the app down, seeds `designs`, launches again and selects the first row: the state of

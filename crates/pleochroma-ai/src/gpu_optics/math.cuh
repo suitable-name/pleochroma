@@ -1,5 +1,7 @@
 // Native CUDA mirror of pleochroma/src/optics/birefringence/{uniaxial,biaxial,helpers}.rs.
-// Explicit fmaf calls correspond to Rust mul_add. NVRTC auto contraction is disabled.
+// Explicit fmaf calls correspond to Rust mul_add; plain a*b+c corresponds to Rust a*b+c
+// (fresnel and refract follow color/metrics/ray_trace.rs, the rest the fused birefringence
+// helpers). NVRTC auto contraction is disabled.
 struct V { float x,y,z; };
 __device__ V v(float x,float y,float z){return {x,y,z};}
 __device__ V operator+(V a,V b){return v(a.x+b.x,a.y+b.y,a.z+b.z);}
@@ -18,6 +20,8 @@ __device__ V loadv(const float* a){return v(a[0],a[1],a[2]);}
 __device__ V basis(V n){V a=fabsf(n.x)>0.9f?v(0,1,0):v(1,0,0);return norm(a-n*dot(n,a));}
 __device__ V canonical(V a){float ax=fabsf(a.x),ay=fabsf(a.y),az=fabsf(a.z);float b=ax>=ay&&ax>=az?a.x:ay>=az?a.y:a.z;return b<0?-a:a;}
 // Material: kind,no,ne,na,nb,ng,c[3], optical axes[9], absorption axes[9], principal.
+// The parameter block continues after p[27] with the uniaxial entry kind p[28], the
+// extraordinary offset p[29] and the girdle half-width p[30] (read by trace.cu).
 struct Mat {
  int kind; float no,ne,na,nb,ng; V c,a,b,g,pa,pb,pc; bool principal;
 };
@@ -88,12 +92,19 @@ __device__ V weights(Mat m,V k,int mode,float index){
  V e=efield(m,k,mode);V p=v(dot(m.pa,e),dot(m.pb,e),dot(m.pc,e));return v(p.x*p.x,p.y*p.y,p.z*p.z);
 }
 __device__ float fresnel(float n1,float n2,float ci,float ct){
- float ds=fmaf(n2,ct,n1*ci),dp=fmaf(n2,ci,n1*ct);
+ // Plain products and sums, as ray_trace.rs::fresnel_transmittance.
+ float ds=n2*ct+n1*ci,dp=n2*ci+n1*ct;
  if(fabsf(ds)<1e-6f||fabsf(dp)<1e-6f)return 0;
- float rs=fmaf(n2,-ct,n1*ci)/ds,rp=fmaf(n2,-ci,n1*ct)/dp;
+ float rs=(n1*ci-n2*ct)/ds,rp=(n1*ct-n2*ci)/dp;
  return clamp(1.0f-(rs*rs+rp*rp)*0.5f,0,1);
 }
+// Snell refraction as ray_trace.rs::refract_into (plain arithmetic): isotropic and uniaxial entries.
 __device__ V refract(V incoming,V n,float ci,float index){
- float si=(1.0f/(index*index))*fmaf(ci,-ci,1.0f),ct=sqrtf(1.0f-si),eta=1.0f/index;
+ float si=(1.0f/(index*index))*(1.0f-ci*ci),ct=sqrtf(1.0f-si),eta=1.0f/index;
+ return norm(incoming*eta+n*(eta*ci-ct));
+}
+// One Snell step of BiaxialIndicatrix::resolve_entry_mode (fused, like its WGSL twin): biaxial entries.
+__device__ V refract_biaxial(V incoming,V n,float ci,float index){
+ float eta=1.0f/index,si=eta*eta*fmaf(ci,-ci,1.0f),ct=sqrtf(fmaxf(1.0f-si,0.0f));
  return norm(incoming*eta+n*fmaf(eta,ci,-ct));
 }

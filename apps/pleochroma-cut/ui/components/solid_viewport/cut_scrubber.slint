@@ -4,7 +4,7 @@ import { SolidPreviewModel } from "../../models/solid_preview.slint";
 import { GuideModel } from "../../models/guide.slint";
 import { KitGlass } from "../kit/kit.slint";
 
-// The Cut To scrubber at the bottom of the Edit viewport: how far through the cutting steps the
+// The Cut To scrubber at the bottom of the viewport: how far through the cutting steps the
 // stone is drawn, so a cutter can see the rough after every tier. Position 0 is the rough, position
 // k the stone after the first k steps, and the far right the finished design.
 //
@@ -39,7 +39,7 @@ export component CutSlider inherits KitGlass {
         return i == 0 || i == root.steps || (Math.mod(i, root.every) == 0 && root.steps - i >= root.every);
     }
 
-    Tooltip { text: @markdown("**\{SolidPreviewModel.cut_label}**. Drag to see the stone after each tier of the cutting steps, in cutting order. All the way left is the rough, all the way right is the finished design. Live Render follows this slider; exports and tilt videos always show the finished stone."); }
+    Tooltip { text: @markdown("**\{SolidPreviewModel.cut_label}**. Drag to see the stone after each tier of the cutting steps, in cutting order. All the way left is the rough, all the way right is the finished design. The picture follows this slider; exports and tilt videos always show the finished stone."); }
 
     HorizontalLayout {
         padding-left: 14px;

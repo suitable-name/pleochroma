@@ -1,15 +1,8 @@
 // Layout self-test for the zone table, a standalone test target.
-// `renderer::gpu::layout_check::run_zone_table` concatenates it with `01_zone_table.wgsl` (the
-// `GpuZone*` structs), uploads a populated `GpuZoneTable`, copies every named field (never the
-// `_pad` fields) into a second buffer, and compares the raw bytes. Same approach as
-// `layout_echo.wgsl` for `GpuGemMaterial`.
-
-struct AbsorptionBand {
-    center_nm: f32,
-    width_nm: f32,
-    peak: f32,
-    shape: u32,
-}
+// `build.rs` prepends `01_zone_table.wgsl` (the `GpuZone*` structs) and the `AbsorptionBand` of
+// `transport_physics/03`; `renderer::gpu::layout_check::run_zone_table` uploads a populated
+// `GpuZoneTable`, copies every named field (never the `_pad` fields) into a second buffer, and
+// compares the raw bytes. Same approach as `layout_echo.wgsl` for `GpuGemMaterial`.
 
 @group(0) @binding(0) var<storage, read> zone_in: GpuZoneTable;
 @group(0) @binding(1) var<storage, read_write> zone_out: GpuZoneTable;

@@ -2,21 +2,21 @@
 //! single-piece re-fit and Lock.
 
 use glam::DVec3;
-use pleochroma::optics::materials::GemMaterial;
 
 use super::{
-    AlternativeKind, LOCKED_FIRST_NOTE, ResolvedRule, StoneChoice, locked_shell,
-    plan_orientation_alternatives, refit_block_piece, rough_with_locked_pieces,
+    AlternativeKind, ResolvedRule, StoneChoice, plan_orientation_alternatives, refit_block_piece,
+    rough_with_locked_pieces,
+    tests::{HALF_PERCENT, sapphire},
 };
 use crate::{
     crystal_axis::{CrystalOrientation, OrientationRule, OrientationRuleKind, RuleStrength},
     rough_plan::{
-        Axis, CandidateDesign, CutOrder, DesignPlacement, PlacedStone, PlanProgress, RoughBase,
-        RoughBlock, RoughLayout, RoughModel,
+        Axis, CandidateDesign, CutOrder, DesignPlacement, PlacedStone, PlanProgress, PlanSettings,
+        RoughBase, RoughBlock, RoughLayout, RoughModel,
         fit::{
-            DesignHull, SingleFit, StonePose, fit_shortlisted_in_cone, fit_single_stones_ruled,
-            merge_fits, merge_fits_scored, merge_rule_passes, rescale_pose, rule_passes,
-            screen_designs_in_cone,
+            DesignHull, FitInput, SingleFit, StonePose, fit_shortlisted_in_cone,
+            fit_single_stones_ruled, merge_fits, merge_fits_scored, merge_rule_passes,
+            rescale_pose, rule_passes, screen_designs_in_cone,
         },
         piece::{ASSIGNMENTS, Norm, stone_value},
         plan::{PlanInput, PlanPath, plan},
@@ -26,11 +26,7 @@ use crate::{
     },
 };
 
-fn sapphire() -> GemMaterial {
-    GemMaterial::by_name("Sapphire").expect("sapphire is a built-in material")
-}
-
-fn rule_of(
+pub(super) fn rule_of(
     kind: OrientationRuleKind,
     tolerance_deg: f64,
     strength: RuleStrength,
@@ -71,15 +67,29 @@ fn tall_design(entry_id: i64) -> CandidateDesign {
     }
 }
 
+/// The input of a fit of `hulls` on a rough without a mesh.
+pub(super) const fn plain_input<'a>(
+    region: &'a [(DVec3, f64)],
+    coarse_region: &'a [(DVec3, f64)],
+    hulls: &'a [DesignHull],
+    settings: &'a PlanSettings,
+    keep: usize,
+) -> FitInput<'a> {
+    FitInput {
+        region,
+        coarse_region,
+        hulls,
+        settings,
+        keep,
+        mesh: None,
+    }
+}
+
 fn volume(layouts: &[RoughLayout]) -> f64 {
     layouts
         .first()
         .map_or(0.0, |layout| layout.total_volume_mm3)
 }
-
-const HALF_PERCENT: RuleStrength = RuleStrength::Preferred {
-    weight_per_deg: 0.5,
-};
 
 #[test]
 fn a_required_table_across_rule_puts_every_table_on_the_axis() {
@@ -365,24 +375,7 @@ fn the_plan_takes_the_pose_its_azimuth_rule_credited() {
     }
 }
 
-fn box_hull(entry_id: i64, width: f64, height: f64, length: f64) -> DesignHull {
-    let mut vertices = Vec::new();
-    for x in [-0.5, 0.5] {
-        for y in [-0.5, 0.5] {
-            for z in [-0.5, 0.5] {
-                vertices.push([x * width, y * height, z * length]);
-            }
-        }
-    }
-    DesignHull {
-        entry_id,
-        vertices,
-        volume: width * height * length,
-        width,
-    }
-}
-
-fn block_model(x: f64, y: f64, z: f64) -> RoughModel {
+pub(super) fn block_model(x: f64, y: f64, z: f64) -> RoughModel {
     RoughModel::new(
         RoughBase::Block {
             x_mm: x,
@@ -407,17 +400,8 @@ fn the_exact_fit_stays_in_the_cone_of_a_required_rule() {
         up,
     );
     let hulls = [box_hull(1, 1.0, 1.0, 3.0)];
-    let fits = fit_single_stones_ruled(
-        &region,
-        &coarse,
-        &hulls,
-        &settings,
-        3,
-        None,
-        Some(&rule),
-        &mut |_| true,
-    )
-    .expect("not cancelled");
+    let input = plain_input(&region, &coarse, &hulls, &settings, 3);
+    let fits = fit_single_stones_ruled(&input, Some(&rule), &mut |_| true).expect("not cancelled");
     assert_ne!(fits, [] as [crate::rough_plan::fit::SingleFit; 0]);
     for fit in &fits {
         let normal = DVec3::from_array(fit.pose.axes[1]);
@@ -445,23 +429,47 @@ fn a_tight_required_cone_still_finds_its_fit_off_the_grid() {
         slanted,
     );
     let hulls = [box_hull(1, 1.0, 1.0, 3.0), box_hull(2, 2.0, 1.0, 2.0)];
-    let fits = fit_single_stones_ruled(
-        &region,
-        &coarse,
-        &hulls,
-        &settings,
-        3,
-        None,
-        Some(&rule),
-        &mut |_| true,
-    )
-    .expect("not cancelled");
+    let input = plain_input(&region, &coarse, &hulls, &settings, 3);
+    let fits = fit_single_stones_ruled(&input, Some(&rule), &mut |_| true).expect("not cancelled");
     assert_eq!(fits.len(), hulls.len(), "every design fits inside the cone");
     for fit in &fits {
         let deviation = rule
             .deviation_for_axes(&fit.pose.axes)
             .expect("a proper pose");
         assert!(deviation <= 2.0 + 1e-6, "{deviation} degrees off the axis");
+        assert!(fit.volume_mm3 > 0.0);
+    }
+}
+
+#[test]
+fn a_required_azimuth_rule_fits_inside_its_cone() {
+    // An azimuth target leaves too few directions of the coarse grids in a 5 degree cone, so the
+    // tables are topped up with the rule's own table normals at the azimuth top-up's spin count.
+    let model = block_model(12.0, 12.0, 12.0);
+    let region = model.usable_halfspaces(0.0).expect("region");
+    let coarse = model.coarse_usable_halfspaces(0.0).expect("coarse region");
+    let settings = settings_with(1, 0.0, 0.0, 0.5);
+    let slanted = CrystalOrientation::from_angles(37.0, 123.0, None);
+    let rule = rule_of(
+        OrientationRuleKind::CustomAngle {
+            tilt_deg: 45.0,
+            azimuth_deg: Some(30.0),
+        },
+        5.0,
+        RuleStrength::Required,
+        slanted,
+    );
+    assert!(rule.needs_azimuth());
+    let hulls = [box_hull(1, 1.0, 1.0, 3.0), box_hull(2, 2.0, 1.0, 2.0)];
+    let input = plain_input(&region, &coarse, &hulls, &settings, 3);
+    let fits = fit_single_stones_ruled(&input, Some(&rule), &mut |_| true).expect("not cancelled");
+    assert_eq!(fits.len(), hulls.len(), "every design fits inside the cone");
+    for fit in &fits {
+        assert!(
+            rule.factor_for_exact_axes(&fit.pose.axes) > 0.0,
+            "a pose the rule does not allow: {:?}",
+            fit.pose.axes
+        );
         assert!(fit.volume_mm3 > 0.0);
     }
 }
@@ -532,7 +540,7 @@ fn rescaling_with_a_locked_piece_keeps_the_stone_out_of_its_shell() {
     // A 2 mm piece locked in the corner at the origin: the rough with the piece left out is a mesh
     // rough, and the largest cube that avoids the piece is 4 mm.
     let locked_stone = stone_at_origin(2.0);
-    let locked = rough_with_locked_pieces(&model, &[locked_stone]).expect("the piece locks");
+    let locked = rough_with_locked_pieces(&model, &[locked_stone], &[]).expect("the piece locks");
     let ctx = crate::rough_plan::shaped::ShapedCtx::new(&locked.model, &settings).expect("a mesh");
     let kept = rescale_pose(&ctx.usable, &hull, identity, &settings, ctx.fit_mesh())
         .expect("a smaller stone still fits");
@@ -580,17 +588,9 @@ fn a_rules_passes_are_its_cone_and_for_a_preferred_rule_also_the_open_fit() {
     let settings = settings_with(1, 0.0, 0.0, 0.5);
     let hulls = [box_hull(1, 1.0, 1.0, 3.0), box_hull(2, 2.0, 1.0, 2.0)];
     for rule in [&required, &preferred] {
-        let expected = fit_single_stones_ruled(
-            &region,
-            &coarse,
-            &hulls,
-            &settings,
-            3,
-            None,
-            Some(rule),
-            &mut |_| true,
-        )
-        .expect("not cancelled");
+        let input = plain_input(&region, &coarse, &hulls, &settings, 3);
+        let expected =
+            fit_single_stones_ruled(&input, Some(rule), &mut |_| true).expect("not cancelled");
         let mut passes = Vec::new();
         for cone in rule_passes(Some(rule)) {
             let scores =
@@ -613,7 +613,7 @@ fn a_rules_passes_are_its_cone_and_for_a_preferred_rule_also_the_open_fit() {
 }
 
 /// A stone with a sawn piece of `size` mm at the origin of the rough, as the planner places one.
-fn stone_at_origin(size: f64) -> PlacedStone {
+pub(super) fn stone_at_origin(size: f64) -> PlacedStone {
     PlacedStone {
         entry_id: 1,
         piece_origin_mm: [0.0; 3],
@@ -636,9 +636,8 @@ fn re_fitting_a_block_piece_keeps_the_piece_and_honours_the_assignment() {
     let stone = stone_at_origin(3.0);
     let design = tall_design(1);
     for orient in [2, 3] {
-        let Some(refit) = refit_block_piece(&stone, &design, Some(orient), &settings) else {
-            continue;
-        };
+        let refit = refit_block_piece(&stone, &design, Some(orient), &settings)
+            .expect("the design fits the piece in every assignment");
         assert_eq!(refit.piece_origin_mm, stone.piece_origin_mm);
         assert_eq!(refit.piece_size_mm, stone.piece_size_mm);
         assert_eq!(refit.table_axis, Axis::from_index(ASSIGNMENTS[orient][2]));
@@ -679,19 +678,19 @@ fn re_fitting_under_an_azimuth_rule_takes_the_suggested_pose() {
         .expect("a proper pose");
     assert!(deviation < 1e-6, "turned to the target, got {deviation}");
 
-    if let Some(own) = refit_block_piece(&stone, &design, Some(2), &settings) {
-        let deviation = rule
-            .deviation_for_axes(&own.pose.axes)
-            .expect("a proper pose");
-        assert!(
-            (deviation - 60.0).abs() < 1e-6,
-            "an explicit assignment keeps the planner's pose, got {deviation}"
-        );
-    }
+    let own = refit_block_piece(&stone, &design, Some(2), &settings)
+        .expect("an explicit assignment ignores the rule");
+    let deviation = rule
+        .deviation_for_axes(&own.pose.axes)
+        .expect("a proper pose");
+    assert!(
+        (deviation - 60.0).abs() < 1e-6,
+        "an explicit assignment keeps the planner's pose, got {deviation}"
+    );
 }
 
 /// Whether the finished stones' bounding boxes are apart along some axis (up to `slack` mm).
-fn apart(a: &PlacedStone, b: &PlacedStone, slack: f64) -> bool {
+pub(super) fn apart(a: &PlacedStone, b: &PlacedStone, slack: f64) -> bool {
     let span = |stone: &PlacedStone, axis: usize| {
         let half = stone.stone_size_mm[axis] * 0.5;
         (
@@ -705,43 +704,72 @@ fn apart(a: &PlacedStone, b: &PlacedStone, slack: f64) -> bool {
     })
 }
 
+use super::refit_shaped_piece;
+use crate::rough_plan::{shape::mesh_fixture::box_hull, shaped::ShapedCtx};
+
 #[test]
-fn locking_a_stone_on_a_block_replans_on_the_shaped_path_and_keeps_its_piece_out() {
-    let settings = settings_with(1, 0.0, 0.0, 1.0);
-    let model = block_model(6.0, 6.0, 6.0);
-    let locked_stone = stone_at_origin(2.0);
-
-    let locked = rough_with_locked_pieces(&model, &[locked_stone]).expect("the piece locks");
-    assert!(
-        locked.offset_mm.iter().all(|v| v.abs() < 1e-9),
-        "{:?}",
-        locked.offset_mm
-    );
-    assert!(matches!(locked.model.base, RoughBase::Hull { .. }));
-    let designs = [box_design(1)];
-    let input = PlanInput {
-        model: &locked.model,
-        settings: &settings,
-        designs: &designs,
-        hulls: &[],
+fn a_preferred_rule_ranks_the_designs_before_it_cuts_to_the_number_kept() {
+    let model = block_model(12.0, 12.0, 12.0);
+    let region = model.usable_halfspaces(0.0).expect("region");
+    let coarse = model.coarse_usable_halfspaces(0.0).expect("coarse region");
+    let settings = settings_with(1, 0.0, 0.0, 0.5);
+    let slanted = CrystalOrientation::from_angles(30.0, 40.0, None);
+    let rule = rule_of(OrientationRuleKind::TableAcross, 5.0, HALF_PERCENT, slanted);
+    let hulls = [
+        box_hull(1, 1.0, 1.0, 3.0),
+        box_hull(2, 2.0, 1.0, 2.0),
+        box_hull(3, 1.0, 2.0, 1.0),
+        box_hull(4, 1.5, 1.5, 1.5),
+    ];
+    let fit = |keep: usize| {
+        let input = plain_input(&region, &coarse, &hulls, &settings, keep);
+        fit_single_stones_ruled(&input, Some(&rule), &mut |_| true).expect("not cancelled")
     };
-    assert_eq!(input.path(), PlanPath::Shaped);
-    let replanned = plan(&input, &mut |_| true).expect("not cancelled");
-    assert_ne!(replanned, [] as [crate::rough_plan::types::RoughLayout; 0]);
-    for stone in &replanned[0].stones {
-        assert!(
-            apart(stone, &locked_stone, 1e-3),
-            "{stone:?} meets {locked_stone:?}"
-        );
+    let all = fit(hulls.len());
+    assert_eq!(all.len(), hulls.len());
+    for keep in 1..hulls.len() {
+        assert_eq!(fit(keep), all[..keep].to_vec(), "keep {keep}");
     }
-    assert!(LOCKED_FIRST_NOTE.contains("cut first"));
+}
 
-    // The shell is the piece: a box (eight corners) of the piece's size, less the inset.
-    let halfspaces = model.halfspaces().expect("halfspaces");
-    let shell = locked_shell(&locked_stone, &halfspaces, [0.0; 3]).expect("a solid");
-    assert_eq!(shell.vertices().len(), 8);
-
-    // Nothing locked: the model is returned as it is.
-    let unchanged = rough_with_locked_pieces(&model, &[]).expect("nothing to lock");
-    assert_eq!(unchanged.model, model);
+#[test]
+fn re_fitting_a_shaped_piece_takes_the_largest_value_not_the_largest_volume() {
+    let settings = settings_with(1, 0.0, 0.0, 0.5);
+    let model = block_model(6.0, 6.0, 6.0);
+    let ctx = ShapedCtx::new(&model, &settings).expect("a shaped rough");
+    // The axis is the rough's y. A tall design is worth most with its table on y (factor 1);
+    // with the table across x it is worth 0.625 of its volume (90 degrees off, 15 allowed).
+    let up = CrystalOrientation::from_angles(0.0, 0.0, None);
+    let rule = rule_of(OrientationRuleKind::TableAcross, 15.0, HALF_PERCENT, up);
+    let design = CandidateDesign {
+        orientation: Some(rule),
+        ..tall_design(1)
+    };
+    let stone = PlacedStone {
+        piece_origin_mm: [0.0; 3],
+        piece_size_mm: [5.5, 5.0, 3.0],
+        ..stone_at_origin(2.0)
+    };
+    let factors = Norm::of(&design).factors;
+    // The best assignment by value, the first of equals, among those the rule allows.
+    let mut best: Option<(f64, f64)> = None;
+    for (orient, factor) in factors.iter().enumerate() {
+        if *factor <= 0.0 {
+            continue;
+        }
+        if let Some(placed) = refit_shaped_piece(&ctx, &settings, &design, &stone, Some(orient)) {
+            let value = placed.volume_mm3 * factor;
+            if best.is_none_or(|(held, _)| value > held) {
+                best = Some((value, placed.volume_mm3));
+            }
+        }
+    }
+    let (_, volume) = best.expect("some assignment fits the piece");
+    let automatic = refit_shaped_piece(&ctx, &settings, &design, &stone, None)
+        .expect("the automatic choice fits too");
+    assert!(
+        (automatic.volume_mm3 - volume).abs() < 1e-9,
+        "{} vs {volume}",
+        automatic.volume_mm3
+    );
 }

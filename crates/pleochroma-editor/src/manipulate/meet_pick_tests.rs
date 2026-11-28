@@ -192,7 +192,7 @@ fn a_facet_just_outside_the_visibility_radius_does_not_count() {
         tier_of,
         None,
     );
-    assert!(rings.is_empty());
+    assert_eq!(rings, [] as [PickRing; 0]);
 }
 
 #[test]
@@ -208,7 +208,7 @@ fn a_corner_that_is_not_a_corner_of_the_shown_mesh_is_dropped() {
         tier_of,
         None,
     );
-    assert!(rings.is_empty());
+    assert_eq!(rings, [] as [PickRing; 0]);
 }
 
 #[test]
@@ -223,7 +223,7 @@ fn a_corner_behind_the_camera_is_dropped() {
         tier_of,
         None,
     );
-    assert!(rings.is_empty());
+    assert_eq!(rings, [] as [PickRing; 0]);
 }
 
 #[test]

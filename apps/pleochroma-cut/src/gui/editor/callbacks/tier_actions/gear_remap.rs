@@ -64,6 +64,26 @@ pub(in crate::gui::editor) fn setup_gear_apply_callback(
                 return;
             }
             let rounding = RemapRounding::Nearest;
+            // A gear the edit refuses (above the file format's limit, say) is refused here with
+            // the edit's own message, before a preview is built for a change that cannot apply.
+            if let Some(message) = super::materials_symmetry::edit_refusal(
+                &st.design,
+                Edit::Batch(vec![
+                    Edit::RemapIndices {
+                        from_gear,
+                        to_gear,
+                        rounding,
+                    },
+                    Edit::SetSchedule {
+                        gear_teeth: to_gear,
+                        symmetry_order: st.design.meta.symmetry_order,
+                        mirror: st.design.meta.mirror,
+                    },
+                ]),
+            ) {
+                show_toast(&ui, &message, "error");
+                return;
+            }
             let rows: Vec<GearRemapRow> =
                 gear_remap_preview(&st.design, from_gear, to_gear, rounding);
             st.pending_gear_remap = Some(PendingGearRemap {

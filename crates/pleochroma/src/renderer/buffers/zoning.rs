@@ -48,7 +48,7 @@ use core::mem::offset_of;
 use super::material::{GpuAbsorptionBand, MAX_ABSORPTION_BANDS, empty_bands, encode_bands};
 use crate::optics::{
     absorption::AbsorptionTensor,
-    materials::GemMaterial,
+    materials::{AbsorptionUnit, GemMaterial},
     zoning::{MAX_ZONES, SOFT_SUBDIV, ZoneKernelF32, ZoneShape, ZonedAbsorption},
 };
 
@@ -306,11 +306,32 @@ impl GpuZoneTable {
 /// [`gpu_material_decline`], which `GemMaterial::gpu_supported` consults.
 #[must_use]
 pub fn gpu_zoning_decline(material: &GemMaterial) -> Option<GpuZoneDecline> {
-    let zoning = material.zoning.as_ref()?;
-    if material.scattering_sigma_s > 0.0 && material.oriented_inclusions().is_none() {
-        return Some(GpuZoneDecline::Scattering);
+    zone_upload(material).err()
+}
+
+/// The one decision behind the zone upload: the absorption tensor and zone table `material` is
+/// uploaded with, or why its zones cannot be rendered on the GPU.
+///
+/// A material without zones uploads its own tensor and an all-zero table. A zoned material
+/// uploads the zoning's BASE tensor and the encoded table, unless a scattering host without
+/// oriented inclusions (a haze that is NaN counts as one) or the encoder declines it.
+/// [`gpu_zoning_decline`] is the `Err` of this function and [`material_parts`] its `Ok` or the
+/// unzoned fallback, so the two cannot disagree.
+pub(super) fn zone_upload(
+    material: &GemMaterial,
+) -> Result<(&AbsorptionTensor, GpuZoneTable), GpuZoneDecline> {
+    let Some(zoning) = material.zoning.as_ref() else {
+        return Ok((&material.absorption, GpuZoneTable::zeroed()));
+    };
+    // The CPU tracer builds no zone cache for a material that is not per-millimetre (the zones
+    // are in millimetres), so it traces it unzoned; the upload does the same.
+    if material.absorption_unit != AbsorptionUnit::PerMm {
+        return Ok((&material.absorption, GpuZoneTable::zeroed()));
     }
-    GpuZoneTable::encode(zoning).err()
+    if !(material.scattering_sigma_s <= 0.0 || material.oriented_inclusions().is_some()) {
+        return Err(GpuZoneDecline::Scattering);
+    }
+    GpuZoneTable::encode(zoning).map(|table| (&zoning.base.tensor, table))
 }
 
 /// Why `material` cannot be rendered on the GPU, or `None` when it can.
@@ -331,16 +352,7 @@ pub fn gpu_material_decline(material: &GemMaterial) -> Option<GpuZoneDecline> {
 /// zone's, whatever `GemMaterial::absorption` holds) and the encoded table; otherwise the
 /// material's own tensor and an all-zero table (`zone_count == 0`, i.e. unzoned).
 pub(super) fn material_parts(material: &GemMaterial) -> (&AbsorptionTensor, GpuZoneTable) {
-    material
-        .zoning
-        .as_ref()
-        .filter(|_| material.scattering_sigma_s <= 0.0 || material.oriented_inclusions().is_some())
-        .and_then(|zoning| {
-            GpuZoneTable::encode(zoning)
-                .ok()
-                .map(|table| (&zoning.base.tensor, table))
-        })
-        .unwrap_or_else(|| (&material.absorption, GpuZoneTable::zeroed()))
+    zone_upload(material).unwrap_or_else(|_| (&material.absorption, GpuZoneTable::zeroed()))
 }
 
 #[cfg(test)]
@@ -453,6 +465,18 @@ mod tests {
     }
 
     #[test]
+    fn a_zoned_material_that_is_not_per_millimetre_uploads_unzoned() {
+        let mut material =
+            GemMaterial::diamond().with_zoning(zoning_with(vec![half_space(DVec3::X, 0.0, 0.4)]));
+        material.absorption_unit = AbsorptionUnit::ModelUnit;
+        material.absorption = tensor(9.0);
+        let (absorption, table) = material_parts(&material);
+        assert_eq!(absorption, &tensor(9.0));
+        assert_eq!(table.header.zone_count, 0);
+        assert_eq!(gpu_zoning_decline(&material), None);
+    }
+
+    #[test]
     fn a_mesh_shell_scattering_or_too_many_bands_decline() {
         let mesh = Zone {
             shape: ZoneShape::MeshShell {
@@ -479,6 +503,16 @@ mod tests {
             gpu_zoning_decline(&scattering),
             Some(GpuZoneDecline::Scattering)
         );
+
+        // A haze that is NaN is declined, and uploads unzoned like any other declined material.
+        let mut nan_haze =
+            GemMaterial::diamond().with_zoning(zoning_with(vec![half_space(DVec3::X, 0.0, 0.4)]));
+        nan_haze.scattering_sigma_s = f32::NAN;
+        assert_eq!(
+            gpu_zoning_decline(&nan_haze),
+            Some(GpuZoneDecline::Scattering)
+        );
+        assert_eq!(material_parts(&nan_haze).1.header.zone_count, 0);
 
         let many = AbsorptionTensor::isotropic(
             (0..=MAX_ABSORPTION_BANDS)

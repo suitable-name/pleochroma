@@ -12,7 +12,9 @@ use super::{
 };
 use crate::optics::{
     absorption::AbsorptionBand,
-    birefringence::{BirefringenceParams, assigned_mode_alpha, assigned_mode_e_field_uniaxial},
+    birefringence::{
+        AbsorptionTensor3, BirefringenceParams, assigned_mode_alpha, assigned_mode_e_field_uniaxial,
+    },
     polarization::{MuellerMatrix, StokesVector},
     tables::beer_lambert_factors,
 };
@@ -31,6 +33,49 @@ use crate::optics::{
 #[must_use]
 pub fn spectral_absorption(bands: &[AbsorptionBand], lambda_nm: f32) -> f32 {
     bands.iter().map(|band| band.evaluate(lambda_nm)).sum()
+}
+
+/// Exponent below which a band's contribution is dropped (less than 4e-31 of its peak).
+///
+/// `exp_f32x8` clamps its argument near -87.3, where the result, and the result times a peak, is
+/// a denormal number: slow to compute with and of no weight. The bound sits well above that, so
+/// a kept contribution of any peak above 3e-8 is an ordinary number.
+const FAR_BAND_EXPONENT: f32 = -70.0;
+
+/// The eight values of [`spectral_absorption`] at `lambdas`, up to the few ULP of
+/// [`crate::simd::exp_f32x8`], bands added in the same order.
+///
+/// Each band takes one vector exponential over its eight exponents instead of eight scalar
+/// ones. An empty band slice gives eight zeros without an exponential. A band's contribution
+/// below `exp(-70)` of its peak (under 4e-31 of the peak) is dropped, so a band far from every
+/// wavelength costs no exponential and none adds a denormal number.
+#[must_use]
+pub fn spectral_absorption_x8(
+    bands: &[AbsorptionBand],
+    lambdas: &[f32; NUM_CHANNELS],
+) -> [f32; NUM_CHANNELS] {
+    let mut sum = [0.0f32; NUM_CHANNELS];
+    for band in bands {
+        let exponents: [f32; NUM_CHANNELS] = std::array::from_fn(|k| band.exponent(lambdas[k]));
+        if exponents.iter().all(|&x| x < FAR_BAND_EXPONENT) {
+            continue;
+        }
+        // A far channel gets the argument 0 and its result is not used: neither the exponential
+        // nor the product below ever sees a number near the denormal range.
+        let near: [f32; NUM_CHANNELS] =
+            exponents.map(|x| if x < FAR_BAND_EXPONENT { 0.0 } else { x });
+        let e = crate::simd::exp_f32x8(near);
+        for ((s, e_k), exponent) in sum.iter_mut().zip(e).zip(exponents) {
+            let weight = if exponent < FAR_BAND_EXPONENT {
+                0.0
+            } else {
+                e_k
+            };
+            let contribution = band.peak * weight;
+            *s += contribution;
+        }
+    }
+    sum
 }
 
 /// The signed azimuth that rotates the Stokes reference frame from `prev_normal` to
@@ -96,11 +141,19 @@ pub(super) fn apply_absorption(
     path_len: f32,
     stokes: &mut [StokesVector; NUM_CHANNELS],
 ) {
-    let alphas = channel_absorption_alphas_assigned(ctx, cache, k_hat, is_extraordinary);
     // Model units -> absorption-length units. See `GemMaterial::absorption_path_scale`'s
     // doc comment. `absorption_path_scale == 1.0` (every built-in) makes this multiply
     // an exact IEEE 754 no-op.
     let scaled_path_len = path_len * ctx.material.absorption_path_scale;
+    // A colorless stone has zero alphas, so every argument is `+-0.0` and `exp_lane(+-0.0)` is
+    // exactly `1.0` (its polynomial term is `+-0.0`, `n` is 0 and `2^0` is 1), and scaling a Stokes
+    // vector by `1.0` changes no bit. Skipped only where the exponential is that polynomial (no
+    // optics tables) and the argument is finite: a non-finite scale would turn `0 * inf` into a NaN
+    // argument, which the exponential clamps to its high end.
+    if cache.colorless && cache.tables.is_none() && scaled_path_len.is_finite() {
+        return;
+    }
+    let alphas = channel_absorption_alphas_assigned(ctx, cache, k_hat, is_extraordinary);
     // Vectorized Beer-Lambert: `exp_f32x8` is a few-ULP polynomial exponential, not
     // bit-identical to `f32::exp` (see the `src/simd/` docs). With the optics tables off
     // (`cache.tables == None`) `beer_lambert_factors` is exactly that call.
@@ -150,6 +203,8 @@ pub(crate) fn apply_segment_absorption(
 
 /// Per-channel absorption coefficient `alpha` of the ASSIGNED eigenmode.
 ///
+/// A colorless stone (`cache.colorless`) returns zeros without solving an eigen direction.
+///
 /// Evaluated once per bounce and shared by [`apply_absorption`] and
 /// [`super::scattering::maybe_scatter_or_extinguish`], which needs the same `sigma_a` to form
 /// `sigma_t = sigma_a + sigma_s`.
@@ -178,52 +233,85 @@ pub(crate) fn channel_absorption_alphas_assigned(
     k_hat: Vec3,
     is_extraordinary: bool,
 ) -> [f32; NUM_CHANNELS] {
-    let c_axis = ctx.c_axis;
     let mut alphas = [0.0f32; NUM_CHANNELS];
 
-    if !ctx.is_anisotropic {
-        let (eigen_a, eigen_b) = cache.hero_indicatrix.map_or_else(
-            || {
-                (
-                    BirefringenceParams::ordinary_eigen_polarization(k_hat, c_axis),
-                    BirefringenceParams::extraordinary_eigen_polarization(k_hat, c_axis),
-                )
-            },
-            |ind| ind.eigen_polarizations(k_hat),
-        );
-        for (k, alpha_slot) in alphas.iter_mut().enumerate() {
-            *alpha_slot = f32::midpoint(
-                cache.tensor_ch[k].quadratic_form(eigen_a),
-                cache.tensor_ch[k].quadratic_form(eigen_b),
-            );
-        }
+    // A colorless stone has a zero tensor in every channel: each quadratic form is zero
+    // whatever the direction, so no eigen direction is needed.
+    if cache.colorless {
         return alphas;
     }
 
-    // Bit-identical to a fresh `material.biaxial_indicatrix(ctx.lambdas[ctx.hero_idx])`
-    // call -- see `RayWavelengthCache::hero_indicatrix`'s doc comment.
-    let e_mode_hat = cache.hero_indicatrix.map_or_else(
-        || {
-            let ordinary_hero = cache.n_o_ch[ctx.hero_idx];
-            let extraordinary_hero = ctx
-                .material
-                .extraordinary_index_at(ctx.lambdas[ctx.hero_idx], ordinary_hero);
-            assigned_mode_e_field_uniaxial(
-                k_hat,
-                c_axis,
-                is_extraordinary,
-                ordinary_hero,
-                extraordinary_hero,
-            )
-        },
-        |ind| ind.assigned_mode_e_field(k_hat, is_extraordinary),
-    );
-    for (k, alpha_slot) in alphas.iter_mut().enumerate() {
+    let axes = AbsorptionAxes::of(ctx, cache, k_hat, is_extraordinary);
+    for (alpha_slot, tensor) in alphas.iter_mut().zip(&cache.tensor_ch) {
         // Against the cached tensor rather than rebuilding a fresh `AbsorptionTensor3`
         // every bounce -- see `RayWavelengthCache::tensor_ch`'s doc comment.
-        *alpha_slot = assigned_mode_alpha(&cache.tensor_ch[k], e_mode_hat);
+        *alpha_slot = axes.alpha(tensor);
     }
     alphas
+}
+
+/// The direction or directions a bounce reads an absorption tensor along, shared by the material's
+/// own tensors ([`channel_absorption_alphas_assigned`]) and every zone's ([`super::zoned`]).
+pub(crate) enum AbsorptionAxes {
+    /// An isotropic-by-symmetry material: both eigen directions, whose quadratic forms are
+    /// averaged.
+    Unpolarized(Vec3, Vec3),
+    /// An anisotropic material: the assigned eigenmode's E-field direction.
+    Assigned(Vec3),
+}
+
+impl AbsorptionAxes {
+    /// The axes at wave normal `k_hat` for the eigenmode `is_extraordinary` names (ignored for a
+    /// material that is isotropic by symmetry).
+    #[must_use]
+    pub(crate) fn of(
+        ctx: &RayMaterialContext,
+        cache: &RayWavelengthCache,
+        k_hat: Vec3,
+        is_extraordinary: bool,
+    ) -> Self {
+        let c_axis = ctx.c_axis;
+        if !ctx.is_anisotropic {
+            let (eigen_a, eigen_b) = cache.hero_indicatrix.map_or_else(
+                || {
+                    (
+                        BirefringenceParams::ordinary_eigen_polarization(k_hat, c_axis),
+                        BirefringenceParams::extraordinary_eigen_polarization(k_hat, c_axis),
+                    )
+                },
+                |ind| ind.eigen_polarizations(k_hat),
+            );
+            return Self::Unpolarized(eigen_a, eigen_b);
+        }
+        // Bit-identical to a fresh `material.biaxial_indicatrix(ctx.lambdas[ctx.hero_idx])`
+        // call -- see `RayWavelengthCache::hero_indicatrix`'s doc comment.
+        Self::Assigned(cache.hero_indicatrix.map_or_else(
+            || {
+                let ordinary_hero = cache.n_o_ch[ctx.hero_idx];
+                let extraordinary_hero = cache.n_e_ch[ctx.hero_idx];
+                assigned_mode_e_field_uniaxial(
+                    k_hat,
+                    c_axis,
+                    is_extraordinary,
+                    ordinary_hero,
+                    extraordinary_hero,
+                )
+            },
+            |ind| ind.mode_state_memo(k_hat, is_extraordinary).e_hat,
+        ))
+    }
+
+    /// `tensor`'s absorption coefficient along these axes.
+    #[must_use]
+    pub(crate) fn alpha(&self, tensor: &AbsorptionTensor3) -> f32 {
+        match *self {
+            Self::Unpolarized(eigen_a, eigen_b) => f32::midpoint(
+                tensor.quadratic_form(eigen_a),
+                tensor.quadratic_form(eigen_b),
+            ),
+            Self::Assigned(e_mode_hat) => assigned_mode_alpha(tensor, e_mode_hat),
+        }
+    }
 }
 
 /// Test-only reference: the per-channel alpha as a degree-of-polarization blend between the
@@ -349,6 +437,107 @@ mod absorption_path_scale_tests {
                  scale=2.0/thickness=d (got {a:?} vs {b:?})"
             );
         }
+    }
+}
+
+/// The colorless shortcut of [`channel_absorption_alphas_assigned`] against the eigen-direction
+/// evaluation it replaces.
+#[cfg(test)]
+mod colorless_shortcut_tests {
+    use super::*;
+    use crate::optics::{
+        materials::GemMaterial, raytracer::refraction::build_ray_wavelength_cache,
+    };
+
+    /// A colorless stone is flagged, its alphas are exactly the zeros the eigen-direction path
+    /// computes, and a stone with absorption bands is not flagged.
+    #[test]
+    fn colorless_stone_skips_the_eigen_directions_with_the_same_zero_alphas() {
+        let lambdas: [f32; NUM_CHANNELS] = [420.0, 460.0, 500.0, 540.0, 580.0, 620.0, 660.0, 700.0];
+        let k_hat = Vec3::new(0.3, -0.9, 0.2).normalize();
+        let clear = GemMaterial::new_custom("clear probe", 1.62, 0.01, 0.0, [0.0, 0.0, 0.0]);
+        let ctx = RayMaterialContext {
+            material: &clear,
+            lambdas,
+            hero_idx: 0,
+            c_axis: Vec3::Y,
+            is_anisotropic: false,
+            enable_internal_mode_coupling: true,
+        };
+        let cache = build_ray_wavelength_cache(&ctx);
+        assert!(cache.colorless, "an all-zero absorption has a zero tensor");
+        let alphas = channel_absorption_alphas_assigned(&ctx, &cache, k_hat, false);
+        let eigen_a = BirefringenceParams::ordinary_eigen_polarization(k_hat, ctx.c_axis);
+        let eigen_b = BirefringenceParams::extraordinary_eigen_polarization(k_hat, ctx.c_axis);
+        for (k, alpha) in alphas.iter().enumerate() {
+            let reference = f32::midpoint(
+                cache.tensor_ch[k].quadratic_form(eigen_a),
+                cache.tensor_ch[k].quadratic_form(eigen_b),
+            );
+            assert_eq!(*alpha, reference, "channel {k}");
+            assert_eq!(*alpha, 0.0, "channel {k}");
+        }
+
+        let tinted = GemMaterial::new_custom("tinted probe", 1.62, 0.01, 0.0, [0.3, 0.6, 0.9]);
+        let tinted_ctx = RayMaterialContext {
+            material: &tinted,
+            lambdas,
+            hero_idx: 0,
+            c_axis: Vec3::Y,
+            is_anisotropic: false,
+            enable_internal_mode_coupling: true,
+        };
+        assert!(!build_ray_wavelength_cache(&tinted_ctx).colorless);
+    }
+
+    /// A colorless stone leaves a Stokes vector bit for bit as it was, which is what the
+    /// exponential of its `+-0.0` arguments gives (exactly `1.0`); a tinted stone dims it.
+    #[test]
+    fn colorless_stone_leaves_the_stokes_vectors_bit_identical() {
+        let lambdas: [f32; NUM_CHANNELS] = [420.0, 460.0, 500.0, 540.0, 580.0, 620.0, 660.0, 700.0];
+        let k_hat = Vec3::new(0.3, -0.9, 0.2).normalize();
+        let stokes_in = [StokesVector::new(0.7, 0.2, -0.1, 0.05); NUM_CHANNELS];
+
+        let clear = GemMaterial::new_custom("clear probe", 1.62, 0.01, 0.0, [0.0, 0.0, 0.0]);
+        let clear_ctx = RayMaterialContext {
+            material: &clear,
+            lambdas,
+            hero_idx: 0,
+            c_axis: Vec3::Y,
+            is_anisotropic: false,
+            enable_internal_mode_coupling: true,
+        };
+        let clear_cache = build_ray_wavelength_cache(&clear_ctx);
+        let mut clear_out = stokes_in;
+        apply_absorption(&clear_ctx, &clear_cache, k_hat, false, 1.3, &mut clear_out);
+        for (k, (out, original)) in clear_out.iter().zip(&stokes_in).enumerate() {
+            let bits = |s: &StokesVector| [s.i, s.q, s.u, s.v].map(f32::to_bits);
+            assert_eq!(bits(out), bits(original), "channel {k}");
+        }
+
+        let tinted = GemMaterial::new_custom("tinted probe", 1.62, 0.01, 0.0, [0.3, 0.6, 0.9]);
+        let tinted_ctx = RayMaterialContext {
+            material: &tinted,
+            lambdas,
+            hero_idx: 0,
+            c_axis: Vec3::Y,
+            is_anisotropic: false,
+            enable_internal_mode_coupling: true,
+        };
+        let tinted_cache = build_ray_wavelength_cache(&tinted_ctx);
+        let mut tinted_out = stokes_in;
+        apply_absorption(
+            &tinted_ctx,
+            &tinted_cache,
+            k_hat,
+            false,
+            1.3,
+            &mut tinted_out,
+        );
+        assert!(
+            tinted_out.iter().any(|s| s.i < 0.7),
+            "a stone with absorption bands must dim at least one channel"
+        );
     }
 }
 
@@ -501,12 +690,121 @@ mod assigned_mode_alpha_tests {
             old_high[0]
         );
 
-        // The assigned-mode driver takes no Stokes parameter, so there is nothing to vary.
-        let new_alphas = channel_absorption_alphas_assigned(&ctx, &cache, k_hat, true);
+        // The assigned-mode driver takes no Stokes parameter, so there is nothing to vary. Its
+        // alpha is the quadratic form `alpha_o (1 - (e . c)^2) + alpha_e (e . c)^2` of a unit
+        // E-field direction `e`, so it lies between the two principal coefficients. The
+        // extraordinary mode's E-field lies in the `(k, c)` plane, close to the
+        // projection of `c` perpendicular to `k` (`(e . c)^2` is about 0.84 here, the walk-off of
+        // Tourmaline being a degree or so), so its alpha is nearer `alpha_e` than `alpha_o`.
+        let alpha_o = spectral_absorption(&tourmaline.absorption.o_ray, LAMBDA_NM);
+        let alpha_e = spectral_absorption(&tourmaline.absorption.e_ray, LAMBDA_NM);
         assert!(
-            new_alphas.iter().all(|a| a.is_finite()),
-            "new_alphas must be finite: {new_alphas:?}"
+            alpha_o > alpha_e * 2.0,
+            "test premise: o-ray stronger than e-ray (o={alpha_o}, e={alpha_e})"
         );
+        let new_alphas = channel_absorption_alphas_assigned(&ctx, &cache, k_hat, true);
+        let (low, high) = (alpha_e.min(alpha_o), alpha_e.max(alpha_o));
+        for (k, &alpha) in new_alphas.iter().enumerate() {
+            assert!(
+                alpha >= low - 1e-4 && alpha <= high + 1e-4,
+                "channel {k}: alpha {alpha} must lie between the principal coefficients \
+                 {low} and {high}"
+            );
+            assert!(
+                (alpha - alpha_e).abs() < (alpha - alpha_o).abs(),
+                "channel {k}: the extraordinary mode's alpha {alpha} must be nearer alpha_e \
+                 ({alpha_e}) than alpha_o ({alpha_o})"
+            );
+        }
+    }
+}
+
+/// [`spectral_absorption_x8`] against [`spectral_absorption`].
+#[cfg(test)]
+mod eight_channel_sum_tests {
+    use super::*;
+    use crate::optics::{
+        absorption::{AbsorptionBand, BandShape},
+        materials::GemMaterial,
+    };
+
+    /// The eight-channel sum is the scalar sum per channel up to the few ULP of the vector
+    /// exponential, for wavelength-shaped and energy-shaped band lists, and exactly zero for an
+    /// empty list.
+    #[test]
+    fn the_eight_channel_sum_matches_the_scalar_sum() {
+        let energy_shaped = GemMaterial::all_materials()
+            .into_iter()
+            .find(|m| {
+                m.absorption
+                    .o_ray
+                    .iter()
+                    .any(|band| band.shape == BandShape::GaussianEnergy)
+            })
+            .expect("some built-in material has energy-shaped bands");
+        let materials = [
+            GemMaterial::by_name("Zircon").expect("Zircon is built in"),
+            GemMaterial::by_name("Sapphire").expect("Sapphire is built in"),
+            energy_shaped,
+        ];
+        let mut state = 0x2545_F491_u32;
+        let mut unit = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            f32::from(u16::try_from(state >> 16).expect("sixteen bits")) / 65_536.0
+        };
+        let sets: Vec<[f32; NUM_CHANNELS]> = (0..500)
+            .map(|_| std::array::from_fn(|_| unit().mul_add(400.0, 380.0)))
+            .collect();
+        for material in &materials {
+            let tensor = &material.absorption;
+            for bands in [&tensor.o_ray, &tensor.e_ray] {
+                for lambdas in &sets {
+                    let wide = spectral_absorption_x8(bands, lambdas);
+                    for (k, &lambda) in lambdas.iter().enumerate() {
+                        let scalar = spectral_absorption(bands, lambda);
+                        let tolerance = if scalar < 1e-6 { 1e-12 } else { 4e-6 * scalar };
+                        assert!(
+                            (wide[k] - scalar).abs() <= tolerance,
+                            "{} channel {k} at {lambda} nm: {} vs {scalar}",
+                            material.name,
+                            wide[k]
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(spectral_absorption_x8(&[], &sets[0]), [0.0; NUM_CHANNELS]);
+    }
+
+    /// Far bands add exact zeros and no value is a denormal number.
+    #[test]
+    fn far_bands_contribute_exactly_zero() {
+        let zircon = GemMaterial::by_name("Zircon").expect("Zircon is built in");
+        let mut state = 0x9E37_79B9_u32;
+        let mut unit = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            f32::from(u16::try_from(state >> 16).expect("sixteen bits")) / 65_536.0
+        };
+        let sets: Vec<[f32; NUM_CHANNELS]> = (0..500)
+            .map(|_| std::array::from_fn(|_| unit().mul_add(400.0, 380.0)))
+            .collect();
+        for bands in [&zircon.absorption.o_ray, &zircon.absorption.e_ray] {
+            for lambdas in &sets {
+                for value in spectral_absorption_x8(bands, lambdas) {
+                    assert!(
+                        value == 0.0 || value >= f32::MIN_POSITIVE,
+                        "{value} is a denormal number"
+                    );
+                }
+            }
+        }
+        let line = [AbsorptionBand::energy(600.0, 100.0, 0.5)];
+        let far = [380.0, 400.0, 420.0, 440.0, 460.0, 480.0, 490.0, 495.0];
+        assert_eq!(spectral_absorption_x8(&line, &far), [0.0; NUM_CHANNELS]);
     }
 }
 

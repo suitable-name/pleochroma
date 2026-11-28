@@ -85,7 +85,7 @@ fn fixture() -> (EditorSession, Design, OptimizeCandidate) {
         })
         .collect();
     let provenance = OptimizationProvenance {
-        source: authoring_identity(original).unwrap(),
+        source: authoring_identity(original).unwrap().into(),
         candidate: authoring_identity(&accepted).unwrap(),
         scoring: "geometry-only panel fixture".into(),
         policy: PreservationPolicy::OPTIMIZE,
@@ -105,6 +105,7 @@ fn fixture() -> (EditorSession, Design, OptimizeCandidate) {
         score: 9.0,
         yield_loss_pct: 4.0,
         tone: None,
+        look: None,
     };
     (session, accepted, candidate)
 }
@@ -175,6 +176,7 @@ fn stored(session: &EditorSession, candidates: Vec<OptimizeCandidate>) -> Stored
             lighting: pleochroma_cut_core::CANONICAL_LIGHTING_PRESET,
             starts_run: 1,
             best_start: 0,
+            keep_look: false,
         },
         design: session.design.clone(),
         generation: session.current_generation(),

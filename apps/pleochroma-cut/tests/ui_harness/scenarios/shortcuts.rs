@@ -15,7 +15,7 @@ use crate::support::{
 };
 use pleochroma_cut::{
     CommandPaletteModel, EditorModel, LibraryModel, MainWindow, ParametersModel, PreferencesModel,
-    ShortcutsModel, SolidPreviewModel, TrialsModel, harness_support,
+    ShortcutsModel, SolidPreviewModel, TrialsModel, ViewportModel, harness_support,
 };
 use slint::{ComponentHandle, Model};
 use std::{
@@ -78,13 +78,14 @@ fn tab_to(ctx: &Ctx<'_>, tab: i32) -> bool {
     true
 }
 
-/// The page on screen as one number: the top-level tab times ten plus the 3D tab's view.
-fn place(ui: &MainWindow) -> i64 {
-    i64::from(ui.get_active_tab()) * 10 + i64::from(ui.get_render_view_tab())
+/// The place on screen and the side panel's state as one number: the place times ten plus 1 while
+/// the panel is unfolded.
+fn place_and_panel(ui: &MainWindow) -> i64 {
+    i64::from(ui.get_active_tab()) * 10 + flag(ui.global::<ParametersModel>().get_open())
 }
 
 /// The Cutting Instructions tab with the library list folded to its rail. The tab change is
-/// pumped first: leaving the Edit view may reopen a list that the window's width had folded
+/// pumped first: changing the place may reopen a list that the window's width had folded
 /// (`WindowState.sync_library_auto_collapse`), and the fold below must come after that.
 fn library_folded_on_cutting_tab(ctx: &mut Ctx<'_>) -> bool {
     let ui = ctx.app.ui().clone_strong();
@@ -94,7 +95,40 @@ fn library_folded_on_cutting_tab(ctx: &mut Ctx<'_>) -> bool {
     true
 }
 
-/// The Edit view with the tier table folded to its header.
+/// The Design place with the library list folded to its rail (same order as above).
+fn library_folded_on_design_place(ctx: &mut Ctx<'_>) -> bool {
+    let ui = ctx.app.ui().clone_strong();
+    ui.set_active_tab(0);
+    pump(150);
+    ui.global::<LibraryModel>().set_panel_collapsed(true);
+    true
+}
+
+/// The side panel folded to its rail.
+fn panel_folded(ctx: &mut Ctx<'_>) -> bool {
+    ctx.app.ui().global::<ParametersModel>().set_open(false);
+    true
+}
+
+/// The side panel on its Lighting tab, so the Tiers tab is not the one on screen.
+fn panel_on_lighting_tab(ctx: &mut Ctx<'_>) -> bool {
+    ctx.app
+        .ui()
+        .global::<ParametersModel>()
+        .invoke_show_panel(2);
+    pump(150);
+    true
+}
+
+/// The picture shows a library design (`ViewportModel.view_owner` 2), not the editor's.
+fn picture_of_a_library_design(ctx: &Ctx<'_>) -> bool {
+    let viewport = ctx.app.ui().global::<ViewportModel>();
+    viewport.set_view_owner(2);
+    viewport.set_shows_editor_design(false);
+    true
+}
+
+/// The Tiers tab with the tier table folded to its header.
 fn tier_table_folded(ctx: &mut Ctx<'_>) -> bool {
     ctx.app
         .ui()
@@ -190,9 +224,11 @@ fn solve_rank(ui: &MainWindow) -> i64 {
     }
 }
 
+/// The side panel's state as one number: 10 while it is unfolded plus the tab on screen (0 Tiers,
+/// 1 Stone, 2 Lighting, 3 Render).
 fn parameters_state(ui: &MainWindow) -> i64 {
     let params = ui.global::<ParametersModel>();
-    flag(params.get_open()) * 10 + i64::from(params.get_active_tab())
+    flag(params.get_open()) * 10 + i64::from(params.get_panel_tab())
 }
 
 /// The whole table, one row per chord of `global_shortcuts`.
@@ -215,7 +251,7 @@ const CASES: &[Case] = &[
     },
     Case {
         chord: "Ctrl+1",
-        effect: "switches back to the 3D Gem tab (0)",
+        effect: "switches back to the Design place (0)",
         record: None,
         setup: |ctx| tab_to(ctx, 2),
         probe: |ui| i64::from(ui.get_active_tab()),
@@ -273,23 +309,39 @@ const CASES: &[Case] = &[
     },
     Case {
         chord: "Ctrl+E",
-        effect: "toggles the 3D Gem tab between Live Render and Edit",
+        effect: "folds the Design place's side panel to its rail",
         record: None,
         setup: nothing,
-        probe: |ui| i64::from(ui.get_render_view_tab()),
-        expect: |before, after| after != before,
+        probe: |ui| flag(ui.global::<ParametersModel>().get_open()),
+        expect: |before, after| before == 1 && after == 0,
     },
     Case {
         chord: "Ctrl+E",
-        effect: "goes from the Files tab (2) to the 3D Gem tab's Edit view without toggling it",
+        effect: "unfolds the folded side panel",
+        record: None,
+        setup: panel_folded,
+        probe: |ui| flag(ui.global::<ParametersModel>().get_open()),
+        expect: |before, after| before == 0 && after == 1,
+    },
+    Case {
+        chord: "Ctrl+E",
+        effect: "goes from the Files tab (2) to the Design place (0) and leaves the panel unfolded",
         record: None,
         setup: |ctx| tab_to(ctx, 2),
-        probe: place,
+        probe: place_and_panel,
         expect: |before, after| before == 21 && after == 1,
     },
     Case {
+        chord: "Ctrl+E",
+        effect: "goes from the Cutting Instructions tab (1) to the Design place (0) and leaves the panel unfolded",
+        record: None,
+        setup: |ctx| tab_to(ctx, 1),
+        probe: place_and_panel,
+        expect: |before, after| before == 11 && after == 1,
+    },
+    Case {
         chord: "Ctrl+F",
-        effect: "unfolds the library list before it focuses the search (outside the Edit view)",
+        effect: "unfolds the library list before it focuses the search (Cutting Instructions)",
         record: None,
         setup: library_folded_on_cutting_tab,
         probe: |ui| flag(ui.global::<LibraryModel>().get_panel_collapsed()),
@@ -297,35 +349,83 @@ const CASES: &[Case] = &[
     },
     Case {
         chord: "Ctrl+F",
-        effect: "unfolds the tier table before it focuses the tier filter (Edit view)",
+        effect: "unfolds the library list before it focuses the search (Design place)",
+        record: None,
+        setup: library_folded_on_design_place,
+        probe: |ui| flag(ui.global::<LibraryModel>().get_panel_collapsed()),
+        expect: |before, after| before == 1 && after == 0,
+    },
+    Case {
+        chord: "Ctrl+F",
+        effect: "leaves the tier filter alone on the Design place (it is the library search)",
+        record: None,
+        setup: nothing,
+        probe: |ui| i64::from(ui.global::<EditorModel>().get_filter_focus_pulse()),
+        expect: |before, after| after == before,
+    },
+    Case {
+        chord: "Ctrl+Shift+F",
+        effect: "unfolds the tier table before it focuses the tier filter",
         record: None,
         setup: tier_table_folded,
         probe: |ui| flag(ui.global::<EditorModel>().get_tier_table_collapsed()),
         expect: |before, after| before == 1 && after == 0,
     },
     Case {
-        chord: "Ctrl+Alt+1",
-        effect: "shows the Parameters dock's Stone tab",
+        chord: "Ctrl+Shift+F",
+        effect: "pulses the tier filter's focus request",
         record: None,
         setup: nothing,
-        probe: parameters_state,
-        expect: |_, after| after == 10,
+        probe: |ui| i64::from(ui.global::<EditorModel>().get_filter_focus_pulse()),
+        expect: |before, after| after > before,
     },
     Case {
-        chord: "Ctrl+Alt+2",
-        effect: "shows the Parameters dock's Lighting & Environment tab",
+        chord: "Ctrl+Shift+F",
+        effect: "opens the side panel's Tiers tab (from the Lighting tab)",
         record: None,
-        setup: nothing,
+        setup: panel_on_lighting_tab,
+        probe: parameters_state,
+        expect: |before, after| before == 12 && after == 10,
+    },
+    Case {
+        chord: "Ctrl+Shift+F",
+        effect: "unfolds the folded side panel on its Tiers tab",
+        record: None,
+        setup: panel_folded,
+        probe: parameters_state,
+        expect: |before, after| before == 0 && after == 10,
+    },
+    Case {
+        chord: "Ctrl+Alt+1",
+        effect: "unfolds the side panel on its Stone tab",
+        record: None,
+        setup: panel_folded,
         probe: parameters_state,
         expect: |_, after| after == 11,
     },
     Case {
-        chord: "Ctrl+Alt+3",
-        effect: "shows the Parameters dock's Render & Output tab",
+        chord: "Ctrl+Alt+2",
+        effect: "unfolds the side panel on its Lighting & Environment tab",
         record: None,
-        setup: nothing,
+        setup: panel_folded,
         probe: parameters_state,
         expect: |_, after| after == 12,
+    },
+    Case {
+        chord: "Ctrl+Alt+3",
+        effect: "unfolds the side panel on its Render & Output tab",
+        record: None,
+        setup: panel_folded,
+        probe: parameters_state,
+        expect: |_, after| after == 13,
+    },
+    Case {
+        chord: "Ctrl+Alt+2",
+        effect: "goes from the Files tab (2) to the Design place with the Lighting tab shown",
+        record: None,
+        setup: |ctx| tab_to(ctx, 2),
+        probe: |ui| i64::from(ui.get_active_tab()) * 100 + parameters_state(ui),
+        expect: |before, after| before == 210 && after == 12,
     },
     Case {
         chord: "Ctrl+N",
@@ -334,14 +434,6 @@ const CASES: &[Case] = &[
         setup: nothing,
         probe: |ui| flag(ui.global::<EditorModel>().get_new_dialog_open()),
         expect: |before, after| before == 0 && after == 1,
-    },
-    Case {
-        chord: "Ctrl+F",
-        effect: "pulses the tier filter's focus request on the Edit tab",
-        record: None,
-        setup: nothing,
-        probe: |ui| i64::from(ui.global::<EditorModel>().get_filter_focus_pulse()),
-        expect: |before, after| after > before,
     },
     Case {
         chord: "Ctrl+S",
@@ -419,7 +511,7 @@ const CASES: &[Case] = &[
     },
     Case {
         chord: "1",
-        effect: "switches the Solid view to mode 0 (Edit tab only)",
+        effect: "sets the picture's view to mode 0 (Solid)",
         record: None,
         setup: |ctx| view_mode_to(ctx, 3),
         probe: |ui| i64::from(ui.global::<SolidPreviewModel>().get_view_mode()),
@@ -427,7 +519,7 @@ const CASES: &[Case] = &[
     },
     Case {
         chord: "2",
-        effect: "switches the Solid view to mode 1",
+        effect: "sets the picture's view to mode 1 (Path-Traced)",
         record: None,
         setup: |ctx| view_mode_to(ctx, 0),
         probe: |ui| i64::from(ui.global::<SolidPreviewModel>().get_view_mode()),
@@ -435,7 +527,7 @@ const CASES: &[Case] = &[
     },
     Case {
         chord: "3",
-        effect: "switches the Solid view to mode 2",
+        effect: "sets the picture's view to mode 2 (Solid + Path)",
         record: None,
         setup: |ctx| view_mode_to(ctx, 0),
         probe: |ui| i64::from(ui.global::<SolidPreviewModel>().get_view_mode()),
@@ -443,25 +535,42 @@ const CASES: &[Case] = &[
     },
     Case {
         chord: "4",
-        effect: "switches the Solid view to mode 3",
+        effect: "sets the picture's view to mode 3 (Diagram) while the editor's design is on the picture",
         record: None,
         setup: |ctx| view_mode_to(ctx, 0),
         probe: |ui| i64::from(ui.global::<SolidPreviewModel>().get_view_mode()),
         expect: |_, after| after == 3,
     },
     Case {
+        chord: "4",
+        effect: "leaves the view alone while a library design is on the picture (no Diagram for it)",
+        record: None,
+        setup: |ctx| picture_of_a_library_design(ctx) && view_mode_to(ctx, 0),
+        probe: |ui| i64::from(ui.global::<SolidPreviewModel>().get_view_mode()),
+        expect: |_, after| after == 0,
+    },
+    Case {
         chord: "5",
-        effect: "switches the Solid view to mode 4 (Ray-Traced)",
+        effect: "sets the picture's view to mode 4 (Ray-Traced)",
         record: None,
         setup: |ctx| view_mode_to(ctx, 0),
         probe: |ui| i64::from(ui.global::<SolidPreviewModel>().get_view_mode()),
         expect: |_, after| after == 4,
     },
+    Case {
+        chord: "2",
+        effect: "leaves the picture's view alone outside the Design place",
+        record: None,
+        setup: |ctx| view_mode_to(ctx, 0) && tab_to(ctx, 1),
+        probe: |ui| i64::from(ui.global::<SolidPreviewModel>().get_view_mode()),
+        expect: |_, after| after == 0,
+    },
 ];
 
-/// Brings the window to the neutral baseline every chord starts from: no overlay, the 3D Gem tab
-/// on its Edit view, Solid mode 0, the Parameters dock folded, no queued picker answer, the Help
-/// window closed, and the keyboard back on the main scope.
+/// Brings the window to the neutral baseline every chord starts from: no overlay, the Design place
+/// with the editor's design on the picture, the picture's view Solid (mode 0), the side panel
+/// unfolded on its Tiers tab, the tier table and the library unfolded, no queued picker answer,
+/// the Help window closed, and the keyboard back on the main scope.
 fn reset(ctx: &Ctx<'_>) {
     let ui = ctx.app.ui().clone_strong();
     ui.global::<PreferencesModel>().set_dialog_open(false);
@@ -470,19 +579,17 @@ fn reset(ctx: &Ctx<'_>) {
     editor.set_new_dialog_open(false);
     editor.set_text_focus(false);
     editor.set_selected_tier_index(-1);
-    let params = ui.global::<ParametersModel>();
-    params.set_open(false);
-    params.set_active_tab(0);
+    editor.set_tier_table_collapsed(false);
+    ui.global::<LibraryModel>().set_panel_collapsed(false);
+    ui.global::<ParametersModel>().invoke_show_panel(0);
+    let viewport = ui.global::<ViewportModel>();
+    viewport.set_view_owner(1);
+    viewport.set_shows_editor_design(true);
     ui.global::<SolidPreviewModel>().set_view_mode(0);
     ui.set_active_tab(0);
     pleochroma_cut::gui::help::close_help_window();
     harness_support::clear_picker_answers();
-    pump(100);
-    if ui.get_render_view_tab() != 1 {
-        ui.set_render_view_tab(1);
-        ui.invoke_render_view_tab_changed(1);
-        pump(150);
-    }
+    pump(150);
     // Closing the palette bumps the pulse that hands the keyboard back to the main scope.
     ui.global::<CommandPaletteModel>().invoke_close_palette();
     pump(150);
@@ -527,11 +634,14 @@ fn run_case(ctx: &mut Ctx<'_>, case: &Case) {
     ctx.check_health(&format!("shortcut {}", case.chord));
 }
 
-/// Every chord of `global_shortcuts`, table-driven, from a template design on the Edit tab: the
-/// tab, palette, preferences, help, shortcut-overlay, parameters, new-design and filter chords
-/// open or switch what they name; Ctrl+S, Ctrl+Shift+S and Ctrl+O ask the file picker (answered
-/// cancel; the queue drains); undo, redo and F5 change the design / solve it; Esc closes the top
-/// overlay or clears the selection; the digits 1-4 switch the Solid view on the Edit tab.
+/// Every chord of `global_shortcuts`, table-driven, from a template design on the Design place:
+/// the place, palette, preferences, help, shortcut-overlay, side-panel, new-design, library-search
+/// and tier-filter chords open or switch what they name (Ctrl+E folds the side panel, Ctrl+F is
+/// the library search, Ctrl+Shift+F the tier filter, Ctrl+Alt+1-3 the Stone, Lighting and Render
+/// tabs); Ctrl+S, Ctrl+Shift+S and Ctrl+O ask the file picker (answered cancel; the queue
+/// drains); undo, redo and F5 change the design / solve it; Esc closes the top overlay or clears
+/// the selection; the digits 1-5 set the picture's view on the Design place (4, the Diagram, only
+/// while the editor's design is on the picture).
 fn shortcut_chords(ctx: &mut Ctx<'_>) {
     if !dialogs::create_template_design(ctx) {
         return;
@@ -630,10 +740,7 @@ fn text_field_guard(ctx: &mut Ctx<'_>) {
     ctx.press("3");
     ctx.press("?");
     pump(200);
-    let typed = field
-        .accessible_value()
-        .map(|v| v.to_string())
-        .unwrap_or_default();
+    let typed = field.accessible_value().map_or_default(|v| v.to_string());
     let mode = ui.global::<SolidPreviewModel>().get_view_mode();
     let overlay = ui.global::<ShortcutsModel>().get_open();
     ctx.expect(

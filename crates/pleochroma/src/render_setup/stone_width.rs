@@ -6,12 +6,18 @@
 //! ([`crate::geometry::stone_metrics::measure_solid`]), so a caller that needs it every frame
 //! should cache the result keyed on [`crate::render_setup::hash_planes`]. The desktop's
 //! `StoneWidthCache` (`apps/pleochroma-cut/src/bridge/frame_cache/stone_width.rs`) does this.
-//! The cache stays app-side: it is per-app state, not render physics.
+//! That cache stays app-side: it is per-app state, not render physics. The crate keeps one more,
+//! a one-entry per-thread cache keyed the same way, inside `render_setup::materials`, so
+//! [`crate::render_setup::apply_material_overrides`] does not remeasure an unchanged design.
 
 use crate::geometry::{plane::GpuFacetPlane, stone_metrics::measure_solid};
 use glam::DVec3;
 
 /// Measures the design's axis-aligned girdle width in model units.
+///
+/// The result is `width_axis`, the smaller of the solid's two axis-aligned horizontal
+/// extents: the one width every printed proportion uses. A design turned about its vertical
+/// axis therefore measures its axis-aligned extent, not its caliper width.
 ///
 /// Converts `planes` (`GpuFacetPlane { normal, d }`, whose inside half-space is
 /// `n . x + d <= 0`) into `measure_solid`'s own `n . x <= m` convention (`m = -d`),

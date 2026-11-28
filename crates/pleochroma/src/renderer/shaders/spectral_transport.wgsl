@@ -46,9 +46,9 @@ fn transport_main(
     var lambdas: array<f32, 8> = gen.lambdas;
     let seed0 = gen.seed0;
 
-    var stokes: array<vec4<f32>, 8>;
-    var radiance: array<f32, 8>;
-    var path_pdf: array<f32, 8>;
+    var stokes = array<vec4<f32>, 8>();
+    var radiance = array<f32, 8>();
+    var path_pdf = array<f32, 8>();
     for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
         stokes[k] = vec4<f32>(1.0, 0.0, 0.0, 0.0);
         radiance[k] = 0.0;
@@ -77,8 +77,8 @@ fn transport_main(
     // Exit-event splitting state. `split_radiance` is staged and folded into `radiance` only if the
     // path escapes. Bit `j` of `compat[k]` stays set while channels `k` and `j` agree at every
     // interior dispersive event (all bits set before the first mismatch).
-    var split_radiance: array<f32, 8>;
-    var compat: array<u32, 8>;
+    var split_radiance = array<f32, 8>();
+    var compat = array<u32, 8>();
     for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
         split_radiance[k] = 0.0;
         compat[k] = 0xFFu;

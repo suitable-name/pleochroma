@@ -2,7 +2,7 @@
 
 use super::{design::GcsDesign, tier::GcsTier};
 use crate::{
-    asc::{AscLineEnding, AscParseError, AscSchedule, AscTier},
+    asc::{AscLineEnding, AscParseError, AscSchedule, AscTier, one_line},
     gem::snap_index,
     native::design::RiRangeChoice,
 };
@@ -16,19 +16,9 @@ const DEFAULT_REFRACTIVE_INDEX: f64 = 1.54;
 /// [`AscParseError::MAX_GEAR_TEETH`]. Mirrors the `.gem` converter's default.
 const DEFAULT_GEAR: u32 = 96;
 
-/// The symmetry order used when the file's is zero. Mirrors the `.gem` converter's
-/// default.
+/// The symmetry order used when the file's is zero or beyond
+/// [`AscParseError::MAX_GEAR_TEETH`]. Mirrors the `.gem` converter's default.
 const DEFAULT_SYMMETRY: u32 = 1;
-
-/// Collapses every run of CR/LF (real `<info>` values end in `\r\r\n`) into one
-/// space and trims, so the text fits on one `.asc` line.
-fn one_line(text: &str) -> String {
-    text.split(['\r', '\n'])
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
 
 /// The non-empty one-line forms of `values`, in order.
 fn lines<'a>(values: impl IntoIterator<Item = Option<&'a String>>) -> Vec<String> {
@@ -141,22 +131,27 @@ pub fn gcs_ri_range_choice(design: &GcsDesign) -> RiRangeChoice {
 /// line each). A missing refractive index, a hidden tier and a guide tier are
 /// noted in `warnings`.
 ///
-/// The schedule always parses back through [`crate::asc::parse_asc`] once written:
-/// a gear of zero teeth or beyond [`AscParseError::MAX_GEAR_TEETH`] becomes 96 (the
-/// tier indices are computed with it), a symmetry order of zero becomes 1, and a
-/// refractive index that is missing or not above 1 becomes 1.54. Each substitution
-/// is named in `warnings`.
+/// The schedule parses back through [`crate::asc::parse_asc`] once written, as long as the
+/// design has a tier: a gear of zero teeth or beyond [`AscParseError::MAX_GEAR_TEETH`]
+/// becomes 96 (the tier indices are computed with it), a symmetry order of zero or beyond
+/// [`AscParseError::MAX_GEAR_TEETH`] becomes 1, a refractive index that is missing or not
+/// above 1 becomes 1.54, and a tier angle, mast or index that is not finite becomes 0
+/// (an index: tooth 0, written as the gear's tooth count). Each substitution is named in
+/// `warnings`. A design without tiers converts to a schedule without tiers, which
+/// `parse_asc` rejects; a warning says so.
 #[must_use]
 pub fn gcs_to_asc_schedule(design: &GcsDesign) -> AscSchedule {
     let mut warnings = design.warnings.clone();
     let gear = checked_gear(design.index.gear, &mut warnings);
-    let symmetry_order = if design.index.symmetry == 0 {
+    let symmetry_order = if (1..=AscParseError::MAX_GEAR_TEETH).contains(&design.index.symmetry) {
+        design.index.symmetry
+    } else {
         warnings.push(format!(
-            "the .gcs file states a symmetry order of 0; {DEFAULT_SYMMETRY} assumed"
+            "the .gcs file states a symmetry order of {}, outside 1..={}; {DEFAULT_SYMMETRY} assumed",
+            design.index.symmetry,
+            AscParseError::MAX_GEAR_TEETH
         ));
         DEFAULT_SYMMETRY
-    } else {
-        design.index.symmetry
     };
     let refractive_index = checked_refractive_index(design, &mut warnings);
     for (k, tier) in design.tiers.iter().enumerate() {
@@ -190,6 +185,21 @@ pub fn gcs_to_asc_schedule(design: &GcsDesign) -> AscSchedule {
             ]),
         )
     });
+    let mut tiers: Vec<AscTier> = design.tiers.iter().map(|t| convert_tier(t, gear)).collect();
+    for (k, tier) in tiers.iter_mut().enumerate() {
+        for field in tier.replace_non_finite(f64::from(gear)) {
+            warnings.push(format!(
+                "tier #{k} ({}): the {field} is not finite; 0 assumed",
+                tier.name
+            ));
+        }
+    }
+    if tiers.is_empty() {
+        warnings.push(
+            "the .gcs file has no tiers; the schedule has none, so it cannot be read back"
+                .to_string(),
+        );
+    }
     AscSchedule {
         gemcad_version: "5.0".to_string(),
         gear_teeth: i32::try_from(gear).unwrap_or(i32::MAX),
@@ -199,7 +209,7 @@ pub fn gcs_to_asc_schedule(design: &GcsDesign) -> AscSchedule {
         refractive_index,
         headers,
         footnotes,
-        tiers: design.tiers.iter().map(|t| convert_tier(t, gear)).collect(),
+        tiers,
         warnings,
         line_ending: AscLineEnding::default(),
     }

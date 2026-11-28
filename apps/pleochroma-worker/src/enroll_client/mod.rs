@@ -72,6 +72,8 @@ fn claim_error_to_string(err: ClaimError, addr: &str) -> String {
         ClaimError::UnexpectedResponse => {
             format!("unexpected response from the enrollment listener at {addr}")
         }
+        // `ClaimError` is `#[non_exhaustive]`: a reason this build does not know by name.
+        other => format!("claim at {addr} failed: {other}"),
     }
 }
 

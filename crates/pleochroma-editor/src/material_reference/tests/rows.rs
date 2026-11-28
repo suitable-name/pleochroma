@@ -114,7 +114,7 @@ fn custom_rows_read_not_recorded_or_their_own_data() {
     assert_eq!(mine.gem.summary(), "Not recorded");
     assert_eq!(mine.sg_text, DASH_TEXT);
     assert_eq!(mine.birefringence_text, DASH_TEXT);
-    assert!(mine.species.is_empty());
+    assert_eq!(mine.species, "");
 
     let data = CustomGemData {
         mohs: Some((7.5, 7.0)),
@@ -157,7 +157,7 @@ fn facts_summaries_and_hardness_lines() {
             .is_some_and(|c| c.starts_with("Perfect"))
     );
     assert_eq!(topaz.cleavage_rank, Some(7));
-    assert!(!topaz.sources.is_empty());
+    assert_ne!(topaz.sources, [] as [String; 0]);
 
     let glass = GemFacts::for_material("Glass (N-BK7)", false, None);
     assert_eq!(glass.toughness, None);
@@ -405,7 +405,7 @@ fn filter_and_search_cover_the_documented_fields() {
     assert!(by_species.iter().any(|r| r.name == "Ruby"));
 
     let by_system = filter_rows(&rows, Filter::All, "trigonal");
-    assert!(!by_system.is_empty());
+    assert_ne!(by_system, [] as [&ReferenceRow; 0]);
     assert!(by_system.iter().all(|r| {
         r.crystal_system == "Trigonal"
             || r.name.to_lowercase().contains("trigonal")
@@ -418,7 +418,7 @@ fn filter_and_search_cover_the_documented_fields() {
     }));
 
     let by_character = filter_rows(&rows, Filter::All, "biaxial");
-    assert!(!by_character.is_empty());
+    assert_ne!(by_character, [] as [&ReferenceRow; 0]);
     assert!(
         by_character
             .iter()
@@ -436,8 +436,14 @@ fn filter_and_search_cover_the_documented_fields() {
     }));
 
     assert_eq!(filter_rows(&rows, Filter::Glass, "n-bk7").len(), 1);
-    assert!(filter_rows(&rows, Filter::Natural, "n-bk7").is_empty());
-    assert!(filter_rows(&rows, Filter::All, "no such material").is_empty());
+    assert_eq!(
+        filter_rows(&rows, Filter::Natural, "n-bk7"),
+        [] as [&ReferenceRow; 0]
+    );
+    assert_eq!(
+        filter_rows(&rows, Filter::All, "no such material"),
+        [] as [&ReferenceRow; 0]
+    );
 }
 
 /// T-E4: the header, one line per row, ten fields per line, and the B-G / F-C switch.

@@ -725,8 +725,7 @@ fn step_summary(model: &RoughPlanModel<'_>, step: usize) -> String {
     model
         .get_step_summary()
         .row_data(step)
-        .map(|text| text.to_string())
-        .unwrap_or_default()
+        .map_or_default(|text| text.to_string())
 }
 
 /// Whether step `step` is complete (its number shows a check).
@@ -1258,14 +1257,14 @@ fn planner_scan_report(ctx: &mut Ctx<'_>) {
     let before = model.get_scan_size_text().to_string();
     model.invoke_rescan_units(1);
     let reread = ctx.wait_for(
-        "re-reading the file in centimetres changes the size",
+        "re-reading the file in centimeters changes the size",
         Duration::from_secs(30),
         || !model.get_mesh_busy() && model.get_scan_size_text().as_str() != before,
     );
     if reread {
         coverage::record_callback("RoughPlanModel.rescan_units");
     }
-    ctx.sweep_secondary(SecondaryWindow::RoughPlanner, "scan re-read in centimetres");
+    ctx.sweep_secondary(SecondaryWindow::RoughPlanner, "scan re-read in centimeters");
     ctx.check_health("planner scan report");
 }
 

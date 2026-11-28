@@ -48,7 +48,13 @@ pub fn count_to_exponent(count: u32) -> u32 {
 /// implementation.
 #[must_use]
 pub const fn exponent_to_count_bounded(exponent: u32, min_exponent: u32, max_exponent: u32) -> u32 {
-    1u32 << clamp_exponent(exponent, min_exponent, max_exponent)
+    let exponent = clamp_exponent(exponent, min_exponent, max_exponent);
+    // A caller-supplied maximum of 32 or more has no `u32` count: saturate.
+    if exponent >= u32::BITS {
+        u32::MAX
+    } else {
+        1u32 << exponent
+    }
 }
 
 /// Bounded counterpart of [`count_to_exponent`] -- see [`exponent_to_count_bounded`]'s
@@ -171,5 +177,11 @@ mod tests {
         );
         assert_eq!(count_to_exponent_bounded(0, 7, 13), 7);
         assert_eq!(count_to_exponent_bounded(u32::MAX, 7, 13), 13);
+    }
+
+    #[test]
+    fn bounded_maximum_of_32_or_more_saturates() {
+        assert_eq!(exponent_to_count_bounded(40, 3, 32), u32::MAX);
+        assert_eq!(exponent_to_count_bounded(31, 3, 40), 1 << 31);
     }
 }

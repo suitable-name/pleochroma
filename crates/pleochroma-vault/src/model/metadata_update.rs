@@ -11,7 +11,8 @@ use anyhow::Result;
 /// # Errors
 ///
 /// Returns an error naming `field_name` and `raw`'s text if `raw` is non-blank and does
-/// not parse as `T`.
+/// not parse as `T`, or reads as a number that is not finite (`NaN`, `inf`, `1e999`): SQLite
+/// would bind `NaN` as `NULL`, clearing the value without a word, and store an infinity as is.
 #[cfg(feature = "sqlite")]
 pub(crate) fn parse_optional_numeric<T>(field_name: &str, raw: Option<&str>) -> Result<Option<T>>
 where
@@ -20,10 +21,50 @@ where
 {
     match raw.map(str::trim) {
         None | Some("") => Ok(None),
-        Some(text) => text
-            .parse::<T>()
-            .map(Some)
-            .map_err(|e| anyhow::anyhow!("{field_name}: '{text}' is not a valid number ({e})")),
+        Some(text) => {
+            let value = text.parse::<T>().map_err(|e| {
+                anyhow::anyhow!("{field_name}: '{text}' is not a valid number ({e})")
+            })?;
+            // `T` may be a float or an integer; whatever it is, text that reads as a
+            // non-finite float is refused (an integer type never parses such text anyway).
+            if text.parse::<f64>().is_ok_and(|number| !number.is_finite()) {
+                anyhow::bail!("{field_name}: '{text}' is not a finite number");
+            }
+            Ok(Some(value))
+        }
+    }
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod tests {
+    use super::parse_optional_numeric;
+
+    #[test]
+    fn a_hand_typed_number_must_be_finite() {
+        for text in ["NaN", "nan", "inf", "-inf", "infinity", "1e999", "-1e999"] {
+            assert!(
+                parse_optional_numeric::<f64>("ri", Some(text)).is_err(),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            parse_optional_numeric::<f64>("ri", Some(" 1.76 ")).unwrap(),
+            Some(1.76)
+        );
+        assert_eq!(
+            parse_optional_numeric::<f64>("ri", Some("1e2")).unwrap(),
+            Some(100.0)
+        );
+        assert_eq!(
+            parse_optional_numeric::<f64>("ri", Some("  ")).unwrap(),
+            None
+        );
+        assert_eq!(parse_optional_numeric::<f64>("ri", None).unwrap(), None);
+        assert_eq!(
+            parse_optional_numeric::<i64>("gear", Some("96")).unwrap(),
+            Some(96)
+        );
+        assert!(parse_optional_numeric::<i64>("gear", Some("NaN")).is_err());
     }
 }
 
@@ -49,7 +90,10 @@ where
 ///
 /// `designer` here is the free-text `designer_info` column, not the machine-split
 /// `designer`/`source_citation` pair `FacetingDiagramDetail` also carries. There is no UI
-/// for editing that split, and this update path leaves it as the import produced it.
+/// for editing that split. An update that leaves `designer_info` as it is keeps the split as
+/// the import produced it; an update that changes `designer_info` clears `designer` and
+/// `source_citation`, because they were taken from the old text and would otherwise go on
+/// naming the old designer in searches.
 ///
 /// Every numeric-looking field here (`refractive_index`, `index_gear`,
 /// `symmetry_order`, `lw_ratio`/`hw_ratio`/`cw_ratio`/`pw_ratio`, `volume`) is still
@@ -60,8 +104,12 @@ where
 /// exception: it stays a plain TEXT column (`"55+6"`), so it never had this problem,
 /// and keeps its own tolerant parser ([`crate::model::facets::parse_facets_count`]).
 ///
+/// There is no `Default`: an update that leaves a field `None` clears that column, so a literal
+/// names every field it keeps. [`MetadataUpdate::clear_all`] is the explicit "clear every column"
+/// base for a literal that sets only a few.
+///
 /// [`Database::update_diagram_metadata`]: crate::db::sqlite::Database::update_diagram_metadata
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetadataUpdate {
     /// The free-text `designer_info` column -- see this struct's own doc comment for
     /// why this is the free-text field, not the machine-split `designer`/
@@ -93,4 +141,28 @@ pub struct MetadataUpdate {
     pub pw_ratio: Option<String>,
     /// Hand-typed volume text, parsed to `REAL` -- see [`parse_optional_numeric`].
     pub volume: Option<String>,
+}
+
+impl MetadataUpdate {
+    /// An update that clears all twelve columns.
+    ///
+    /// The base of a struct literal that sets only the fields it means to change; every field the
+    /// literal does not name is cleared, not kept.
+    #[must_use]
+    pub const fn clear_all() -> Self {
+        Self {
+            designer_info: None,
+            shape: None,
+            refractive_index: None,
+            index_gear: None,
+            facets_count: None,
+            symmetry_order: None,
+            mirror_symmetry: None,
+            lw_ratio: None,
+            hw_ratio: None,
+            cw_ratio: None,
+            pw_ratio: None,
+            volume: None,
+        }
+    }
 }

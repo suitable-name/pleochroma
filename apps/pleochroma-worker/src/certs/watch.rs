@@ -1,7 +1,9 @@
 //! The address watch: a new server certificate when the LAN addresses change.
 //!
-//! Every [`WATCH_INTERVAL`] (10 seconds) [`AddressWatch`] reads the machine's LAN IPv4
-//! addresses ([`pleochroma_net::netinfo::lan_ipv4`]). When the set a certificate lists
+//! [`AddressWatch`] reads the machine's LAN IPv4 addresses
+//! ([`pleochroma_net::netinfo::lan_ipv4`]) once before [`AddressWatch::start`] returns, so a
+//! certificate that needs a reissue is complete (certificate and key) by then, and again every
+//! [`WATCH_INTERVAL`] (10 seconds) on the watch thread. When the set a certificate lists
 //! changes (Wi-Fi to Ethernet, a new network, a VPN that becomes the only adapter), it
 //! mints a new server certificate with the same CA and swaps it into the
 //! [`SwappableCert`]. Listeners keep running and established connections are not touched.
@@ -35,7 +37,8 @@ pub struct CertificateSwap {
     pub addresses: Vec<Ipv4Addr>,
 }
 
-/// The hook called after every swap. Runs on the watch thread, so it must not block.
+/// The hook called after every swap. Runs on the watch thread, except for the first check,
+/// which runs on the thread that calls [`AddressWatch::start`]; it must not block.
 pub type SwapHook = Arc<dyn Fn(&CertificateSwap) + Send + Sync>;
 
 /// A hook that runs `base`, then announces the new addresses again through `announcer`.
@@ -172,27 +175,36 @@ pub struct AddressWatch {
 }
 
 impl AddressWatch {
-    /// Starts the watch: one check now, then one every [`WATCH_INTERVAL`].
+    /// Starts the watch: one check before it returns, then one every [`WATCH_INTERVAL`] on the
+    /// watch thread.
+    ///
+    /// A start that has to reissue the certificate has finished writing both files before
+    /// anything else reads them.
     #[must_use]
     pub fn start(refresh: CertificateRefresh) -> Self {
-        Self::start_with_interval(refresh, WATCH_INTERVAL)
+        Self::start_with_interval(refresh, netinfo::lan_ipv4, WATCH_INTERVAL)
     }
 
-    fn start_with_interval(mut refresh: CertificateRefresh, interval: Duration) -> Self {
+    /// [`AddressWatch::start`] with the address source and the interval as parameters.
+    pub(super) fn start_with_interval(
+        mut refresh: CertificateRefresh,
+        lan: impl Fn() -> Vec<LanAddress> + Send + 'static,
+        interval: Duration,
+    ) -> Self {
+        if let Err(e) = refresh.check(&lan()) {
+            tracing::warn!("pleochroma-worker: {e}");
+        }
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let thread = std::thread::Builder::new()
             .name("certificate-watch".into())
             .spawn(move || {
-                loop {
-                    if let Err(e) = refresh.check(&netinfo::lan_ipv4()) {
+                // A message or a dropped sender ends the watch; only a timeout continues.
+                while matches!(
+                    stop_rx.recv_timeout(interval),
+                    Err(RecvTimeoutError::Timeout)
+                ) {
+                    if let Err(e) = refresh.check(&lan()) {
                         tracing::warn!("pleochroma-worker: {e}");
-                    }
-                    // A message or a dropped sender ends the watch; only a timeout continues.
-                    if !matches!(
-                        stop_rx.recv_timeout(interval),
-                        Err(RecvTimeoutError::Timeout)
-                    ) {
-                        break;
                     }
                 }
             })

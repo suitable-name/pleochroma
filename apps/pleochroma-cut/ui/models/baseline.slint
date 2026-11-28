@@ -12,7 +12,7 @@
 // One figure of the strip: its short name, the current value with the signed change, and how
 // the change reads.
 export struct BaselineCell {
-    // "Bril.", "Wind.", "Ext.", "Fire", "Scint.", "Contr.", "Yield", "Warn." or a tilt average.
+    // "Bril.", "Wind.", "Ext.", "Fire", "Scint.", "Contr.", "Yield", "Prob. Facets" or a tilt average.
     short_label: string,
     // The current value and the change since the Baseline, e.g. "21.0 % +1.8".
     text: string,
@@ -20,7 +20,7 @@ export struct BaselineCell {
     tone: int,
     // The Baseline and current values, or why the change is about the same.
     tooltip: string,
-    // --- R3A --- The pieces of `text` for the Edit viewport's figures card, in Live Render's order.
+    // --- R3A --- The pieces of `text` for the viewport's figures card, in the view-only card's order.
     // The full name ("Brilliance").
     name: string,
     // The current value alone ("21.0 %").

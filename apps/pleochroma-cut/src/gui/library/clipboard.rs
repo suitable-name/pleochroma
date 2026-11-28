@@ -192,7 +192,7 @@ fn build_curve_data_csv(ui: &MainWindow) -> String {
     csv
 }
 
-/// The figures of the Live Render card as `metrics_copy_text` prints them.
+/// The figures of the picture's face-up card as `metrics_copy_text` prints them.
 struct MetricsFigures {
     /// Brilliance, percent.
     brilliance: f32,
@@ -210,7 +210,7 @@ struct MetricsFigures {
     zones_line: String,
 }
 
-/// The text the Live Render card copies: one line per figure, the Contrast line only when it is
+/// The text the picture's face-up card copies: one line per figure, the Contrast line only when it is
 /// measured and the Zones (ASET-style) line only when it is not empty.
 fn metrics_copy_text(figures: &MetricsFigures) -> String {
     let mut text = format!(

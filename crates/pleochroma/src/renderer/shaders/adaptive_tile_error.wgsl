@@ -26,7 +26,7 @@
 // weights) are literals on both sides, pinned against each other by a hardware test.
 //
 // Results agree with the CPU within f32 rounding of the whole chain (the test states the
-// tolerance); they are NOT bit-identical (f32 against f64, `pow` and trigonometry differ).
+// tolerance); they are NOT bit-identical (f32 against f64, the powers written as `exp(log(x) * e)`, and trigonometry differ).
 //
 // # No local arrays, every `var` initialised
 //
@@ -219,7 +219,8 @@ fn encode_channel(c: f32) -> f32 {
     }
     var encoded = linear * 12.92;
     if (linear > 0.0031308) {
-        encoded = fma(1.055, pow(linear, 1.0 / 2.4), -0.055);
+        // `linear` is above 0.0031308 here, so the logarithm is finite.
+        encoded = fma(1.055, exp(log(linear) * (1.0 / 2.4)), -0.055);
     }
     return clamp(encoded, 0.0, 1.0);
 }
@@ -248,12 +249,14 @@ fn srgb_channel_to_linear(c: f32) -> f32 {
     if (v <= 0.04045) {
         return v / 12.92;
     }
-    return pow((v + 0.055) / 1.055, 2.4);
+    // `v` is above 0.04045 here, so the base is positive and the logarithm is finite.
+    return exp(log((v + 0.055) / 1.055) * 2.4);
 }
 
 fn lab_f(t: f32) -> f32 {
     if (t > 0.008856451679035631) {
-        return pow(t, 1.0 / 3.0);
+        // `t` is above the Lab threshold here, so the logarithm is finite.
+        return exp(log(t) * (1.0 / 3.0));
     }
     return (903.2962962962963 * t + 16.0) / 116.0;
 }
@@ -403,6 +406,9 @@ fn adaptive_tile_error_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var max_error = 0.0;
     var lightness_sum = 0.0;
     var pixels = 0.0;
+    // A non-finite pixel error (`pixel_error > max_error` is false for NaN) makes the tile
+    // unmeasurable, so it never converges.
+    var non_finite = false;
     for (var y: u32 = y0; y < y1; y = y + 1u) {
         for (var x: u32 = x0; x < x1; x = x + 1u) {
             let base = (y * params.width + x) * 3u;
@@ -433,6 +439,9 @@ fn adaptive_tile_error_main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let lab_a = srgb_to_lab(tone_map(mean_a));
             let lab_b = srgb_to_lab(tone_map(mean_b));
             let pixel_error = delta_e_2000(lab_a, lab_b) * 0.5;
+            if (!finite(pixel_error)) {
+                non_finite = true;
+            }
             if (pixel_error > max_error) {
                 max_error = pixel_error;
             }
@@ -441,7 +450,7 @@ fn adaptive_tile_error_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    if (pixels < 0.5) {
+    if (pixels < 0.5 || non_finite) {
         tile_noise_out[slot] = MAX_FINITE;
         return;
     }

@@ -102,7 +102,7 @@ pub struct ColorVariant {
 /// The light path a face-up swatch of a tensor in `unit` is evaluated over.
 ///
 /// It is the `path_mm` argument of `color::body_color::body_colors`, for a stone
-/// `stone_width_mm` wide (0.0 or less: the 7 mm default), so the swatch shows what the render
+/// `stone_width_mm` wide (0.0 or less, NaN or infinite: the 7 mm default), so the swatch shows what the render
 /// shows face-up.
 ///
 /// * [`AbsorptionUnit::ModelUnit`]: one model unit at 7 mm (the swatch convention every
@@ -116,12 +116,9 @@ pub struct ColorVariant {
 /// path: pass it here as `stone_width_mm`.
 #[must_use]
 pub fn face_up_swatch_path(unit: AbsorptionUnit, stone_width_mm: f32) -> f64 {
+    // A NaN or infinite width is "not set", like 0.0 (`effective_stone_width_mm`).
     let width_mm = f64::from(crate::render_setup::effective_stone_width_mm(
-        if stone_width_mm.is_nan() {
-            0.0
-        } else {
-            stone_width_mm
-        },
+        stone_width_mm,
     ));
     let default_mm = f64::from(crate::render_setup::PHYSICS_DEFAULT_STONE_WIDTH_MM);
     match unit {

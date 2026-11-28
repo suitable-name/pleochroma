@@ -55,14 +55,10 @@
 //! read as zero, the original would count as a knife edge and the corner check would stop seeing
 //! them. The templates and the fixtures stay within a few times the stone, far from that.
 
-use super::Design;
+use super::{Design, is_girdle_angle};
 use glam::DVec3;
 use pleochroma::geometry::stone_metrics::SolidMesh;
 use std::ops::Range;
-
-/// Tiers this close to vertical (`|cos t|` at or below this) are girdle tiers. Matches
-/// `classify_blocks` and [`super::hinge`].
-const GIRDLE_COS_EPS: f64 = 1e-6;
 
 /// A wall's normal needs at least this much horizontal part to define a position along the wall.
 const MIN_HORIZONTAL_NORMAL: f64 = 1e-9;
@@ -182,8 +178,8 @@ pub struct GirdleWall<'a> {
 /// The live girdle walls of a solved, closed stone, in plane order.
 ///
 /// `ranges` are the tiers' plane ranges ([`super::hinge::tier_plane_ranges`]), `planes` the
-/// stone's planes and `mesh` the closed solid they bound. Every plane of a girdle tier (one
-/// within [`GIRDLE_COS_EPS`] of vertical) that has a facet ring on the solid is a live wall.
+/// stone's planes and `mesh` the closed solid they bound. Every plane of a girdle tier
+/// ([`is_girdle_angle`]) that has a facet ring on the solid is a live wall.
 pub fn girdle_walls<'a>(
     design: &'a Design,
     ranges: &'a [Range<usize>],
@@ -194,7 +190,7 @@ pub fn girdle_walls<'a>(
         .tiers
         .iter()
         .zip(ranges)
-        .filter(|(tier, _)| tier.angle_deg.abs().to_radians().cos().abs() <= GIRDLE_COS_EPS)
+        .filter(|(tier, _)| is_girdle_angle(tier.angle_deg))
         .flat_map(|(_, range)| range.clone())
         .filter_map(move |plane| {
             let &(normal, _) = planes.get(plane)?;

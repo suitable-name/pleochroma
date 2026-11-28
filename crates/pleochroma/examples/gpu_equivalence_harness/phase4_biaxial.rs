@@ -1,7 +1,7 @@
 //! Phase 4 (biaxial birefringence) checks: `BiaxialIndicatrix::{wave_indices,
-//! eigen_polarizations, mode_poynting_dir, resolve_entry_mode}` ULP budgets, the
-//! biaxial `pleochroic_channel_alpha` ULP budget, and Tier 3 statistical image
-//! comparison on Alexandrite, Topaz and Tanzanite.
+//! eigen_polarizations, mode_poynting_dir, resolve_entry_mode}` ULP budgets, the biaxial
+//! assigned-mode absorption ULP budget, the uniaxial absorption tensor on a biaxial stone, and
+//! Tier 3 statistical image comparison on Alexandrite, Topaz and Tanzanite.
 
 use pleochroma::renderer::gpu::{GpuContext, estimator_check, transport_check};
 
@@ -41,16 +41,17 @@ pub fn run_phase4_checks(ctx: &GpuContext) -> bool {
         "BiaxialIndicatrix::resolve_entry_mode",
         &transport_check::run_biaxial_resolve_entry_mode(ctx),
     );
-    let biaxial_pleochroic_passed = report_transport_ulp_check(
-        "pleochroic_channel_alpha (biaxial)",
-        &transport_check::run_biaxial_pleochroic(ctx),
-    );
     // Assigned-mode absorption, biaxial branch: the interior path's anisotropic branch uses
-    // it in place of `pleochroic_channel_alpha_biaxial`. See
-    // `transport_check::eigenmodes_biaxial::run_assigned_mode_alpha_biaxial`.
+    // it. See `transport_check::eigenmodes_biaxial::run_assigned_mode_alpha_biaxial`.
     let assigned_mode_alpha_biaxial_passed = report_transport_ulp_check(
         "assigned_mode_alpha (biaxial, P1)",
         &transport_check::run_assigned_mode_alpha_biaxial(ctx),
+    );
+    // Uniaxial absorption tensor on a biaxial host: the biaxial mode field against the tensor of
+    // each channel. See `transport_check::eigenmodes_biaxial::run_uniaxial_absorption_biaxial`.
+    let uniaxial_absorption_biaxial_passed = report_transport_ulp_check(
+        "assigned_mode_alpha (uniaxial tensor, biaxial host)",
+        &transport_check::run_uniaxial_absorption_biaxial(ctx),
     );
     let alexandrite_image_comparison_passed = report_image_comparison_material(
         "Alexandrite, biaxial trichroic",
@@ -70,8 +71,8 @@ pub fn run_phase4_checks(ctx: &GpuContext) -> bool {
         && eigen_polarization_passed
         && mode_poynting_passed
         && resolve_entry_mode_passed
-        && biaxial_pleochroic_passed
         && assigned_mode_alpha_biaxial_passed
+        && uniaxial_absorption_biaxial_passed
         && alexandrite_image_comparison_passed
         && topaz_image_comparison_passed
         && tanzanite_image_comparison_passed

@@ -2,7 +2,7 @@
 //!
 //! A located point becomes a small closed shell of a given radius in mm, in the rough's frame,
 //! ready for [`add_inclusion_points`](crate::rough_plan::shape::hull::add_inclusion_points). The
-//! margin that goes with it is the larger of the fixed default and twice the measured uncertainty,
+//! margin that goes with it is the larger of the fixed default and twice the position uncertainty,
 //! so a poorly located inclusion keeps stones further away.
 
 use glam::DVec3;
@@ -11,12 +11,12 @@ use super::{
     shapes::sphere_shell,
     triangulate::{Located, LocatedPolyline},
 };
-use crate::rough_plan::shape::{HullError, MeshError, RoughBase, RoughMesh, hull};
+use crate::rough_plan::shape::{MeshError, RoughMesh};
 
 /// The inclusion margin used when nothing better is known, in mm.
 pub const DEFAULT_MARGIN_MM: f64 = 0.3;
 
-/// The margin for an inclusion located with this RMS uncertainty: `max(0.3, 2 * rms)` in mm.
+/// The margin for an inclusion located with this uncertainty: `max(0.3, 2 * u)` in mm.
 #[must_use]
 pub const fn suggested_margin_mm(rms_mm: f64) -> f64 {
     let doubled = 2.0 * rms_mm;
@@ -50,10 +50,16 @@ impl InclusionShell {
 }
 
 impl Located {
-    /// The margin suggested for this point, `max(0.3, 2 * rms)` in mm.
+    /// The margin suggested for this point, `max(0.3, 2 * u)` in mm, with `u` the larger of the
+    /// ray residual and the position uncertainty.
     #[must_use]
     pub const fn suggested_margin_mm(&self) -> f64 {
-        suggested_margin_mm(self.rms_mm)
+        let spread = if self.uncertainty_mm > self.rms_mm {
+            self.uncertainty_mm
+        } else {
+            self.rms_mm
+        };
+        suggested_margin_mm(spread)
     }
 
     /// The point as a small closed shell around it (an icosahedron whose faces touch a sphere of
@@ -73,23 +79,6 @@ impl LocatedPolyline {
     /// The margin suggested for a polyline: the one its least certain vertex asks for, in mm.
     #[must_use]
     pub fn suggested_margin_mm(&self) -> f64 {
-        suggested_margin_mm(self.worst_rms_mm())
+        suggested_margin_mm(self.worst_rms_mm().max(self.worst_uncertainty_mm()))
     }
-}
-
-/// Adds the located point to the rough `base` as an inclusion of the given radius, with the
-/// suggested margin.
-///
-/// # Errors
-///
-/// [`HullError`] when the inclusion does not fit in the rough (it reaches the surface, or lies
-/// outside), or the base is not an imported mesh; see
-/// [`add_inclusion_points`](hull::add_inclusion_points).
-pub fn add_located_point(
-    base: &RoughBase,
-    located: &Located,
-    radius_mm: f64,
-) -> Result<RoughBase, HullError> {
-    let shell = located.to_shell(radius_mm);
-    hull::add_inclusion_points(base, &shell.points, &shell.triangles, shell.margin_mm)
 }

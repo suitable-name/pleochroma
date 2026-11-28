@@ -102,7 +102,7 @@ fn fixture() -> (Design, Design, OptimizeCandidate) {
         })
         .collect();
     let provenance = OptimizationProvenance {
-        source: authoring_identity(&original).unwrap(),
+        source: authoring_identity(&original).unwrap().into(),
         candidate: authoring_identity(&accepted).unwrap(),
         scoring: "geometry-only fixture".into(),
         policy: PreservationPolicy::OPTIMIZE,
@@ -126,6 +126,7 @@ fn fixture() -> (Design, Design, OptimizeCandidate) {
         score: 0.0,
         tone: None,
         yield_loss_pct: 0.0,
+        look: None,
     };
     (original, accepted, candidate)
 }

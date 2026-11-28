@@ -251,7 +251,7 @@ fn step_from_row(
     let signature = signature_of(design, side, &row, &indices);
     let is_concave = row.concave.is_some();
     let code = row.label().to_owned();
-    let instruction = row.instruction();
+    let instruction = row.instruction_on_gear(design.meta.gear_teeth_abs());
     CuttingStep {
         number: position + 1,
         key,

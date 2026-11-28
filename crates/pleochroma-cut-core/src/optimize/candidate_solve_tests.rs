@@ -5,22 +5,11 @@
 
 use super::*;
 use crate::{
-    design::{ConstraintTier, ScheduleMeta},
     manufacturability::check_manufacturability,
     meet_preservation::MeetPreservationBaseline,
-    optimize::constrained::FeasibleSpace,
-    preform::PreformSpec,
+    optimize::{constrained::FeasibleSpace, tests::fixtures::brilliant},
 };
 use std::{collections::BTreeMap, sync::Arc};
-
-/// The standard round brilliant in a rough deep enough that the preform never touches it.
-fn brilliant() -> Design {
-    Design::new(
-        PreformSpec::block(2.0, 1.0, 4.0),
-        ScheduleMeta::standard_round_brilliant(),
-        ConstraintTier::standard_round_brilliant(),
-    )
-}
 
 /// Everything one evaluation borrows: a feasible space captured on the brilliant, and the fixed
 /// settings of a default run.
@@ -72,6 +61,8 @@ impl Fixture {
             guard: None,
             shape_target: None,
             preform_volume: preform_volume(&self.design),
+            look_gate: None,
+            look_badges: None,
         }
     }
 
@@ -80,13 +71,14 @@ impl Fixture {
     }
 
     /// [`evaluate_candidate_controlled`] of `design` with the pre-solve `presolved`.
-    fn evaluate(&self, design: &Design, presolved: Option<Vec<SolvedTier>>) -> CandidateOutcome {
+    fn evaluate(&self, design: &Design, presolved: Option<Certified>) -> CandidateOutcome {
         evaluate_candidate_controlled(
-            design,
+            Cow::Borrowed(design),
             &self.material,
             &self.weights,
             &self.warnings,
             LightingPreset::IsoHemisphere,
+            None,
             None,
             None,
             preform_volume(design),
@@ -138,7 +130,23 @@ fn the_reused_solve_scores_the_bits_a_fresh_solve_scored() {
         .expect("the brilliant's own seed is feasible");
 
     let fresh = accepted_score(&fixture.evaluate(&projected, None));
-    let reused = accepted_score(&fixture.evaluate(&projected, Some(tiers)));
+    let reused = accepted_score(&fixture.evaluate(
+        &projected,
+        Some(Certified {
+            solved: tiers,
+            geometry: None,
+        }),
+    ));
+    let (_, certified) = fixture
+        .feasible()
+        .project_certified(&fixture.design, &fixture.space, None)
+        .expect("the brilliant's own seed is feasible");
+    assert!(
+        certified.geometry.is_some(),
+        "the gate hands its arrangement over"
+    );
+    let shared = accepted_score(&fixture.evaluate(&projected, Some(certified)));
+    assert_eq!(shared.to_bits(), fresh.to_bits());
     let in_context = accepted_score(&evaluate_in_context(&fixture.design, &ctx));
     assert_eq!(reused.to_bits(), fresh.to_bits());
     assert_eq!(in_context.to_bits(), fresh.to_bits());

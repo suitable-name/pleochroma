@@ -12,6 +12,10 @@ documentation = "https://docs.rs/pleochroma-cut"
 keywords = ["gemstone", "faceting", "gui", "slint", "rendering"]
 categories = ["gui", "graphics", "rendering"]
 publish = { workspace = true }
+# The help window's pictures (assets/help, about 9 MB of PNG) are built into the program from the
+# repository, but would push the published package over the registry's size limit. A package
+# without them builds (build.rs lists whatever is in the folder) and shows captions instead.
+exclude = ["assets/help/"]
 
 [lib]
 name = "pleochroma_cut"
@@ -52,8 +56,9 @@ pleochroma-dispatch = { workspace = true }
 # The editor-core crate -- preform, editable cutting instructions, and undo/redo, see
 # `pleochroma-cut-core`'s own module doc comment. A plain, non-optional dependency:
 # an ordinary build always wires up the Edit tab, so nothing gates this crate
-# behind a feature.
-pleochroma-cut-core = { workspace = true }
+# behind a feature. The `photo-decode` feature turns on the photo decoders that the rough
+# color wizard calls (`rough_plan::photometry::decode_file` and its siblings).
+pleochroma-cut-core = { workspace = true, features = ["photo-decode"] }
 # The pure-CPU solid rasterizer and 2D faceting diagram (`raster`, `diagram2d`,
 # `facet_map`, `mesh_cache`, `edges_layer`, `pixel_font`, the pure `live_update`
 # replan planner) -- `gui::solid_preview` re-exports every module here at its old
@@ -218,6 +223,10 @@ winresource = { workspace = true }
 # `ui_screens`; the other targets keep the mock renderer. `recording` adds the video recorder
 # (cursor, ripples, ffmpeg sink, captions) for `tutorial_videos`.
 uiprobe = { workspace = true, features = ["screenshots", "recording"] }
+# `Design::concave_fixture`, for the tests of this crate.
+pleochroma-cut-core = { workspace = true, features = ["test-fixtures"] }
+# The old-layout import test opens a raw SQLite file.
+rusqlite = { workspace = true }
 
 # The three UI targets run only on command, like the GPU equivalence harness: `test = false`
 # keeps them out of `cargo test` / `--tests` / `--all-targets` (so also out of a workspace

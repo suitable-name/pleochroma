@@ -70,7 +70,7 @@ fn parse_coordinate(text: &str, axis: &str) -> Result<Option<f64>, String> {
         .ok_or_else(|| {
             format!(
                 "The inclusion's {axis} position must be a number in mm. Leave it empty for the \
-                 rough's centre."
+                 rough's center."
             )
         })
 }

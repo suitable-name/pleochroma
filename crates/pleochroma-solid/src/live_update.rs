@@ -12,7 +12,9 @@
 //!    previews instantly regardless of tier count. Checked first, unconditionally.
 //! 2. **Fresh.** At least one tier is free, `last_solved` is aligned with `design`'s
 //!    current tier count (the precondition `resolve_dirty` panics on otherwise), and
-//!    [`DirtySolver::resolve_dirty`] finishes within `budget`.
+//!    [`DirtySolver::resolve_dirty`] finishes within `budget`. The real solver's
+//!    `resolve_dirty` is a full solve of the design (neither `last_solved` nor the dirty set
+//!    changes its result or its cost), so this tier is no cheaper than the full solve below.
 //! 3. **Stale.** Same call as tier 2, but wall time exceeds `budget`. The solve can't
 //!    be interrupted mid-flight, so "over budget" is only known once the result is in
 //!    hand. That fresh result is still chained forward as [`PreviewPlan::solved`] (so
@@ -21,7 +23,8 @@
 //!    `pending` names every dirty tier, for the caller's overlay.
 //!
 //! `last_solved` missing or misaligned (an `AddTier`/`RemoveTier` edit, which can
-//! never resolve as a subgraph) falls back to a full [`pleochroma_cut_core::Design::solve`];
+//! never resolve against the earlier masts) falls back to a full
+//! [`pleochroma_cut_core::Design::solve`];
 //! a successful full solve is authoritative regardless of timing, reported
 //! [`Freshness::Fresh`] too. Either path failing with [`pleochroma_cut_core::DesignSolveError`]
 //! reports [`Freshness::Unsolvable`], falling back to the `last_solved` planes when they
@@ -116,7 +119,7 @@ impl DirtySolver for RealSolver {
 pub enum Freshness {
     /// No solver call was made.
     Pinned,
-    /// Solved within budget (subgraph or full).
+    /// Solved within budget.
     Fresh,
     /// `pending` is the `dirty` set, for the caller's overlay/banner.
     Stale { pending: BTreeSet<usize> },
@@ -414,9 +417,10 @@ fn masts_from_pinned_tiers(design: &Design) -> Vec<SolvedTier> {
 /// Chooses which geometry to draw after an edit -- see the module doc comment for the
 /// three tiers this implements.
 ///
-/// `dirty` is the set of tier indices the triggering edit touched (see
-/// `pleochroma_cut_core::resolve::affected_tiers`); `last_solved` is the previous call's
-/// [`PreviewPlan::solved`], or `None` after an `AddTier`/`RemoveTier` edit.
+/// `dirty` is the set of tier indices the triggering edit touched; `last_solved` is the
+/// previous call's [`PreviewPlan::solved`], or `None` after an `AddTier`/`RemoveTier` edit.
+/// The solve of an aligned `last_solved` is a full solve of the design: `dirty` and
+/// `last_solved` do not make it cheaper, and only the alignment check uses them.
 ///
 /// `clock` is only read around the tier-2/3 [`DirtySolver::resolve_dirty`] call --
 /// see the module doc comment for why this takes an injected [`Clock`] rather than
@@ -496,7 +500,7 @@ pub fn plan_preview_limited(
             }
             Err(err) => {
                 // `last_solved` is `None` or misaligned here (an aligned one took the
-                // dirty-subgraph path above), so it cannot describe this design's tiers.
+                // `resolve_dirty` path below), so it cannot describe this design's tiers.
                 // `planes_for_display` draws nothing for it instead of panicking, since a
                 // panic would kill the plan worker. The renderer keeps its last closed
                 // stone and shows the status. The rough needs no masts, so it is drawn.

@@ -1,7 +1,7 @@
 //! The camera sensitivity matrix and tier 1 (measured) import.
 
 use super::{
-    GRID_LEN, GRID_STEP_NM, SpectralError,
+    GRID_FIRST_NM, GRID_LEN, GRID_STEP_NM, SpectralError,
     csv::{parse_table, resample_to_grid},
     grid_wavelength_nm,
 };
@@ -34,7 +34,35 @@ pub(super) const fn trapezoid_weight(index: usize) -> f64 {
     }
 }
 
+/// Linear interpolation of a curve on the 380 to 780 nm, 5 nm grid; 0 outside.
+#[must_use]
+pub(super) fn interpolate_on_grid(values: &[f64; GRID_LEN], lambda_nm: f64) -> f64 {
+    let position = (lambda_nm - GRID_FIRST_NM) / GRID_STEP_NM;
+    if !(0.0..=(GRID_LEN - 1) as f64).contains(&position) {
+        return 0.0;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "position is checked to lie in 0..=GRID_LEN-1 above, so the floor is a small non-negative index"
+    )]
+    let lo = (position.floor() as usize).min(GRID_LEN - 2);
+    let t = position - lo as f64;
+    (values[lo + 1] - values[lo]).mul_add(t, values[lo])
+}
+
 impl CameraResponse {
+    /// The sensitivity of channel `channel` (0 red, 1 green, 2 blue) at `lambda_nm`, linearly
+    /// interpolated; 0 outside 380 to 780 nm.
+    ///
+    /// # Panics
+    ///
+    /// When `channel` is not 0, 1 or 2.
+    #[must_use]
+    pub fn sensitivity_at(&self, channel: usize, lambda_nm: f64) -> f64 {
+        interpolate_on_grid(&self.sensitivity[channel], lambda_nm)
+    }
+
     /// Wrap an already-gridded matrix. Values must be finite (matrix-derived responses may be
     /// negative, so no sign check is made here).
     ///
@@ -74,7 +102,10 @@ impl CameraResponse {
     /// Tier 1: import a CSV with columns `wavelength_nm, r, g, b`.
     ///
     /// Any spacing; delimiters comma, semicolon, tab or blanks; `#` comments and one header
-    /// line are skipped. Resampled linearly onto the grid (0 outside the source range).
+    /// line are skipped. A line with a semicolon or a tab reads a comma as the decimal
+    /// separator (`12,5` is 12.5); every data row must hold exactly four numbers. Resampled
+    /// linearly onto the grid (0 outside the source range; a table finer than the grid is
+    /// averaged over each grid cell).
     ///
     /// # Errors
     /// See [`SpectralError`].

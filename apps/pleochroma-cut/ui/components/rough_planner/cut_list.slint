@@ -246,7 +246,7 @@ component CutRowItem inherits Rectangle {
             CutNum {
                 prefix: "A";
                 label: "Setback A (mm)";
-                hint: "How far from the edge or corner the cut starts, along the first side, in millimetres.";
+                hint: "How far from the edge or corner the cut starts, along the first side, in millimeters.";
                 autofocus: RoughPlanModel.focus_cut_row == root.index;
                 autofocused => { root.reveal_pending = true; }
                 text: root.cut.a;
@@ -258,7 +258,7 @@ component CutRowItem inherits Rectangle {
             CutNum {
                 prefix: "B";
                 label: "Setback B (mm)";
-                hint: "How far from the edge or corner the cut starts, along the second side, in millimetres.";
+                hint: "How far from the edge or corner the cut starts, along the second side, in millimeters.";
                 text: root.cut.b;
                 editable: !RoughPlanModel.running;
                 edited(t) => { RoughPlanModel.cut_field_edited(root.index, 1, t); }
@@ -279,7 +279,7 @@ component CutRowItem inherits Rectangle {
             CutNum {
                 prefix: "A";
                 label: "Setback A (mm)";
-                hint: "How far from the edge or corner the cut starts, along the first side, in millimetres.";
+                hint: "How far from the edge or corner the cut starts, along the first side, in millimeters.";
                 autofocus: RoughPlanModel.focus_cut_row == root.index;
                 autofocused => { root.reveal_pending = true; }
                 text: root.cut.a;
@@ -291,7 +291,7 @@ component CutRowItem inherits Rectangle {
             CutNum {
                 prefix: "B";
                 label: "Setback B (mm)";
-                hint: "How far from the edge or corner the cut starts, along the second side, in millimetres.";
+                hint: "How far from the edge or corner the cut starts, along the second side, in millimeters.";
                 text: root.cut.b;
                 editable: !RoughPlanModel.running;
                 edited(t) => { RoughPlanModel.cut_field_edited(root.index, 1, t); }
@@ -301,7 +301,7 @@ component CutRowItem inherits Rectangle {
             CutNum {
                 prefix: "C";
                 label: "Setback C (mm)";
-                hint: "How far from the corner the cut starts, along the third side, in millimetres.";
+                hint: "How far from the corner the cut starts, along the third side, in millimeters.";
                 text: root.cut.c;
                 editable: !RoughPlanModel.running;
                 edited(t) => { RoughPlanModel.cut_field_edited(root.index, 2, t); }
@@ -344,7 +344,7 @@ component CutRowItem inherits Rectangle {
             CutNum {
                 prefix: "D";
                 label: "Depth (mm)";
-                hint: "How deep the face cuts into the rough, in millimetres.";
+                hint: "How deep the face cuts into the rough, in millimeters.";
                 text: root.cut.depth;
                 editable: !RoughPlanModel.running;
                 edited(t) => { RoughPlanModel.cut_field_edited(root.index, 5, t); }

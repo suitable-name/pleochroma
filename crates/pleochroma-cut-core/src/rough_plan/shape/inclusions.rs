@@ -33,8 +33,11 @@ use std::{
 };
 
 use super::{
-    HullError, MAX_MESH_TRIANGLES, MeshError, RoughBase, RoughMesh, RoughModel, ShapeError,
-    hull::{self, InclusionInfo, MAX_INCLUSIONS, MeshParts, convex_outer_mesh},
+    HullError, MeshError, RoughBase, RoughMesh, RoughModel, ShapeError,
+    hull::{
+        self, FNV_START, InclusionInfo, MAX_INCLUSIONS, MeshParts, combine_inclusions,
+        convex_outer_mesh, fnv_fold,
+    },
 };
 
 /// How many derived meshes the registry keeps. A build is deterministic, so a mesh that
@@ -107,16 +110,6 @@ impl PartialEq for InclusionSet {
 
 impl Eq for InclusionSet {}
 
-/// FNV-1a over `words`, folded into `hash`.
-fn fnv(mut hash: u64, words: impl IntoIterator<Item = u64>) -> u64 {
-    for value in words {
-        for byte in value.to_le_bytes() {
-            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
-        }
-    }
-    hash
-}
-
 /// A count as a hash word.
 fn word(count: usize) -> u64 {
     u64::try_from(count).unwrap_or(u64::MAX)
@@ -124,21 +117,21 @@ fn word(count: usize) -> u64 {
 
 /// The content id of `shells`: their vertices and triangles, bit for bit.
 fn content_id(shells: &[RoughMesh]) -> u64 {
-    let mut hash = fnv(0xcbf2_9ce4_8422_2325, [word(shells.len())]);
+    let mut hash = fnv_fold(FNV_START, [word(shells.len())]);
     for shell in shells {
-        hash = fnv(
+        hash = fnv_fold(
             hash,
             [word(shell.vertices().len()), word(shell.triangles().len())],
         );
         // `+ 0.0` turns a negative zero into a zero, which compares equal but hashes apart.
-        hash = fnv(
+        hash = fnv_fold(
             hash,
             shell
                 .vertices()
                 .iter()
                 .flat_map(|v| v.to_array().map(|c| (c + 0.0).to_bits())),
         );
-        hash = fnv(
+        hash = fnv_fold(
             hash,
             shell.triangles().iter().flatten().map(|&i| u64::from(i)),
         );
@@ -237,34 +230,22 @@ impl InclusionSet {
     /// extents of its bounding box, in the base frame).
     #[must_use]
     pub fn infos(&self) -> Vec<InclusionInfo> {
-        self.shells()
-            .iter()
-            .map(|body| {
-                let (lo, hi) = body.bounds();
-                InclusionInfo {
-                    volume_mm3: body.volume(),
-                    centre_mm: (lo + hi) * 0.5,
-                    extents_mm: hi - lo,
-                }
-            })
-            .collect()
+        self.shells().iter().map(InclusionInfo::of).collect()
     }
 
-    /// The set with every length multiplied by `factor`, as Fit to weight scales the rough.
-    ///
-    /// An unusable factor (not finite and positive) leaves the set as it is; the base it goes
-    /// with is invalid then anyway.
+    /// The set with every length multiplied by `factor`, as Fit to weight scales the rough;
+    /// `None` when `factor` is not finite and positive or a shell cannot be scaled.
     #[must_use]
-    pub fn scaled(&self, factor: f64) -> Self {
+    pub fn try_scaled(&self, factor: f64) -> Option<Self> {
         if self.is_empty() {
-            return Self::EMPTY;
+            return Some(Self::EMPTY);
         }
         let scaled: Option<Vec<RoughMesh>> = self
             .shells()
             .iter()
             .map(|shell| shell.scaled(factor))
             .collect();
-        scaled.map_or_else(|| self.clone(), Self::from_shells)
+        scaled.map(Self::from_shells)
     }
 
     /// The set with `extra` shells (already grown) after its own.
@@ -408,14 +389,8 @@ fn derived_mesh(
 /// inclusions are already invalid.
 const fn hull_error_of(error: &ShapeError) -> HullError {
     match *error {
-        ShapeError::Inclusion { index, reason } => HullError::Inclusion(match reason {
-            InclusionFault::Outside => MeshError::InclusionOutside(index),
-            InclusionFault::ReachesSurface => MeshError::InclusionReachesSurface(index),
-            InclusionFault::Overlap => MeshError::InclusionsOverlap,
-            InclusionFault::TooComplex => MeshError::TooManyTriangles(MAX_MESH_TRIANGLES + 1),
-            InclusionFault::Unusable | InclusionFault::NotForBase => MeshError::Degenerate,
-        }),
-        _ => HullError::OuterUnusable(MeshError::Degenerate),
+        ShapeError::Inclusion { index, reason } => HullError::ExistingInclusion { index, reason },
+        _ => HullError::BaseInvalid,
     }
 }
 
@@ -476,10 +451,13 @@ impl RoughModel {
     ///
     /// # Errors
     ///
-    /// As [`hull::add_inclusion_meshes`]: [`HullError::Inclusion`] for a body that does not fit
-    /// or when the inclusions it already has do not fit, [`HullError::InclusionTooClose`] for
-    /// one that fits only without its margin, [`HullError::TooManyInclusions`], and
-    /// [`HullError::OuterUnusable`] when the outline cannot be meshed.
+    /// As [`hull::add_inclusion_meshes`]: [`HullError::Inclusion`] for a body that does not fit,
+    /// [`HullError::InclusionTooClose`] for one that fits only without its margin,
+    /// [`HullError::BadMargin`] for a margin that is negative or not a number,
+    /// [`HullError::ExistingInclusion`] when an inclusion the rough already has no longer fits
+    /// it, [`HullError::BaseInvalid`] when the base cannot be used,
+    /// [`HullError::TooManyInclusions`], and [`HullError::OuterUnusable`] when the outline
+    /// cannot be meshed.
     pub fn with_inclusions_added(
         &self,
         bodies: &[RoughMesh],
@@ -500,30 +478,10 @@ impl RoughModel {
         self.check_inclusions()
             .map_err(|error| hull_error_of(&error))?;
         // The outer mesh has no shells: each body is checked against the surface alone, and
-        // the combined build below checks it against every shell, so a body that crosses an
+        // the combined build checks it against every shell, so a body that crosses or wraps an
         // existing inclusion is refused here rather than left as an error of the model.
         let outer = outer_mesh(&self.base).map_err(|error| hull_error_of(&error))?;
-        let mut grown = Vec::with_capacity(bodies.len());
-        for (k, body) in bodies.iter().enumerate() {
-            // The body as given is checked first, so reaching the surface is not blamed on the
-            // margin.
-            outer
-                .check_inclusion(body, k)
-                .map_err(HullError::Inclusion)?;
-            grown.push(body.grown(margin_mm).map_err(HullError::Inclusion)?);
-        }
-        let mut all = self.inclusions.shells().to_vec();
-        all.extend(grown);
-        let combined = RoughMesh::with_inclusions(&outer, &all).map_err(|error| match error {
-            MeshError::InclusionOutside(_)
-            | MeshError::InclusionReachesSurface(_)
-            | MeshError::InclusionsOverlap
-                if margin_mm > 0.0 =>
-            {
-                HullError::InclusionTooClose
-            }
-            other => HullError::Inclusion(other),
-        })?;
+        let combined = combine_inclusions(&outer, self.inclusions.shells(), bodies, margin_mm)?;
         model.inclusions = InclusionSet::from_meshes(combined.inclusions().to_vec())?;
         // The combined mesh is the one the model's next `mesh()` would build: register it.
         store(&model.base, model.inclusions.id(), Arc::new(combined));

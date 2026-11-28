@@ -10,7 +10,10 @@
 
 use glam::Vec3;
 
-use super::{GpuFrameRenderer, GpuFrameScene, classify_material_with_tables, material_class};
+use super::{
+    GpuFrameRenderer, GpuFrameScene, classify_material_with_tables, material_class,
+    tables_supported_by,
+};
 use crate::{
     geometry::cuts::StandardGemCuts,
     optics::{
@@ -19,9 +22,9 @@ use crate::{
         tables::OpticsTables,
     },
     renderer::gpu::{
-        GpuContext,
         event_wavefront::{EventWavefrontRenderer, compare::compare_frames},
         merge_tests::renderer_or_skip,
+        test_support::context_or_skip,
     },
 };
 
@@ -79,6 +82,10 @@ fn the_megakernel_reports_the_variant_it_ran_and_agrees_with_the_plain_one() {
     else {
         return;
     };
+    if !tables_supported_by(&renderer.ctx.device) {
+        println!("skipping the megakernel table test: this device declines the table kernel");
+        return;
+    }
     assert!(!renderer.optics_tables_in_use(), "nothing prepared yet");
 
     let plain = render_megakernel(&mut renderer, OpticsTables::Off);
@@ -96,9 +103,14 @@ fn the_megakernel_reports_the_variant_it_ran_and_agrees_with_the_plain_one() {
     let plain_class = classify_material_with_tables(&material, OpticsTables::Off);
     let table_class = classify_material_with_tables(&material, OpticsTables::On);
     assert_eq!(table_class, plain_class | material_class::OPTICS_TABLES);
+    // Whichever megakernel engine ran the chunks holds the pipeline of its class.
+    let holds = |class: u32| {
+        renderer.pipelines_specialised.contains_key(&class)
+            || renderer.staged.pipelines.contains_key(&class)
+            || renderer.sorted_holds_class(class)
+    };
     assert!(
-        renderer.pipelines_specialised.contains_key(&plain_class)
-            && renderer.pipelines_specialised.contains_key(&table_class),
+        holds(plain_class) && holds(table_class),
         "both variants hold their own pipeline"
     );
     assert_frames_agree(&plain, &tabled);
@@ -118,17 +130,13 @@ fn the_megakernel_reports_the_variant_it_ran_and_agrees_with_the_plain_one() {
 #[test]
 fn the_event_wavefront_reports_the_variant_it_ran_and_agrees_with_the_plain_one() {
     let name = "the_event_wavefront_reports_the_variant_it_ran_and_agrees_with_the_plain_one";
-    let ctx = match GpuContext::acquire() {
-        Ok(ctx) => ctx,
-        Err(error) => {
-            assert!(
-                !std::env::var("PLEOCHROMA_REQUIRE_GPU").is_ok_and(|value| value == "1"),
-                "{name}: PLEOCHROMA_REQUIRE_GPU=1 was set, but GPU acquisition failed: {error}"
-            );
-            println!("skipping {name}: no GPU adapter ({error})");
-            return;
-        }
+    let Some(ctx) = context_or_skip(name) else {
+        return;
     };
+    if !tables_supported_by(&ctx.device) {
+        println!("skipping {name}: this device declines the table kernels");
+        return;
+    }
     let mut renderer = EventWavefrontRenderer::new(ctx);
     let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
     let planes = StandardGemCuts::standard_round_brilliant();

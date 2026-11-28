@@ -16,7 +16,8 @@
 //! The solver's unit tests cover synthetic cases. This harness covers whether the solver
 //! reproduces real recorded masts.
 //!
-//! Run from the workspace root:
+//! Run from the workspace root (or pass `--db <path>`); the catalogue is opened read-only and a
+//! missing file ends the run with a message:
 //! ```text
 //! cargo run --profile probe -p pleochroma --example meet_solver_validation
 //! ```
@@ -39,7 +40,6 @@
 //! `rayon`, because `pleochroma` is kept near-dependency-free. Results are re-slotted by
 //! original row index, so the reported statistics do not depend on thread scheduling.
 
-use rusqlite::Connection;
 use std::collections::HashSet;
 
 mod db;
@@ -51,18 +51,67 @@ mod solve_real_mast;
 mod types;
 mod verified_extras;
 
-use db::{find_db_path, load_asc_rows};
+use db::{find_db_path, load_asc_rows, open_read_only};
 use run_and_report::run_and_report;
 use solve_ratio_anchored::{solve_one_ratio_anchored, solve_one_ratio_anchored_verified};
 use solve_real_mast::{solve_one, solve_one_verified};
 use types::AscRow;
 use verified_extras::{count_ratio_coverage_for_designs_without_asc, print_verified_extras};
 
+/// The command line: whether to run Reports C and D, and the catalogue path when given.
+struct Options {
+    verified: bool,
+    db_path: Option<String>,
+}
+
+/// Parses `[verified | --verified] [--db <path>]`; any other argument is an error.
+fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
+    let mut options = Options {
+        verified: false,
+        db_path: None,
+    };
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "verified" | "--verified" => options.verified = true,
+            "--db" => options.db_path = Some(args.next().ok_or("--db needs a path")?),
+            other => {
+                return Err(format!(
+                    "unknown argument `{other}` (usage: [verified] [--db <path>])"
+                ));
+            }
+        }
+    }
+    Ok(options)
+}
+
 fn main() {
-    let db_path = find_db_path();
+    let options = match parse_args(std::env::args().skip(1)) {
+        Ok(options) => options,
+        Err(message) => {
+            eprintln!("meet_solver_validation: {message}");
+            std::process::exit(2);
+        }
+    };
+    let db_path = find_db_path(options.db_path.as_deref()).unwrap_or_else(|message| {
+        eprintln!("meet_solver_validation: {message}");
+        std::process::exit(2);
+    });
     println!("Using database: {db_path}");
-    let conn = Connection::open(&db_path).expect("open facet_diagrams.sqlite");
-    let rows = load_asc_rows(&conn);
+    let conn = open_read_only(&db_path).unwrap_or_else(|message| {
+        eprintln!("meet_solver_validation: {message}");
+        std::process::exit(2);
+    });
+    let loaded = load_asc_rows(&conn);
+    if loaded.dropped > 0 {
+        eprintln!(
+            "meet_solver_validation: WARNING: {} row(s) of attached_files dropped because a column \
+             did not convert; the first error: {}",
+            loaded.dropped,
+            loaded.first_error.as_deref().unwrap_or("?")
+        );
+    }
+    let rows = loaded.rows;
     println!(
         "Loaded {} attached .asc rows from the database.",
         rows.len()
@@ -115,7 +164,7 @@ fn main() {
     );
 
     // Reports C and D are opt-in (`verified` argument), see the module doc.
-    if std::env::args().any(|a| a == "verified") {
+    if options.verified {
         let results = run_and_report(
             "REPORT C -- externally verified: Report A anchoring plus the printed-proportion \
              repair search (solve_meet_points_verified; pass `verified` to run this)",

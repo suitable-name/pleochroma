@@ -1,0 +1,251 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { CuttingTableModel } from "../models/cutting_table.slint";
+import { EditorModel } from "../models/editor.slint";
+import { GuideModel } from "../models/guide.slint";
+import { LibraryModel } from "../models/library.slint";
+import { RenderJobsModel } from "../models/render_jobs.slint";
+import { SweepModel } from "../models/sweep.slint";
+import { ViewportModel } from "../models/viewport.slint";
+import { CtChip } from "cutting_table.slint";
+import { KitButton, KitIcon, KitIcons } from "kit/kit.slint";
+
+// The Tiers tab while the picture shows a library design or a render job's view
+// (`ViewportModel.view_owner` 2 or 3): the steps of that design as a read-only list, the rows of
+// `LibraryModel.current_angles`, in cutting order. Nothing here edits a tier.
+//
+// While `ViewportModel.view_only_reason` is not 0, one line above the list says why the design is
+// held view-only instead of opened for editing, with the buttons that answer it:
+//  * 1 the open design has unsaved changes and the selected row is another design: "Back to <name>"
+//    and "Edit This Design". The row the open design was loaded from never shows this line, with
+//    or without unsaved changes: it is the open design, and the picture stays with it;
+//  * 2 an action is running: "Back to <name>";
+//  * 3 the design cannot be opened (`ViewportModel.view_only_text`): "Back to <name>" while a
+//    design is open;
+//  * 4 a render job's view: "Back to my view".
+// "Back to <name>" raises `back_to_design` (`MainWindow.edit_view_entered`: hand the picture back to
+// the editor's design, load nothing). "Edit This Design" is File > Load Selected, which asks what
+// to do with the unsaved changes.
+export component LibraryTiersView inherits Rectangle {
+    callback back_to_design();
+
+    property <int> reason: ViewportModel.view_only_reason;
+    property <string> open_name: EditorModel.design_label;
+    // What is running, in the words of the line ("while Optimize runs").
+    property <string> action_name: EditorModel.busy_action != ""
+        ? EditorModel.busy_action
+        : (SweepModel.running ? "the Angle Sweep" : "an action");
+    property <string> line_text: root.reason == 1
+        ? "This library design is shown view-only: " + root.open_name + " has unsaved changes."
+        : (root.reason == 2
+            ? "This library design is shown view-only while " + root.action_name + " runs."
+            : (root.reason == 3
+                ? ViewportModel.view_only_text
+                : RenderJobsModel.job_view_title
+                    + (RenderJobsModel.job_view_subtitle != "" ? ". " + RenderJobsModel.job_view_subtitle : "")));
+    // A button to go back: to the open design, or from a job's view to the own stone.
+    property <bool> has_back: root.reason == 1 || root.reason == 2 || root.reason == 4
+        || (root.reason == 3 && EditorModel.has_design);
+    property <bool> has_edit: root.reason == 1;
+    // The line's height: two text lines and, with a button, the button row.
+    property <length> line_height: 32px + (root.has_back ? 36px : 0px) + 16px;
+
+    background: transparent;
+
+    VerticalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 4px;
+        padding-bottom: 12px;
+        spacing: 8px;
+        alignment: stretch;
+
+        if root.reason != 0: Rectangle {
+            height: root.line_height;
+            border-radius: 8px;
+            background: Theme.accent-cyan-surface;
+            border-width: 1px;
+            border-color: Theme.accent-cyan;
+            accessible-role: AccessibleRole.text;
+            accessible-label: root.line_text;
+
+            VerticalLayout {
+                padding-left: 12px;
+                padding-right: 8px;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                spacing: 4px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    height: 32px;
+                    VerticalLayout {
+                        alignment: center;
+                        KitIcon { d: KitIcons.info; size: 14px; ink: Theme.accent-cyan; }
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        text: root.line_text;
+                        font-size: 12px;
+                        color: Theme.text-primary;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        accessible-role: AccessibleRole.none;
+                    }
+                }
+                if root.has_back: HorizontalLayout {
+                    spacing: 8px;
+                    height: 32px;
+                    alignment: end;
+                    if root.reason != 4: KitButton {
+                        h: 30px;
+                        text: "Back to " + root.open_name;
+                        hint: "Show your open design again. Nothing is loaded.";
+                        clicked => { root.back_to_design(); }
+                    }
+                    if root.reason == 4: KitButton {
+                        h: 30px;
+                        text: "Back to my view";
+                        hint: "Show your own stone and look again.";
+                        clicked => { RenderJobsModel.back_to_my_view(); }
+                    }
+                    if root.has_edit: KitButton {
+                        h: 30px;
+                        kind: 1;
+                        text: "Edit This Design";
+                        enabled: GuideModel.allows_file_ops() && LibraryModel.selected_entry_id >= 0;
+                        hint: "Open this library design for editing. You are asked what to do with the unsaved changes.";
+                        clicked => { EditorModel.load_selected(); }
+                    }
+                }
+            }
+        }
+
+        // Column headings, on the rows' grid.
+        HorizontalLayout {
+            height: 20px;
+            padding-left: 12px;
+            padding-right: 12px;
+            spacing: 12px;
+            Text { width: 26px; text: "#"; font-size: 11px; font-weight: 700; color: Theme.text-muted; horizontal-alignment: right; vertical-alignment: center; }
+            Rectangle { width: 4px; }
+            Text { width: 64px; text: "FACET"; font-size: 11px; font-weight: 700; color: Theme.text-muted; vertical-alignment: center; }
+            Text { width: 76px; text: "ANGLE"; font-size: 11px; font-weight: 700; color: Theme.text-muted; vertical-alignment: center; }
+            Text { horizontal-stretch: 3; min-width: 0px; text: "INDICES"; font-size: 11px; font-weight: 700; color: Theme.text-muted; vertical-alignment: center; overflow: elide; }
+            Text { horizontal-stretch: 2; min-width: 0px; text: "NOTES"; font-size: 11px; font-weight: 700; color: Theme.text-muted; vertical-alignment: center; overflow: elide; }
+        }
+
+        if LibraryModel.current_angles.length == 0: Rectangle {
+            vertical-stretch: 1;
+            Text {
+                x: 0px;
+                y: 24px;
+                width: parent.width;
+                text: "No cutting instructions recorded for this design";
+                font-size: 13px;
+                color: Theme.text-muted;
+                horizontal-alignment: center;
+            }
+        }
+
+        if LibraryModel.current_angles.length > 0: Rectangle {
+            vertical-stretch: 1;
+            min-height: 0px;
+            clip: true;
+            accessible-role: AccessibleRole.list;
+            accessible-label: "Cutting Instruction Steps";
+
+            ScrollView {
+                width: 100%;
+                height: 100%;
+                VerticalLayout {
+                    spacing: 6px;
+                    padding-right: 10px;
+
+                    for row[pos] in LibraryModel.current_angles: Rectangle {
+                        // A concave tier is ONE row of two lines: the facet line and its tool line.
+                        property <bool> has_second_line: row.second_line != "";
+                        height: self.has_second_line ? 70px : 48px;
+                        border-radius: 10px;
+                        background: Theme.surface-raised;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+                        clip: true;
+
+                        accessible-role: AccessibleRole.list-item;
+                        accessible-label: "Step " + (row.order_idx + 1) + ": facet " + row.code
+                            + ", angle " + row.angle
+                            + (row.index_val != "" ? ", index " + row.index_val : "")
+                            + (row.notes != "" ? ", " + row.notes : "")
+                            + (row.second_line != "" ? ", " + row.second_line : "");
+                        accessible-item-index: pos;
+                        accessible-item-count: LibraryModel.current_angles.length;
+
+                        VerticalLayout {
+                            HorizontalLayout {
+                                height: 48px;
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                spacing: 12px;
+
+                                Text { width: 26px; text: row.order_idx + 1; font-size: 13px; color: Theme.text-muted; horizontal-alignment: right; vertical-alignment: center; accessible-role: AccessibleRole.none; }
+                                // The side of the stone, as a stripe (the code's letter says it too).
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 4px;
+                                        height: 28px;
+                                        border-radius: 2px;
+                                        background: row.side < 0 ? Theme.accent-purple : (row.side > 0 ? Theme.accent-cyan : Theme.text-muted);
+                                    }
+                                }
+                                Text { width: 64px; text: row.code; font-size: 16px; font-weight: 800; color: Theme.text-primary; vertical-alignment: center; overflow: elide; accessible-role: AccessibleRole.none; }
+                                Text { width: 76px; text: row.angle; font-size: 18px; font-weight: 800; color: Theme.accent-amber; vertical-alignment: center; accessible-role: AccessibleRole.none; }
+                                // The indices as chips; those that do not fit are clipped.
+                                Rectangle {
+                                    horizontal-stretch: 3;
+                                    min-width: 0px;
+                                    clip: true;
+                                    HorizontalLayout {
+                                        spacing: 5px;
+                                        alignment: start;
+                                        for chip in CuttingTableModel.split_indices(row.index_val): VerticalLayout {
+                                            alignment: center;
+                                            CtChip { text: chip; font_size: 11px; }
+                                        }
+                                    }
+                                }
+                                Text {
+                                    horizontal-stretch: 2;
+                                    min-width: 0px;
+                                    text: row.notes;
+                                    font-size: 12px;
+                                    color: Theme.text-secondary;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                    accessible-role: AccessibleRole.none;
+                                }
+                            }
+                            // The tool line, indented to sit under the facet code.
+                            if row.second_line != "": HorizontalLayout {
+                                height: 22px;
+                                padding-left: 50px;
+                                padding-right: 12px;
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: row.second_line;
+                                    font-size: 11px;
+                                    color: Theme.accent-cyan;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                    accessible-role: AccessibleRole.none;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

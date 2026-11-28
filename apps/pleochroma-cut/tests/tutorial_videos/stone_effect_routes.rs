@@ -35,10 +35,10 @@ impl Film<'_> {
         find: impl Fn(&WindowView) -> Option<Spot>,
     ) -> Result<Spot, String> {
         let panel = self.ui.global::<ParametersModel>();
-        if !panel.get_open() || panel.get_active_tab() != 0 {
+        if !panel.get_open() || panel.get_panel_tab() != 1 {
             self.extra_click_dock("stone")?;
         }
-        if !panel.get_open() || panel.get_active_tab() != 0 {
+        if !panel.get_open() || panel.get_panel_tab() != 1 {
             return Err("Stone panel did not open".into());
         }
         let (viewport, wheel_point) = self.stone_scroll_area()?;
@@ -260,7 +260,7 @@ impl Film<'_> {
             }
             "stone_width_set" => {
                 let field = self.stone_control("Stone Width field", |view| {
-                    targets::text_input(view, "Stone Width in Millimetres")
+                    targets::text_input(view, "Stone Width in Millimeters")
                 })?;
                 self.click_and_type(&field, WIDTH_TEXT)?;
                 self.rec

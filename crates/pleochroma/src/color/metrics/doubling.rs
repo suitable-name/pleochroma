@@ -124,8 +124,7 @@ pub(super) fn accumulate_sample_pair(
                 }
                 if let Some((angle_deg, weight)) = ray.fire {
                     let weight = MODE_WEIGHT * weight;
-                    acc.fire_energy_weighted_sum_deg =
-                        f32::mul_add(angle_deg, weight, acc.fire_energy_weighted_sum_deg);
+                    acc.fire_energy_weighted_sum_deg += angle_deg * weight;
                     if diag_fire_debug {
                         acc.dbg_fire_qualifying += 1;
                         acc.dbg_fire_angle_sum_unweighted += angle_deg;
@@ -136,7 +135,7 @@ pub(super) fn accumulate_sample_pair(
         }
     }
     if let Some((arcmin, weight)) = doubling_sample(&pair) {
-        acc.doubling.angle_weighted = f32::mul_add(arcmin, weight, acc.doubling.angle_weighted);
+        acc.doubling.angle_weighted += arcmin * weight;
         acc.doubling.weight += weight;
     }
     Some(returned_share)

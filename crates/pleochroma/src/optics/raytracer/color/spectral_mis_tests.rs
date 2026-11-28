@@ -213,6 +213,84 @@ fn spectral_mis_weight_approaches_n_as_companions_are_chromatically_terminated()
     );
 }
 
+/// The same Fresnel scenario as the dispersive-termination test below, with all eight channels
+/// and the shipped [`spectral_mis_weight`] (not a re-derived weight). Channel `k` reflects with
+/// probability `R[k]`; the hero is drawn uniformly among the eight; the hero's own branch decides
+/// the path. On reflection every channel's radiance is `R[k] / R[hero]` and its density `R[k]`; on
+/// transmission only the hero survives, with density `1 - R[hero]`, and the companions are
+/// chromatically terminated.
+///
+/// Channel `k`'s expectation is
+///
+/// ```text
+/// (1 / 8) * sum_h [ R[h] * (R[k] / R[h]) * 8 R[h] / sum(R)
+///                   + (1 - R[h]) * [h == k] * 8 ]
+/// ```
+///
+/// which is `R[k] + (1 - R[k]) = 1` for every channel.
+#[test]
+fn eight_channel_fresnel_monte_carlo_with_the_shipped_weight_is_unbiased() {
+    const R: [f32; 8] = [0.2, 0.6, 0.35, 0.5, 0.25, 0.45, 0.3, 0.55];
+    const TRIALS: u32 = 400_000;
+
+    let mut sums = [0.0f64; 8];
+    for trial in 0..TRIALS {
+        let hero = usize::try_from(hash_u32(trial ^ 0x1234_5678) % 8).expect("below 8");
+        let xi = unit_rand(trial ^ 0xA5A5_5A5A);
+        let mut radiance = [0.0f32; 8];
+        let mut path_pdf = [0.0f32; 8];
+        if xi < R[hero] {
+            for k in 0..8 {
+                radiance[k] = R[k] / R[hero];
+                path_pdf[k] = R[k];
+            }
+        } else {
+            radiance[hero] = 1.0;
+            path_pdf[hero] = 1.0 - R[hero];
+        }
+        let weight = spectral_mis_weight(&path_pdf, hero);
+        for k in 0..8 {
+            sums[k] += f64::from(mis_weighted_radiance(radiance[k]) * weight);
+        }
+    }
+
+    for (k, sum) in sums.iter().enumerate() {
+        let average = sum / f64::from(TRIALS);
+        assert!(
+            (average - 1.0).abs() < 0.03,
+            "channel {k}: the shipped weight must give an unbiased estimate of 1 over {TRIALS} \
+             trials (got {average})"
+        );
+    }
+}
+
+/// [`integrate_channels_to_xyz`] applies the shared weight once, on top of the plain comb sum of
+/// [`integrate_collected_to_xyz`]: with every density equal the weight is exactly `8 * p / (8 * p)
+/// = 1`, so the two agree to the bit; with only the hero alive the weight is exactly 8 (a power of
+/// two), so the result is the plain sum of the radiance scaled by 8.
+#[test]
+fn xyz_integration_applies_the_shared_weight_once() {
+    let lambdas: [f32; 8] = wrapped_hero_wavelengths(0.3);
+    let radiance = [0.5f32, 0.25, 1.0, 2.0, 0.125, 0.75, 1.5, 0.375];
+    let bits = |v: glam::Vec3| v.to_array().map(f32::to_bits);
+
+    let equal = integrate_channels_to_xyz(&radiance, &lambdas, &[1.0; 8], 3);
+    assert_eq!(
+        bits(equal),
+        bits(integrate_collected_to_xyz(&radiance, &lambdas))
+    );
+
+    let hero = 2;
+    let mut hero_only = [0.0f32; 8];
+    hero_only[hero] = 0.5;
+    let weighted = integrate_channels_to_xyz(&radiance, &lambdas, &hero_only, hero);
+    let scaled = radiance.map(|r| r * 8.0);
+    assert_eq!(
+        bits(weighted),
+        bits(integrate_collected_to_xyz(&scaled, &lambdas))
+    );
+}
+
 /// Monte Carlo regression for chromatic termination under dispersive refraction. The hero
 /// alternates between the two channels with probability 1/2 per trial, because the combined
 /// weight is biased under a fixed hero. On transmission the companion's `path_pdf` and

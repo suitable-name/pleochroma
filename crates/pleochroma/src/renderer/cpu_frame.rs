@@ -16,6 +16,8 @@
 //! into a full-frame buffer using the same `first_pixel`/`stride` convention, so summing
 //! several partitions' scatters reproduces a single unpartitioned trace exactly.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use glam::Vec3;
 
 use crate::{
@@ -36,6 +38,22 @@ use super::{
     frame_scene::FrameScene,
     path_cache::PathCacheFrame,
 };
+
+/// The pixel count of `scene`; `0` when `width * height` overflows `usize` (a 32-bit target),
+/// which every caller treats as an empty frame.
+fn frame_pixels(scene: &FrameScene<'_>) -> usize {
+    (scene.width as usize)
+        .checked_mul(scene.height as usize)
+        .unwrap_or(0)
+}
+
+/// Interleaved partition's pixel count: how many of `num_pixels` pixels
+/// `first_pixel, first_pixel + stride, ...` reach.
+fn partition_len(num_pixels: usize, first_pixel: u32, stride: u32) -> usize {
+    num_pixels
+        .saturating_sub(first_pixel as usize)
+        .div_ceil((stride as usize).max(1))
+}
 
 /// One `(pixel, sample_num)` sample, traced through the real
 /// [`trace_spectral_ray_prepared`] -- never a reimplementation of the estimator,
@@ -196,7 +214,50 @@ pub fn trace_pixels_interleaved_surface(
     sample_offset: u32,
     spp: u32,
 ) -> Vec<Vec3> {
-    let num_pixels = scene.width as usize * scene.height as usize;
+    trace_partition(
+        scene,
+        extras,
+        plane_soa,
+        (first_pixel, stride),
+        (sample_offset, spp),
+        None,
+    )
+}
+
+/// [`trace_pixels_interleaved`] that ends its partition early once `stop` is set.
+///
+/// The result of [`trace_pixels_interleaved`] bit for bit while `stop` stays `false`. Once `stop`
+/// is `true` the partition ends before its next pixel, and the returned sums are shorter than the
+/// partition: the caller discards them. `stop` is read once per pixel with relaxed ordering.
+#[must_use]
+pub fn trace_pixels_interleaved_until(
+    scene: &FrameScene<'_>,
+    plane_soa: &PlanesSoA32,
+    (first_pixel, stride): (u32, u32),
+    (sample_offset, spp): (u32, u32),
+    stop: &AtomicBool,
+) -> Vec<Vec3> {
+    trace_partition(
+        scene,
+        (&[], Fluorescence::none(), SurfaceScene::IDEAL),
+        plane_soa,
+        (first_pixel, stride),
+        (sample_offset, spp),
+        Some(stop),
+    )
+}
+
+/// The partition loop of [`trace_pixels_interleaved_surface`]; with a `stop` flag it ends before
+/// the next pixel once the flag is set.
+fn trace_partition(
+    scene: &FrameScene<'_>,
+    extras: (&[ToolPrimitive], &Fluorescence, SurfaceScene<'_>),
+    plane_soa: &PlanesSoA32,
+    (first_pixel, stride): (u32, u32),
+    (sample_offset, spp): (u32, u32),
+    stop: Option<&AtomicBool>,
+) -> Vec<Vec3> {
+    let num_pixels = frame_pixels(scene);
     if stride == 0 || num_pixels == 0 {
         return Vec::new();
     }
@@ -210,22 +271,30 @@ pub fn trace_pixels_interleaved_surface(
         surface,
     };
 
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(partition_len(num_pixels, first_pixel, stride));
     let mut pixel = first_pixel;
     while (pixel as usize) < num_pixels {
+        if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+            break;
+        }
         let mut sum = Vec3::ZERO;
         // Per pixel, not per sample: the rotations depend on `pixel` alone (see
         // `PixelRotations`), so hoisting them leaves every sample's draws unchanged.
         let rot = pixel_rotations(pixel);
         for local_sample in 0..spp {
-            let sample_num = sample_offset + local_sample;
+            // The sample index is a stream position that wraps, as in the Ray-Traced frame.
+            let sample_num = sample_offset.wrapping_add(local_sample);
             add_finite_sample(
                 &mut sum,
                 cpu_sample_xyz(scene, &extras, plane_soa, pixel, &rot, sample_num),
             );
         }
         out.push(sum);
-        pixel += stride;
+        // A step past `u32::MAX` ends the partition instead of wrapping to an earlier pixel.
+        let Some(next) = pixel.checked_add(stride) else {
+            break;
+        };
+        pixel = next;
     }
     out
 }
@@ -257,7 +326,7 @@ pub fn trace_live_tiles_surface(
     sum: &mut [Vec3],
     half_b: &mut [Vec3],
 ) {
-    let num_pixels = scene.width as usize * scene.height as usize;
+    let num_pixels = frame_pixels(scene);
     if num_pixels == 0
         || sum.len() != num_pixels
         || half_b.len() != num_pixels
@@ -280,12 +349,12 @@ pub fn trace_live_tiles_surface(
         let (x0, y0, x1, y1) = live.tile_rect(tile);
         for y in y0..y1 {
             for x in x0..x1 {
-                let pixel = y * scene.width + x;
+                let pixel = y.wrapping_mul(scene.width).wrapping_add(x);
                 let rot = pixel_rotations(pixel);
                 let mut pass_sum = Vec3::ZERO;
                 let mut pass_odd = Vec3::ZERO;
                 for local_sample in 0..spp {
-                    let sample_num = first_sample + local_sample;
+                    let sample_num = first_sample.wrapping_add(local_sample);
                     let sample = cpu_sample_xyz(scene, &extras, plane_soa, pixel, &rot, sample_num);
                     add_finite_sample(&mut pass_sum, sample);
                     if !sample_num.is_multiple_of(2) {
@@ -304,7 +373,9 @@ pub fn trace_live_tiles_surface(
 /// Drives an [`AdaptiveRun`] with [`trace_live_tiles_surface`]; `extras` is as in
 /// [`trace_pixels_interleaved_surface`], `sample_offset` the absolute index of the first sample
 /// and `scale` the display multiplier of the convergence check (see [`AdaptiveRun::finish_pass`]).
-/// The same inputs give a byte-identical image.
+/// The passes grow with the samples done ([`AdaptiveRun::with_growing_passes`]), as in the export
+/// worker and the resident run, so the convergence check runs a few dozen times rather than after
+/// every `pass_spp` samples. The same inputs give a byte-identical image.
 ///
 /// # Errors
 ///
@@ -317,8 +388,9 @@ pub fn render_adaptive_surface(
     sample_offset: u32,
     scale: f32,
 ) -> Result<AdaptiveImage, AdaptiveSettingsError> {
-    let run =
-        AdaptiveRun::new(*settings, scene.width, scene.height)?.with_sample_offset(sample_offset);
+    let run = AdaptiveRun::new(*settings, scene.width, scene.height)?
+        .with_sample_offset(sample_offset)
+        .with_growing_passes();
     Ok(run.run_with(scale, |pass, sum, half_b| {
         trace_live_tiles_surface(
             scene,
@@ -350,7 +422,7 @@ fn cached_sample_xyz(
                 scene,
                 extras,
                 plane_soa,
-                y * scene.width + x,
+                y.wrapping_mul(scene.width).wrapping_add(x),
                 rot,
                 sample_num,
             )
@@ -363,7 +435,7 @@ fn cached_sample_xyz(
 ///
 /// With `cache` set (and built for this frame size), every pixel the cache has positions for is
 /// shaded from its records (`PathCacheFrame::shade_sample`), every other pixel is traced as
-/// before; the pass total and the odd-index total are formed and added exactly as there. With
+/// there; the pass total and the odd-index total are formed and added exactly as there. With
 /// `None`, or a cache of another frame size, this is [`trace_live_tiles_surface`] itself, bit
 /// for bit.
 ///
@@ -394,7 +466,7 @@ pub fn trace_live_tiles_surface_cached(
         );
         return;
     };
-    let num_pixels = scene.width as usize * scene.height as usize;
+    let num_pixels = frame_pixels(scene);
     if num_pixels == 0
         || sum.len() != num_pixels
         || half_b.len() != num_pixels
@@ -417,12 +489,12 @@ pub fn trace_live_tiles_surface_cached(
         let (x0, y0, x1, y1) = live.tile_rect(tile);
         for y in y0..y1 {
             for x in x0..x1 {
-                let pixel = y * scene.width + x;
+                let pixel = y.wrapping_mul(scene.width).wrapping_add(x);
                 let rot = pixel_rotations(pixel);
                 let mut pass_sum = Vec3::ZERO;
                 let mut pass_odd = Vec3::ZERO;
                 for local_sample in 0..spp {
-                    let sample_num = first_sample + local_sample;
+                    let sample_num = first_sample.wrapping_add(local_sample);
                     let sample = cached_sample_xyz(
                         scene,
                         &extras,
@@ -472,7 +544,7 @@ pub fn trace_pixels_interleaved_surface_cached(
             spp,
         );
     };
-    let num_pixels = scene.width as usize * scene.height as usize;
+    let num_pixels = frame_pixels(scene);
     if stride == 0 || num_pixels == 0 {
         return Vec::new();
     }
@@ -486,21 +558,24 @@ pub fn trace_pixels_interleaved_surface_cached(
         surface,
     };
 
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(partition_len(num_pixels, first_pixel, stride));
     let mut pixel = first_pixel;
     while (pixel as usize) < num_pixels {
         let mut sum = Vec3::ZERO;
         let rot = pixel_rotations(pixel);
         let xy = (pixel % scene.width, pixel / scene.width);
         for local_sample in 0..spp {
-            let sample_num = sample_offset + local_sample;
+            let sample_num = sample_offset.wrapping_add(local_sample);
             add_finite_sample(
                 &mut sum,
                 cached_sample_xyz(scene, &extras, plane_soa, cache, xy, sample_num, &rot),
             );
         }
         out.push(sum);
-        pixel += stride;
+        let Some(next) = pixel.checked_add(stride) else {
+            break;
+        };
+        pixel = next;
     }
     out
 }
@@ -519,8 +594,9 @@ pub fn render_adaptive_surface_cached(
     (sample_offset, scale): (u32, f32),
     cache: Option<&PathCacheFrame<'_, '_>>,
 ) -> Result<AdaptiveImage, AdaptiveSettingsError> {
-    let run =
-        AdaptiveRun::new(*settings, scene.width, scene.height)?.with_sample_offset(sample_offset);
+    let run = AdaptiveRun::new(*settings, scene.width, scene.height)?
+        .with_sample_offset(sample_offset)
+        .with_growing_passes();
     Ok(run.run_with(scale, |pass, sum, half_b| {
         trace_live_tiles_surface_cached(
             scene,
@@ -553,7 +629,7 @@ pub fn scatter_interleaved(dst: &mut [Vec3], first_pixel: u32, stride: u32, sums
     let mut pixel = first_pixel as usize;
     for &sum in sums {
         dst[pixel] += sum;
-        pixel += stride as usize;
+        pixel = pixel.saturating_add(stride as usize);
     }
 }
 
@@ -662,4 +738,58 @@ pub fn render_beam_hybrid_tiles_surface(
         cancel,
         run,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use super::{trace_pixels_interleaved, trace_pixels_interleaved_until};
+    use crate::{
+        geometry::cuts::StandardGemCuts,
+        optics::{
+            materials::GemMaterial,
+            raytracer::{Camera, LightingPreset, build_plane_soa},
+        },
+        renderer::frame_scene::FrameScene,
+    };
+
+    /// Builds a 4x4 frame of a plain stone and its plane arena, and hands both to `check`.
+    fn with_partition(check: impl FnOnce(&FrameScene<'_>, &crate::simd::PlanesSoA32)) {
+        let planes = StandardGemCuts::standard_round_brilliant();
+        let plane_soa = build_plane_soa(&planes);
+        let camera = Camera::new(0.0, std::f32::consts::FRAC_PI_2 - 0.01, 3.2, 42.0);
+        let material = GemMaterial::new_custom("plain probe", 1.76, 0.0, 0.0, [0.0, 0.0, 0.0]);
+        let scene = FrameScene {
+            camera: &camera,
+            width: 4,
+            height: 4,
+            planes: &planes,
+            facet_finishes: &[],
+            material: &material,
+            max_bounces: 12,
+            environment: LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
+        };
+        check(&scene, &plane_soa);
+    }
+
+    #[test]
+    fn an_unset_stop_flag_leaves_the_partition_sums_unchanged() {
+        with_partition(|scene, plane_soa| {
+            let stop = AtomicBool::new(false);
+            let plain = trace_pixels_interleaved(scene, plane_soa, 1, 3, 2, 3);
+            let until = trace_pixels_interleaved_until(scene, plane_soa, (1, 3), (2, 3), &stop);
+            assert_eq!(plain.len(), 5, "pixels 1, 4, 7, 10, 13 of the 4x4 frame");
+            assert_eq!(until, plain);
+        });
+    }
+
+    #[test]
+    fn a_set_stop_flag_ends_the_partition_before_its_first_pixel() {
+        with_partition(|scene, plane_soa| {
+            let stop = AtomicBool::new(true);
+            let until = trace_pixels_interleaved_until(scene, plane_soa, (1, 3), (2, 3), &stop);
+            assert_eq!(until, [] as [glam::Vec3; 0]);
+        });
+    }
 }

@@ -25,6 +25,7 @@
 //! | transform | the stone transform, 16 `f32` bits, column major |
 //! | frame | width, height, `max_bounces` (`u32`) |
 //! | build | tile, `k0`, `k_max` (`u32`), cutoff, reference wavelength, dispersion gate, target noise (`f32` bits), metric tag (`u8`) |
+//! | code | [`CODE_VERSION`], the crate version and source hash (length-prefixed) |
 //! | tables | only with the optics tables on: `OT` (2 bytes), [`OPTICS_TABLES_REVISION`] (`u32`); nothing when off, so an off key is unchanged |
 
 use std::fmt;
@@ -43,7 +44,21 @@ use crate::{
 };
 
 /// Version of the cache contents; bump it whenever phase A would write different bytes.
-pub const CACHE_FORMAT_VERSION: u32 = 3;
+pub const CACHE_FORMAT_VERSION: u32 = 4;
+
+/// The identity of this build's code, part of every key: the crate version and the source hash
+/// ([`crate::SOURCE_HASH`]) written as `<version>+<hash>`.
+///
+/// Phase A depends on the whole tracer, so a build that changes any of it must not read the
+/// caches an earlier build left on disk: a new crate version or any change to the hashed sources
+/// is a new key, whether or not [`CACHE_FORMAT_VERSION`] was bumped with it. The hash is the
+/// string `unknown` when the build script found no sources; the version still separates
+/// releases then. The same value serves the beam variant of the key.
+pub const CODE_VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+",
+    env!("PLEOCHROMA_SOURCE_HASH")
+);
 
 /// First bytes of the canonical encoding.
 const MAGIC: &[u8; 6] = b"PCKEY1";
@@ -265,6 +280,7 @@ pub fn canonical_bytes(inputs: &CacheKeyInputs<'_>) -> Vec<u8> {
     out.f32(settings.dispersion_gate);
     out.f32(settings.target_noise);
     out.u8(metric_tag(settings.metric));
+    out.text(CODE_VERSION);
     encode_tables(&mut out, inputs.optics_tables);
     out.0
 }
@@ -334,6 +350,7 @@ const fn region_mode_tag(mode: crate::renderer::beam::RegionMode) -> u8 {
 /// | format | `BEAM_CACHE_FORMAT_VERSION`, then [`CACHE_FORMAT_VERSION`] (`u32` each) |
 /// | scene | planes, finishes, material, camera, transform, frame (as in [`canonical_bytes`]) |
 /// | beam | `tile` (`u32`), `dir_tolerance_rad`, `chord_tolerance_px` (`f64` bits), `weight_tolerance`, `cutoff`, `lighting_tolerance` (`f32` bits), `spectral_nodes`, `absorption_subnodes`, `max_split_depth` (`u32`), region mode tag (`u8`) |
+/// | code | [`CODE_VERSION`] (length-prefixed) |
 /// | tables | only with the optics tables on: `OT`, [`OPTICS_TABLES_REVISION`] |
 #[cfg(feature = "beam")]
 #[must_use]
@@ -360,6 +377,7 @@ pub fn beam_canonical_bytes(
     out.u32(beam.absorption_subnodes);
     out.u32(beam.max_split_depth);
     out.u8(region_mode_tag(beam.region_mode));
+    out.text(CODE_VERSION);
     encode_tables(&mut out, inputs.optics_tables);
     out.0
 }

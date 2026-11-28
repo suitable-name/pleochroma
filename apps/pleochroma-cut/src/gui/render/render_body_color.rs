@@ -1,4 +1,4 @@
-//! The Live Render toolbar's "Color" control: a quick color change that needs no custom
+//! The picture toolbar's "Color" control: a quick color change that needs no custom
 //! material.
 //!
 //! The control offers the same keyed list as the design's color combo, for the viewed material
@@ -10,7 +10,7 @@
 //! the view shows (see [`ColorTarget`]):
 //!
 //! * the editor's open design with the render material linked to it: the pick is that
-//!   design's own color, the same undoable edit the Edit tab's color box makes (the editor side
+//!   design's own color, the same undoable edit the Stone tab's color box makes (the editor side
 //!   supplies it as a [`DesignColorPort`]; a color variant is stored as the design's variant
 //!   snapshot);
 //! * anything else (a library design, or a material preview from the Stone tab): a view-only
@@ -545,7 +545,7 @@ pub struct DesignColorPort {
     /// legacy color, or a color variant with its label and tensor). The outer `None` means it
     /// cannot be read right now (the editor state is busy); the control then keeps what it shows.
     pub current: Box<CurrentColorFn>,
-    /// Changes the open design's color as ONE undoable edit (the Edit tab's color box does the
+    /// Changes the open design's color as ONE undoable edit (the Stone tab's color box does the
     /// same), or says why it could not.
     pub apply: Box<ApplyColorFn>,
     /// The color variants the cutter saved for the material named (the vault's "My Variants"; an

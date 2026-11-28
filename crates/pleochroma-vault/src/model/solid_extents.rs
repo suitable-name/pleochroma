@@ -1,6 +1,6 @@
 //! The cached finished-solid extents this crate stores per design, for the Rough Planner.
 //!
-//! See `crate::db::sqlite::Database::save_solid_extents`/`solid_extents_for`/
+//! See `crate::db::sqlite::Database::save_solid_extents_and_hull`/`solid_extents_for`/
 //! `delete_solid_extents` for the storage side and
 //! `crate::db::sqlite::Database::migrate_diagram_solid_extents_table` for why this is a
 //! side table keyed by `entry_id`.
@@ -36,7 +36,7 @@
 /// A design with concave tools is measured from its carved stone: `width_*`, `length_*`
 /// and `height` are those of the convex hull of the carved mesh, and `volume` is the
 /// carved volume. A design without tools is measured from its flat facet stone.
-pub const SOLID_EXTENTS_VERSION: u32 = 4;
+pub const SOLID_EXTENTS_VERSION: u32 = 5;
 
 /// One finished stone's bounding dimensions and volume, in model units.
 ///
@@ -58,24 +58,6 @@ pub struct SolidExtents {
     pub height: f64,
     /// The enclosed volume.
     pub volume: f64,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn source_text_round_trips_and_rejects_unknown_text() {
-        for source in [
-            SolidExtentsSource::DesignFile,
-            SolidExtentsSource::AngleTable,
-            SolidExtentsSource::Unbounded,
-        ] {
-            assert_eq!(SolidExtentsSource::parse(source.as_str()), Some(source));
-        }
-        assert_eq!(SolidExtentsSource::parse("Design_File"), None);
-        assert_eq!(SolidExtentsSource::parse(""), None);
-    }
 }
 
 /// Where a design's cached [`SolidExtents`] geometry came from.
@@ -123,4 +105,22 @@ pub struct StoredSolidExtents {
     pub extents: Option<SolidExtents>,
     /// Where the geometry came from.
     pub source: SolidExtentsSource,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_text_round_trips_and_rejects_unknown_text() {
+        for source in [
+            SolidExtentsSource::DesignFile,
+            SolidExtentsSource::AngleTable,
+            SolidExtentsSource::Unbounded,
+        ] {
+            assert_eq!(SolidExtentsSource::parse(source.as_str()), Some(source));
+        }
+        assert_eq!(SolidExtentsSource::parse("Design_File"), None);
+        assert_eq!(SolidExtentsSource::parse(""), None);
+    }
 }

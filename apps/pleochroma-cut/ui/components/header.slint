@@ -19,6 +19,16 @@ export component HeaderToolbar inherits Rectangle {
     public function focus_search() {
         search_input.focus-input();
     }
+    // The library search box took the keyboard focus (a click, Tab or `focus_search`): the window
+    // unfolds the library list, so what is typed shows its matches. (Watched here, not inside the
+    // input: a `changed` handler on a built-in property can break the Slint compiler in a popup.)
+    callback search_focused();
+    property <bool> search_has_focus: search_input.focused;
+    changed search_has_focus => {
+        if root.search_has_focus {
+            root.search_focused();
+        }
+    }
 
     property <bool> filters_open: filter_popup.is-open;
     property <bool> remote_open: remote_popup.is-open;

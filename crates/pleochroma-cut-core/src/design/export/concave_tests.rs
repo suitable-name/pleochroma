@@ -5,8 +5,8 @@
 use super::{
     ConcaveResolveError,
     concave_frame::{
-        CONCAVE_FRAME_VERSION, contact_point, dop_frame, stone_width, support_vertex, tool_axis,
-        tool_centre,
+        CONCAVE_FRAME_VERSION, ConcaveFrame, contact_point_in, dop_frame, stone_width,
+        support_vertex_in, tool_axis, tool_centre,
     },
 };
 use crate::{
@@ -18,10 +18,25 @@ use pleochroma::geometry::{
     stone_metrics::measure_solid,
     tool::{MAX_TOOL_PRIMITIVES, ToolKind, ToolPrimitive, ToolSweep},
 };
-use pleochroma_formats::native::design::CONCAVE_FRAME_V0;
+use pleochroma_formats::native::design::{CONCAVE_FRAME_V0, CONCAVE_FRAME_V1};
 
 fn close(a: DVec3, b: DVec3, tol: f64) -> bool {
     (a - b).length() <= tol
+}
+
+/// A dop frame that presses along `n`: the `V0` rule reads the third vector alone.
+const fn pressed_along(n: DVec3) -> (DVec3, DVec3, DVec3) {
+    (DVec3::ZERO, DVec3::ZERO, n)
+}
+
+/// The `V0` contact point of `planes` pressed along `n`.
+fn contact_point(planes: &[(DVec3, f64)], n: DVec3) -> Option<DVec3> {
+    contact_point_in(ConcaveFrame::V0, planes, pressed_along(n))
+}
+
+/// The `V0` support vertex of `vertices` along `n`.
+fn support_vertex(vertices: &[DVec3], n: DVec3, width: f64) -> Option<DVec3> {
+    support_vertex_in(ConcaveFrame::V0, vertices, pressed_along(n), width)
 }
 
 /// `|x|, |y|, |z| <= 1`.
@@ -103,8 +118,8 @@ fn contact_point_is_the_support_vertex_with_deterministic_tie_break() {
 }
 
 /// A concave tier on the same (phi, index) as a flat facet gets that facet's normal
-/// exactly, so every corner of the facet ties and the lexicographically smallest
-/// corner is the contact point, however the corners round.
+/// exactly, so every corner of the facet ties and, under the `v0` rule, the
+/// lexicographically smallest corner is the contact point, however the corners round.
 #[test]
 fn a_concave_tier_on_a_flat_facets_phi_and_index_picks_the_deterministic_corner() {
     use pleochroma::geometry::stone_metrics::measure_solid_with_vertices;
@@ -188,15 +203,9 @@ fn tool_axis_follows_theta_and_a_plunged_cone_points_into_the_stone() {
 
 #[test]
 fn concave_frame_version_matches_the_formats_constant() {
-    assert_eq!(CONCAVE_FRAME_VERSION, CONCAVE_FRAME_V0);
-}
-
-/// Guards against a silent frame bump: the frame string stays `v0` until a deliberate change
-/// comes with a reader shim and a migration.
-#[test]
-fn concave_frame_version_is_still_v0() {
-    assert_eq!(CONCAVE_FRAME_VERSION, "v0");
-    assert_eq!(CONCAVE_FRAME_V0, "v0");
+    assert_eq!(CONCAVE_FRAME_VERSION, CONCAVE_FRAME_V1);
+    assert_eq!(ConcaveFrame::V0.as_str(), CONCAVE_FRAME_V0);
+    assert_eq!(ConcaveFrame::V1.as_str(), CONCAVE_FRAME_V1);
 }
 
 /// `f32` narrowing exactly as `concave_frame::narrow`, for the expectations below.
@@ -348,7 +357,10 @@ fn the_tools_do_not_follow_the_stored_order_of_the_flat_tiers() {
     let (tools_a, _) = a.concave_tools_from_solved(&solved_a).expect("resolves");
     let (tools_b, _) = b.concave_tools_from_solved(&solved_b).expect("resolves");
     assert_eq!(tools_a.len(), tools_b.len());
-    for (k, (x, y)) in tools_a.iter().zip(&tools_b).take(8).enumerate() {
+    // All twelve: the Groove's eight and the Dimple's four. The Dimple's corners tie in
+    // `x` and `y` and differ only in `z`; the frame's own `v` axis settles them, so the
+    // plane order's rounding cannot flip the pick.
+    for (k, (x, y)) in tools_a.iter().zip(&tools_b).enumerate() {
         assert_eq!(x.kind, y.kind, "tool {k}");
         assert_eq!(x.sweep_kind, y.sweep_kind, "tool {k}");
         for (name, p, q) in [
@@ -495,6 +507,33 @@ fn concave_tools_from_solved_rejects_an_invalid_tier_and_too_many_placements() {
             max: MAX_TOOL_PRIMITIVES,
         })
     );
+}
+
+#[test]
+fn a_repeated_or_ring_equal_index_emits_one_tool() {
+    let mut design = Design::concave_fixture();
+    let solved = design.solve().expect("the fixture pins every mast");
+    let gear = f64::from(design.meta.gear_teeth.unsigned_abs());
+    let single = {
+        let mut one = design.clone();
+        one.concave_tiers[0].indices = vec![0.0];
+        one.concave_tools_from_solved(&solved).expect("resolves").0
+    };
+
+    // 0 and the gear are one position, and a repeated 0 is the same tool again.
+    design.concave_tiers[0].indices = vec![0.0, gear, 0.0];
+    let (tools, placements) = design
+        .concave_tools_from_solved(&solved)
+        .expect("the repeats resolve");
+    let tier0 = placements.iter().filter(|&&(tier, _)| tier == 0).count();
+    assert_eq!(tier0, 1, "one tool for the one wheel position");
+    assert_eq!(tools.len(), single.len());
+    assert!(placements.contains(&(0, 0)));
+    for (i, tool) in tools.iter().enumerate() {
+        for other in &tools[i + 1..] {
+            assert_ne!(tool, other, "no two tools coincide");
+        }
+    }
 }
 
 #[test]
@@ -659,7 +698,8 @@ fn loose_tiers_resolve_to_the_tools_a_design_holding_them_makes() {
         .concave_tools_from_planes(&planes)
         .expect("the fixture resolves");
     // The fixture stores its tiers in cutting order, so the loose order is the same.
-    let (loose, loose_placements) = super::resolve_tiers_on_planes(
+    let (loose, loose_placements) = super::resolve_tiers_on_planes_in(
+        design.concave_frame,
         &planes,
         &design.concave_tiers,
         design.meta.gear_teeth,
@@ -672,7 +712,8 @@ fn loose_tiers_resolve_to_the_tools_a_design_holding_them_makes() {
     let mut bad = design.concave_tiers.clone();
     bad[0].diameter_ratio = 0.0;
     assert!(matches!(
-        super::resolve_tiers_on_planes(
+        super::resolve_tiers_on_planes_in(
+            design.concave_frame,
             &planes,
             &bad,
             design.meta.gear_teeth,
@@ -684,7 +725,8 @@ fn loose_tiers_resolve_to_the_tools_a_design_holding_them_makes() {
     let mut crowded = design.concave_tiers.clone();
     crowded[0].indices = vec![0.0; MAX_TOOL_PRIMITIVES];
     assert_eq!(
-        super::resolve_tiers_on_planes(
+        super::resolve_tiers_on_planes_in(
+            design.concave_frame,
             &planes,
             &crowded,
             design.meta.gear_teeth,
@@ -697,7 +739,8 @@ fn loose_tiers_resolve_to_the_tools_a_design_holding_them_makes() {
     );
 
     assert_eq!(
-        super::resolve_tiers_on_planes(
+        super::resolve_tiers_on_planes_in(
+            design.concave_frame,
             &[],
             &design.concave_tiers,
             design.meta.gear_teeth,

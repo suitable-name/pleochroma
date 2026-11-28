@@ -65,10 +65,7 @@ pub(super) fn tier_infos(design: &Design) -> Vec<TierInfo> {
         .enumerate()
         .filter_map(|(index, tier)| {
             let side = side_of(tier.angle_deg)?;
-            let code = codes
-                .get(index)
-                .map(|label| label.code.clone())
-                .unwrap_or_default();
+            let code = codes.get(index).map_or_default(|label| label.code.clone());
             Some(TierInfo {
                 index,
                 name: names.get(index).cloned().unwrap_or_else(|| code.clone()),

@@ -27,8 +27,9 @@ use pleochroma::{
 };
 use pleochroma_net::{
     SceneState,
-    client::{handshake_with_hello, send_final_image_request},
+    client::{handshake_with_hello, send_final_image_request_for_peer},
     display, handshake,
+    library::{LibraryRequest, LibraryResponse},
     messages::{
         Backend, ClientMessage, DisplayEncoding, FinalImageRequest, FinalOutput, PayloadEncoding,
         PeerRole, RequestIntent, StreamEvent, TILT_CURVE_AXIS_COUNT, TiltCurvesRequest,
@@ -86,7 +87,7 @@ fn a_final_image_is_byte_identical_to_the_gui_tonemap_of_the_same_sum() {
             (header.samples_done, header.encoding),
             (2, DisplayEncoding::Png)
         );
-        let pixels = display::decode_rgba8(DisplayEncoding::Png, 9, 7, &png).unwrap();
+        let pixels = display::decode_rgba8_cow(DisplayEncoding::Png, 9, 7, &png).unwrap();
         let expected = tonemap_accumulation(9, 7, 2, &sum, color_space.into());
         assert_eq!(
             pixels, expected,
@@ -140,7 +141,7 @@ fn a_zoned_final_image_through_a_joined_worker_keeps_its_zones() {
         ..scene(9, 7)
     };
     // The zones go first, then the request (whose scene carries none on the wire).
-    send_final_image_request(
+    send_final_image_request_for_peer(
         &mut client,
         &FinalImageRequest {
             request_id: 1,
@@ -153,13 +154,14 @@ fn a_zoned_final_image_through_a_joined_worker_keeps_its_zones() {
             output: FinalOutput::PngRgba8,
             viewer_samples: 0,
         },
+        welcome.zoning,
     )
     .unwrap();
     let transcript = collect(&mut client, (9, 7), |_, _| {});
     let done = transcript.done.expect("DONE after FINAL_IMAGE");
     assert!(!done.cancelled && done.request_id == 1 && done.stats.samples_done == 2);
     let (_, png) = transcript.final_image.expect("one FINAL_IMAGE");
-    let pixels = display::decode_rgba8(DisplayEncoding::Png, 9, 7, &png).unwrap();
+    let pixels = display::decode_rgba8_cow(DisplayEncoding::Png, 9, 7, &png).unwrap();
     let zoned_sum = trace_samples(&image, 5, 2, 2);
     let expected = tonemap_accumulation(9, 7, 2, &zoned_sum, WireColorSpace::Srgb.into());
     assert_eq!(pixels, expected, "the joined worker traced the zoned stone");
@@ -237,7 +239,7 @@ fn a_viewer_contribution_completes_a_byte_identical_final_image() {
         (header.samples_done, header.encoding),
         (4, DisplayEncoding::Png)
     );
-    let pixels = display::decode_rgba8(DisplayEncoding::Png, 9, 7, &png).unwrap();
+    let pixels = display::decode_rgba8_cow(DisplayEncoding::Png, 9, 7, &png).unwrap();
     let expected = tonemap_accumulation(
         9,
         7,
@@ -302,7 +304,7 @@ fn a_missing_contribution_is_reclaimed_and_reported_in_done_stats() {
     assert_eq!(done.stats.samples_done, total_samples);
     assert_eq!(done.stats.reclaimed_samples, viewer_samples);
     let (_, png) = transcript.final_image.expect("one FINAL_IMAGE");
-    let pixels = display::decode_rgba8(DisplayEncoding::Png, 9, 7, &png).unwrap();
+    let pixels = display::decode_rgba8_cow(DisplayEncoding::Png, 9, 7, &png).unwrap();
     let expected = tonemap_accumulation(
         9,
         7,
@@ -384,7 +386,7 @@ fn display_only_streams_tone_mapped_display_frames() {
     assert_eq!((header.request_id, header.samples_done), (3, 2));
     let encoding = DisplayEncoding::for_payload_encoding(welcome.payload_encoding);
     assert_eq!(header.encoding, encoding);
-    let pixels = display::decode_rgba8(encoding, W, H, &payload).unwrap();
+    let pixels = display::decode_rgba8_cow(encoding, W, H, &payload).unwrap();
     let sum = trace_samples(&image, 0, 2, 2);
     let camera = Camera::new(image.yaw, image.pitch, image.distance, DEFAULT_FOV_DEG)
         .with_roll(image.camera_roll)
@@ -463,8 +465,9 @@ fn tilt_curves_are_forwarded_to_a_joined_worker() {
         .all(|(_, idle)| *idle)));
 }
 
-/// `CAPABILITY_CHANGED`: an idle viewer of a bare coordinator (WELCOME.render
-/// `None`) is told as soon as a worker joins, without sending anything.
+/// `CAPABILITY_CHANGED`: a viewer of a bare coordinator (WELCOME.render `None`) that has
+/// made a stream request, and was refused for lack of capacity, is told as soon as a worker
+/// joins, without sending anything more.
 #[test]
 fn an_idle_viewer_learns_about_a_joining_worker() {
     let pki = pki_with_server("pictures-capability");
@@ -474,6 +477,22 @@ fn an_idle_viewer_learns_about_a_joining_worker() {
 
     let (welcome, mut client) = viewer(handle.viewer_addr, &viewer_bundle);
     assert_eq!(welcome.render, None);
+    // The stream request is what makes the connection a stream connection.
+    send(
+        &mut client,
+        &render(
+            71,
+            scene(4, 4),
+            (0, 2),
+            TransferMode::FinalOnly,
+            RequestIntent::Batch,
+        ),
+    );
+    let (event, _) = pleochroma_net::messages::read_stream_event(&mut client).unwrap();
+    let StreamEvent::Error(error) = event else {
+        panic!("expected the request to be refused, got {event:?}");
+    };
+    assert_eq!(error.code, error_codes::NO_RENDER_CAPACITY);
     spawn_worker(handle.worker_addr.unwrap(), &worker_bundle);
     let (event, _) = pleochroma_net::messages::read_stream_event(&mut client).unwrap();
     let StreamEvent::CapabilityChanged {
@@ -494,4 +513,30 @@ fn an_idle_viewer_learns_about_a_joining_worker() {
     send(&mut client, &ClientMessage::Ping { nonce: 9 });
     let (event, _) = pleochroma_net::messages::read_stream_event(&mut client).unwrap();
     assert_eq!(event, StreamEvent::Pong { nonce: 9 });
+}
+
+/// A connection that only asks the library questions never made a stream request, so a
+/// joining worker sends it no `CAPABILITY_CHANGED`: the next frame it reads is its answer.
+#[test]
+fn a_library_only_viewer_gets_no_capability_change() {
+    let pki = pki_with_server("pictures-capability-library");
+    let viewer_bundle = bundle(&pki, "laptop", PeerRole::Viewer);
+    let worker_bundle = bundle(&pki, "box", PeerRole::Worker);
+    let handle = start(&coordinator_args(&pki), LivenessConfig::default());
+    let registry = Arc::clone(handle.registry.as_ref().unwrap());
+
+    let (welcome, mut client) = viewer(handle.viewer_addr, &viewer_bundle);
+    assert_eq!(welcome.render, None);
+    spawn_worker(handle.worker_addr.unwrap(), &worker_bundle);
+    assert!(wait_for(WAIT, || registry.capacity().workers == 1));
+    send(
+        &mut client,
+        &ClientMessage::Library(Box::new(LibraryRequest::FilterOptions)),
+    );
+    let response =
+        pleochroma_net::messages::read_message::<_, LibraryResponse>(&mut client).unwrap();
+    assert!(
+        matches!(response, LibraryResponse::FilterOptions { .. }),
+        "expected the filter options, got {response:?}"
+    );
 }

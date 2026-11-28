@@ -4,27 +4,39 @@
 
 use pleochroma::geometry::{
     meet_solver::{
-        MeetConstraint, meet_tier_inputs_from_asc, solve_meet_points, solve_meet_points_verified,
+        MeetConstraint, MeetTierInput, SolvedTier, SolvedTierFacts, VerifiedSolveReport,
+        meet_tier_inputs_from_asc,
     },
     stone_metrics::ExternalProportions,
 };
 use pleochroma_formats::asc;
 
 use crate::{
-    scoring::{classify_named_resolution, score_solved_tiers},
+    scoring::{classify_named_resolution, score_solved_tiers, solve_plain, solve_verified},
     types::{AscRow, ConstraintKind, DesignResult},
 };
+
+/// What a solve of one design returns: the tiers, the solver's facts about each, and the repair
+/// report of a verified solve.
+type Solution = (
+    Vec<SolvedTier>,
+    Vec<SolvedTierFacts>,
+    Option<VerifiedSolveReport>,
+);
 
 /// Solves one design end-to-end (parse, bootstrap scale reference if needed, solve,
 /// score against the file's own real masts) and returns everything the aggregate
 /// report needs. No shared state with any other design -- safe to call from any
 /// thread on a disjoint row.
 pub fn solve_one(row: &AscRow) -> DesignResult {
-    solve_one_impl(row, |gear, tiers| (solve_meet_points(gear, tiers), None))
+    solve_one_impl(row, |gear, tiers| {
+        let (solved, facts) = solve_plain(gear, tiers);
+        (solved, facts, None)
+    })
 }
 
 /// Report C: like [`solve_one`] (identical anchoring and scoring conventions),
-/// but solving via [`solve_meet_points_verified`] with the design's printed
+/// but solving via `solve_meet_points_verified` with the design's printed
 /// proportions as the external repair/verification targets.
 pub fn solve_one_verified(row: &AscRow) -> DesignResult {
     let targets = ExternalProportions {
@@ -35,20 +47,14 @@ pub fn solve_one_verified(row: &AscRow) -> DesignResult {
         hw: row.hw_ratio,
     };
     solve_one_impl(row, move |gear, tiers| {
-        let (solved, report) = solve_meet_points_verified(gear, tiers, &targets, &[]);
-        (solved, Some(report))
+        let (solved, facts, report) = solve_verified(gear, tiers, &targets, &[]);
+        (solved, facts, Some(report))
     })
 }
 
 fn solve_one_impl(
     row: &AscRow,
-    solve: impl FnOnce(
-        u32,
-        &[pleochroma::geometry::meet_solver::MeetTierInput],
-    ) -> (
-        Vec<pleochroma::geometry::meet_solver::SolvedTier>,
-        Option<pleochroma::geometry::meet_solver::VerifiedSolveReport>,
-    ),
+    solve: impl FnOnce(u32, &[MeetTierInput]) -> Solution,
 ) -> DesignResult {
     let mut out = DesignResult::default();
 
@@ -128,15 +134,15 @@ fn solve_one_impl(
     // above), so the result matches the solver's own resolution. See `classify_named_resolution`.
     let named_resolution = classify_named_resolution(&tiers, &original_named_names);
 
-    let (solved, verify_report) = solve(schedule.gear_teeth_abs(), &tiers);
-    if solved.len() != schedule.tiers.len() {
-        return out;
-    }
+    let (solved, facts, verify_report) = solve(schedule.gear_teeth_abs(), &tiers);
+    // The solver returns one entry per tier, in input order.
+    debug_assert_eq!(solved.len(), schedule.tiers.len());
+    debug_assert_eq!(facts.len(), solved.len());
     out.verify = verify_report;
 
     score_solved_tiers(
         &schedule,
-        &solved,
+        (solved.as_slice(), facts.as_slice()),
         &original_kinds,
         &named_resolution,
         |i| original_kinds[i] == ConstraintKind::ScaleReference || bootstrapped[i],

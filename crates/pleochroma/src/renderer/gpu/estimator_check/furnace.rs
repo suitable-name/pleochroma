@@ -71,20 +71,20 @@ const FURNACE_Z_GATE: f64 = 4.0;
 /// The relative-error-vs-analytic-target tolerance for [`run_furnace_frosted_girdle`]
 /// and [`run_furnace_nee_equality_frosted`].
 ///
-/// Measured like [`FURNACE_CONVERGENCE_TOLERANCE`]: the cap-12 truncation loss is 1.3
-/// percent on both sides, with and without NEE, the noise 0.02 percent, and at cap 256
-/// both sides meet the target within a standard error. The budget is the loss plus five
-/// standard deviations, rounded up to 0.005.
+/// Measured like `FURNACE_CONVERGENCE_TOLERANCE`: the cap-12 bias is -0.0109 on the CPU and
+/// -0.0112 to -0.0113 on the GPU, with and without NEE, the noise up to 0.0013, and at cap 256
+/// both sides meet the target within a few standard errors. The budget is the cap-12 bias plus
+/// five standard deviations of the noise, rounded up to 0.020.
 ///
-/// The budget must stay this tight: [`FURNACE_Z_GATE`] compares CPU with GPU only, so it
+/// The budget must stay this tight: `FURNACE_Z_GATE` compares CPU with GPU only, so it
 /// cannot see an energy bias that both sides share against the analytic target.
-pub(super) const FROSTED_FURNACE_CONVERGENCE_TOLERANCE: f32 = 0.015;
+pub(super) const FROSTED_FURNACE_CONVERGENCE_TOLERANCE: f32 = 0.020;
 
 /// The relative-error-vs-analytic-target tolerance for [`run_furnace_scattering`] and
 /// [`run_furnace_nee_equality_scattering`].
 ///
-/// Measured by `furnace_measurement`, like [`FURNACE_CONVERGENCE_TOLERANCE`]: at
-/// [`SCATTERING_FURNACE_MAX_BOUNCES`] the truncation loss is below 0.01 percent on both
+/// Measured by `furnace_measurement`, like `FURNACE_CONVERGENCE_TOLERANCE`: at
+/// `SCATTERING_FURNACE_MAX_BOUNCES` the truncation loss is below 0.01 percent on both
 /// sides, with and without NEE, and the CPU noise is 0.06 percent. The budget is five
 /// standard deviations, rounded up to 0.005. The noise exceeds the polished furnace's
 /// because the scattering estimator has heavier tails; the budget is not widened for it.
@@ -92,16 +92,16 @@ pub(super) const SCATTERING_FURNACE_CONVERGENCE_TOLERANCE: f32 = 0.005;
 
 /// The relative-error-vs-analytic-target tolerance for [`run_furnace_edge_rounding`].
 ///
-/// Measured by `furnace_measurement`, like [`FURNACE_CONVERGENCE_TOLERANCE`]: the cap-12
+/// Measured by `furnace_measurement`, like `FURNACE_CONVERGENCE_TOLERANCE`: the cap-12
 /// truncation loss is 0.9 percent on both sides, the noise 0.02 percent, and at cap 256 both
 /// sides meet the target within a standard error. The loss plus five standard deviations
-/// rounds to 0.010; the budget is 0.015, the value of the two anchors above, for margin.
+/// rounds to 0.010; the budget is 0.015, the polished anchor's value, for margin.
 pub(super) const EDGE_ROUNDING_FURNACE_CONVERGENCE_TOLERANCE: f32 = 0.015;
 
 /// Bounce budget of the furnace anchors other than the lossless-scattering ones.
 ///
-/// Sized against the truncation in [`SCATTERING_FURNACE_MAX_BOUNCES`]. Separate from
-/// `optics::raytracer::DEFAULT_MAX_BOUNCES`, which it equals today but does not track.
+/// Sized against the truncation in `SCATTERING_FURNACE_MAX_BOUNCES`. Separate from
+/// `optics::raytracer::DEFAULT_MAX_BOUNCES`: the two are not tied.
 pub(super) const FURNACE_DEFAULT_MAX_BOUNCES: u32 = 12;
 
 /// Bounce budget of the lossless-scattering furnace anchors.
@@ -109,19 +109,31 @@ pub(super) const FURNACE_DEFAULT_MAX_BOUNCES: u32 = 12;
 /// [`run_furnace_scattering`] and [`run_furnace_nee_equality_scattering`] trace
 /// `furnace_material().with_scattering(1.2, 0.4)`: `sigma_a == 0.0`, so nothing along a path
 /// is absorbed, only redirected. A path stops only at a direct escape or at the bounce cap,
-/// so the cap truncates the estimator. CPU and GPU truncate at slightly different points of
-/// nominally identical paths, so the truncation also shows as a CPU-vs-GPU divergence.
+/// so the cap truncates the estimator: at the default cap of 12 about 4 percent of the energy
+/// is still inside the stone.
 ///
-/// Measured with `sigma_s=1.2, g=0.4`, 614400 samples per side:
+/// How much the cap drops depends on the estimator. With next-event estimation a scatter
+/// event collects the light of its next step at once, so less is left when the cap ends the
+/// path. The CPU side of every anchor traces against the uniform HDR map, which has a
+/// light-sampling technique, so it always runs with NEE. The GPU side runs without it in
+/// [`run_furnace_scattering`] (the analytic uniform mode has no light sampling) and with it in
+/// [`run_furnace_nee_equality_scattering`].
 ///
-/// | `max_bounces` | CPU rel. err | GPU rel. err | CPU-vs-GPU pooled `z` (X,Y,Z) |
+/// Measured by `furnace_measurement` on 2026-11-22 (`sigma_s=1.2, g=0.4`, four runs of 614,400
+/// samples per side), as the signed relative error against the target:
+///
+/// | `max_bounces` | CPU (with NEE) | GPU without NEE | GPU with NEE |
 /// | --- | --- | --- | --- |
-/// | 12 (`FURNACE_DEFAULT_MAX_BOUNCES`) | 0.0402 | 0.0447 | (-10.89, -10.92, -10.80) |
-/// | 48 (this constant) | 0.00015 | 0.00003 | (0.28, 0.25, 0.30) |
+/// | 12 (`FURNACE_DEFAULT_MAX_BOUNCES`) | -0.0401 | -0.0451 | -0.0403 |
+/// | 48 (this constant) | +0.0001 | -0.0000 | +0.0001 |
 ///
-/// Both relative errors shrink about 270 times and the pooled `z` falls well inside
-/// [`FURNACE_Z_GATE`] as the budget grows: the signature of truncation, not an energy bug in
-/// either engine. 48 (4x the default) leaves headroom above the convergence knee.
+/// So the half percent between the two sides of [`run_furnace_scattering`] at cap 12 is the
+/// different truncation of two estimators, not a difference in how the engines count a
+/// bounce: both loops count a scatter event as one iteration against the cap, and with the
+/// same estimator on both sides they agree at every cap from 1 to 12 within 0.0002 percent
+/// (`the_escaped_energy_per_bounce_cap_of_the_scattering_furnace_cpu_against_gpu` in
+/// `gpu/frame/gpu_hardware_tests.rs`). 48 (4x the default) leaves the truncation below 0.01
+/// percent for either estimator, so the anchors compare converged means.
 pub(super) const SCATTERING_FURNACE_MAX_BOUNCES: u32 = 48;
 
 /// Runs the polished furnace anchor: CPU and GPU means against the analytic target.
@@ -157,8 +169,8 @@ pub fn run_furnace_frosted_girdle(ctx: &crate::renderer::gpu::GpuContext) -> Fur
 /// identities (`maybe_scatter_or_extinguish`), but must never create or destroy it, on
 /// either engine.
 ///
-/// Uses [`SCATTERING_FURNACE_MAX_BOUNCES`], not [`FURNACE_DEFAULT_MAX_BOUNCES`]: a lossless
-/// medium needs the wider bounce budget to converge within [`FURNACE_Z_GATE`] on either engine.
+/// Uses `SCATTERING_FURNACE_MAX_BOUNCES`, not `FURNACE_DEFAULT_MAX_BOUNCES`: a lossless
+/// medium needs the wider bounce budget to converge within `FURNACE_Z_GATE` on either engine.
 #[must_use]
 pub fn run_furnace_scattering(ctx: &crate::renderer::gpu::GpuContext) -> FurnaceResult {
     let material = furnace_material().with_scattering(1.2, 0.4);
@@ -182,7 +194,7 @@ pub fn run_furnace_edge_rounding(ctx: &crate::renderer::gpu::GpuContext) -> Furn
 /// checks that next-event estimation with balance-heuristic MIS preserves energy on
 /// scattering media.
 ///
-/// Uses [`SCATTERING_FURNACE_MAX_BOUNCES`]: NEE adds a direct-light estimate beside the
+/// Uses `SCATTERING_FURNACE_MAX_BOUNCES`: NEE adds a direct-light estimate beside the
 /// phase-sampled continuation and does not change how many bounces the continuation needs.
 #[must_use]
 pub fn run_furnace_nee_equality_scattering(
@@ -383,7 +395,13 @@ fn standard_error(acc: &WelfordXyz) -> Vec3 {
 }
 
 impl FurnaceResult {
-    /// Whether every compared value stayed within its budget.
+    /// Whether every compared value stayed within its budget, at the polished anchor's relative
+    /// error tolerance (`FURNACE_CONVERGENCE_TOLERANCE`).
+    ///
+    /// A result does not know which anchor produced it: for the lossless-scattering anchors,
+    /// whose budget is `SCATTERING_FURNACE_CONVERGENCE_TOLERANCE` (a third of this one), use
+    /// [`Self::passed_scattering`], or [`Self::passed_with_tolerance`] with the anchor's own
+    /// budget.
     #[must_use]
     pub fn passed(&self) -> bool {
         self.passed_with_tolerance(FURNACE_CONVERGENCE_TOLERANCE)
@@ -391,7 +409,7 @@ impl FurnaceResult {
 
     /// Like [`Self::passed`], against an explicit relative-error tolerance, such as one of
     /// the per-anchor budgets above. The CPU-vs-GPU z-score gate is unaffected: it is always
-    /// [`FURNACE_Z_GATE`].
+    /// `FURNACE_Z_GATE`.
     #[must_use]
     pub fn passed_with_tolerance(&self, relative_error_tolerance: f32) -> bool {
         self.cpu_relative_error <= relative_error_tolerance
@@ -403,14 +421,14 @@ impl FurnaceResult {
                 .is_none_or(super::FurnaceComponents::valid)
     }
 
-    /// [`Self::passed_with_tolerance`] against [`FROSTED_FURNACE_CONVERGENCE_TOLERANCE`],
+    /// [`Self::passed_with_tolerance`] against `FROSTED_FURNACE_CONVERGENCE_TOLERANCE`,
     /// the check for [`run_furnace_frosted_girdle`]'s result.
     #[must_use]
     pub fn passed_frosted_girdle(&self) -> bool {
         self.passed_with_tolerance(FROSTED_FURNACE_CONVERGENCE_TOLERANCE)
     }
 
-    /// [`Self::passed_with_tolerance`] against [`SCATTERING_FURNACE_CONVERGENCE_TOLERANCE`],
+    /// [`Self::passed_with_tolerance`] against `SCATTERING_FURNACE_CONVERGENCE_TOLERANCE`,
     /// the check for [`run_furnace_scattering`]'s result.
     #[must_use]
     pub fn passed_scattering(&self) -> bool {
@@ -418,7 +436,7 @@ impl FurnaceResult {
     }
 
     /// [`Self::passed_with_tolerance`] against
-    /// [`EDGE_ROUNDING_FURNACE_CONVERGENCE_TOLERANCE`], the check for
+    /// `EDGE_ROUNDING_FURNACE_CONVERGENCE_TOLERANCE`, the check for
     /// [`run_furnace_edge_rounding`]'s result.
     #[must_use]
     pub fn passed_edge_rounding(&self) -> bool {

@@ -66,21 +66,29 @@ impl BirefringenceParams {
     /// `acos` and back loses accuracy on GPUs (their `cos` near pi/2 can be off by ~1e-5,
     /// enough to deflect a no-walk-off direction). The WGSL twin mirrors this expression.
     #[must_use]
+    pub fn walk_off_from_sin_cos(n_o: f32, n_e: f32, sin_t: f32, cos_t: f32) -> f32 {
+        Self::walk_off_tan(n_o, n_e, sin_t, cos_t).atan()
+    }
+
+    /// Tangent of the walk-off angle ([`Self::walk_off_from_sin_cos`] before its `atan`), from
+    /// the sine and cosine of the angle to the optic axis. Zero where the indices coincide.
+    ///
+    /// The WGSL twin mirrors this expression.
+    #[must_use]
     #[expect(
         clippy::similar_names,
         reason = "n_o2/n_e2 are the squared ordinary/extraordinary indices, mirrored by the WGSL twin"
     )]
-    pub fn walk_off_from_sin_cos(n_o: f32, n_e: f32, sin_t: f32, cos_t: f32) -> f32 {
+    pub fn walk_off_tan(n_o: f32, n_e: f32, sin_t: f32, cos_t: f32) -> f32 {
         if (n_o - n_e).abs() < 1e-5 {
             return 0.0;
         }
         let n_o2 = n_o * n_o;
         let n_e2 = n_e * n_e;
-        let tan_rho = ((n_o2 - n_e2) * sin_t * cos_t)
+        ((n_o2 - n_e2) * sin_t * cos_t)
             / (n_e2 * cos_t)
                 .mul_add(cos_t, n_o2 * sin_t * sin_t)
-                .max(1e-6);
-        tan_rho.atan()
+                .max(1e-6)
     }
 
     /// Calculates the deviated Poynting energy direction for the extraordinary ray.
@@ -89,7 +97,9 @@ impl BirefringenceParams {
     /// `-c_axis` describe the same physical axis, so this must satisfy `S(c) == S(-c)`
     /// for every `wave_normal`. `c_axis` is folded onto the wave normal's own
     /// hemisphere first (via `sign`), with the tilt negated on that branch to
-    /// compensate, so both branches agree. This is the uniaxial fast path of the general
+    /// compensate, so both branches agree. The walk-off angle `rho` enters only through
+    /// `tan(rho)`: `cos(rho) = 1 / sqrt(1 + tan^2)` and `sin(rho) = tan * cos(rho)`, so the
+    /// direction needs no trigonometric call. This is the uniaxial fast path of the general
     /// construction in `BiaxialIndicatrix::mode_poynting_dir`.
     #[must_use]
     pub fn extraordinary_poynting_dir(wave_normal: Vec3, c_axis: Vec3, n_o: f32, n_e: f32) -> Vec3 {
@@ -97,9 +107,10 @@ impl BirefringenceParams {
         let abs_cos = cos_theta.abs();
         // sin(theta) from the cosine directly, factored to avoid cancellation near 1.
         let sin_t = ((1.0 - abs_cos) * (1.0 + abs_cos)).max(0.0).sqrt();
-        let delta = Self::walk_off_from_sin_cos(n_o, n_e, sin_t, abs_cos);
+        // Walk-off tangent; for an angle this small the tangent is the angle.
+        let tan_rho = Self::walk_off_tan(n_o, n_e, sin_t, abs_cos);
 
-        if delta.abs() < 1e-5 {
+        if tan_rho.abs() < 1e-5 {
             return wave_normal;
         }
 
@@ -110,7 +121,9 @@ impl BirefringenceParams {
         }
         let sign = if cos_theta >= 0.0 { 1.0 } else { -1.0 };
 
-        (wave_normal * delta.cos() - sign * c_proj * delta.sin()).normalize()
+        // cos and sin of the walk-off angle from its tangent.
+        let inv = 1.0 / tan_rho.mul_add(tan_rho, 1.0).sqrt();
+        (wave_normal * inv - sign * c_proj * (tan_rho * inv)).normalize()
     }
 
     /// The ordinary eigenmode's electric-field direction for a wave travelling along

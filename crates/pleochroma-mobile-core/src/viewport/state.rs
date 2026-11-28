@@ -239,8 +239,7 @@ impl ViewportState {
             };
         }
         self.active_target(selected_tier)
-            .map(|target| text::handle_select_hint(&target.label))
-            .unwrap_or_default()
+            .map_or_default(|target| text::handle_select_hint(&target.label))
     }
 
     // ---- camera and view -----------------------------------------------------------

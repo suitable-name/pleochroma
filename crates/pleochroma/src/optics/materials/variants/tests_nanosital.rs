@@ -28,8 +28,12 @@ fn lch_of(key: &str) -> [f64; 3] {
     )
 }
 
+/// One colored entry's expectation: its variant key, the hue window, the lowest chroma and the
+/// lightness window.
+type Expected = (&'static str, (f64, f64), f64, (f64, f64));
+
 /// The hue window, the lowest chroma and the lightness window of each colored entry.
-const EXPECTED: [(&str, (f64, f64), f64, (f64, f64)); 6] = [
+const EXPECTED: [Expected; 6] = [
     ("nanosital.ni_green", (140.0, 170.0), 50.0, (60.0, 80.0)),
     ("nanosital.mn_yellow", (75.0, 95.0), 40.0, (80.0, 95.0)),
     ("nanosital.mn_orange", (55.0, 78.0), 60.0, (55.0, 75.0)),
@@ -64,8 +68,8 @@ fn more_manganese_turns_yellow_into_orange() {
     );
 }
 
-/// Every entry cites the GIA study and links the calibration record; every colored entry is an
-/// estimate, and the colorless one has no band.
+/// Every entry cites the GIA study and links the calibration record and is an estimate; the
+/// colorless one has no band.
 #[test]
 fn every_entry_cites_gia_and_the_calibration_record() {
     let variants: Vec<_> = built_in_variants("Nanosital")
@@ -94,7 +98,7 @@ fn every_entry_cites_gia_and_the_calibration_record() {
             variant.key
         );
         let colorless = variant.absorption.o_ray.is_empty();
-        assert_eq!(*estimated, !colorless, "{}", variant.key);
+        assert!(*estimated, "{}", variant.key);
         assert_eq!(colorless, variant.key == "nanosital.colorless");
     }
 }

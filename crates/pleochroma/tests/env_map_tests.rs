@@ -185,8 +185,10 @@ fn bright_spot_dominates_sampling() {
 
     let hit_rate = hits as f64 / n as f64;
     eprintln!("bright spot hit rate: {hits}/{n} = {hit_rate:.4}");
+    // The patch holds 16 texels of 5000 against 8176 texels of 0.001 (sin(theta) near the
+    // equator is about 1), so the importance-sampled hit rate is about 0.9999.
     assert!(
-        hit_rate > 0.95,
+        hit_rate > 0.998,
         "expected the bright spot (covering {}/{} texels) to dominate sampling; got hit rate {hit_rate:.4}",
         (bx1 - bx0) * (by1 - by0),
         width * height

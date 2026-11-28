@@ -8,6 +8,8 @@
 //!   species whose fraction is 0 cannot absorb and contributes none.
 //! - The elements of a multi-element chromophore are bounded together (`cap_summed_amounts`).
 
+use std::collections::BTreeMap;
+
 use super::*;
 use crate::optics::absorption::AbsorptionBand;
 
@@ -285,19 +287,32 @@ fn treated_split_matches_the_resolver_and_skips_unmet_requirements() {
     assert!((split["Fe"]["Fe2+"] - 0.97).abs() < 1e-12, "{split:?}");
     assert!((split["Fe"]["Fe3+"] - 0.03).abs() < 1e-12, "{split:?}");
 
+    // The elements the host's own split lists; the Fermi model fills the others in at the
+    // reference Fermi level, and those do not depend on treatments.
+    let own = |split: &BTreeMap<String, BTreeMap<String, f64>>| {
+        corundum
+            .valence_split
+            .keys()
+            .map(|el| (el.clone(), split[el].clone()))
+            .collect::<BTreeMap<_, _>>()
+    };
     // The treatment requires Fe and Ti: without Ti it is skipped and the split stays.
     let split = corundum.treated_split(&anneal, &|id| id == "Fe");
-    assert_eq!(split, corundum.valence_split);
+    assert_eq!(own(&split), corundum.valence_split);
     // So does a treatment the host does not know, and no treatment at all.
     let unknown = ["no_such_treatment".to_string()];
     assert_eq!(
-        corundum.treated_split(&unknown, &|_| true),
+        own(&corundum.treated_split(&unknown, &|_| true)),
         corundum.valence_split
     );
     assert_eq!(
-        corundum.treated_split(&[], &|_| true),
+        own(&corundum.treated_split(&[], &|_| true)),
         corundum.valence_split
     );
+    // The filled-in elements are split at the reference level: undoped sapphire holds nickel
+    // mostly as Ni2+ (its 3+/2+ level, 3.1 eV, lies below 3.8 eV).
+    let ni = &corundum.treated_split(&[], &|_| true)["Ni"];
+    assert!(ni["Ni2+"] > 0.9 && ni["Ni3+"] < 0.1, "{ni:?}");
 
     // The resolver reports the skip with the same rule: no Ti, no reducing anneal.
     let r = recipe("corundum", &[("Fe", 200.0)], &["reducing_anneal"]);
@@ -321,4 +336,13 @@ fn solver_recipes_respect_summed_caps() {
         !has_clamp(&w),
         "the returned recipe is already within the bounds: {w:?}"
     );
+}
+
+#[test]
+fn a_reference_path_that_is_not_finite_and_positive_solves_nothing() {
+    for path in [f32::NAN, f32::INFINITY, 0.0, -5.0] {
+        let res = solve_physics(cat(), "andalusite", [25.0, -15.0, 20.0], None, path, &[]);
+        assert!(!res.reachable && res.evals == 0, "{path}");
+        assert!(res.recipe.entries.is_empty(), "{path}");
+    }
 }

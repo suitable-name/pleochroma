@@ -103,6 +103,28 @@ pub fn warning_text(view_name: &str, warning: &ConsistencyWarning) -> String {
         ConsistencyWarning::NonLinearSource => format!(
             "{view_name}: the stone photo is not linear (8-bit or tone-mapped), so colors will be less certain. RAW is best."
         ),
+        ConsistencyWarning::AutomaticWhiteBalance => format!(
+            "{view_name}: the stone photo is not linear and its white balance is automatic, so the camera chose other channel gains than for the empty rig. Fix the white balance or shoot RAW."
+        ),
+        ConsistencyWarning::CameraMismatch {
+            frame,
+            stone,
+            other,
+        } => format!(
+            "{view_name}: the {} comes from a {other} but the stone photo from a {stone}. Use one camera for all frames.",
+            frame_name(*frame)
+        ),
+        ConsistencyWarning::NonSrgbProfile => format!(
+            "{view_name}: the stone photo carries a color profile that is not sRGB, but it is read as sRGB, so colors will be less certain. Shoot RAW or save the photo as sRGB."
+        ),
+        ConsistencyWarning::OrientationMismatch {
+            frame,
+            stone,
+            other,
+        } => format!(
+            "{view_name}: the camera was turned between the shots: the {} has orientation {other} but the stone photo {stone}.",
+            frame_name(*frame)
+        ),
     }
 }
 
@@ -174,6 +196,18 @@ mod tests {
             ConsistencyWarning::NoWhiteFrame,
             ConsistencyWarning::Saturation { fraction: 0.05 },
             ConsistencyWarning::NonLinearSource,
+            ConsistencyWarning::AutomaticWhiteBalance,
+            ConsistencyWarning::CameraMismatch {
+                frame: FrameRole::Dark(0),
+                stone: "Maker A".to_owned(),
+                other: "Maker B".to_owned(),
+            },
+            ConsistencyWarning::NonSrgbProfile,
+            ConsistencyWarning::OrientationMismatch {
+                frame: FrameRole::White(1),
+                stone: 1,
+                other: 6,
+            },
         ];
         for warning in &warnings {
             let text = warning_text("V", warning);

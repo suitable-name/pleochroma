@@ -1,5 +1,5 @@
 //! Scenarios: the overlay table and the main window's overlays (editor, library and data-free
-//! ones), the Preferences Updates section, the update notice and the floating Parameters panel.
+//! ones), the Preferences Updates section, the update notice and the side panel in a narrow window.
 
 use super::{click_button, create_template_design, labels_like};
 use crate::support::{
@@ -347,8 +347,8 @@ pub(super) fn run_overlays(ctx: &mut Ctx<'_>, overlays: &[Overlay]) {
 
 /// With a template design in the editor, every editor overlay (New Design, Retarget, Gear remap,
 /// Material editor, Performance graph, Anchor explainer, Edit as Text, Angle Sweep, Cutting mode)
-/// opens, sweeps, and closes with Esc and with its button; then the floating Parameters panel
-/// (narrow window) opens, sweeps and folds away with Esc and with its button.
+/// opens, sweeps, and closes with Esc and with its button; then the side panel in a narrow window
+/// shows each tab, sweeps and folds away with its button and with Ctrl+E.
 pub(super) fn dialogs_editor_overlays(ctx: &mut Ctx<'_>) {
     if !create_template_design(ctx) {
         return;
@@ -356,7 +356,7 @@ pub(super) fn dialogs_editor_overlays(ctx: &mut Ctx<'_>) {
     ctx.check_health("template design for the overlays");
     run_overlays(ctx, &editor_overlays());
     super::job_overlays::run_ri_chart_and_job_dialogs(ctx);
-    floating_parameters(ctx);
+    narrow_side_panel(ctx);
 }
 
 /// A library without pictures makes the start-up scans offer the preview and tilt batches
@@ -499,44 +499,71 @@ fn update_banner(ctx: &mut Ctx<'_>) {
     ctx.check_health("update notice");
 }
 
-/// The Parameters panel where it floats over a narrow window: opens, sweeps, folds with Esc and
-/// with a close button.
-fn floating_parameters(ctx: &mut Ctx<'_>) {
-    ctx.app.set_size(MINIMUM_SIZE.0, MINIMUM_SIZE.1);
+/// The label prefix of the side panel's fold button.
+const FOLD_BUTTON: &str = "Fold the panel away";
+
+/// The side panel in a narrow window, where it lies under the picture: every tab shows and
+/// sweeps; the panel folds to its strip with its fold button and with Ctrl+E and unfolds with
+/// Ctrl+E. In the short one-pane layout (the minimum window) the pane switch decides what shows:
+/// every tab shows and sweeps, and the panel has no fold button.
+fn narrow_side_panel(ctx: &mut Ctx<'_>) {
+    const STACKED: (u32, u32) = (MINIMUM_SIZE.0, 800);
     let ui = ctx.app.ui().clone_strong();
-    let params = ui.global::<ParametersModel>();
-    for how in ["Esc", "its close button"] {
-        params.invoke_show_tab(0);
+    let panel = ui.global::<ParametersModel>();
+    for (size, name, foldable) in [
+        (STACKED, "narrow stack", true),
+        (MINIMUM_SIZE, "one-pane layout", false),
+    ] {
+        ctx.app.set_size(size.0, size.1);
         pump(300);
-        let open = params.get_open();
-        ctx.expect(
-            open,
-            "params-open",
-            "Parameters panel: not open after show_tab",
-        );
-        let view = ctx.app.main_view();
-        ctx.sweep_view(&view, "floating Parameters panel");
-        if how == "Esc" {
-            ctx.press("Escape");
-        } else if click_button(&view, &["Close", "Collapse", "Hide", "Fold"]).is_none() {
-            let near = labels_like(&view, &["close", "collapse", "hide", "fold"]);
+        for tab in 0..=3 {
+            panel.invoke_show_panel(tab);
+            pump(300);
             ctx.expect(
-                false,
-                "params-close-button",
-                format!("floating Parameters panel: no close button; similar labels: {near:?}"),
+                panel.get_open() && panel.get_panel_tab() == tab,
+                "side-panel-open",
+                format!("{name}: side panel tab {tab} did not open after show_panel"),
             );
+            let view = ctx.app.main_view();
+            ctx.sweep_view(&view, &format!("side panel tab {tab}, {name}"));
+            ctx.check_health(&format!("side panel tab {tab}, {name}"));
+        }
+        let view = ctx.app.main_view();
+        let has_button = click_button(&view, &[FOLD_BUTTON]).is_some();
+        ctx.expect(
+            has_button == foldable,
+            "side-panel-fold-button",
+            format!("{name}: fold button present={has_button}, expected {foldable}"),
+        );
+        if !foldable {
+            continue;
         }
         pump(250);
         ctx.expect(
-            !params.get_open(),
-            "params-closes",
-            format!("floating Parameters panel: still open after {how}"),
+            !panel.get_open(),
+            "side-panel-folds",
+            format!("{name}: still open after its fold button"),
         );
-        if params.get_open() {
-            // A failed close must not leak into the next round.
-            params.invoke_collapse();
+        let folded_view = ctx.app.main_view();
+        ctx.sweep_view(&folded_view, &format!("side panel folded, {name}"));
+        ctx.press("Ctrl+E");
+        pump(250);
+        ctx.expect(
+            panel.get_open(),
+            "side-panel-unfolds",
+            format!("{name}: still folded after Ctrl+E"),
+        );
+        ctx.press("Ctrl+E");
+        pump(250);
+        ctx.expect(
+            !panel.get_open(),
+            "side-panel-folds-by-key",
+            format!("{name}: still open after Ctrl+E"),
+        );
+        if !panel.get_open() {
+            panel.invoke_show_panel(0);
         }
-        ctx.check_health(&format!("floating Parameters panel closed with {how}"));
+        ctx.check_health(&format!("side panel folded and unfolded, {name}"));
     }
     ctx.app.set_size(DEFAULT_SIZE.0, DEFAULT_SIZE.1);
 }

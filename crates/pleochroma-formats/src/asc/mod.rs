@@ -47,8 +47,9 @@
 //! hand).
 //!
 //! **Encoding and line endings.** `GemCAD` for Windows writes Windows-1252 (a legacy
-//! `°` is byte `0xB0`); [`decode_asc_bytes`] strips a UTF-8 byte-order mark, reads
-//! valid UTF-8 as is and anything else as Windows-1252, and turns a lone CR into LF.
+//! `°` is byte `0xB0`); [`decode_asc_bytes`] reads a file with a UTF-16 byte-order mark
+//! as UTF-16, strips a UTF-8 byte-order mark, reads valid UTF-8 as is and anything else
+//! as Windows-1252, and turns a lone CR into LF.
 //! Read files through it (or [`parse_asc_bytes`]), never `read_to_string`. The
 //! parser accepts LF and CRLF and records which one the file used in
 //! [`AscSchedule::line_ending`]; the writer reproduces it (a schedule built by hand
@@ -72,7 +73,7 @@
 //! and a culet is always written as `a -0 -<mast>`. It round-trips semantically, so
 //! parsing the output reproduces an equal [`AscSchedule`] (see `asc/tests/round_trip.rs`).
 //!
-//! Writing is fallible. [`to_asc_string`] returns [`AscWriteError`] for a header,
+//! Writing is fallible. [`to_asc_string`] returns [`AscWriteError`] for the version, a header,
 //! footnote or tier notes string containing a newline or carriage return, since that
 //! would split the field across lines, and for a non-finite number
 //! ([`AscWriteError::NonFiniteValue`]).
@@ -85,8 +86,10 @@
 //!
 //! Reading is bounded the same way: [`parse_asc`] rejects a gear with more than
 //! [`AscParseError::MAX_GEAR_TEETH`] (720) teeth with
-//! [`AscParseError::GearTeethTooLarge`], so no per-tooth loop downstream can be made
-//! to run for billions of steps by a hostile file.
+//! [`AscParseError::GearTeethTooLarge`], and a symmetry order above the same bound with
+//! [`AscParseError::SymmetryOrderTooLarge`] (an order above the tooth count has no
+//! meaning), so no per-tooth or per-orbit loop downstream can be made to run for
+//! billions of steps by a hostile file.
 
 mod decode;
 mod error;
@@ -105,6 +108,7 @@ pub use meet_instruction::MeetInstruction;
 pub use parse::{parse_asc, parse_asc_with_gear_line};
 pub use schedule::{AscLineEnding, AscSchedule};
 pub use tier::AscTier;
+pub(crate) use write::one_line;
 pub use write::{
     AscWriteError, asc_safe_tier_name, is_asc_safe_tier_name, mark_reconstructed, to_asc_string,
 };

@@ -331,8 +331,7 @@ fn report_impl(
         if !chromo.is_offered() {
             continue;
         }
-        let c_eff =
-            effective_concentration(host, chromo, &amounts, &treated.split, &treated.created);
+        let c_eff = effective_concentration(host, chromo, &amounts, &treated);
         if !c_eff.is_finite() || c_eff <= 1e-12 {
             continue;
         }

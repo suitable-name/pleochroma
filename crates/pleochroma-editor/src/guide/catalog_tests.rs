@@ -188,7 +188,7 @@ fn small_guide(id: &str) -> Guide {
     Guide::new(
         id,
         "A Small Lesson",
-        "Shows the catalogue a generated guide.",
+        "Shows the catalog a generated guide.",
         GuideCategory::BuildThisDesign,
     )
     .step(

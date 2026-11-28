@@ -283,6 +283,8 @@ pub const fn link_error_words(error: PairingLinkError) -> &'static str {
         PairingLinkError::BadToken | PairingLinkError::BadEncoding => {
             "This pairing link is damaged. Show the code on the computer again."
         }
+        // The enum may grow; a reason this app has no words for reads as a damaged link.
+        _ => "This pairing link cannot be used. Show the code on the computer again.",
     }
 }
 
@@ -320,6 +322,8 @@ pub fn claim_error_words(error: &ClaimAnyError) -> String {
                 .to_owned()
         }
         ClaimAnyError::Failed(reason) => format!("Pairing failed: {reason}"),
+        // The enum may grow; its own text names the reason without the code.
+        other => other.to_string(),
     }
 }
 
@@ -939,7 +943,7 @@ mod tests {
         assert_eq!(settings.render.backend, RenderBackend::Remote);
 
         assert!(clear_server_settings(&mut settings));
-        assert!(settings.remote.endpoint_addresses().is_empty());
+        assert_eq!(settings.remote.endpoint_addresses(), [] as [String; 0]);
         assert_eq!(settings.remote.enroll_port, 0);
     }
 

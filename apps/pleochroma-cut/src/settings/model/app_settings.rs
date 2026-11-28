@@ -1,7 +1,7 @@
 //! [`AppSettings`]: the persisted application settings: render, camera, lighting,
 //! remote and interface preferences.
 
-pub use super::view_settings::{DEFAULT_LIVE_VIEW_MODE, DEFAULT_SOLID_VIEW_MODE};
+pub use super::view_settings::DEFAULT_SOLID_VIEW_MODE;
 use super::{
     head_shadow::{DEFAULT_HEAD_SHADOW_DEG, default_head_shadow_deg, deserialize_head_shadow_deg},
     is_zero_reflection,
@@ -12,7 +12,6 @@ use super::{
     surface_glare::{DEFAULT_SURFACE_GLARE, default_surface_glare, deserialize_surface_glare},
     tilt_range::{default_tilt_average_range_deg, deserialize_tilt_average_range_deg},
     ui_preferences::{UiMode, deserialize_ui_scale_percent, normalize_ui_scale_percent},
-    view_settings::default_live_view_mode,
     worker::{LiveComputeTarget, LocalPreviewScale, WorkerSettings},
 };
 use crate::bridge::export_thread::DEFAULT_TEMPLATE as DEFAULT_EXPORT_FILENAME_TEMPLATE;
@@ -33,7 +32,7 @@ use pleochroma_cut_core::material::VariantChoice;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-// Defaults mirror `RenderContext::default()` and the Parameters panel's initializers,
+// Defaults mirror `RenderContext::default()` and the side panel's initializers,
 // with one exception: `DEFAULT_LIGHTING_RIG` (the light tent) differs from
 // `RenderContext::default()`'s `lighting_preset` (`LightingPreset::RingLights`).
 // Startup overwrites the render context with the loaded settings, so that default only
@@ -175,7 +174,7 @@ impl Backdrop {
         self.to_pleochroma().resolve(preset, light_yaw, light_pitch)
     }
 
-    /// Index into the Parameters panel's pill row (`SettingsModel.backdrop_index`).
+    /// Index into the Lighting tab's pill row (`SettingsModel.backdrop_index`).
     #[must_use]
     pub const fn index(self) -> i32 {
         self.to_pleochroma().index()
@@ -208,10 +207,10 @@ impl Backdrop {
         }
     }
 }
-/// Default Live Render camera yaw for new settings. Deliberately NOT the raytracer's
+/// Default camera yaw for new settings. Deliberately NOT the raytracer's
 /// shared `DEFAULT_POSE` (catalogue previews and pin tests keep that one).
 pub const DEFAULT_CAMERA_YAW: f32 = 0.35;
-/// Default Live Render camera pitch for new settings: about 66 deg, near face-up with the
+/// Default live camera pitch for new settings: about 66 deg, near face-up with the
 /// table and the crown pattern both visible (a pure 90 deg view hides the crown).
 pub const DEFAULT_LIVE_CAMERA_PITCH: f32 = 1.15;
 /// Default camera pitch for new settings; see [`DEFAULT_LIVE_CAMERA_PITCH`].
@@ -227,20 +226,20 @@ pub const DEFAULT_MATERIAL: &str = "Diamond";
 pub const DEFAULT_PREVIEW_SIZE: u32 = 160;
 /// Samples per pixel of the cached preview thumbnails, paired with [`DEFAULT_PREVIEW_SIZE`].
 pub const DEFAULT_PREVIEW_SPP: u32 = 256;
-/// The Edit sub-tab's auto-solve budget in milliseconds.
+/// The editor's auto-solve budget in milliseconds.
 ///
 /// After an edit, a design whose last solve took less than this is re-solved automatically
 /// (debounced); see `pleochroma_editor::solve_policy::should_schedule_auto_solve`. `300` is well
 /// above a small design's typical solve cost. `0` disables auto-solve: only the Solve button runs
 /// it.
 pub const DEFAULT_EDITOR_AUTO_SOLVE_BUDGET_MS: u32 = 300;
-/// The Edit sub-tab's dock width in logical pixels.
+/// The side panel's Tiers width in logical pixels.
 ///
 /// See `EditorModel.dock_width` in `ui/models/editor.slint` and `gui::editor_layout` for the drag
 /// clamp and persistence. `640.0` is the narrowest width at which the tier table shows every
 /// column.
 pub const DEFAULT_EDITOR_DOCK_WIDTH: f32 = 640.0;
-/// The Edit sub-tab's inspector height in logical pixels (`EditorModel.inspector_height` in
+/// The Tiers tab's inspector height in logical pixels (`EditorModel.inspector_height` in
 /// `ui/models/editor.slint`).
 ///
 /// `340.0` fits the Tier tab's title, its Angle, Meets, Name and Indices rows and the pinned
@@ -309,7 +308,7 @@ pub struct AppSettings {
     #[serde(default)]
     pub camera_pan: [f32; 2],
     /// The Stone Pose, `[tilt, turn, spin]` in degrees: how the stone stands on the tray in the
-    /// Live Render view. Stored with the camera pose; `[0.0, 0.0, 0.0]` is the stone as
+    /// Design picture. Stored with the camera pose; `[0.0, 0.0, 0.0]` is the stone as
     /// designed. Older settings open unposed.
     #[serde(default)]
     pub stone_pose: [f32; 3],
@@ -511,56 +510,51 @@ pub struct AppSettings {
     /// give the viewport more room.
     #[serde(default)]
     pub library_panel_collapsed: bool,
-    /// Whether the Live Render and Edit viewports' mouse-gestures card has been shown once
+    /// Whether the Design picture's mouse-gestures card has been shown once
     /// (it opens by itself until then). Not part of any "Reset This Tab".
     #[serde(default)]
     pub gestures_seen: bool,
-    /// Whether the Live Render viewport's Face-Up figures card is folded to one line.
+    /// Whether the Design picture's Face-Up figures card is folded to one line.
     /// Not part of any "Reset This Tab".
     #[serde(default)]
     pub figures_folded: bool,
-    /// The solid preview's Solid/Path-Traced/Both/Diagram view-mode selector -- see
+    /// The picture's view-mode selector (Solid, Path-Traced, Both, Diagram, Ray-Traced) -- see
     /// [`DEFAULT_SOLID_VIEW_MODE`]. Still saved when the user changes it, but not
-    /// applied at startup: the app always opens on the Live Render tab in Solid mode.
+    /// applied at startup: the app always opens the picture in Solid mode.
     #[serde(default)]
     pub solid_view_mode: u8,
-    /// The Live Render tab's Solid/Path-traced view-mode selector -- see
-    /// [`DEFAULT_LIVE_VIEW_MODE`]. Still saved when the user changes it, but not applied at
-    /// startup: the Live Render tab always opens in Solid mode.
-    #[serde(default = "default_live_view_mode")]
-    pub live_view_mode: u8,
-    /// The "Edit" sub-tab's auto-solve budget (milliseconds) -- see
+    /// The editor's auto-solve budget (milliseconds) -- see
     /// [`DEFAULT_EDITOR_AUTO_SOLVE_BUDGET_MS`].
     #[serde(default = "default_editor_auto_solve_budget_ms")]
     pub editor_auto_solve_budget_ms: u32,
-    /// The Edit sub-tab's dock width -- see [`DEFAULT_EDITOR_DOCK_WIDTH`].
+    /// The side panel's Tiers width -- see [`DEFAULT_EDITOR_DOCK_WIDTH`].
     #[serde(default = "default_editor_dock_width")]
     pub editor_dock_width: f32,
-    /// The Edit sub-tab's inspector height -- see [`DEFAULT_EDITOR_INSPECTOR_HEIGHT`].
+    /// The Tiers tab's inspector height -- see [`DEFAULT_EDITOR_INSPECTOR_HEIGHT`].
     #[serde(default = "default_editor_inspector_height")]
     pub editor_inspector_height: f32,
-    /// Whether the Edit sub-tab's "DESIGN" section (`editor_design_settings.slint`)
+    /// Whether the Tiers tab's "DESIGN" section (`editor_design_settings.slint`)
     /// is collapsed.
     #[serde(default)]
     pub editor_settings_collapsed: bool,
-    /// Whether the Edit sub-tab's "INSPECTOR" section (`editor_inspector.slint`) is
+    /// Whether the Tiers tab's "INSPECTOR" section (`editor_inspector.slint`) is
     /// collapsed.
     #[serde(default)]
     pub editor_inspector_collapsed: bool,
-    /// Whether the Edit sub-tab's "TIERS" section (`editor_tier_table.slint`) is
+    /// Whether the Tiers tab's "TIERS" section (`editor_tier_table.slint`) is
     /// collapsed; the inspector then takes the freed space.
     #[serde(default)]
     pub editor_tier_table_collapsed: bool,
-    /// Whether the Edit sub-tab's "GEAR REMAP" section (nested inside "DESIGN") is
+    /// Whether the Tiers tab's "GEAR REMAP" section (nested inside "DESIGN") is
     /// collapsed.
     #[serde(default)]
     pub editor_remap_collapsed: bool,
-    /// Whether the user has changed the Edit sub-tab's layout (dock width, inspector height,
+    /// Whether the user has changed the Tiers tab's layout (dock width, inspector height,
     /// or any section's collapsed state). `gui::window_sizing`'s per-screen inspector-collapse
     /// default applies only while this is `false`. `gui::editor_layout` sets it `true`.
     #[serde(default)]
     pub editor_layout_touched: bool,
-    /// The Edit sub-tab's "Open Recent" list: up to [`MAX_RECENT_NATIVE_FILES`] `.psdd` design
+    /// The editor's "Open Recent" list: up to [`MAX_RECENT_NATIVE_FILES`] `.psdd` design
     /// file paths, most recent first. Never a `.asc` and never a catalogue row. See
     /// [`Self::record_recent_native_file`].
     #[serde(default)]
@@ -679,7 +673,7 @@ pub struct AppSettings {
     /// [`MAX_RENDER_BODY_COLOR_CHANNEL`].
     #[serde(default, deserialize_with = "deserialize_render_body_color")]
     pub render_body_color_override: Option<[f32; 3]>,
-    /// Band rows `[centre_nm, width_nm, amplitude_per_mm]` of the Live Render view color when
+    /// Band rows `[centre_nm, width_nm, amplitude_per_mm]` of the picture's view color when
     /// it came from the L*C*h editor, saved beside [`Self::render_body_color_override`]. A view
     /// setting only. Rows that are not finite and positive are dropped on load, at most
     /// [`MAX_RENDER_BODY_COLOR_BANDS`] stay, and a list left empty loads as `None`. The rows are
@@ -690,7 +684,7 @@ pub struct AppSettings {
         skip_serializing_if = "Option::is_none"
     )]
     pub render_body_color_bands: Option<Vec<[f32; 3]>>,
-    /// The Live Render view color as a color variant of the viewed material (a picked variant
+    /// The picture's view color as a color variant of the viewed material (a picked variant
     /// or a per-axis Custom Color), kept as a snapshot of its tensor so a pleochroic stone
     /// keeps every direction. It wins over [`Self::render_body_color_override`] and
     /// [`Self::render_body_color_bands`], which still render a file that carries only them.
@@ -715,16 +709,14 @@ pub struct AppSettings {
     /// the file as read-only values and are not read for rendering.
     #[serde(default = "default_migrated_stone_effects")]
     pub migrated_stone_effects: bool,
-    /// Whether the Parameters dock (Stone / Lighting & Environment / Render & Output) is
-    /// expanded, remembered across runs. A file without the key loads `false`: the dock starts
-    /// folded into its thin rail.
+    /// Whether the Design panel is folded to its rail, remembered across runs. A file without
+    /// the key loads `false`: the panel starts expanded.
     #[serde(default)]
-    pub parameters_dock_open: bool,
-    /// The Parameters dock's open tab: `0` Stone, `1` Lighting & Environment, `2` Render &
-    /// Output (`ui/models/parameters.slint`). Any other value loads as the Stone tab
-    /// (`gui::parameters_dock`).
+    pub design_panel_folded: bool,
+    /// The Design panel's open tab: `0` Tiers, `1` Stone, `2` Lighting & Environment, `3` Render
+    /// & Output (`gui::parameters_dock::PanelTab`). Any other value loads as the Tiers tab.
     #[serde(default)]
-    pub parameters_dock_tab: u8,
+    pub design_panel_tab: u8,
     /// Which folding cards of the Stone tab are open, one bit each (`ui/models/parameters.slint`,
     /// `stone_folds`): 1 Crystal Axis, 2 Girdle & Edges, 4 Clarity, 8 Structure (16 was the retired Gem Data card and is
     /// ignored). A file without
@@ -856,7 +848,7 @@ impl RenderBodyColorUnit {
     }
 }
 
-/// The settings file's form of the Live Render view color variant
+/// The settings file's form of the picture's view color variant
 /// ([`AppSettings::render_body_color_variant`]): a snapshot of the key, label, unit, reference
 /// path and per-axis band rows (explicit band shape per row, an exact round trip of the tensor).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -966,7 +958,7 @@ where
 }
 
 impl AppSettings {
-    /// The remembered Live Render view color variant: the material it was picked for and the
+    /// The remembered picture view color variant: the material it was picked for and the
     /// snapshot of its tensor (see [`Self::render_body_color_variant`]).
     #[must_use]
     pub fn render_view_variant(&self) -> Option<(String, VariantChoice)> {
@@ -975,7 +967,7 @@ impl AppSettings {
             .map(|stored| (stored.material.clone(), stored.to_choice()))
     }
 
-    /// Remembers `variant` (the material it was picked for, the snapshot) as the Live Render view
+    /// Remembers `variant` (the material it was picked for, the snapshot) as the picture's view
     /// color variant, or forgets it for `None`.
     pub fn set_render_view_variant(&mut self, variant: Option<(&str, &VariantChoice)>) {
         self.render_body_color_variant =

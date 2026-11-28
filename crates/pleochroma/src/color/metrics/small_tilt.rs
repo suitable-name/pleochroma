@@ -114,6 +114,6 @@ mod tests {
     fn the_mean_is_the_plain_mean() {
         let values = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
         assert!((small_tilt_mean(&values) - 4.5).abs() < 1e-6);
-        assert!(small_tilt_mean(&[7.0; 8]).to_bits() == 7.0f32.to_bits());
+        assert_eq!(small_tilt_mean(&[7.0; 8]).to_bits(), 7.0f32.to_bits());
     }
 }

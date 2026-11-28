@@ -22,9 +22,12 @@
 //! - [`Design::meet_pick_blocked`]: why a tier cannot take a pick at all ([`MeetPickBlock`]).
 //! - `Design::solver_pick`: the pick the solver receives, only when it is usable.
 
-use super::{CutWalk, Target};
+use super::{
+    CutWalk, Target,
+    reanchor::{independent_triple, meeting_point},
+};
 use crate::{
-    design::{ConstraintTier, Design, TierId},
+    design::{ConstraintTier, Design, TierId, frosting::same_wheel_position},
     edit::Edit,
     manufacturability::facet_plane_boundaries,
 };
@@ -34,13 +37,6 @@ use pleochroma::geometry::{
     meet_solver::{Block, MeetConstraint, MeetPick, MeetPickPlane, SolvedTier, classify_blocks},
 };
 use std::collections::BTreeMap;
-
-/// Three planes are independent when `|n1 . (n2 x n3)|` is at least this: the value the solver
-/// and the meet-preserving re-solve use, so a pick this module accepts is one the solver can use.
-const INDEPENDENT: f64 = 5e-3;
-
-/// Two index-wheel positions this close (modulo the gear) are the same facet.
-const INDEX_TOLERANCE: f64 = 1e-6;
 
 /// A mast at or below this is no depth: the corner is not offered.
 const MIN_MAST: f64 = 1e-9;
@@ -133,13 +129,12 @@ struct PickGeometry<'a> {
 }
 
 impl<'a> PickGeometry<'a> {
-    /// The geometry of `design` with its `solved` masts. `solved` is aligned with `walk`.
-    fn new(design: &Design, walk: &'a CutWalk, solved: &[SolvedTier]) -> Self {
-        let schedule = design.to_asc_schedule_from_solved(solved);
+    /// The geometry of the stone `walk` was built for, from the schedule the walk holds.
+    fn new(walk: &'a CutWalk) -> Self {
         Self {
             walk,
-            provenance: StandardGemCuts::asc_plane_provenance(&schedule),
-            ends: facet_plane_boundaries(&schedule),
+            provenance: StandardGemCuts::asc_plane_provenance(&walk.schedule),
+            ends: facet_plane_boundaries(&walk.schedule),
         }
     }
 
@@ -198,51 +193,9 @@ fn facet_slot(tier: &ConstraintTier, gear: f64, index: f64) -> Option<usize> {
     if !index.is_finite() {
         return None;
     }
-    tier.indices.iter().position(|&candidate| {
-        let diff = (candidate - index).rem_euclid(gear);
-        diff.min(gear - diff) <= INDEX_TOLERANCE
-    })
-}
-
-/// The first three of `planes` (in their order) that are independent of the ones chosen before
-/// them: the second not parallel to the first, the third not in their pencil. `None` when there
-/// are no three.
-fn independent_triple(walk: &CutWalk, planes: &[(usize, usize)]) -> Option<[(usize, usize); 3]> {
-    let mut chosen: Vec<((usize, usize), DVec3)> = Vec::with_capacity(3);
-    for &plane in planes {
-        let Some((normal, _)) = facet_plane(walk, plane) else {
-            continue;
-        };
-        let independent = match chosen.as_slice() {
-            [] => true,
-            [(_, a)] => a.cross(normal).length() >= INDEPENDENT,
-            [(_, a), (_, b)] => a.dot(b.cross(normal)).abs() >= INDEPENDENT,
-            _ => false,
-        };
-        if independent {
-            chosen.push((plane, normal));
-        }
-        if let [(first, _), (second, _), (third, _)] = chosen.as_slice() {
-            return Some([*first, *second, *third]);
-        }
-    }
-    None
-}
-
-/// The plane of facet `facet` of tier `tier`, as `walk` holds it.
-fn facet_plane(walk: &CutWalk, (tier, facet): (usize, usize)) -> Option<(DVec3, f64)> {
-    walk.facets.get(tier)?.get(facet).copied()
-}
-
-/// The point where three planes meet, `None` when their normals are not independent.
-fn meeting_point(planes: [(DVec3, f64); 3]) -> Option<DVec3> {
-    let [(n1, d1), (n2, d2), (n3, d3)] = planes;
-    let det = n1.dot(n2.cross(n3));
-    if det.is_nan() || det.abs() < INDEPENDENT {
-        return None;
-    }
-    // Cramer's rule: the point `p` with `n_i . p = d_i` for all three.
-    Some((n2.cross(n3) * d1 + n3.cross(n1) * d2 + n1.cross(n2) * d3) / det)
+    tier.indices
+        .iter()
+        .position(|&candidate| same_wheel_position(candidate, index, gear))
 }
 
 /// The corner `target` of the stone cut before a tier, as an offer for that tier: `None` when
@@ -334,7 +287,7 @@ impl Design {
         if position == usize::MAX {
             return None;
         }
-        let geometry = PickGeometry::new(self, &walk, solved);
+        let geometry = PickGeometry::new(&walk);
         let instances = geometry.instance_normals(self, tier)?;
         Some(
             walk.targets(position)
@@ -433,7 +386,7 @@ impl Design {
         let Some(walk) = CutWalk::new(self, solved) else {
             return Vec::new();
         };
-        let geometry = PickGeometry::new(self, &walk, solved);
+        let geometry = PickGeometry::new(&walk);
         (0..self.tiers.len())
             .filter_map(|index| {
                 let pick = self.tier_meet_pick(index)?;
@@ -525,10 +478,24 @@ impl Design {
             facet_slot(self.tiers.get(tier)?, gear, facet.index)?;
             *plane = MeetPickPlane {
                 tier,
-                index: facet.index,
+                index: self.solver_index(tier, facet.index),
             };
         }
         Some(MeetPick { planes })
+    }
+
+    /// The index-wheel position the meet solver reads for `tier`'s facet at stored position
+    /// `index`: the stored position turned by the tier's cheater offset
+    /// ([`Self::cheater_offset_deg`]), so the solver builds the normal the rotated stone has.
+    /// A positive offset moves the facet toward higher index numbers, as the planes are
+    /// rotated. The result is not wrapped onto the wheel; the solver compares positions
+    /// modulo the gear.
+    ///
+    /// [`Self::meet_tier_inputs`] gives the solver the same positions for the tier's own
+    /// `indices`, so a pick and the facets it names are found together.
+    pub(crate) fn solver_index(&self, tier: usize, index: f64) -> f64 {
+        self.cheater_offset_deg(tier)
+            .map_or(index, |deg| (deg / 360.0).mul_add(self.pick_gear(), index))
     }
 }
 

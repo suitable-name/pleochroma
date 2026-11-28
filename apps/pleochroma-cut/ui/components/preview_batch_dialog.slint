@@ -261,16 +261,16 @@ export component PreviewBatchDialog inherits Rectangle {
                             HorizontalLayout {
                                 spacing: 4px;
                                 // Backdrop indices: White 2, Grey 1, Black 3.
-                                for choice[index] in [{ label: "White", value: 2 }, { label: "Grey", value: 1 }, { label: "Black", value: 3 }]: SegmentPill {
+                                for choice[index] in [{ label: "White", value: 2 }, { label: "Gray", value: 1 }, { label: "Black", value: 3 }]: SegmentPill {
                                     text: choice.label;
-                                    hint: "The tray the catalogue pictures are drawn on. Grey sets colorless stones apart from their background; changing it marks existing pictures outdated once.";
+                                    hint: "The tray the catalog pictures are drawn on. Gray sets colorless stones apart from their background; changing it marks existing pictures outdated once.";
                                     selected: SettingsModel.thumbnail_backdrop_index == choice.value;
                                     picked => { SettingsModel.thumbnail_backdrop_selected(choice.value); }
                                 }
                             }
                             SliderRow {
                                 text: "Preview Image Size";
-                                hint: "Preview Image Size: the width of the small pictures\nthe catalogue draws for each design, in pixels. Larger\npictures are sharper and take longer to draw.";
+                                hint: "Preview Image Size: the width of the small pictures\nthe catalog draws for each design, in pixels. Larger\npictures are sharper and take longer to draw.";
                                 value_text: Math.round(SettingsModel.preview_size_val) + "px";
                                 minimum: SettingsModel.preview_size_min;
                                 maximum: SettingsModel.preview_size_max;
@@ -280,7 +280,7 @@ export component PreviewBatchDialog inherits Rectangle {
                             }
                             if SettingsModel.thumbnail_renderer_index == 0: SliderRow {
                                 text: "Preview Samples";
-                                hint: "Preview Samples: how many light paths are traced for each pixel of a\ncatalogue picture. More samples mean less grain and a slower batch.";
+                                hint: "Preview Samples: how many light paths are traced for each pixel of a\ncatalog picture. More samples mean less grain and a slower batch.";
                                 value_text: Math.round(SettingsModel.preview_spp_val) + "";
                                 minimum: SettingsModel.preview_samples_min;
                                 maximum: SettingsModel.preview_samples_max;

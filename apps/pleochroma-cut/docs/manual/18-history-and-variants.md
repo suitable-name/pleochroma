@@ -322,7 +322,7 @@ first.
 ### Limitations of Variants
 
 - Variants are kept on this computer only. They are not in the design file and do not
-  travel with it, and deleting a design from the catalogue does not delete them.
+  travel with it, and deleting a design from the catalog does not delete them.
 - A variant cannot be edited in place. Open it, change the design, and save a new
   variant. A name or note can be changed with **Rename** and **Note**.
 - The list does not search or filter, and a variant cannot be exported by itself. To
@@ -366,8 +366,8 @@ against." Each trial then has a two-line row: its number, an automatic label tha
 what changed (for example "P1 40.75 -> 41.25"), its **Origin** (Manual, Sweep,
 Two-Tier Sweep, Optimize Candidate, Before Optimize, Before Retarget or Tune), your
 **Note** and the figures. The figures are colored against the Baseline by the same rule as
-the strip: green better, red worse, grey within the noise threshold. The best figure in
-each column has an outline. A trial scored in another material shows its figures grey
+the strip: green better, red worse, gray within the noise threshold. The best figure in
+each column has an outline. A trial scored in another material shows its figures gray
 with a note until you press **Re-score Trials**.
 
 **Sort** orders the list by the number or by any figure.

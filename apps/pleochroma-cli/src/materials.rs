@@ -38,6 +38,25 @@ use pleochroma_editor::{
 use pleochroma_vault::{db::sqlite::Database, model::material::CustomMaterialRow};
 use std::path::Path;
 
+/// The words for a library whose material table cannot be read.
+///
+/// A table or a column that is missing means the library was last written by an older version.
+/// This tool opens a library read-only and so cannot bring it up to date; the desktop app does
+/// that when it opens one.
+fn unreadable_library(path: &Path, error: &str) -> String {
+    let older = error.contains("no such column") || error.contains("no such table");
+    let hint = if older {
+        " The library was last written by an older version of Pleochroma. Open it once in \
+         Pleochroma Cut, which brings it up to date; this tool only reads a library."
+    } else {
+        ""
+    };
+    format!(
+        "cannot read the custom materials of {}: {error}.{hint}",
+        path.display()
+    )
+}
+
 /// The built-in materials plus the custom ones a command may name.
 #[derive(Debug, Clone, Default)]
 pub struct Catalogue {
@@ -67,10 +86,7 @@ impl Catalogue {
                         ))
                     })?;
                 database.get_custom_materials().map_err(|error| {
-                    CliError::io(format!(
-                        "cannot read the custom materials of {}: {error:#}",
-                        path.display()
-                    ))
+                    CliError::io(unreadable_library(path, &format!("{error:#}")))
                 })?
             }
             None => Vec::new(),
@@ -230,7 +246,7 @@ impl Scoring {
     }
 
     /// The material sized for `design`'s stone, with the girdle diameter as the stone width
-    /// ([`sized_material_for_optimize`]), the same material the Live Render and `optimize` score.
+    /// ([`sized_material_for_optimize`]), the same material the live render and `optimize` score.
     /// Every command that scores optics (`metrics`, `validate`, `sweep`, `optimize`) takes this
     /// instead of the bare `resolved.gem`, so its figures match the render. A design with no
     /// girdle diameter is scored as the render shows it at Stone Size "not set".
@@ -502,6 +518,21 @@ mod tests {
         let mut nameless = testing::template();
         nameless.material = MaterialSelection::none();
         assert_eq!(catalogue.stored_default(&nameless), None);
+    }
+
+    #[test]
+    fn a_library_of_an_older_version_says_how_to_bring_it_up_to_date() {
+        let path = Path::new("library.sqlite");
+        let older =
+            unreadable_library(path, "no such column: absorption_bands_json in SELECT name");
+        assert!(
+            older.starts_with("cannot read the custom materials of library.sqlite: no such column"),
+            "{older}"
+        );
+        assert!(older.contains("Open it once in Pleochroma Cut"), "{older}");
+        let other = unreadable_library(path, "database disk image is malformed");
+        assert!(!other.contains("older version"), "{other}");
+        assert!(other.ends_with("malformed."), "{other}");
     }
 
     #[test]

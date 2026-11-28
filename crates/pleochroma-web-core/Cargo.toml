@@ -41,7 +41,7 @@ pleochroma-solid = { workspace = true }
 # feature on, and a member cannot switch it off. Without it the vault is pure Rust (no C
 # SQLite) and builds for wasm32. Nothing else in the wasm graph may depend on the vault with
 # default features, or Cargo feature unification turns `sqlite` back on.
-pleochroma-vault = { path = "../pleochroma-vault", version = "0.12.1", default-features = false }
+pleochroma-vault = { path = "../pleochroma-vault", version = "0.12.2", default-features = false }
 glam = { workspace = true }
 postcard = { workspace = true }
 serde = { workspace = true }
@@ -66,6 +66,8 @@ futures-channel = { version = "0.3.34", default-features = false, features = ["s
 # reference the render recombination test checks against. It lives behind `gpu`, so
 # the native test build turns that on; the library itself never does.
 pleochroma = { workspace = true, features = ["gpu", "hdr"] }
+# `Design::concave_fixture`, behind the `test-fixtures` feature.
+pleochroma-cut-core = { workspace = true, features = ["test-fixtures"] }
 
 [features]
 default = []

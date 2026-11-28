@@ -268,15 +268,25 @@ fn finish<E: std::fmt::Display>(result: Result<(), E>) {
     }
 }
 
-/// Starts the update check: a newer release is named in one info line, if there is one (one
-/// GitHub request, at most 2 s). The request runs on its own thread, so start-up never waits
-/// on the network; the thread is not joined and ends with the process. `--no-update-check`
-/// (removed from `argv` here, before parsing), `PLEOCHROMA_NO_UPDATE_CHECK` or the
-/// `update_check` setting being off (`settings_allowed`) skip it.
-fn start_update_check(argv: &mut Vec<String>, settings_allowed: bool) {
+/// Starts the update check: a newer release is named in one info line, if there is one.
+/// `--no-update-check` (removed from `argv` here, before parsing), `PLEOCHROMA_NO_UPDATE_CHECK`
+/// or the `update_check` setting being off (`settings_allowed`) skip it.
+///
+/// For the window the request (one GitHub request, at most 2 s) runs on its own thread and is
+/// not joined, so start-up never waits on the network. A command-line run uses the daily rule
+/// of `pleochroma_update::start_cli_check`; the returned check is finished by
+/// [`print_update_notice`] when the command ends, and never waits.
+fn start_update_check(
+    argv: &mut Vec<String>,
+    settings_allowed: bool,
+    window: bool,
+) -> Option<pleochroma_update::CliCheck> {
     let skip = std::env::var_os(pleochroma_update::NO_UPDATE_CHECK_ENV);
     // Called first, so the switch is removed from `argv` whatever the setting says.
-    if pleochroma_update::take_update_check(argv, skip.as_deref()) && settings_allowed {
+    if !(pleochroma_update::take_update_check(argv, skip.as_deref()) && settings_allowed) {
+        return None;
+    }
+    if window {
         std::thread::spawn(|| {
             if let Some(line) =
                 pleochroma_update::cli_notice("pleochroma-worker", env!("CARGO_PKG_VERSION"))
@@ -284,6 +294,20 @@ fn start_update_check(argv: &mut Vec<String>, settings_allowed: bool) {
                 tracing::info!("{line}");
             }
         });
+        return None;
+    }
+    Some(pleochroma_update::start_cli_check(
+        "pleochroma-worker",
+        env!("CARGO_PKG_VERSION"),
+        pleochroma_update::default_state_path().as_deref(),
+    ))
+}
+
+/// Names a newer release in one info line when the command-line check has an answer without
+/// waiting.
+fn print_update_notice(check: Option<pleochroma_update::CliCheck>) {
+    if let Some(line) = check.and_then(pleochroma_update::CliCheck::finish) {
+        tracing::info!("{line}");
     }
 }
 
@@ -374,7 +398,11 @@ fn main() {
     install_tracing(log_directory(&globals, window, &argv).as_deref());
     // The RADV switch is removed from `argv` before parsing, as `--no-update-check` is below.
     start_gpu_environment(&mut argv);
-    start_update_check(&mut argv, settings_allow_update_check(&globals, window));
+    let update_check = start_update_check(
+        &mut argv,
+        settings_allow_update_check(&globals, window),
+        window,
+    );
     // Without the `gui` feature there is no window and `launch` is always `Headless`.
     #[cfg(feature = "gui")]
     {
@@ -392,4 +420,5 @@ fn main() {
     #[cfg(not(feature = "gui"))]
     let _ = launch;
     run_command(&argv, globals.config.as_deref());
+    print_update_notice(update_check);
 }

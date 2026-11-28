@@ -229,7 +229,7 @@ export component RigWindow inherits Window {
                     spacing: 8px;
                     RoughField {
                         label: "Distance (mm)";
-                        hint: "How far each camera is from the stone, in millimetres.";
+                        hint: "How far each camera is from the stone, in millimeters.";
                         editable: !root.busy;
                         value <=> root.gen_distance;
                     }
@@ -241,7 +241,7 @@ export component RigWindow inherits Window {
                     }
                     rough-field-gen-ortho := RoughField {
                         label: root.gen_ortho ? "Scale (px/mm)" : "Focal Length (px)";
-                        hint: "The focal length in pixels, or for an orthographic (telecentric) lens its scale in pixels per millimetre.";
+                        hint: "The focal length in pixels, or for an orthographic (telecentric) lens its scale in pixels per millimeter.";
                         editable: !root.busy;
                         value <=> root.gen_scale;
                     }
@@ -332,7 +332,7 @@ export component RigWindow inherits Window {
                                     alignment: center;
                                     rough-pill-orthographic := RoughPill {
                                         text: row.orthographic ? "Orthographic" : "Pinhole";
-                                        hint: "Switch this view between a pinhole camera and an orthographic (telecentric) lens. Its Scale is then the focal length in pixels or the pixels per millimetre.";
+                                        hint: "Switch this view between a pinhole camera and an orthographic (telecentric) lens. Its Scale is then the focal length in pixels or the pixels per millimeter.";
                                         active: row.orthographic;
                                         enabled: !root.busy;
                                         clicked => { root.projection_toggled(i); }
@@ -392,13 +392,13 @@ export component RigWindow inherits Window {
                                 spacing: 6px;
                                 RoughField {
                                     label: "Edge (mm)";
-                                    hint: "The cube's datasheet edge length in millimetres.";
+                                    hint: "The cube's datasheet edge length in millimeters.";
                                     editable: !root.busy;
                                     value <=> root.cube_edge;
                                 }
                                 RoughField {
                                     label: "Tolerance (mm)";
-                                    hint: "The datasheet's tolerance of the edge length, plus or minus, in millimetres.";
+                                    hint: "The datasheet's tolerance of the edge length, plus or minus, in millimeters.";
                                     editable: !root.busy;
                                     value <=> root.cube_tolerance;
                                 }

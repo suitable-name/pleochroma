@@ -121,7 +121,10 @@ mod tests {
             .map(|device| device.name.as_str())
             .collect();
         assert_eq!(names, ["Ops", "Desk", "Wall"]);
-        assert!(remote_devices(&status_with(&[])).is_empty());
+        assert_eq!(
+            remote_devices(&status_with(&[])),
+            [] as [&pleochroma_net::admin::status::DeviceStatus; 0]
+        );
     }
 
     #[test]

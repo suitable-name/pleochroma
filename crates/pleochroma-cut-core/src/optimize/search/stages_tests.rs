@@ -3,22 +3,9 @@
 //! sweep stops the baseline instead of paying for the sweep.
 
 use super::*;
-use crate::{
-    design::{ConstraintTier, ScheduleMeta},
-    optimize::objective::full_sweep_runs,
-    preform::PreformSpec,
-};
+use crate::optimize::{objective::full_sweep_runs, tests::fixtures::brilliant};
 use pleochroma::geometry::meet_solver::SolveError;
 use std::sync::atomic::{AtomicBool, Ordering};
-
-/// The standard round brilliant in a rough deep enough that the preform never touches it.
-fn brilliant() -> Design {
-    Design::new(
-        PreformSpec::block(2.0, 1.0, 4.0),
-        ScheduleMeta::standard_round_brilliant(),
-        ConstraintTier::standard_round_brilliant(),
-    )
-}
 
 /// `baseline_report` of the brilliant with a cancellation that rises as the baseline's `Full`
 /// scoring is announced (after the solves, before the sweep): its result, how many solves it

@@ -13,6 +13,7 @@
 
 use glam::{DVec2, DVec3, Vec3};
 use naga::{
+    TypeInner,
     front::wgsl,
     valid::{Capabilities, ValidationFlags, Validator},
 };
@@ -20,9 +21,10 @@ use naga::{
 use super::{
     buffers::{FragmentPlan, LeafBufferSet},
     fragments::{
-        BEAM_BINDINGS, FRAGMENTS_ENTRY, FragmentOptions, REFINE_ENTRY, SCENE_BINDINGS,
-        STORAGE_BUFFERS, dispatch_fragments, dispatch_fragments_with, fragment_kernel_source,
-        refine_kernel_source,
+        BEAM_BINDINGS, FRAGMENT_CHUNK, FRAGMENTS_ENTRY, FRAGMENTS_WGSL, FragmentOptions,
+        MIN_FRAGMENT_CHUNK, REFINE_ENTRY, SCENE_BINDINGS, STORAGE_BUFFERS, WORKGROUP_SIZE,
+        WORKGROUP_STORAGE_BYTES, dispatch_fragments, dispatch_fragments_with, fragment_chunk,
+        fragment_kernel_source, refine_kernel_source,
     },
 };
 use crate::{
@@ -35,8 +37,8 @@ use crate::{
     renderer::{
         beam::{
             beam::{
-                BranchPrefix, GpuLeafHeader, GpuLeafNode, GpuLeafVertex, LEAF_FLAG_GLARE,
-                LEAF_FLAG_REFLECTION, Leaf, PackedLeaves, SpectralInterval,
+                BranchPrefix, GPU_LEAF_MAX_VERTICES, GpuLeafHeader, GpuLeafNode, GpuLeafVertex,
+                LEAF_FLAG_GLARE, LEAF_FLAG_REFLECTION, Leaf, PackedLeaves, SpectralInterval,
             },
             geom::polygon::ConvexPolygon,
             lighting::{
@@ -142,8 +144,8 @@ fn the_anchors_are_found_and_the_assembled_sources_are_naga_clean() {
     // The megakernel entry is cut away and the zoned material layout is kept.
     assert!(!fragments.contains("fn transport_main("));
     assert!(fragments.contains("zones: GpuZoneTable,"));
-    validate(&fragments, "the fragment kernel");
-    validate(&refine, "the refine kernel");
+    validate(fragments, "the fragment kernel");
+    validate(refine, "the refine kernel");
 }
 
 #[test]
@@ -159,7 +161,7 @@ fn both_entry_points_bind_the_scene_subset_and_the_beam_range_only() {
         (refine_kernel_source().expect("source"), REFINE_ENTRY),
     ];
     for (source, entry) in sources {
-        let (bindings, storage) = entry_bindings(&source, entry);
+        let (bindings, storage) = entry_bindings(source, entry);
         assert_eq!(bindings, expected, "{entry}");
         assert!(
             bindings
@@ -174,6 +176,110 @@ fn both_entry_points_bind_the_scene_subset_and_the_beam_range_only() {
             "{entry}"
         );
     }
+}
+
+#[test]
+fn the_chunk_shrinks_with_the_refine_depth_and_the_node_count() {
+    // The defaults keep the full chunk.
+    assert_eq!(fragment_chunk(6, 48), FRAGMENT_CHUNK);
+    assert_eq!(fragment_chunk(1, 1), FRAGMENT_CHUNK);
+    assert_eq!(fragment_chunk(0, 0), FRAGMENT_CHUNK);
+    // The densest case (6 levels, 1024 nodes) gets the smallest chunk.
+    assert_eq!(fragment_chunk(6, 1024), MIN_FRAGMENT_CHUNK);
+    assert_eq!(fragment_chunk(u32::MAX, u32::MAX), MIN_FRAGMENT_CHUNK);
+    let mut previous = FRAGMENT_CHUNK;
+    for n_lambda in [24, 48, 96, 192, 384, 768, 1024] {
+        let chunk = fragment_chunk(6, n_lambda);
+        assert!(
+            chunk <= previous,
+            "n_lambda {n_lambda}: the chunk never grows"
+        );
+        assert!((MIN_FRAGMENT_CHUNK..=FRAGMENT_CHUNK).contains(&chunk));
+        assert_eq!(chunk % WORKGROUP_SIZE, 0, "n_lambda {n_lambda}");
+        previous = chunk;
+    }
+    assert!(fragment_chunk(6, 96) < fragment_chunk(6, 48));
+    assert!(fragment_chunk(3, 192) < fragment_chunk(3, 48));
+}
+
+#[test]
+fn the_leaf_and_parameter_structs_match_the_shader_layouts() {
+    use std::mem::offset_of;
+    assert_eq!(WORKGROUP_STORAGE_BYTES, WORKGROUP_SIZE * 40 * 8);
+    assert!(FRAGMENTS_WGSL.contains("const BM_MAX_LEAF_VERTICES: u32 = 8u;"));
+    assert_eq!(GPU_LEAF_MAX_VERTICES, 8);
+    assert!(FRAGMENTS_WGSL.contains("var<workgroup> bm_scratch: array<vec2<f32>, 640>;"));
+    assert!(FRAGMENTS_WGSL.contains("const BM_SLOT_STRIDE: u32 = 40u;"));
+    assert!(FRAGMENTS_WGSL.contains("const BM_WG: u32 = 16u;"));
+    let (module, _) = validate(
+        fragment_kernel_source().expect("source"),
+        "the fragment kernel",
+    );
+    let layout_of = |name: &str| -> (Vec<u32>, u32) {
+        module
+            .types
+            .iter()
+            .find_map(|(_, ty)| match (&ty.name, &ty.inner) {
+                (Some(n), TypeInner::Struct { members, span }) if n == name => {
+                    Some((members.iter().map(|m| m.offset).collect(), *span))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("struct {name} exists"))
+    };
+    let offsets = |list: &[usize]| -> Vec<u32> {
+        list.iter()
+            .map(|&o| u32::try_from(o).expect("small offset"))
+            .collect()
+    };
+    assert_eq!(size_of::<GpuLeafHeader>(), 32);
+    assert_eq!(
+        layout_of("BmLeafHeader"),
+        (
+            offsets(&[
+                offset_of!(GpuLeafHeader, sig),
+                offset_of!(GpuLeafHeader, sig) + 4,
+                offset_of!(GpuLeafHeader, first_vertex),
+                offset_of!(GpuLeafHeader, vertex_count),
+                offset_of!(GpuLeafHeader, first_node),
+                offset_of!(GpuLeafHeader, node_count),
+                offset_of!(GpuLeafHeader, flags),
+                offset_of!(GpuLeafHeader, tau_omega),
+            ]),
+            32
+        )
+    );
+    assert_eq!(size_of::<GpuLeafVertex>(), 24);
+    assert_eq!(
+        layout_of("BmLeafVertex"),
+        (
+            offsets(&[
+                offset_of!(GpuLeafVertex, image),
+                offset_of!(GpuLeafVertex, image) + 4,
+                offset_of!(GpuLeafVertex, hero_dir),
+                offset_of!(GpuLeafVertex, hero_dir) + 4,
+                offset_of!(GpuLeafVertex, hero_dir) + 8,
+                offset_of!(GpuLeafVertex, first_node),
+            ]),
+            24
+        )
+    );
+    assert_eq!(size_of::<GpuLeafNode>(), 8);
+    assert_eq!(
+        layout_of("BmLeafNode"),
+        (
+            offsets(&[
+                offset_of!(GpuLeafNode, weight_dx),
+                offset_of!(GpuLeafNode, dy_dz),
+            ]),
+            8
+        )
+    );
+    // `FragParams` (32 bytes, asserted where it is defined) is eight 4-byte words in order.
+    assert_eq!(
+        layout_of("BmParams"),
+        (vec![0, 4, 8, 12, 16, 20, 24, 28], 32)
+    );
 }
 
 // ---- the hardware twin ----
@@ -437,11 +543,14 @@ fn compare_pixels(
     let width = rect[2] - rect[0];
     let corners = image_corners(leaf);
     let mut pixels = Vec::new();
+    // The GPU slots of the pixels whose CPU clip is empty: they must stay (near) zero.
+    let mut uncovered = Vec::new();
     for py in rect[1]..rect[3] {
         for px in rect[0]..rect[2] {
             let cell = clip_cell(&corners, f64::from(px), f64::from(py));
             let slot = ((py - rect[1]) * width + (px - rect[0])) as usize;
             let Some(polygon) = ConvexPolygon::from_image_points(&cell) else {
+                uncovered.push((px, py, Vec3::from_slice(&gpu[slot][..3])));
                 continue;
             };
             let (row, work) = integrate_fragment_counted(
@@ -463,6 +572,13 @@ fn compare_pixels(
         }
     }
     let peak = pixels.iter().map(|p| p.expected.y).fold(0.0, f32::max);
+    for (px, py, got) in uncovered {
+        assert!(
+            got.abs().max_element() <= FRAGMENT_TWIN_REL * peak,
+            "pixel ({px}, {py}) is outside the leaf on the CPU but the GPU slot holds {got:?} \
+             (peak Y {peak})"
+        );
+    }
     let mut stats = TwinStats {
         worst: 0.0,
         worst_glint: 0.0,
@@ -706,4 +822,16 @@ fn an_empty_plan_gives_no_slots_and_a_mismatched_plan_declines() {
     assert!(ok.is_some());
     plan.pixel_rects.clear();
     assert!(dispatch_fragments(&ctx, &scene, &set, &plan, 6).is_none());
+    // A leaf entirely outside the frame has an empty rectangle: the plan holds no fragment and
+    // the dispatch returns no slots without running a kernel.
+    let mut outside = packed;
+    for vertex in &mut outside.vertices {
+        vertex.image = [-100.0, -100.0];
+    }
+    let outside_set = LeafBufferSet::upload(&ctx, &outside).expect("upload");
+    let empty = FragmentPlan::from_leaves(&outside, (FRAME, FRAME));
+    assert_eq!(empty.total, 0);
+    let none = dispatch_fragments(&ctx, &scene, &outside_set, &empty, 6)
+        .expect("an empty plan dispatches");
+    assert_eq!(none.count, 0);
 }

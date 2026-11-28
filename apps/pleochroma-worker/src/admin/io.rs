@@ -5,10 +5,7 @@
 //! a short time for the first byte of a request and, once a byte has arrived, reads the rest
 //! of that frame under a longer, bounded timeout. A poll that finds nothing is not an error.
 
-use pleochroma_net::{
-    framing::{self, FramingError, LEN_PREFIX_BYTES, MAX_CONTROL_FRAME_LEN},
-    messages::NetError,
-};
+use pleochroma_net::{framing::FramingError, messages::NetError};
 use serde::de::DeserializeOwned;
 use std::{
     io::{self, Read, Write},
@@ -141,8 +138,8 @@ fn is_disconnect(error: &io::Error) -> bool {
 /// Waits up to `poll` for the first byte of a message and reads the whole message when one
 /// comes.
 ///
-/// The length prefix is read with a single `read`, so a timeout can only land before any
-/// byte of a new message has arrived; after that the rest is read under
+/// The first byte is awaited with `framing::poll_frame`, so a timeout can only land before
+/// any byte of a new message has arrived; after that the rest is read under
 /// [`FRAME_REMAINDER_TIMEOUT`].
 ///
 /// # Errors
@@ -154,34 +151,26 @@ pub fn poll_message<S: SessionIo, T: DeserializeOwned>(
     poll: Duration,
     timeouts: &mut ReadTimeout,
 ) -> Result<Poll<T>, NetError> {
-    timeouts
-        .apply(stream, Some(poll))
-        .map_err(|e| NetError::Framing(FramingError::Io(e)))?;
-
-    let mut len_bytes = [0u8; LEN_PREFIX_BYTES];
-    let read = match stream.read(&mut len_bytes) {
-        Ok(0) => return Ok(Poll::Closed),
-        Ok(n) => n,
-        Err(e) if is_timeout(&e) => return Ok(Poll::Pending),
-        Err(e) if is_disconnect(&e) => return Ok(Poll::Closed),
-        Err(e) => return Err(NetError::Framing(FramingError::Io(e))),
-    };
-
-    // At least one byte has arrived: the rest of the frame is read under its own bound.
-    timeouts
-        .apply(stream, Some(FRAME_REMAINDER_TIMEOUT))
-        .map_err(|e| NetError::Framing(FramingError::Io(e)))?;
-    let payload =
-        framing::read_frame_continuing(stream, &len_bytes[..read], MAX_CONTROL_FRAME_LEN)?;
-    Ok(Poll::Message(
-        pleochroma_net::messages::decode_control_frame(&payload)?,
-    ))
+    let frame = crate::poll::poll_control_frame(
+        stream,
+        poll,
+        FRAME_REMAINDER_TIMEOUT,
+        |stream, timeout| timeouts.apply(stream, timeout),
+    );
+    match frame {
+        Ok(None) => Ok(Poll::Pending),
+        Ok(Some(payload)) => Ok(Poll::Message(
+            pleochroma_net::messages::decode_control_frame(&payload)?,
+        )),
+        Err(FramingError::Io(e)) if is_disconnect(&e) => Ok(Poll::Closed),
+        Err(e) => Err(NetError::Framing(e)),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pleochroma_net::admin::protocol::AdminRequest;
+    use pleochroma_net::{admin::protocol::AdminRequest, framing::MAX_CONTROL_FRAME_LEN};
     use std::net::TcpListener;
 
     fn pair() -> (TcpStream, TcpStream) {

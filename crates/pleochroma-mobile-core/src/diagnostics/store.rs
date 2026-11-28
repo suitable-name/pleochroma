@@ -101,13 +101,13 @@ impl LogStore {
         if !is_plain_name(name) {
             return None;
         }
-        if name.ends_with(".pb") {
+        if has_extension(name, "pb") {
             return Some(LogKind::CrashSnapshot);
         }
         if name.starts_with("crash-snapshot-") {
             return None;
         }
-        let text = |prefix: &str| name.starts_with(prefix) && name.ends_with(".log");
+        let text = |prefix: &str| name.starts_with(prefix) && has_extension(name, "log");
         if text("tracer-") {
             Some(LogKind::Tracer)
         } else if text("crash-") {
@@ -116,7 +116,7 @@ impl LogStore {
             Some(LogKind::Interrupted)
         } else if text("probe-") {
             Some(LogKind::Probe)
-        } else if name.starts_with("anr-") && name.ends_with(".txt") {
+        } else if name.starts_with("anr-") && has_extension(name, "txt") {
             Some(LogKind::Anr)
         } else {
             None
@@ -160,6 +160,7 @@ impl LogStore {
     /// Deletes the named log files except those in `keep` (files being written).
     ///
     /// Returns how many were removed. A name that is not a log file is ignored.
+    #[must_use]
     pub fn delete(&self, names: &[String], keep: &[String]) -> usize {
         let mut seen: HashSet<&str> = HashSet::new();
         let mut removed = 0;
@@ -295,6 +296,13 @@ impl LogStore {
 /// True for a bare file name: no folder part, no parent step.
 fn is_plain_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0', ':'])
+}
+
+/// True when the name's extension is `extension` (given without the dot).
+fn has_extension(name: &str, extension: &str) -> bool {
+    std::path::Path::new(name)
+        .extension()
+        .is_some_and(|found| found.eq_ignore_ascii_case(extension))
 }
 
 fn invalid_input(text: &str) -> io::Error {

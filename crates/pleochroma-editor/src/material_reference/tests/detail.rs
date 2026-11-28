@@ -19,7 +19,7 @@ use pleochroma_cut_core::material::{BuiltinMaterials, pattern::typical_patterns}
 use crate::material_reference::{
     DetailContext, MaterialDetail,
     curves::{index_curve_path_fitted, shared_index_range},
-    detail::material_detail_for_variant,
+    detail::{BandRow, DetailRow, material_detail_for_variant},
     index_curve_path, material_detail,
 };
 
@@ -144,7 +144,7 @@ fn spectrum_series_follow_the_tensor() {
     assert_eq!(detail("Sapphire").spectrum.series.len(), 2);
     let diamond = detail("Diamond");
     assert_eq!(diamond.spectrum.series.len(), 1);
-    assert!(diamond.spectrum.series[0].bands.is_empty());
+    assert_eq!(diamond.spectrum.series[0].bands, [] as [BandRow; 0]);
     let alexandrite = detail("Alexandrite");
     for series in &alexandrite.spectrum.series {
         let peaks: Vec<f32> = series.bands.iter().map(|b| b.peak).collect();
@@ -233,7 +233,7 @@ fn every_built_in_has_a_complete_page() {
         assert!(!d.is_custom);
         assert_eq!(d.optics.rows.len(), 10, "{}", material.name);
         assert!(d.header.chips.len() >= 4, "{}", material.name);
-        assert!(!d.durability.rows.is_empty());
+        assert_ne!(d.durability.rows, [] as [DetailRow; 0]);
         assert!(!d.sources.is_empty(), "{}", material.name);
         let text = format!("{d:?}").to_lowercase();
         assert!(!text.contains("fluoresc"), "{}", material.name);

@@ -1068,7 +1068,7 @@ mod tests {
         };
         draw_overlay(&mut rgba, w, h, &drawn, [255, 200, 0], 1.0);
         let at = |x: usize, y: usize| &rgba[(y * w as usize + x) * 4..(y * w as usize + x) * 4 + 4];
-        assert_eq!(at(20, 15), &[255, 200, 0, 255], "marker centre");
+        assert_eq!(at(20, 15), &[255, 200, 0, 255], "marker center");
         assert_eq!(at(8, 8), &[255, 200, 0, 255], "shaft start");
         assert_eq!(at(39, 29), &[0, 0, 0, 0], "untouched corner");
         // A frame drawn at twice the logical size scales the overlay.

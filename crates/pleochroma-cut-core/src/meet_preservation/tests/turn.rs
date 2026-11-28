@@ -1,8 +1,6 @@
 //! The gate grants a retarget the travel its REQUESTED facet turn implies
 //! (`PreservationPolicy::bounds_follow_turn`), and nothing more.
 //!
-//! The gate grants a retarget the travel its REQUESTED facet turn implies, and nothing more.
-//!
 //! A turn about the girdle outline moves the pavilion depth and the culet by more than the
 //! constant `RETARGET` bounds allow, so the granted travel is the largest per-tier product of
 //! a turned tier's inward reach from the outline and its tangent change. The tangent change

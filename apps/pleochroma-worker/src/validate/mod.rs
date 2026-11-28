@@ -3,11 +3,9 @@
 //! `serve` accepts caller-supplied geometry and `render` a caller-supplied scene file;
 //! neither should hand attacker- or fat-finger-controlled numbers straight to
 //! `pleochroma` unchecked. [`validate_scene`] catches the geometry/material half
-//! (non-finite or degenerate plane normals, implausible refractive indices, runaway
-//! bounce counts); [`validate_request`] catches the size/count half.
+//! (`SceneState::validate`, plus this tracer's engine rules and the runaway bounce count);
+//! [`validate_request`] catches the size/count half.
 
-use glam::Vec3;
-use pleochroma::optics::raytracer::MAX_CAMERA_PAN;
 use pleochroma_net::SceneState;
 
 /// Hard cap on `width * height` for a single scene, shared by `render`'s CLI dimensions
@@ -41,34 +39,17 @@ pub use pleochroma_dispatch::DEFAULT_MAX_CHUNK_SAMPLES as MAX_SAMPLES_PER_REQUES
 /// It is not a meaningful `DoS` amplification lever.
 pub const MAX_BOUNCES: u32 = 128;
 
-/// Hard cap on `SceneState::backdrop`, the tray radiance at exposure 1.
-///
-/// The brightest plausible tray, a white tray (albedo 0.9) under the brightest Studio rig,
-/// is about 8; 16 leaves a factor of two and still refuses a corrupt or hostile 1e30 emitter.
-/// `0.0` (As Lit) is the floor.
-pub const MAX_BACKDROP: f32 = 16.0;
-
-/// Plausible refractive-index bounds, checked at the sodium D line and at both ends of
-/// the visible spectrum (see [`validate_scene`]).
-///
-/// No real gem material here exceeds about 2.9 (moissanite, rutile). The bounds are looser
-/// so a legitimate exotic material is not rejected, yet a Sellmeier or Cauchy fit gone to
-/// NaN, negative or far off is caught before it reaches `trace_spectral_ray`.
-pub const MIN_PLAUSIBLE_RI: f32 = 1.0;
-/// Largest refractive index accepted as plausible.
-pub const MAX_PLAUSIBLE_RI: f32 = 6.0;
-
-/// Hard cap on `scene.planes.len()`.
-///
-/// A plausible cut has well under a thousand facets. Without this cap, a huge plane list
-/// could make `build_plane_soa` and the GPU encoding spend unbounded time and memory before
-/// any sample is traced.
-pub const MAX_PLANES: usize = 4096;
+/// The limits of what a valid scene is, defined beside the type in `pleochroma_net`
+/// (`SceneState::validate`): the tray radiance cap, the plausible refractive-index bounds and
+/// the facet-plane cap.
+pub use pleochroma_net::scene::{MAX_BACKDROP, MAX_PLANES, MAX_PLAUSIBLE_RI, MIN_PLAUSIBLE_RI};
 
 /// Validates a fully-resolved [`SceneState`].
 ///
-/// It requires finite, non-degenerate facet normals, a plausible refractive index across the
-/// visible spectrum, finite scalars, and bounded `max_bounces`, backdrop and tray reflection.
+/// What a valid scene is comes from [`SceneState::validate`] (finite scalars, non-degenerate
+/// facets and tools, the material with every dispersion curve, absorption bands within the GPU
+/// encoding's cap, the HDR map's declared size). This adds the limits of this tracer: the
+/// Ray-Traced engine's tap count, lamp and fluorescence rules, and a bounded `max_bounces`.
 ///
 /// The Stone Shadow and the Tray Reflection each need a studio light with a backdrop. An HDR
 /// environment, As Lit or the lamp presets are refused here with the feature's own message.
@@ -82,12 +63,11 @@ pub const MAX_PLANES: usize = 4096;
 ///
 /// Returns a human-readable message describing the first thing wrong with `scene`.
 pub fn validate_scene(scene: &SceneState) -> Result<(), String> {
-    if scene.stone_shadow && !scene.lit_by_studio_backdrop() {
-        return Err("Stone shadow needs a studio light with a backdrop.".to_owned());
-    }
-    if scene.tray_reflection > 0.0 && !scene.lit_by_studio_backdrop() {
-        return Err("Tray reflection needs a studio light with a backdrop.".to_owned());
-    }
+    // What a valid scene is (numbers, planes, tools, the material) is one definition in
+    // `pleochroma_net`; the rest of this function is what this tracer adds, starting with the
+    // size of an HDR map it is willing to decode.
+    scene.validate()?;
+    validate_environment(scene)?;
     if scene.engine.is_ray() {
         if !pleochroma::renderer::engine::AA_TAP_CHOICES.contains(&scene.engine.ray.aa_taps) {
             return Err("Ray-Traced AA taps must be 1, 4, 8 or 16".to_owned());
@@ -103,234 +83,11 @@ pub fn validate_scene(scene: &SceneState) -> Result<(), String> {
                 .to_owned());
         }
     }
-    for (name, v) in [
-        ("yaw", scene.yaw),
-        ("camera_roll", scene.camera_roll),
-        ("pitch", scene.pitch),
-        ("light_yaw", scene.light_yaw),
-        ("light_pitch", scene.light_pitch),
-        ("exposure", scene.exposure),
-        ("backdrop", scene.backdrop),
-        ("surface_glare", scene.surface_glare),
-        ("head_shadow_deg", scene.head_shadow_deg),
-        ("tray_reflection", scene.tray_reflection),
-        ("hdr_orientation.yaw", scene.hdr_orientation.yaw),
-    ] {
-        if !v.is_finite() {
-            return Err(format!("scene.{name} must be finite (got {v})"));
-        }
-    }
-    for (name, v) in [
-        ("camera_pan[0]", scene.camera_pan[0]),
-        ("camera_pan[1]", scene.camera_pan[1]),
-    ] {
-        if !v.is_finite() {
-            return Err(format!("scene.{name} must be finite (got {v})"));
-        }
-        if v.abs() > MAX_CAMERA_PAN {
-            return Err(format!(
-                "scene.{name} must be within +/-{MAX_CAMERA_PAN} (got {v})"
-            ));
-        }
-    }
-    // The stone pose: tilt, turn and spin in degrees. A finite value outside its range is
-    // clamped when the pose is applied (`StonePose::from_array`); a non-finite one is refused.
-    if scene.stone_pose.iter().any(|v| !v.is_finite()) {
-        return Err(format!(
-            "stone pose must be finite (got {:?})",
-            scene.stone_pose
-        ));
-    }
-    // The tray's head-on reflectance `R0`: a fraction, 0 (matte tray) to 1 (mirror).
-    if !(0.0..=1.0).contains(&scene.tray_reflection) {
-        return Err(format!(
-            "scene.tray_reflection must be between 0 and 1 (got {})",
-            scene.tray_reflection
-        ));
-    }
-    // Tray radiance at exposure 1; see `MAX_BACKDROP`.
-    if !(0.0..=MAX_BACKDROP).contains(&scene.backdrop) {
-        return Err(format!(
-            "scene.backdrop must be between 0 and {MAX_BACKDROP} (got {})",
-            scene.backdrop
-        ));
-    }
-    if !scene.distance.is_finite() || scene.distance <= 0.0 {
-        return Err(format!(
-            "scene.distance must be finite and positive (got {})",
-            scene.distance
-        ));
-    }
     if scene.max_bounces == 0 || scene.max_bounces > MAX_BOUNCES {
         return Err(format!(
             "scene.max_bounces must be between 1 and {MAX_BOUNCES} (got {})",
             scene.max_bounces
         ));
-    }
-
-    check_planes_and_tools(scene)?;
-
-    // Fluorescent emitters: at most `MAX_EMITTERS`, each with at most `MAX_BANDS` excitation
-    // and emission bands, all values finite, quantum yields in [0, 1].
-    scene
-        .fluorescence
-        .validate()
-        .map_err(|e| format!("scene.fluorescence is invalid: {e}"))?;
-
-    check_material_scalars(scene)?;
-
-    // `renderer::buffers::GpuGemMaterial` flattens each eigenmode's `Vec<AbsorptionBand>`
-    // into a fixed-capacity `[GpuAbsorptionBand; MAX_ABSORPTION_BANDS]` array for GPU
-    // encoding. Reject an oversized `Vec` here rather than silently truncating it the
-    // first time the GPU path encodes it.
-    check_absorption_band_caps(scene)?;
-
-    // Sodium D line (589.3nm, the conventional n_d reference) plus both ends of the
-    // visible spectrum -- a fit that looks fine at n_d can still blow up (or be masked
-    // by `DispersionModel::evaluate`'s `n2.max(1.0)` clamp) at the edge of its range.
-    for lambda_nm in [380.0f32, 589.3, 780.0] {
-        let n = scene.material.dispersion.evaluate(lambda_nm);
-        if !n.is_finite() || !(MIN_PLAUSIBLE_RI..=MAX_PLAUSIBLE_RI).contains(&n) {
-            return Err(format!(
-                "scene.material's refractive index at {lambda_nm}nm is implausible: {n} (expected {MIN_PLAUSIBLE_RI}..={MAX_PLAUSIBLE_RI})"
-            ));
-        }
-    }
-
-    validate_environment(scene)
-}
-
-/// Checks the scalar properties of the material: the axis and birefringence values are finite and
-/// the absorption path scale is finite and positive.
-///
-/// # Errors
-///
-/// Returns a message naming the first material value that is non-finite or out of range.
-fn check_material_scalars(scene: &SceneState) -> Result<(), String> {
-    if !scene.material.c_axis.is_finite() {
-        return Err(format!(
-            "scene.material.c_axis is non-finite: {}",
-            scene.material.c_axis
-        ));
-    }
-    if !scene.material.birefringence_delta.is_finite() {
-        return Err(format!(
-            "scene.material.birefringence_delta is non-finite: {}",
-            scene.material.birefringence_delta
-        ));
-    }
-    if let Some(delta) = scene.material.biaxial_delta_beta_alpha
-        && !delta.is_finite()
-    {
-        return Err(format!(
-            "scene.material.biaxial_delta_beta_alpha is non-finite: {delta}"
-        ));
-    }
-    // This scale (see `GemMaterial::absorption_path_scale`) multiplies every interior
-    // path length before Beer-Lambert absorption; zero/negative collapses or inverts
-    // path lengths, NaN poisons every absorbed sample.
-    if !scene.material.absorption_path_scale.is_finite()
-        || scene.material.absorption_path_scale <= 0.0
-    {
-        return Err(format!(
-            "scene.material.absorption_path_scale must be finite and positive (got {})",
-            scene.material.absorption_path_scale
-        ));
-    }
-    Ok(())
-}
-
-/// Checks the facet planes and the concave tools of `scene`.
-///
-/// # Errors
-///
-/// Returns a message naming the first plane or tool that is empty, oversized or malformed.
-fn check_planes_and_tools(scene: &SceneState) -> Result<(), String> {
-    if scene.planes.is_empty() {
-        return Err("scene.planes must not be empty".to_string());
-    }
-    if scene.planes.len() > MAX_PLANES {
-        return Err(format!(
-            "scene.planes has {} facet(s), exceeding the maximum of {MAX_PLANES}",
-            scene.planes.len()
-        ));
-    }
-    for (i, plane) in scene.planes.iter().enumerate() {
-        let normal = Vec3::from_array(plane.normal);
-        if !normal.is_finite() {
-            return Err(format!(
-                "scene.planes[{i}].normal is non-finite: {:?}",
-                plane.normal
-            ));
-        }
-        if normal.length() <= 1e-6 {
-            return Err(format!(
-                "scene.planes[{i}].normal is degenerate (near-zero length): {:?}",
-                plane.normal
-            ));
-        }
-        if !plane.d.is_finite() {
-            return Err(format!("scene.planes[{i}].d is non-finite: {}", plane.d));
-        }
-    }
-
-    // Concave tools. The count bound is the shared cap the kernel's tool scan is sized for.
-    // Each primitive uses the desktop's own validator, so a worker never feeds the tracer a
-    // tool with a non-finite, degenerate or out-of-range field.
-    if scene.tools.len() > pleochroma::geometry::MAX_TOOL_PRIMITIVES {
-        return Err(format!(
-            "scene.tools has {} primitive(s), exceeding the maximum of {}",
-            scene.tools.len(),
-            pleochroma::geometry::MAX_TOOL_PRIMITIVES
-        ));
-    }
-    for (i, tool) in scene.tools.iter().enumerate() {
-        tool.validate()
-            .map_err(|e| format!("scene.tools[{i}] is invalid: {e}"))?;
-    }
-    // Frosted planes: at most one entry per plane, so the list is bounded. An index past the
-    // planes names nothing and is not an error.
-    if scene.frosted_planes.len() > scene.planes.len() {
-        return Err(format!(
-            "scene.frosted_planes has {} entries for {} facet(s)",
-            scene.frosted_planes.len(),
-            scene.planes.len()
-        ));
-    }
-    // Render physics: inclusion and structure choices, facet surface words, the sender's
-    // machine and the abraded edge.
-    scene.effects.validate(scene.planes.len())?;
-    Ok(())
-}
-
-/// Rejects an absorption band list longer than the GPU encoding's fixed-size array.
-///
-/// # Errors
-///
-/// Returns a message naming the oversized ray when a list exceeds the cap.
-fn check_absorption_band_caps(scene: &SceneState) -> Result<(), String> {
-    for (mode_name, bands) in [
-        ("o_ray", &scene.material.absorption.o_ray),
-        ("e_ray", &scene.material.absorption.e_ray),
-    ]
-    .into_iter()
-    .chain(
-        scene
-            .material
-            .absorption
-            .beta_ray
-            .as_ref()
-            .filter(|_| scene.engine.is_ray())
-            .map(|bands| ("beta_ray", bands)),
-    ) {
-        if bands.len() > pleochroma::renderer::buffers::MAX_ABSORPTION_BANDS {
-            return Err(format!(
-                "scene.material.absorption.{mode_name} has {} band(s), exceeding the GPU \
-                 encoding's cap of {} (see renderer::buffers::MAX_ABSORPTION_BANDS)",
-                bands.len(),
-                pleochroma::renderer::buffers::MAX_ABSORPTION_BANDS
-            ));
-        }
     }
     Ok(())
 }

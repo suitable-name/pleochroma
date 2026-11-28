@@ -283,7 +283,9 @@ pub(super) fn write_cache(frame: &PathCacheFrame<'_, '_>, persist: Persist, canc
             return;
         }
         let Some(tile) = frame.tile(index) else {
-            continue;
+            tracing::warn!(index, "path cache: a tile is missing, dropping the folder");
+            folder.delete();
+            return;
         };
         match folder.write_tile(tile) {
             Ok(bytes) => written += bytes,

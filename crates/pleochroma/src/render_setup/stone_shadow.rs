@@ -94,7 +94,7 @@ pub fn stone_shadow_for_with_threads(
     if preset.is_uv_lamp() {
         return Err(TrayShadowOff::UvLamp);
     }
-    if backdrop <= 0.0 {
+    if backdrop.is_nan() || backdrop <= 0.0 {
         return Err(TrayShadowOff::AsLit);
     }
     let input = TrayShadowInput {

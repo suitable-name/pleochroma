@@ -79,7 +79,7 @@ impl PreviewMaterialSource {
 ///
 /// Its name, the stone size it was sized with and how the name was decided. Read by
 /// the staleness scans (`crate::db::sqlite::Database::entry_ids_missing_previews`,
-/// `entry_ids_missing_tilt_curves`) so the fingerprint they compare is the one a render
+/// `entry_ids_missing_tilt_curves_with`) so the fingerprint they compare is the one a render
 /// made now would store, without resolving any design file.
 ///
 /// `Default` is the state of a row that has none of it: no name, no size, a

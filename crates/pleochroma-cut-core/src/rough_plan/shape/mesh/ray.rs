@@ -8,7 +8,10 @@ use std::cell::Cell;
 
 use glam::DVec3;
 
-use super::RoughMesh;
+use super::{
+    RoughMesh,
+    geometry::{ray_box_interval, ray_triangle_distance},
+};
 
 /// Where a ray first meets the rough's own surface.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -24,42 +27,16 @@ pub struct RayHit {
 /// Whether the ray `origin + t dir` meets the box at some `t` in `[0, limit]`; `inv` is
 /// `1 / dir`.
 fn ray_enters_box(origin: DVec3, inv: DVec3, min: DVec3, max: DVec3, limit: f64) -> bool {
-    let near = (min - origin) * inv;
-    let far = (max - origin) * inv;
-    let t_enter = near.min(far).max_element();
-    let t_exit = near.max(far).min_element();
+    let (t_enter, t_exit) = ray_box_interval(origin, inv, min, max);
     t_exit >= t_enter.max(0.0) && t_enter <= limit
-}
-
-/// The `t` at which the ray `origin + t dir` meets the triangle (Moller-Trumbore, both
-/// sides), or `None` when it misses. `t` may be negative; the caller filters.
-fn ray_triangle_distance(origin: DVec3, dir: DVec3, tri: [DVec3; 3]) -> Option<f64> {
-    let [p0, p1, p2] = tri;
-    let (edge1, edge2) = (p1 - p0, p2 - p0);
-    let pvec = dir.cross(edge2);
-    let det = edge1.dot(pvec);
-    if det.abs() <= 1e-18 * edge1.length() * edge2.length() * dir.length() {
-        return None;
-    }
-    let inv_det = 1.0 / det;
-    let tvec = origin - p0;
-    let bary_u = tvec.dot(pvec) * inv_det;
-    if !(0.0..=1.0).contains(&bary_u) {
-        return None;
-    }
-    let qvec = tvec.cross(edge1);
-    let bary_v = dir.dot(qvec) * inv_det;
-    if bary_v < 0.0 || bary_u + bary_v > 1.0 {
-        return None;
-    }
-    Some(edge2.dot(qvec) * inv_det)
 }
 
 impl RoughMesh {
     /// The first place the ray `origin + t dir` with `t > t_min` meets the rough's own
     /// surface (inclusions are skipped), or `None` when it never does.
     ///
-    /// `dir` need not be a unit vector, but `t` is then in units of its length. A hit exactly
+    /// `t_min` must not be negative: the ray starts at `origin`, and the box test of the walk
+    /// does not look behind it. `dir` need not be a unit vector, but `t` is then in units of its length. A hit exactly
     /// on an edge is reported once, for the first of its triangles the walk meets. Deterministic:
     /// the BVH is walked in a fixed order and ties keep the first triangle found.
     #[must_use]

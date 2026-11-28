@@ -16,7 +16,8 @@ compile cost of the uniaxial kernels. Every index below is a compile-time consta
 Bit-identity by construction (same IEEE operations, same order as the rolled form):
   * pivot search: ascending rows, strict `>` against the running maximum;
   * row swap: at most one conditional swap of whole rows (pure moves, no arithmetic);
-  * row `col` is divided by the pivot (a copy taken after the swap) for j in col..3;
+  * row `col` is multiplied by the reciprocal of the pivot (a copy taken after the swap,
+    one `cplx_div(1, pivot)` per column) for j in col..3;
   * elimination: ascending rows, skipping row == col and any factor with
     `cplx_norm_sqr(factor) == 0.0` (written as `!= 0.0`, so NaN factors still eliminate,
     exactly like the rolled `continue`), for j in col..3, then the right-hand sides.
@@ -76,10 +77,11 @@ def normalise_and_eliminate(col, rhs):
     """Divide row `col` by the pivot, then eliminate the column from every other row."""
     out = []
     out.append(f"    let pivot{col} = a[{col}][{col}];")
+    out.append(f"    let inv{col} = cplx_div(cplx_re(1.0), pivot{col});")
     for j in range(col, 4):
-        out.append(f"    a[{col}][{j}] = cplx_div(a[{col}][{j}], pivot{col});")
+        out.append(f"    a[{col}][{j}] = cplx_mul(a[{col}][{j}], inv{col});")
     for name in rhs:
-        out.append(f"    {name}[{col}] = cplx_div({name}[{col}], pivot{col});")
+        out.append(f"    {name}[{col}] = cplx_mul({name}[{col}], inv{col});")
     for row in range(4):
         if row == col:
             continue
@@ -139,7 +141,7 @@ def generate():
     lines.append("    var b1 = b1_in;")
     lines.append("    var b2 = b2_in;")
     lines.extend(body(["b1", "b2"]))
-    lines.append("    var result: Solve4TwoRhsResult;")
+    lines.append("    var result = Solve4TwoRhsResult();")
     lines.append("    result.b1 = b1;")
     lines.append("    result.b2 = b2;")
     lines.append("    return result;")

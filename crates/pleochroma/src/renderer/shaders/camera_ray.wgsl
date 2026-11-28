@@ -4,6 +4,13 @@
 // `Camera::generate_ray` (screen coordinates + jitter -> world-space ray), run per case as the
 // CPU renderer runs them per frame and sample.
 //
+// The pose becomes the `camera` record in `main`, as `Camera::new` and the host fill the
+// megakernel's `camera` uniform. `generate_camera_ray` below is the megakernel's function of
+// `transport_bounce/07_camera_and_mode_selection.wgsl` with the same text: the host test
+// `same_named_functions_agree_everywhere_they_are_defined` compares the two bodies, so the
+// kernel checks the shipped ray generation, not a copy. Every screen position of the case grid
+// is a whole pixel, so `main` passes the row-major pixel index the megakernel decodes.
+//
 // Each case is self-contained (no shared uniform state), so one dispatch sweeps a grid of
 // `(yaw, pitch, distance, fov_deg, screen_x, screen_y, width, height, jitter_x, jitter_y)`
 // tuples, including adversarial ones (near-polar pitch where `Camera::new`'s `world_up` branch
@@ -34,6 +41,34 @@ struct GpuRay {
 
 const PI: f32 = 3.14159265358979323846;
 
+// The fields of the megakernel's `camera` uniform that `generate_camera_ray` reads.
+struct CameraRecord {
+    origin: vec3<f32>,
+    forward: vec3<f32>,
+    right: vec3<f32>,
+    up: vec3<f32>,
+    width: f32,
+    height: f32,
+    fov_tan: f32,
+}
+
+var<private> camera: CameraRecord = CameraRecord();
+
+struct RayGen {
+    origin: vec3<f32>,
+    dir: vec3<f32>,
+}
+
+fn generate_camera_ray(pixel: u32, jx: f32, jy: f32) -> RayGen {
+    let x = f32(pixel % u32(camera.width));
+    let y = f32(pixel / u32(camera.width));
+    let aspect = camera.width / camera.height;
+    let u = ((x + jx) / camera.width - 0.5) * 2.0 * aspect * camera.fov_tan;
+    let v = (0.5 - (y + jy) / camera.height) * 2.0 * camera.fov_tan;
+    let dir = normalize(camera.forward + camera.right * u + camera.up * v);
+    return RayGen(camera.origin, dir);
+}
+
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
@@ -54,7 +89,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // (`cos_p < 0.0`) the camera is over the pole and `+Y` would flip `right`, so the CPU
     // uses `-Y` there to keep `right` continuous through the pole. Dropping that branch
     // would disagree with the CPU for any case with `cos_p < 0.0` and `abs(cos_p) >= 1e-4`.
-    var world_up: vec3<f32>;
+    var world_up = vec3<f32>(0.0, 1.0, 0.0);
     if (abs(cos_p) < 1e-4) {
         world_up = vec3<f32>(0.0, 0.0, -1.0);
     } else if (cos_p < 0.0) {
@@ -65,13 +100,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let right = normalize(cross(forward, world_up));
     let up = normalize(cross(right, forward));
     let fov_tan = tan((c.fov_deg * PI / 180.0) * 0.5);
+    camera = CameraRecord(origin, forward, right, up, c.width, c.height, fov_tan);
 
-    // Camera::generate_ray
-    let aspect = c.width / c.height;
-    let u = ((c.screen_x + c.jitter_x) / c.width - 0.5) * 2.0 * aspect * fov_tan;
-    let v = (0.5 - (c.screen_y + c.jitter_y) / c.height) * 2.0 * fov_tan;
-    let dir = normalize(forward + right * u + up * v);
+    // Camera::generate_ray, through the megakernel's function.
+    let pixel = u32(c.screen_y) * u32(c.width) + u32(c.screen_x);
+    let ray = generate_camera_ray(pixel, c.jitter_x, c.jitter_y);
 
-    out_rays[idx].origin = origin;
-    out_rays[idx].dir = dir;
+    out_rays[idx].origin = ray.origin;
+    out_rays[idx].dir = ray.dir;
 }

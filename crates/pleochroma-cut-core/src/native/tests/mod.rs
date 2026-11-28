@@ -1,8 +1,17 @@
 //! Tests of the native design file, split by topic.
 //!
-//! The topics are per-tier field round trips, refractive index, history and notes, imported
-//! meet and drafts, `.asc` preserve and regenerate, untouched `.asc` notes, printed
-//! proportions, custom materials, and the preform offset with the whole-design round trip.
+//! The topics, one module each:
+//!
+//! - the whole file and its meta table: `design_file`, `design_file_meta`, `field_round_trips`,
+//!   `history_and_notes`, `preform_offset_and_full_design`, `printed_proportions_and_version`,
+//!   `refractive_index`;
+//! - what a file holds that this build reads differently or not at all:
+//!   `damaged_and_future_values`;
+//! - tiers: `imported_meet_and_drafts`, `meet_pick`, `relations`;
+//! - the catalogue `.asc`: `save_preserve_regenerate`, `untouched_notes`;
+//! - material and color: `color_variant`, `pattern`, `custom_material`, `axis_dispersion`,
+//!   `dispersion_model`;
+//! - the crystal axis plan: `crystal_axis_plan`.
 
 mod fixtures;
 
@@ -10,6 +19,7 @@ mod axis_dispersion;
 mod color_variant;
 mod crystal_axis_plan;
 mod custom_material;
+mod damaged_and_future_values;
 mod design_file;
 mod design_file_meta;
 mod dispersion_model;

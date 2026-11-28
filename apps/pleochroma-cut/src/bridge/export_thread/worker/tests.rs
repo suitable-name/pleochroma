@@ -72,7 +72,7 @@ fn render_accumulation_traces_the_snapshots_pan() {
     render_batch(width, height, spp, 0, &centred, &scene, &mut via_centred);
 
     assert_eq!(via_core, via_panned, "the export draws the panned picture");
-    assert_ne!(via_core, via_centred, "and not the centred one");
+    assert_ne!(via_core, via_centred, "and not the centered one");
 }
 
 /// The CPU-only accumulation (`ComputeTarget::LocalOnly`, `LocalComputeTarget::Cpu`) of `scene`

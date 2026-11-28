@@ -112,8 +112,7 @@ pub fn plan(coordinator: &Coordinator, ask: Ask) -> Result<Route, ErrorMsg> {
     let workers = coordinator
         .registry
         .as_ref()
-        .map(|r| r.workers())
-        .unwrap_or_default();
+        .map_or_default(|r| r.workers());
     let need = ask.need();
     let eligible: Vec<&WorkerInfo> = workers
         .iter()
@@ -353,6 +352,7 @@ mod tests {
             peer: None,
             label: label.map(str::to_string),
             payload_encoding: PayloadEncoding::Raw,
+            source_differs: false,
         }
     }
 

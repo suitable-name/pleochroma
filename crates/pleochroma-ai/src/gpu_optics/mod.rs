@@ -52,6 +52,51 @@ pub use diagnostics::OpticalDiagnostics;
 /// Scoring arithmetic identity, kept separate from the exact CPU reference.
 pub const CUDA_OPTICAL_PROVENANCE: &str = "native-cuda-analytical-v2-unverified";
 
+/// The two lengths the optical fan scales to, in model units, measured on the quantized
+/// `GpuFacetPlane` planes widened to f64 with their `d` offsets negated (see
+/// `GpuSolid::measure_extent`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FanExtent {
+    /// `(width_axis * 0.5) as f32`, or the reference fallback `1.0` when the planes do not
+    /// measure. A design's f64 geometry width is distinct.
+    pub half_width: f32,
+    /// The largest vertex distance from the model origin `as f32`, or `0.0` when the planes
+    /// do not measure.
+    pub bounding_radius: f32,
+}
+
+impl FanExtent {
+    /// The extent of a design that does not measure.
+    pub const UNMEASURED: Self = Self {
+        half_width: 1.0,
+        bounding_radius: 0.0,
+    };
+
+    fn validate(self) -> Result<(), OpticalError> {
+        if !self.half_width.is_finite() || self.half_width <= 0.0 {
+            return Err(OpticalError::InvalidInput(
+                "fan half-width must be finite and positive".into(),
+            ));
+        }
+        if !self.bounding_radius.is_finite() || self.bounding_radius < 0.0 {
+            return Err(OpticalError::InvalidInput(
+                "fan bounding radius must be finite and non-negative".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl From<FanExtent> for fan::StoneExtent {
+    fn from(extent: FanExtent) -> Self {
+        Self {
+            half_width: extent.half_width,
+            radius: extent.bounding_radius,
+        }
+    }
+}
+
 /// An optical service failure. Only `Unsupported` permits explicit CPU fallback.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpticalError {
@@ -166,7 +211,8 @@ impl CudaOpticalScorer {
         }
     }
 
-    /// Prepare an owned request with the exact quantized geometry fan half-width.
+    /// Prepare an owned request with the exact quantized geometry fan half-width and the
+    /// radius of the sphere around the model origin that holds every vertex.
     /// No queue wait or optical execution occurs on the caller.
     ///
     /// # Errors
@@ -177,18 +223,14 @@ impl CudaOpticalScorer {
         material: &GemMaterial,
         fidelity: ObjectiveFidelity,
         preset: LightingPreset,
-        half_width: f32,
+        extent: FanExtent,
     ) -> Result<OpticalWork, OpticalError> {
         self.supports(stone, material)?;
-        if !half_width.is_finite() || half_width <= 0.0 {
-            return Err(OpticalError::InvalidInput(
-                "fan half-width must be finite and positive".into(),
-            ));
-        }
+        extent.validate()?;
         #[cfg(feature = "cuda")]
         {
             self.inner
-                .prepare(stone, material, fidelity, preset, Some(half_width))
+                .prepare(stone, material, fidelity, preset, Some(extent.into()))
         }
         #[cfg(not(feature = "cuda"))]
         {
@@ -242,15 +284,12 @@ impl CudaOpticalScorer {
             ))
         }
     }
-    /// Scores with the exact fan half-width of the quantized `GpuFacetPlane` geometry.
-    ///
-    /// Supply `(measure_model_width(planes) * 0.5) as f32`, or the reference fallback
-    /// `1.0` when that measurement is absent. A design's f64 geometry width is distinct.
-    /// This CUDA route never measures the fan on the CPU.
+    /// Scores with the exact fan extent of the quantized `GpuFacetPlane` geometry, see
+    /// [`FanExtent`]. This CUDA route never measures the fan on the CPU.
     ///
     /// # Errors
-    /// Returns [`Self::evaluate`]'s errors, plus `InvalidInput` for a width that is not
-    /// finite and positive.
+    /// Returns [`Self::evaluate`]'s errors, plus `InvalidInput` for an extent that
+    /// [`FanExtent`] does not allow.
     pub fn evaluate_with_width(
         &self,
         stone: FinishedStone<'_>,
@@ -258,18 +297,20 @@ impl CudaOpticalScorer {
         fidelity: ObjectiveFidelity,
         preset: LightingPreset,
         cancel: &AtomicBool,
-        half_width: f32,
+        extent: FanExtent,
     ) -> Result<ScoredOptics, OpticalError> {
         self.supports(stone, material)?;
-        if !half_width.is_finite() || half_width <= 0.0 {
-            return Err(OpticalError::InvalidInput(
-                "fan half-width must be finite and positive".into(),
-            ));
-        }
+        extent.validate()?;
         #[cfg(feature = "cuda")]
         {
-            self.inner
-                .evaluate(stone, material, fidelity, preset, cancel, Some(half_width))
+            self.inner.evaluate(
+                stone,
+                material,
+                fidelity,
+                preset,
+                cancel,
+                Some(extent.into()),
+            )
         }
         #[cfg(not(feature = "cuda"))]
         {

@@ -11,7 +11,9 @@
 //! own cap and at [`HIGH_CAP`], where the truncation loss is negligible, and prints per
 //! side the bias (the mean signed relative error over the runs), the run-to-run noise,
 //! and the standard error the runs report for their own means; then the truncation loss
-//! and the budget the measurements justify (`|bias| + 4 sigma`). It fails on an energy
+//! and the budget the measurements justify (`|bias| + 4 sigma`). An anchor whose cap is wider
+//! than the default one (the lossless-scattering anchors) is also measured at the default cap,
+//! with the difference of the two sides' biases there. It fails on an energy
 //! error at the high cap beyond four standard errors on either side, or on a justified
 //! budget above the one in force. Without a GPU adapter it prints a note and passes.
 //!
@@ -255,13 +257,18 @@ fn report(anchor: &Anchor, own: &Level, high: &Level) {
 /// high cap beyond the noise on either side, or a budget below what the measurements
 /// need.
 fn check(anchor: &Anchor, own: &Level, high: &Level, findings: &mut Vec<String>) {
+    // The bias is the mean of `RUNS` runs; the reported standard error is that of one run's mean,
+    // so the standard error of the bias is smaller by `sqrt(RUNS)`.
+    let mean_scale = (RUNS as f32).sqrt();
     for (label, side) in [("cpu", high.cpu), ("gpu", high.gpu)] {
         for c in 0..3 {
-            if side.bias[c].abs() > SIGMA * side.standard_error[c] {
+            let standard_error = side.standard_error[c] / mean_scale;
+            if side.bias[c].abs() > SIGMA * standard_error {
                 findings.push(format!(
                     "{}: {label} component {c} bias {:+.4} at cap {HIGH_CAP} exceeds {SIGMA} \
-                     standard errors ({:.4}): an energy error beyond the truncation loss",
-                    anchor.name, side.bias[c], side.standard_error[c]
+                     standard errors of the mean ({standard_error:.4}): an energy error beyond \
+                     the truncation loss",
+                    anchor.name, side.bias[c]
                 ));
             }
         }
@@ -275,16 +282,30 @@ fn check(anchor: &Anchor, own: &Level, high: &Level, findings: &mut Vec<String>)
     }
 }
 
+/// Measures an anchor with a wider cap at [`FURNACE_DEFAULT_MAX_BOUNCES`] and prints both sides
+/// and the difference of their biases.
+///
+/// Both sides truncate there. The difference says whether the two engines lose the same energy
+/// at the cap, which the doc of `SCATTERING_FURNACE_MAX_BOUNCES` records. Nothing is asserted.
+fn report_default_cap(ctx: &GpuContext, anchor: &Anchor) {
+    let low = measure(ctx, anchor, FURNACE_DEFAULT_MAX_BOUNCES);
+    println!("    {}", describe("cpu", low.max_bounces, &low.cpu));
+    println!("    {}", describe("gpu", low.max_bounces, &low.gpu));
+    let [dx, dy, dz] = [0, 1, 2].map(|c| low.gpu.bias[c] - low.cpu.bias[c]);
+    println!(
+        "    gpu minus cpu bias at cap {}: ({dx:+.4}, {dy:+.4}, {dz:+.4})",
+        low.max_bounces
+    );
+}
+
 #[test]
 #[ignore = "a measurement on the GPU adapter over millions of samples per anchor: run \
             with --features gpu --ignored --nocapture, see the module doc"]
 fn furnace_budgets_from_measured_runs() {
-    let ctx = match GpuContext::acquire() {
-        Ok(ctx) => ctx,
-        Err(error) => {
-            println!("skipping furnace_budgets_from_measured_runs: no GPU adapter ({error})");
-            return;
-        }
+    let Some(ctx) =
+        crate::renderer::gpu::merge_tests::context_or_skip("furnace_budgets_from_measured_runs")
+    else {
+        return;
     };
     let mut findings = Vec::new();
     for anchor in anchors() {
@@ -300,6 +321,9 @@ fn furnace_budgets_from_measured_runs() {
         }
         report(&anchor, &own, &high);
         check(&anchor, &own, &high, &mut findings);
+        if anchor.max_bounces > FURNACE_DEFAULT_MAX_BOUNCES {
+            report_default_cap(&ctx, &anchor);
+        }
     }
     assert!(findings.is_empty(), "{}", findings.join("\n"));
 }

@@ -1,33 +1,37 @@
 //! Pipeline compilation and bind-group construction.
 //!
 //! This covers the megakernel's own bind group
-//! ([`build_bind_group`]/[`build_chunk_bind_group`]) plus the five wavefront pipelines
+//! (`build_bind_group` and [`build_chunk_bind_group`]) plus the five wavefront pipelines
 //! ([`WavefrontPipelines`]) and their four per-round bind groups
-//! ([`WavefrontRoundBindGroups`]).
+//! ([`WavefrontRoundBindGroups`]). `build_bind_group` and its argument struct exist on wasm32,
+//! in the unit tests and with the `gpu-self-test` feature: the browser dispatch and the
+//! self-tests use them, the native production path does not.
 
-use wgpu::BufferUsages;
-
+#[cfg(any(target_arch = "wasm32", test, feature = "gpu-self-test"))]
+use crate::renderer::{
+    buffers::{GpuCameraParams, GpuGemMaterial, GpuTransportParams},
+    env_map_gpu::HdrEnvGpuData,
+};
 use crate::{
     geometry::GpuFacetPlane,
     optics::tables::OPTICS_TABLES_BINDING,
-    renderer::{
-        buffers::{GpuCameraParams, GpuGemMaterial, GpuTransportParams},
-        env_map_gpu::HdrEnvGpuData,
-        gpu::{GpuContext, compute},
-    },
+    renderer::gpu::{GpuContext, compute},
 };
+#[cfg(any(target_arch = "wasm32", test, feature = "gpu-self-test"))]
+use wgpu::BufferUsages;
 
 use super::{
     WAVEFRONT_SHADER_SRC,
     scene_buffers::{FrameSceneBuffers, TransportOutputs, WavefrontRayBuffers},
 };
 
-/// The material, scene and output inputs shared by [`build_bind_group`] and its dispatch callers
-/// ([`super::encode_and_dispatch`], and the wasm32 async dispatch).
+/// The material, scene and output inputs shared by `build_bind_group` and its dispatch callers
+/// (`encode_and_dispatch`, and the wasm32 async dispatch).
 ///
 /// A struct only to stay under clippy's `too_many_arguments` limit. `total_tuples` stays a separate
 /// parameter of the dispatch functions: it sets the workgroup count and can be smaller than
 /// `outputs.capacity` for a partial chunk.
+#[cfg(any(target_arch = "wasm32", test, feature = "gpu-self-test"))]
 pub struct TransportDispatchArgs<'a> {
     pub(crate) ctx: &'a GpuContext,
     pub(crate) pipeline: &'a wgpu::ComputePipeline,
@@ -48,11 +52,12 @@ pub struct TransportDispatchArgs<'a> {
 
 /// Uploads the scene inputs and binds every buffer, WITHOUT dispatching.
 ///
-/// Used by the self-test path ([`super::encode_and_dispatch`]) and by the wasm32 async
+/// Used by the self-test path (`encode_and_dispatch`) and by the wasm32 async
 /// dispatch. Native's pipelined production path (`GpuFrameRenderer::dispatch_chunk`) does not
 /// call this, since it would re-upload the scene every chunk; [`FrameSceneBuffers`] and
 /// [`build_chunk_bind_group`] avoid that. The local upload buffers may be dropped on return:
 /// `wgpu` keeps a resource alive while any unfinished submission references it.
+#[cfg(any(target_arch = "wasm32", test, feature = "gpu-self-test"))]
 pub fn build_bind_group(args: &TransportDispatchArgs<'_>) -> wgpu::BindGroup {
     let camera_buf = compute::upload(
         &args.ctx.device,
@@ -119,7 +124,7 @@ pub fn build_bind_group(args: &TransportDispatchArgs<'_>) -> wgpu::BindGroup {
     )
 }
 
-/// Like [`build_bind_group`], for [`super::GpuFrameRenderer::dispatch_chunk`]'s pipelined path.
+/// Like `build_bind_group`, for [`super::GpuFrameRenderer::dispatch_chunk`]'s pipelined path.
 ///
 /// The four scene buffers and `params_buf` are persistent (see [`FrameSceneBuffers`] and
 /// [`super::GpuFrameRenderer::params_buffers`]) and already written by the caller, so this
@@ -351,10 +356,10 @@ pub fn build_wavefront_round_bind_groups(
 /// `wavefront_bounce`'s bind group: everything `transport_bounce_step` and
 /// `transport_finalize_ray` can reach, plus this pipeline's per-round state.
 ///
-/// Includes `camera` (binding 0). `wavefront_bounce` recomputes each ray's observer direction
-/// through `transport_generate_ray`, which reads `camera` and `params` to rebuild the ray's
-/// pixel and sample indices. The auto-derived pipeline layout requires every binding the entry
-/// point's call graph reaches, so omitting `camera` fails wgpu validation on every dispatch.
+/// Without `camera` (binding 0): only ray generation reads it, and `wavefront_bounce` takes each
+/// ray's observer direction from the ray state. The auto-derived pipeline layout holds exactly
+/// the bindings the entry point's call graph reaches, so binding `camera` here fails wgpu
+/// validation on every dispatch.
 #[expect(
     clippy::too_many_arguments,
     reason = "see build_wavefront_round_bind_groups' own #[expect] just above"
@@ -376,7 +381,6 @@ fn wavefront_bounce_bind_group(
         "wavefront bounce bind group",
         &pipelines.bounce,
         &[
-            (0, &frame_buffers.camera, None),
             (1, params_buf, None),
             (2, &frame_buffers.material, None),
             (3, &frame_buffers.planes, Some(planes_bytes)),

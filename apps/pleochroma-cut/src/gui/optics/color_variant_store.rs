@@ -111,10 +111,8 @@ fn fresh_key() -> String {
 /// The vault read fails.
 fn host_material(db: &Database, name: &str) -> Result<Option<GemMaterial>> {
     let row = db
-        .get_custom_materials()
-        .context("The custom materials could not be read")?
-        .into_iter()
-        .find(|row| row.name.eq_ignore_ascii_case(name));
+        .get_custom_material(name)
+        .context("The custom materials could not be read")?;
     if let Some(row) = row {
         return Ok(Some(gem_material_from_row(&row)));
     }

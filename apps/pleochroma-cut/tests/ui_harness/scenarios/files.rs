@@ -32,14 +32,12 @@ use std::{
 
 /// File names directly inside `dir` (no recursion), empty when it cannot be read.
 fn names_in(dir: &Path) -> Vec<String> {
-    fs::read_dir(dir)
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default()
+    fs::read_dir(dir).map_or_default(|entries| {
+        entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect()
+    })
 }
 
 /// Queues `path` for the next picker, runs Save As and waits until the file exists. Records a
@@ -199,7 +197,7 @@ fn save_psdd_and_reopen(ctx: &mut Ctx<'_>) {
         "Open did not ask the file picker",
     );
     ctx.check_health("Open");
-    ctx.sweep_main_at_sizes("Edit tab after reopening a saved design");
+    ctx.sweep_main_at_sizes("Design place after reopening a saved design");
 }
 
 /// A cancelled Save As leaves the design dirty, writes no file and raises no error.
@@ -327,7 +325,7 @@ fn import_asc(ctx: &mut Ctx<'_>) {
     ctx.sweep_main_at_sizes("library after importing an .asc");
 }
 
-/// Opens the Export dialog on the Live Render view, sweeps it and closes it. No export is run.
+/// Opens the Export dialog on the Design place, sweeps it and closes it. No export is run.
 fn export_dialog_opens(ctx: &mut Ctx<'_>) {
     select_top_tab(ctx.app, 0);
     select_render_view(ctx.app, 0);
@@ -419,8 +417,7 @@ fn startup_restore_prompt(ctx: &mut Ctx<'_>) {
         );
         let name = leftover
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map_or_default(|n| n.to_string_lossy().into_owned());
         ctx.expect(
             editor.get_startup_restore_path().contains(name.as_str()),
             "restore-path",

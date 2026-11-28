@@ -228,7 +228,7 @@ struct Adopted {
 }
 
 /// The scoring identity of a result this engine produced. It is not a cut-core scoring key, so
-/// `OptimizationProvenance::matches_scoring` never accepts it for a cut-core search.
+/// no cut-core search carries the same text.
 const AI_SCORING_IDENTITY: &str = "pleochroma-ai:rl-optimizer";
 
 /// The cut-core provenance and baseline of a proposal, which exist only when the proposal went
@@ -264,9 +264,11 @@ fn stamp_proposal(
         .validate(&state, policy)
         .map_err(|error| error.to_string())?;
     let provenance = OptimizationProvenance {
-        source: authoring_identity(design).map_err(|error| error.to_string())?,
+        source: authoring_identity(design)
+            .map_err(|error| error.to_string())?
+            .into(),
         candidate: authoring_identity(&state).map_err(|error| error.to_string())?,
-        scoring: AI_SCORING_IDENTITY.to_owned(),
+        scoring: AI_SCORING_IDENTITY.into(),
         policy,
         masts: masts
             .iter()
@@ -306,6 +308,7 @@ fn build_result(
             score: after.score,
             yield_loss_pct: after.yield_loss_pct,
             tone: Some(after.tone),
+            look: None,
         }]
     };
     OptimizeResult {
@@ -330,6 +333,7 @@ fn build_result(
         lighting,
         starts_run: 1,
         best_start: 0,
+        keep_look: false,
     }
 }
 

@@ -283,13 +283,15 @@ impl LiveTiles {
     #[must_use]
     pub fn tile_rect(&self, index: u32) -> (u32, u32, u32, u32) {
         let tiles_x = self.tiles_x().max(1);
-        let x0 = (index % tiles_x) * self.tile;
-        let y0 = (index / tiles_x) * self.tile;
+        // An index outside the frame gives an empty rectangle at the frame edge, never an
+        // inverted one.
+        let x0 = ((index % tiles_x).saturating_mul(self.tile)).min(self.width);
+        let y0 = ((index / tiles_x).saturating_mul(self.tile)).min(self.height);
         (
             x0,
             y0,
-            (x0 + self.tile).min(self.width),
-            (y0 + self.tile).min(self.height),
+            x0.saturating_add(self.tile).min(self.width),
+            y0.saturating_add(self.tile).min(self.height),
         )
     }
 
@@ -313,7 +315,6 @@ mod tests_map;
 #[cfg(test)]
 mod tests_metric;
 #[cfg(test)]
-#[cfg(all(feature = "beam", beam_tests))]
 mod tests_offset;
 #[cfg(test)]
 mod tests_render;

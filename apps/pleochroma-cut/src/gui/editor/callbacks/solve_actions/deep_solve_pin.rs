@@ -10,6 +10,7 @@ use crate::{
             state::EditorState,
             view::{SolidLastSolved, refresh_all_now},
         },
+        render::render_hold::{self, HoldReason},
         show_toast,
         solid_preview::preview_state::SolidPreviewState,
     },
@@ -49,6 +50,7 @@ pub(in crate::gui::editor) fn setup_deep_solve_cancel_callback(
             activity.finish(id);
         }
         ui.global::<EditorModel>().set_deep_solve_running(false);
+        render_hold::end_installed(&ui, HoldReason::DeepSolve);
         ui.global::<EditorModel>()
             .set_deep_solve_status("Deep Solve cancelled.".into());
         ui.global::<EditorModel>()

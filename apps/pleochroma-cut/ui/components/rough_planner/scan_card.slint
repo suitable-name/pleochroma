@@ -133,7 +133,7 @@ export component ScanCard inherits Rectangle {
                     current_index <=> RoughPlanModel.mesh_unit_index;
                     enabled: root.editable;
                     label: "Unit of the Numbers in a Mesh File";
-                    hint: "The unit the numbers in the file are in. The planner scales them to millimetres. Changing it reads the same file again.";
+                    hint: "The unit the numbers in the file are in. The planner scales them to millimeters. Changing it reads the same file again.";
                     selected(i) => {
                         if root.has_scan {
                             RoughPlanModel.rescan_units(i);

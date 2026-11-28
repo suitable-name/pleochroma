@@ -31,11 +31,11 @@ struct OrientedCase {
     path_pdf_in: array<f32, 8>,
 }
 
-@group(0) @binding(110) var<storage, read> oriented_cases: array<OrientedCase>;
+@group(0) @binding(102) var<storage, read> oriented_cases: array<OrientedCase>;
 // Layout per case, 65 floats: [0..8) sigma_s per channel (model units), [8] hero phase,
 // [9..17) phase per channel, [17..20) sample_direction, [20] scattered (0.0/1.0), [21] t_free,
 // [22..25) new_dir, [25..57) stokes (8 vec4s), [57..65) path_pdf.
-@group(0) @binding(111) var<storage, read_write> oriented_out: array<f32>;
+@group(0) @binding(103) var<storage, read_write> oriented_out: array<f32>;
 
 @compute @workgroup_size(64)
 fn oriented_main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -57,7 +57,7 @@ fn oriented_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         oriented_out[base + k] = ori_sigma_s(m, w_i, c.lambdas[k]);
     }
 
-    var per_channel: array<f32, 8>;
+    var per_channel: array<f32, 8> = array<f32, 8>();
     for (var k: u32 = 0u; k < 8u; k = k + 1u) {
         per_channel[k] = 0.0;
     }

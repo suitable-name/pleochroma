@@ -9,18 +9,23 @@ use super::{
     panel::{push_tier_list_and_undo_redo, push_yield_material_scratch},
     solve_results::{deep_solve_hint, optimize_hint},
     state::{
-        EditorState, ScratchDelta, TOOLTIP_LINE_CHARS, manufacturability_warnings_tagged,
-        preform_y_offset_mm_text, result_is_stale, tier_items_stale_with_last_solved,
-        wrap_tooltip_text,
+        EditorState, ScratchDelta, TOOLTIP_LINE_CHARS, preform_y_offset_mm_text, result_is_stale,
+        tier_items_stale_with_last_solved, wrap_tooltip_text,
     },
 };
 use crate::{
     AngleItem, EditorModel,
     bridge::render_thread::RenderContext,
-    gui::editor::{auto_solve, stale},
+    gui::{
+        editor::{auto_solve, stale},
+        solid_preview::preview_state::SolidLastSolved,
+    },
 };
+use pleochroma::geometry::meet_solver::SolvedTier;
 use pleochroma_cut_core::PreformShape;
-use pleochroma_editor::loading::preform_source_note;
+use pleochroma_editor::{
+    loading::preform_source_note, view_model::rows::manufacturability_warnings_counted,
+};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::{
     cell::Cell,
@@ -180,6 +185,133 @@ pub(in crate::gui::editor) fn refresh_editor_panel_stale(
     crate::gui::editor::guide::check_progress(ui, state);
 }
 
+/// Whether a finish-only edit leaves the design solved: the last-solved cache holds
+/// `cached_masts` masts of `cached_generation`, the generation right before the edit
+/// (`current_generation`), for as many tiers as the design has. Anything else (a cache from older
+/// edits, a tier count that moved) falls back to the stale refresh.
+///
+/// The decision keys on the cache, not on the strip's `solve_state` label: a solved design that
+/// shows a problem ("failed": a vanished facet, say) has its masts in the cache too, and a haze
+/// edit must keep it exactly as it keeps a clean one.
+const fn finish_keeps_solve(
+    cached_generation: u64,
+    cached_masts: usize,
+    current_generation: u64,
+    tier_count: usize,
+) -> bool {
+    matches!(
+        cached_generation.checked_add(1),
+        Some(next) if next == current_generation
+    ) && cached_masts == tier_count
+}
+
+/// The masts of the last solve when a finish-only edit keeps them (see [`finish_keeps_solve`]),
+/// with the cache re-stamped to `current_generation`.
+fn keep_cached_masts(state: &EditorState, current_generation: u64) -> Option<Vec<SolvedTier>> {
+    let cache = auto_solve::solid_last_solved()?;
+    restamp_cache(&cache, current_generation, state.design.tiers.len())
+}
+
+/// [`keep_cached_masts`] over `cache` for a design of `tier_count` tiers.
+fn restamp_cache(
+    cache: &SolidLastSolved,
+    current_generation: u64,
+    tier_count: usize,
+) -> Option<Vec<SolvedTier>> {
+    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    let (cached_generation, masts) = guard.as_ref()?;
+    let keeps = finish_keeps_solve(
+        *cached_generation,
+        masts.len(),
+        current_generation,
+        tier_count,
+    );
+    let masts = keeps.then(|| masts.clone())?;
+    *guard = Some((current_generation, masts.clone()));
+    drop(guard);
+    Some(masts)
+}
+
+/// The refresh after an edit that only changed a finish (see `Edit::keeps_masts`: render effects,
+/// material, frosting, surface). Such an edit moves no mast and no plane, so a design that was
+/// solved stays solved instead of dropping to "Not solved".
+///
+/// A Deep Solve verdict that was current is re-stamped first, whatever else is true: it checks
+/// geometry only. An Optimize result is left stale, since it scores optics.
+///
+/// The rest acts only when the last-solved cache holds the masts of the generation just before
+/// this edit (so exactly one edit, this one, has landed since; see [`finish_keeps_solve`]). Then
+/// it re-stamps that cache and the render context's planes to the new generation, drops the
+/// queued re-solve (a pending dispatch and the debounce timer would only repeat the kept masts,
+/// and could leave the strip on "Solving..."), and pushes the panel from the kept masts (a
+/// material edit changes the RI chips and the weight). The manufacturability findings are the
+/// worker's, kept for the solve (`kept_findings`), so the UI thread does not run the whole pass.
+/// The Baseline strip is re-scored (its figures read the haze). In every other state it is
+/// [`refresh_editor_panel_stale`].
+///
+/// Call it only after an edit for which `Edit::keeps_masts` holds.
+pub(in crate::gui::editor) fn refresh_editor_panel_finish_only(
+    ui: &crate::MainWindow,
+    render_ctx: &Arc<Mutex<RenderContext>>,
+    state: &mut EditorState,
+) {
+    let current_generation = state.generation.load(AtomicOrdering::Relaxed);
+    state.keep_deep_solve_current(current_generation.saturating_sub(1));
+    let Some(masts) = keep_cached_masts(state, current_generation) else {
+        refresh_editor_panel_stale(ui, render_ctx, state, &BTreeSet::new());
+        return;
+    };
+    // The kept masts need no new solve: whatever was queued for the design before this edit
+    // would only repeat them.
+    auto_solve::clear_queued_solve();
+    // The picture's planes are this design's planes: carry their claim to the new generation so
+    // the trace is not reported as one edit behind.
+    RenderContext::lock(render_ctx).restamp_editor_generation(current_generation);
+    super::viewport::push_trace_staleness(ui, render_ctx, state);
+    push_stale_generation_badges(ui, state, current_generation);
+    let findings = super::kept_findings::carry_forward(
+        current_generation.saturating_sub(1),
+        current_generation,
+    );
+    super::panel::refresh_editor_panel_from_solve_with(
+        ui,
+        render_ctx,
+        state,
+        Ok(masts.clone()),
+        super::panel::FindingsPass::Worker(findings.as_deref()),
+    );
+    // The Baseline strip scores the masts it is fed; the figures depend on the haze.
+    crate::gui::editor::baseline::on_solved(&state.design, &masts, current_generation);
+    crate::gui::editor::guide::check_progress(ui, state);
+}
+
+/// Keeps the last solve current after an RI range apply, which changes no mast, no plane and no
+/// finish. The edit bumped the generation, so without this the last-solved cache and the planes'
+/// owner would stay one generation behind, and the next finish-only edit (a haze change, say)
+/// would find the cache two behind and drop the design to "Not solved".
+///
+/// It re-stamps like [`refresh_editor_panel_finish_only`] does when the cache is exactly one
+/// generation behind (same gate, [`finish_keeps_solve`]), but pushes nothing else: the panel
+/// already shows the solve. Returns whether the solve was kept; `false` leaves everything alone.
+pub(in crate::gui::editor) fn keep_solve_after_range_apply(
+    ui: &crate::MainWindow,
+    render_ctx: &Arc<Mutex<RenderContext>>,
+    state: &EditorState,
+) -> bool {
+    let current_generation = state.generation.load(AtomicOrdering::Relaxed);
+    if keep_cached_masts(state, current_generation).is_none() {
+        return false;
+    }
+    RenderContext::lock(render_ctx).restamp_editor_generation(current_generation);
+    let _ = super::kept_findings::carry_forward(
+        current_generation.saturating_sub(1),
+        current_generation,
+    );
+    super::viewport::push_trace_staleness(ui, render_ctx, state);
+    push_stale_generation_badges(ui, state, current_generation);
+    true
+}
+
 /// The stale flags of the analysis results, part of [`push_stale_content`]. They are recomputed
 /// on every edit, so the "Stale" badge appears as soon as a result is outdated.
 fn push_stale_generation_badges(
@@ -207,14 +339,30 @@ fn push_stale_generation_badges(
     stale::refresh_badges(ui, current_generation);
 }
 
+/// Pushes the two counts the status strip reads, "N manufacturability warnings (M facets)":
+/// every finding of the pass, and how many problem facets (vanishing or very small, counted as
+/// facets) they cover. A pass without a solve has no problem facets, which leaves the facet part
+/// out.
+pub(in crate::gui::editor) fn push_warning_counts(
+    ui: &crate::MainWindow,
+    counts: pleochroma_editor::view_model::rows::WarningCounts,
+) {
+    let model = ui.global::<EditorModel>();
+    model.set_manufacturability_warning_count(i32::try_from(counts.findings).unwrap_or(i32::MAX));
+    model.set_manufacturability_facet_count(
+        i32::try_from(counts.problem_facets).unwrap_or(i32::MAX),
+    );
+}
+
 /// The manufacturability warnings part of [`push_stale_content`]. The mesh-based checks need a
 /// solve, so only the mast-free checks (gear quantization, cut order) are shown here, tagged
 /// "(pre-solve)".
 fn push_stale_warnings(ui: &crate::MainWindow, state: &EditorState) {
-    let tagged_warnings = manufacturability_warnings_tagged(&state.design, None);
+    let (tagged_warnings, counts) = manufacturability_warnings_counted(&state.design, None);
+    push_warning_counts(ui, counts);
     let warning_tiers: Vec<i32> = tagged_warnings
         .iter()
-        .map(|(index, _)| i32::try_from(*index).unwrap_or(i32::MAX))
+        .map(|(index, _)| pleochroma_editor::view_model::rows::log_row_index(*index))
         .collect();
     let warnings: Vec<SharedString> = tagged_warnings
         .into_iter()
@@ -384,7 +532,9 @@ pub(super) fn push_stale_content(
 
 #[cfg(test)]
 mod tests {
-    use super::{FormSyncMark, form_reseed_request};
+    use super::{FormSyncMark, finish_keeps_solve, form_reseed_request, restamp_cache};
+    use crate::gui::solid_preview::preview_state::SolidLastSolved;
+    use std::sync::{Arc, Mutex};
 
     const fn mark(generation: u64, tier_count: usize) -> FormSyncMark {
         FormSyncMark {
@@ -435,5 +585,44 @@ mod tests {
     #[test]
     fn the_first_refresh_reseeds_once() {
         assert_eq!(form_reseed_request(None, mark(1, 3), true), Some(false));
+    }
+
+    #[test]
+    fn a_finish_only_edit_keeps_a_solved_design_solved() {
+        // Solved at generation 7, one edit (the haze) later: still solved. The decision reads
+        // the cache alone, so a solved design that shows a problem ("failed" on the strip: a
+        // vanished facet, say) is kept as well as a clean one.
+        assert!(finish_keeps_solve(7, 12, 8, 12));
+    }
+
+    /// A kept solve is re-stamped one generation at a time: a finish edit then an RI-range apply
+    /// then another finish edit all keep it, and a gap (an edit that did not re-stamp) does not.
+    #[test]
+    fn the_cache_follows_consecutive_finish_edits_but_not_a_gap() {
+        let cache: SolidLastSolved = Arc::new(Mutex::new(Some((7, Vec::new()))));
+        let stamp = || cache.lock().expect("locks").as_ref().map(|(g, _)| *g);
+        assert!(restamp_cache(&cache, 8, 0).is_some(), "the haze edit");
+        assert_eq!(stamp(), Some(8));
+        assert!(restamp_cache(&cache, 9, 0).is_some(), "the RI range apply");
+        assert_eq!(stamp(), Some(9));
+        assert!(restamp_cache(&cache, 10, 0).is_some(), "the next haze edit");
+        // Generation 11 was a geometry edit that re-stamped nothing, so 12 is two behind.
+        assert!(restamp_cache(&cache, 12, 0).is_none());
+        assert_eq!(stamp(), Some(10), "a refused edit leaves the cache alone");
+        // A different tier count never keeps it.
+        assert!(restamp_cache(&cache, 11, 1).is_none());
+    }
+
+    #[test]
+    fn a_cache_from_older_edits_or_another_tier_count_is_not_kept() {
+        // Two edits since the cache was filled: an earlier one may have moved a mast.
+        assert!(!finish_keeps_solve(6, 12, 8, 12));
+        // The cache is not behind at all (nothing to carry) or ahead of the design.
+        assert!(!finish_keeps_solve(8, 12, 8, 12));
+        assert!(!finish_keeps_solve(9, 12, 8, 12));
+        // The tier count moved since the masts were solved.
+        assert!(!finish_keeps_solve(7, 11, 8, 12));
+        // A cache stamped with the largest generation has no next one.
+        assert!(!finish_keeps_solve(u64::MAX, 12, 0, 12));
     }
 }

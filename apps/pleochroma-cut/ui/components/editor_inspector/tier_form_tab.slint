@@ -160,6 +160,11 @@ export component TierFormTab inherits VerticalLayout {
     // the Angle label: exactly +-90 reads "girdle" (the same band
     // `classify_blocks` uses), otherwise the sign picks pavilion/crown.
     property <float> angle_value: root.tier_angle.to-float();
+    // The typed angle in hundredths of a degree. The cutting sheet prints two decimals, so a plain
+    // number with more shows rounded there (`angle_finer_than_sheet`). A calculation or a relation
+    // reads as 0 and gets no note; the 0.02 of slack keeps single-precision noise from flagging 41.24.
+    property <float> angle_hundredths: root.angle_value * 100;
+    property <bool> angle_finer_than_sheet: Math.abs(root.angle_hundredths - Math.round(root.angle_hundredths)) > 0.02;
     // The per-kind explanation for the constraint value row, shown as a tooltip
     // on that row's label cell and input instead of as a paragraph above the input.
     // `@markdown(...)` needs a literal, so the tooltip interpolates this property.
@@ -178,7 +183,7 @@ export component TierFormTab inherits VerticalLayout {
     // The accessible name of the constraint value field.
     property <string> constraint_reader_label: root.tier_constraint_kind == 1
         ? "Facet Names This Facet Meets"
-        : (root.tier_constraint_kind == 2 ? "Exact Scale Value" : "Value in Millimetres");
+        : (root.tier_constraint_kind == 2 ? "Exact Scale Value" : "Value in Millimeters");
 
     // The relation the loaded tier's angle follows (`P1 - 2`), or "" for a free angle. The
     // Angle field then holds it after an "=" (`EditorInspector.angle_seed`).
@@ -499,6 +504,15 @@ export component TierFormTab inherits VerticalLayout {
             }
         }
     }
+    // The cutting sheet prints angles to 0.01 degrees: say so when the typed angle is finer.
+    if root.angle_finer_than_sheet && root.angle_error == "": HorizontalLayout {
+        padding-left: FormRowMetrics.field_start;
+        WrapNote {
+            horizontal-stretch: 1;
+            text: "The cutting sheet prints 0.01 deg steps and will show " + Math.round(root.angle_hundredths) / 100 + " deg.";
+            font_size: 9px;
+        }
+    }
     // The slider under the Angle field, with its "Typical" menu: for a pavilion or crown angle
     // only (no girdle, flat tier, relation or driven tier -- see `slider_kind`). Shown in both
     // the Simple and the Advanced interface. While the field holds text the slider cannot
@@ -604,7 +618,7 @@ export component TierFormTab inherits VerticalLayout {
     // tier table) is only ever solved.
     FormRow {
         label: "Meets";
-        tooltip: "How the depth is decided: an unnamed meet point, named facets, an\nexact scale value (an anchor), or a stated dimension in millimetres.\nThe Simple interface leaves out the exact scale value unless this\ntier already uses it; Advanced lists every choice. See the glossary.";
+        tooltip: "How the depth is decided: an unnamed meet point, named facets, an\nexact scale value (an anchor), or a stated dimension in millimeters.\nThe Simple interface leaves out the exact scale value unless this\ntier already uses it; Advanced lists every choice. See the glossary.";
         ChoiceSeg {
             horizontal-stretch: 1;
             enabled: root.unlocked;

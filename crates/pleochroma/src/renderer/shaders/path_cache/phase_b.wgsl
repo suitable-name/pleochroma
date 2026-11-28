@@ -24,7 +24,8 @@
 //      (merged records interpolate, per-bin records give their bin's value), times the
 //      Beer-Lambert transmittance `exp(-tau)` at that wavelength, `tau` being the record's
 //      optical-depth coefficients against the principal absorption spectra; the direction at that
-//      wavelength (the stored octahedral direction plus the derivative term, or the camera ray for
+//      wavelength (the stored octahedral direction plus the stored 510 to 610 nm step times the
+//      channel's index shift `(n(lambda) - n(560)) / (n(610) - n(510))`, or the camera ray for
 //      a DIRECT record) and the environment along it; the glare scale on a GLARE record;
 //   5. spectral integration with equal path densities (balance weight 1), white balance, clamp.
 //
@@ -51,6 +52,8 @@ const PCB_COMB_STEP_NM: f32 = 50.0;
 const PCB_BIN_ORIGIN_NM: f32 = 385.0;
 const PCB_REFERENCE_NM: f32 = 560.0;
 const PCB_DERIVATIVE_SPAN_NM: f32 = 100.0;
+// An index step between the neighbour wavelengths below this marks a material without dispersion.
+const PCB_MIN_INDEX_STEP: f32 = 1.0e-7;
 
 // Words of one exit record (`layout::RECORD_WORDS`): direction, derivative, four weight words,
 // flags (word 6), signature (word 7) and three optical-depth coefficients (words 8 to 10).
@@ -107,8 +110,22 @@ fn pcb_unpack_oct(word: u32) -> vec2<f32> {
     return vec2<f32>(fma(x, 2.0, -1.0), fma(y, 2.0, -1.0));
 }
 
+// `record::reflect_into_square`: a position outside [-1, 1]^2 continues at the mirrored point
+// across the edge it left, and is clamped if it is still outside.
+fn pcb_reflect_into_square(p: vec2<f32>) -> vec2<f32> {
+    var q = p;
+    if (abs(q.x) > 1.0) {
+        q = vec2<f32>(select(-2.0f, 2.0f, q.x >= 0.0) - q.x, -q.y);
+    }
+    if (abs(q.y) > 1.0) {
+        q = vec2<f32>(-q.x, select(-2.0f, 2.0f, q.y >= 0.0) - q.y);
+    }
+    return clamp(q, vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0));
+}
+
 // `record::oct_decode`.
-fn pcb_oct_decode(p: vec2<f32>) -> vec3<f32> {
+fn pcb_oct_decode(position: vec2<f32>) -> vec3<f32> {
+    let p = pcb_reflect_into_square(position);
     let z = 1.0 - abs(p.x) - abs(p.y);
     var v = vec3<f32>(p.x, p.y, z);
     if (z < 0.0) {
@@ -123,11 +140,22 @@ fn pcb_oct_decode(p: vec2<f32>) -> vec3<f32> {
     return vec3<f32>(0.0, 0.0, 0.0);
 }
 
-// `ExitRecord::direction_at`.
-fn pcb_record_direction(rec: u32, lambda_nm: f32) -> vec3<f32> {
+// `ExitRecord::direction_at_shift`: the stored 510 to 610 nm step times the channel's index shift
+// (`DispersionShift::at`, computed once per thread in `pcb_phase_b_main`).
+fn pcb_record_direction(rec: u32, shift: f32) -> vec3<f32> {
     let ddir = unpack2x16float(pcb_words[rec + 1u]);
-    let shift = (lambda_nm - PCB_REFERENCE_NM) / PCB_DERIVATIVE_SPAN_NM;
     return pcb_oct_decode(pcb_unpack_oct(pcb_words[rec]) + ddir * shift);
+}
+
+// `DispersionShift::at`: `(n(lambda) - n(560)) / (n(610) - n(510))` for the base dispersion curve,
+// or `(lambda - 560) / 100` when the index step is below `PCB_MIN_INDEX_STEP`. `n_ref` is `n(560)`,
+// `inv_span` one over the index step (read only when `linear` is false).
+fn pcb_dispersion_shift(lambda_nm: f32, n_ref: f32, inv_span: f32, linear: bool) -> f32 {
+    if (linear) {
+        return (lambda_nm - PCB_REFERENCE_NM) / PCB_DERIVATIVE_SPAN_NM;
+    }
+    let n = dispersion_evaluate(material.dispersion.model_type, material.dispersion.param_a, material.dispersion.param_b, lambda_nm);
+    return (n - n_ref) * inv_span;
 }
 
 // Weight slot `i` (0..8) of a record.
@@ -139,7 +167,7 @@ fn pcb_weight_slot(rec: u32, i: u32) -> f32 {
     return pair.y;
 }
 
-// `ExitRecord::weight_at`: the absorption-free weight. `complete.wgsl`'s cover test reads it too.
+// `ExitRecord::weight_at`: the absorption-free weight.
 fn pcb_weight_at(rec: u32, lambda_nm: f32) -> f32 {
     let flags = pcb_words[rec + 6u];
     if ((flags & PCB_FLAG_PER_BIN) != 0u) {
@@ -155,6 +183,18 @@ fn pcb_weight_at(rec: u32, lambda_nm: f32) -> f32 {
     let fraction = position - lower_whole;
     let lower = u32(lower_whole);
     return fma(pcb_weight_slot(rec, lower), 1.0 - fraction, pcb_weight_slot(rec, lower + 1u) * fraction);
+}
+
+// `ExitRecord::covers` without the signature test: a merged record covers its branch at every
+// wavelength, a PER_BIN record where the hero lies in its bin. `complete.wgsl`'s cover test reads it.
+fn pcb_covers_hero(rec: u32, lambda_hero: f32) -> bool {
+    let flags = pcb_words[rec + 6u];
+    if ((flags & PCB_FLAG_PER_BIN) == 0u) {
+        return true;
+    }
+    let bin = (flags >> 8u) & 7u;
+    let bin_of = u32(clamp(floor((lambda_hero - PCB_BIN_ORIGIN_NM) / PCB_COMB_STEP_NM), 0.0, 7.0));
+    return bin_of == bin;
 }
 
 // `ExitRecord::has_depth`: whether the record's branch crossed absorbing material.
@@ -297,6 +337,28 @@ fn pcb_phase_b_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
+    // The direction shift of the sample's eight wavelengths (`DispersionShift`): the index step
+    // from the reference wavelength, in units of the index step between the neighbour wavelengths.
+    let n_low = dispersion_evaluate(material.dispersion.model_type, material.dispersion.param_a, material.dispersion.param_b, PCB_REFERENCE_NM - PCB_DERIVATIVE_SPAN_NM / 2.0);
+    let n_high = dispersion_evaluate(material.dispersion.model_type, material.dispersion.param_a, material.dispersion.param_b, PCB_REFERENCE_NM + PCB_DERIVATIVE_SPAN_NM / 2.0);
+    let n_ref = dispersion_evaluate(material.dispersion.model_type, material.dispersion.param_a, material.dispersion.param_b, PCB_REFERENCE_NM);
+    let index_span = n_high - n_low;
+    let shift_linear = abs(index_span) < PCB_MIN_INDEX_STEP;
+    var inv_span: f32 = 0.0;
+    if (!shift_linear) {
+        inv_span = 1.0 / index_span;
+    }
+    var shift_lo = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    var shift_hi = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
+        let channel_shift = pcb_dispersion_shift(pcb_lambda(lambda_hero, k), n_ref, inv_span, shift_linear);
+        if (k < 4u) {
+            shift_lo[k] = channel_shift;
+        } else {
+            shift_hi[k - 4u] = channel_shift;
+        }
+    }
+
     // 4. Every record of the position.
     let first_record = pcb_words[px.position_offsets + position];
     let last_record = pcb_words[px.position_offsets + position + 1u];
@@ -324,7 +386,11 @@ fn pcb_phase_b_main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (weight > 0.0) {
                 var dir = ray.dir;
                 if (!direct) {
-                    dir = pcb_record_direction(rec, lambda);
+                    var channel_shift = shift_lo[k % 4u];
+                    if (k >= 4u) {
+                        channel_shift = shift_hi[k - 4u];
+                    }
+                    dir = pcb_record_direction(rec, channel_shift);
                 }
                 let env = sample_environment_with_rig(dir, lambda, key_dir, fill_dir, sin_lp, observer);
                 if (k < 4u) {

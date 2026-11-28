@@ -131,42 +131,6 @@ fn biaxial_resolve_entry_mode_main(@builtin(global_invocation_id) gid: vec3<u32>
     biaxial_resolve_entry_mode_out[idx * 4u + 3u] = result.wave_dir.z;
 }
 
-// optics::birefringence::pleochroic_channel_alpha with `alpha_beta = Some(alpha_beta)`
-// -- the genuinely biaxial (trichroic) three-coefficient absorption path.
-struct BiaxialPleochroicCase {
-    alpha_o: f32,
-    alpha_beta: f32,
-    alpha_e: f32,
-    _pad0: f32,
-    c_axis: vec3<f32>,
-    _pad1: f32,
-    s_axis: vec3<f32>,
-    _pad2: f32,
-    propagation_dir: vec3<f32>,
-    _pad3: f32,
-    eigen_a: vec3<f32>,
-    _pad4: f32,
-    eigen_b: vec3<f32>,
-    _pad5: f32,
-    stokes: vec4<f32>,
-    a_axis_and_flag: vec4<f32>,
-}
-
-@group(0) @binding(44) var<storage, read> biaxial_pleochroic_cases: array<BiaxialPleochroicCase>;
-@group(0) @binding(45) var<storage, read_write> biaxial_pleochroic_out: array<f32>;
-
-@compute @workgroup_size(64)
-fn biaxial_pleochroic_main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
-    if (idx >= arrayLength(&biaxial_pleochroic_cases)) {
-        return;
-    }
-    let cs = biaxial_pleochroic_cases[idx];
-    biaxial_pleochroic_out[idx] = pleochroic_channel_alpha_biaxial(
-        cs.alpha_o, cs.alpha_beta, cs.alpha_e, cs.c_axis, cs.s_axis, cs.propagation_dir, cs.eigen_a, cs.eigen_b, cs.stokes, cs.a_axis_and_flag,
-    );
-}
-
 struct ScatterOrExtinguishCase {
     sigma_s: f32,
     g: f32,

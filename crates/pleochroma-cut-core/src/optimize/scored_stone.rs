@@ -70,9 +70,21 @@ impl ScoredStone {
         planes: &[(DVec3, f64)],
         flat: Option<&SolidMetrics>,
     ) -> Option<SolidMetrics> {
+        self.yield_metrics_checked(planes, flat).0
+    }
+
+    /// [`Self::yield_metrics`] with whether the carve closed: `true` for a stone without
+    /// tools, and for one whose tools leave a closed stone to measure. `false` is the case
+    /// where the flat figures stand in for a carve that did not close.
+    pub(super) fn yield_metrics_checked(
+        &self,
+        planes: &[(DVec3, f64)],
+        flat: Option<&SolidMetrics>,
+    ) -> (Option<SolidMetrics>, bool) {
         if self.tools.is_empty() {
-            return flat.copied();
+            return (flat.copied(), true);
         }
-        Design::carved_metrics(flat.copied(), planes, &self.tools).or_else(|| flat.copied())
+        Design::carved_metrics(flat.copied(), planes, &self.tools)
+            .map_or_else(|| (flat.copied(), false), |carved| (Some(carved), true))
     }
 }

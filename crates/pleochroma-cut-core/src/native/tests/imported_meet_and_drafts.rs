@@ -107,5 +107,5 @@ fn a_tier_less_design_saves_as_a_reopenable_draft() {
 
     let loaded = reopen(&design);
     assert_eq!(loaded.design.tiers.len(), 0);
-    assert_ne!(design_text(&design), "");
+    assert!(design_text(&design).starts_with("format = \"pleochroma-design\"\nversion = 1\n"));
 }

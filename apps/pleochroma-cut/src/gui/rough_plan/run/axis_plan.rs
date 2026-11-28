@@ -47,7 +47,7 @@ pub(super) struct PlanBase {
 ///
 /// The message for `error_text` when a locked stone's piece cannot be left out of the rough.
 pub(super) fn plan_base(job: &PlanJob) -> Result<PlanBase, String> {
-    rough_with_locked_pieces(&job.model, &job.locked)
+    rough_with_locked_pieces(&job.model, &job.locked, &[])
         .map(|locked| PlanBase {
             model: locked.model,
             offset_mm: locked.offset_mm,
@@ -253,7 +253,7 @@ pub(in crate::gui::rough_plan) fn free_kit(
             offset_mm: [0.0; 3],
         });
     }
-    let locked = rough_with_locked_pieces(model, &tail).map_err(|error| error.to_string())?;
+    let locked = rough_with_locked_pieces(model, &tail, &[]).map_err(|error| error.to_string())?;
     let ctx = ShapedCtx::new(&locked.model, settings).map_err(|error| error.to_string())?;
     Ok(FreeKit {
         hull: kit.hull.clone(),

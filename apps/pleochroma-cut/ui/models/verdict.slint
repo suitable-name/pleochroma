@@ -53,6 +53,14 @@ export global VerdictModel {
     // The notice's close cross was pressed.
     callback vanish_notice_dismiss();
 
+    // The cutter hid the design viewport's problem banner
+    // (`components/solid_viewport/problem_banner.slint`) with its cross. Rust sets it, and clears it
+    // when a verdict lands whose first Problem is of another kind or gone, and when the document is
+    // replaced. The badge and its popover keep showing the Problem.
+    in property <bool> problem_banner_hidden: false;
+    // The problem banner's cross was pressed.
+    callback problem_banner_dismiss();
+
     // The Fix button of reason `index` was pressed. The Rust side asks for a confirmation
     // where the fix removes something, plans the fix on a worker, applies it as one undo
     // step and says what it did in a toast.

@@ -28,7 +28,6 @@ pub struct WriteSample {
 pub struct WriteAggregator {
     bytes: usize,
     elapsed: Duration,
-    parts: u32,
 }
 
 impl WriteAggregator {
@@ -38,7 +37,6 @@ impl WriteAggregator {
         Self {
             bytes: 0,
             elapsed: Duration::ZERO,
-            parts: 0,
         }
     }
 
@@ -57,14 +55,15 @@ impl WriteAggregator {
         }
         self.bytes += bytes;
         self.elapsed += elapsed;
-        self.parts += 1;
         if self.bytes < MIN_SAMPLE_BYTES {
             return None;
         }
         let sample = WriteSample {
             bytes: self.bytes,
             elapsed: self.elapsed,
-            aggregated: self.parts > 1,
+            // A single part below the threshold returned above, so a release here is
+            // always the sum of at least two writes.
+            aggregated: true,
         };
         *self = Self::new();
         Some(sample)
@@ -110,13 +109,23 @@ mod tests {
     }
 
     #[test]
-    fn a_single_write_that_tops_up_the_sum_by_itself_is_not_marked_aggregated() {
+    fn a_small_write_that_tops_up_the_pending_sum_releases_an_aggregate() {
+        let mut agg = WriteAggregator::new();
+        assert_eq!(agg.add(100, MS), None);
+        let sample = agg.add(MIN_SAMPLE_BYTES - 100, 2 * MS).unwrap();
+        assert_eq!(sample.bytes, MIN_SAMPLE_BYTES);
+        assert_eq!(sample.elapsed, 3 * MS);
+        assert!(sample.aggregated);
+        // After a release the next sum starts from zero.
+        assert_eq!(agg.add(10, MS), None);
+        assert_eq!(agg.pending_bytes(), 10);
+    }
+
+    #[test]
+    fn a_single_write_at_the_threshold_is_not_marked_aggregated() {
         let mut agg = WriteAggregator::new();
         let sample = agg.add(MIN_SAMPLE_BYTES, MS).unwrap();
         assert!(!sample.aggregated);
-        // The remainder of a sum left over after a release starts from zero.
-        assert_eq!(agg.add(10, MS), None);
-        assert_eq!(agg.pending_bytes(), 10);
     }
 
     #[test]

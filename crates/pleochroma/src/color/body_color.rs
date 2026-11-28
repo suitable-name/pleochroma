@@ -51,6 +51,8 @@ impl Illuminant {
         reason = "the tabulated spectra are evaluated in f32; wavelengths are 380..780 nm"
     )]
     pub fn spectral_power(self, lambda_nm: f64) -> f64 {
+        // The UV lamps are tabulated here for their own band; the body-color integral
+        // (380 to 780 nm) treats them as emitting no visible light.
         match self {
             Self::D65 => f64::from(d65_relative_spectral_power(lambda_nm as f32)),
             Self::Planckian(t) => f64::from(blackbody_spectrum(lambda_nm as f32, t)),
@@ -68,6 +70,25 @@ impl Illuminant {
             }
             Self::Led(kind) => kind.spectral_power(lambda_nm),
         }
+    }
+}
+
+impl Illuminant {
+    /// Whether the lamp emits (next to) nothing between 380 and 780 nm, the range the body
+    /// color integrates over: the two ultraviolet lines.
+    const fn emits_no_visible_light(self) -> bool {
+        matches!(self, Self::UvLongWave365 | Self::UvShortWave254)
+    }
+}
+
+/// The body color under a lamp that emits no visible light: black, with the white point at
+/// zero, so a stone shows no swatch instead of a normalised tail of the lamp.
+const fn unlit_body_color() -> BodyColor {
+    BodyColor {
+        xyz: [0.0; 3],
+        lab: [0.0; 3],
+        srgb: [0; 3],
+        out_of_gamut: false,
     }
 }
 
@@ -101,10 +122,18 @@ pub struct BodyColors {
 /// over path length `path_mm` under illuminant `ill` at 1 nm resolution (380 to 780 nm).
 #[must_use]
 pub fn body_color(alpha_per_mm: impl Fn(f64) -> f64, path_mm: f64, ill: Illuminant) -> BodyColor {
-    body_color_transmittance(
-        |lambda| (-alpha_per_mm(lambda).max(0.0) * path_mm).exp(),
-        ill,
-    )
+    body_color_transmittance(|lambda| transmittance(alpha_per_mm(lambda), path_mm), ill)
+}
+
+/// Beer-Lambert transmittance of absorption `alpha_per_mm` over `path_mm`. A zero path
+/// transmits everything whatever the coefficient (an infinite one included), and a NaN
+/// coefficient counts as none.
+fn transmittance(alpha_per_mm: f64, path_mm: f64) -> f64 {
+    if path_mm == 0.0 {
+        1.0
+    } else {
+        (-alpha_per_mm.max(0.0) * path_mm).exp()
+    }
 }
 
 /// Evaluates body colors for an [`AbsorptionTensor`].
@@ -118,59 +147,66 @@ pub fn body_color(alpha_per_mm: impl Fn(f64) -> f64, path_mm: f64, ill: Illumina
     reason = "the absorption bands are evaluated in f32; wavelengths are 380..780 nm"
 )]
 pub fn body_colors(tensor: &AbsorptionTensor, path_mm: f64, ill: Illuminant) -> BodyColors {
-    let eval_o = |lambda: f64| -> f64 {
-        f64::from(
-            tensor
-                .o_ray
-                .iter()
-                .map(|b| b.evaluate(lambda as f32))
-                .sum::<f32>(),
-        )
+    if ill.emits_no_visible_light() {
+        let unlit = unlit_body_color();
+        return BodyColors {
+            unpolarised: unlit,
+            o_ray: unlit,
+            e_ray: unlit,
+            beta_ray: tensor.beta_ray.as_ref().map(|_| unlit),
+        };
+    }
+    // Each absorption spectrum is evaluated once per wavelength, and the illuminant times
+    // the observer once, for every swatch below.
+    let bands_alpha = |bands: &[crate::optics::absorption::AbsorptionBand]| -> Vec<f64> {
+        (380..=780_i32)
+            .map(|nm| {
+                let lambda = f64::from(nm);
+                f64::from(bands.iter().map(|b| b.evaluate(lambda as f32)).sum::<f32>())
+            })
+            .collect()
     };
-    let eval_e = |lambda: f64| -> f64 {
-        f64::from(
-            tensor
-                .e_ray
-                .iter()
-                .map(|b| b.evaluate(lambda as f32))
-                .sum::<f32>(),
+    let alpha_o = bands_alpha(&tensor.o_ray);
+    let alpha_e = bands_alpha(&tensor.e_ray);
+    let weights = illuminant_weights(|lambda| ill.spectral_power(lambda));
+    let adaptation = display_adaptation(ill);
+    let single = |alpha: &[f64]| {
+        integrate_weighted(
+            &weights,
+            |i, _| transmittance(alpha[i], path_mm),
+            adaptation,
         )
     };
 
-    let o_col = body_color(eval_o, path_mm, ill);
-    let e_col = body_color(eval_e, path_mm, ill);
+    let o_col = single(&alpha_o);
+    let e_col = single(&alpha_e);
 
     let (beta_col, unpol_col) = if let Some(ref beta_bands) = tensor.beta_ray {
-        let eval_beta = |lambda: f64| -> f64 {
-            f64::from(
-                beta_bands
-                    .iter()
-                    .map(|b| b.evaluate(lambda as f32))
-                    .sum::<f32>(),
-            )
-        };
-        let b_col = body_color(eval_beta, path_mm, ill);
+        let alpha_beta = bands_alpha(beta_bands);
+        let b_col = single(&alpha_beta);
 
         // Biaxial unpolarised: mean of the three eigenmode transmittances.
-        let unpol = body_color_transmittance(
-            |lambda| {
-                let to = (-eval_o(lambda).max(0.0) * path_mm).exp();
-                let tb = (-eval_beta(lambda).max(0.0) * path_mm).exp();
-                let te = (-eval_e(lambda).max(0.0) * path_mm).exp();
+        let unpol = integrate_weighted(
+            &weights,
+            |i, _| {
+                let to = transmittance(alpha_o[i], path_mm);
+                let tb = transmittance(alpha_beta[i], path_mm);
+                let te = transmittance(alpha_e[i], path_mm);
                 (to + tb + te) / 3.0
             },
-            ill,
+            adaptation,
         );
         (Some(b_col), unpol)
     } else if tensor.is_pleochroic {
         // Uniaxial dichroic: (2*T_o + T_e) / 3
-        let unpol = body_color_transmittance(
-            |lambda| {
-                let to = (-eval_o(lambda).max(0.0) * path_mm).exp();
-                let te = (-eval_e(lambda).max(0.0) * path_mm).exp();
+        let unpol = integrate_weighted(
+            &weights,
+            |i, _| {
+                let to = transmittance(alpha_o[i], path_mm);
+                let te = transmittance(alpha_e[i], path_mm);
                 (2.0 * to + te) / 3.0
             },
-            ill,
+            adaptation,
         );
         (None, unpol)
     } else {
@@ -194,8 +230,23 @@ pub fn body_colors(tensor: &AbsorptionTensor, path_mm: f64, ill: Illuminant) -> 
 /// Only the display `srgb` is chromatically adapted: a Planckian illuminant is mapped to D65
 /// exactly like the renderer's Incandescent preset white-balances (Bradford von Kries,
 /// `compute_illuminant_white_balance`), so a colorless stone shows as white, not orange.
+///
+/// The two ultraviolet lamps emit no visible light: their body color is black
+/// ([`unlit_body_color`]).
 pub(crate) fn body_color_transmittance(t_fn: impl Fn(f64) -> f64, ill: Illuminant) -> BodyColor {
-    let display_adaptation = match ill {
+    if ill.emits_no_visible_light() {
+        return unlit_body_color();
+    }
+    body_color_from_spectra(
+        t_fn,
+        |lambda| ill.spectral_power(lambda),
+        display_adaptation(ill),
+    )
+}
+
+/// The display adaptation of `ill`: a Planckian lamp is adapted to the screen's D65.
+fn display_adaptation(ill: Illuminant) -> Option<Vec3> {
+    match ill {
         Illuminant::Planckian(temp_k) => Some(compute_illuminant_white_balance(temp_k)),
         // D65, the UV lines and the LED lamps are shown as they are: no adaptation. A
         // caller that wants the swatch adapted to the screen uses `body_color_from_spectra`
@@ -204,12 +255,83 @@ pub(crate) fn body_color_transmittance(t_fn: impl Fn(f64) -> f64, ill: Illuminan
         | Illuminant::UvLongWave365
         | Illuminant::UvShortWave254
         | Illuminant::Led(_) => None,
-    };
-    body_color_from_spectra(
-        t_fn,
-        |lambda| ill.spectral_power(lambda),
-        display_adaptation,
-    )
+    }
+}
+
+/// Number of 1 nm samples from 380 to 780 nm.
+const VISIBLE_SAMPLES: usize = 401;
+
+/// The illuminant times the observer at each 1 nm sample from 380 to 780 nm, and their sums
+/// (the illuminant's white).
+struct IlluminantWeights {
+    /// `[spd * x_bar, spd * y_bar, spd * z_bar]` per sample.
+    samples: [[f64; 3]; VISIBLE_SAMPLES],
+    /// The sample sums, in wavelength order.
+    white: [f64; 3],
+}
+
+/// Tabulates `spd(lambda)` times the CIE 1931 observer from 380 to 780 nm.
+fn illuminant_weights(spd: impl Fn(f64) -> f64) -> IlluminantWeights {
+    let mut samples = [[0.0; 3]; VISIBLE_SAMPLES];
+    let mut white = [0.0; 3];
+    for (slot, wavelength_i) in samples.iter_mut().zip(380..=780) {
+        let lambda = f64::from(wavelength_i);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the CMF table is evaluated in f32; wavelengths are 380..780 nm"
+        )]
+        let cmf = cie_1931_cmf(lambda as f32);
+        let s = spd(lambda);
+        *slot = [
+            s * f64::from(cmf[0]),
+            s * f64::from(cmf[1]),
+            s * f64::from(cmf[2]),
+        ];
+        white[0] += slot[0];
+        white[1] += slot[1];
+        white[2] += slot[2];
+    }
+    IlluminantWeights { samples, white }
+}
+
+/// The body color of the transmittance `t_at(sample_index, lambda)` (clamped to `[0, 1]`,
+/// a NaN counts as 0) under tabulated illuminant `weights`.
+fn integrate_weighted(
+    weights: &IlluminantWeights,
+    t_at: impl Fn(usize, f64) -> f64,
+    display_adaptation: Option<Vec3>,
+) -> BodyColor {
+    let mut sum_x = 0.0;
+    let mut sum_y = 0.0;
+    let mut sum_z = 0.0;
+
+    for (i, (sample, wavelength_i)) in weights.samples.iter().zip(380..=780).enumerate() {
+        let raw = t_at(i, f64::from(wavelength_i));
+        let t = if raw.is_nan() {
+            0.0
+        } else {
+            raw.clamp(0.0, 1.0)
+        };
+
+        sum_x += t * sample[0];
+        sum_y += t * sample[1];
+        sum_z += t * sample[2];
+    }
+
+    let [white_x, white_y, white_z] = weights.white;
+    let norm_y = if white_y > 1e-12 { white_y } else { 1.0 };
+    let xyz = [sum_x / norm_y, sum_y / norm_y, sum_z / norm_y];
+    let white_xyz = [white_x / norm_y, 1.0, white_z / norm_y];
+
+    let lab = xyz_to_lab(xyz, white_xyz);
+    let (srgb, out_of_gamut) = xyz_to_srgb(display_xyz(xyz, display_adaptation));
+
+    BodyColor {
+        xyz,
+        lab,
+        srgb,
+        out_of_gamut,
+    }
 }
 
 /// Evaluates body color from an explicit transmittance spectrum `t_fn(lambda)` and an
@@ -229,50 +351,11 @@ pub fn body_color_from_spectra(
     spd: impl Fn(f64) -> f64,
     display_adaptation: Option<Vec3>,
 ) -> BodyColor {
-    let mut sum_x = 0.0;
-    let mut sum_y = 0.0;
-    let mut sum_z = 0.0;
-    let mut white_x = 0.0;
-    let mut white_y = 0.0;
-    let mut white_z = 0.0;
-
-    for wavelength_i in 380..=780 {
-        let lambda = f64::from(wavelength_i);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "the CMF table is evaluated in f32; wavelengths are 380..780 nm"
-        )]
-        let cmf = cie_1931_cmf(lambda as f32);
-        let s = spd(lambda);
-
-        let t = t_fn(lambda).clamp(0.0, 1.0);
-
-        let s_x = s * f64::from(cmf[0]);
-        let s_y = s * f64::from(cmf[1]);
-        let s_z = s * f64::from(cmf[2]);
-
-        sum_x += t * s_x;
-        sum_y += t * s_y;
-        sum_z += t * s_z;
-
-        white_x += s_x;
-        white_y += s_y;
-        white_z += s_z;
-    }
-
-    let norm_y = if white_y > 1e-12 { white_y } else { 1.0 };
-    let xyz = [sum_x / norm_y, sum_y / norm_y, sum_z / norm_y];
-    let white_xyz = [white_x / norm_y, 1.0, white_z / norm_y];
-
-    let lab = xyz_to_lab(xyz, white_xyz);
-    let (srgb, out_of_gamut) = xyz_to_srgb(display_xyz(xyz, display_adaptation));
-
-    BodyColor {
-        xyz,
-        lab,
-        srgb,
-        out_of_gamut,
-    }
+    integrate_weighted(
+        &illuminant_weights(spd),
+        |_, lambda| t_fn(lambda),
+        display_adaptation,
+    )
 }
 
 /// XYZ as displayed on an sRGB (D65) screen: with an adaptation scale the renderer's own
@@ -480,7 +563,7 @@ pub fn delta_e_2000_residual(lab1: [f64; 3], lab2: [f64; 3]) -> [f64; 3] {
     let [l, c, h, r_t] = delta_e_2000_terms(lab1, lab2);
     [
         l,
-        0.5f64.mul_add(r_t * h, c),
+        0.5 * (r_t * h) + c,
         h * (1.0 - 0.25 * r_t * r_t).max(0.0).sqrt(),
     ]
 }
@@ -712,6 +795,43 @@ mod tests {
         assert!(col.lab[2].abs() < 0.5);
         assert_eq!(col.srgb, [255, 255, 255]);
         assert!(!col.out_of_gamut);
+    }
+
+    #[test]
+    fn a_nan_transmittance_counts_as_opaque_and_stays_finite() {
+        let col =
+            body_color_transmittance(|l| if l > 550.0 { f64::NAN } else { 1.0 }, Illuminant::D65);
+        assert!(col.xyz.iter().chain(&col.lab).all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn an_infinite_absorption_over_no_path_is_transparent() {
+        let col = body_color(|_| f64::INFINITY, 0.0, Illuminant::D65);
+        assert!(col.xyz.iter().all(|v| v.is_finite()));
+        assert_eq!(col.srgb, [255, 255, 255]);
+    }
+
+    #[test]
+    fn the_ultraviolet_lamps_give_a_defined_black_swatch() {
+        for ill in [Illuminant::UvLongWave365, Illuminant::UvShortWave254] {
+            let col = body_color(|_| 0.0, 5.0, ill);
+            assert_eq!(col, unlit_body_color());
+        }
+    }
+
+    #[test]
+    fn body_colors_match_the_single_spectrum_entry() {
+        use crate::optics::absorption::AbsorptionTensor;
+        let tensor = AbsorptionTensor {
+            o_ray: Vec::new(),
+            e_ray: Vec::new(),
+            beta_ray: None,
+            is_pleochroic: false,
+        };
+        let colors = body_colors(&tensor, 5.0, Illuminant::D65);
+        let clear = body_color(|_| 0.0, 5.0, Illuminant::D65);
+        assert_eq!(colour_bits(&colors.o_ray), colour_bits(&clear));
+        assert_eq!(colour_bits(&colors.unpolarised), colour_bits(&clear));
     }
 
     #[test]

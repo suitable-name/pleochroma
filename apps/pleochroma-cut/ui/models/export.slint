@@ -2,7 +2,7 @@ import { LightingPresetItem } from "../types.slint";
 import { RemoteWorkerModel } from "remote_worker.slint";
 
 // High-resolution render export, independent of the live viewport
-// (`bridge::export_thread`). `ExportDialog` reads this directly; `GemViewportView`
+// (`bridge::export_thread`). `ExportDialog` reads this directly; `GlobalDialogsOverlay`
 // only needs `is_open` to decide whether to instantiate the dialog at all.
 export global ExportModel {
     // Renderer: 0 Path-Traced, 1 Ray-Traced. AA applies only to Ray-Traced.
@@ -105,7 +105,7 @@ export global ExportModel {
     in property <string> directory: "";
     callback change_directory();
     // --- R3D --- The Files page's "Open Exports Folder": opens `directory` (this model's) in the
-    // file manager, else the folder of the last file the Edit tab wrote, else `./exports/`.
+    // file manager, else the folder of the last file the app wrote, else `./exports/`.
     callback open_exports_folder(string);
     in-out property <string> filename_template: "";
     callback filename_template_changed(string);

@@ -55,10 +55,12 @@ pub use diagram::{
 pub use html::{cutting_sheet_html, cutting_sheet_html_with, cutting_sheet_html_with_default};
 pub use layout::{
     BlockCount, FacetData, LINE_BREAK, NO_VALUE, SectionLine, SheetLayout, SizeData,
-    UNTITLED_HEADING, template_instruction,
+    UNTITLED_HEADING, template_instruction, template_instruction_on_gear,
 };
 pub use orientation::{AxisDiagram, AxisLine, axis_diagram};
 pub use summary::{StoneSummary, SummaryRow};
+
+use pleochroma_cut_core::SolveMismatch;
 
 /// Resolution of the three-panel picture from [`render_cut_diagram`].
 ///
@@ -94,22 +96,39 @@ pub const DIAGRAM_EXPORT_HEIGHT: u32 = 720;
 /// The message a sheet or diagram export gives for a design that does not close to a solid.
 const NOT_CLOSED: &str = "This design does not currently close to a solid -- nothing to draw.";
 
+/// The mismatch of a `solved` list that does not have one entry per tier of `design`.
+///
+/// Every export here checks it before anything is drawn: the drawing functions of [`diagram`]
+/// keep the alignment contract of `Design::planes_from_solved` and panic on such a list.
+const fn check_aligned(
+    design: &pleochroma_cut_core::Design,
+    solved: &[pleochroma::geometry::meet_solver::SolvedTier],
+) -> Result<(), SolveMismatch> {
+    if solved.len() == design.tiers.len() {
+        Ok(())
+    } else {
+        Err(SolveMismatch {
+            expected_tiers: design.tiers.len(),
+            got_tiers: solved.len(),
+        })
+    }
+}
+
 /// The complete cutting instructions as the HTML string a caller writes or downloads.
 ///
 /// With the four views when the design currently closes, and the header words from
 /// [`SheetDetails::from_design`]: exactly [`cutting_sheet_document_with`] with those details.
 /// `custom` is threaded through to the printed refractive index.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Same alignment contract as [`pleochroma_cut_core::Design::cutting_sheet`]:
+/// [`SolveMismatch`], the one [`pleochroma_cut_core::Design::try_cutting_sheet`] returns:
 /// `solved` must have one entry per tier `design` currently has, in the same order.
-#[must_use]
 pub fn cutting_sheet_document(
     design: &pleochroma_cut_core::Design,
     solved: &[pleochroma::geometry::meet_solver::SolvedTier],
     custom: &[pleochroma::optics::materials::GemMaterial],
-) -> String {
+) -> Result<String, SolveMismatch> {
     cutting_sheet_document_with(design, solved, custom, &SheetDetails::from_design(design))
 }
 
@@ -117,16 +136,15 @@ pub fn cutting_sheet_document(
 /// comments, ranges). Pure: it reads no clock, so the date is whatever `details.date_text`
 /// says.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Same alignment contract as [`cutting_sheet_document`].
-#[must_use]
+/// See [`cutting_sheet_document`].
 pub fn cutting_sheet_document_with(
     design: &pleochroma_cut_core::Design,
     solved: &[pleochroma::geometry::meet_solver::SolvedTier],
     custom: &[pleochroma::optics::materials::GemMaterial],
     details: &SheetDetails,
-) -> String {
+) -> Result<String, SolveMismatch> {
     cutting_sheet_document_with_default(design, solved, custom, None, details)
 }
 
@@ -139,17 +157,17 @@ pub fn cutting_sheet_document_with(
 /// The template's line drawings and the shaded renderings of the additional information
 /// ([`SHEET_VIEW_WIDTH`] x [`SHEET_VIEW_HEIGHT`]) are both drawn here.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Same alignment contract as [`cutting_sheet_document`].
-#[must_use]
+/// See [`cutting_sheet_document`].
 pub fn cutting_sheet_document_with_default(
     design: &pleochroma_cut_core::Design,
     solved: &[pleochroma::geometry::meet_solver::SolvedTier],
     custom: &[pleochroma::optics::materials::GemMaterial],
     stored_default: Option<pleochroma_cut_core::CrystalOrientation>,
     details: &SheetDetails,
-) -> String {
+) -> Result<String, SolveMismatch> {
+    check_aligned(design, solved)?;
     let views = render_cut_views(design, solved, SHEET_VIEW_WIDTH, SHEET_VIEW_HEIGHT);
     cutting_sheet_html_with_default(
         design,
@@ -167,11 +185,8 @@ pub fn cutting_sheet_document_with_default(
 /// # Errors
 ///
 /// When `design` does not currently close to a solid: the template's four views would be
-/// empty, so nothing is written rather than a sheet without its drawings.
-///
-/// # Panics
-///
-/// Same alignment contract as [`cutting_sheet_document`].
+/// empty, so nothing is written rather than a sheet without its drawings. Also when `solved`
+/// does not have one entry per tier `design` currently has (the [`SolveMismatch`] sentence).
 pub fn cutting_sheet_pdf(
     design: &pleochroma_cut_core::Design,
     solved: &[pleochroma::geometry::meet_solver::SolvedTier],
@@ -185,10 +200,6 @@ pub fn cutting_sheet_pdf(
 /// # Errors
 ///
 /// See [`cutting_sheet_pdf`].
-///
-/// # Panics
-///
-/// Same alignment contract as [`cutting_sheet_document`].
 pub fn cutting_sheet_pdf_with(
     design: &pleochroma_cut_core::Design,
     solved: &[pleochroma::geometry::meet_solver::SolvedTier],
@@ -212,10 +223,6 @@ pub fn cutting_sheet_pdf_with(
 /// # Errors
 ///
 /// See [`cutting_sheet_pdf`].
-///
-/// # Panics
-///
-/// Same alignment contract as [`cutting_sheet_document`].
 pub fn cutting_sheet_pdf_with_default(
     design: &pleochroma_cut_core::Design,
     solved: &[pleochroma::geometry::meet_solver::SolvedTier],
@@ -223,9 +230,11 @@ pub fn cutting_sheet_pdf_with_default(
     stored_default: Option<pleochroma_cut_core::CrystalOrientation>,
     details: &SheetDetails,
 ) -> Result<Vec<u8>, String> {
+    check_aligned(design, solved).map_err(|mismatch| mismatch.to_string())?;
     let views = render_vector_cut_views(design, solved, VECTOR_VIEW_WIDTH, VECTOR_VIEW_HEIGHT)
         .ok_or_else(|| NOT_CLOSED.to_string())?;
-    let layout = SheetLayout::build_with_default(design, solved, custom, stored_default, details);
+    let layout = SheetLayout::build_with_default(design, solved, custom, stored_default, details)
+        .map_err(|mismatch| mismatch.to_string())?;
     Ok(pdf::sheet_pdf(&layout, &views))
 }
 
@@ -234,17 +243,16 @@ pub fn cutting_sheet_pdf_with_default(
 /// The blocks are the HTML sheet's (header, Facet Data, Size Data, Design Data, comments,
 /// Pavilion, Crown). The four views are pictures and appear only in the HTML and the PDF.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Same alignment contract as [`cutting_sheet_document`].
-#[must_use]
+/// See [`cutting_sheet_document`].
 pub fn cutting_sheet_text_with(
     design: &pleochroma_cut_core::Design,
     solved: &[pleochroma::geometry::meet_solver::SolvedTier],
     custom: &[pleochroma::optics::materials::GemMaterial],
     details: &SheetDetails,
-) -> String {
-    SheetLayout::build(design, solved, custom, details).to_text()
+) -> Result<String, SolveMismatch> {
+    Ok(SheetLayout::build(design, solved, custom, details)?.to_text())
 }
 
 /// The standalone diagram export: the 2D diagram alone at print resolution
@@ -252,11 +260,14 @@ pub fn cutting_sheet_text_with(
 ///
 /// # Errors
 ///
-/// When `design` does not currently close to a solid, so there is nothing to draw.
+/// When `design` does not currently close to a solid, so there is nothing to draw. Also when
+/// `solved` does not have one entry per tier `design` currently has (the [`SolveMismatch`]
+/// sentence).
 pub fn diagram_export_png(
     design: &pleochroma_cut_core::Design,
     solved: &[pleochroma::geometry::meet_solver::SolvedTier],
 ) -> Result<Vec<u8>, String> {
+    check_aligned(design, solved).map_err(|mismatch| mismatch.to_string())?;
     render_cut_diagram(design, solved, DIAGRAM_EXPORT_WIDTH, DIAGRAM_EXPORT_HEIGHT)
         .map(|image| image.png_bytes)
         .ok_or_else(|| {

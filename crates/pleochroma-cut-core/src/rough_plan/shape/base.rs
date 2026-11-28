@@ -76,8 +76,8 @@ impl RoughBase {
     ///
     /// Returns [`ShapeError::NonPositiveSize`] if any dimension is non-positive or non-finite,
     /// [`ShapeError::TooLarge`] if any dimension exceeds 2000 mm, or
-    /// [`ShapeError::NothingLeft`] for a hull whose id is not registered. The registration
-    /// check reads the registry's table only and never builds a scaled copy.
+    /// [`ShapeError::OutlineUnavailable`] for a hull whose id is not registered. The
+    /// registration check reads the registry's table only and never builds a scaled copy.
     pub fn validate(&self) -> Result<(), ShapeError> {
         let (lens, count) = match *self {
             Self::Block { x_mm, y_mm, z_mm }
@@ -95,7 +95,7 @@ impl RoughBase {
         if let Self::Hull { id, .. } = *self
             && !hull::is_registered(id)
         {
-            return Err(ShapeError::NothingLeft);
+            return Err(ShapeError::OutlineUnavailable);
         }
         for &len in &lens[..count] {
             if !len.is_finite() || len <= 0.0 {
@@ -136,10 +136,14 @@ impl RoughBase {
         DVec3::new(extents[0] * 0.5, extents[1] * 0.5, extents[2] * 0.5)
     }
 
-    /// The base with every length multiplied by `factor`.
+    /// The base with every length multiplied by `factor`; `None` when `factor` is not finite
+    /// and positive, or when an imported hull is not registered or cannot be scaled.
     #[must_use]
-    pub fn scaled(&self, factor: f64) -> Self {
-        match *self {
+    pub fn try_scaled(&self, factor: f64) -> Option<Self> {
+        if !(factor.is_finite() && factor > 0.0) {
+            return None;
+        }
+        Some(match *self {
             Self::Block { x_mm, y_mm, z_mm } => Self::Block {
                 x_mm: x_mm * factor,
                 y_mm: y_mm * factor,
@@ -159,8 +163,8 @@ impl RoughBase {
                 y_mm: y_mm * factor,
                 z_mm: z_mm * factor,
             },
-            Self::Hull { id, .. } => hull::scaled(*self, id, factor),
-        }
+            Self::Hull { id, .. } => return hull::scaled(id, factor),
+        })
     }
 
     /// Computes the outward halfspaces `n · p <= m` bounding the base shape.
@@ -177,7 +181,7 @@ impl RoughBase {
     ///
     /// # Errors
     ///
-    /// Returns [`ShapeError`] if the dimensions are invalid or the circumscribed polytope cannot
+    /// Returns [`ShapeError`] if the dimensions are invalid or the inscribed polytope cannot
     /// be measured.
     pub fn to_halfspaces(&self, coarse: bool) -> Result<Vec<(DVec3, f64)>, ShapeError> {
         self.validate()?;
@@ -199,7 +203,7 @@ impl RoughBase {
                 };
                 pebble_halfspaces(x_mm, y_mm, z_mm, frequency)
             }
-            Self::Hull { id, .. } => hull::halfspaces(id).ok_or(ShapeError::NothingLeft),
+            Self::Hull { id, .. } => hull::halfspaces(id).ok_or(ShapeError::OutlineUnavailable),
         }
     }
 
@@ -215,7 +219,7 @@ impl RoughBase {
     /// # Errors
     ///
     /// Returns [`ShapeError`] if the dimensions are invalid, or
-    /// [`ShapeError::NothingLeft`] if a pebble's unit polytope cannot be reconstructed.
+    /// [`ShapeError::OutlineUnavailable`] if a pebble's unit polytope cannot be reconstructed.
     pub fn vertices(&self, coarse: bool) -> Result<Vec<DVec3>, ShapeError> {
         self.validate()?;
         match *self {
@@ -236,7 +240,7 @@ impl RoughBase {
                 };
                 pebble_vertices(x_mm, y_mm, z_mm, frequency)
             }
-            Self::Hull { id, .. } => hull::vertices(id).ok_or(ShapeError::NothingLeft),
+            Self::Hull { id, .. } => hull::vertices(id).ok_or(ShapeError::OutlineUnavailable),
         }
     }
 
@@ -267,7 +271,7 @@ pub fn block_halfspaces(x: f64, y: f64, z: f64) -> Vec<(DVec3, f64)> {
 
 /// The eight corners of the block `[0, x] x [0, y] x [0, z]`.
 #[must_use]
-pub fn block_vertices(x: f64, y: f64, z: f64) -> Vec<DVec3> {
+pub(crate) fn block_vertices(x: f64, y: f64, z: f64) -> Vec<DVec3> {
     let mut corners = Vec::with_capacity(8);
     for cx in [0.0, x] {
         for cy in [0.0, y] {
@@ -294,8 +298,13 @@ const fn cylinder_frame(axis: Axis, r: f64) -> (DVec3, DVec3, DVec3, DVec3) {
 ///
 /// Returns two end caps (+axis, then -axis), followed by `sides` prism halfspaces
 /// using normals from [`sampling::unit_circle`].
+///
+/// # Panics
+///
+/// Panics if `sides` is not a power of two in `4..=1024` (the counts [`sampling::unit_circle`]
+/// can sample); [`FINE_SIDES`] and [`COARSE_SIDES`] are.
 #[must_use]
-pub fn cylinder_halfspaces(
+pub(crate) fn cylinder_halfspaces(
     diameter_mm: f64,
     length_mm: f64,
     axis: Axis,
@@ -329,8 +338,18 @@ pub fn cylinder_halfspaces(
 /// their normals, `pi (2 k + 1) / sides`. Those are the odd points of
 /// [`sampling::unit_circle`] for `2 * sides` points. Returned per rim point: the low-cap
 /// vertex, then the high-cap vertex.
+///
+/// # Panics
+///
+/// Panics if `2 * sides` is not a power of two in `4..=1024` (the counts
+/// [`sampling::unit_circle`] can sample).
 #[must_use]
-pub fn cylinder_vertices(diameter_mm: f64, length_mm: f64, axis: Axis, sides: usize) -> Vec<DVec3> {
+pub(crate) fn cylinder_vertices(
+    diameter_mm: f64,
+    length_mm: f64,
+    axis: Axis,
+    sides: usize,
+) -> Vec<DVec3> {
     let r = diameter_mm * 0.5;
     let (e_axis, e1, e2, centre) = cylinder_frame(axis, r);
     let circle = sampling::unit_circle(2 * sides);
@@ -347,6 +366,8 @@ pub fn cylinder_vertices(diameter_mm: f64, length_mm: f64, axis: Axis, sides: us
 /// frequency, with the pinned per-face offsets `h_j`.
 #[derive(Debug, Clone)]
 struct UnitPebble {
+    /// The directions `d_j` of [`sampling::pebble_directions`] of the frequency.
+    directions: Vec<[f64; 3]>,
     /// The offset `h_j` of the plane with direction `j` of [`sampling::pebble_directions`].
     offsets: Vec<f64>,
     /// The polytope's vertices, all inside the closed unit ball.
@@ -382,13 +403,14 @@ fn compute_unit_pebble(frequency: usize, offsets: &[f64]) -> Option<UnitPebble> 
         return None;
     }
     let unit_planes: Vec<(DVec3, f64)> = dirs
-        .into_iter()
+        .iter()
         .zip(offsets)
-        .map(|([x, y, z], &h)| (DVec3::new(x, y, z), h))
+        .map(|(&[x, y, z], &h)| (DVec3::new(x, y, z), h))
         .collect();
 
     let (_, vertices) = measure_solid_with_vertices(&unit_planes)?;
     Some(UnitPebble {
+        directions: dirs,
         offsets: offsets.to_vec(),
         vertices,
     })
@@ -404,22 +426,25 @@ fn compute_unit_pebble(frequency: usize, offsets: &[f64]) -> Option<UnitPebble> 
 ///
 /// # Errors
 ///
-/// Returns [`ShapeError::NothingLeft`] if `frequency` has no pinned offsets or measuring the
+/// Returns [`ShapeError::NonPositiveSize`] if a size is not a finite positive length, and
+/// [`ShapeError::OutlineUnavailable`] if `frequency` has no pinned offsets or measuring the
 /// unit polytope fails.
-pub fn pebble_halfspaces(
+pub(crate) fn pebble_halfspaces(
     x_mm: f64,
     y_mm: f64,
     z_mm: f64,
     frequency: usize,
 ) -> Result<Vec<(DVec3, f64)>, ShapeError> {
+    if ![x_mm, y_mm, z_mm].iter().all(|c| c.is_finite() && *c > 0.0) {
+        return Err(ShapeError::NonPositiveSize);
+    }
     let semi = DVec3::new(x_mm * 0.5, y_mm * 0.5, z_mm * 0.5);
     let centre = semi;
 
-    let unit = unit_pebble(frequency).ok_or(ShapeError::NothingLeft)?;
-    let dirs = sampling::pebble_directions(frequency);
+    let unit = unit_pebble(frequency).ok_or(ShapeError::OutlineUnavailable)?;
 
-    let mut planes = Vec::with_capacity(dirs.len());
-    for (&[dx, dy, dz], &h) in dirs.iter().zip(&unit.offsets) {
+    let mut planes = Vec::with_capacity(unit.directions.len());
+    for (&[dx, dy, dz], &h) in unit.directions.iter().zip(&unit.offsets) {
         let v_inv = DVec3::new(dx, dy, dz) / semi;
         let len = v_inv.length();
         let normal = v_inv / len;
@@ -438,15 +463,19 @@ pub fn pebble_halfspaces(
 ///
 /// # Errors
 ///
-/// Returns [`ShapeError::NothingLeft`] if `frequency` has no pinned offsets or the unit
+/// Returns [`ShapeError::NonPositiveSize`] if a size is not a finite positive length, and
+/// [`ShapeError::OutlineUnavailable`] if `frequency` has no pinned offsets or the unit
 /// polytope cannot be reconstructed.
-pub fn pebble_vertices(
+pub(crate) fn pebble_vertices(
     x_mm: f64,
     y_mm: f64,
     z_mm: f64,
     frequency: usize,
 ) -> Result<Vec<DVec3>, ShapeError> {
+    if ![x_mm, y_mm, z_mm].iter().all(|c| c.is_finite() && *c > 0.0) {
+        return Err(ShapeError::NonPositiveSize);
+    }
     let semi = DVec3::new(x_mm * 0.5, y_mm * 0.5, z_mm * 0.5);
-    let unit = unit_pebble(frequency).ok_or(ShapeError::NothingLeft)?;
+    let unit = unit_pebble(frequency).ok_or(ShapeError::OutlineUnavailable)?;
     Ok(unit.vertices.iter().map(|&v| semi + semi * v).collect())
 }

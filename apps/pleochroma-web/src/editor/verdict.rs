@@ -154,18 +154,8 @@ fn reason_rows(verdict: &Verdict) -> Vec<VerdictReasonData> {
                 .tier
                 .and_then(|tier| i32::try_from(tier).ok())
                 .unwrap_or(-1),
-            fix_label: reason
-                .fix
-                .as_ref()
-                .map(FixAction::label)
-                .unwrap_or_default()
-                .into(),
-            fix_hint: reason
-                .fix
-                .as_ref()
-                .map(FixAction::hint)
-                .unwrap_or_default()
-                .into(),
+            fix_label: reason.fix.as_ref().map_or_default(FixAction::label).into(),
+            fix_hint: reason.fix.as_ref().map_or_default(FixAction::hint).into(),
         })
         .collect()
 }

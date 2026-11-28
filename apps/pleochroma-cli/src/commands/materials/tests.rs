@@ -135,7 +135,8 @@ fn the_markdown_tables_are_tables() {
         let outcome = testing::run(&["materials", "--markdown", table]);
         assert_eq!(outcome.exit, 0, "{}", outcome.stderr);
         let lines: Vec<&str> = outcome.stdout.lines().collect();
-        assert_eq!(lines.len(), 41, "{table}: {}", outcome.stdout);
+        // Header, separator and one row per built-in material.
+        assert_eq!(lines.len(), 42, "{table}: {}", outcome.stdout);
         assert!(lines[0].starts_with(header), "{}", lines[0]);
         assert!(lines[1].starts_with("|---|"), "{}", lines[1]);
         let columns = lines[0].matches(" | ").count();

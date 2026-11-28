@@ -22,7 +22,7 @@ use glam::Vec3;
 use super::{
     SURFACE_HALO_STREAM, SURFACE_SWEEP_STREAM, SURFACE_VNDF_U_STREAM, SURFACE_VNDF_V_STREAM,
     SurfaceScene,
-    edge::{edge_distance, in_edge_band},
+    edge::edge_distance,
     facet_surface::FacetSurface,
     ggx::{GgxLobe, MIN_COSINE},
     ground::{GroundFrame, GroundParams},
@@ -80,7 +80,7 @@ struct RoughnessEvent {
     /// The reflection and transmission scatter fraction of every channel at the macro angle.
     tis_r: [f32; NUM_CHANNELS],
     tis_t: [f32; NUM_CHANNELS],
-    /// The hero's halo probability, the one the draw used.
+    /// The hero's halo probability (`halo_probability`), the one the draw used.
     p_hero: f32,
     /// The exit-split radiance before the dispatch.
     split_before: [f32; NUM_CHANNELS],
@@ -150,6 +150,13 @@ fn ground_event(
     }
 }
 
+/// The probability a channel's own technique draws the halo branch with: the larger of its
+/// reflection and transmission scatter fractions, clamped. The halo weight `TIS / P` of either
+/// outcome is then at most 1 for that channel.
+const fn halo_probability(tis_r: f32, tis_t: f32) -> f32 {
+    tis_r.max(tis_t).clamp(R_UNPOL_PDF_MIN, R_UNPOL_PDF_MAX)
+}
+
 /// The halo draw of a polish with roughness: the per-channel scatter fractions, the draw, and
 /// (on the halo branch) the micro-normal.
 fn roughness_event(q: &SurfaceQuery<'_>, surface: FacetSurface) -> FacetSurfaceEvent {
@@ -171,7 +178,7 @@ fn roughness_event(q: &SurfaceQuery<'_>, surface: FacetSurface) -> FacetSurfaceE
         tis_r[c] = tis_reflection(rq, n1, cos_i, lambda);
         tis_t[c] = tis_transmission(rq, n1, n2, cos_i, lambda);
     }
-    let p_hero = tis_r[q.hero_idx].clamp(R_UNPOL_PDF_MIN, R_UNPOL_PDF_MAX);
+    let p_hero = halo_probability(tis_r[q.hero_idx], tis_t[q.hero_idx]);
     let halo = unit_draw(q.rng_seed, q.bounce, SURFACE_HALO_STREAM) < p_hero;
     let lobe = surface.halo_lobe();
     let (frame, normal_out) = if halo {
@@ -239,18 +246,19 @@ pub(crate) fn begin_facet_surface(q: &SurfaceQuery<'_>) -> FacetSurfaceEvent {
             ground_event(q, None, None)
         };
     }
-    if scene.edge.ground_active()
-        && q.tools.is_empty()
-        && in_edge_band(q.planes, q.hit_point, q.facet_idx, scene.edge.width)
-    {
+    // One pass over the planes serves the band (the distance is under the width, as
+    // `in_edge_band` tests it) and the boost.
+    let distance = (scene.edge.active() && q.tools.is_empty())
+        .then(|| edge_distance(q.planes, q.hit_point, q.facet_idx));
+    if scene.edge.ground_active() && distance.is_some_and(|d| d < scene.edge.width) {
         return ground_event(q, None, Some(scene.edge.alpha));
     }
     // The TIS boost: the polish next to the band is duller than the facet's own.
-    let surface = if scene.edge.boost_active() && q.tools.is_empty() {
-        let distance = edge_distance(q.planes, q.hit_point, q.facet_idx);
-        surface.with_rq_at_least(scene.edge.wear_rq_nm(distance))
-    } else {
-        surface
+    let surface = match distance {
+        Some(distance) if scene.edge.boost_active() => {
+            surface.with_rq_at_least(scene.edge.wear_rq_nm(distance))
+        }
+        _ => surface,
     };
     if surface.has_roughness() {
         return roughness_event(q, surface);
@@ -261,7 +269,8 @@ pub(crate) fn begin_facet_surface(q: &SurfaceQuery<'_>) -> FacetSurfaceEvent {
 /// Corrects the throughput of a polish with roughness after its dispatch; a no-op for every
 /// other event.
 ///
-/// The branch (halo or specular) was drawn with the hero's scatter fraction `P`, whatever the
+/// The branch (halo or specular) was drawn with the hero's halo probability `P` (the larger of
+/// its two scatter fractions), whatever the
 /// interface then did, so each channel `c` is weighted by the true fraction for what happened
 /// (`TIS_r` for a reflection, `TIS_t` for a transmission) over the probability used:
 /// `TIS_c / P` for a halo, `(1 − TIS_c) / (1 − P)` for the specular branch. `path_pdf` takes the
@@ -301,12 +310,13 @@ pub(crate) fn finish_facet_surface(
         let (scale, technique) = if rough.halo {
             (
                 tis[c] / rough.p_hero * masking,
-                rough.tis_r[c].clamp(R_UNPOL_PDF_MIN, R_UNPOL_PDF_MAX),
+                halo_probability(rough.tis_r[c], rough.tis_t[c]),
             )
         } else {
             (
                 (1.0 - tis[c]) / (1.0 - rough.p_hero),
-                (1.0 - rough.tis_r[c]).clamp(R_UNPOL_PDF_MIN, R_UNPOL_PDF_MAX),
+                (1.0 - halo_probability(rough.tis_r[c], rough.tis_t[c]))
+                    .clamp(R_UNPOL_PDF_MIN, R_UNPOL_PDF_MAX),
             )
         };
         stokes[c] = stokes[c].scale(scale);

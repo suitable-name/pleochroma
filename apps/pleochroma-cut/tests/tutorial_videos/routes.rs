@@ -32,6 +32,10 @@ pub use crate::scripts::pure_tables::event_only;
 /// Brilliant).
 pub const OPEN_DESIGN_CARD: i32 = 1;
 
+/// The most designs the Catalog list holds at once (the library's `SEARCH_RESULT_CAP`): a larger
+/// library shows a page of this many and counts the rest in its header.
+const LIST_CAP: usize = 1000;
+
 /// Whether a "Path tracing" activity is running in `ui`.
 #[must_use]
 pub fn trace_running(ui: &MainWindow) -> bool {
@@ -112,7 +116,7 @@ impl Film<'_> {
             ));
         }
         if item == "Save" {
-            self.ensure_edit_view()?;
+            self.ensure_design_place()?;
             if !self.ui.global::<EditorModel>().get_has_design() {
                 return Err("File > Save requires an open design".into());
             }
@@ -338,17 +342,11 @@ impl Film<'_> {
             "library_search_cleared" => self.film_library_search_cleared()?,
             "library_design_selected" => self.film_pick_library_row()?,
             "design_replaced" => {
-                let edit = targets::edit_pill(&self.view()).ok_or("Edit tab is missing")?;
-                self.click_and_invoke(&edit)?;
-                let file = targets::file_button(&self.view()).ok_or("File menu is missing")?;
-                self.click_and_invoke(&file)?;
-                self.hold(pacing::MENU_HOLD)?;
-                let load = targets::menu_item(&self.view(), "Load Selected")
-                    .ok_or("Load Selected menu item is missing")?;
-                self.click_and_invoke(&load)?;
-                if self.ui.global::<EditorModel>().get_unsaved_dialog_open() {
-                    return Err("Load Selected raised an unsaved-changes question".into());
-                }
+                // The step "Open a design": a click on a Catalog card opens its design when
+                // nothing would be lost. When the open design has unsaved changes the row is
+                // shown view-only instead, and Edit This Design on that line opens it.
+                self.film_pick_library_row()?;
+                self.finish_library_open()?;
             }
             "library_filtered" => self.film_library_filter(n)?,
             "library_filters_reset" => self.film_reset_library_filters()?,
@@ -441,31 +439,8 @@ impl Film<'_> {
         let library = self.ui.global::<LibraryModel>();
         match n {
             0 => {
-                if library.get_shape_options().row_count() < 2 {
-                    return Err("Shape Filter has no non-default option".into());
-                }
-                let combo = targets::role_label(
-                    &self.view(),
-                    "Shape Filter",
-                    uiprobe::AccessibleRole::Combobox,
-                    None,
-                )
-                .ok_or("Shape Filter combo is missing")?;
-                self.click_and_invoke(&combo)?;
-                for _ in 0..library.get_selected_shape_index() {
-                    self.rec
-                        .press_keys(self.ui.window(), "Up")
-                        .map_err(|e| format!("Shape Up: {e:?}"))?;
-                }
-                self.rec
-                    .press_keys(self.ui.window(), "Down")
-                    .map_err(|e| format!("Shape Down: {e:?}"))?;
-                self.rec
-                    .press_keys(self.ui.window(), "Return")
-                    .map_err(|e| format!("Shape Return: {e:?}"))?;
-                if library.get_selected_shape_index() != 1 {
-                    return Err("Shape Filter did not select the first shape".into());
-                }
+                // The first shape some design of the open library has (library_filter_routes.rs).
+                self.film_library_shape_filter()?;
             }
             1 => {
                 self.film_library_ri_filter()?;
@@ -499,7 +474,8 @@ impl Film<'_> {
     }
 
     /// Opens the Filters panel, clicks Reset Filters and puts the Shape and Gear combos back on
-    /// their first choice.
+    /// their first choice, then waits for the unfiltered catalog (at most [`LIST_CAP`] rows of
+    /// it).
     fn film_reset_library_filters(&mut self) -> Result<(), String> {
         let filters =
             targets::run_label_start(&self.view(), "Filters").ok_or("Filters button is missing")?;
@@ -534,12 +510,15 @@ impl Film<'_> {
             return Err("Reset Filters left Shape or Gear restricted".into());
         }
         // The list query runs on a worker after a debounce, so the catalog repopulates a moment
-        // after the last combo change; the picture and the next step wait for it.
+        // after the last combo change; the picture and the next step wait for it. Every design
+        // matches again, and the list holds them all or, in a library larger than the list's
+        // cap, a full page of them (the header then reads "Catalog (1000 of N)").
         let landed = pacing::wait_lapse(&mut self.rec, std::time::Duration::from_secs(10), || {
             library.get_total_count() > 0
                 && library.get_matched_count() == library.get_total_count()
-                && usize::try_from(library.get_total_count())
-                    .is_ok_and(|total| library.get_diagram_list().row_count() == total)
+                && usize::try_from(library.get_total_count()).is_ok_and(|total| {
+                    library.get_diagram_list().row_count() == total.min(LIST_CAP)
+                })
         })?;
         if !landed {
             return Err("the catalog did not show every design after Reset Filters".into());
@@ -709,7 +688,6 @@ impl Film<'_> {
                     return Err("Pavilion pill did not enlarge the diagram panel".into());
                 }
             }
-            "live_render_opened" => self.film_command("view.live_render")?,
             "stone_haze_changed"
             | "stone_girdle_frosted_changed"
             | "stone_edge_rounding_changed"

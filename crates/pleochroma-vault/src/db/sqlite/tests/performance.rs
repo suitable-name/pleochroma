@@ -5,21 +5,11 @@
 
 use super::{super::*, fixtures::temp_db_path};
 
-/// Builds a flat (every sample identical) `TiltPerformanceCurves` for `value`, used by
-/// the performance-filter tests below (and by [`super::search`]'s combined
-/// display-plus-count test) where only the aggregate value matters.
-pub(super) fn flat_tilt_curves(value: f32) -> crate::model::tilt_curves::TiltPerformanceCurves {
-    use crate::model::tilt_curves::{
-        AxisTiltCurves, TILT_CURVE_AXIS_COUNT, TILT_CURVE_POINTS_PER_AXIS,
-    };
-    crate::model::tilt_curves::TiltPerformanceCurves {
-        axes: [AxisTiltCurves {
-            brilliance_pct: [value; TILT_CURVE_POINTS_PER_AXIS],
-            extinction_pct: [value; TILT_CURVE_POINTS_PER_AXIS],
-            windowing_pct: [value; TILT_CURVE_POINTS_PER_AXIS],
-        }; TILT_CURVE_AXIS_COUNT],
-    }
-}
+/// A flat (every sample identical) `TiltPerformanceCurves` for `value`, used by the
+/// performance-filter tests below (and by [`super::search`]'s combined display-plus-count
+/// test) where only the aggregate value matters. One definition, shared with the tilt-curve
+/// store's own tests.
+pub(super) use crate::db::sqlite::tilt_curves::flat_tilt_curves;
 
 #[test]
 fn performance_filter_matches_designs_with_curves_and_excludes_those_without() {
@@ -84,7 +74,7 @@ fn performance_filter_matches_designs_with_curves_and_excludes_those_without() {
         }],
         ..Default::default()
     };
-    let results = db.search_diagrams("", "All", "All", &filter).unwrap();
+    let results = db.search_diagrams("", None, None, &filter).unwrap();
     let titles: Vec<&str> = results.iter().map(|r| r.title.as_str()).collect();
     assert_eq!(titles, vec!["Good Windowing"]);
     assert!(!titles.contains(&"Bad Windowing"));
@@ -142,7 +132,7 @@ fn performance_filter_reports_how_many_designs_were_excluded_for_missing_curves(
         ..Default::default()
     };
     let result = db
-        .search_diagrams_with_performance_exclusions("", "All", "All", &filter)
+        .search_diagrams_with_performance_exclusions("", None, None, &filter)
         .unwrap();
     assert_eq!(
         result
@@ -156,7 +146,7 @@ fn performance_filter_reports_how_many_designs_were_excluded_for_missing_curves(
 
     // No performance filter active means exclusion count must be exactly 0.
     let no_filter_result = db
-        .search_diagrams_with_performance_exclusions("", "All", "All", &RangeFilter::default())
+        .search_diagrams_with_performance_exclusions("", None, None, &RangeFilter::default())
         .unwrap();
     assert_eq!(no_filter_result.excluded_for_missing_curves, 0);
     assert_eq!(no_filter_result.items.len(), 4);
@@ -242,7 +232,7 @@ fn a_corrupt_tilt_curve_blob_is_excluded_rather_than_failing_the_whole_search() 
     };
 
     let results = db
-        .search_diagrams("", "All", "All", &filter)
+        .search_diagrams("", None, None, &filter)
         .expect("a corrupt curve BLOB must not fail the whole search");
     assert_eq!(
         results.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(),
@@ -318,7 +308,7 @@ fn performance_filters_combine_by_and() {
         ],
         ..Default::default()
     };
-    let results = db.search_diagrams("", "All", "All", &filter).unwrap();
+    let results = db.search_diagrams("", None, None, &filter).unwrap();
     assert_eq!(
         results.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(),
         vec!["Passes Both"],
@@ -544,8 +534,8 @@ fn performance_filter_sql_narrowing_matches_a_brute_force_scan_exactly() {
         let pruned: std::collections::BTreeSet<i64> = db
             .search_diagrams(
                 "",
-                "All",
-                "All",
+                None,
+                None,
                 &RangeFilter {
                     performance: vec![filter],
                     ..Default::default()
@@ -599,4 +589,204 @@ fn performance_filter_sql_narrowing_matches_a_brute_force_scan_exactly() {
     );
 
     let _ = std::fs::remove_file(&path);
+}
+
+/// The search's per-design check reads the stored bytes in place; for every design and every
+/// case it must give the answer of decoding the record and evaluating the filter, and `None`
+/// for a design without curves.
+#[test]
+fn the_in_place_check_of_the_stored_bytes_agrees_with_decoding_the_record() {
+    let db = Database::new(Some(":memory:")).expect("create in-memory db");
+    let mut rng = XorShift64(0x2545_F491_4F6C_DD1D);
+    let all_entry_ids = seed_randomised_designs(&db, &mut rng, 15);
+
+    for (metric, bound, radius, aggregate) in narrowing_cases() {
+        let filter =
+            crate::model::performance::PerformanceFilter::new(metric, bound, radius, aggregate)
+                .unwrap();
+        for &id in &all_entry_ids {
+            let decoded = db
+                .get_tilt_curves(id)
+                .unwrap()
+                .map(|curves| curves.matches_performance_filter(&filter));
+            assert_eq!(
+                db.tilt_curves_match(id, &[filter]).unwrap(),
+                decoded,
+                "entry {id}, {filter:?}"
+            );
+        }
+    }
+    // No filter at all: every design with curves passes, the others have none.
+    for &id in &all_entry_ids {
+        let has = db.get_tilt_curves(id).unwrap().is_some();
+        assert_eq!(db.tilt_curves_match(id, &[]).unwrap(), has.then_some(true));
+    }
+}
+
+/// A sample exactly on the threshold satisfies a closed bound on either side, for the in-place
+/// check and for the search alike.
+#[test]
+fn a_sample_exactly_on_the_threshold_satisfies_the_bound() {
+    let db = Database::new(Some(":memory:")).expect("create in-memory db");
+    let id = db
+        .save_diagram_entry(
+            &FacetingDiagramEntry {
+                title: "On The Line".to_string(),
+                url: "local://on-the-line.asc".to_string(),
+                design_id: String::new(),
+            },
+            "local-import",
+        )
+        .unwrap();
+    db.save_tilt_curves(
+        id,
+        &flat_tilt_curves(20.0),
+        1,
+        "test-fingerprint",
+        db.entry_updated_at(id).unwrap(),
+    )
+    .unwrap();
+    let filter = |bound| crate::model::performance::PerformanceFilter {
+        metric: crate::model::performance::PerformanceMetric::Windowing,
+        bound,
+        tilt_radius_deg: 45.0,
+        aggregate: crate::model::performance::PerformanceAggregate::Worst,
+    };
+    let range = |bound| RangeFilter {
+        performance: vec![filter(bound)],
+        ..Default::default()
+    };
+    for (bound, expected) in [
+        (crate::model::performance::PerformanceBound::AtMost(20.0), 1),
+        (
+            crate::model::performance::PerformanceBound::AtLeast(20.0),
+            1,
+        ),
+        (
+            crate::model::performance::PerformanceBound::AtMost(19.999),
+            0,
+        ),
+        (
+            crate::model::performance::PerformanceBound::AtLeast(20.001),
+            0,
+        ),
+    ] {
+        assert_eq!(
+            db.search_diagrams("", None, None, &range(bound))
+                .unwrap()
+                .len(),
+            expected,
+            "{bound:?}"
+        );
+    }
+}
+
+/// A page of the performance walk is filled from several raw pages: when the cheap narrowing
+/// lets many candidates through that the exact check refuses, a short raw page is not the end.
+#[test]
+fn a_performance_page_is_filled_across_raw_pages_that_hold_few_matches() {
+    let db = Database::new(Some(":memory:")).expect("create in-memory db");
+    // Every fifth design passes "windowing at most 20"; the others carry a lower global
+    // minimum (so the narrowing keeps them) but a high maximum inside the window.
+    let mut passing = Vec::new();
+    for i in 0..120_usize {
+        let id = db
+            .save_diagram_entry(
+                &FacetingDiagramEntry {
+                    title: format!("Walk {i}"),
+                    url: format!("local://walk-{i}.asc"),
+                    design_id: String::new(),
+                },
+                "local-import",
+            )
+            .unwrap();
+        let mut curves = flat_tilt_curves(10.0);
+        if i % 5 != 0 {
+            curves.axes[0].windowing_pct[90] = 80.0;
+        } else {
+            passing.push(id);
+        }
+        db.save_tilt_curves(
+            id,
+            &curves,
+            1,
+            "test-fingerprint",
+            db.entry_updated_at(id).unwrap(),
+        )
+        .unwrap();
+    }
+    let range = RangeFilter {
+        performance: vec![crate::model::performance::PerformanceFilter {
+            metric: crate::model::performance::PerformanceMetric::Windowing,
+            bound: crate::model::performance::PerformanceBound::AtMost(20.0),
+            tilt_radius_deg: 45.0,
+            aggregate: crate::model::performance::PerformanceAggregate::Worst,
+        }],
+        ..Default::default()
+    };
+    let first = db
+        .search_diagrams_page("", None, None, &range, None, 10)
+        .unwrap();
+    assert_eq!(first.len(), 10);
+    let rest = db
+        .search_diagrams_page("", None, None, &range, first.last().map(|i| i.id), 100)
+        .unwrap();
+    let seen: Vec<i64> = first.iter().chain(&rest).map(|item| item.id).collect();
+    assert_eq!(seen, passing);
+}
+
+/// The tilt curves of a design are computed from its angle table: saving a different table
+/// removes them in the same transaction, while a save that only changes the notes keeps them.
+#[test]
+fn a_new_angle_table_removes_the_curves_computed_from_the_old_one() {
+    use crate::model::angle::AngleSetting;
+
+    let db = Database::new(Some(":memory:")).expect("create in-memory db");
+    let id = db
+        .save_diagram_entry(
+            &FacetingDiagramEntry {
+                title: "Reworked".to_string(),
+                url: "local://reworked.asc".to_string(),
+                design_id: String::new(),
+            },
+            "local-import",
+        )
+        .unwrap();
+    let detail_with = |angle: &str, notes: &str| FacetingDiagramDetail {
+        angle_settings_table: vec![AngleSetting {
+            order_index: 0,
+            facet: "P1".to_string(),
+            angle: angle.to_string(),
+            index: "96, 24".to_string(),
+            notes: notes.to_string(),
+            tool: None,
+            tool_line: None,
+        }],
+        ..Default::default()
+    };
+    db.save_diagram_detail(&detail_with("-41", ""), id).unwrap();
+    assert!(
+        db.save_tilt_curves(
+            id,
+            &flat_tilt_curves(10.0),
+            1,
+            "test-fingerprint",
+            db.entry_updated_at(id).unwrap(),
+        )
+        .unwrap()
+    );
+
+    db.save_diagram_detail(&detail_with("-41", "polish first"), id)
+        .unwrap();
+    assert!(
+        db.has_tilt_curves(id).unwrap(),
+        "a changed note leaves the geometry, and the curves, as they were"
+    );
+
+    db.save_diagram_detail(&detail_with("-42", "polish first"), id)
+        .unwrap();
+    assert!(
+        !db.has_tilt_curves(id).unwrap(),
+        "a changed angle makes the stored curves describe another design"
+    );
 }

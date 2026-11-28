@@ -4,17 +4,20 @@
 //! (`inclusion_families_json`, `structure_json`) and the per-axis dispersion text: the
 //! migrations and the `save_custom_material`/`get_custom_materials` round trip.
 
-use super::{super::*, fixtures::temp_db_path, materials::seed_pre_color_recipe_custom_material};
+use super::{
+    super::*,
+    materials::{DbFiles, seed_pre_color_recipe_custom_material},
+};
 
 /// A database from before the crystal-axis columns existed opens unchanged: the three columns
 /// are added as `NULL` on every row (no default orientation), and a second open is a no-op.
 #[test]
 fn crystal_axis_migration_adds_the_columns_and_leaves_existing_rows_null() {
-    let path = temp_db_path("crystal_axis_migration");
-    seed_pre_color_recipe_custom_material(&path);
+    let files = DbFiles::new("crystal_axis_migration");
+    seed_pre_color_recipe_custom_material(files.path());
 
     {
-        let db = Database::new(Some(path.to_str().unwrap())).expect("first open migrates");
+        let db = Database::new(Some(files.text())).expect("first open migrates");
         for column in [
             "c_axis_tilt_deg",
             "c_axis_azimuth_deg",
@@ -32,12 +35,10 @@ fn crystal_axis_migration_adds_the_columns_and_leaves_existing_rows_null() {
         assert_eq!(materials[0].c_axis_second_azimuth_deg, None);
     }
 
-    let db2 = Database::new(Some(path.to_str().unwrap())).expect("second open is idempotent");
+    let db2 = Database::new(Some(files.text())).expect("second open is idempotent");
     let materials = db2.get_custom_materials().expect("read back again");
     assert_eq!(materials.len(), 1);
     assert_eq!(materials[0].c_axis_tilt_deg, None);
-
-    let _ = std::fs::remove_file(&path);
 }
 
 /// The default orientation round trips as stored, a row saved without one reads `None` (stays
@@ -97,11 +98,11 @@ fn crystal_axis_columns_round_trip_and_none_stays_null() {
 /// is a no-op.
 #[test]
 fn inclusion_migration_adds_the_columns_and_leaves_existing_rows_null() {
-    let path = temp_db_path("inclusion_migration");
-    seed_pre_color_recipe_custom_material(&path);
+    let files = DbFiles::new("inclusion_migration");
+    seed_pre_color_recipe_custom_material(files.path());
 
     {
-        let db = Database::new(Some(path.to_str().unwrap())).expect("first open migrates");
+        let db = Database::new(Some(files.text())).expect("first open migrates");
         for column in ["inclusion_families_json", "structure_json"] {
             assert!(
                 Database::column_exists(&db.conn, "custom_gem_materials", column).unwrap(),
@@ -114,12 +115,10 @@ fn inclusion_migration_adds_the_columns_and_leaves_existing_rows_null() {
         assert_eq!(materials[0].structure_json, None);
     }
 
-    let db2 = Database::new(Some(path.to_str().unwrap())).expect("second open is idempotent");
+    let db2 = Database::new(Some(files.text())).expect("second open is idempotent");
     let materials = db2.get_custom_materials().expect("read back again");
     assert_eq!(materials.len(), 1);
     assert_eq!(materials[0].structure_json, None);
-
-    let _ = std::fs::remove_file(&path);
 }
 
 /// A fresh database has both columns in its CREATE TABLE.

@@ -81,7 +81,8 @@ impl GuideBuffers {
     /// loop's own "no hit yet" sentinel), `normal = ZERO`, `facet_id = -1`, `path_sig = 0`.
     #[must_use]
     pub fn miss(width: u32, height: u32) -> Self {
-        let pixel_count = (width as usize) * (height as usize);
+        // An overflowing pixel count (only possible where `usize` is 32 bits) is empty.
+        let pixel_count = (width as usize).checked_mul(height as usize).unwrap_or(0);
         Self {
             depth: vec![1.0e6; pixel_count],
             normal: vec![Vec3::ZERO; pixel_count],
@@ -453,7 +454,8 @@ fn fill_with_threads(job: GuideJob<'_>, num_threads: usize, out: &mut GuideBuffe
         planes,
         ..
     } = job;
-    let pixel_count = (width as usize) * (height as usize);
+    // An overflowing pixel count (only possible where `usize` is 32 bits) is an empty image.
+    let pixel_count = (width as usize).checked_mul(height as usize).unwrap_or(0);
     if pixel_count == 0 {
         out.depth.clear();
         out.normal.clear();
@@ -474,7 +476,12 @@ fn fill_with_threads(job: GuideJob<'_>, num_threads: usize, out: &mut GuideBuffe
 
     let soa = build_plane_soa(planes);
     let soa = &soa;
-    let threads = num_threads.max(1).min(height as usize);
+    // A thread is worth spawning only for a few thousand pixels; the output does not depend
+    // on the count, so a small image runs inline.
+    let threads = num_threads
+        .max(1)
+        .min(height as usize)
+        .min((pixel_count / MIN_PIXELS_PER_THREAD).max(1));
 
     if threads <= 1 {
         fill_rows(
@@ -492,6 +499,9 @@ fn fill_with_threads(job: GuideJob<'_>, num_threads: usize, out: &mut GuideBuffe
 
     !cancel.load(Ordering::Relaxed)
 }
+
+/// Fewest pixels a scoped thread of the prepass is given.
+const MIN_PIXELS_PER_THREAD: usize = 4096;
 
 /// One image row's four output slices, as handed to a worker by [`fill_rows_dynamic`].
 type GuideRowSlices<'a> = (&'a mut [f32], &'a mut [Vec3], &'a mut [i32], &'a mut [u32]);
@@ -684,7 +694,13 @@ fn fill_rows(
                 0.0,
                 0.0,
             );
-            let hit = intersect_stone_soa(ray, soa, soa.len(), job.tools);
+            // An empty plane list has no stone: the intersection routine's sentinel hit for it
+            // is not a surface, so every pixel is a miss.
+            let hit = if job.planes.is_empty() {
+                None
+            } else {
+                intersect_stone_soa(ray, soa, soa.len(), job.tools)
+            };
 
             *depth_out = hit.map_or(1.0e6, |h| h.t);
             *normal_out = hit.map_or(Vec3::ZERO, |h| h.normal);

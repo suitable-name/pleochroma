@@ -2,7 +2,7 @@
 //!
 //! Each template is drawn once, by a worker thread, the first time the dialog opens:
 //! the template at its own gear on its own preform, solved, turned into a mesh and
-//! rasterised with the same CPU solid renderer the Edit tab's Solid view uses (flat
+//! rasterised with the same CPU solid renderer the Design picture's Solid view uses (flat
 //! grey, lit, facet edges drawn) on a transparent background, seen from above and a
 //! little to the side so the outline and the crown facets both read. The finished
 //! pictures are kept for the life of the app -- opening the dialog again asks for

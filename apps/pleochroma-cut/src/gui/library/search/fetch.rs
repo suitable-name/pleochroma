@@ -8,7 +8,7 @@ use crate::{
 use anyhow::Result;
 use pleochroma_net::library::DesignSummary;
 use pleochroma_vault::{
-    db::sqlite::{Database, DisplayFilters, SortOrder},
+    db::sqlite::{Database, DisplayFilters, SortOrder, filter_text},
     model::{
         entry::DiagramListItem,
         filter::{AttributeRanges, RangeFilter},
@@ -215,8 +215,13 @@ fn fetch_diagram_list_from_db(
     };
     // One candidate walk gives both the page and the match count. Decoding the tilt
     // curves twice would cost time (see `Database::search_diagrams_display_with_count`).
-    let (result, matched_count) =
-        db.search_diagrams_display_with_count(search, clean_shape, clean_gear, range, filters)?;
+    let (result, matched_count) = db.search_diagrams_display_with_count(
+        search,
+        filter_text(clean_shape),
+        filter_text(clean_gear),
+        range,
+        filters,
+    )?;
 
     // `get_total_count` is a separate, whole-catalogue query (unrelated to
     // the search/filter above) whose own failure is handled explicitly rather than

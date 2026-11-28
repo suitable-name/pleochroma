@@ -65,11 +65,12 @@ pub enum EwError {
         /// The original binary32 bits, preserving the NaN payload or infinity sign.
         bits: u32,
     },
-    /// Invalid accumulator buffer size.
+    /// Invalid accumulator buffer size, or a chunk with more rays than one dispatch addresses
+    /// (samples per pixel above `accumulate::max_rays_per_chunk`).
     InvalidBufferSize {
-        /// Expected size (pixels).
+        /// Expected size (pixels, or the most rays one chunk holds).
         expected: usize,
-        /// Actual slice length.
+        /// Actual slice length (or the requested ray count).
         actual: usize,
     },
     /// The stone has more concave tools than the kernels trace

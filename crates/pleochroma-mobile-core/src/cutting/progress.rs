@@ -106,8 +106,7 @@ impl ProgressStore {
                 legacy_path
                     .as_ref()
                     .filter(|legacy_path| legacy_path.is_file())
-                    .map(|legacy_path| load(legacy_path))
-                    .unwrap_or_default()
+                    .map_or_default(|legacy_path| load(legacy_path))
             };
             inner.progress = Progress::from_marks(marks.clone());
             inner.marks = marks;

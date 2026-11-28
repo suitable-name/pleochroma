@@ -39,7 +39,7 @@ fn scan_missing_tilt_curve_ids(db: &Mutex<Database>) -> Vec<i64> {
                     })),
             )
         },
-        |db, fingerprint| db.entry_ids_missing_tilt_curves(fingerprint),
+        |db, fingerprint| db.entry_ids_missing_tilt_curves_with(fingerprint),
     );
     drop(guard);
     outdated

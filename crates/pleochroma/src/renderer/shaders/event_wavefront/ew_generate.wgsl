@@ -7,7 +7,7 @@ fn ew_generate(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let gen = transport_generate_ray(i);
 
-    var s: BounceRay;
+    var s: BounceRay = BounceRay();
     s.origin = gen.origin;
     s.dir = gen.dir;
     s.k = gen.dir;
@@ -32,6 +32,6 @@ fn ew_generate(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     ray_core[i].observer = vec4<f32>(-gen.dir, 0.0);
     ray_core[i].ray_meta.y = gen.seed0;
-    ray_core[i].ray_meta.z = TAG_EXTEND;
+    ew_set_tag(i, TAG_EXTEND);
     ray_core[i].ray_meta.w = i;
 }

@@ -22,23 +22,23 @@ fn every_highlight_target_is_mapped_in_stage_derivation() {
 
         match target {
             "inspector_tier" => {
-                assert_eq!(stage.view, StageView::Edit);
+                assert_eq!(stage.view, StageView::Tiers);
                 assert_eq!(stage.inspector_tab, Some(0));
             }
             "optimize_tab" | "tune_accept_button" => {
-                assert_eq!(stage.view, StageView::Edit);
+                assert_eq!(stage.view, StageView::Tiers);
                 assert_eq!(stage.inspector_tab, Some(2));
             }
             "history_tab" => {
-                assert_eq!(stage.view, StageView::Edit);
+                assert_eq!(stage.view, StageView::Tiers);
                 assert_eq!(stage.inspector_tab, Some(4));
             }
             "tier_table" => {
-                assert_eq!(stage.view, StageView::Edit);
+                assert_eq!(stage.view, StageView::Tiers);
                 assert!(stage.expand_tier_table);
             }
             "design_settings" => {
-                assert_eq!(stage.view, StageView::Edit);
+                assert_eq!(stage.view, StageView::Tiers);
                 assert!(stage.expand_settings);
             }
             "preform_tab"
@@ -63,11 +63,9 @@ fn every_highlight_target_is_mapped_in_stage_derivation() {
             | "snap_pill"
             | "slice_pill"
             | "crystal_axis_toggle"
+            | "tiers_tab"
             | "new_design_dialog" => {
-                assert_eq!(stage.view, StageView::Edit);
-            }
-            "lighting_combo" => {
-                assert_eq!(stage.view, StageView::LiveRender);
+                assert_eq!(stage.view, StageView::Tiers);
             }
             "stone_tab" | "pattern_add_button" => {
                 assert_eq!(stage.parameters_tab, Some("stone"));
@@ -109,20 +107,41 @@ fn spot_check_new_design_walkthrough_step_2() {
 
     // Step 2 is index 1.
     let stage = stage_for(guide, 1);
-    assert_eq!(stage.view, StageView::Edit);
+    assert_eq!(stage.view, StageView::Tiers);
     assert_eq!(stage.inspector_tab, Some(0));
 }
 
 #[test]
-fn spot_check_viewing_live_render_step_3() {
+fn spot_check_the_traced_picture_lesson_shows_a_look_tab_and_ends_on_the_tiers() {
     let catalog = GuideCatalog::new();
     let guide = catalog
         .get("viewing-live-render")
         .expect("viewing-live-render exists");
 
-    // Step 3 is index 2 ("Choose a lighting rig").
+    // Step 3 is index 2 ("Choose a lighting rig"): the Lighting tab of the side panel.
     let stage = stage_for(guide, 2);
-    assert_eq!(stage.view, StageView::LiveRender);
+    assert_eq!(stage.view, StageView::Look);
+    assert_eq!(stage.parameters_tab, Some("lighting"));
+    // The last step ("Back to the Tiers tab") shows the Tiers tab.
+    let last = stage_for(guide, guide.steps.len() - 1);
+    assert_eq!(last.view, StageView::Tiers);
+    // The lesson opens on a look tab, with no "open the view" step in front.
+    assert_eq!(opening_stage(guide).view, StageView::Look);
+}
+
+#[test]
+fn spot_check_the_render_jobs_lessons_show_the_design_place() {
+    let catalog = GuideCatalog::new();
+    for id in ["output-render-jobs", "output-render-jobs-queue"] {
+        let guide = catalog.get(id).expect("the lesson exists");
+        for index in 0..guide.steps.len() {
+            assert_eq!(
+                stage_for(guide, index).view,
+                StageView::Look,
+                "{id}, step {index}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -151,7 +170,7 @@ fn spot_check_solving_preform_step_1() {
 
     // Step 1 is index 0 ("Open the Preform tab").
     let stage = stage_for(guide, 0);
-    assert_eq!(stage.view, StageView::Edit);
+    assert_eq!(stage.view, StageView::Tiers);
     assert_ne!(
         stage.inspector_tab,
         Some(1),

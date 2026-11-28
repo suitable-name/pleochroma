@@ -5,80 +5,18 @@ import { ViewportModel } from "../../models/viewport.slint";
 import { TiltModel } from "../../models/tilt.slint";
 import { OpticalModel } from "../../models/optical.slint";
 import { GuideModel } from "../../models/guide.slint";
-import { PhysicscolorModel } from "../../models/physics_color.slint";
 import { HelpTopics } from "../../models/help.slint";
 import { HelpButton } from "../help_button.slint";
-import { KitGlass, KitIcon, KitIconButton, KitIcons, KitRigThumb } from "../kit/kit.slint";
+import { KitGlass, KitIcon, KitIconButton, KitIcons } from "../kit/kit.slint";
 import { ToolDivider, ToolToggle } from "view_parts.slint";
 
-// The lighting chip: the rig's picture, its short name and a chevron. It opens the rig menu
-// (`rig_menu.slint`). Its accessible name stays "Lighting", the name of the drop-down it replaces.
-component LightingChip inherits Rectangle {
-    in property <bool> show_name: true;
-    in property <bool> open: false;
-    callback clicked();
-
-    property <int> idx: ViewportModel.selected_lighting_index;
-    property <string> short_name: ViewportModel.lighting_short_names[root.idx] != "" ? ViewportModel.lighting_short_names[root.idx] : ViewportModel.lighting_options[root.idx];
-
-    height: 30px;
-    width: chip_lay.preferred-width;
-    border-radius: 8px;
-    background: root.open ? Theme.bg-elevated : (chip_touch.has-hover ? Theme.bg-card-hover : (Theme.high-contrast ? Theme.bg-card : Theme.glass-edge));
-    // The open tutorial step may outline this chip (a cyan, 2px border).
-    border-width: chip_focus.has-focus || GuideModel.highlight_target == "lighting_combo" ? 2px : 0px;
-    border-color: chip_focus.has-focus ? Theme.accent-cyan-hover : Theme.accent-cyan;
-    accessible-role: AccessibleRole.button;
-    accessible-enabled: true;
-    accessible-label: "Lighting";
-    accessible-description: "How the stone is lit: " + ViewportModel.lighting_options[root.idx] + ". Opens the list of lightings.";
-    accessible-action-default => { root.clicked(); }
-
-    // The UV lamps are part of the `physical-color` build only (`PhysicscolorModel.ui_enabled`).
-    Tooltip { text: PhysicscolorModel.ui_enabled
-        ? @markdown("Lighting: the four studio rigs, or the lit models -- the grading tray (D65 hemisphere + head shadow), light tent with black cards, daylight sky with sun -- the contrast view (ASET-style: red 45-75 deg, green 0-45 deg, blue 75-90 deg overhead, black below the horizon; the metrics score it as the Grading tray, and its zones are the face-up card's Zones (ASET-style)) -- or a 365 nm or 395 nm UV lamp (CPU only, lights fluorescent materials).")
-        : @markdown("Lighting: the four studio rigs, or the lit models -- the grading tray (D65 hemisphere + head shadow), light tent with black cards, daylight sky with sun, and the ASET-style contrast view (red 45-75 deg, green 0-45 deg, blue 75-90 deg overhead; the metrics score it as the Grading tray, and its zones are the face-up card's Zones (ASET-style))."); }
-
-    chip_focus := FocusScope {
-        key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
-                root.clicked();
-                return accept;
-            }
-            return reject;
-        }
-    }
-    chip_lay := HorizontalLayout {
-        padding-left: 7px;
-        padding-right: 9px;
-        spacing: 7px;
-        VerticalLayout {
-            alignment: center;
-            KitRigThumb { kind: ViewportModel.lighting_kinds[root.idx]; size: 22px; }
-        }
-        if root.show_name: Text {
-            text: root.short_name;
-            font-size: 12px;
-            font-weight: 600;
-            color: Theme.text-primary;
-            vertical-alignment: center;
-        }
-        VerticalLayout {
-            alignment: center;
-            KitIcon { d: KitIcons.chevron-down; size: 12px; ink: Theme.text-muted; }
-        }
-    }
-    chip_touch := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
-    }
-}
-
-// The one accent button of the toolbar. While an export runs it reads "Exporting..." and brings
-// that export's progress window back.
+// The one accent button of the toolbar. It opens the Export menu; while an export runs it reads
+// "Exporting..." and brings that export's progress window back instead.
 component ExportButton inherits Rectangle {
     // The word beside the icon; off on a very narrow view (the accessible name stays).
     in property <bool> show_text: true;
+    // The Export menu is open.
+    in property <bool> open: false;
     callback clicked();
 
     property <bool> enabled: !ExportRunModel.running || ExportModel.is_exporting;
@@ -87,7 +25,7 @@ component ExportButton inherits Rectangle {
         ? "An export is running. Show its progress window again."
         : (ExportRunModel.running
             ? ExportRunModel.busy_hint
-            : "Render the stone at high resolution and save it as a picture. Exports always show the finished stone.");
+            : "Make a file from the picture: a picture at high resolution, a tilt video, the cutting sheet, or a render job. Exports always show the finished stone.");
 
     height: 30px;
     width: ex_lay.preferred-width;
@@ -100,7 +38,7 @@ component ExportButton inherits Rectangle {
     accessible-label: root.text;
     accessible-description: root.hint;
     accessible-checkable: true;
-    accessible-checked: ExportModel.is_open || ExportModel.is_exporting;
+    accessible-checked: root.open || ExportModel.is_open || ExportModel.is_exporting;
     accessible-action-default => {
         if root.enabled {
             root.clicked();
@@ -142,21 +80,21 @@ component ExportButton inherits Rectangle {
     }
 }
 
-// The Live Render viewport's one glass toolbar, top right: the lighting chip, the camera buttons
-// (folded into a "View" menu on a narrow view), Tilt Curve and Optical Diagnostics (their texts
-// dropped on a narrow view), Export and Help. It never changes shape for a problem: those are in
-// `ProblemBanner`. `menu` is which menu `gem_viewport.slint` has open (0 none, 1 rig, 2 view).
+// The design viewport's one glass toolbar, top right: the camera buttons (folded into a "View"
+// menu on a narrow picture), Tilt Curve and Optical Diagnostics (their texts dropped on a narrow
+// picture), Export and Help. It never changes shape for a problem: those are in the banner slot.
+// `menu` is which menu `solid_viewport/toolbar.slint` has open (0 none, 1 View, 2 Export).
 //
-// Simple mode hides the Tilt Curve button (`GuideModel.shows_advanced()`).
+// Simple mode hides the Tilt Curve button (`GuideModel.shows_advanced()`). The Diagnostics button
+// shows in both interfaces, while `path` says a Path-Traced picture is on screen.
 //
-// A view too narrow for all of it (`gem_viewport.slint` decides) sets `tight`, which drops the
-// texts of View and Export, and below that mounts the toolbar twice with `part`: 1 is lighting,
-// camera and analysis, 2 is Export and Help, each on a row of its own.
+// A picture too narrow for all of it (`solid_viewport/toolbar.slint` decides) sets `tight`, which
+// drops the texts of View and Export.
 export component GemViewportToolbarActions inherits KitGlass {
     in property <bool> narrow: false;
     in property <bool> tight: false;
-    // 0 the whole toolbar, 1 lighting, camera and analysis only, 2 Export and Help only.
-    in property <int> part: 0;
+    // A Path-Traced picture (alone or with the Solid layer) is on screen: the Diagnostics button.
+    in property <bool> path: false;
     in-out property <int> menu: 0;
 
     width: tools.preferred-width + 12px;
@@ -168,16 +106,6 @@ export component GemViewportToolbarActions inherits KitGlass {
         spacing: 4px;
         alignment: center;
 
-        if root.part != 2: VerticalLayout {
-            alignment: center;
-            LightingChip {
-                show_name: !root.narrow;
-                open: root.menu == 1;
-                clicked => { root.menu = root.menu == 1 ? 0 : 1; }
-            }
-        }
-        if root.part != 2: VerticalLayout { alignment: center; ToolDivider { } }
-
         // The camera buttons.
         if !root.narrow: VerticalLayout {
             alignment: center;
@@ -186,7 +114,7 @@ export component GemViewportToolbarActions inherits KitGlass {
                 size: 30px;
                 icon_size: 15px;
                 label: "Reset Camera";
-                hint: "Return the camera angle, distance and light to their defaults and centre the stone in the picture again.";
+                hint: "Return the camera angle, distance and light to their defaults and center the stone in the picture again.";
                 clicked => { ViewportModel.reset_camera(); }
             }
         }
@@ -215,6 +143,52 @@ export component GemViewportToolbarActions inherits KitGlass {
         if !root.narrow: VerticalLayout {
             alignment: center;
             KitIconButton {
+                d: KitIcons.bottom;
+                size: 30px;
+                icon_size: 15px;
+                label: "Bottom";
+                hint: "Look straight up at the culet and the pavilion.";
+                clicked => { ViewportModel.set_view(2); }
+            }
+        }
+        if !root.narrow: VerticalLayout {
+            alignment: center;
+            KitIconButton {
+                d: KitIcons.left;
+                size: 30px;
+                icon_size: 15px;
+                label: "Left";
+                hint: "Look at the stone's left side.";
+                clicked => { ViewportModel.set_view(3); }
+            }
+        }
+        if !root.narrow: VerticalLayout {
+            alignment: center;
+            KitIconButton {
+                d: KitIcons.right;
+                size: 30px;
+                icon_size: 15px;
+                label: "Right";
+                hint: "Look at the stone's right side.";
+                clicked => { ViewportModel.set_view(4); }
+            }
+        }
+        // Fit keeps the current orbit angle and recomputes only the distance from the mesh's
+        // bounding radius, which recovers a framing after a free-drag orbit.
+        if !root.narrow: VerticalLayout {
+            alignment: center;
+            KitIconButton {
+                d: KitIcons.expand;
+                size: 30px;
+                icon_size: 15px;
+                label: "Fit";
+                hint: "Keep the current angle, but change the distance so the whole stone fits the view.";
+                clicked => { ViewportModel.set_view(5); }
+            }
+        }
+        if !root.narrow: VerticalLayout {
+            alignment: center;
+            KitIconButton {
                 d: KitIcons.turn;
                 size: 30px;
                 icon_size: 15px;
@@ -223,23 +197,23 @@ export component GemViewportToolbarActions inherits KitGlass {
                 clicked => { ViewportModel.set_view(6); }
             }
         }
-        if root.narrow && root.part != 2: VerticalLayout {
+        if root.narrow: VerticalLayout {
             alignment: center;
             ToolToggle {
                 icon: KitIcons.camera;
                 text: "View";
                 name: "View";
                 show_text: !root.tight;
-                hint: "Camera buttons: Reset Camera, Front, Top and Turn 90°.";
-                on: root.menu == 2;
-                clicked => { root.menu = root.menu == 2 ? 0 : 2; }
+                hint: "Camera buttons: Reset Camera, Front, Top, Bottom, Left, Right, Fit and Turn 90°.";
+                on: root.menu == 1;
+                clicked => { root.menu = root.menu == 1 ? 0 : 1; }
             }
         }
-        if root.part != 2: VerticalLayout { alignment: center; ToolDivider { } }
+        VerticalLayout { alignment: center; ToolDivider { } }
 
         // Analysis. Tilt Curve is an advanced tool: hidden in Simple mode, and locked with the
         // other advanced actions while a guide runs.
-        if GuideModel.shows_advanced() && root.part != 2: VerticalLayout {
+        if GuideModel.shows_advanced(): VerticalLayout {
             alignment: center;
             ToolToggle {
                 icon: KitIcons.chart;
@@ -247,7 +221,7 @@ export component GemViewportToolbarActions inherits KitGlass {
                 name: "Tilt Curve";
                 show_text: !root.narrow;
                 // The open/close and stale-cache check live on `TiltModel` (`ui/models/tilt.slint`),
-                // shared with the Solid view's Tilt Curve pill.
+                // shared with the command bar's Tilt Curve button.
                 hint: GuideModel.allows_advanced()
                     ? "Open the tilt-performance chart: brilliance, windowing and extinction as the stone tilts. See the glossary."
                     : GuideModel.locked_hint;
@@ -256,9 +230,9 @@ export component GemViewportToolbarActions inherits KitGlass {
                 clicked => { TiltModel.toggle_dialog(); }
             }
         }
-        // Opens the Optical Diagnostics panel. Path-Traced only: the diagnostics overlay the
-        // traced picture.
-        if ViewportModel.live_view_mode == 1 && root.part != 2: VerticalLayout {
+        // Opens the Optical Diagnostics panel. Path-Traced pictures only: the diagnostics overlay
+        // the traced picture.
+        if root.path: VerticalLayout {
             alignment: center;
             ToolToggle {
                 icon: KitIcons.target;
@@ -270,20 +244,27 @@ export component GemViewportToolbarActions inherits KitGlass {
                 clicked => { OpticalModel.panel_open = !OpticalModel.panel_open; }
             }
         }
-        if root.part == 0: VerticalLayout { alignment: center; ToolDivider { } }
+        if GuideModel.shows_advanced() || root.path: VerticalLayout { alignment: center; ToolDivider { } }
 
-        if root.part != 1: VerticalLayout {
+        VerticalLayout {
             alignment: center;
             ExportButton {
-                show_text: !root.tight || root.part == 2;
-                clicked => { ExportModel.is_open = !ExportModel.is_open; }
+                show_text: !root.tight;
+                open: root.menu == 2;
+                clicked => {
+                    if ExportModel.is_exporting {
+                        ExportModel.is_open = !ExportModel.is_open;
+                    } else {
+                        root.menu = root.menu == 2 ? 0 : 2;
+                    }
+                }
             }
         }
-        if root.part != 1: VerticalLayout {
+        VerticalLayout {
             alignment: center;
             HelpButton {
-                topic: HelpTopics.live-render;
-                hint: "Open the manual page on the Live Render viewport";
+                topic: HelpTopics.solid-view;
+                hint: "Open the manual page on the Solid view";
                 diameter: 24px;
             }
         }

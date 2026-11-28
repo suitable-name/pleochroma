@@ -99,7 +99,7 @@ pub fn sweep_csv(outcome: &SweepOutcome) -> String {
     let metrics = loop_metrics(outcome.tilt_average);
     let mut header: Vec<&str> = vec!["tier", "angle_deg", "current", "valid"];
     header.extend(metrics.iter().map(|metric| metric.csv_name()));
-    header.push("facet_warnings");
+    header.push("problem_facets");
     header.push("notes");
     header.extend(APPENDED_COLUMNS);
     let mut text = header.join(",");

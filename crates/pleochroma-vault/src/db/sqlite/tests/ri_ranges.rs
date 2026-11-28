@@ -1,4 +1,4 @@
-//! The stored RI ranges (`ri_ranges`): the round trip, replacing a row, the "Mine" list, the
+//! The stored RI ranges (`ri_ranges`): the round trip, replacing a row, the library list, the
 //! entries missing a range or holding one of another threshold version, and the cascade on
 //! delete.
 
@@ -39,6 +39,7 @@ fn range(entry_id: i64, version: i64, low: Option<f64>, high: Option<f64>) -> St
         threshold_version: version,
         n_low: low,
         n_high: high,
+        n0_e4: Some(17700),
     }
 }
 
@@ -76,6 +77,7 @@ fn put_replaces_the_row_of_the_same_design() {
         threshold_version: 2,
         n_low: Some(1.52),
         n_high: None,
+        n0_e4: None,
     };
     db.put_ri_range(&newer).unwrap();
 
@@ -94,17 +96,19 @@ fn put_for_a_missing_entry_is_refused() {
 }
 
 #[test]
-fn mine_lists_only_local_entries_of_the_version_with_their_names() {
+fn the_library_list_covers_catalog_and_mine_with_mine_first() {
     let db = in_memory_db();
     let beta = save_mine(&db, "beta");
     let alpha = save_mine(&db, "Alpha");
-    let catalogue = save_entry(&db, "Catalogue", "https://example.org/catalogue");
+    let catalogue = save_entry(&db, "Catalog", "https://example.org/catalogue");
+    let another = save_entry(&db, "Aardvark", "https://example.org/aardvark");
     let stale = save_mine(&db, "Stale");
     let hidden = save_mine(&db, "Hidden");
     for (id, version) in [
         (beta, 3),
         (alpha, 3),
         (catalogue, 3),
+        (another, 3),
         (stale, 2),
         (hidden, 3),
     ] {
@@ -113,22 +117,30 @@ fn mine_lists_only_local_entries_of_the_version_with_their_names() {
     }
     db.set_diagram_ignored(hidden, true).unwrap();
 
-    let mine = db.mine_ri_ranges(3).unwrap();
-    let listed: Vec<(i64, &str)> = mine
+    let all = db.library_ri_ranges(3).unwrap();
+    let listed: Vec<(i64, &str)> = all
         .iter()
         .map(|(id, name, _)| (*id, name.as_str()))
         .collect();
     assert_eq!(
         listed,
-        vec![(alpha, "Alpha"), (beta, "beta")],
-        "local, current version, not ignored, ordered by name"
+        vec![
+            (alpha, "Alpha"),
+            (beta, "beta"),
+            (another, "Aardvark"),
+            (catalogue, "Catalog")
+        ],
+        "current version, not ignored; Mine first, then the catalog, each ordered by name"
     );
-    for (id, _, stored) in &mine {
+    for (id, _, stored) in &all {
         assert_eq!(stored.entry_id, *id);
         assert_eq!(stored.threshold_version, 3);
         assert_eq!(*stored, db.ri_range(*id).unwrap().unwrap());
     }
-    assert!(db.mine_ri_ranges(9).unwrap().is_empty());
+    assert_eq!(
+        db.library_ri_ranges(9).unwrap(),
+        [] as [(i64, String, StoredRiRange); 0]
+    );
 }
 
 #[test]
@@ -137,28 +149,54 @@ fn entries_missing_a_range_cover_no_row_and_another_version() {
     let current = save_mine(&db, "Current");
     let none = save_mine(&db, "None");
     let stale = save_mine(&db, "Stale");
-    let catalogue = save_entry(&db, "Catalogue", "https://example.org/catalogue");
+    let catalogue = save_entry(&db, "Catalog", "https://example.org/catalogue");
+    let catalogue_done = save_entry(&db, "Catalog Done", "https://example.org/done");
+    let catalogue_hidden = save_entry(&db, "Catalog Hidden", "https://example.org/hidden");
     let hidden = save_mine(&db, "Hidden");
     db.put_ri_range(&range(current, 5, Some(1.5), None))
         .unwrap();
     db.put_ri_range(&range(stale, 4, Some(1.5), None)).unwrap();
+    db.put_ri_range(&range(catalogue_done, 5, Some(1.5), None))
+        .unwrap();
     db.set_diagram_ignored(hidden, true).unwrap();
+    db.set_diagram_ignored(catalogue_hidden, true).unwrap();
 
     assert_eq!(
         db.entries_missing_ri_range(5).unwrap(),
-        vec![none, stale],
-        "no row, or a row of another version; never a catalogue or ignored entry"
+        vec![none, stale, catalogue],
+        "no row, or a row of another version; a catalog entry counts, an ignored one never; \
+         Mine first"
     );
-    assert!(!db.entries_missing_ri_range(5).unwrap().contains(&catalogue));
 
     // Recomputing the stale row at the current version removes it from the list.
     db.put_ri_range(&range(stale, 5, Some(1.6), None)).unwrap();
-    assert_eq!(db.entries_missing_ri_range(5).unwrap(), vec![none]);
+    assert_eq!(
+        db.entries_missing_ri_range(5).unwrap(),
+        vec![none, catalogue]
+    );
     // A new threshold version makes every row stale again.
     assert_eq!(
         db.entries_missing_ri_range(6).unwrap(),
-        vec![current, none, stale]
+        vec![current, none, stale, catalogue, catalogue_done]
     );
+}
+
+/// SQLite stores a bound NaN as `NULL`, which reads as "no limit": a bound that is not a
+/// finite number is refused instead, and the earlier row stays.
+#[test]
+fn a_bound_that_is_not_finite_is_refused() {
+    let db = in_memory_db();
+    let id = save_mine(&db, "Alpha");
+    let kept = range(id, 1, Some(1.5), Some(1.9));
+    db.put_ri_range(&kept).unwrap();
+    for (low, high) in [
+        (Some(f64::NAN), Some(1.9)),
+        (Some(1.5), Some(f64::INFINITY)),
+        (None, Some(f64::NEG_INFINITY)),
+    ] {
+        assert!(db.put_ri_range(&range(id, 2, low, high)).is_err());
+    }
+    assert_eq!(db.ri_range(id).unwrap(), Some(kept));
 }
 
 #[test]
@@ -169,5 +207,8 @@ fn a_range_goes_with_its_entry() {
     db.delete_diagram_entry(id).unwrap();
 
     assert_eq!(db.ri_range(id).unwrap(), None);
-    assert!(db.mine_ri_ranges(1).unwrap().is_empty());
+    assert_eq!(
+        db.library_ri_ranges(1).unwrap(),
+        [] as [(i64, String, StoredRiRange); 0]
+    );
 }

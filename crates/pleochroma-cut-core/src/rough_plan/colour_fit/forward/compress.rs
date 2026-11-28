@@ -89,15 +89,42 @@ fn chroma_of(cluster: &[Point]) -> [f32; 3] {
     ]
 }
 
+/// The buffers of [`compress`], kept between calls so that compressing a (pixel, bin) allocates
+/// nothing once they are big enough.
+///
+/// Every list of points lives in a pooled buffer; a buffer that a call is done with goes back to
+/// `spare`, emptied.
+#[derive(Default)]
+pub struct CompressScratch {
+    /// All points of the clusters, for the Lloyd passes.
+    all: Vec<Point>,
+    /// The centres of the Lloyd passes.
+    centres: Vec<[f64; LENGTHS]>,
+    /// The clusters of the median cut.
+    clusters: Vec<Vec<Point>>,
+    /// The clusters of the Lloyd passes.
+    refined: Vec<Vec<Point>>,
+    /// Emptied point buffers.
+    spare: Vec<Vec<Point>>,
+}
+
+/// Moves every buffer of `list` to `spare`, emptied.
+fn recycle(list: &mut Vec<Vec<Point>>, spare: &mut Vec<Vec<Point>>) {
+    for mut buffer in list.drain(..) {
+        buffer.clear();
+        spare.push(buffer);
+    }
+}
+
 /// Median-cut: splits the most important cluster wider than `tolerance` until none is or
-/// `max_records` clusters exist.
+/// `max_records` clusters exist. `clusters` holds the one starting cluster on entry.
 fn median_cut(
-    points: Vec<Point>,
+    clusters: &mut Vec<Vec<Point>>,
+    spare: &mut Vec<Vec<Point>>,
     max_records: usize,
     tolerance: f32,
     dims: usize,
-) -> Vec<Vec<Point>> {
-    let mut clusters = vec![points];
+) {
     while clusters.len() < max_records {
         let mut pick: Option<(usize, f64)> = None;
         for (i, cluster) in clusters.iter().enumerate() {
@@ -132,10 +159,11 @@ fn median_cut(
             }
         }
         let split = split.clamp(1, cluster.len() - 1);
-        let tail = cluster.split_off(split);
+        let mut tail = spare.pop().unwrap_or_default();
+        tail.extend_from_slice(&cluster[split..]);
+        cluster.truncate(split);
         clusters.push(tail);
     }
-    clusters
 }
 
 fn centroid(cluster: &[Point]) -> [f64; LENGTHS] {
@@ -154,16 +182,22 @@ fn centroid(cluster: &[Point]) -> [f64; LENGTHS] {
     out
 }
 
-/// Two Lloyd passes from the given clusters; returns the new clusters, empty ones dropped.
-fn lloyd(clusters: &[Vec<Point>], dims: usize) -> Vec<Vec<Point>> {
-    let mut centres: Vec<[f64; LENGTHS]> = clusters.iter().map(|c| centroid(c)).collect();
-    let all: Vec<Point> = clusters.iter().flatten().copied().collect();
-    let mut groups: Vec<Vec<Point>> = clusters.to_vec();
+/// Two Lloyd passes from the given clusters; the new clusters, empty ones dropped, are left in
+/// `scratch.refined`.
+fn lloyd(clusters: &[Vec<Point>], dims: usize, scratch: &mut CompressScratch) {
+    scratch.centres.clear();
+    scratch.centres.extend(clusters.iter().map(|c| centroid(c)));
+    scratch.all.clear();
+    scratch.all.extend(clusters.iter().flatten().copied());
     for _ in 0..2 {
-        groups = vec![Vec::new(); centres.len()];
-        for p in &all {
+        recycle(&mut scratch.refined, &mut scratch.spare);
+        for _ in 0..scratch.centres.len() {
+            let buffer = scratch.spare.pop().unwrap_or_default();
+            scratch.refined.push(buffer);
+        }
+        for p in &scratch.all {
             let mut best = (f64::INFINITY, 0_usize);
-            for (k, c) in centres.iter().enumerate() {
+            for (k, c) in scratch.centres.iter().enumerate() {
                 let mut d2 = 0.0;
                 for (&len, &centre) in p.len.iter().zip(c.iter()).take(dims) {
                     let diff = f64::from(len) - centre;
@@ -173,12 +207,23 @@ fn lloyd(clusters: &[Vec<Point>], dims: usize) -> Vec<Vec<Point>> {
                     best = (d2, k);
                 }
             }
-            groups[best.1].push(*p);
+            scratch.refined[best.1].push(*p);
         }
-        groups.retain(|g| !g.is_empty());
-        centres = groups.iter().map(|g| centroid(g)).collect();
+        // Drop the empty groups, keeping the order of the others.
+        let mut at = 0;
+        while at < scratch.refined.len() {
+            if scratch.refined[at].is_empty() {
+                let empty = scratch.refined.remove(at);
+                scratch.spare.push(empty);
+            } else {
+                at += 1;
+            }
+        }
+        scratch.centres.clear();
+        scratch
+            .centres
+            .extend(scratch.refined.iter().map(|g| centroid(g)));
     }
-    groups
 }
 
 fn max_extent(clusters: &[Vec<Point>], dims: usize) -> f32 {
@@ -194,13 +239,15 @@ fn max_extent(clusters: &[Vec<Point>], dims: usize) -> f32 {
 /// Returns the widest zone-length range inside one resulting cluster, in mm (0 when
 /// everything merged exactly).
 ///
-/// `raw` is sorted in place.
+/// `raw` is sorted in place. `scratch` only holds buffers; the result does not depend on what it
+/// held before.
 pub fn compress(
     raw: &mut [PathRecord],
     max_records: usize,
     tolerance_mm: f32,
     dims: usize,
     out: &mut Vec<PathRecord>,
+    scratch: &mut CompressScratch,
 ) -> f32 {
     if raw.is_empty() {
         return 0.0;
@@ -220,7 +267,7 @@ pub fn compress(
                     .unwrap_or(Ordering::Equal)
             })
     });
-    let mut points: Vec<Point> = Vec::new();
+    let mut points = scratch.spare.pop().unwrap_or_default();
     for r in &*raw {
         let weight = f64::from(r.weight);
         let colour = r.chroma.map(|c| weight * f64::from(c));
@@ -244,13 +291,21 @@ pub fn compress(
         }
     }
     let max_records = max_records.max(1);
-    let mut clusters = median_cut(points, max_records, tolerance_mm, dims);
+    let mut clusters = std::mem::take(&mut scratch.clusters);
+    clusters.push(points);
+    median_cut(
+        &mut clusters,
+        &mut scratch.spare,
+        max_records,
+        tolerance_mm,
+        dims,
+    );
     let mut extent = max_extent(&clusters, dims);
     if clusters.len() > 1 && clusters.iter().any(|c| c.len() > 1) {
-        let refined = lloyd(&clusters, dims);
-        let refined_extent = max_extent(&refined, dims);
-        if refined_extent <= extent.max(tolerance_mm) && refined.len() <= max_records {
-            clusters = refined;
+        lloyd(&clusters, dims, scratch);
+        let refined_extent = max_extent(&scratch.refined, dims);
+        if refined_extent <= extent.max(tolerance_mm) && scratch.refined.len() <= max_records {
+            std::mem::swap(&mut clusters, &mut scratch.refined);
             extent = refined_extent;
         }
     }
@@ -270,5 +325,8 @@ pub fn compress(
             chroma: chroma_of(cluster),
         });
     }
+    recycle(&mut clusters, &mut scratch.spare);
+    recycle(&mut scratch.refined, &mut scratch.spare);
+    scratch.clusters = clusters;
     extent
 }

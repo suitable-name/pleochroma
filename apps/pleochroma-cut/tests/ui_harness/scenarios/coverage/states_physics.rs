@@ -85,7 +85,7 @@ fn structure_on(a: &HarnessApp) {
     pump(300);
 }
 
-/// The Parameters panel on the Stone tab for a design in the material containing `material`,
+/// The side panel on the Stone tab for a design in the material containing `material`,
 /// prepared by `prepare` once the panel shows, scrolled by `dy`.
 fn stone_tab(a: &HarnessApp, material: &str, prepare: fn(&HarnessApp), dy: f32) {
     edit_tab(a);
@@ -120,7 +120,7 @@ fn custom_surface_finish(a: &HarnessApp) {
     pump(300);
 }
 
-/// The Edit view with tier 0 on a Fine finish and Show Surface Finish on: the toolbar pill
+/// The Design place with tier 0 on a Fine finish and Show Surface Finish on: the toolbar pill
 /// shows its on state and the overlay is asked for its marks.
 fn surface_overlay_on(a: &HarnessApp) {
     edit_tab(a);
@@ -305,7 +305,7 @@ fn physics_states() -> Vec<State> {
             open: custom_surface_finish,
         },
         State {
-            name: "Edit view, surface finish drawn",
+            name: "Design place, surface finish drawn",
             base: Base::Design,
             scope: Some("SolidViewportToolbar"),
             deny: NONE,

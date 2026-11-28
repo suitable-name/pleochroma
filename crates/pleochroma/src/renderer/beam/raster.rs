@@ -14,8 +14,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use glam::{DVec2, DVec3, Vec3};
 
+#[cfg(any(test, beam_tests))]
+use super::beam::Fragment;
 use super::{
-    beam::{Fragment, GROUP, Leaf, TileBuffer},
+    beam::{GROUP, Leaf, TileBuffer},
     geom::{
         Tolerances,
         polygon::{ConvexPolygon, MAX_VERTICES},
@@ -145,8 +147,11 @@ fn bounds(points: &[DVec2]) -> (DVec2, DVec2) {
 }
 
 /// The index of the pixel containing `coord` (cell `[i − 0.5, i + 0.5)`), clamped to
-/// `lo..hi_exclusive` (and to `lo` for an empty range).
+/// `lo..hi_exclusive` (and to `lo` for an empty range or a `NaN` coordinate).
 fn pixel_index(coord: f64, lo: u32, hi_exclusive: u32) -> u32 {
+    if coord.is_nan() {
+        return lo;
+    }
     let low = f64::from(lo);
     let high = f64::from(hi_exclusive.saturating_sub(1).max(lo));
     #[expect(
@@ -186,6 +191,10 @@ fn for_each_fragment(
     let (points, count) = image.points_2d();
     let ring = &points[..count];
     let (lo, hi) = bounds(ring);
+    // A leaf with a vertex that is not finite has no pixels to give.
+    if !(ring.iter().all(|p| p.is_finite()) && lo.is_finite() && hi.is_finite()) {
+        return;
+    }
     let first_row = pixel_index(lo.y, tile.y0, tile.y1);
     let last_row = pixel_index(hi.y, tile.y0, tile.y1);
     for py in first_row..=last_row {
@@ -215,6 +224,7 @@ fn for_each_fragment(
 ///
 /// The polygon is clipped strip by strip and cell by cell with the half-open rule of
 /// [`clip_interval`]; the pieces tile the part of the polygon inside the tile exactly.
+#[cfg(any(test, beam_tests))]
 #[must_use]
 pub fn rasterise_polygon(
     image: &ConvexPolygon,
@@ -229,6 +239,7 @@ pub fn rasterise_polygon(
 ///
 /// Fragments come in row-major pixel order. The leaf here is a single one, so every fragment's
 /// `leaf` index is 0; a caller with a list of leaves renumbers it.
+#[cfg(any(test, beam_tests))]
 #[must_use]
 pub fn rasterise(leaf: &Leaf, tile: TileRect) -> Vec<Fragment> {
     let mut out = Vec::new();
@@ -249,7 +260,7 @@ pub fn rasterise(leaf: &Leaf, tile: TileRect) -> Vec<Fragment> {
 pub struct CieTable {
     /// The node spacing in nm, as `integrate_nodes_to_xyz` computes it.
     delta: f32,
-    /// The normalisation `delta / 106.856`.
+    /// The normalisation `delta / CIE_1931_Y_INTEGRAL_5NM`.
     norm_factor: f32,
     /// `cie_1931_cmf` at the centre of node `i`, for `i < n_lambda`.
     cmf: Vec<Vec3>,
@@ -265,7 +276,7 @@ impl CieTable {
             .collect();
         Self {
             delta,
-            norm_factor: delta / 106.856,
+            norm_factor: delta / crate::color::cie1931::CIE_1931_Y_INTEGRAL_5NM,
             cmf,
         }
     }
@@ -381,4 +392,22 @@ pub fn shade_tile_cancellable(
         }
     }
     Some(buffer)
+}
+
+#[cfg(test)]
+#[cfg(all(feature = "beam", beam_tests))]
+mod pixel_index_tests {
+    //! The pixel range of a coordinate that is not a number.
+
+    use super::pixel_index;
+
+    #[test]
+    fn a_nan_coordinate_maps_to_the_first_pixel_of_the_range_not_to_pixel_zero() {
+        assert_eq!(pixel_index(f64::NAN, 5, 9), 5);
+        assert_eq!(pixel_index(f64::NEG_INFINITY, 5, 9), 5);
+        assert_eq!(pixel_index(f64::INFINITY, 5, 9), 8);
+        assert_eq!(pixel_index(6.4, 5, 9), 6);
+        // An empty range gives its start.
+        assert_eq!(pixel_index(f64::NAN, 5, 5), 5);
+    }
 }

@@ -1,7 +1,7 @@
 //! Storage for `diagram_preview_axes`: the crystal axis a library design's own file sets.
 //!
 //! The staleness scans (`Database::entry_ids_missing_previews` /
-//! `entry_ids_missing_tilt_curves`) never open a design file, so the axis the cached renders
+//! `entry_ids_missing_tilt_curves_with`) never open a design file, so the axis the cached renders
 //! were made with is read from here, as the frosting is read from `diagram_frosting`. Written
 //! with the rest of a design's row state when the design is imported or saved
 //! (`crate::local::apply_imported_extras`).
@@ -10,11 +10,17 @@
 //! touches the entry row or its `updated_at`. A design without a row has no axis of its own,
 //! which is also what every design that predates the table reads as.
 
-use super::Database;
+use super::{
+    Database,
+    inclusion_effects::{DIAGRAM_INCLUSION_EFFECTS_TABLE_SQL, write_inclusion_effects},
+    surface_finish::{SURFACE_FINISH_TABLES_SQL, write_surface_finish},
+};
 use crate::model::preview::PreviewAxis;
 use anyhow::{Context, Result};
-use rusqlite::{OptionalExtension, params};
-use std::collections::BTreeMap;
+use pleochroma_formats::native::design;
+use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::{BTreeMap, BTreeSet};
+use tracing::warn;
 
 /// `diagram_preview_axes`' `CREATE TABLE IF NOT EXISTS` text. No BLOB column, so no
 /// `__reordered` variant.
@@ -28,65 +34,294 @@ const DIAGRAM_PREVIEW_AXES_TABLE_SQL: &str = "
     );
 ";
 
+/// Which of the three side tables that are filled from the stored design files a migration
+/// pass creates and fills: the crystal axis, the surface finish and the inclusion effects.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct DesignFileTables {
+    /// `diagram_preview_axes`.
+    pub(super) axes: bool,
+    /// `diagram_surface_finish` and `diagram_edge_abrasion`.
+    pub(super) finish: bool,
+    /// `diagram_inclusion_effects`.
+    pub(super) effects: bool,
+}
+
+impl DesignFileTables {
+    /// Whether any of the tables is selected.
+    const fn any(self) -> bool {
+        self.axes || self.finish || self.effects
+    }
+}
+
+/// Whether `err` says that a stored value could not be read in the type the reader asked for
+/// (a `.psdd` attachment whose `content` is not a BLOB, a name that is not text): the row is
+/// damaged, and only that row is lost. Any other error (busy, I/O, corruption) is not.
+pub(super) const fn is_unreadable_row(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::InvalidColumnType(..)
+            | rusqlite::Error::FromSqlConversionFailure(..)
+            | rusqlite::Error::IntegralValueOutOfRange(..)
+            | rusqlite::Error::Utf8Error(..)
+    )
+}
+
+/// Whether `err` is, or is caused by, a constraint failure of SQLite (a foreign key, a
+/// `NOT NULL`, a unique index): the one row being written is refused, and the database is
+/// sound.
+fn is_constraint_failure(err: &anyhow::Error) -> bool {
+    err.chain()
+        .filter_map(|cause| cause.downcast_ref::<rusqlite::Error>())
+        .any(|cause| {
+            matches!(
+                cause,
+                rusqlite::Error::SqliteFailure(failure, _)
+                    if failure.code == rusqlite::ffi::ErrorCode::ConstraintViolation
+            )
+        })
+}
+
+/// Turns the answer of a read on a table this build has not created yet (a read-only open
+/// of a file an older build wrote runs no migration) into `when_missing`; every other error
+/// stays an error. Lets a reader run its query directly instead of looking in
+/// `sqlite_master` before every read.
+pub(super) fn tolerate_missing_table<T>(
+    result: rusqlite::Result<T>,
+    when_missing: T,
+) -> rusqlite::Result<T> {
+    match result {
+        Err(err) if err.to_string().contains("no such table") => Ok(when_missing),
+        other => other,
+    }
+}
+
+/// Reads the `INTEGER` column `index` of `row` as a `u32`; a stored value outside that range is
+/// an [`rusqlite::Error::IntegralValueOutOfRange`]. The one reading of every count and index
+/// column of the per-design side stores.
+pub(super) fn u32_col(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u32> {
+    let value: i64 = row.get(index)?;
+    u32::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
+}
+
+/// Runs `write` inside a savepoint of `conn`, which is in a transaction. A write that fails
+/// with a constraint failure is undone, logged and skipped (`what` names it); a failure of
+/// any other kind is undone and returned.
+fn store_design_file_row(
+    conn: &Connection,
+    entry_id: i64,
+    what: &str,
+    write: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    conn.execute_batch("SAVEPOINT design_file_row")
+        .context("Failed to start a savepoint for a design-file side row")?;
+    match write() {
+        Ok(()) => conn
+            .execute_batch("RELEASE design_file_row")
+            .context("Failed to release the savepoint of a design-file side row"),
+        Err(err) => {
+            conn.execute_batch("ROLLBACK TO design_file_row; RELEASE design_file_row")
+                .context("Failed to undo a design-file side row")?;
+            if is_constraint_failure(&err) {
+                warn!(
+                    "the {what} of design {entry_id} could not be stored and is skipped: {err:#}"
+                );
+                Ok(())
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Records, for the one design file `content` of design `entry_id`, what each table in
+/// `missing` keeps. The file is parsed once; a file that does not parse states nothing.
+fn backfill_design_file(
+    conn: &Connection,
+    entry_id: i64,
+    content: &[u8],
+    missing: DesignFileTables,
+) -> Result<()> {
+    let Some(file) = std::str::from_utf8(content)
+        .ok()
+        .and_then(|text| design::parse(text).ok())
+    else {
+        return Ok(());
+    };
+    if missing.axes
+        && let Some(axis) = crate::local::preview_axis_of(&file)
+    {
+        store_design_file_row(conn, entry_id, "preview axis", || {
+            write_preview_axis(conn, entry_id, Some(axis))
+        })?;
+    }
+    if missing.finish {
+        let finish = crate::local::surface_finish_of(&file);
+        if !finish.is_empty() {
+            store_design_file_row(conn, entry_id, "surface finish", || {
+                write_surface_finish(conn, entry_id, &finish)
+            })?;
+        }
+    }
+    if missing.effects
+        && let Some(text) = crate::local::inclusion_effects_of(&file)
+    {
+        store_design_file_row(conn, entry_id, "inclusion effects", || {
+            write_inclusion_effects(conn, entry_id, Some(&text))
+        })?;
+    }
+    Ok(())
+}
+
+/// Fills the tables in `missing` from every entry's stored design file (an attached `.psdd`;
+/// the first one, in attachment order), in one pass over the files. An entry without a design
+/// file, or whose file states nothing for a table, gets no row there. A file that cannot be
+/// read, or a row that cannot be stored, is logged and skipped.
+fn backfill_from_design_files(conn: &Connection, missing: DesignFileTables) -> Result<()> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT dd.entry_id, af.name, af.content
+             FROM attached_files af
+             JOIN diagram_details dd ON dd.id = af.detail_id
+             WHERE lower(af.name) LIKE '%.psdd'
+             ORDER BY dd.entry_id, af.id",
+        )
+        .context("Failed to prepare the design-file backfill query")?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+            ))
+        })
+        .context("Failed to run the design-file backfill query")?;
+    let mut done = BTreeSet::new();
+    for row in rows {
+        let (entry_id, name, content) = match row {
+            Ok(row) => row,
+            Err(err) if is_unreadable_row(&err) => {
+                warn!(
+                    "a stored design file could not be read for the side-table backfill and is skipped: {err}"
+                );
+                continue;
+            }
+            Err(err) => {
+                return Err(err).context("Failed to read a design file for the backfill");
+            }
+        };
+        if !crate::local::is_native_design_name(&name) || !done.insert(entry_id) {
+            continue;
+        }
+        backfill_design_file(conn, entry_id, &content, missing)?;
+    }
+    Ok(())
+}
+
+/// Replaces design `entry_id`'s stored crystal axis on `conn` (a plain connection or an open
+/// transaction); `None` removes it.
+pub(super) fn write_preview_axis(
+    conn: &Connection,
+    entry_id: i64,
+    axis: Option<PreviewAxis>,
+) -> Result<()> {
+    match axis {
+        None => {
+            conn.execute(
+                "DELETE FROM diagram_preview_axes WHERE entry_id = ?1",
+                params![entry_id],
+            )
+            .with_context(|| {
+                format!("Failed to clear the preview axis of diagram entry {entry_id}")
+            })?;
+        }
+        Some(axis) => {
+            conn.execute(
+                "INSERT INTO diagram_preview_axes (entry_id, tilt_deg, azimuth_deg, second_deg)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(entry_id) DO UPDATE SET
+                    tilt_deg = excluded.tilt_deg,
+                    azimuth_deg = excluded.azimuth_deg,
+                    second_deg = excluded.second_deg",
+                params![
+                    entry_id,
+                    f64::from(axis.tilt_deg),
+                    f64::from(axis.azimuth_deg),
+                    axis.second_deg.map(f64::from)
+                ],
+            )
+            .with_context(|| {
+                format!("Failed to store the preview axis of diagram entry {entry_id}")
+            })?;
+        }
+    }
+    Ok(())
+}
+
 impl Database {
     /// Creates `diagram_preview_axes` for a database created before a design's own crystal
     /// axis was tracked. Adds nothing to any existing table; naturally idempotent via
     /// `CREATE TABLE IF NOT EXISTS`.
     ///
-    /// When this call creates the table, it is filled once from the design files the library
-    /// stores ([`Self::backfill_preview_axes`]), so designs that already set an axis keep it
-    /// in their renders.
+    /// This is the first of the three migrations that fill a table from the design files the
+    /// library stores (the axis, the surface finish and the inclusion effects), so one call
+    /// creates whichever of the three tables is missing and fills the missing ones in ONE
+    /// pass over the files, each file parsed once. Designs that already set an axis keep it
+    /// in their renders. The surface-finish and inclusion-effects migrations that follow find
+    /// their tables in place and do nothing; each of them also runs the same pass alone for a
+    /// database in which only its own table is missing.
+    ///
+    /// Creating the tables and filling them is one transaction: a failure, or a process that
+    /// is killed half way, leaves none of them behind, and the next open does the whole
+    /// migration again.
     ///
     /// # Errors
     ///
-    /// Returns an error if creating the table fails. A design file that cannot be read is
-    /// skipped (it has no axis to record), not an error.
+    /// Returns an error if creating a table fails, or a write fails for a reason other than
+    /// the one row (a busy or full database). A design file that cannot be read is logged and
+    /// skipped (it has no axis to record), and so is a row the database refuses (for example
+    /// a stored file of an entry that no longer exists).
     pub(in crate::db::sqlite) fn migrate_preview_axis_table(&self) -> Result<()> {
-        let existed = self.preview_axis_table_exists()?;
-        self.conn
-            .execute_batch(DIAGRAM_PREVIEW_AXES_TABLE_SQL)
-            .context("Failed to create diagram_preview_axes table")?;
-        if !existed {
-            self.backfill_preview_axes()?;
-        }
-        Ok(())
+        self.migrate_design_file_tables(DesignFileTables {
+            axes: true,
+            finish: true,
+            effects: true,
+        })
     }
 
-    /// Records the crystal axis of every entry whose stored design file (an attached `.psdd`;
-    /// the first one, in attachment order) turns the override on. Entries
-    /// without a design file, or whose file sets no axis, get no row.
-    fn backfill_preview_axes(&self) -> Result<()> {
-        let mut stmt = self
+    /// Creates the tables of `wanted` that do not exist yet and fills the new ones from the
+    /// stored design files, all in one transaction (see [`Self::migrate_preview_axis_table`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the transaction cannot start or commit, a table cannot be created,
+    /// or the backfill fails for a reason other than one unreadable or refused row.
+    pub(super) fn migrate_design_file_tables(&self, wanted: DesignFileTables) -> Result<()> {
+        let tx = self
             .conn
-            .prepare(
-                "SELECT dd.entry_id, af.name, af.content
-                 FROM attached_files af
-                 JOIN diagram_details dd ON dd.id = af.detail_id
-                 WHERE lower(af.name) LIKE '%.psdd'
-                 ORDER BY dd.entry_id, af.id",
-            )
-            .context("Failed to prepare the preview-axis backfill query")?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
-                ))
-            })
-            .context("Failed to run the preview-axis backfill query")?;
-        let mut done = std::collections::BTreeSet::new();
-        for row in rows {
-            let (entry_id, name, content) =
-                row.context("Failed to read a design file for the preview-axis backfill")?;
-            if !crate::local::is_native_design_name(&name) || !done.insert(entry_id) {
-                continue;
-            }
-            if let Some(axis) = crate::local::preview_axis_of_bytes(&content) {
-                self.set_preview_axis(entry_id, Some(axis))?;
-            }
+            .unchecked_transaction()
+            .context("Failed to start the design-file side-table migration")?;
+        let missing = DesignFileTables {
+            axes: wanted.axes && !Self::table_exists(&tx, "diagram_preview_axes")?,
+            finish: wanted.finish && !Self::table_exists(&tx, "diagram_surface_finish")?,
+            effects: wanted.effects && !Self::table_exists(&tx, "diagram_inclusion_effects")?,
+        };
+        if wanted.axes {
+            tx.execute_batch(DIAGRAM_PREVIEW_AXES_TABLE_SQL)
+                .context("Failed to create diagram_preview_axes table")?;
         }
-        Ok(())
+        if wanted.finish {
+            tx.execute_batch(SURFACE_FINISH_TABLES_SQL)
+                .context("Failed to create the surface finish tables")?;
+        }
+        if wanted.effects {
+            tx.execute_batch(DIAGRAM_INCLUSION_EFFECTS_TABLE_SQL)
+                .context("Failed to create diagram_inclusion_effects table")?;
+        }
+        if missing.any() {
+            backfill_from_design_files(&tx, missing)?;
+        }
+        tx.commit()
+            .context("Failed to commit the design-file side-table migration")
     }
 
     /// Records the crystal axis design `entry_id`'s own file sets; `None` removes it (the
@@ -97,39 +332,7 @@ impl Database {
     /// Returns an error if the write fails, including a `Some` for an `entry_id` that
     /// matches no `diagram_entries` row (the table's `FOREIGN KEY`).
     pub fn set_preview_axis(&self, entry_id: i64, axis: Option<PreviewAxis>) -> Result<()> {
-        match axis {
-            None => {
-                self.conn
-                    .execute(
-                        "DELETE FROM diagram_preview_axes WHERE entry_id = ?1",
-                        params![entry_id],
-                    )
-                    .with_context(|| {
-                        format!("Failed to clear the preview axis of diagram entry {entry_id}")
-                    })?;
-            }
-            Some(axis) => {
-                self.conn
-                    .execute(
-                        "INSERT INTO diagram_preview_axes (entry_id, tilt_deg, azimuth_deg, second_deg)
-                         VALUES (?1, ?2, ?3, ?4)
-                         ON CONFLICT(entry_id) DO UPDATE SET
-                            tilt_deg = excluded.tilt_deg,
-                            azimuth_deg = excluded.azimuth_deg,
-                            second_deg = excluded.second_deg",
-                        params![
-                            entry_id,
-                            f64::from(axis.tilt_deg),
-                            f64::from(axis.azimuth_deg),
-                            axis.second_deg.map(f64::from)
-                        ],
-                    )
-                    .with_context(|| {
-                        format!("Failed to store the preview axis of diagram entry {entry_id}")
-                    })?;
-            }
-        }
-        Ok(())
+        write_preview_axis(&self.conn, entry_id, axis)
     }
 
     /// The crystal axis design `entry_id`'s own file sets; `None` for a design without one
@@ -140,18 +343,16 @@ impl Database {
     ///
     /// Returns an error if the underlying query fails.
     pub fn preview_axis(&self, entry_id: i64) -> Result<Option<PreviewAxis>> {
-        if !self.preview_axis_table_exists()? {
-            return Ok(None);
-        }
-        self.conn
-            .query_row(
-                "SELECT tilt_deg, azimuth_deg, second_deg FROM diagram_preview_axes
-                 WHERE entry_id = ?1",
-                params![entry_id],
-                axis_of_row,
-            )
-            .optional()
-            .with_context(|| format!("Failed to read the preview axis of entry {entry_id}"))
+        tolerate_missing_table(
+            self.conn
+                .prepare_cached(
+                    "SELECT tilt_deg, azimuth_deg, second_deg FROM diagram_preview_axes
+                     WHERE entry_id = ?1",
+                )
+                .and_then(|mut stmt| stmt.query_row(params![entry_id], axis_of_row).optional()),
+            None,
+        )
+        .with_context(|| format!("Failed to read the preview axis of entry {entry_id}"))
     }
 
     /// Every design's own crystal axis, keyed by entry id: one query instead of one
@@ -162,36 +363,19 @@ impl Database {
     ///
     /// Returns an error if preparing or running the underlying query fails.
     pub fn all_preview_axes(&self) -> Result<BTreeMap<i64, PreviewAxis>> {
-        if !self.preview_axis_table_exists()? {
-            return Ok(BTreeMap::new());
-        }
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT tilt_deg, azimuth_deg, second_deg, entry_id FROM diagram_preview_axes
-                 ORDER BY entry_id",
-            )
-            .context("Failed to prepare the all-preview-axes query")?;
-        let rows = stmt
-            .query_map([], |row| Ok((row.get::<_, i64>(3)?, axis_of_row(row)?)))
-            .context("Failed to run the all-preview-axes query")?
-            .collect::<rusqlite::Result<BTreeMap<_, _>>>()
-            .context("Failed to read the stored preview axes")?;
-        Ok(rows)
-    }
-
-    /// Whether `diagram_preview_axes` exists in this database.
-    fn preview_axis_table_exists(&self) -> Result<bool> {
-        let found: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'diagram_preview_axes'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .context("Failed to look for the diagram_preview_axes table")?;
-        Ok(found.is_some())
+        tolerate_missing_table(
+            self.conn
+                .prepare_cached(
+                    "SELECT tilt_deg, azimuth_deg, second_deg, entry_id FROM diagram_preview_axes
+                     ORDER BY entry_id",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_map([], |row| Ok((row.get::<_, i64>(3)?, axis_of_row(row)?)))?
+                        .collect::<rusqlite::Result<BTreeMap<_, _>>>()
+                }),
+            BTreeMap::new(),
+        )
+        .context("Failed to read the stored preview axes")
     }
 }
 
@@ -300,6 +484,49 @@ mod tests {
         db.set_preview_axis(oriented, None).unwrap();
         db.migrate_preview_axis_table().expect("migrates again");
         assert_eq!(db.preview_axis(oriented).unwrap(), None);
+    }
+
+    /// A stored design file whose row cannot be written (its entry is gone) is skipped; the
+    /// designs after it still get their rows, the migration succeeds, and a table that is not
+    /// there reads as "no axis".
+    #[test]
+    fn a_row_that_cannot_be_stored_does_not_stop_the_backfill() {
+        use crate::local::{LOCAL_SOURCE_ID, import_native_design, oriented_design_text};
+
+        let db = Database::new(Some(":memory:")).expect("in-memory database opens");
+        let save = |file_name: &str| {
+            let text = oriented_design_text(true);
+            let imported = import_native_design(file_name, text.as_bytes()).expect("imports");
+            db.save_design(&imported.entry, &imported.detail, LOCAL_SOURCE_ID)
+                .expect("saves")
+        };
+        let first = save("first.psdd");
+        let second = save("second.psdd");
+        db.conn
+            .execute_batch("DROP TABLE diagram_preview_axes")
+            .expect("drops");
+        assert_eq!(db.preview_axis(second).unwrap(), None);
+        assert!(db.all_preview_axes().unwrap().is_empty());
+
+        // The first design's entry goes while the foreign keys are off, so its stored design
+        // file is still there and its axis row would break the foreign key.
+        db.conn
+            .execute_batch("PRAGMA foreign_keys = OFF")
+            .expect("foreign keys off");
+        db.conn
+            .execute("DELETE FROM diagram_entries WHERE id = ?1", params![first])
+            .expect("deletes");
+        db.conn
+            .execute_batch("PRAGMA foreign_keys = ON")
+            .expect("foreign keys on");
+
+        db.migrate_preview_axis_table()
+            .expect("one refused row does not fail the migration");
+        assert!(
+            db.preview_axis(second).unwrap().is_some(),
+            "the design after the refused one has its axis"
+        );
+        assert_eq!(db.all_preview_axes().unwrap().len(), 1);
     }
 
     #[test]

@@ -139,7 +139,7 @@ pub(super) fn cell_temporal_variance(ctx: &TemporalPoseContext, u: f32, v: f32) 
         temporal_returned += cell_returned_at_yaw_offset(ctx, offset_index, u, v);
     }
     let temporal_p = temporal_returned / SCINT_TEMPORAL_YAW_OFFSETS_DEG.len() as f32;
-    temporal_p.mul_add(-temporal_p, temporal_p)
+    temporal_p - temporal_p * temporal_p
 }
 
 /// Scintillation SPATIAL term: the contrast of the per-cell light-return fraction, as a 0-100
@@ -165,9 +165,7 @@ pub(super) fn spatial_scintillation_pct(
     if mean_frac <= 1e-4 {
         return 0.0;
     }
-    let variance = mean_frac
-        .mul_add(-mean_frac, cell_fraction_sum_sq / cell_count as f32)
-        .max(0.0);
+    let variance = (cell_fraction_sum_sq / cell_count as f32 - mean_frac * mean_frac).max(0.0);
     let std_dev = variance.sqrt();
     let coefficient_of_variation = std_dev / mean_frac;
     (coefficient_of_variation / (1.0 + coefficient_of_variation) * 100.0).clamp(0.0, 100.0)
@@ -196,7 +194,5 @@ pub(super) fn temporal_scintillation_pct(temporal_variance_sum: f32, cell_count:
 /// samples per cell to keep the cost down.
 #[must_use]
 pub(super) fn combine_scintillation_pct(spatial_pct: f32, temporal_pct: f32) -> f32 {
-    SCINT_TEMPORAL_WEIGHT
-        .mul_add(temporal_pct, SCINT_SPATIAL_WEIGHT * spatial_pct)
-        .clamp(0.0, 100.0)
+    (SCINT_TEMPORAL_WEIGHT * temporal_pct + SCINT_SPATIAL_WEIGHT * spatial_pct).clamp(0.0, 100.0)
 }

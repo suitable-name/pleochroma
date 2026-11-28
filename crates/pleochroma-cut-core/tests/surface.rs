@@ -7,45 +7,16 @@
 //! output: an empty surface map and default effects add no key, no table, no plane word and no
 //! version bump.
 
-use pleochroma::optics::{
-    inclusions::bragg::{DEFAULT_SEED, StructurePattern},
-    raytracer::surface::{FacetSurface, PolishPreset, SurfaceKind},
-};
+use pleochroma::optics::raytracer::surface::{FacetSurface, PolishPreset, SurfaceKind};
 use pleochroma_cut_core::{
-    Design, EdgeAbrasionEffects, Edit, History, InclusionEffects, MaterialSelection, PreformSpec,
-    RemapRounding, ScheduleState, StoneRenderEffects, StructureEffects, SurfaceFinish,
-    SurfaceGrade, TierFrosting, TierSurface,
-    native::{DesignExtras, design_from_str, design_to_string},
+    ConstraintTier, Design, Edit, History, PreformSpec, RemapRounding, ScheduleMeta, ScheduleState,
+    StoneRenderEffects, SurfaceFinish, SurfaceGrade, TierFrosting, TierSurface,
+    native::design_from_str,
 };
 
-/// The five-tier round brilliant these tests use: tier 1 is `-42` degrees at `0 4 8 12`,
-/// tier 2 is `-38` at `2 6 10 14`, tier 3 is `32` at `0 4 8 12`, tier 4 is `40` at `2 6 10 14`.
-fn fixture() -> Design {
-    const ASC: &str = "GemCad 5.0\n\
-         g 16 0.0\n\
-         y 4 n\n\
-         I 1.54\n\
-         a 90.000000 1.00000000 0 4 8 12 G Set girdle thickness\n\
-         a -42.000000 0.60000000 0 4 8 12 P1 Set stone size\n\
-         a -38.000000 0.55000000 2 6 10 14 P2 Set stone size\n\
-         a 32.000000 0.45000000 0 4 8 12 C1 Set stone size\n\
-         a 40.000000 0.40000000 2 6 10 14 C2 Set stone size\n";
-    let schedule = pleochroma_formats::asc::parse_asc(ASC).expect("fixture .asc must parse");
-    let mut design = Design::from_asc_schedule(PreformSpec::block(2.0, 1.0, 2.0), &schedule);
-    design.girdle_diameter_mm = Some(6.5);
-    design.material = MaterialSelection {
-        name: Some("Diamond".to_string()),
-        specific_gravity_override: None,
-        refractive_index_override: Some(1.54),
-        body_color_override: None,
-        body_color_bands_override: None,
-        absorption_path_scale_override: None,
-        color_pattern_override: None,
-        color_variant_override: None,
-    };
-    design.ensure_tier_ids();
-    design
-}
+mod common;
+
+use common::{fixture, native_text, version_lines};
 
 const fn grade(grade: SurfaceGrade) -> SurfaceFinish {
     SurfaceFinish::of_grade(grade)
@@ -59,16 +30,6 @@ fn set(design: &mut Design, index: usize, surface: Option<TierSurface>) -> Edit 
     design
         .apply_edit(Edit::SetTierSurface { index, surface })
         .expect("the tier exists")
-}
-
-fn native_text(design: &Design) -> String {
-    design_to_string(design, None, &DesignExtras::default()).expect("the design saves")
-}
-
-fn version_lines(text: &str) -> Vec<&str> {
-    text.lines()
-        .filter(|line| line.starts_with("version"))
-        .collect()
 }
 
 fn reload(text: &str) -> Design {
@@ -513,32 +474,165 @@ fn a_frosted_tier_takes_the_roughness_the_design_states_and_none_otherwise() {
     );
 }
 
-// ---- the render effects ----
-
-fn effects_with_everything() -> StoneRenderEffects {
-    StoneRenderEffects {
-        inclusions: Some(InclusionEffects {
-            density: 0.5,
-            turn_deg: Some(30.0),
-            ..InclusionEffects::of_preset("Fine Silk").expect("a preset")
-        }),
-        structure: Some(StructureEffects {
-            pattern: StructurePattern::Harlequin,
-            seed: 777,
-            size: Some(0.3),
-            color_low_nm: 450.0,
-            color_high_nm: 650.0,
-            purity: 0.07,
-            coverage: 0.6,
-        }),
-        edge_abrasion: EdgeAbrasionEffects {
-            width: 0.02,
-            alpha: 0.35,
-            halo_rq_nm: 12.0,
-        },
-        ..StoneRenderEffects::default()
-    }
+#[test]
+fn a_ground_grade_that_is_not_frosted_keeps_its_own_roughness() {
+    let mut design = fixture();
+    let solved = design.solve().expect("the fixture solves");
+    // The roughness stated for a frosted facet does not reach a facet that is not frosted.
+    let finish = SurfaceFinish {
+        ground_alpha: Some(0.1),
+        ..grade(SurfaceGrade::GroundCoarse)
+    };
+    set(&mut design, 1, Some(TierSurface::of_tier(finish)));
+    let ground: Vec<FacetSurface> = design
+        .facet_surfaces_from_solved(&solved)
+        .into_iter()
+        .filter(|word| *word != FacetSurface::IDEAL)
+        .collect();
+    assert_eq!(ground.len(), 4);
+    assert!(
+        ground
+            .iter()
+            .all(|word| word.is_ground() && (word.ground_alpha() - 0.5).abs() < 0.001)
+    );
 }
+
+#[test]
+fn a_girdle_frosted_by_the_effect_takes_the_stated_roughness() {
+    let mut design = fixture();
+    let solved = design.solve().expect("the fixture solves");
+    let rough = SurfaceFinish {
+        ground_alpha: Some(0.4),
+        ..grade(SurfaceGrade::Commercial)
+    };
+    // Tier 0 is the girdle; with the polished girdle its word is the polish.
+    set(&mut design, 0, Some(TierSurface::of_tier(rough)));
+    let polish = design.facet_surfaces_from_solved(&solved);
+    assert!(
+        polish
+            .iter()
+            .filter(|word| **word != FacetSurface::IDEAL)
+            .all(|word| !word.is_ground())
+    );
+
+    set_effects(
+        &mut design,
+        StoneRenderEffects {
+            girdle_frosted: true,
+            ..StoneRenderEffects::default()
+        },
+    );
+    let ground: Vec<FacetSurface> = design
+        .facet_surfaces_from_solved(&solved)
+        .into_iter()
+        .filter(|word| *word != FacetSurface::IDEAL)
+        .collect();
+    assert_eq!(ground.len(), 4);
+    assert!(
+        ground
+            .iter()
+            .all(|word| word.is_ground() && (word.ground_alpha() - 0.4).abs() < 0.001)
+    );
+}
+
+#[test]
+fn a_facet_entry_equal_to_its_tier_states_nothing() {
+    let same = tier_of(SurfaceGrade::Fine)
+        .with_facet(4.0, Some(grade(SurfaceGrade::Fine)))
+        .expect("the tier is not ideal");
+    assert!(
+        same.facets.is_empty(),
+        "a facet with the tier's own finish is not an exception"
+    );
+    assert_eq!(same.text(), "Fine");
+}
+
+#[test]
+fn entries_for_positions_the_tier_no_longer_has_are_not_counted() {
+    let mut design = fixture();
+    // Tier 1's facets are at 0 4 8 12; position 5 is none of them.
+    let stale = tier_of(SurfaceGrade::Ideal)
+        .with_facet(5.0, Some(grade(SurfaceGrade::Mirror)))
+        .expect("states a finish");
+    set(&mut design, 1, Some(stale));
+    assert!(!design.has_surface());
+    assert_eq!(design.tier_surface_text(1), "Ideal");
+
+    let live = tier_of(SurfaceGrade::Ideal)
+        .with_facet(4.0, Some(grade(SurfaceGrade::Mirror)))
+        .expect("states a finish");
+    set(&mut design, 1, Some(live));
+    assert!(design.has_surface());
+    assert_eq!(design.tier_surface_text(1), "Ideal, 1 facet differs");
+}
+
+#[test]
+fn the_gear_position_and_zero_are_one_facet_for_the_finish() {
+    let mut design = fixture();
+    let solved = design.solve().expect("the fixture solves");
+    // The fixture's gear has 16 teeth, so an entry at 16 is for the facet at 0.
+    let tier = tier_of(SurfaceGrade::Fine)
+        .with_facet(16.0, Some(grade(SurfaceGrade::Mirror)))
+        .expect("states a finish");
+    set(&mut design, 1, Some(tier));
+    let words: Vec<FacetSurface> = design
+        .facet_surfaces_from_solved(&solved)
+        .into_iter()
+        .filter(|word| *word != FacetSurface::IDEAL)
+        .collect();
+    let mirror = FacetSurface::from_preset(PolishPreset::Mirror, 0.3);
+    assert_eq!(words.len(), 4);
+    assert_eq!(words.iter().filter(|word| **word == mirror).count(), 1);
+}
+
+/// A tier without indices (the table) has one plane and no wheel position. It takes the tier's
+/// own finish, and a whole-tier frosting with a stated roughness grinds it.
+#[test]
+fn a_table_without_indices_carries_its_finish() {
+    const TABLE: usize = 0;
+    let mut design = Design::new(
+        PreformSpec::block(2.0, 1.0, 2.0),
+        ScheduleMeta::standard_round_brilliant(),
+        ConstraintTier::standard_round_brilliant(),
+    );
+    assert!(
+        design.tiers[TABLE].indices.is_empty(),
+        "the table has no indices"
+    );
+    let solved = design.solve().expect("the brilliant solves");
+    let finished = |design: &Design| -> Vec<FacetSurface> {
+        design
+            .facet_surfaces_from_solved(&solved)
+            .into_iter()
+            .filter(|word| *word != FacetSurface::IDEAL)
+            .collect()
+    };
+
+    set(&mut design, TABLE, Some(tier_of(SurfaceGrade::Commercial)));
+    assert_eq!(
+        finished(&design),
+        vec![FacetSurface::from_preset(PolishPreset::Commercial, 0.3)],
+        "the table's one plane carries the table's finish"
+    );
+
+    design
+        .apply_edit(Edit::SetTierFrosting {
+            index: TABLE,
+            frosting: Some(TierFrosting::Tier),
+        })
+        .expect("frosts");
+    let rough = SurfaceFinish {
+        ground_alpha: Some(0.4),
+        ..grade(SurfaceGrade::Commercial)
+    };
+    set(&mut design, TABLE, Some(TierSurface::of_tier(rough)));
+    let ground = finished(&design);
+    assert_eq!(ground.len(), 1, "the frosted table's one plane");
+    assert!(ground[0].is_ground());
+    assert!((ground[0].ground_alpha() - 0.4).abs() < 0.001);
+}
+
+// ---- the render effects ----
 
 fn set_effects(design: &mut Design, effects: StoneRenderEffects) -> Edit {
     design
@@ -546,134 +640,5 @@ fn set_effects(design: &mut Design, effects: StoneRenderEffects) -> Edit {
         .expect("effects always apply")
 }
 
-#[test]
-fn a_design_with_default_effects_writes_no_effects_table() {
-    let text = native_text(&fixture());
-    assert!(!text.contains("render_effects"));
-    assert!(!text.contains("edge_abrasion"));
-}
-
-#[test]
-fn inclusions_structure_and_edges_round_trip_through_the_native_file() {
-    let mut design = fixture();
-    set_effects(&mut design, effects_with_everything());
-    let text = native_text(&design);
-    assert!(text.contains("[render_effects.inclusions]"), "{text}");
-    assert!(text.contains("preset = \"Fine Silk\""), "{text}");
-    assert!(text.contains("[render_effects.structure]"), "{text}");
-    assert!(text.contains("pattern = \"Harlequin\""), "{text}");
-    assert!(text.contains("seed = 777"), "{text}");
-    assert!(text.contains("edge_abrasion_width = 0.02"), "{text}");
-    assert!(text.contains("edge_abrasion_alpha = 0.35"), "{text}");
-    // Unused parts are not written.
-    assert!(!text.contains("sheen"), "{text}");
-    assert_eq!(
-        version_lines(&text),
-        version_lines(&native_text(&fixture())),
-        "no version bump"
-    );
-
-    let loaded = reload(&text);
-    assert_eq!(loaded.render_effects, design.render_effects);
-    assert_eq!(native_text(&loaded), text, "saving again is byte-identical");
-}
-
-#[test]
-fn only_the_parts_that_are_set_are_written() {
-    let mut design = fixture();
-    set_effects(
-        &mut design,
-        StoneRenderEffects {
-            inclusions: InclusionEffects::of_preset("Rutilated"),
-            ..StoneRenderEffects::default()
-        },
-    );
-    let text = native_text(&design);
-    assert!(text.contains("[render_effects.inclusions]"), "{text}");
-    assert!(!text.contains("[render_effects.structure]"), "{text}");
-    assert!(!text.contains("edge_abrasion"), "{text}");
-    assert_eq!(
-        reload(&text).render_effects.inclusions,
-        InclusionEffects::of_preset("Rutilated")
-    );
-}
-
-#[test]
-fn an_unknown_preset_or_pattern_reads_as_not_set() {
-    let mut design = fixture();
-    set_effects(&mut design, effects_with_everything());
-    let text = native_text(&design)
-        .replace("\"Fine Silk\"", "\"Glitter Dust\"")
-        .replace("\"Harlequin\"", "\"Swirl\"");
-    let loaded = reload(&text);
-    assert_eq!(loaded.render_effects.inclusions, None);
-    assert_eq!(loaded.render_effects.structure, None);
-    assert!(loaded.render_effects.edge_abrasion.to_abrasion().active());
-}
-
-#[test]
-fn a_set_effects_edit_with_the_new_parts_is_one_undo_step() {
-    let mut design = fixture();
-    let before = design.clone();
-    let mut history = History::new();
-    history
-        .apply(
-            &mut design,
-            Edit::SetRenderEffects {
-                effects: effects_with_everything(),
-            },
-        )
-        .expect("applies");
-    assert!(design.render_effects.inclusion_spec().is_some());
-    assert!(design.render_effects.structure_spec().is_some());
-    assert!(design.render_effects.edge_abrasion().active());
-    assert!(history.undo(&mut design).expect("undoes"));
-    assert_eq!(design, before);
-    assert!(design.render_effects.is_default());
-}
-
-#[test]
-fn the_effects_are_sanitised_when_applied() {
-    let mut design = fixture();
-    let wild = StoneRenderEffects {
-        inclusions: Some(InclusionEffects {
-            density: 7.0,
-            ..InclusionEffects::of_preset("Fine Silk").expect("a preset")
-        }),
-        structure: Some(StructureEffects {
-            seed: DEFAULT_SEED,
-            coverage: 9.0,
-            ..effects_with_everything().structure.expect("set")
-        }),
-        edge_abrasion: EdgeAbrasionEffects {
-            width: 9.0,
-            alpha: 0.2,
-            halo_rq_nm: 0.0,
-        },
-        ..StoneRenderEffects::default()
-    };
-    set_effects(&mut design, wild);
-    let stored = design.render_effects;
-    assert_eq!(
-        stored.inclusions.expect("kept").density.to_bits(),
-        1.0f64.to_bits()
-    );
-    assert_eq!(
-        stored.structure.expect("kept").coverage.to_bits(),
-        1.0f64.to_bits()
-    );
-    assert_eq!(stored.edge_abrasion.width.to_bits(), 0.1f64.to_bits());
-}
-
-#[test]
-fn the_physics_parts_survive_a_rebuild_from_the_app_controls() {
-    let design_effects = effects_with_everything();
-    let from_controls =
-        StoneRenderEffects::from_render_values(0.5, true, 30.0, 120.0, None, false, 0.01);
-    assert_eq!(from_controls.inclusions, None);
-    let kept = from_controls.with_physics_of(&design_effects);
-    assert_eq!(kept.inclusions, design_effects.inclusions);
-    assert_eq!(kept.structure, design_effects.structure);
-    assert_eq!(kept.edge_abrasion, design_effects.edge_abrasion);
-    assert!(kept.c_axis_override_enabled);
-}
+#[path = "surface/tests_effects.rs"]
+mod tests_effects;

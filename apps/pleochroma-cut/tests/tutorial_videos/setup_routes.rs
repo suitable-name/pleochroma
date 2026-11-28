@@ -4,38 +4,36 @@
 
 use crate::{director::Film, pacing, routes::OPEN_DESIGN_CARD, support::app::pump, targets};
 use pleochroma_cut::{EditorModel, TemplateGalleryModel};
-use pleochroma_editor::guide::StageView;
 use slint::{ComponentHandle, Model};
 
 impl Film<'_> {
-    /// Brings the Edit view up by a click on its pill: the command bar's File menu lives there,
-    /// and the app starts on Live Render, which has no File button. Nothing is clicked when the
-    /// Edit view is already showing.
+    /// Brings the Design place up by a click on its pill: the command bar's File menu lives
+    /// there, and the Cutting Instructions and Files & Downloads places have no File button.
+    /// Nothing is clicked when the Design place is already showing.
     ///
     /// # Errors
     ///
-    /// The Edit pill is not on screen, or the click did not switch the view.
-    pub(crate) fn ensure_edit_view(&mut self) -> Result<(), String> {
-        if self.ui.get_active_tab() == 0 && self.ui.get_render_view_tab() == 1 {
+    /// The Design pill is not on screen, or the click did not show the Design place.
+    pub(crate) fn ensure_design_place(&mut self) -> Result<(), String> {
+        if self.ui.get_active_tab() == 0 {
             return Ok(());
         }
-        let pill = targets::edit_pill(&self.view()).ok_or("Edit tab is missing")?;
+        let pill = targets::design_pill(&self.view()).ok_or("Design tab is missing")?;
         self.click_and_invoke(&pill)?;
         pump(30);
-        if self.ui.get_active_tab() != 0 || self.ui.get_render_view_tab() != 1 {
+        if self.ui.get_active_tab() != 0 {
             // The header's content can change while the cursor is on its way (a design just
             // picked in the library fills in its title), which moves the pills under the click.
             // A pill that moved is clicked once more where it is now.
-            let again = targets::edit_pill(&self.view()).ok_or("Edit tab is missing")?;
+            let again = targets::design_pill(&self.view()).ok_or("Design tab is missing")?;
             if (again.x - pill.x).abs() > 1.0 || (again.y - pill.y).abs() > 1.0 {
                 self.click_and_invoke(&again)?;
                 pump(30);
             }
         }
-        if self.ui.get_active_tab() != 0 || self.ui.get_render_view_tab() != 1 {
-            return Err("the Edit tab click did not switch the view to Edit".to_owned());
+        if self.ui.get_active_tab() != 0 {
+            return Err("the Design tab click did not show the Design place".to_owned());
         }
-        self.stage_state.view = StageView::Edit;
         self.stage_state.view_switches += 1;
         self.hold(pacing::VIEW_SWITCH_HOLD)
     }
@@ -48,7 +46,7 @@ impl Film<'_> {
             .caption("Create a design to work on: File, New Design, a template, Create.");
         let editor = self.ui.global::<EditorModel>();
         if !editor.get_new_dialog_open() {
-            self.ensure_edit_view()?;
+            self.ensure_design_place()?;
             let file = targets::file_button(&self.view()).ok_or("File menu is missing")?;
             self.click_and_invoke(&file)?;
             self.hold(pacing::MENU_HOLD)?;

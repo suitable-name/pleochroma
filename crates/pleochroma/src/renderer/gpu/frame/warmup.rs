@@ -11,7 +11,7 @@ impl GpuFrameRenderer {
     ///
     /// # Errors
     ///
-    /// Those of [`Self::prepare_class_without_dispatch`], and [`GpuFrameError::DeviceLost`] when
+    /// Those of [`Self::prepare_class_without_dispatch`], and [`GpuFrameError::Declined`] when
     /// the device rejects a family's pipeline.
     pub(crate) fn warm_pipelines(
         &mut self,
@@ -38,8 +38,7 @@ impl GpuFrameRenderer {
         let validation = pollster::block_on(scope.pop());
         self.turn_in_progress = false;
         if let Some(error) = validation {
-            self.abandon_in_flight();
-            return Err(GpuFrameError::DeviceLost(format!(
+            return Err(GpuFrameError::Declined(format!(
                 "GPU preparation validation: {error}"
             )));
         }
@@ -92,13 +91,12 @@ impl GpuFrameRenderer {
         let validation = pollster::block_on(scope.pop());
         self.turn_in_progress = false;
         if let Some(error) = validation {
-            self.abandon_in_flight();
-            return Err(GpuFrameError::DeviceLost(format!(
+            return Err(GpuFrameError::Declined(format!(
                 "GPU preparation validation: {error}"
             )));
         }
-        if matches!(&result, Err(GpuFrameError::DeviceLost(_))) {
-            self.abandon_in_flight();
+        if let Err(error) = &result {
+            self.settle_after_error(error);
         }
         let class = result?;
         self.check_uncaptured_error()?;

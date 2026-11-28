@@ -101,7 +101,7 @@ fn saving_the_concave_fixture_records_its_concave_tiers_and_tool_lines() {
         ..Default::default()
     };
     let hits = db
-        .search_diagrams("", "All", "All", &range)
+        .search_diagrams("", None, None, &range)
         .expect("searches");
     assert!(hits.iter().any(|h| h.id == id), "has_concave must match");
     assert_eq!(db.entry_concave_tiers(id).expect("count"), 2);

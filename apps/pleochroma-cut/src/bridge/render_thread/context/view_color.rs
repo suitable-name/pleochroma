@@ -1,4 +1,4 @@
-//! The Live Render toolbar's quick colour change, as the render pipeline sees it.
+//! The picture toolbar's quick colour change, as the render pipeline sees it.
 //!
 //! A cutter can recolour the rendered stone from the toolbar without making a custom
 //! material. When the view shows the editor's open design with the render material linked
@@ -32,10 +32,10 @@ use pleochroma_cut_core::{
     material::{CUSTOM_VARIANT_KEY, VariantChoice},
 };
 
-/// Who a colour pick in the Live Render toolbar changes.
+/// Who a colour pick in the picture toolbar changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColorTarget {
-    /// The open design's own colour override: an undoable edit, like the Edit tab's
+    /// The open design's own colour override: an undoable edit, like the Stone tab's
     /// colour box.
     Design,
     /// Only the colour the view renders; the design and the catalogue are not touched.
@@ -143,7 +143,7 @@ impl ViewVariant {
     }
 }
 
-/// The Live Render toolbar's view-only color.
+/// The picture toolbar's view-only color.
 ///
 /// A color variant ([`Self::variant`]: a picked variant or a per-axis Custom Color) keeps every
 /// direction of a pleochroic stone and wins over the legacy fields. The legacy triple is a single

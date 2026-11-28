@@ -1,8 +1,8 @@
 //! Hand-written rows of the direct-invoke table for the color variants.
 //!
 //! The callbacks of the Stone tab's color combo, the per-direction Custom color editor,
-//! "Save as Variant...", the Color Variants section of the material editor and the Live Render
-//! color popup, called from a state where they apply and with an asserted effect.
+//! "Save as Variant...", the Color Variants section of the material editor and the picture's
+//! Color popup, called from a state where they apply and with an asserted effect.
 //!
 //! Like `rows_checked.rs`, a row here replaces the generated row with the same key (`all_rows` in
 //! `coverage.rs`); the callbacks with no generated row (the new ones) have only this one. Every
@@ -34,12 +34,12 @@ fn at(index: usize) -> i32 {
     i32::try_from(index).unwrap_or(i32::MAX)
 }
 
-/// The Edit view over the open design, so the Stone tab's controls apply to it.
-pub(super) fn edit_view(ui: &MainWindow) {
+/// The Design place over the open design with the Stone tab showing, so the Stone tab's controls
+/// apply to it.
+pub(super) fn show_stone_tab(ui: &MainWindow) {
     ui.set_active_tab(0);
     ui.invoke_active_tab_changed(0);
-    ui.set_render_view_tab(1);
-    ui.invoke_render_view_tab_changed(1);
+    ui.global::<ParametersModel>().invoke_show_panel(1);
     pump(150);
 }
 
@@ -66,7 +66,7 @@ fn option_named(options: impl Iterator<Item = String>, wanted: &str) -> Option<(
 ///
 /// The app has no such material, or the design did not take it.
 pub(super) fn design_on(ui: &MainWindow, wanted: &str) -> Result<(), String> {
-    edit_view(ui);
+    show_stone_tab(ui);
     let viewport = ui.global::<ViewportModel>();
     let _ = wait_until(Duration::from_secs(5), || {
         viewport.get_shows_editor_design()
@@ -404,7 +404,7 @@ fn open_requested(ui: &MainWindow) -> Result<(), String> {
 }
 
 /// "Apply Color" on the untouched editor of a plain sapphire stores a Custom Color: the Body Color
-/// combo then sits on "Custom...", the readout names it, and the Live Render dot is not black.
+/// combo then sits on "Custom...", the readout names it, and the picture's Color dot is not black.
 fn apply_requested(ui: &MainWindow) -> Result<(), String> {
     open_editor(ui, "sapphire")?;
     ui.global::<BodyColorEditorModel>().invoke_apply_requested();
@@ -434,16 +434,16 @@ fn apply_requested(ui: &MainWindow) -> Result<(), String> {
     if viewport.get_render_color_has_swatch() && is_lit(viewport.get_render_color_current()) {
         Ok(())
     } else {
-        Err("the Live Render dot of the applied Custom Color is black".to_owned())
+        Err("the picture's Color dot of the applied Custom Color is black".to_owned())
     }
 }
 
 // ---------------------------------------------------------------------------------------------
-// Zoning: the stone's own pattern (Stone tab, Live Render color popup)
+// Zoning: the stone's own pattern (Stone tab, the picture's Color popup)
 // ---------------------------------------------------------------------------------------------
 
 /// The design on a sapphire with the first typical pattern of its species applied, so the stone
-/// has a pattern of its own: the Stone tab offers "Reset to Material Pattern" and the Live Render
+/// has a pattern of its own: the Stone tab offers "Reset to Material Pattern" and the picture's
 /// color popup "Remove Zoning" (`Zoning.stone_pattern_overridden`). The states of
 /// `states_color.rs` use it too.
 ///
@@ -498,17 +498,18 @@ pub(super) fn settle_design(ui: &MainWindow) {
     pump(200);
 }
 
-/// The Stone tab's library branch: no design in the editor, the viewport showing a library design
-/// as the built-in sapphire (the "Show the Library Design As" pick). The Color pill of that tab
-/// is the one whose popup offers the zoning rows. Rust clears `shows_editor_design` only when the
-/// library preview is drawn, which the passes never wait for, so it is cleared here (the pick
-/// does nothing while it is set).
+/// The Stone tab's library branch: the picture shows a library design (`view_owner` 2, not the
+/// editor's design) as the built-in sapphire (the "Show the Library Design As" pick). The Color
+/// pill of that tab is the one whose popup offers the zoning rows. Rust sets the owner only when
+/// the library preview is drawn, which the passes never wait for, so it is set here (the pick does
+/// nothing while the editor's design is shown).
 ///
 /// # Errors
 ///
 /// The app offers no sapphire, or the stone shown is not zonable as one.
 pub(super) fn library_sapphire(ui: &MainWindow) -> Result<(), String> {
     let viewport = ui.global::<ViewportModel>();
+    viewport.set_view_owner(2);
     viewport.set_shows_editor_design(false);
     let (place, name) = option_named(
         viewport.get_material_options().iter().map(String::from),
@@ -602,7 +603,7 @@ fn reset_stone_pattern(ui: &MainWindow) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// ViewportModel: the Live Render color popup
+// ViewportModel: the picture's Color popup
 // ---------------------------------------------------------------------------------------------
 
 /// A row of the popup is a position in the list the popup showed: the first variant of a sapphire

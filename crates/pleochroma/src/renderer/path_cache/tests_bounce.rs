@@ -214,6 +214,47 @@ fn expand_follows_the_optics_tables_like_the_tracer() {
     }
 }
 
+/// After an internal reflection in an anisotropic stone every reflected child travels along the
+/// Poynting direction of its own (post-relabel) mode, as the tracer's `dispatch_bounce` leaves it.
+#[test]
+fn internal_reflection_children_follow_their_own_mode() {
+    let rig = Rig::cube_from_above(uniaxial_glass());
+    let prepared = PreparedMaterial::new(&rig.material);
+    let hero = hero_of(&prepared);
+    let ray = inside_ray();
+    let (hit, side) = hit_for(&rig, ray);
+    let (input, _) = prepare_bounce(
+        &hero,
+        &rig.planes,
+        state_of(ray, true),
+        ray,
+        &hit,
+        side,
+        None,
+    );
+    let children = expand(&input);
+    let mut checked = 0;
+    for child in children.iter().filter(|c| {
+        c.state.inside && matches!(c.kind, EventKind::Reflect | EventKind::TotalReflect)
+    }) {
+        let expected = crate::optics::raytracer::refraction::poynting_dir_for_mode(
+            &hero.ctx,
+            &input.geo,
+            child.state.k,
+            true,
+            child.state.is_ext,
+        );
+        assert!(
+            (child.s - expected).length() < 1.0e-6,
+            "mode ext = {}: {:?} vs {expected:?}",
+            child.state.is_ext,
+            child.s
+        );
+        checked += 1;
+    }
+    assert!(checked > 0, "the bounce reflects at least one child");
+}
+
 /// A mode below the probability floor is not a child; its energy is reported.
 #[test]
 fn a_near_zero_mode_is_dropped_and_its_energy_reported() {

@@ -4,7 +4,7 @@ use super::{
     SheetDetails, SheetLayout,
     diagram::render_cut_diagram,
     html::{base64_encode, cutting_sheet_html, html_escape, views_block},
-    layout::{material_label, template_instruction},
+    layout::{material_label, template_instruction_on_gear},
 };
 use pleochroma::{
     geometry::meet_solver::{Block, classify_blocks},
@@ -95,13 +95,15 @@ fn cutting_sheet_html_prints_a_custom_materials_own_refractive_index() {
     let solved = design.solve().expect("every tier is pinned");
     let custom = [custom_garnet(1.9)];
 
-    let with_catalogue = cutting_sheet_html(&design, &solved, None, &custom);
+    let with_catalogue = cutting_sheet_html(&design, &solved, None, &custom)
+        .expect("the solve has one entry per tier");
     assert!(
         with_catalogue.contains("<td>1.900 (My Garnet)</td>"),
         "{with_catalogue}"
     );
 
-    let without_catalogue = cutting_sheet_html(&design, &solved, None, &[]);
+    let without_catalogue =
+        cutting_sheet_html(&design, &solved, None, &[]).expect("the solve has one entry per tier");
     assert!(
         without_catalogue.contains(&format!(
             "<td>{:.3} (My Garnet)</td>",
@@ -159,8 +161,10 @@ fn material_label_is_absent_when_nothing_is_close() {
 fn cutting_sheet_html_contains_expected_rows() {
     let design = round_brilliant_design();
     let solved = design.solve().expect("every tier is pinned");
-    let html = cutting_sheet_html(&design, &solved, None, &[]);
-    let layout = SheetLayout::build(&design, &solved, &[], &SheetDetails::from_design(&design));
+    let html =
+        cutting_sheet_html(&design, &solved, None, &[]).expect("the solve has one entry per tier");
+    let layout = SheetLayout::build(&design, &solved, &[], &SheetDetails::from_design(&design))
+        .expect("the solve has one entry per tier");
 
     // No title on the fixture: the heading is "Cutting instructions".
     assert!(html.contains("<h1 class=\"title\">Cutting instructions</h1>"));
@@ -191,7 +195,7 @@ fn cutting_sheet_html_contains_expected_rows() {
         );
     }
     for row in &layout.sheet.rows {
-        let instruction = template_instruction(row);
+        let instruction = template_instruction_on_gear(row, design.meta.gear_teeth_abs());
         assert!(
             html.contains(&instruction_cell(&instruction)),
             "{instruction}"
@@ -230,7 +234,8 @@ fn cutting_sheet_html_contains_expected_rows() {
 fn angle_column_prints_the_positive_angle_magnitude() {
     let design = round_brilliant_design();
     let solved = design.solve().expect("every tier is pinned");
-    let html = cutting_sheet_html(&design, &solved, None, &[]);
+    let html =
+        cutting_sheet_html(&design, &solved, None, &[]).expect("the solve has one entry per tier");
     // "Pavilion Main" is authored at -41.0 degrees; its angle cell must
     // print the positive magnitude (41.00°), not a negative angle.
     assert!(
@@ -246,7 +251,8 @@ fn angle_column_prints_the_positive_angle_magnitude() {
 fn carat_weight_row_appears_only_when_girdle_diameter_is_set() {
     let design_no_mm = round_brilliant_design();
     let solved = design_no_mm.solve().expect("every tier is pinned");
-    let html_no_mm = cutting_sheet_html(&design_no_mm, &solved, None, &[]);
+    let html_no_mm = cutting_sheet_html(&design_no_mm, &solved, None, &[])
+        .expect("the solve has one entry per tier");
     assert!(!html_no_mm.contains("Carat weight"));
 
     let mut design_with_mm = round_brilliant_design();
@@ -254,7 +260,8 @@ fn carat_weight_row_appears_only_when_girdle_diameter_is_set() {
     // A carat weight needs a specific gravity too, so a material must be
     // named -- the same fixture cut-core's own header test uses.
     design_with_mm.material.name = Some("Diamond".to_string());
-    let html_with_mm = cutting_sheet_html(&design_with_mm, &solved, None, &[]);
+    let html_with_mm = cutting_sheet_html(&design_with_mm, &solved, None, &[])
+        .expect("the solve has one entry per tier");
     assert!(
         html_with_mm.contains("Carat weight (estimate)"),
         "{html_with_mm}"
@@ -268,17 +275,19 @@ fn carat_weight_row_appears_only_when_girdle_diameter_is_set() {
 fn mm_column_appears_only_when_girdle_diameter_is_set() {
     let design_no_mm = round_brilliant_design();
     let solved = design_no_mm.solve().expect("every tier is pinned");
-    let html_no_mm = cutting_sheet_html(&design_no_mm, &solved, None, &[]);
+    let html_no_mm = cutting_sheet_html(&design_no_mm, &solved, None, &[])
+        .expect("the solve has one entry per tier");
     assert!(!html_no_mm.contains("Mast (mm)"));
     assert!(
         !html_no_mm.contains("<tr><th>Size (W"),
-        "no millimetre size line"
+        "no millimeter size line"
     );
 
     let mut design_with_mm = round_brilliant_design();
     design_with_mm.girdle_diameter_mm = Some(6.5);
     let solved_mm = design_with_mm.solve().expect("every tier is pinned");
-    let html_with_mm = cutting_sheet_html(&design_with_mm, &solved_mm, None, &[]);
+    let html_with_mm = cutting_sheet_html(&design_with_mm, &solved_mm, None, &[])
+        .expect("the solve has one entry per tier");
     assert!(html_with_mm.contains("Mast (mm)"));
     assert!(
         html_with_mm.contains("<tr><th>Size (W \u{d7} L \u{d7} D)</th><td>6.50 \u{d7} "),
@@ -311,7 +320,8 @@ fn sections_match_classify_blocks_not_angle_sign() {
         ]
     );
 
-    let html = cutting_sheet_html(&design, &solved, None, &[]);
+    let html =
+        cutting_sheet_html(&design, &solved, None, &[]).expect("the solve has one entry per tier");
     // "Culet" sits at angle `-0.0` -- a naive sign-of-the-formatted-string
     // check would call that Crown (`-0.0` formats with no visible sign in
     // some locales, or as positive zero); `classify_blocks` reads the sign of
@@ -358,7 +368,8 @@ fn diagram_embedding_switches_on_the_option() {
     let solved = design.solve().expect("every tier is pinned");
     let image = render_cut_diagram(&design, &solved, 64, 32).expect("closes to a solid");
 
-    let with_image = cutting_sheet_html(&design, &solved, Some(&image), &[]);
+    let with_image = cutting_sheet_html(&design, &solved, Some(&image), &[])
+        .expect("the solve has one entry per tier");
     assert!(with_image.contains("data:image/png;base64,"));
     assert!(
         with_image.contains("<figure class=\"wide\"><img "),
@@ -368,7 +379,8 @@ fn diagram_embedding_switches_on_the_option() {
     assert!(!with_image.contains(NOTICE));
     assert_eq!(with_image.matches("<svg ").count(), 4, "the line drawings");
 
-    let without_image = cutting_sheet_html(&design, &solved, None, &[]);
+    let without_image =
+        cutting_sheet_html(&design, &solved, None, &[]).expect("the solve has one entry per tier");
     assert!(!without_image.contains("data:image/png;base64,"));
     assert!(!without_image.contains("<h3>Renderings</h3>"));
     assert_eq!(without_image.matches("<svg ").count(), 4);
@@ -408,7 +420,8 @@ fn html_escape_handles_unsafe_characters() {
 fn html_sheet_groups_each_concave_pair_in_one_tbody() {
     let design = Design::concave_fixture();
     let solved = design.solve().expect("the fixture's flat tiers solve");
-    let html = cutting_sheet_html(&design, &solved, None, &[]);
+    let html =
+        cutting_sheet_html(&design, &solved, None, &[]).expect("the solve has one entry per tier");
 
     let bodies: Vec<&str> = html
         .split("<tbody>")
@@ -461,7 +474,8 @@ fn html_sheet_groups_each_concave_pair_in_one_tbody() {
 fn html_sections_band_every_other_tier_starting_shaded() {
     let design = round_brilliant_design();
     let solved = design.solve().expect("every tier is pinned");
-    let html = cutting_sheet_html(&design, &solved, None, &[]);
+    let html =
+        cutting_sheet_html(&design, &solved, None, &[]).expect("the solve has one entry per tier");
     for heading in ["Pavilion", "Crown"] {
         let section = section_html(&html, heading);
         let rows: Vec<&str> = section.split("<tr").skip(1).collect();
@@ -484,7 +498,8 @@ fn html_sections_band_every_other_tier_starting_shaded() {
 fn html_rows_of_a_planar_design_follow_the_cutting_order() {
     let design = round_brilliant_design();
     let solved = design.solve().expect("every tier is pinned");
-    let html = cutting_sheet_html(&design, &solved, None, &[]);
+    let html =
+        cutting_sheet_html(&design, &solved, None, &[]).expect("the solve has one entry per tier");
 
     assert_eq!(
         label_cells(&html),
@@ -509,7 +524,8 @@ fn html_rows_keep_the_stored_order_inside_a_section() {
     let mut design = round_brilliant_design();
     design.tiers.reverse();
     let solved = design.solve().expect("every tier is pinned");
-    let html = cutting_sheet_html(&design, &solved, None, &[]);
+    let html =
+        cutting_sheet_html(&design, &solved, None, &[]).expect("the solve has one entry per tier");
     assert_eq!(
         label_cells(&html),
         ["Culet", "P1", "P2", "G1", "C1", "C2", "C3", "T"]
@@ -530,7 +546,8 @@ fn html_rows_keep_the_stored_order_inside_a_section() {
 fn html_rows_of_a_concave_design_follow_the_cutting_order_with_codes() {
     let design = Design::concave_fixture();
     let solved = design.solve().expect("the fixture's flat tiers solve");
-    let html = cutting_sheet_html(&design, &solved, None, &[]);
+    let html =
+        cutting_sheet_html(&design, &solved, None, &[]).expect("the solve has one entry per tier");
 
     let codes = design.tier_codes();
     let order = design.cutting_order();
@@ -576,7 +593,8 @@ fn html_rows_of_a_concave_design_follow_the_cutting_order_with_codes() {
 fn html_concave_rows_print_a_dash_for_the_mast() {
     let design = Design::concave_fixture();
     let solved = design.solve().expect("the fixture's flat tiers solve");
-    let html = cutting_sheet_html(&design, &solved, None, &[]);
+    let html =
+        cutting_sheet_html(&design, &solved, None, &[]).expect("the solve has one entry per tier");
     let masts = html
         .split("<table class=\"masts\">")
         .nth(1)
@@ -600,7 +618,8 @@ fn html_concave_rows_print_a_dash_for_the_mast() {
 fn html_index_cells_are_dash_separated_and_print_index_zero_as_the_gear() {
     let design = round_brilliant_design();
     let solved = design.solve().expect("every tier is pinned");
-    let html = cutting_sheet_html(&design, &solved, None, &[]);
+    let html =
+        cutting_sheet_html(&design, &solved, None, &[]).expect("the solve has one entry per tier");
     assert_eq!(design.meta.gear_teeth_abs(), 96);
     assert!(
         html.contains("<td class=\"indices\">96-12-24-36-48-60-72-84</td>"),
@@ -634,19 +653,25 @@ fn html_meet_cells_use_codes_without_the_tier_name() {
             "Pavilion Main".to_string(),
             "Crown Main".to_string(),
         ]);
-    let html = cutting_sheet_html(&design, &solved, None, &[]);
-    let layout = SheetLayout::build(&design, &solved, &[], &SheetDetails::from_design(&design));
+    let html =
+        cutting_sheet_html(&design, &solved, None, &[]).expect("the solve has one entry per tier");
+    let layout = SheetLayout::build(&design, &solved, &[], &SheetDetails::from_design(&design))
+        .expect("the solve has one entry per tier");
     let girdle = layout
         .sheet
         .rows
         .iter()
         .find(|row| row.code == "G1")
         .expect("the girdle row");
-    let instruction = template_instruction(girdle);
+    let gear_teeth = design.meta.gear_teeth_abs();
+    let instruction = template_instruction_on_gear(girdle, gear_teeth);
     assert!(!instruction.starts_with("Girdle:"), "{instruction}");
     assert!(html.contains(&instruction_cell(&instruction)), "{html}");
     // The cut-core instruction keeps the name in front; the template strips exactly that.
-    assert_eq!(girdle.instruction(), format!("Girdle: {instruction}"));
+    assert_eq!(
+        girdle.instruction_on_gear(gear_teeth),
+        format!("Girdle: {instruction}")
+    );
 }
 
 /// The millimetre figures of a concave tool in the mast table are the resolver's
@@ -670,9 +695,41 @@ fn html_tool_row_millimetres_use_the_stone_width_on_an_elongated_stone() {
         metrics.length_axis
     );
     let width_mm = design.yield_report(&solved).mm_per_unit.expect("scale") * metrics.width_axis;
-    let html = cutting_sheet_html(&design, &solved, None, &[]);
+    let html =
+        cutting_sheet_html(&design, &solved, None, &[]).expect("the solve has one entry per tier");
     for tier in &design.concave_tiers {
         let expected = format!("(D = {:.2} mm)", tier.diameter_ratio * width_mm);
         assert!(html.contains(&expected), "{expected} missing");
     }
+}
+
+/// A solve that does not belong to the design (here: no entry at all) is reported by every
+/// export, the ones that draw first included; none of them panics.
+#[test]
+fn every_export_reports_a_solve_that_does_not_fit_the_design() {
+    let design = round_brilliant_design();
+    let mismatch = pleochroma_cut_core::SolveMismatch {
+        expected_tiers: design.tiers.len(),
+        got_tiers: 0,
+    };
+    let sentence = mismatch.to_string();
+    let details = SheetDetails::default();
+    assert_eq!(
+        super::cutting_sheet_document(&design, &[], &[]),
+        Err(mismatch)
+    );
+    assert_eq!(
+        super::cutting_sheet_document_with_default(&design, &[], &[], None, &details),
+        Err(mismatch)
+    );
+    assert_eq!(
+        super::cutting_sheet_text_with(&design, &[], &[], &details),
+        Err(mismatch)
+    );
+    assert_eq!(cutting_sheet_html(&design, &[], None, &[]), Err(mismatch));
+    assert_eq!(
+        super::cutting_sheet_pdf(&design, &[], &[]),
+        Err(sentence.clone())
+    );
+    assert_eq!(super::diagram_export_png(&design, &[]), Err(sentence));
 }

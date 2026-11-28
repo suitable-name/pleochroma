@@ -1,75 +1,4 @@
 // ---------------------------------------------------------------------------------
-// nee_frosted_exterior_main
-// ---------------------------------------------------------------------------------
-
-struct NeeFrostedExteriorCase {
-    ext_normal: vec3<f32>,
-    rng_seed: u32,
-    bounce: u32,
-    _pad0: f32,
-    _pad1: f32,
-    _pad2: f32,
-    lambdas: array<f32, 8>,
-    stokes: array<vec4<f32>, 8>,
-    radiance_in: array<f32, 8>,
-}
-
-@group(0) @binding(73) var<storage, read> nee_frosted_cases: array<NeeFrostedExteriorCase>;
-@group(0) @binding(74) var<storage, read_write> nee_frosted_out: array<f32>;
-
-fn tf_nee_contribution_frosted_exterior(
-    lambdas: ptr<function, array<f32, 8>>,
-    ext_normal: vec3<f32>,
-    rng_seed: u32,
-    bounce: u32,
-    stokes: ptr<function, array<vec4<f32>, 8>>,
-    radiance: ptr<function, array<f32, 8>>,
-) {
-    let u0 = f32(hash_u32(rng_seed ^ hash_u32(bounce ^ FROSTED_NEE_ENV_DIR_U_STREAM))) / 4294967295.0;
-    let u1 = f32(hash_u32(rng_seed ^ hash_u32(bounce ^ FROSTED_NEE_ENV_DIR_V_STREAM))) / 4294967295.0;
-    let sample = tf_dist2d_sample(u0, u1, TF_HDR_IDENTITY_ROT);
-    if (sample.pdf <= 0.0) {
-        return;
-    }
-
-    let cos_light = dot(sample.dir, ext_normal);
-    if (cos_light <= 0.0) {
-        return;
-    }
-
-    let brdf_pdf = cos_light / PI;
-    let mis_weight = balance_heuristic(sample.pdf, brdf_pdf);
-    if (mis_weight <= 0.0) {
-        return;
-    }
-
-    let nee_common = brdf_pdf * mis_weight / sample.pdf;
-    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
-        let env_k = rgb_to_spectral_radiance(sample.rgb.x, sample.rgb.y, sample.rgb.z, (*lambdas)[k]);
-        (*radiance)[k] = fma((*stokes)[k].x * nee_common * env_k, 1.0, (*radiance)[k]);
-    }
-}
-
-@compute @workgroup_size(64)
-fn nee_frosted_exterior_main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
-    if (idx >= arrayLength(&nee_frosted_cases)) {
-        return;
-    }
-    let c = nee_frosted_cases[idx];
-    var lambdas = c.lambdas;
-    var stokes = c.stokes;
-    var radiance = c.radiance_in;
-    tf_nee_contribution_frosted_exterior(
-        &lambdas, c.ext_normal, c.rng_seed, c.bounce, &stokes, &radiance,
-    );
-    let base = idx * 8u;
-    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
-        nee_frosted_out[base + k] = radiance[k];
-    }
-}
-
-// ---------------------------------------------------------------------------------
 // nee_hg_scatter_main
 // ---------------------------------------------------------------------------------
 
@@ -94,7 +23,7 @@ fn tf_intersect_ray(origin: vec3<f32>, dir: vec3<f32>) -> HitInfo {
     var far_normal = vec3<f32>(0.0, 0.0, 0.0);
     var near_idx: u32 = 0u;
     var far_idx: u32 = 0u;
-    var result: HitInfo;
+    var result = HitInfo();
     let num_planes = arrayLength(&tf_planes);
     for (var i: u32 = 0u; i < num_planes; i = i + 1u) {
         let p = tf_planes[i];
@@ -236,7 +165,7 @@ fn tf_nee_contribution_hg_scatter(
     // Exterior direction the light sample leaves along (Snell's law). `sample.pdf` stays in
     // the interior measure that `tf_dist2d_sample` sampled; only the radiance lookup uses
     // the refracted direction.
-    let refracted_dir = normalize(n_inside_hero * sample.dir - fma(n_inside_hero, cos_i, -cos_t) * hit.normal);
+    let refracted_dir = normalize_or_zero(n_inside_hero * sample.dir - fma(n_inside_hero, cos_i, -cos_t) * hit.normal);
     let refracted_uv = hdr_direction_to_uv(hdr_world_to_map(refracted_dir, TF_HDR_IDENTITY_ROT));
     let env_rgb = tf_hdr_env_sample_bilinear(refracted_uv.x, refracted_uv.y);
 
@@ -248,7 +177,7 @@ fn tf_nee_contribution_hg_scatter(
     let sigma_s_abs = sigma_s / absorption_path_scale;
 
     let nee_common = t_unpol * phase_val * mis_weight / sample.pdf;
-    var nee_deposit: array<f32, 8>;
+    var nee_deposit: array<f32, 8> = array<f32, 8>();
     for (var k: u32 = 0u; k < 8u; k = k + 1u) {
         let transmittance_k = exp_poly(-(alphas[k] + sigma_s_abs) * hit_t_scaled);
         let env_k = rgb_to_spectral_radiance(env_rgb.x, env_rgb.y, env_rgb.z, (*lambdas)[k]);

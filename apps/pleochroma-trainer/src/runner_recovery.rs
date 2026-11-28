@@ -14,8 +14,7 @@ use std::{
 use pleochroma_ai::{
     env::{EnvExecution, GemstoneObservation, OBS_LAYOUT_VERSION, recovery::EpisodeSnapshot},
     model::{Checkpoint, GemstoneSetAttentionNetwork, Prng},
-    training::buffer::ReturnNormalizer,
-    training::imitation::IMITATION_OBJECTIVE_REVISION,
+    training::{buffer::ReturnNormalizer, imitation::IMITATION_OBJECTIVE_REVISION},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 

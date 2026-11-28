@@ -1,27 +1,12 @@
 //! Edits where the flat and concave tier lists meet: the shared-name rule on
 //! flat adds/modifies, and gear remaps of concave indices.
 
-use super::fixtures::{fresh_design, tier};
+use super::fixtures::{fresh_design, groove, tier};
 use crate::{
-    design::{ConcaveTier, ConcaveTool, Design, ToolMotion},
-    edit::{Edit, History, RemapRounding, ScheduleState},
+    design::Design,
+    edit::{Edit, EditRefusal, History, RemapRounding, ScheduleState},
 };
 use pleochroma::geometry::meet_solver::MeetConstraint;
-
-fn groove(indices: &[f64]) -> ConcaveTier {
-    ConcaveTier {
-        name: "Groove".to_owned(),
-        angle_deg: -40.0,
-        indices: indices.to_vec(),
-        instructions: String::new(),
-        tool: ConcaveTool::Cylinder,
-        tool_azimuth_deg: 0.0,
-        displacement: [0.0, 0.0, 0.1],
-        diameter_ratio: 0.5,
-        tool_angle_deg: None,
-        motion: ToolMotion::Reciprocating,
-    }
-}
 
 #[test]
 fn a_flat_tier_cannot_take_a_concave_tiers_name() {
@@ -90,7 +75,8 @@ fn remapping_wraps_a_concave_index_that_rounds_up_to_the_gear() {
             rounding: RemapRounding::Ceil,
         })
         .unwrap();
-    assert_eq!(design.concave_tiers[0].indices, vec![0.0, 0.0]);
+    // Positions the remap made equal are one position, so no two tools share a tooth.
+    assert_eq!(design.concave_tiers[0].indices, vec![0.0]);
     design.meta.gear_teeth = 80;
     design
         .validate_concave_tiers()
@@ -98,6 +84,113 @@ fn remapping_wraps_a_concave_index_that_rounds_up_to_the_gear() {
     design.meta.gear_teeth = 96;
     design.apply_edit(inverse).unwrap();
     assert_eq!(design.concave_tiers[0].indices, vec![0.0, 95.0]);
+}
+
+/// A concave tier cannot hold one tooth twice, the tooth count counting as tooth 0; the
+/// refusal leaves the design as it was.
+#[test]
+fn a_concave_tier_with_a_repeated_position_is_refused() {
+    let mut design = fresh_design();
+    let before = design.clone();
+    for indices in [&[12.0, 12.0][..], &[0.0, 96.0][..]] {
+        assert!(
+            design
+                .apply_edit(Edit::AddConcaveTier {
+                    index: 0,
+                    tier: groove(indices),
+                })
+                .is_err(),
+            "{indices:?}"
+        );
+    }
+    assert_eq!(design, before);
+}
+
+/// Adjacent teeth that a halved gear puts on one tooth become one position, in a flat tier
+/// and in a concave one, and the undo restores both lists as they were.
+#[test]
+fn a_remap_merges_positions_it_makes_equal() {
+    let mut design = fresh_design();
+    design
+        .apply_edit(Edit::AddTier {
+            index: 0,
+            tier: tier(
+                "P1",
+                -41.0,
+                MeetConstraint::ScaleReference(0.5),
+                &[8.0, 9.0, 40.0],
+            ),
+        })
+        .unwrap();
+    design
+        .apply_edit(Edit::AddConcaveTier {
+            index: 0,
+            tier: groove(&[2.0, 3.0]),
+        })
+        .unwrap();
+    let before = design.clone();
+    let inverse = design
+        .apply_edit(Edit::RemapIndices {
+            from_gear: 96,
+            to_gear: 48,
+            rounding: RemapRounding::Floor,
+        })
+        .unwrap();
+    assert_eq!(design.tiers[0].indices, vec![4.0, 20.0]);
+    assert_eq!(design.concave_tiers[0].indices, vec![1.0]);
+    design.apply_edit(inverse).unwrap();
+    assert_eq!(design.tiers[0].indices, before.tiers[0].indices);
+    assert_eq!(design.concave_tiers[0].indices, vec![2.0, 3.0]);
+}
+
+/// The gear reference is counted in teeth, so it scales with the wheel and the undo gives it
+/// back: every facet keeps its azimuth `(index + reference) / teeth`.
+#[test]
+fn a_remap_scales_the_gear_reference_with_the_wheel() {
+    let mut design = fresh_design();
+    design
+        .apply_edit(Edit::AddTier {
+            index: 0,
+            tier: tier("P1", -41.0, MeetConstraint::ScaleReference(0.5), &[8.0]),
+        })
+        .unwrap();
+    design.meta.gear_reference_angle = 4.0;
+    let before = design.clone();
+    let inverse = design
+        .apply_edit(Edit::RemapIndices {
+            from_gear: 96,
+            to_gear: 48,
+            rounding: RemapRounding::Nearest,
+        })
+        .unwrap();
+    assert_eq!(design.tiers[0].indices, vec![4.0]);
+    assert!((design.meta.gear_reference_angle - 2.0).abs() < 1e-12);
+    // (4 + 2) / 48 and (8 + 4) / 96 are the same azimuth.
+    design.apply_edit(inverse).unwrap();
+    assert_eq!(design, before);
+}
+
+/// A remap onto a wheel of no teeth is refused even when no concave tier is there to object.
+#[test]
+fn a_remap_onto_no_wheel_is_refused() {
+    let mut design = fresh_design();
+    design
+        .apply_edit(Edit::AddTier {
+            index: 0,
+            tier: tier("P1", -41.0, MeetConstraint::ScaleReference(0.5), &[8.0]),
+        })
+        .unwrap();
+    let before = design.clone();
+    assert!(
+        design
+            .apply_edit(Edit::RemapIndices {
+                from_gear: 96,
+                to_gear: 0,
+                rounding: RemapRounding::Nearest,
+            })
+            .is_err()
+    );
+    assert_eq!(design, before);
 }
 
 fn schedule(gear_teeth: i32) -> Edit {
@@ -148,33 +241,48 @@ fn a_smaller_gear_is_refused_while_a_concave_index_is_off_the_new_wheel() {
     assert_eq!(design.concave_tiers, before.concave_tiers);
 }
 
-/// The editor's gear change is a batch of the remap and the schedule: applying it works,
-/// whichever order its two edits are written in, and undoing it (the inverse batch grows
-/// the gear back before the indices are restored) works too.
+/// The editor's gear change is a batch of the remap and the schedule: applying it works, and
+/// undoing it (the inverse batch grows the gear back before the indices are restored) works too.
 #[test]
 fn a_remap_and_a_smaller_gear_in_one_batch_apply_and_undo() {
-    for edits in [vec![remap(80), schedule(80)], vec![schedule(80), remap(80)]] {
-        let mut design = fresh_design();
-        design
-            .apply_edit(Edit::AddConcaveTier {
-                index: 0,
-                tier: groove(&[0.0, 90.0]),
-            })
-            .unwrap();
-        let before = design.clone();
+    let mut design = design_with_a_groove_at_90();
+    let before = design.clone();
 
-        let inverse = design
-            .apply_edit(Edit::Batch(edits))
-            .expect("the batch fits the new wheel");
-        assert_eq!(design.meta.gear_teeth, 80);
-        assert_eq!(design.concave_tiers[0].indices, vec![0.0, 75.0]);
-        design
-            .validate_concave_tiers()
-            .expect("valid on the new gear");
+    let inverse = design
+        .apply_edit(Edit::Batch(vec![remap(80), schedule(80)]))
+        .expect("the batch fits the new wheel");
+    assert_eq!(design.meta.gear_teeth, 80);
+    assert_eq!(design.concave_tiers[0].indices, vec![0.0, 75.0]);
+    design
+        .validate_concave_tiers()
+        .expect("valid on the new gear");
 
-        design.apply_edit(inverse).expect("the undo applies");
-        assert_eq!(design, before);
-    }
+    design.apply_edit(inverse).expect("the undo applies");
+    assert_eq!(design, before);
+}
+
+/// The design's gear is the truth a remap starts from: a remap that names another gear is
+/// refused, also in a batch that has already changed the gear, and nothing changes.
+#[test]
+fn a_remap_from_a_gear_the_design_does_not_have_is_refused() {
+    let mut design = design_with_a_groove_at_90();
+    let before = design.clone();
+
+    let from_80 = Edit::RemapIndices {
+        from_gear: 80,
+        to_gear: 120,
+        rounding: RemapRounding::Nearest,
+    };
+    let refused = design
+        .apply_edit(from_80)
+        .expect_err("the design is on a 96 gear");
+    assert_eq!(refused.reason, EditRefusal::RemapMismatch);
+    // The gear change comes first, so the remap would start from 80, not the 96 it names.
+    let refused = design
+        .apply_edit(Edit::Batch(vec![schedule(80), remap(80)]))
+        .expect_err("the batch has changed the gear before the remap");
+    assert_eq!(refused.reason, EditRefusal::RemapMismatch);
+    assert_eq!(design, before);
 }
 
 /// A batch that shrinks the gear and leaves the concave indices where they were is refused
@@ -296,34 +404,30 @@ fn undoing_a_replacement_that_grew_the_gear_shrinks_it_back_without_a_refusal() 
 }
 
 /// A replacement that comes with the remap of the concave indices is checked at the end of the
-/// batch, so it applies whichever order its two edits are written in, and one undo takes the
-/// whole batch back exactly.
+/// batch, so it applies when the remap comes first, and one undo takes the whole batch back
+/// exactly.
 #[test]
 fn a_replacement_with_a_remap_in_one_batch_applies_and_undoes_exactly() {
     let base = design_with_a_groove_at_90();
-    for remap_first in [true, false] {
-        let mut design = base.clone();
-        let edits = if remap_first {
-            vec![remap(80), replacement(&base, 80)]
-        } else {
-            vec![replacement(&base, 80), remap(80)]
-        };
-        let mut history = History::new();
-        history
-            .apply(&mut design, Edit::Batch(edits))
-            .expect("the batch ends on a wheel the indices fit");
-        assert_eq!(design.meta.gear_teeth, 80);
-        assert_eq!(design.concave_tiers[0].indices, vec![0.0, 75.0]);
-        design
-            .validate_concave_tiers()
-            .expect("valid on the new gear");
+    let mut design = base.clone();
+    let mut history = History::new();
+    history
+        .apply(
+            &mut design,
+            Edit::Batch(vec![remap(80), replacement(&base, 80)]),
+        )
+        .expect("the batch ends on a wheel the indices fit");
+    assert_eq!(design.meta.gear_teeth, 80);
+    assert_eq!(design.concave_tiers[0].indices, vec![0.0, 75.0]);
+    design
+        .validate_concave_tiers()
+        .expect("valid on the new gear");
 
-        assert!(history.undo(&mut design).unwrap());
-        assert_eq!(design, base);
-        assert!(history.redo(&mut design).unwrap());
-        assert_eq!(design.meta.gear_teeth, 80);
-        assert_eq!(design.concave_tiers[0].indices, vec![0.0, 75.0]);
-    }
+    assert!(history.undo(&mut design).unwrap());
+    assert_eq!(design, base);
+    assert!(history.redo(&mut design).unwrap());
+    assert_eq!(design.meta.gear_teeth, 80);
+    assert_eq!(design.concave_tiers[0].indices, vec![0.0, 75.0]);
 }
 
 /// The same batch without the remap ends with the index still off the wheel: refused as a

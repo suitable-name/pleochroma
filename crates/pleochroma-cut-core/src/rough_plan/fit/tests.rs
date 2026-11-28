@@ -21,28 +21,7 @@ use crate::rough_plan::{
 
 /// A box design `width` (x) by `height` (y, the table normal) by `length` (z), centred on
 /// the origin; its volume and width are the box's own.
-pub(super) fn make_box_hull(entry_id: i64, width: f64, height: f64, length: f64) -> DesignHull {
-    let half_w = width * 0.5;
-    let half_h = height * 0.5;
-    let half_l = length * 0.5;
-    let vertices = vec![
-        [-half_w, -half_h, -half_l],
-        [-half_w, -half_h, half_l],
-        [-half_w, half_h, -half_l],
-        [-half_w, half_h, half_l],
-        [half_w, -half_h, -half_l],
-        [half_w, -half_h, half_l],
-        [half_w, half_h, -half_l],
-        [half_w, half_h, half_l],
-    ];
-    let volume = width * height * length;
-    DesignHull {
-        entry_id,
-        vertices,
-        volume,
-        width,
-    }
-}
+pub(super) use crate::rough_plan::shape::mesh_fixture::box_hull as make_box_hull;
 
 /// Asserts that `axes` are three orthonormal vectors forming a right-handed frame.
 pub(super) fn assert_rotation(axes: &[[f64; 3]; 3], tol: f64, what: &str) {
@@ -392,9 +371,7 @@ fn run_in_lanes(
     let chunks: Vec<&[DesignHull]> = hulls.chunks(hulls.len().div_ceil(lanes)).collect();
     let mut scores = Vec::new();
     for chunk in &chunks {
-        scores.extend(
-            screen_designs(coarse_region, chunk, settings, &mut |_| true).expect("screen chunk"),
-        );
+        scores.extend(screen_designs(coarse_region, chunk, &mut |_| true).expect("screen chunk"));
     }
     let chosen = shortlist(&scores, keep);
     let mut fits = Vec::new();
@@ -435,10 +412,7 @@ fn test_chunked_lanes_equal_sequential() {
     let scores: Vec<(i64, f64)> = {
         let mut all = Vec::new();
         for chunk in hulls.chunks(18) {
-            all.extend(
-                screen_designs(&coarse_region, chunk, &settings, &mut |_| true)
-                    .expect("screen chunk"),
-            );
+            all.extend(screen_designs(&coarse_region, chunk, &mut |_| true).expect("screen chunk"));
         }
         all
     };
@@ -545,8 +519,8 @@ fn test_screening_recall() {
     );
 
     // Screening really discards designs, and keeps the exhaustive top three.
-    let scores = screen_designs(&coarse_region, &hulls, &settings, &mut |_| true)
-        .expect("screening completes");
+    let scores =
+        screen_designs(&coarse_region, &hulls, &mut |_| true).expect("screening completes");
     let chosen = shortlist(&scores, 3);
     assert_eq!(chosen.len(), 48);
     for id in &exhaustive_ids {

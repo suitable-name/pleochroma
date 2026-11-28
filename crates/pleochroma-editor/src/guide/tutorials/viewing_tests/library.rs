@@ -1,6 +1,7 @@
 //! Walks of the lessons in `viewing/library.rs`.
 
 use super::{Sim, event, guide_named, read, viewing_events as events, walk};
+use crate::guide::Group;
 
 #[test]
 fn import_writes_a_file_then_imports_it() {
@@ -80,14 +81,10 @@ fn changing_a_filter_is_not_putting_everything_back() {
 }
 
 #[test]
-fn a_design_is_selected_then_loaded() {
+fn a_click_opens_a_design_then_the_lesson_reads_on() {
     walk(
         "library-load-design",
-        vec![
-            event(events::LIBRARY_DESIGN_SELECTED),
-            event(events::DESIGN_REPLACED),
-            read(),
-        ],
+        vec![event(events::DESIGN_REPLACED), read(), read()],
     );
 }
 
@@ -105,13 +102,34 @@ fn the_rough_planner_opens_and_plans() {
 }
 
 #[test]
-fn selecting_a_design_is_not_loading_it() {
+fn selecting_a_design_is_not_opening_it() {
     let guide = guide_named("library-load-design");
     let mut sim = Sim::start(&guide.starting_state);
     sim.fire(events::LIBRARY_DESIGN_SELECTED);
     assert!(
-        !sim.met(&guide.steps[1].goal),
-        "the load step waits for the design to replace the open one"
+        !sim.met(&guide.steps[0].goal),
+        "the open step waits for the design to replace the open one"
+    );
+}
+
+/// The click itself must open the design, so the step may not lock file actions (the guide would
+/// then leave the click to itself and nothing would open). The lesson is three steps: opening,
+/// where the opened design comes from, and what opening does not do.
+#[test]
+fn the_load_lesson_lets_the_click_open_the_design() {
+    let guide = guide_named("library-load-design");
+    let titles: Vec<&str> = guide.steps.iter().map(|step| step.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        [
+            "Open a design",
+            "Where the design comes from",
+            "What loading does not do"
+        ]
+    );
+    assert!(
+        guide.steps[0].allow.contains(&Group::FileOps),
+        "a click on a Catalog card opens its design only while file actions are allowed"
     );
 }
 

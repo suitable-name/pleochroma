@@ -2,7 +2,7 @@
 //!
 //! Lives here rather than in `apps/pleochroma-worker` because both it (`cert claim`) and
 //! `apps/pleochroma-cut` need to encode/decode these messages and run the same
-//! CA-fingerprint verification ([`PinnedCaVerifier`]) before ever sending the secret -- a
+//! CA-fingerprint verification (`PinnedCaVerifier`) before ever sending the secret -- a
 //! viewer must not depend on the server binary, and a security policy must not exist in
 //! two copies that can drift apart. The server-side registry (minting, hashing,
 //! constant-time compare, TTL sweep) has no viewer-side counterpart and stays in
@@ -10,16 +10,19 @@
 //! [`EnrollResponse`] from here. [`crate::token`] is shared for the same reason. See
 //! `apps/pleochroma-worker/src/enroll/mod.rs` for the full enrollment design: the token's
 //! security properties, its lifecycle, and why issuing is loopback-only.
+//!
+//! # Time limits
+//!
+//! [`claim`] and [`claim_any`] bound the whole exchange, not each read: the TLS handshake
+//! and the claim exchange of one connection together must finish within
+//! [`CLAIM_TOTAL_TIMEOUT`], however slowly the peer trickles bytes. [`claim_any`] also
+//! returns when its own deadline (connect time plus that) has passed.
 
-use crate::token;
-use rustls::{
-    CertificateError, DigitallySignedStruct, Error as RustlsError, RootCertStore, SignatureScheme,
-    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    pki_types::{CertificateDer, ServerName, UnixTime},
-};
+use crate::{framing, token};
+use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use std::{
-    fmt,
+    fmt, io,
     net::{SocketAddr, TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
     sync::{
@@ -28,17 +31,35 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use zeroize::{Zeroize, Zeroizing};
 
-/// Connect timeout and per-read/per-write socket timeout of [`claim`]: an enrollment
-/// exchange is a few small messages, so a listener that stalls longer is treated as dead.
+mod deadline;
+mod pin;
+#[cfg(test)]
+mod tests;
+
+use deadline::DeadlineTcp;
+use pin::PinnedCaVerifier;
+
+/// Connect timeout of [`claim`], and the longest any single read or write of an enrollment
+/// exchange may wait: an exchange is a few small messages, so a listener that stalls longer
+/// is treated as dead.
 const CLAIM_IO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long the TLS handshake and the claim exchange of one connection may take together.
+///
+/// The time counts from the moment the TCP connection is up. A peer that answers a byte at a
+/// time, each inside [`CLAIM_IO_TIMEOUT`], is still cut off here.
+pub const CLAIM_TOTAL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Cap on the reply [`claim`] will read. A `Claimed` reply is a few PEM blocks (a few
 /// KiB); nothing legitimate approaches this.
 const MAX_CLAIM_REPLY_LEN: u32 = 64 * 1024;
+
+/// Room for the encoded claim request: a variant tag and the 32-byte secret.
+const CLAIM_REQUEST_BUFFER: usize = 64;
 
 /// Length in bytes of the operator secret that authorises [`EnrollRequest::IssueAuthorized`].
 pub const OPERATOR_SECRET_LEN: usize = 32;
@@ -69,7 +90,7 @@ pub fn read_operator_secret(
         std::fs::read_to_string(&path)
             .map_err(|e| format!("could not read the operator secret {}: {e}", path.display()))?,
     );
-    crate::tls::fingerprint_from_hex(text.trim())
+    crate::hex::decode_array(text.trim())
         .map(Zeroizing::new)
         .ok_or_else(|| {
             format!(
@@ -90,7 +111,11 @@ pub fn write_operator_secret(
     pki_dir: &Path,
     secret: &[u8; OPERATOR_SECRET_LEN],
 ) -> Result<(), String> {
-    let mut text = Zeroizing::new(crate::tls::fingerprint_to_hex(secret));
+    // Every buffer that holds the secret's text is wiped when it drops; the line is built
+    // with room for its newline, so it never reallocates and leaves a copy behind.
+    let hex = Zeroizing::new(crate::hex::encode(secret));
+    let mut text = Zeroizing::new(String::with_capacity(hex.len() + 1));
+    text.push_str(&hex);
     text.push('\n');
     crate::tls::write_private_key_pem(&operator_secret_path(pki_dir), &text)
 }
@@ -192,139 +217,16 @@ impl fmt::Debug for EnrollResponse {
     }
 }
 
-/// Verifies the enrollment listener's presented certificate chain against a CA whose
-/// SHA-256 fingerprint matches [`Self::expected_ca_fingerprint`] -- never against a CA
-/// file on disk, since a claiming client has none yet.
-///
-/// This is certificate PINNING, a legitimate pattern `rustls` exposes
-/// `ClientConfig::dangerous()` specifically to support -- distinct from disabling
-/// verification. All cryptographic work (chain construction, signature verification) is
-/// still delegated to `rustls`/`rustls-webpki`/`ring`; this type only selects which
-/// presented certificate counts as "the CA", using the token's fingerprint.
-#[derive(Debug)]
-struct PinnedCaVerifier {
-    expected_ca_fingerprint: crate::tls::Fingerprint,
-    provider: Arc<rustls::crypto::CryptoProvider>,
-    /// Set when [`Self::verify_server_cert`] fails because no presented certificate
-    /// matched the pinned fingerprint -- the attacker-in-the-middle-shaped failure,
-    /// which [`claim`] reports distinctly from an ordinary handshake or connection
-    /// failure. A flag, not a richer `rustls::Error` variant, because
-    /// `verify_server_cert` must return a real `rustls::Error` with no generic
-    /// `Other(Box<dyn Error>)` constructor; `Arc<AtomicBool>` because
-    /// `ServerCertVerifier` requires `Send + Sync`.
-    ca_mismatch: Arc<AtomicBool>,
-}
-
-impl PinnedCaVerifier {
-    fn new(expected_ca_fingerprint: crate::tls::Fingerprint, ca_mismatch: Arc<AtomicBool>) -> Self {
-        Self {
-            expected_ca_fingerprint,
-            provider: Arc::new(rustls::crypto::ring::default_provider()),
-            ca_mismatch,
-        }
-    }
-}
-
-impl ServerCertVerifier for PinnedCaVerifier {
-    /// Finds, among the certificates the server presented (`intermediates`), the one
-    /// whose SHA-256 fingerprint matches the token's. If none matches, verification
-    /// fails outright -- no fallback to "trust it anyway" -- and [`Self::ca_mismatch`] is
-    /// set so [`claim`] can report this distinctly. Once found, a one-off
-    /// `RootCertStore` containing just that certificate is built and the rest of
-    /// chain/signature verification is delegated to `rustls`'s own `WebPkiServerVerifier`
-    /// against it -- see this type's doc comment for why that keeps this "pinning", not
-    /// "skipping verification".
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-        server_name: &ServerName<'_>,
-        ocsp_response: &[u8],
-        now: UnixTime,
-    ) -> Result<ServerCertVerified, RustlsError> {
-        let Some(pinned_ca) = intermediates
-            .iter()
-            .find(|c| crate::tls::fingerprint(c) == self.expected_ca_fingerprint)
-        else {
-            self.ca_mismatch.store(true, Ordering::SeqCst);
-            return Err(RustlsError::General(
-                "the server did not present a certificate chain containing the CA this \
-                 enrollment token commits to -- refusing to trust it (this is either the \
-                 wrong worker, or an attacker in the middle)"
-                    .to_string(),
-            ));
-        };
-
-        let mut roots = RootCertStore::empty();
-        roots.add(pinned_ca.clone()).map_err(|e| {
-            RustlsError::General(format!(
-                "the pinned CA certificate is not usable as a trust anchor: {e}"
-            ))
-        })?;
-        let verifier = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
-            .build()
-            .map_err(|e| {
-                RustlsError::General(format!("failed to build a verifier for the pinned CA: {e}"))
-            })?;
-
-        // The coordinator's fixed name first: a certificate issued since 0.12.0 carries it,
-        // so an address change never breaks pairing. A certificate without it (not migrated
-        // yet) is checked against the dialed name, as before.
-        let fixed = ServerName::try_from(crate::tls::COORDINATOR_TLS_NAME)
-            .map_err(|e| RustlsError::General(format!("invalid coordinator TLS name: {e}")))?
-            .to_owned();
-        match verifier.verify_server_cert(end_entity, intermediates, &fixed, ocsp_response, now) {
-            Err(RustlsError::InvalidCertificate(
-                CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
-            )) => verifier.verify_server_cert(
-                end_entity,
-                intermediates,
-                server_name,
-                ocsp_response,
-                now,
-            ),
-            other => other,
-        }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, RustlsError> {
-        Err(RustlsError::General(
-            "TLS 1.2 is not supported by the enrollment listener".to_string(),
-        ))
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, RustlsError> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
 /// A freshly claimed client-certificate bundle, still in memory.
 ///
 /// The same three PEM blocks `pleochroma-worker cert issue-client`/`cert claim` write to
 /// `ca.pem`/`client.pem`/`client.key`. Writing to disk (with the private key's
 /// permissions restricted -- see [`crate::tls::write_private_key_pem`]) is the caller's
 /// job, since where the bundle belongs is caller-specific.
+///
+/// `ca_pem` is checked before the bundle is returned: its first certificate is the CA
+/// whose fingerprint the token committed to, so a caller that stores it as its trust root
+/// stores the CA it was paired with.
 pub struct ClaimedBundle {
     /// PEM-encoded certificate authority that signs the server.
     pub ca_pem: String,
@@ -332,7 +234,8 @@ pub struct ClaimedBundle {
     pub client_cert_pem: String,
     /// Wrapped in [`Zeroizing`] since this is the client's private key, plaintext,
     /// having just crossed the wire. Overwritten as soon as the caller is done with it
-    /// rather than lingering in a freed heap allocation.
+    /// rather than lingering in a freed heap allocation. The frame it arrived in is wiped
+    /// as well.
     pub client_key_pem: Zeroizing<String>,
 }
 
@@ -352,8 +255,8 @@ impl fmt::Debug for ClaimedBundle {
 /// to render instead of parsing a generic string. Every variant maps to genuinely
 /// different advice for the user -- see [`fmt::Display`]'s impl below.
 ///
-/// `Debug` is written by hand: a malformed token's error can name a character of the token,
-/// so the token error is not printed.
+/// `Debug` is written by hand: a malformed token's error is not printed.
+#[non_exhaustive]
 pub enum ClaimError {
     /// `token` isn't a well-formed `GW1-...` string -- see [`token::TokenError`].
     InvalidToken(token::TokenError),
@@ -365,22 +268,30 @@ pub enum ClaimError {
     /// [`Self::CaFingerprintMismatch`] so a wrong address never gets alarming security
     /// wording, and a genuine impersonation never reads like "check your network".
     Connect {
+        /// The address that was dialed.
         addr: String,
+        /// Why the connection failed.
         source: std::io::Error,
     },
     /// The TLS handshake failed for a reason OTHER than the pinned CA fingerprint not
     /// matching (e.g. the pinned certificate itself failed ordinary `webpki`
-    /// validation). Not conflated with [`Self::CaFingerprintMismatch`]: this is not
-    /// evidence of impersonation.
+    /// validation, or the handshake did not finish within [`CLAIM_TOTAL_TIMEOUT`]). Not
+    /// conflated with [`Self::CaFingerprintMismatch`]: this is not evidence of
+    /// impersonation.
     Handshake {
+        /// The address that was dialed.
         addr: String,
+        /// Why the handshake failed.
         source: std::io::Error,
     },
     /// The security-relevant handshake failure: the server's certificate chain does not
     /// contain one matching the CA fingerprint this token commits to -- either the wrong
-    /// worker or an attacker in the middle (see [`PinnedCaVerifier`]). Its own variant so
-    /// callers must word this differently from an ordinary connection problem.
-    CaFingerprintMismatch { addr: String },
+    /// worker or an attacker in the middle. Its own variant so callers must word this
+    /// differently from an ordinary connection problem.
+    CaFingerprintMismatch {
+        /// The address that was dialed.
+        addr: String,
+    },
     /// A transport-level failure sending the claim request or reading the response,
     /// after a successful, correctly-pinned handshake.
     Protocol(String),
@@ -389,7 +300,8 @@ pub enum ClaimError {
     /// doc comment), so this crate cannot honestly report more than the server revealed.
     Refused,
     /// The server responded with something other than `Claimed`/`ClaimFailed` to a
-    /// `Claim` request -- a protocol/version mismatch rather than any of the above.
+    /// `Claim` request -- a protocol/version mismatch -- or with a `Claimed` bundle whose
+    /// CA is not the one the token commits to.
     UnexpectedResponse,
 }
 
@@ -423,7 +335,7 @@ impl fmt::Display for ClaimError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             // The error is not printed for a bad character: that would echo part of the token.
-            Self::InvalidToken(token::TokenError::InvalidCharacter(_)) => write!(
+            Self::InvalidToken(token::TokenError::InvalidCharacter) => write!(
                 f,
                 "not a valid enrollment token: it contains a character that is not allowed"
             ),
@@ -464,14 +376,17 @@ impl std::error::Error for ClaimError {
 /// Redeems `token` against the enrollment listener at `addr` (`host:port`).
 ///
 /// Decodes `token` (see [`crate::token`]), connects to `addr`, and verifies the listener
-/// against the CA fingerprint the token carries -- via [`PinnedCaVerifier`] -- *before*
+/// against the CA fingerprint the token carries -- via `PinnedCaVerifier` -- *before*
 /// ever sending the secret. Zeroizes its own copy of the secret immediately after
-/// sending it, and again when the decoded token is dropped. On success, returns the
+/// sending it, and again when the decoded token is dropped; the encoded request and the
+/// reply frame that holds the private key are wiped as well. On success, returns the
 /// bundle in memory; writing it to disk is the caller's job.
+///
+/// The handshake and the exchange together are bounded by [`CLAIM_TOTAL_TIMEOUT`].
 ///
 /// Never logs `token`, the decoded secret, or the claimed private key, on success or
 /// failure -- no `tracing`/`println!` call anywhere in this function or in
-/// [`PinnedCaVerifier`].
+/// `PinnedCaVerifier`.
 ///
 /// # Errors
 ///
@@ -491,10 +406,13 @@ pub fn claim(token: &str, addr: &str) -> Result<ClaimedBundle, ClaimError> {
         addr: addr.to_string(),
         source: e,
     })?;
-    claim_on_socket(tcp, server_name, &decoded, addr, None).map_err(|attempt| match attempt {
-        Attempt::Failed(e) => e,
-        // Only reachable with a gate, and `claim` passes none.
-        Attempt::Superseded => ClaimError::UnexpectedResponse,
+    let deadline = Instant::now() + CLAIM_TOTAL_TIMEOUT;
+    claim_on_socket(tcp, server_name, &decoded, addr, None, deadline).map_err(|attempt| {
+        match attempt {
+            Attempt::Failed(e) => e,
+            // Only reachable with a gate, and `claim` passes none.
+            Attempt::Superseded => ClaimError::UnexpectedResponse,
+        }
     })
 }
 
@@ -507,7 +425,8 @@ enum Attempt {
     Superseded,
 }
 
-/// The pinned-CA handshake and the claim exchange over an already connected `tcp`.
+/// The pinned-CA handshake and the claim exchange over an already connected `tcp`, all
+/// finished by `deadline`.
 ///
 /// `label` is the address text used in errors. With a `gate` (used by [`claim_any`]), the
 /// first attempt to finish the pinned handshake flips it and goes on to send the secret;
@@ -519,7 +438,11 @@ fn claim_on_socket(
     decoded: &token::EnrollToken,
     label: &str,
     gate: Option<&AtomicBool>,
+    deadline: Instant,
 ) -> Result<ClaimedBundle, Attempt> {
+    let protocol_failure =
+        |e: &dyn fmt::Display| Attempt::Failed(ClaimError::Protocol(e.to_string()));
+
     let ca_mismatch = Arc::new(AtomicBool::new(false));
     let verifier = Arc::new(PinnedCaVerifier::new(
         decoded.ca_fingerprint,
@@ -538,7 +461,7 @@ fn claim_on_socket(
                 source: std::io::Error::other(e),
             })
         })?;
-    let mut stream = rustls::StreamOwned::new(conn, tcp);
+    let mut stream = rustls::StreamOwned::new(conn, DeadlineTcp::new(tcp, deadline));
     if let Err(e) = stream.conn.complete_io(&mut stream.sock) {
         return Err(Attempt::Failed(if ca_mismatch.load(Ordering::SeqCst) {
             ClaimError::CaFingerprintMismatch {
@@ -555,36 +478,63 @@ fn claim_on_socket(
         return Err(Attempt::Superseded);
     }
 
-    // Send the secret, then immediately zeroize the request's own copy -- it shouldn't
-    // linger in memory longer than necessary. The caller's `decoded` wipes itself on drop.
+    // Send the secret, then immediately zeroize every copy this function made: the request
+    // and the encoded bytes (the framing layer wipes its own copy). The caller's `decoded`
+    // wipes itself on drop.
     let mut request = EnrollRequest::Claim {
         secret: *decoded.secret,
     };
-    let write_result = crate::messages::write_message(&mut stream, &request);
+    let mut encoded = Zeroizing::new([0u8; CLAIM_REQUEST_BUFFER]);
+    let write_result = match postcard::to_slice(&request, &mut encoded[..]) {
+        Ok(used) => framing::write_frame(&mut stream, used).map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
     if let EnrollRequest::Claim { secret } = &mut request {
         secret.zeroize();
     }
-    write_result.map_err(|e| Attempt::Failed(ClaimError::Protocol(e.to_string())))?;
+    drop(encoded);
+    write_result.map_err(|e| protocol_failure(&e))?;
 
+    // The reply carries the private key. Its frame is wiped when it drops, and a frame of
+    // at most `MAX_CLAIM_REPLY_LEN` is read into one allocation, so no stale copy is left
+    // behind by growth.
+    let frame = framing::read_frame_bounded_zeroizing(&mut stream, MAX_CLAIM_REPLY_LEN)
+        .map_err(|e| protocol_failure(&e))?;
     let response: EnrollResponse =
-        crate::messages::read_message_bounded(&mut stream, MAX_CLAIM_REPLY_LEN)
-            .map_err(|e| Attempt::Failed(ClaimError::Protocol(e.to_string())))?;
+        crate::messages::decode_control_frame(&frame).map_err(|e| protocol_failure(&e))?;
+    drop(frame);
 
     match response {
         EnrollResponse::Claimed {
             ca_pem,
             client_cert_pem,
             client_key_pem,
-        } => Ok(ClaimedBundle {
-            ca_pem,
-            client_cert_pem,
-            client_key_pem: Zeroizing::new(client_key_pem),
-        }),
+        } => {
+            let client_key_pem = Zeroizing::new(client_key_pem);
+            if !ca_pem_matches_pin(&ca_pem, &decoded.ca_fingerprint) {
+                return Err(Attempt::Failed(ClaimError::UnexpectedResponse));
+            }
+            Ok(ClaimedBundle {
+                ca_pem,
+                client_cert_pem,
+                client_key_pem,
+            })
+        }
         EnrollResponse::ClaimFailed => Err(Attempt::Failed(ClaimError::Refused)),
         EnrollResponse::Issued { .. } | EnrollResponse::IssueRefused { .. } => {
             Err(Attempt::Failed(ClaimError::UnexpectedResponse))
         }
     }
+}
+
+/// Whether the first certificate of `ca_pem` has the fingerprint `pin` -- the CA the token
+/// committed to. A caller stores this PEM as its trust root, so it must be that CA.
+fn ca_pem_matches_pin(ca_pem: &str, pin: &crate::tls::Fingerprint) -> bool {
+    let mut reader = ca_pem.as_bytes();
+    rustls_pemfile::certs(&mut reader)
+        .next()
+        .and_then(Result::ok)
+        .is_some_and(|cert| crate::tls::fingerprint(&cert) == *pin)
 }
 
 /// Connect timeout of each address [`claim_any`] tries.
@@ -613,6 +563,7 @@ impl fmt::Debug for ClaimAnyOutcome {
 /// code, then a wrong coordinator, then refused, unreachable and timed-out connections.
 /// No variant carries the token or any part of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ClaimAnyError {
     /// The address list was empty.
     NoAddresses,
@@ -685,14 +636,18 @@ impl ClaimAnyError {
     /// The plain reason one failed attempt stands for.
     fn from_claim_error(err: &ClaimError) -> Self {
         use std::io::ErrorKind;
+        let timed_out =
+            |kind: ErrorKind| matches!(kind, ErrorKind::TimedOut | ErrorKind::WouldBlock);
         match err {
             ClaimError::InvalidToken(_) => Self::InvalidCode,
             ClaimError::InvalidAddr(_) => Self::NoAddresses,
             ClaimError::Connect { source, .. } => match source.kind() {
-                ErrorKind::TimedOut | ErrorKind::WouldBlock => Self::AllTimedOut,
+                kind if timed_out(kind) => Self::AllTimedOut,
                 ErrorKind::ConnectionRefused => Self::Refused,
                 _ => Self::Unreachable,
             },
+            // A handshake that ran into the deadline is a timeout, not a TLS failure.
+            ClaimError::Handshake { source, .. } if timed_out(source.kind()) => Self::AllTimedOut,
             ClaimError::CaFingerprintMismatch { .. } => Self::WrongCoordinator,
             ClaimError::Refused => Self::CodeExpiredOrUsed,
             ClaimError::Handshake { .. }
@@ -702,15 +657,30 @@ impl ClaimAnyError {
     }
 }
 
+/// Keeps the more informative of the failures seen so far.
+fn keep_worse(worst: &mut Option<ClaimAnyError>, e: ClaimAnyError) {
+    if worst.as_ref().is_none_or(|w| e.rank() > w.rank()) {
+        *worst = Some(e);
+    }
+}
+
+/// How [`claim_any`] opens the TCP connection to one address.
+type Connect = dyn Fn(SocketAddr) -> io::Result<TcpStream> + Send + Sync;
+
 /// Redeems `token` against every address in `addrs` at once and keeps the first answer
 /// whose TLS handshake passes the CA pin the token carries.
 ///
-/// Each address gets [`CLAIM_ANY_CONNECT_TIMEOUT`] to connect. The first pinned handshake
-/// wins and is the only connection that sends the secret; the others are dropped without
-/// sending anything (a later address that finishes its handshake is dropped as well), so
-/// the one-time code is never spent on a losing connection. Once the winner has the secret
-/// out its outcome is final: a refusal from it is reported even if another address might
-/// have answered differently.
+/// Each address gets [`CLAIM_ANY_CONNECT_TIMEOUT`] to connect and then
+/// [`CLAIM_TOTAL_TIMEOUT`] for the handshake and the exchange together. The first pinned
+/// handshake wins and is the only connection that sends the secret; the others are dropped
+/// without sending anything (a later address that finishes its handshake is dropped as
+/// well), so the one-time code is never spent on a losing connection. Once the winner has
+/// the secret out its outcome is final: a refusal from it is reported even if another
+/// address might have answered differently.
+///
+/// The call returns by the time both limits have passed, whatever the addresses do: an
+/// address that trickles bytes is reported as a timeout, and its thread ends at its own
+/// deadline.
 ///
 /// Never logs or returns the token, the secret or the claimed key.
 ///
@@ -718,20 +688,35 @@ impl ClaimAnyError {
 ///
 /// See [`ClaimAnyError`]: one plain reason, the most informative among the addresses.
 pub fn claim_any(token: &str, addrs: &[SocketAddr]) -> Result<ClaimAnyOutcome, ClaimAnyError> {
+    let connect: Arc<Connect> =
+        Arc::new(|addr: SocketAddr| TcpStream::connect_timeout(&addr, CLAIM_ANY_CONNECT_TIMEOUT));
+    claim_any_with(token, addrs, CLAIM_TOTAL_TIMEOUT, &connect)
+}
+
+/// [`claim_any`] with the per-connection time limit and the way a connection is opened
+/// given, so the limits can be exercised without waiting for them.
+fn claim_any_with(
+    token: &str,
+    addrs: &[SocketAddr],
+    total: Duration,
+    connect: &Arc<Connect>,
+) -> Result<ClaimAnyOutcome, ClaimAnyError> {
     if addrs.is_empty() {
         return Err(ClaimAnyError::NoAddresses);
     }
     let decoded = Arc::new(token::decode(token).map_err(|_| ClaimAnyError::InvalidCode)?);
     let gate = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel::<Result<ClaimAnyOutcome, ClaimAnyError>>();
+    let give_up = Instant::now() + CLAIM_ANY_CONNECT_TIMEOUT + total;
 
     for &addr in addrs {
         let decoded = Arc::clone(&decoded);
         let gate = Arc::clone(&gate);
+        let connect = Arc::clone(connect);
         let tx = tx.clone();
         thread::spawn(move || {
             let label = addr.to_string();
-            let result = TcpStream::connect_timeout(&addr, CLAIM_ANY_CONNECT_TIMEOUT)
+            let result = connect(addr)
                 .map_err(|source| {
                     Attempt::Failed(ClaimError::Connect {
                         addr: label.clone(),
@@ -739,16 +724,9 @@ pub fn claim_any(token: &str, addrs: &[SocketAddr]) -> Result<ClaimAnyOutcome, C
                     })
                 })
                 .and_then(|tcp| {
-                    tcp.set_read_timeout(Some(CLAIM_IO_TIMEOUT))
-                        .and_then(|()| tcp.set_write_timeout(Some(CLAIM_IO_TIMEOUT)))
-                        .map_err(|source| {
-                            Attempt::Failed(ClaimError::Connect {
-                                addr: label.clone(),
-                                source,
-                            })
-                        })?;
                     let server_name = ServerName::IpAddress(addr.ip().into());
-                    claim_on_socket(tcp, server_name, &decoded, &label, Some(&gate))
+                    let deadline = Instant::now() + total;
+                    claim_on_socket(tcp, server_name, &decoded, &label, Some(&gate), deadline)
                 });
             let message = match result {
                 Ok(bundle) => Ok(ClaimAnyOutcome { bundle, addr }),
@@ -763,31 +741,29 @@ pub fn claim_any(token: &str, addrs: &[SocketAddr]) -> Result<ClaimAnyOutcome, C
     drop(tx);
 
     let mut worst: Option<ClaimAnyError> = None;
-    // The channel closes when every attempt thread has finished, so this ends by itself.
-    for message in rx {
-        match message {
-            Ok(outcome) => return Ok(outcome),
-            Err(e) => {
-                if worst.as_ref().is_none_or(|w| e.rank() > w.rank()) {
-                    worst = Some(e);
-                }
+    loop {
+        let left = give_up.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(Ok(outcome)) => return Ok(outcome),
+            Ok(Err(e)) => keep_worse(&mut worst, e),
+            // Every attempt thread has finished.
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            // Some attempt is still running past every limit it was given.
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                keep_worse(&mut worst, ClaimAnyError::AllTimedOut);
+                break;
             }
         }
     }
     Err(worst.unwrap_or(ClaimAnyError::Unreachable))
 }
 
-/// Connects to `addr`, trying each resolved address with [`CLAIM_IO_TIMEOUT`], and arms
-/// the same timeout as the socket's read and write deadline.
+/// Connects to `addr`, trying each resolved address with [`CLAIM_IO_TIMEOUT`].
 fn connect_with_timeout(addr: &str) -> std::io::Result<TcpStream> {
     let mut last_error = None;
     for candidate in addr.to_socket_addrs()? {
         match TcpStream::connect_timeout(&candidate, CLAIM_IO_TIMEOUT) {
-            Ok(stream) => {
-                stream.set_read_timeout(Some(CLAIM_IO_TIMEOUT))?;
-                stream.set_write_timeout(Some(CLAIM_IO_TIMEOUT))?;
-                return Ok(stream);
-            }
+            Ok(stream) => return Ok(stream),
             Err(e) => last_error = Some(e),
         }
     }
@@ -797,142 +773,4 @@ fn connect_with_timeout(addr: &str) -> std::io::Result<TcpStream> {
             "the address resolved to nothing",
         )
     }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn operator_secret_round_trips_through_its_file() {
-        let dir = std::env::temp_dir().join(format!(
-            "pleochroma-net-operator-secret-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let secret: [u8; OPERATOR_SECRET_LEN] = std::array::from_fn(|i| u8::try_from(i).unwrap());
-        write_operator_secret(&dir, &secret).unwrap();
-        assert_eq!(*read_operator_secret(&dir).unwrap(), secret);
-
-        std::fs::write(operator_secret_path(&dir), "not hex\n").unwrap();
-        assert!(read_operator_secret(&dir).is_err());
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn claim_rejects_an_invalid_token_before_ever_touching_the_network() {
-        // No listener at this address: a connection-error result would mean `claim`
-        // tried to connect before validating the token.
-        let err = claim("not-a-token", "127.0.0.1:1").unwrap_err();
-        assert!(matches!(err, ClaimError::InvalidToken(_)), "{err}");
-    }
-
-    #[test]
-    fn claim_rejects_an_address_with_no_port() {
-        let secret = [0u8; token::SECRET_LEN];
-        let fp: crate::tls::Fingerprint = std::array::from_fn(|i| u8::try_from(i).unwrap());
-        let token = token::encode(&secret, &fp);
-        let err = claim(&token, "worker-with-no-port").unwrap_err();
-        assert!(matches!(err, ClaimError::InvalidAddr(_)), "{err}");
-    }
-
-    /// A loopback address nothing listens on: bound, noted, closed again.
-    fn dead_addr() -> SocketAddr {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap()
-    }
-
-    fn sample_token() -> String {
-        let secret = [3u8; token::SECRET_LEN];
-        let fp: crate::tls::Fingerprint = std::array::from_fn(|i| u8::try_from(i).unwrap());
-        token::encode(&secret, &fp)
-    }
-
-    #[test]
-    fn claim_any_with_no_addresses_or_a_bad_code_fails_before_connecting() {
-        assert_eq!(
-            claim_any(&sample_token(), &[]).unwrap_err(),
-            ClaimAnyError::NoAddresses
-        );
-        assert_eq!(
-            claim_any("not-a-token", &[dead_addr()]).unwrap_err(),
-            ClaimAnyError::InvalidCode
-        );
-    }
-
-    #[test]
-    fn claim_any_with_only_dead_addresses_reports_refused_quickly() {
-        let started = std::time::Instant::now();
-        let err = claim_any(&sample_token(), &[dead_addr(), dead_addr()]).unwrap_err();
-        assert_eq!(err, ClaimAnyError::Refused, "{err}");
-        assert!(started.elapsed() < Duration::from_secs(4));
-    }
-
-    #[test]
-    fn claim_any_errors_have_plain_words_and_the_most_informative_one_wins() {
-        assert!(ClaimAnyError::CodeExpiredOrUsed.rank() > ClaimAnyError::WrongCoordinator.rank());
-        assert!(ClaimAnyError::WrongCoordinator.rank() > ClaimAnyError::Refused.rank());
-        assert!(ClaimAnyError::Refused.rank() > ClaimAnyError::AllTimedOut.rank());
-        let used = ClaimAnyError::CodeExpiredOrUsed.to_string();
-        assert!(used.contains("already used"), "{used}");
-        assert!(used.contains("someone else"), "{used}");
-        let timed_out = ClaimAnyError::AllTimedOut.to_string();
-        assert!(timed_out.contains("did not answer"), "{timed_out}");
-    }
-
-    #[test]
-    fn debug_output_never_shows_a_secret_or_the_key() {
-        let request = EnrollRequest::Claim { secret: [0x5a; 32] };
-        let text = format!("{request:?}");
-        assert!(text.contains("<redacted>"), "{text}");
-        assert!(!text.contains("90"), "{text}"); // 0x5a printed as a decimal byte
-        let operator = format!(
-            "{:?}",
-            EnrollRequest::IssueAuthorized {
-                name: "n".to_string(),
-                operator_secret: [0x5a; 32],
-            }
-        );
-        assert!(!operator.contains("90"), "{operator}");
-        let issued = format!(
-            "{:?}",
-            EnrollResponse::Issued {
-                token: "GW1-SECRET".to_string(),
-                expires_in_secs: 180,
-            }
-        );
-        assert!(!issued.contains("SECRET"), "{issued}");
-        let claimed = format!(
-            "{:?}",
-            ClaimedBundle {
-                ca_pem: "ca".to_string(),
-                client_cert_pem: "cert".to_string(),
-                client_key_pem: Zeroizing::new("PRIVATE-KEY".to_string()),
-            }
-        );
-        assert!(!claimed.contains("PRIVATE-KEY"), "{claimed}");
-        let bad = ClaimError::InvalidToken(token::TokenError::InvalidCharacter('Q'));
-        assert!(!format!("{bad:?}").contains('Q'));
-        assert!(!bad.to_string().contains('Q'));
-    }
-
-    #[test]
-    fn claim_error_display_distinguishes_ca_mismatch_from_an_ordinary_handshake_failure() {
-        let mismatch = ClaimError::CaFingerprintMismatch {
-            addr: "worker.lan:7879".to_string(),
-        }
-        .to_string();
-        let handshake = ClaimError::Handshake {
-            addr: "worker.lan:7879".to_string(),
-            source: std::io::Error::other("boom"),
-        }
-        .to_string();
-        assert_ne!(mismatch, handshake);
-        assert!(mismatch.contains("attacker in the middle"), "{mismatch}");
-        assert!(!handshake.contains("attacker in the middle"), "{handshake}");
-    }
 }

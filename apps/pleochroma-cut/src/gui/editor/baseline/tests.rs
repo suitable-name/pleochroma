@@ -41,6 +41,17 @@ fn a_late_solve_of_an_older_design_is_not_fed() {
     assert!(!feed_is_outdated(None, 10, 10));
 }
 
+/// A finish-only edit (haze, material) feeds the same masts again at the next generation, so the
+/// figures are scored under the new finish: that feed must never be dropped as outdated, in the
+/// middle of a design or right after it opened.
+#[test]
+fn a_finish_only_edit_refeeds_the_same_masts_at_the_new_generation() {
+    assert!(!feed_is_outdated(Some(7), 0, 8));
+    assert!(!feed_is_outdated(None, 7, 8));
+    // The re-fed generation then guards against the solve it replaced arriving late.
+    assert!(feed_is_outdated(Some(8), 0, 7));
+}
+
 #[test]
 fn an_age_reads_in_the_largest_whole_unit() {
     assert_eq!(age_text(0), "just now");
@@ -86,8 +97,8 @@ fn the_cells_follow_the_figures_with_their_tone() {
     assert_eq!(brilliance.tone, 1, "a large rise in brilliance is better");
     let warnings = cells
         .iter()
-        .find(|cell| cell.short_label == "Warn.")
-        .expect("the warning count is always shown");
+        .find(|cell| cell.short_label == "Prob. Facets")
+        .expect("the problem-facet count is always shown");
     assert_eq!(warnings.tone, 2, "a facet that appears is worse");
 }
 
@@ -170,8 +181,9 @@ fn sloped_profiles(base: f32) -> Vec<AxisProfile> {
                 let tilt = index as f32 - 90.0;
                 tilt.mul_add(tilt * 0.001, base)
             }),
-            windowing: std::array::from_fn(|index| 10.0 + index as f32 * 0.01),
-            extinction: std::array::from_fn(|index| 20.0 - index as f32 * 0.01),
+            windowing: std::array::from_fn(|index| (index as f32).mul_add(0.01, 10.0)),
+            extinction: std::array::from_fn(|index| (index as f32).mul_add(-0.01, 20.0)),
+            measured: true,
         })
         .collect()
 }

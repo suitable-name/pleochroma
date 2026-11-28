@@ -8,8 +8,9 @@
 //! [`pleochroma::optics::materials::GemMaterial::zoning`] is `serde(skip)`: a zoned material
 //! serialises exactly like an unzoned one (its `absorption` is the base zone's tensor), so
 //! `SceneState`, `BatchItem` and every pinned byte of a default build are untouched. The
-//! zones follow in a [`ZoningPayload`] (`ClientMessage::ZoningPayload`, enum index 9, appended
-//! last), written immediately BEFORE the request it belongs to; the receiving worker keeps it
+//! zones follow in a [`ZoningPayload`] (`ClientMessage::ZoningPayload`, enum index 9; the
+//! variants after it, up to index 13, were appended later), written immediately BEFORE the
+//! request it belongs to; the receiving worker keeps it
 //! by `request_id` and re-attaches the zones to the decoded scene
 //! (`ZoningPayload::attach_to_scene` / `attach_to_batch`).
 //!
@@ -59,6 +60,13 @@ pub const ZONING_TAIL: [u8; 3] = [0x5A, 0x4E, 0x01];
 /// The most materials one [`ZoningPayload`] carries (one per batch item, so
 /// [`super::MAX_BATCH_ITEMS`]).
 pub const MAX_ZONED_ENTRIES: usize = super::MAX_BATCH_ITEMS;
+
+/// The most absorption bands one band set of one zone may carry.
+///
+/// A band set is the ordinary, the extraordinary or the third direction. The cap is the one
+/// the worker puts on a material's own bands. Every band is evaluated
+/// for every path segment, so a count a peer chooses is a CPU cost it chooses.
+pub const MAX_ZONE_BANDS: usize = 8;
 
 /// One zoned material of a [`ZoningPayload`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -124,6 +132,20 @@ pub enum ZoningPayloadError {
         /// The offending target.
         item_id: Option<u32>,
     },
+    /// A zone of the payload carries more than [`MAX_ZONE_BANDS`] absorption bands in one
+    /// band set.
+    TooManyBands {
+        /// The offending target.
+        item_id: Option<u32>,
+        /// The most bands any one set of any zone carries.
+        count: usize,
+    },
+    /// The scene's plain `absorption` is not the payload's base zone, which it is documented
+    /// to equal (a viewer builds the material with `GemMaterial::with_zoning`).
+    BaseMismatch {
+        /// The offending target.
+        item_id: Option<u32>,
+    },
 }
 
 impl std::fmt::Display for ZoningPayloadError {
@@ -155,12 +177,22 @@ impl std::fmt::Display for ZoningPayloadError {
             }
             Self::MaterialNotPerMm { item_id } => write!(
                 f,
-                "the material of {} is not per-millimetre, so it cannot carry zones",
+                "the material of {} is not per-millimeter, so it cannot carry zones",
                 target(*item_id)
             ),
             Self::FluorescentScene { item_id } => write!(
                 f,
                 "{} has fluorescent emitters, which zoned materials do not support",
+                target(*item_id)
+            ),
+            Self::TooManyBands { item_id, count } => write!(
+                f,
+                "zones for {} carry {count} absorption bands in one set (at most {MAX_ZONE_BANDS})",
+                target(*item_id)
+            ),
+            Self::BaseMismatch { item_id } => write!(
+                f,
+                "the absorption of {} is not the base zone of its zones",
                 target(*item_id)
             ),
         }
@@ -171,8 +203,9 @@ impl std::error::Error for ZoningPayloadError {}
 
 /// Checks that `zoning` may be installed on `scene`'s material.
 ///
-/// The zones validate, the material is per-millimetre (zone lengths are millimetres) and the
-/// scene is not fluorescent.
+/// The zones validate and carry at most [`MAX_ZONE_BANDS`] bands per set, the material is
+/// per-millimetre (zone lengths are millimetres), the scene is not fluorescent, and the
+/// material's own `absorption` is the base zone's tensor.
 ///
 /// Installing is then just `scene.material.zoning = Some(zoning.clone())`: the material's
 /// `absorption` / `absorption_unit` are left as they arrived. The viewer built the material with
@@ -186,11 +219,32 @@ fn check(
     zoning
         .validate()
         .map_err(|error| ZoningPayloadError::Invalid { item_id, error })?;
+    let most_bands = std::iter::once(&zoning.base)
+        .chain(zoning.zones.iter().map(|zone| &zone.absorption))
+        .map(|zone| {
+            let tensor = &zone.tensor;
+            tensor
+                .o_ray
+                .len()
+                .max(tensor.e_ray.len())
+                .max(tensor.beta_ray.as_ref().map_or(0, Vec::len))
+        })
+        .max()
+        .unwrap_or(0);
+    if most_bands > MAX_ZONE_BANDS {
+        return Err(ZoningPayloadError::TooManyBands {
+            item_id,
+            count: most_bands,
+        });
+    }
     if scene.material.absorption_unit != AbsorptionUnit::PerMm {
         return Err(ZoningPayloadError::MaterialNotPerMm { item_id });
     }
     if !scene.fluorescence.is_empty() {
         return Err(ZoningPayloadError::FluorescentScene { item_id });
+    }
+    if scene.material.absorption != zoning.base.tensor {
+        return Err(ZoningPayloadError::BaseMismatch { item_id });
     }
     Ok(())
 }
@@ -322,16 +376,25 @@ impl ZoningPayload {
 ///
 /// # Errors
 ///
-/// [`NetError`] if encoding or writing fails.
+/// [`NetError`] if encoding or writing fails, and [`NetError::Framing`] with `FrameTooLarge`
+/// (before anything is written) if the encoding is over the control-frame bound every reader
+/// applies.
 pub fn write_zoning_payload<W: Write>(
     writer: &mut W,
     payload: &ZoningPayload,
 ) -> Result<(), NetError> {
-    super::write_message(
-        writer,
-        &super::ClientMessage::ZoningPayload(Box::new(payload.clone())),
-    )
+    // The encoding of `ClientMessage::ZoningPayload(Box::new(payload))` is the variant index
+    // and then the payload; writing it so does not clone the payload to box it (the test
+    // `the_payload_is_written_as_the_tagged_variant` pins the equality).
+    let body = postcard::to_allocvec(payload)?;
+    let mut bytes = Vec::with_capacity(body.len() + 1);
+    bytes.push(ZONING_PAYLOAD_VARIANT_INDEX);
+    bytes.extend_from_slice(&body);
+    super::codec::write_control_frame(writer, &bytes)
 }
+
+/// The `postcard` index of `ClientMessage::ZoningPayload`.
+const ZONING_PAYLOAD_VARIANT_INDEX: u8 = 9;
 
 /// Writes `hello` as one frame, appending [`ZONING_TAIL`] when `hello.zoning` is set.
 ///
@@ -408,14 +471,9 @@ mod tests {
         },
         *,
     };
-    use pleochroma::{
-        geometry::cuts::StandardGemCuts,
-        optics::{
-            absorption::AbsorptionTensor,
-            materials::GemMaterial,
-            raytracer::LightingPreset,
-            zoning::{Zone, ZoneAbsorption, ZoneShape},
-        },
+    use pleochroma::optics::{
+        absorption::AbsorptionTensor,
+        zoning::{Zone, ZoneAbsorption, ZoneShape},
     };
 
     fn zoned() -> ZonedAbsorption {
@@ -432,41 +490,11 @@ mod tests {
     }
 
     fn scene(zoning: Option<ZonedAbsorption>) -> SceneState {
-        let mut material = GemMaterial::diamond();
+        let mut scene = crate::messages::test_scene::scene(8, 8);
         if let Some(zoning) = zoning {
-            material = material.with_zoning(zoning);
+            scene.material = scene.material.with_zoning(zoning);
         }
-        SceneState {
-            engine: pleochroma::renderer::engine::EngineSpec::default(),
-            width: 8,
-            height: 8,
-            yaw: 0.4,
-            camera_roll: 0.0,
-            stone_shadow: false,
-            tray_reflection: 0.0,
-            hdr_orientation: pleochroma::renderer::env_map::HdrOrientation::default(),
-            estimator: pleochroma::optics::raytracer::Estimator::Branching,
-            pitch: 0.3,
-            distance: 3.0,
-            light_yaw: 0.85,
-            light_pitch: 0.95,
-            exposure: 1.0,
-            max_bounces: 4,
-            lighting_preset: LightingPreset::Daylight,
-            material,
-            planes: StandardGemCuts::standard_round_brilliant(),
-            girdle_frosted: false,
-            backdrop: 0.0,
-            environment: crate::scene::SceneEnvironment::Studio,
-            surface_glare: 1.0,
-            tools: Vec::new(),
-            fluorescence: pleochroma::optics::fluorescence::Fluorescence::default(),
-            head_shadow_deg: 16.0,
-            frosted_planes: Vec::new(),
-            effects: crate::scene::effects::SceneEffects::default(),
-            camera_pan: [0.0, 0.0],
-            stone_pose: [0.0, 0.0, 0.0],
-        }
+        scene
     }
 
     fn item(item_id: u32, zoning: Option<ZonedAbsorption>) -> BatchItem {
@@ -546,6 +574,22 @@ mod tests {
 
         assert!(ZoningPayload::for_scene(1, &scene(None)).is_none());
         assert!(ZoningPayload::for_batch(1, &[item(1, None)]).is_none());
+    }
+
+    /// The payload is written without cloning it into a boxed `ClientMessage`, and the bytes
+    /// are the ones the tagged variant encodes to.
+    #[test]
+    fn the_payload_is_written_as_the_tagged_variant() {
+        let payload = ZoningPayload::for_scene(5, &scene(Some(zoned()))).unwrap();
+        let mut direct = Vec::new();
+        write_zoning_payload(&mut direct, &payload).unwrap();
+        let mut tagged = Vec::new();
+        write_message(
+            &mut tagged,
+            &ClientMessage::ZoningPayload(Box::new(payload)),
+        )
+        .unwrap();
+        assert_eq!(direct, tagged);
     }
 
     /// Appended at the END of `ClientMessage`: every older variant keeps its index.
@@ -660,97 +704,63 @@ mod tests {
         );
     }
 
-    fn hello_with(zoning: bool) -> Hello {
-        let mut hello = Hello::viewer(PROTOCOL_VERSION, [1; 8], [2; 8]);
-        hello.accept_encodings = vec![PayloadEncoding::Raw];
-        hello.zoning = zoning;
-        hello
-    }
-
-    fn welcome_with(zoning: bool) -> Welcome {
-        Welcome {
-            protocol_version: PROTOCOL_VERSION,
-            build_hash: [3; 8],
-            source_hash: [4; 8],
-            render: None,
-            library: true,
-            tilt_curves: false,
-            registration: None,
-            payload_encoding: PayloadEncoding::Raw,
-            zoning,
-        }
-    }
-
-    /// The default-build bytes of a handshake message equal the zoning-build bytes when the
-    /// capability is off, and equal them plus the marker when it is on; the marker is the only
-    /// difference, and `write_message` (what a default build uses) never writes it.
+    /// A payload may not choose how many bands every path segment evaluates, and the scene's
+    /// own absorption must be the base zone it is documented to equal.
     #[test]
-    fn capability_encoding_is_the_old_bytes_plus_the_marker() {
-        for zoning in [false, true] {
-            let hello = hello_with(zoning);
-            let old = postcard::to_allocvec(&hello).unwrap();
-            let mut plain = Vec::new();
-            write_message(&mut plain, &hello).unwrap();
-            let mut ext = Vec::new();
-            write_hello_message(&mut ext, &hello).unwrap();
-            let (_, plain_body) = plain.split_at(4);
-            let (_, ext_body) = ext.split_at(4);
-            assert_eq!(
-                plain_body,
-                old.as_slice(),
-                "write_message never adds the marker"
-            );
-            let mut expected = old;
-            if zoning {
-                expected.extend_from_slice(&ZONING_TAIL);
-            }
-            assert_eq!(ext_body, expected.as_slice());
-        }
-    }
+    fn band_counts_are_capped_and_the_base_zone_must_match_the_material() {
+        use pleochroma::optics::absorption::AbsorptionBand;
 
-    #[test]
-    fn the_marker_round_trips_and_a_default_style_decode_ignores_it() {
-        let mut ext = Vec::new();
-        write_hello_message(&mut ext, &hello_with(true)).unwrap();
-        let body = &ext[4..];
-        // A zoning reader sees the bit ...
-        assert!(hello_from_bytes(body).unwrap().zoning);
-        // ... a default build's `from_bytes` decodes the same struct and ignores the tail.
-        let default_style: Hello = postcard::from_bytes(body).unwrap();
-        assert_eq!(default_style, hello_with(false));
-        // No marker, no bit.
-        let mut plain = Vec::new();
-        write_hello_message(&mut plain, &hello_with(false)).unwrap();
-        assert!(!hello_from_bytes(&plain[4..]).unwrap().zoning);
-    }
+        let band = AbsorptionBand::new(550.0, 20.0, 0.1);
+        let crowded = |count: usize| {
+            let mut zoning = zoned();
+            zoning.zones[0].absorption =
+                ZoneAbsorption::per_mm(AbsorptionTensor::isotropic(vec![band; count]));
+            zoning
+        };
 
-    #[test]
-    fn a_welcome_marker_is_split_off_and_nothing_else_is() {
-        let mut with = Vec::new();
-        write_welcome_message(&mut with, &welcome_with(true)).unwrap();
-        let (stripped, tail) = split_welcome_tail(with[4..].to_vec());
-        assert!(tail);
-        // What is left is exactly the pre-zoning encoding of the same struct.
+        let mut target = scene(None);
+        target.material.absorption_unit = AbsorptionUnit::PerMm;
+        let payload = ZoningPayload {
+            request_id: 1,
+            materials: vec![ZonedMaterialEntry {
+                item_id: None,
+                zoning: crowded(MAX_ZONE_BANDS + 1),
+            }],
+        };
         assert_eq!(
-            stripped,
-            postcard::to_allocvec(&welcome_with(false)).unwrap()
+            payload.attach_to_scene(&mut target),
+            Err(ZoningPayloadError::TooManyBands {
+                item_id: None,
+                count: MAX_ZONE_BANDS + 1
+            })
         );
+        assert!(target.material.zoning.is_none());
 
-        let mut without = Vec::new();
-        write_welcome_message(&mut without, &welcome_with(false)).unwrap();
-        let (unchanged, tail) = split_welcome_tail(without[4..].to_vec());
-        assert!(!tail);
-        assert_eq!(unchanged, without[4..].to_vec());
+        // At the cap, with a material built from the zones, the payload attaches.
+        let ok = crowded(MAX_ZONE_BANDS);
+        let mut built = scene(Some(ok.clone()));
+        built.material.zoning = None;
+        let payload = ZoningPayload {
+            request_id: 1,
+            materials: vec![ZonedMaterialEntry {
+                item_id: None,
+                zoning: ok,
+            }],
+        };
+        payload.attach_to_scene(&mut built).unwrap();
 
-        // Other trailing bytes are left in place, so the client's empty-remainder check still
-        // refuses them like the default handshake does.
-        let mut garbage = without[4..].to_vec();
-        garbage.push(0xEE);
-        let (kept, tail) = split_welcome_tail(garbage.clone());
-        assert!(!tail);
-        assert_eq!(kept, garbage);
-        let mut half_marker = without[4..].to_vec();
-        half_marker.extend_from_slice(&ZONING_TAIL[..2]);
-        assert!(!split_welcome_tail(half_marker).1);
+        // The material's absorption is not the payload's base zone.
+        let mut other = scene(Some(zoned()));
+        other.material.zoning = None;
+        other.material.absorption =
+            AbsorptionTensor::isotropic(vec![AbsorptionBand::new(600.0, 30.0, 0.5)]);
+        assert_eq!(
+            ZoningPayload::for_scene(1, &scene(Some(zoned())))
+                .unwrap()
+                .attach_to_scene(&mut other),
+            Err(ZoningPayloadError::BaseMismatch { item_id: None })
+        );
     }
+
+    mod handshake_tests;
 }

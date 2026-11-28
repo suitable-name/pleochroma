@@ -1,83 +1,15 @@
 // GPU struct-layout self-test kernel, driven by `renderer::gpu::layout_check`. Not a physics
 // kernel.
 //
-// The structs must match their Rust counterparts in `renderer::buffers` field for field. The
-// `_pad*` fields of the Rust structs are not declared here: WGSL derives offsets and padding from
-// field order and types (https://www.w3.org/TR/WGSL/#alignment-and-size), while `#[repr(C)]`
-// needs the padding written out. The kernel echoes every field to an output buffer, and
-// `layout_check` compares the raw bytes, padding included, which catches any mismatch.
-
-struct DispersionParams {
-    model_type: u32,
-    param_a: vec4<f32>,
-    param_b: vec4<f32>,
-    param_c: vec4<f32>,
-    c_axis_and_birefringence: vec4<f32>,
-    is_anisotropic: u32,
-    biaxial_delta_beta_alpha: f32,
-    has_biaxial_delta: u32,
-    // `.xyz` = `GemMaterial::alpha_axis`, `.w` = 1.0 when set, else 0. Read by `biaxial_axes` only.
-    a_axis_and_flag: vec4<f32>,
-}
-
-struct AbsorptionBand {
-    center_nm: f32,
-    width_nm: f32,
-    peak: f32,
-    // Domain this band is Gaussian in: 0 = wavelength, 1 = energy. See `optics::absorption`.
-    shape: u32,
-}
-
-// `renderer::buffers::GpuBiaxialCurves` (80 bytes), appended at offset 2720.
-struct GpuBiaxialCurves {
-    types: vec4<u32>,
-    alpha_a: vec4<f32>,
-    alpha_b: vec4<f32>,
-    gamma_a: vec4<f32>,
-    gamma_b: vec4<f32>,
-}
-
-// `renderer::buffers::GpuInclusionBlock` (304 bytes), appended at offset 2800.
-struct GpuInclusionBlock {
-    header: vec4<u32>,
-    fam_dir: array<vec4<f32>, 4>,
-    fam_params: array<vec4<f32>, 4>,
-    haze: vec4<f32>,
-    structure: array<vec4<f32>, 3>,
-    edge: vec4<f32>,
-    lattice: array<vec4<f32>, 3>,
-    scratch_up: vec4<f32>,
-    scratch_side: vec4<f32>,
-}
-
-struct GpuGemMaterial {
-    dispersion: DispersionParams,
-    crystal_system: u32,
-    optical_character: u32,
-    is_pleochroic: u32,
-    o_ray_band_count: u32,
-    e_ray_band_count: u32,
-    o_ray_bands: array<AbsorptionBand, 8>,
-    e_ray_bands: array<AbsorptionBand, 8>,
-    scattering_sigma_s: f32,
-    scattering_g: f32,
-    edge_rounding_radius: f32,
-    // Appended after the earlier fields so that no existing offset shifts. See
-    // `renderer::buffers::GpuGemMaterial`.
-    has_beta_ray: u32,
-    beta_ray_band_count: u32,
-    beta_ray_bands: array<AbsorptionBand, 8>,
-    absorption_path_scale: f32,
-    has_extraordinary_dispersion: u32,
-    extraordinary_model_type: u32,
-    extraordinary_param_a: vec4<f32>,
-    extraordinary_param_b: vec4<f32>,
-    // The zone table (592..2720) is echoed by `zoning/zone_table_echo.wgsl`. Here it is a
-    // 2128-byte placeholder (133 vec4) that only places the blocks after it, and it stays zero.
-    zones_skip: array<vec4<u32>, 133>,
-    biaxial_curves: GpuBiaxialCurves,
-    inclusions: GpuInclusionBlock,
-}
+// `build.rs` prepends the struct declarations of the production kernels (`AbsorptionBand` of
+// `transport_physics/03`, the zone table of `zoning/01_zone_table.wgsl`, and the zoned
+// `GpuGemMaterial` with its parts from `transport_bounce/02_scene_bindings.wgsl`), so this file
+// holds only the bindings and the entry point. The `_pad*` fields are not copied: WGSL derives
+// offsets and padding from field order and types
+// (https://www.w3.org/TR/WGSL/#alignment-and-size), while `#[repr(C)]` needs the padding written
+// out. The kernel echoes every named field to an output buffer, and `layout_check` compares the
+// raw bytes, padding included, which catches any mismatch. The zone table (592..2720) is echoed
+// by `zoning/zone_table_echo.wgsl`; here it is never written and stays zero.
 
 @group(0) @binding(0) var<storage, read> input_material: GpuGemMaterial;
 @group(0) @binding(1) var<storage, read_write> output_material: GpuGemMaterial;

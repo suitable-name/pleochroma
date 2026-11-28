@@ -29,7 +29,7 @@ import { ManipulateModel } from "models/manipulate.slint";
 import { ActivityModel, ActivityItem } from "models/activity.slint";
 import { OpticalModel } from "models/optical.slint";
 import { ViewportModel } from "models/viewport.slint";
-import { PhysicscolorModel, PhysicsRow, PhysicsAddOption, PhysicsTreatment } from "models/physics_color.slint";
+import { PhysicscolorModel, PhysicsRow, PhysicsAddOption, PhysicsTreatment, PhysicsFermiColumn, PhysicsFermiLevel, PhysicsCheckReason } from "models/physics_color.slint";
 import { DispersionEditorModel, DispersionView } from "models/dispersion_editor.slint";
 import { CrystalAxisEditorModel } from "components/material_editor/crystal_axis_row.slint";
 import { AxisCurvesModel } from "components/material_editor/axis_curves.slint";
@@ -41,8 +41,6 @@ import { RetargetModel, RetargetCandidateItem } from "models/retarget.slint";
 import { ExportModel } from "models/export.slint";
 import { SettingsModel } from "models/settings.slint";
 import { ParametersModel } from "models/parameters.slint";
-import { ParametersDockMetrics } from "components/parameters_panel/parameters_dock.slint";
-import { ParametersPanel } from "components/parameters_panel/parameters_panel.slint";
 import { RemoteWorkerModel, RemoteAvailabilityItem } from "models/remote_worker.slint";
 import { BatchModel } from "models/batch.slint";
 import { TiltModel, TiltVideoExportModel, TiltPosePreview } from "models/tilt.slint";
@@ -102,13 +100,14 @@ export {
     LightingPresetItem, WorkerItem, PerformanceFilterRow, EditorTierItem,
     OptimizeResultRow, OptimizeToneSwatches, GearRemapRow, RetargetRowItem,
     PhysicscolorModel, PhysicsRow, PhysicsAddOption, PhysicsTreatment,
+    PhysicsFermiColumn, PhysicsFermiLevel, PhysicsCheckReason,
     DispersionEditorModel, DispersionView,
     CrystalAxisEditorModel,
     AxisCurvesModel, InclusionFamiliesModel, FamilyRow, StructureParamsModel,
     CrystalAxisModel,
     RenderEffectsModel, SilkLine,
     SolidPreviewModel, ManipulateModel, OpticalModel, ViewportModel, RetargetModel, RetargetCandidateItem, ExportModel, SettingsModel,
-    // The Parameters dock's open/tab state -- see ui/models/parameters.slint.
+    // The side panel's open/tab state -- see ui/models/parameters.slint.
     ParametersModel,
     // The one remote-availability value (configured / reachable and render-capable).
     RemoteAvailabilityItem,
@@ -210,9 +209,9 @@ export {
 //    wrapped in a `Rectangle` with explicit `x`/`y` (see `global_shortcuts` below): an
 //    explicitly positioned child is excluded from its parent's constraint computation, and
 //    content that would overflow clips. Inside that wrapper, an overlay of fixed-size rows must
-//    not be a plain child of a viewport (`gem_viewport.slint`/`solid_viewport.slint` position
+//    not be a plain child of a viewport (`solid_viewport.slint` positions
 //    theirs with `x`/`y`), and a stack of fixed-size children uses `alignment: start`.
-// 2. Resizable sections (the Edit sub-tab's viewport|dock split and its tier-table|inspector
+// 2. Resizable sections (the Design place's viewport|panel split and its tier-table|inspector
 //    split) are sized by `SplitHandle` drags whose clamping lives in plain Slint expressions
 //    (`components/app/tab_3d_content.slint`, `editor_view.slint`); the result lands in
 //    `EditorModel.dock_width`/`inspector_height`.
@@ -220,10 +219,10 @@ export {
 export component MainWindow inherits Window {
     /// Currently loaded design's display name (bare .asc file name or catalogue title).
     /// Empty for brand-new, never-saved design. Set from native_io's Save/Open paths
-    /// and from tier_actions' New Design and Load Selected callbacks.
+    /// and from tier_actions' New Design callback and the library's open-on-click.
     in property <string> loaded_design_name: "";
 
-    // Leading "* " marker while the Edit tab has unsaved changes (EditorModel.is_dirty).
+    // Leading "* " marker while the open design has unsaved changes (EditorModel.is_dirty).
     title: (EditorModel.enabled && EditorModel.is_dirty ? "* " : "")
         + "Pleochroma Cut"
         + (root.loaded_design_name == "" ? "" : " — " + root.loaded_design_name);
@@ -239,12 +238,11 @@ export component MainWindow inherits Window {
     background: Theme.bg-darkest;
     default-font-family: "Segoe UI";
 
-    in-out property <int> active_tab: 0; // 0: 3D Gem, 1: Cutting Table, 2: Attachments
+    in-out property <int> active_tab: 0; // 0: Design, 1: Cutting Instructions, 2: Files & Downloads
     callback active_tab_changed(int);
-    in-out property <int> render_view_tab: 0;
-    callback render_view_tab_changed(int);
-    // Fired when the Edit sub-tab becomes the shown one, so the editor can take the
-    // shared 3D viewport back from a Library selection.
+    // "Hand the picture back to the editor's design": fired by "Back to <name>" in the side
+    // panel (a library design or a render job's view is on the picture) and by the commands that
+    // show the Design place for the editor's own design.
     callback edit_view_entered();
 
     callback open_user_manual();
@@ -272,19 +270,21 @@ export component MainWindow inherits Window {
     in property <string> toast_type: "info";
     in-out property <int> toast_generation: 0;
 
-    // Brings the 3D tab forward and shows tab `tab` of the Parameters dock: the View menu and the
-    // keyboard shortcuts (the palette does the same in Rust, `gui::commands::run`).
+    // Brings the Design place forward and shows tab `tab` of the side panel (0 Tiers, 1 Stone,
+    // 2 Lighting, 3 Render): the View menu and the keyboard shortcuts (the palette does the same in
+    // Rust, `gui::commands::run`).
     function show_parameters(tab: int) {
         if root.params_reachable {
             if root.active_tab != 0 {
                 root.active_tab = 0;
                 root.active_tab_changed(0);
             }
-            ParametersModel.show_tab(tab);
+            ParametersModel.show_panel(tab);
         }
     }
-    // Whether the dock can be brought up: it lives on the 3D tab, and while the worked-example
-    // guide locks the view tabs it is only reachable when that tab is already showing.
+    // Whether the panel can be brought up: it lives in the Design place, and while the
+    // worked-example guide locks the view tabs it is only reachable when that place is already
+    // showing.
     property <bool> params_reachable: root.active_tab == 0 || GuideModel.allows_view_tabs();
 
     // Window-derived state (layout metrics, the library's width-driven auto-collapse, which
@@ -296,14 +296,24 @@ export component MainWindow inherits Window {
     property <int> library_search_pulse: TutorialsModel.library_search_pulse;
     changed library_search_pulse => { header_toolbar.focus_search(); }
 
-    changed render_view_tab => {
-        if root.render_view_tab == 1 { root.edit_view_entered(); }
-        // Focus moves to this persistent ancestor before the outgoing view is removed. Slint
-        // clears focus on removal only for the removed item itself, so the old child could leave
-        // no focus behind. Done synchronously, so a timer never takes focus the user has moved.
+    // Focus moves to this persistent ancestor before the outgoing tab of the side panel is
+    // removed. Slint clears focus on removal only for the removed item itself, so the old child
+    // could leave no focus behind. Done synchronously, so a timer never takes focus the user has
+    // moved.
+    property <int> panel_tab_shown: ParametersModel.panel_tab;
+    changed panel_tab_shown => {
         if !win_state.other_overlay_open && !CommandPaletteModel.open && !EditorModel.write_confirm_open {
             global_shortcuts.focus();
         }
+    }
+
+    // The library search box took the keyboard focus (a click, Tab or Ctrl+F): what is typed
+    // filters the library list, so the list is unfolded. Only for now, like
+    // `TutorialsModel.show_library`: the saved choice is left alone, and `WindowState`'s width
+    // rule does not fold a list opened inside its band (it acts only when the rule starts or stops
+    // applying).
+    function unfold_library() {
+        LibraryModel.panel_collapsed = false;
     }
 
     // --- MENU BAR ---
@@ -432,33 +442,34 @@ export component MainWindow inherits Window {
                 activated => { CommandPaletteModel.open_palette(); }
             }
         }
-        // The Parameters dock tabs; each item brings the 3D tab forward first, like the palette's
-        // entries. Key combinations are labels only; the handler is `global_shortcuts` below.
+        // The side panel's look tabs; each item brings the Design place forward first, like the
+        // palette's entries. Key combinations are labels only; the handler is `global_shortcuts`
+        // below.
         Menu {
             title: "View";
             MenuItem {
                 title: "Stone Properties... (Ctrl+Alt+1)";
                 enabled: root.params_reachable;
-                activated => { root.show_parameters(0); }
+                activated => { root.show_parameters(1); }
             }
             MenuItem {
                 title: "Lighting & Environment... (Ctrl+Alt+2)";
                 enabled: root.params_reachable;
-                activated => { root.show_parameters(1); }
+                activated => { root.show_parameters(2); }
             }
             MenuItem {
                 title: "Render & Output... (Ctrl+Alt+3)";
                 enabled: root.params_reachable;
-                activated => { root.show_parameters(2); }
+                activated => { root.show_parameters(3); }
             }
             MenuItem {
-                title: ParametersModel.open ? "Fold the Parameters Panel Away" : "Show the Parameters Panel";
+                title: ParametersModel.open ? "Fold the Side Panel Away" : "Show the Side Panel";
                 enabled: root.params_reachable;
                 activated => {
                     if ParametersModel.open {
                         ParametersModel.collapse();
                     } else {
-                        root.show_parameters(ParametersModel.active_tab);
+                        root.show_parameters(ParametersModel.panel_tab);
                     }
                 }
             }
@@ -479,7 +490,7 @@ export component MainWindow inherits Window {
                 enabled: !BatchModel.tilt_batch_running;
                 activated => { LibraryModel.regenerate_all_tilt_curves(); }
             }
-            // The traced RI range of every design in "Mine" (`gui::batch::ri_range`).
+            // The traced RI range of every design in the library (`gui::batch::ri_range`).
             if GuideModel.shows_advanced(): MenuItem {
                 title: "Compute RI Ranges...";
                 enabled: !BatchModel.tilt_batch_running;
@@ -574,18 +585,12 @@ export component MainWindow inherits Window {
         height: 100%;
         active_tab <=> root.active_tab;
         active_tab_changed(v) => { root.active_tab_changed(v); }
-        render_view_tab <=> root.render_view_tab;
-        render_view_tab_changed(v) => { root.render_view_tab_changed(v); }
-        params_floating: win_state.params_floating;
         toast_visible <=> root.toast_visible;
         show_parameters(tab) => { root.show_parameters(tab); }
-        edit_view_entered() => { root.edit_view_entered(); }
-        // Ctrl+F outside the Edit view: what is typed filters the library list, so the list is
-        // unfolded first. Only for now, like `TutorialsModel.show_library`: the saved choice is
-        // left alone, and `WindowState`'s width rule does not fold a list opened inside its band
-        // (it acts only when the rule starts or stops applying).
+        // Ctrl+F: what is typed filters the library list, so the list is unfolded first
+        // (`unfold_library`).
         focus_search() => {
-            LibraryModel.panel_collapsed = false;
+            root.unfold_library();
             header_toolbar.focus_search();
         }
 
@@ -597,7 +602,6 @@ export component MainWindow inherits Window {
             height: 0px;
             window_width: root.width;
             active_tab: root.active_tab;
-            render_view_tab: root.render_view_tab;
             close_confirm_open: root.close_confirm_open;
             focus_main => { global_shortcuts.focus(); }
         }
@@ -627,6 +631,9 @@ export component MainWindow inherits Window {
             header_toolbar := HeaderToolbar {
                 compact: root.width < 1160px;
                 window_height: root.height;
+                // The search box took the keyboard focus: the library list unfolds, so what is
+                // typed shows its matches.
+                search_focused => { root.unfold_library(); }
                 // The export indicator was clicked: show the running export's popup again. Both
                 // dialogs are window-wide and float over every page, so neither moves the user
                 // (the same as every other way to open them).
@@ -666,7 +673,9 @@ export component MainWindow inherits Window {
                     spacing: 6px;
 
                     DetailHeaderView {
-                        compact: root.render_view_tab == 1 && EditorModel.enabled;
+                        // The one-line form while the editor's own design is on the picture; a
+                        // library design or a render job's view shows its title and chips.
+                        compact: ViewportModel.shows_editor_design && EditorModel.enabled;
                         // `user_collapsed`'s own default-collapse-under-900px-window
                         // fallback (see that property's doc comment) reads this.
                         window_height: root.height;
@@ -674,27 +683,22 @@ export component MainWindow inherits Window {
                         // comment for why it reads the WINDOW's width, not this
                         // column's).
                         window_width: root.width;
-                        // The places segment (Live Render, Edit, Cutting Instructions, Files &
-                        // Downloads) is at the header's right end; see `PlacesSegment`
+                        // The places segment (Design, Cutting Instructions, Files & Downloads) is
+                        // at the header's right end; see `PlacesSegment`
                         // (`components/app/tab_pill_row.slint`).
                         active_tab <=> root.active_tab;
                         active_tab_changed(v) => { root.active_tab_changed(v); }
-                        render_view_tab <=> root.render_view_tab;
-                        render_view_tab_changed(v) => { root.render_view_tab_changed(v); }
                     }
 
-                    // Tab 0: 3D Preview -- see `Tab3dContent` (`components/app/tab_3d_content.slint`).
+                    // Tab 0: the Design place -- see `Tab3dContent` (`components/app/tab_3d_content.slint`).
                     if root.active_tab == 0: Tab3dContent {
-                        render_view_tab: root.render_view_tab;
                         edit_wide: win_state.edit_wide;
-                        params_docked_live: win_state.params_docked_live;
-                        params_docked_edit: win_state.params_docked_edit;
-                        params_edit_extent: win_state.params_edit_extent;
                         guide_parked: win_state.guide_lifted;
                         window_height: root.height;
                         window_width: root.width;
                         recent_native_files: root.recent_native_files;
                         open_recent_native_file(path) => { root.open_recent_native_file(path); }
+                        edit_view_entered => { root.edit_view_entered(); }
                     }
 
                     // Tab 1: Cutting Instructions Table
@@ -707,9 +711,9 @@ export component MainWindow inherits Window {
             }
         }
 
-        // The guide's advance timer, and its floating panel wherever the wide Edit
+        // The guide's advance timer, and its floating panel wherever the wide Design
         // layout's own `GuidePanel` column (above) does not exist -- the narrow
-        // stack, Live Render, the catalogue tabs. Before the dialogs, so they cover it.
+        // stack, the catalogue tabs. Before the dialogs, so they cover it.
         // While a dialog is up the layer is `parked`: the guide card sits at the window's right
         // edge ABOVE every scrim (z 600), lit and clickable, so a lesson's step text and
         // Back/Next stay reachable -- see `WindowState.guide_lifted`.
@@ -722,19 +726,6 @@ export component MainWindow inherits Window {
             docked: win_state.guide_docked;
             parked: win_state.guide_lifted;
             right_reserve: win_state.guide_float_reserve;
-        }
-
-        // The Parameters panel where the window is too narrow to keep the viewport its minimum
-        // width beside it (see `WindowState.params_docked_live`/`params_docked_edit`): a non-modal
-        // card over the window's right edge, closed by its own button or Esc. Its rail stays beside
-        // the content. Explicit `x`/`y`, so it adds no layout constraint (see "Sizing notes").
-        // Under the dialogs, so they cover it.
-        if win_state.params_floating: ParametersPanel {
-            floating: true;
-            width: min(ParametersDockMetrics.open_width, root.width - 24px);
-            height: root.height - 24px;
-            x: root.width - self.width - 12px;
-            y: 12px;
         }
 
         // Cutting mode (Edit > Cutting Mode..., the command bar, the palette) covers the whole
@@ -826,9 +817,8 @@ export component MainWindow inherits Window {
             z: 700;
             cap_width: min(460px, win_state.toast_area_width - 32px);
             x: win_state.toast_area_x + (win_state.toast_area_width - self.width) / 2;
-            // `WindowState.toast_bottom` from the bottom edge (above the Edit info chip and
-            // HUD line, the Live Render hint pills, Cutting Mode's navigation row), else 12px
-            // from the top (`toast_at_top`).
+            // `WindowState.toast_bottom` from the bottom edge (above the picture's info chip and
+            // HUD line, Cutting Mode's navigation row), else 12px from the top (`toast_at_top`).
             y: win_state.toast_at_top ? 12px : parent.height - self.height - win_state.toast_bottom;
             text: root.toast_message;
             is_visible: root.toast_visible;

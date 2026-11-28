@@ -81,6 +81,8 @@ const NOT_YET_EVALUATED: EvaluatedMetrics = EvaluatedMetrics {
         extinction_pct: 0.0,
         doubling_arcmin: 0.0,
         aset: None,
+        measured: false,
+        fire_and_scintillation_measured: false,
     },
     graph_brilliance: [0.0; 19],
     graph_extinction: [0.0; 19],

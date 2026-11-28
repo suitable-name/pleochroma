@@ -44,6 +44,8 @@ pub struct RenderJobMeta {
     pub started_at: Option<i64>,
     /// Unix seconds when the job last stopped for good (done, failed or cancelled).
     pub finished_at: Option<i64>,
+    /// How many edits the row has had. An edit is written only while the row still has the revision it was seeded from.
+    pub revision: u32,
 }
 
 /// A complete render job including its frozen snapshot.

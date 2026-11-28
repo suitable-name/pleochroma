@@ -8,7 +8,9 @@
 //! # Three tiers of camera response ([`ResponseTier`])
 //!
 //! 1. **Measured**: [`CameraResponse::from_csv`] imports `wavelength, r, g, b` rows of any
-//!    spacing and resamples them linearly onto the grid.
+//!    spacing and resamples them linearly onto the grid (finer tables are averaged over the
+//!    grid cell; a camera response and a backlight are zero outside the file's range, a
+//!    reference filter's transmission holds its end values).
 //! 2. **Filter calibrated**: [`calibrate_from_filters`] solves for the 3 x 81 matrix from at
 //!    least [`MIN_REFERENCE_FILTERS`] reference filters of known transmission, photographed in
 //!    the rig. Regularised non-negative least squares with a second-difference smoothness prior;
@@ -44,8 +46,8 @@ pub use backlight::{
     BacklightFit, BacklightSource, BacklightSpectrum, SpectralTilt, fit_white_point_tilt,
 };
 pub use calibrate::{
-    CalibrationReport, LAMBDA_GRID_LEN, MIN_REFERENCE_FILTERS, ReferenceFilter, backlight_weights,
-    calibrate_from_filters,
+    CalibrationReport, LAMBDA_GRID_LEN, MIN_EFFECTIVE_DOF, MIN_REFERENCE_FILTERS, ReferenceFilter,
+    backlight_weights, calibrate_from_filters,
 };
 pub use fallback::MatrixXyzWhite;
 pub use response::{CameraResponse, ResponseTier};
@@ -101,6 +103,14 @@ pub enum SpectralError {
     },
     /// The camera matrix is singular.
     Singular,
+    /// The reference filters are too alike: the calibration could use fewer independent
+    /// combinations of them than it needs.
+    DegenerateFilters {
+        /// The effective degrees of freedom of the chosen fit.
+        effective_dof: f64,
+        /// The least the calibration accepts.
+        required: f64,
+    },
     /// Any other invalid input, with a description.
     InvalidInput(String),
 }
@@ -123,6 +133,13 @@ impl core::fmt::Display for SpectralError {
                 write!(f, "need at least {required} reference filters, got {found}")
             }
             Self::Singular => write!(f, "the camera matrix is singular"),
+            Self::DegenerateFilters {
+                effective_dof,
+                required,
+            } => write!(
+                f,
+                "the reference filters are too alike ({effective_dof:.1} independent combinations, need {required:.1}); use filters of different colors"
+            ),
             Self::InvalidInput(message) => write!(f, "{message}"),
         }
     }

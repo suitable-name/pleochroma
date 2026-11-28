@@ -8,25 +8,20 @@ import { PreferencesModel } from "../../models/preferences.slint";
 import { ShortcutsModel } from "../../models/shortcuts.slint";
 import { SolidPreviewModel } from "../../models/solid_preview.slint";
 import { TrialsModel } from "../../models/trials.slint";
+import { ViewportModel } from "../../models/viewport.slint";
 
 // The main window's global keyboard shortcuts -- split out of `app.slint` to keep that file
 // under its line budget. `MainWindow` mounts it as `global_shortcuts`, the full-window
 // `FocusScope` that holds the rest of the window: a key no focused control used bubbles up to
-// this handler. The window's own `active_tab`/`render_view_tab` (and the `*_changed` callbacks
-// Rust hooks on `MainWindow`), the toast flag and the two window actions the keys need are
-// two-way bound or forwarded from `app.slint`, so every shortcut keeps its meaning.
+// this handler. The window's own `active_tab` (and the `active_tab_changed` callback Rust hooks
+// on `MainWindow`), the toast flag and the two window actions the keys need are two-way bound or
+// forwarded from `app.slint`, so every shortcut keeps its meaning.
 export component ShortcutScope inherits FocusScope {
     in-out property <int> active_tab: 0;
     callback active_tab_changed(int);
-    in-out property <int> render_view_tab: 0;
-    callback render_view_tab_changed(int);
-    // The Edit view was brought back on screen without `render_view_tab` changing
-    // (`MainWindow.edit_view_entered`).
-    callback edit_view_entered();
-    // The Parameters panel floats over the window: Esc folds it away first.
-    in property <bool> params_floating: false;
     in-out property <bool> toast_visible: false;
-    // Brings the 3D tab forward and shows a tab of the Parameters dock (`MainWindow`).
+    // Brings the Design place forward and shows a tab of the side panel (`MainWindow`): 0 Tiers,
+    // 1 Stone, 2 Lighting, 3 Render.
     callback show_parameters(int);
     // Puts the cursor into the library's search box (`MainWindow`'s header).
     callback focus_search();
@@ -71,15 +66,17 @@ export component ShortcutScope inherits FocusScope {
             }
             return accept;
         } else if (event.modifiers.control || event.modifiers.meta) && event.text == "f" {
-            // On the Edit tab, Ctrl+F belongs to the tier
-            // filter, not the catalogue search -- the cutter is looking at a
-            // schedule, not a library. Everywhere else it keeps its usual target.
-            if root.active_tab == 0 && root.render_view_tab == 1 && EditorModel.enabled {
-                // The filter box lives in the tier table: the table is unfolded and, in the
-                // short one-pane layout, the tier editor pane brought up first.
+            // The library search, everywhere (the tier filter is Ctrl+Shift+F). The library list
+            // is unfolded first (`MainWindow.focus_search`).
+            root.focus_search();
+            return accept;
+        } else if (event.modifiers.control || event.modifiers.meta) && event.modifiers.shift && event.text == "F" {
+            // The tier filter box, in the Tiers tab of the Design place: the tab is shown, the
+            // tier table unfolded and, in the short one-pane layout, the side panel's pane
+            // brought up.
+            if root.active_tab == 0 && EditorModel.enabled {
+                ParametersModel.show_panel(0);
                 EditorModel.focus_tier_filter();
-            } else {
-                root.focus_search();
             }
             return accept;
         } else if (event.modifiers.control || event.modifiers.meta) && !event.modifiers.shift && event.text == "n" {
@@ -93,36 +90,28 @@ export component ShortcutScope inherits FocusScope {
             }
             return accept;
         } else if (event.modifiers.control || event.modifiers.meta) && !event.modifiers.shift && event.text == "e" {
-            // Toggles the 3D Gem tab's Live Render/Edit pill --
-            // only meaningful (and only offered as a pill at all) while the Edit
-            // sub-tab exists. Back to Edit always works; over to Live Render
-            // only while the guide leaves the view tabs unlocked.
-            // From the Cutting Instructions or Files tab neither view is on screen, so there is
-            // nothing to toggle: the key goes to the 3D tab's Edit view (never locked by a
-            // guide), like the palette's "Show Edit Tab".
-            if EditorModel.enabled && root.active_tab != 0 {
-                root.active_tab = 0;
-                root.active_tab_changed(0);
-                if root.render_view_tab != 1 {
-                    root.render_view_tab = 1;
-                    root.render_view_tab_changed(1);
+            // Folds the Design place's side panel to its rail and unfolds it again: the picture
+            // large, or the tabs back. From the Cutting Instructions or Files tab the panel is not
+            // on screen, so the key goes to the Design place first (never locked by a guide).
+            if EditorModel.enabled {
+                if root.active_tab != 0 {
+                    root.active_tab = 0;
+                    root.active_tab_changed(0);
+                } else if ParametersModel.open {
+                    ParametersModel.collapse();
                 } else {
-                    // The view did not change, so `MainWindow`'s own handler does not run: the
-                    // editor's design takes the viewport back from a library stone here.
-                    root.edit_view_entered();
+                    ParametersModel.show_panel(ParametersModel.panel_tab);
                 }
-            } else if EditorModel.enabled && (root.render_view_tab == 0 || GuideModel.allows_view_tabs()) {
-                root.render_view_tab = root.render_view_tab == 0 ? 1 : 0;
-                root.render_view_tab_changed(root.render_view_tab);
             }
             return accept;
         } else if (event.modifiers.control || event.modifiers.meta) && event.modifiers.alt && !event.modifiers.shift
                 && (event.text == "1" || event.text == "2" || event.text == "3" || event.text == "¹" || event.text == "²" || event.text == "³") {
-            // The Parameters dock's tabs: Stone, Lighting & Environment, Render & Output.
+            // The side panel's look tabs: Stone, Lighting & Environment, Render & Output (panel
+            // tabs 1, 2 and 3; the Tiers tab is 0).
             // Ctrl+1/2/3 already switch the top-level tabs, so these carry Alt as well, and
             // this arm sits before theirs (which does not look at Alt). "¹ ² ³" are what
             // AltGr + 1/2/3 types on some European layouts, where Ctrl+Alt is AltGr.
-            root.show_parameters((event.text == "1" || event.text == "¹") ? 0 : ((event.text == "2" || event.text == "²") ? 1 : 2));
+            root.show_parameters((event.text == "1" || event.text == "¹") ? 1 : ((event.text == "2" || event.text == "²") ? 2 : 3));
             return accept;
         } else if (event.modifiers.control || event.modifiers.meta) && event.text == "1" {
             root.active_tab = 0;
@@ -179,14 +168,14 @@ export component ShortcutScope inherits FocusScope {
             return accept;
         } else if !event.modifiers.control && !event.modifiers.meta && !event.modifiers.alt
                 && (event.text == "1" || event.text == "2" || event.text == "3" || event.text == "4" || event.text == "5")
-                && root.active_tab == 0 && root.render_view_tab == 1 && EditorModel.enabled {
-            // Solid/Diagram viewport view-mode shortcuts
-            // (`SolidPreviewModel.view_mode` 0-4). Only bound while the Edit
-            // sub-tab's Solid viewport is actually on screen, so a plain digit
-            // typed anywhere else (the 3D Gem tab, or a text field that already
-            // consumed it before this handler ever saw it -- `TextInput`
+                && root.active_tab == 0 {
+            // The picture's view-mode shortcuts
+            // (`SolidPreviewModel.view_mode` 0-4). Only bound while the Design place is
+            // on screen, so a plain digit
+            // typed anywhere else (the Cutting Instructions or Files tab, or a text field that
+            // already consumed it before this handler ever saw it -- `TextInput`
             // swallows unmodified printable keys while focused) is left alone.
-            // In the short one-pane layout the Edit view may be showing the tier editor: the
+            // In the short one-pane layout the place may be showing the side panel: the
             // key then brings the 3D view up, so the mode it sets is seen.
             EditorModel.request_pane(0);
             if event.text == "1" {
@@ -196,7 +185,11 @@ export component ShortcutScope inherits FocusScope {
             } else if event.text == "3" {
                 SolidPreviewModel.view_mode = 2;
             } else if event.text == "4" {
-                SolidPreviewModel.view_mode = 3;
+                // The Diagram is drawn from the editor's own design: not offered for a library
+                // design or a render job's view.
+                if ViewportModel.view_owner == 1 {
+                    SolidPreviewModel.view_mode = 3;
+                }
             } else {
                 SolidPreviewModel.view_mode = 4;
             }
@@ -204,12 +197,7 @@ export component ShortcutScope inherits FocusScope {
         } else if event.text == Key.Escape {
             // Global fallback: clears the tier selection and dismisses whatever toast
             // is showing. Only fires when nothing more specific (a dialog, the inline
-            // angle editor) already consumed the key first. A Parameters panel that floats
-            // over the window folds away first, and only then does Esc clear the selection.
-            if root.params_floating {
-                ParametersModel.collapse();
-                return accept;
-            }
+            // angle editor) already consumed the key first.
             EditorModel.selected_tier_index = -1;
             root.toast_visible = false;
             return accept;

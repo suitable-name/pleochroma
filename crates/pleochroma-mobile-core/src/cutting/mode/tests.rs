@@ -145,7 +145,10 @@ fn the_angle_and_index_text_follow_the_printed_sheet() {
         TierRef::Flat(index) => &state.session.design.tiers[index],
         TierRef::Concave(_) => panic!("the template has no concave tier"),
     };
-    assert_eq!(page.index_text, format_sheet_indices(&tier.indices));
+    assert_eq!(
+        page.index_text,
+        format_sheet_indices_on_gear(&tier.indices, state.session.design.meta.gear_teeth_abs())
+    );
     assert!(next(&mut state));
 }
 

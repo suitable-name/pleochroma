@@ -19,6 +19,7 @@ use super::{
     DeadlineStream,
     rendering::{
         HdrAsset, Purpose, RunError, check_sample_target, metered_refusal, net_error, open_session,
+        refusal,
     },
 };
 use crate::{
@@ -29,9 +30,7 @@ use pleochroma::{
     color::ColorSpace,
     renderer::{engine::EngineSpec, env_map::EnvironmentMap},
 };
-use pleochroma_net::messages::{
-    self, ErrorMsg, JobRequest, JobResponse, JobSubmit, MAX_JOB_LABEL_CHARS,
-};
+use pleochroma_net::messages::{self, JobRequest, JobResponse, JobSubmit, MAX_JOB_LABEL_CHARS};
 use pleochroma_web_core::scene::CustomMaterialSpec;
 use sha2::{Digest, Sha256};
 use std::{
@@ -104,7 +103,7 @@ pub fn describe(info: &JobInfo) -> String {
 fn read_response(stream: &mut DeadlineStream<'_>) -> Result<JobResponse, RunError> {
     stream.deadline = Instant::now() + ANSWER_WAIT;
     match messages::read_job_response(stream).map_err(|error| net_error(&error))? {
-        JobResponse::Error(ErrorMsg { message, .. }) => Err(RunError::Failed(message)),
+        JobResponse::Error(error) => Err(refusal(&error)),
         other => Ok(other),
     }
 }
@@ -246,7 +245,8 @@ fn upload(
     )?;
     let bytes = asset.bytes_for(requested, uploaded)?;
     stream.deadline = Instant::now() + ANSWER_WAIT;
-    messages::write_job_asset(stream, &bytes).map_err(|error| net_error(&error))?;
+    messages::write_job_asset_with_hash(stream, &bytes, &requested)
+        .map_err(|error| net_error(&error))?;
     match read_response(stream)? {
         JobResponse::AssetStored { content_hash } if content_hash == requested => Ok(()),
         _ => Err(unexpected()),
@@ -374,7 +374,8 @@ pub fn fetch(
     };
     // The PNG follows as one raw frame; it may take longer than a control answer.
     stream.deadline = Instant::now() + ANSWER_WAIT;
-    let png = messages::read_job_result(&mut stream, &info).map_err(RunError::Failed)?;
+    let png = messages::read_job_result_checked(&mut stream, &info)
+        .map_err(|error| RunError::Failed(error.to_string()))?;
     Ok((*info, png))
 }
 

@@ -116,8 +116,8 @@ export component MaterialStructureParams inherits VerticalLayout {
                 tooltip: "The patch size in model units. Smaller patches look finer.";
                 label_width: 70px;
                 Slider {
-                    minimum: 0.02;
-                    maximum: 1.0;
+                    minimum: 0.01;
+                    maximum: 5.0;
                     value <=> StructureParamsModel.size;
                     accessible-label: "Play-of-Color Size";
                 }
@@ -135,8 +135,8 @@ export component MaterialStructureParams inherits VerticalLayout {
                 tooltip: "The bluest wavelength the domains flash at normal incidence, in nanometers.";
                 label_width: 70px;
                 Slider {
-                    minimum: 380;
-                    maximum: 780;
+                    minimum: 350;
+                    maximum: 900;
                     value <=> StructureParamsModel.color_low;
                     accessible-label: "Play-of-Color Shortest Wavelength";
                 }
@@ -153,8 +153,8 @@ export component MaterialStructureParams inherits VerticalLayout {
                 tooltip: "The reddest wavelength the domains flash at normal incidence, in nanometers.";
                 label_width: 70px;
                 Slider {
-                    minimum: 380;
-                    maximum: 780;
+                    minimum: 350;
+                    maximum: 900;
                     value <=> StructureParamsModel.color_high;
                     accessible-label: "Play-of-Color Longest Wavelength";
                 }
@@ -179,7 +179,7 @@ export component MaterialStructureParams inherits VerticalLayout {
                 label_width: 70px;
                 Slider {
                     minimum: 0.01;
-                    maximum: 0.5;
+                    maximum: 0.3;
                     value <=> StructureParamsModel.purity;
                     accessible-label: "Play-of-Color Purity";
                 }

@@ -1,7 +1,8 @@
 //! The filename-collision confirmation flow.
 //!
-//! It pre-scans what an import would replace, and shows a Yes/No prompt when it would replace
-//! anything.
+//! It pre-scans which file names an import would find in the catalog already, and shows a Yes/No
+//! prompt when there are any: a file of the same design updates its entry, a different design is
+//! stored under a numbered name.
 
 use super::scan::collect_import_candidates;
 use crate::MainWindow;
@@ -31,12 +32,15 @@ pub(super) fn count_pending_collisions(
                 || "unknown.asc".to_string(),
                 |n| n.to_string_lossy().into_owned(),
             );
-            // A failed lookup counts as a collision: the safe side is to ask.
-            db.has_detail_for_entry_url(&format!("local://{file_name}"))
-                .unwrap_or_else(|e| {
+            // A failed lookup counts as a collision: the safe side is to ask. A name that
+            // differs only in letter case or Unicode form is the same name.
+            db.local_entry_id_for_file_name(&file_name).map_or_else(
+                |e| {
                     tracing::warn!("Import: collision check for '{file_name}' failed: {e}");
                     true
-                })
+                },
+                |id| id.is_some(),
+            )
         })
         .count();
     (collisions, candidates.len())
@@ -60,11 +64,12 @@ pub(super) fn confirm_collisions_then(
     }
     crate::gui::editor::native_io::ask_write_confirm(
         ui,
-        "Replace Existing Design(s)?",
+        "Update Existing Design(s)?",
         format!(
             "{collisions} of {total} file(s) have the same name as a design already in \
-             the catalogue and will REPLACE it (filename-only match, not a content \
-             comparison). Continue?"
+             the catalog. A file that is that design will UPDATE its entry (the details you \
+             typed are kept); a file that is a different design is stored under a numbered \
+             name beside it. Continue?"
         ),
         "Continue",
         // Not suppressible: a cutter must not stop being warned before a catalogue row is

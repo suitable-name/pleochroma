@@ -149,7 +149,8 @@ fn canonical_text_reads_back_and_writes_the_same_text() {
         "@0 * -2",
         "@0 - -2",
         "-2 * @0",
-        "-(-@0)",
+        "--@0",
+        "---@0",
         "1e-7 + @0",
         "0.5 * @1",
         "@12",
@@ -166,6 +167,8 @@ fn redundant_brackets_are_dropped_from_the_canonical_text() {
         ("(@0 * 2) + 1", "@0 * 2 + 1"),
         ("(@0 - 1) - 2", "@0 - 1 - 2"),
         ("+@0", "@0"),
+        ("-(-@0)", "--@0"),
+        ("-(-(-@0))", "---@0"),
         ("@0 + 3.0", "@0 + 3"),
     ] {
         let relation = TierRelation::parse_canonical(typed).expect(typed);
@@ -188,8 +191,13 @@ fn canonical_text_names_tiers_by_number_only() {
         }
         other => panic!("expected a parse error, got {other:?}"),
     }
-    let too_long = format!("@0{}", " + 1".repeat(300));
+    // Past the canonical text limit, and past the node limit within it.
+    let too_long = format!("@0{}", " + 1".repeat(MAX_CANONICAL_CHARS / 4 + 1));
+    assert!(too_long.chars().count() > MAX_CANONICAL_CHARS);
     assert!(TierRelation::parse_canonical(&too_long).is_err());
+    let too_many_nodes = format!("@0{}", " + 1".repeat(MAX_NODES));
+    assert!(too_many_nodes.chars().count() <= MAX_CANONICAL_CHARS);
+    assert!(TierRelation::parse_canonical(&too_many_nodes).is_err());
 }
 
 #[test]
@@ -510,6 +518,77 @@ fn designs_compare_relations_by_tier_position() {
     assert_eq!(a, c);
     relate(&mut c, 0, "B - 3");
     assert_ne!(a, c);
+}
+
+/// The leaves of an expression are compared as the tiers they read, not as ids: the same
+/// relation over the same tiers is equal under another id numbering, and a relation that
+/// reads another tier is not.
+#[test]
+fn designs_compare_the_tiers_a_relation_reads_not_their_ids() {
+    let mut a = design_with(&[("A", 10.0), ("B", 40.0)]);
+    relate(&mut a, 0, "B - 2");
+
+    let mut renumbered = design_with(&[("A", 10.0), ("B", 40.0)]);
+    renumbered.tier_ids = vec![TierId(7), TierId(9)];
+    renumbered.next_tier_id = 10;
+    relate(&mut renumbered, 0, "B - 2");
+    assert_eq!(a.tier_relation(0).unwrap().to_canonical(), "@1 - 2");
+    assert_eq!(
+        renumbered.tier_relation(0).unwrap().to_canonical(),
+        "@9 - 2"
+    );
+    assert_eq!(a, renumbered);
+
+    let mut other_tier = design_with(&[("A", 10.0), ("B", 40.0)]);
+    other_tier.tier_ids = vec![TierId(7), TierId(9)];
+    other_tier.next_tier_id = 10;
+    relate(&mut other_tier, 0, "A - 2");
+    assert_ne!(a, other_tier);
+}
+
+/// Every tree the user text parser accepts is written as canonical text the reader accepts,
+/// and reads back as the same tree: also at the deepest nesting the parser allows, where a
+/// bracket per minus sign would nest twice as deep as the text typed.
+#[test]
+fn every_user_relation_survives_the_canonical_text() {
+    let design = design_with(&[("A", 10.0), ("B", 40.0)]);
+    let signs = |count: usize| format!("{}B", "-".repeat(count));
+    let nested = |depth: usize| format!("{}B{}", "(".repeat(depth), ")".repeat(depth));
+    let long_sum = format!("B{}", " + 1".repeat(60));
+    for text in [
+        signs(1),
+        signs(MAX_NESTING),
+        nested(MAX_NESTING),
+        format!("-{}", nested(MAX_NESTING - 1)),
+        "B * -(-(A - -B))".to_owned(),
+        "-(-1) * B".to_owned(),
+        long_sum,
+    ] {
+        let relation = design
+            .parse_relation(&text)
+            .unwrap_or_else(|error| panic!("{text:?} must be accepted: {error}"));
+        let canonical = relation.to_canonical();
+        let read_back = TierRelation::parse_canonical(&canonical).unwrap_or_else(|error| {
+            panic!("{canonical:?} (from {text:?}) must read back: {error}")
+        });
+        assert_eq!(read_back, relation, "{text:?} written as {canonical:?}");
+    }
+}
+
+/// A tree of the most nodes a relation may hold fits the canonical text limit, also with the
+/// longest tier ids.
+#[test]
+fn the_canonical_limit_holds_the_largest_tree() {
+    let id = TierId(u64::MAX);
+    let leaf = RelationExpr::Ref(id);
+    let tree = (0..(MAX_NODES - 1) / 2).fold(leaf.clone(), |sum, _| {
+        RelationExpr::Add(Box::new(sum), Box::new(leaf.clone()))
+    });
+    assert!(tree.node_count() <= MAX_NODES);
+    tree.validate().expect("within the node limit");
+    let canonical = tree.to_canonical();
+    assert!(canonical.chars().count() <= MAX_CANONICAL_CHARS);
+    assert_eq!(RelationExpr::parse_canonical(&canonical), Ok(tree));
 }
 
 #[test]

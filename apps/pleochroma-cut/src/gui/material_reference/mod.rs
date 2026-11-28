@@ -8,7 +8,7 @@
 //!   Copy Table text). No Slint.
 //! - [`prefs`]: the sort, filter, search text and dispersion scale remembered in the settings.
 //! - [`push`]: copies a session and a `MaterialDetail` into `MaterialReferenceModel`.
-//! - [`designs`]: the details page's list "Your designs that work here", from the vault's stored
+//! - [`designs`]: the details page's list "Designs that work here", from the vault's stored
 //!   RI ranges.
 //! - [`actions`]: Preview As, Duplicate as Custom and Use for Design, through the app's
 //!   existing paths.
@@ -126,7 +126,7 @@ pub(in crate::gui) fn release_window_state() {
 
 pub(in crate::gui) use designs::set_database as set_designs_database;
 
-/// Refills the details page's list "Your designs that work here" after ranges were stored (the
+/// Refills the details page's list "Designs that work here" after ranges were stored (the
 /// Compute RI Ranges batch ended). Does nothing while the window was never opened.
 pub(in crate::gui) fn designs_changed() {
     let Some(host) = host() else {
@@ -420,7 +420,7 @@ fn show_main_window(ui: &MainWindow) {
     let _ = ui.window().show();
 }
 
-/// Opens the design `id` of "Your designs that work here" in the main window's library.
+/// Opens the design `id` of "Designs that work here" in the main window's library.
 fn open_design(ui: &MainWindow, id: i32) {
     ui.global::<LibraryModel>().invoke_select_diagram(id);
     show_main_window(ui);

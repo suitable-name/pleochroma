@@ -12,7 +12,7 @@ use crate::optics::{
     inclusions::{
         InclusionSet,
         bragg::BraggStructure,
-        domains::{domain_at, seed_point},
+        domains::{cell_of, domain_at, seed_point},
     },
     polarization::StokesVector,
 };
@@ -460,6 +460,7 @@ fn a_reflection_happens_inside_the_domain_that_reflects() {
     let structure = varied_structure();
     let origin = seed_point(&structure, [0, 0, 0]) - Vec3::new(0.05, 0.0, 0.0);
     let dir = Vec3::X;
+    let mut reflections = 0u32;
     for i in 0..100u32 {
         let seg = TrackSegment {
             origin,
@@ -471,9 +472,23 @@ fn a_reflection_happens_inside_the_domain_that_reflects() {
             bounce: 1,
         };
         if let BraggEvent::Reflect { t_model, domain } = track_bragg(&structure, &seg).event {
-            let at = domain_at(&structure, origin + dir * t_model);
-            assert_eq!(at.id, domain.id);
+            reflections += 1;
+            let point = origin + dir * t_model;
             assert!(domain.active);
+            // The reflecting domain's seed point is the nearest of the 27 cells around the point
+            // (a brute-force search, not `domain_at`).
+            let own = (seed_point(&structure, domain.cell) - point).length_squared();
+            let home = cell_of(structure.cell_size, point);
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        let other =
+                            seed_point(&structure, [home[0] + dx, home[1] + dy, home[2] + dz]);
+                        assert!(own <= (other - point).length_squared() + 1e-6);
+                    }
+                }
+            }
         }
     }
+    assert!(reflections > 0, "no reflection in 100 segments");
 }

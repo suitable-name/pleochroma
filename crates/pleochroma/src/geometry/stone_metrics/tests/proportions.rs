@@ -67,6 +67,37 @@ fn stone_proportions_reads_100_percent_table_on_a_plain_box() {
     );
 }
 
+/// A table cut into several rings with one facet id (as a tool carves it) reads the extent
+/// of all of them, not of the first.
+#[test]
+fn table_percent_spans_every_ring_of_a_carved_table() {
+    let planes = vec![
+        (DVec3::X, 1.0),
+        (DVec3::NEG_X, 1.0),
+        (DVec3::Y, 0.6),
+        (DVec3::NEG_Y, 0.6),
+        (DVec3::Z, 1.0),
+        (DVec3::NEG_Z, 1.0),
+    ];
+    let metrics = measure_solid(&planes).expect("box must measure");
+    let SolidStatus::Closed(mut mesh) = build_solid_mesh(&planes) else {
+        panic!("box must close");
+    };
+    mesh.rings.retain(|(facet, _)| *facet != 2);
+    let strip = |x0: f64, x1: f64| {
+        vec![
+            DVec3::new(x0, 0.6, -1.0),
+            DVec3::new(x0, 0.6, 1.0),
+            DVec3::new(x1, 0.6, 1.0),
+            DVec3::new(x1, 0.6, -1.0),
+        ]
+    };
+    mesh.rings.push((2, strip(-1.0, -0.2)));
+    mesh.rings.push((2, strip(0.2, 1.0)));
+    let proportions = StoneProportions::from_solid(&metrics, &mesh, &planes);
+    assert!((proportions.table_percent.expect("a table") - 100.0).abs() < 1e-6);
+}
+
 /// The hip-roofed block has no facet with an outward normal near
 /// straight up -- its top is a ridge, not a table -- so `table_percent`
 /// must be `None`.

@@ -7,34 +7,10 @@
 //
 // The four structs have their own bind-group slots and entry points in one module. Each entry
 // point touches only its own pair of globals.
-
-struct FacetPlane {
-    normal: vec3<f32>,
-    d: f32,
-}
-
-struct GpuCameraParams {
-    origin: vec3<f32>,
-    fov_tan: f32,
-    forward: vec3<f32>,
-    width: f32,
-    right: vec3<f32>,
-    height: f32,
-    up: vec3<f32>,
-    num_samples: u32,
-}
-
-struct GpuRay {
-    origin: vec3<f32>,
-    dir: vec3<f32>,
-}
-
-struct GpuHitRecord {
-    t: f32,
-    facet_idx: i32,
-    hit: u32,
-    normal: vec3<f32>,
-}
+//
+// `build.rs` prepends the declarations: `FacetPlane` and `GpuCameraParams` from
+// `transport_bounce/02_scene_bindings.wgsl`, `GpuRay` and `GpuHitRecord` from
+// `intersect_polyhedron.wgsl`.
 
 @group(0) @binding(0) var<storage, read> in_plane: FacetPlane;
 @group(0) @binding(1) var<storage, read_write> out_plane: FacetPlane;

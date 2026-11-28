@@ -157,20 +157,14 @@ pub fn replace_plan(db: &Mutex<Database>, name: &str, payload: &str) -> Result<i
     let now = current_unix_time();
     let version = payload_version_of(payload).unwrap_or(CURRENT_SCHEMA_VERSION);
     let summary = plan_summary(payload);
-    let (id, replaced) = with_db(db, |d| {
+    // The library replaces a plan of that name in place and clears the colour, cached photos and
+    // pose choices of every plan it replaces in the same transaction, so nothing is deleted here:
+    // the caller writes the new plan's children under the returned id afterwards.
+    with_db(db, |d| {
         d.replace_saved_rough_plans_named(name, version, payload, &summary, now)
     })
-    .map_err(|e| format!("Could not replace the saved rough plan: {e}"))?;
-    // A replaced plan's colour, cached photos and pose choices go with it, as with a delete (the
-    // new plan has its own id).
-    for old in replaced {
-        if let Err(error) = with_db(db, |d| {
-            crate::gui::rough_colour::store::delete_rough_colour(d, old)
-        }) {
-            warn!("Rough planner: the colour of replaced plan #{old} was not removed: {error:#}");
-        }
-    }
-    Ok(id)
+    .map(|(id, _removed)| id)
+    .map_err(|e| format!("Could not replace the saved rough plan: {e}"))
 }
 
 /// Loads a stored plan.
@@ -219,18 +213,12 @@ pub fn rename_saved(db: &Mutex<Database>, id: i64, new_name: &str) -> Result<(),
 ///
 /// Returns a message if the delete fails or the plan no longer exists.
 pub fn delete_saved(db: &Mutex<Database>, id: i64) -> Result<(), String> {
-    let deleted = with_db(db, |d| d.delete_saved_rough_plan(id))
+    // The plan's colour, cached photos and pose choices go with it, in the library's one
+    // transaction.
+    let deleted = with_db(db, |d| d.delete_saved_rough_plan_with_children(id))
         .map_err(|e| format!("Could not delete rough plan #{id}: {e}"))?;
     if deleted == 0 {
         return Err(gone_message(id));
-    }
-    // The plan's colour, cached photos and pose choices go with it (plan ids are never reused, so
-    // they could only linger until the next startup prune). A failure is logged and left to that
-    // prune; the plan itself is deleted.
-    if let Err(error) = with_db(db, |d| {
-        crate::gui::rough_colour::store::delete_rough_colour(d, id)
-    }) {
-        warn!("Rough planner: the colour of deleted plan #{id} was not removed: {error:#}");
     }
     Ok(())
 }

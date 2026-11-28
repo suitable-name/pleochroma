@@ -20,7 +20,7 @@ use pleochroma_cut_core::{
     Design, History,
     native::{
         CustomMaterialSnapshot, LoadedDesign, MaterialResolution, design_from_str,
-        gem_material_from_custom_snapshot,
+        try_gem_material_from_custom_snapshot,
     },
 };
 use pleochroma_editor::{
@@ -358,13 +358,23 @@ fn restore_material(
                 unresolved: true,
             };
         }
-        return MaterialRestore {
-            material: Some(gem_material_from_custom_snapshot(name, &snapshot)),
-            snapshot: Some(snapshot),
-            note: Some(format!(
-                "'{name}' was restored from this file's own saved material data."
-            )),
-            unresolved: false,
+        return match try_gem_material_from_custom_snapshot(name, &snapshot) {
+            Ok(material) => MaterialRestore {
+                material: Some(material),
+                snapshot: Some(snapshot),
+                note: Some(format!(
+                    "'{name}' was restored from this file's own saved material data."
+                )),
+                unresolved: false,
+            },
+            Err(error) => MaterialRestore {
+                material: None,
+                snapshot: None,
+                note: Some(format!(
+                    "'{name}' could not be restored from this file's saved material data: {error}"
+                )),
+                unresolved: true,
+            },
         };
     }
     let unresolved = matches!(resolution, MaterialResolution::Unresolved);

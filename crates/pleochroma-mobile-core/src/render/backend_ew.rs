@@ -375,6 +375,7 @@ impl BackendManager {
                 "pass class rejected: its stones use the CPU"
             );
         }
+        drop(rejected);
     }
 
     /// Routes a stone that passed the shared scene gates to the event wavefront, or to the CPU

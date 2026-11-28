@@ -259,8 +259,8 @@ mod tests {
     fn concave_names_are_reserved_in_the_flat_form() {
         let design = pleochroma_cut_core::Design::concave_fixture();
         let names = other_tier_names_excluding(&design, 0);
-        assert!(names.contains(&"Groove".to_string()));
-        assert!(names.contains(&"Dimple".to_string()));
+        assert!(names.iter().any(|i| i == "Groove"));
+        assert!(names.iter().any(|i| i == "Dimple"));
         // A flat tier renamed to a concave tier's name is refused at the edit level too.
         let mut session = EditorSession::fresh();
         session.design = design;

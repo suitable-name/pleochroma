@@ -35,7 +35,7 @@ pub enum GuideCategory {
     Materials,
     /// Working in the viewport: picking, the diagram, the Cut slider, drag handles and Slice.
     Viewport,
-    /// Live Render, lighting, the optical diagnostics and render jobs.
+    /// The traced picture, lighting, the optical diagnostics and render jobs.
     Rendering,
     /// Saving and opening designs, cutting mode and the exports.
     Output,

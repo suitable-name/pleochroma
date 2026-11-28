@@ -1,8 +1,9 @@
 //! Targeted presses for controls that no click-through state shows enabled (`coverage` gate:
 //! elements).
 //!
-//! Each piece builds the one state a control needs (a design open in Edit behind the Files tab, a
-//! schedule longer than the step strip, a remote design, a paused job, a typed RI range ...),
+//! Each piece builds the one state a control needs (a design open in the editor behind the Files
+//! tab, the side panel folded to its rail, a library design held view-only, a schedule longer than
+//! the step strip, a remote design, a paused job, a typed RI range ...),
 //! presses or touches the control through its accessible label and records the activation. A
 //! control that is not there, or not enabled, is a `coverage-reach` finding that names it, so a
 //! renamed label shows up here and not only at the gate.
@@ -15,8 +16,8 @@
 use super::{
     super::{Piece, dialogs, existing_install, main_window},
     overlay_states::{
-        Base, NONE, State, deny, edit_tab, inspector, jobs_with_rows, live_tab, open_cutting_mode,
-        parameters, parameters_stone_open,
+        Base, NONE, State, deny, design_tab, edit_tab, inspector, jobs_with_rows,
+        open_cutting_mode, parameters, parameters_stone_open, show_panel,
     },
     overlays,
     setups::wait_editor_design,
@@ -25,7 +26,7 @@ use super::{
     states_editor::meet_point_row,
     states_gaps_editor::tune_buttons,
     states_more::variants_saved,
-    states_reach::type_into,
+    states_reach::{DETAILS_WARNING, status_details_filled, type_into},
 };
 use crate::support::{
     Control, Ctx, HarnessApp, SecondaryWindow, WindowView,
@@ -50,20 +51,24 @@ type Reach = (&'static str, fn(&mut Ctx<'_>));
 /// The pieces of this file: `coverage_reach:<name>` per targeted pass, and the header menu states
 /// (`overlay:reach-header:<state>`).
 pub fn pieces() -> Vec<Piece> {
-    let reaches: [Reach; 20] = [
+    let reaches: [Reach; 24] = [
         ("files tab", files_tab),
         ("cutting step strip", cutting_strip),
         ("cutting table", cutting_table),
         ("edit pane switch", edit_pane_switch),
+        ("side panel", side_panel),
+        ("library design held view-only", held_library_design),
         ("command bar menus", command_bar),
         ("design settings", design_settings),
         ("optimize run settings", optimize_run),
+        ("optimize keep look", optimize_keep_look),
         ("preform revert", preform_revert),
         ("tier form", tier_form),
         ("tune order", tune_order),
         ("variant menu", variant_menu),
         ("quick add tiers", quick_add),
-        ("edit viewport banners", edit_banners),
+        ("design viewport banners", edit_banners),
+        ("status details warning", status_details_warning),
         ("material editor delete", material_delete),
         ("stone tab", stone_tab),
         ("preferences path cache", preferences_path_cache),
@@ -423,7 +428,7 @@ fn header_states() -> Vec<State> {
 // Files tab and Cutting Instructions
 // ---------------------------------------------------------------------------------------------
 
-/// The Files tab with the selected design open in Edit (the "Make" exports need it) and a link on
+/// The Files tab with the selected design open in the editor (the "Make" exports need it) and a link on
 /// the attached file (Open and Copy URL need one; an imported file has none).
 fn files_tab(ctx: &mut Ctx<'_>) {
     let what = "files tab";
@@ -432,12 +437,16 @@ fn files_tab(ctx: &mut Ctx<'_>) {
     }
     let ui = ctx.app.ui().clone_strong();
     let editor = ui.global::<EditorModel>();
-    editor.invoke_load_selected();
+    // The base's click opened the selected design for editing; Load Selected stands in when the
+    // click held back.
+    if !editor.get_has_design() {
+        editor.invoke_load_selected();
+    }
     let loaded = wait_until(Duration::from_secs(20), || editor.get_has_design());
     if !ctx.expect(
         loaded,
         "coverage-reach",
-        "files tab: Load Selected installed no design in the editor",
+        "files tab: no design was installed in the editor by the click or by Load Selected",
     ) {
         return;
     }
@@ -475,7 +484,7 @@ fn files_tab(ctx: &mut Ctx<'_>) {
         quiet(ctx, label);
     }
     drop_captures();
-    ctx.check_health("Files tab with a design open in Edit");
+    ctx.check_health("Files tab with a design open in the editor");
 }
 
 /// Cutting mode on the fixture with the most tiers: above 20 steps the strip shows a window of
@@ -497,11 +506,15 @@ fn cutting_strip(ctx: &mut Ctx<'_>) {
     }
     let editor = ui.global::<EditorModel>();
     editor.invoke_load_selected();
-    let loaded = wait_until(Duration::from_secs(20), || editor.get_has_design());
+    // The base's click opened the first row for editing, so a design is there before this row's
+    // lands: the wait is for the long schedule, which only this row has.
+    let loaded = wait_until(Duration::from_secs(30), || {
+        editor.get_has_design() && editor.get_cutting_rows().row_count() > 20
+    });
     if !ctx.expect(
         loaded,
         "coverage-reach",
-        "cutting step strip: Load Selected installed no design in the editor",
+        "cutting step strip: Load Selected installed no design with a long schedule in the editor",
     ) {
         return;
     }
@@ -532,7 +545,7 @@ fn cutting_strip(ctx: &mut Ctx<'_>) {
 /// list, so that its step panel shows.
 const STEP_PANEL_WIDTH: u32 = 1800;
 
-/// The Cutting Instructions tab over a design open in Edit: Print / PDF, the step panel's two
+/// The Cutting Instructions tab over a design open in the editor: Print / PDF, the step panel's two
 /// buttons (the panel shows the row a pointer click picked), Start Cut Mode, and the icon buttons
 /// of the narrow layout.
 fn cutting_table(ctx: &mut Ctx<'_>) {
@@ -555,7 +568,7 @@ fn cutting_table(ctx: &mut Ctx<'_>) {
     // library list the table is narrower than that in the 1366 px window.
     ctx.app.set_size(STEP_PANEL_WIDTH, overlays::TALL.1);
     pump(300);
-    for label in ["Copy Step", "Open in Edit"] {
+    for label in ["Copy Step", "Open in Design"] {
         main_window::select_top_tab_model(ctx.app, 1);
         pump(300);
         let row = ctx.app.main_view().elements().into_iter().find(|element| {
@@ -611,12 +624,13 @@ fn cutting_table(ctx: &mut Ctx<'_>) {
         cutting.invoke_close();
         pump(300);
     }
-    ctx.check_health("Cutting Instructions over a design open in Edit");
+    ctx.check_health("Cutting Instructions over a design open in the editor");
 }
 
-/// The Edit view in a window under 700 px high and too narrow for the side-by-side layout: it
-/// shows one pane at a time, and the switch beside the status strip ("3D View", "Tier Editor")
-/// picks which. Pressed at the minimum window size.
+/// The Design place in a window under 700 px high and too narrow for the side-by-side layout: it
+/// shows one pane at a time, and the switch beside the status strip ("3D View" and the side
+/// panel's open tab: "Tier Editor", "Stone", "Lighting" or "Render") picks which. Pressed at the
+/// minimum window size.
 fn edit_pane_switch(ctx: &mut Ctx<'_>) {
     let what = "edit pane switch";
     if !launch(ctx, Base::Design, what) {
@@ -630,9 +644,151 @@ fn edit_pane_switch(ctx: &mut Ctx<'_>) {
     for label in ["3D View", "Tier Editor"] {
         press_kind(ctx, what, label, "KitSegment");
     }
+    // The second segment names the open tab; with the 3D view showing it is the only segment of
+    // that name.
+    for (tab, label) in (1_i32..).zip(["Stone", "Lighting", "Render"]) {
+        show_panel(ctx.app, tab);
+        press_kind(ctx, what, "3D View", "KitSegment");
+        press_kind(ctx, what, label, "KitSegment");
+    }
     ctx.app.set_size(overlays::TALL.0, overlays::TALL.1);
     pump(300);
-    ctx.check_health("Edit pane switch at the minimum window size");
+    ctx.check_health("Pane switch at the minimum window size");
+}
+
+/// The hint (and accessible label) of the side panel's fold button.
+const FOLD_PANEL: &str = "Fold the panel away to its rail: the picture takes the room";
+
+/// The side panel: the segment bar's four cells show their tab, the fold button folds the panel to
+/// its rail, and the rail's four buttons ("Show the tiers", "Show the stone properties", "Show the
+/// lighting and environment", "Show the render and output settings") unfold it on their tab.
+fn side_panel(ctx: &mut Ctx<'_>) {
+    let what = "side panel";
+    if !launch(ctx, Base::Design, what) {
+        return;
+    }
+    let ui = ctx.app.ui().clone_strong();
+    let panel = ui.global::<ParametersModel>();
+    wait_editor_design(&ui);
+    edit_tab(ctx.app);
+    for (index, label) in (0_i32..).zip(["Tiers", "Stone", "Lighting", "Render"]) {
+        press_kind(ctx, what, label, "KitSegment");
+        let shown = wait_until(Duration::from_secs(5), || panel.get_panel_tab() == index);
+        ctx.expect(
+            shown,
+            "coverage-reach",
+            format!(
+                "side panel: pressing {label:?} left panel tab {} showing, not {index}",
+                panel.get_panel_tab()
+            ),
+        );
+    }
+    let rail = [
+        "Show the tiers",
+        "Show the stone properties",
+        "Show the lighting and environment",
+        "Show the render and output settings",
+    ];
+    for (index, label) in (0_i32..).zip(rail) {
+        press(ctx, what, FOLD_PANEL);
+        let folded = wait_until(Duration::from_secs(5), || !panel.get_open());
+        ctx.expect(
+            folded,
+            "coverage-reach",
+            "side panel: the fold button did not fold the panel to its rail",
+        );
+        press(ctx, what, label);
+        let unfolded = wait_until(Duration::from_secs(5), || {
+            panel.get_open() && panel.get_panel_tab() == index
+        });
+        ctx.expect(
+            unfolded,
+            "coverage-reach",
+            format!(
+                "side panel: {label:?} left the panel {} on tab {}, not unfolded on tab {index}",
+                if panel.get_open() { "open" } else { "folded" },
+                panel.get_panel_tab()
+            ),
+        );
+    }
+    ctx.check_health("Side panel tabs, fold button and rail");
+}
+
+/// A library design held view-only: the open design has unsaved changes and another row is
+/// clicked, so the Tiers tab says "This library design is shown view-only: ..." with "Back to
+/// <name>" (the picture goes back to the editor's design, nothing is loaded) and "Edit This
+/// Design" (Load Selected, which asks what to do with the unsaved changes).
+fn held_library_design(ctx: &mut Ctx<'_>) {
+    let what = "library design held view-only";
+    if !launch(ctx, Base::Library, what) {
+        return;
+    }
+    let ui = ctx.app.ui().clone_strong();
+    let editor = ui.global::<EditorModel>();
+    let viewport = ui.global::<ViewportModel>();
+    let library = ui.global::<LibraryModel>();
+    // The base's click opened the first row for editing; one edit makes it unsaved.
+    wait_editor_design(&ui);
+    let edited = dialogs::nudge_first_tier(&ui);
+    ctx.expect(
+        edited,
+        "coverage-reach",
+        "library design held view-only: tier 0 could not be edited",
+    );
+    let other = library.get_diagram_list().row_data(1).map(|row| row.id);
+    let Some(other) = other else {
+        ctx.expect(
+            false,
+            "coverage-reach",
+            "library design held view-only: the library lists no second design",
+        );
+        return;
+    };
+    let name = editor.get_design_label().to_string();
+    for step in ["Edit This Design", "Back to the open design"] {
+        library.invoke_select_diagram(other);
+        let held = wait_until(Duration::from_secs(10), || {
+            viewport.get_view_only_reason() == 1 && viewport.get_view_owner() == 2
+        });
+        if !ctx.expect(
+            held,
+            "coverage-reach",
+            format!(
+                "library design held view-only: a click on another row with unsaved changes left view_only_reason {} and view_owner {}, not 1 and 2",
+                viewport.get_view_only_reason(),
+                viewport.get_view_owner()
+            ),
+        ) {
+            return;
+        }
+        pump(300);
+        if step == "Edit This Design" {
+            press_kind(ctx, what, step, "KitButton");
+            let asked = wait_until(Duration::from_secs(5), || editor.get_unsaved_dialog_open());
+            ctx.expect(
+                asked,
+                "coverage-reach",
+                "library design held view-only: Edit This Design did not ask what to do with the unsaved changes",
+            );
+            editor.invoke_unsaved_dialog_cancel();
+            pump(300);
+        } else {
+            press_kind(ctx, what, &format!("Back to {name}"), "KitButton");
+            let back = wait_until(Duration::from_secs(10), || {
+                viewport.get_view_owner() == 1 && viewport.get_view_only_reason() == 0
+            });
+            ctx.expect(
+                back,
+                "coverage-reach",
+                format!(
+                    "library design held view-only: Back to {name} left view_owner {} and view_only_reason {}, not 1 and 0",
+                    viewport.get_view_owner(),
+                    viewport.get_view_only_reason()
+                ),
+            );
+        }
+    }
+    ctx.check_health("Library design held view-only");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -640,7 +796,7 @@ fn edit_pane_switch(ctx: &mut Ctx<'_>) {
 // ---------------------------------------------------------------------------------------------
 
 /// The File menu's Copy Cutting Schedule, the Solve chevron's Abandon Solve while a solve is
-/// marked running, the Baseline menu's two Compare items with a Baseline and a snapshot held, and
+/// marked running, the Baseline menu's Compare item with a Baseline held, and
 /// the RI chart's Queue Material Check Set and close button.
 fn command_bar(ctx: &mut Ctx<'_>) {
     let what = "command bar";
@@ -675,7 +831,7 @@ fn command_bar(ctx: &mut Ctx<'_>) {
     pump(250);
     quiet(ctx, "Abandon Solve");
 
-    // The Baseline menu: "Compare..." needs a Baseline, "Compare" (with the snapshot) a snapshot.
+    // The Baseline menu: "Compare" needs a Baseline.
     ui.global::<BaselineModel>().invoke_set_baseline();
     editor.invoke_snapshot_design();
     let held = wait_until(Duration::from_secs(20), || {
@@ -684,15 +840,13 @@ fn command_bar(ctx: &mut Ctx<'_>) {
     ctx.expect(
         held,
         "coverage-reach",
-        "command bar: Set as Baseline and Set Snapshot left no Baseline or no snapshot",
+        "command bar: Set Baseline left no Baseline or no snapshot",
     );
     pump(300);
-    for label in ["Compare...", "Compare"] {
-        if press(ctx, what, "Baseline") {
-            press_kind(ctx, what, label, "BarMenuItem");
-            pump(400);
-            quiet(ctx, label);
-        }
+    if press(ctx, what, "Baseline") {
+        press_kind(ctx, what, "Compare", "BarMenuItem");
+        pump(400);
+        quiet(ctx, "Compare");
     }
     ctx.check_health("Baseline menu with a Baseline and a snapshot");
 
@@ -771,6 +925,32 @@ fn optimize_run(ctx: &mut Ctx<'_>) {
     }
     quiet(ctx, "Optimize run settings");
     ctx.check_health("Optimize tab, Run settings open");
+}
+
+/// The Optimize tab's "Keep the Design's Look (Angles Only)" row in both interface modes: the
+/// first row of WHAT MAY CHANGE in Advanced, a row of its own above the Optimize button in
+/// Simple.
+fn optimize_keep_look(ctx: &mut Ctx<'_>) {
+    const LABEL: &str = "Keep the Design's Look (Angles Only)";
+    let what = "optimize keep the design's look";
+    if !launch(ctx, Base::Design, what) {
+        return;
+    }
+    inspector(ctx.app, 2);
+    press_kind(ctx, what, LABEL, "OptionRow");
+    quiet(ctx, "Keep the Design's Look, Advanced");
+    ctx.check_health("Optimize tab, Keep the Design's Look in Advanced");
+    {
+        let ui = ctx.app.ui();
+        let prefs = ui.global::<PreferencesModel>();
+        prefs.set_simple_mode(true);
+        prefs.invoke_simple_mode_changed(true);
+    }
+    pump(250);
+    inspector(ctx.app, 2);
+    press_kind(ctx, what, LABEL, "OptionRow");
+    quiet(ctx, "Keep the Design's Look, Simple");
+    ctx.check_health("Optimize tab, Keep the Design's Look in Simple");
 }
 
 /// The Preform tab with a size typed and not applied: Revert is enabled only then.
@@ -904,7 +1084,7 @@ fn quick_add(ctx: &mut Ctx<'_>) {
     editor.set_new_template_index(0);
     editor.set_new_dialog_open(true);
     pump(200);
-    // The Empty form's create, as in the "Edit view, empty design" state.
+    // The Empty form's create, as in the "Design place, empty design" state.
     editor.invoke_new_design_create(
         1,
         "1.5".into(),
@@ -939,11 +1119,11 @@ fn quick_add(ctx: &mut Ctx<'_>) {
     ctx.check_health("Add Tier menu over an empty design");
 }
 
-/// The Edit viewport's two banners over an edited design (their Undo buttons need an edit to take
+/// The design viewport's two banners over an edited design (their Undo buttons need an edit to take
 /// back): the vanished-facet notice, then the problem banner, each shown by the properties the
 /// verdict presenter writes.
 fn edit_banners(ctx: &mut Ctx<'_>) {
-    let what = "edit viewport banners";
+    let what = "design viewport banners";
     if !launch(ctx, Base::Edited, what) {
         return;
     }
@@ -964,16 +1144,51 @@ fn edit_banners(ctx: &mut Ctx<'_>) {
     pump(400);
     quiet(ctx, "vanished-facet notice, Undo");
 
-    // The problem banner takes the notice's place while the verdict is a Problem.
+    // The problem banner takes the notice's place while the verdict is a Problem. The Undo above
+    // marked the verdict out of date, and an out-of-date verdict does not hold the banner up
+    // (`ProblemBannerState.shown`), so the mark is cleared with the level.
     verdict.set_vanish_notice_shown(false);
     verdict.set_level(2);
+    verdict.set_stale(false);
     editor.set_can_undo(true);
     pump(300);
     press_kind(ctx, what, "Undo Last Change", "KitButton");
     let _ = wait_until(Duration::from_secs(10), || !editor.get_solve_running());
     pump(400);
     quiet(ctx, "problem banner, Undo Last Change");
-    ctx.check_health("Edit viewport banners");
+
+    // The banner's cross hides it. The Undo marked the verdict out of date again.
+    verdict.set_problem_banner_hidden(false);
+    verdict.set_level(2);
+    verdict.set_stale(false);
+    pump(300);
+    press_kind(ctx, what, "Hide This Message", "KitIconButton");
+    pump(300);
+    let _ = ctx.expect(
+        verdict.get_problem_banner_hidden(),
+        "coverage-reach",
+        "problem banner: its cross did not hide it",
+    );
+    quiet(ctx, "problem banner, Hide This Message");
+    ctx.check_health("Design viewport banners");
+}
+
+/// The warning line of the status strip's Details popup, which is a button that selects the tier
+/// the warning is about.
+///
+/// The click-through state "Status strip details" fills the same models, but its pass did not
+/// reach the line in the run of 2026-11-22. Here the line is pressed by its label right after the
+/// popup opens; a line that is not there is a finding that says so.
+fn status_details_warning(ctx: &mut Ctx<'_>) {
+    let what = "status details warning";
+    if !launch(ctx, Base::Design, what) {
+        return;
+    }
+    status_details_filled(ctx.app);
+    press(ctx, what, DETAILS_WARNING);
+    pump(300);
+    quiet(ctx, "status details, warning line");
+    ctx.check_health("Status details warning");
 }
 
 /// The Material Editor's Delete: enabled only for the name of a saved custom material. The flag
@@ -1028,7 +1243,7 @@ fn press_material_menu(ctx: &mut Ctx<'_>, what: &str) -> bool {
     let viewport = ui.global::<ViewportModel>();
     let dock = ui.global::<ParametersModel>();
     let view = ctx.app.main_view();
-    let labelled = view.by_label(label).into_iter().count();
+    let labelled = view.by_label(label).len();
     let width_of = |component: &str| {
         view.root
             .query_descendants()
@@ -1203,9 +1418,9 @@ fn preferences_machine(ctx: &mut Ctx<'_>) {
     machine.invoke_sweep_preset_chosen(3);
     pump(300);
     for label in [
-        "Mast Position in Millimetres",
-        "Sweep Inner Radius in Millimetres",
-        "Sweep Outer Radius in Millimetres",
+        "Mast Position in Millimeters",
+        "Sweep Inner Radius in Millimeters",
+        "Sweep Outer Radius in Millimeters",
     ] {
         scroll_to_control(ctx.app, PREFERENCES, |text| text == label);
         touch(ctx, what, label);
@@ -1293,6 +1508,10 @@ fn open_job_edit(app: &HarnessApp, id: i32) -> bool {
 /// The Render Jobs window over two queued jobs (nothing starts them; Run Next and Start Queue are
 /// never pressed): the row's Resume and Restart, the row menu, the Compute menu, the Edit Render
 /// Job and Copy to Materials dialogs, and the Load Job View banner.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one sequential UI scenario: the rows, menus, dialogs and the banner"
+)]
 fn render_jobs(ctx: &mut Ctx<'_>) {
     let what = "render jobs";
     if !launch(ctx, Base::Design, what) {
@@ -1339,10 +1558,10 @@ fn render_jobs(ctx: &mut Ctx<'_>) {
     }
     ctx.check_health("Render Jobs, row buttons and row menu");
 
-    // The banner of a loaded job view, on the Live Render view. When the job's view did not load
-    // (the harness renders nothing), the banner is shown the way Rust shows it.
+    // The banner of a loaded job view, under the picture's toolbar. When the job's view did not
+    // load (the harness renders nothing), the banner is shown the way Rust shows it.
     jobs.set_panel_open(false);
-    live_tab(ctx.app);
+    design_tab(ctx.app);
     pump(400);
     for label in ["Update Job from This View", "Back to my view"] {
         if jobs.get_job_view_id() < 0 {

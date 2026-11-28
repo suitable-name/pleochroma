@@ -38,7 +38,9 @@ use glam::DVec3;
 use pleochroma::geometry::{GpuFacetPlane, cuts::FacetSpec, tool::ToolPrimitive};
 use pleochroma_cut_core::{
     Design, StoneRenderEffects,
-    design::{ConcaveTableRow, ConcaveTier, ToolPlacements, resolve_tiers_on_planes},
+    design::{
+        ConcaveFrame, ConcaveTableRow, ConcaveTier, ToolPlacements, resolve_tiers_on_planes_in,
+    },
     material::MaterialSelection,
     native::CustomMaterialSnapshot,
 };
@@ -155,7 +157,7 @@ pub fn resolve_catalogue_planes_with_frosting(
     match design_file_planes(full) {
         Ok(Some((resolved, frosted))) => {
             debug!(
-                "Catalogue design #{}: {} facet planes from its design file ({} frosted)",
+                "Catalog design #{}: {} facet planes from its design file ({} frosted)",
                 full.entry_id,
                 resolved.planes.len(),
                 frosted.len()
@@ -163,11 +165,11 @@ pub fn resolve_catalogue_planes_with_frosting(
             return (resolved, frosted);
         }
         Ok(None) => debug!(
-            "Catalogue design #{}: no design file, planes from the angle table",
+            "Catalog design #{}: no design file, planes from the angle table",
             full.entry_id
         ),
         Err(e) => warn!(
-            "Catalogue design #{}: the design file could not be used ({e}); planes from \
+            "Catalog design #{}: the design file could not be used ({e}); planes from \
              the angle table",
             full.entry_id
         ),
@@ -299,7 +301,14 @@ fn angle_table_planes(full: &FullDiagramRecord) -> CataloguePlanes {
                 .copied()
                 .map(GpuFacetPlane::to_halfspace_f64)
                 .collect();
-            table_tools(full, &facets, i32::try_from(gear_teeth).unwrap_or(96), 0.0)
+            // No design file: the rows were written before frame `v1` existed.
+            table_tools(
+                full,
+                ConcaveFrame::V0,
+                &facets,
+                i32::try_from(gear_teeth).unwrap_or(96),
+                0.0,
+            )
         } else {
             (Vec::new(), Vec::new())
         };
@@ -346,6 +355,7 @@ fn design_render_tools(
     let preform = design.preform.planes().len().min(halfspaces.len());
     table_tools(
         full,
+        design.concave_frame,
         &halfspaces[preform..],
         design.meta.gear_teeth,
         design.meta.gear_reference_angle,
@@ -355,6 +365,7 @@ fn design_render_tools(
 /// [`tools_from_table_rows`] over the concave rows of `full`'s angle table.
 fn table_tools(
     full: &FullDiagramRecord,
+    frame: ConcaveFrame,
     facets: &[(DVec3, f64)],
     gear_teeth: i32,
     gear_reference_angle: f64,
@@ -371,7 +382,7 @@ fn table_tools(
             tool: row.tool.as_deref().unwrap_or_default(),
             tool_line: row.tool_line.as_deref().unwrap_or_default(),
         });
-    tools_from_table_rows(rows, facets, gear_teeth, gear_reference_angle)
+    tools_from_table_rows(frame, rows, facets, gear_teeth, gear_reference_angle)
 }
 
 /// The tools the concave `rows` of a library angle table describe, placed on the flat stone.
@@ -382,10 +393,15 @@ fn table_tools(
 ///
 /// The rows keep the tools at the cutting sheet's rounded precision, so a tool is placed to
 /// that precision (`ConcaveTier::from_table_row`). A row that cannot be read, or tiers that do
-/// not resolve (see `resolve_tiers_on_planes`), leave no tools at all: the flat stone is drawn,
+/// not resolve (see `resolve_tiers_on_planes_in`), leave no tools at all: the flat stone is drawn,
 /// never a half-resolved set. The reason is logged.
+///
+/// `frame` is the concave frame the record's rows were written in: the frame its design file
+/// states, and [`ConcaveFrame::V0`] for a record without one. A stored design never moves its
+/// tools.
 #[must_use]
 pub fn tools_from_table_rows<'a>(
+    frame: ConcaveFrame,
     rows: impl IntoIterator<Item = ConcaveTableRow<'a>>,
     facets: &[(DVec3, f64)],
     gear_teeth: i32,
@@ -405,14 +421,13 @@ pub fn tools_from_table_rows<'a>(
             return (Vec::new(), Vec::new());
         }
     };
-    resolve_tiers_on_planes(facets, &tiers, gear_teeth, gear_reference_angle).unwrap_or_else(
-        |error| {
+    resolve_tiers_on_planes_in(frame, facets, &tiers, gear_teeth, gear_reference_angle)
+        .unwrap_or_else(|error| {
             warn!(
                 "The angle table's concave rows do not resolve ({error}); drawing the flat stone"
             );
             (Vec::new(), Vec::new())
-        },
-    )
+        })
 }
 
 #[cfg(test)]

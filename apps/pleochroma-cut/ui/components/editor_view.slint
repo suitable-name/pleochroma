@@ -8,10 +8,10 @@ import { Theme } from "../theme.slint";
 import { EditorModel } from "../models/editor.slint";
 import { GuideModel } from "../models/guide.slint";
 
-// The Edit sub-tab's resizable-width dock: a one-row command bar, the design settings, the tier
+// The Tiers tab's resizable-width content: a one-row command bar, the design settings, the tier
 // table (the only part that always stretches vertically), a `SplitHandle`, and a tabbed
 // Tier/Preform/Optimize inspector. It is exported as `EditorView`, the name `app.slint` imports.
-// The dock sits beside `SolidViewportView` (see `app.slint`'s Edit-mode layout comment).
+// It sits beside `SolidViewportView` inside `DesignPanel` (see `tab_3d_content.slint`).
 //
 // Whole-dock scrolling: the column sits in one `ScrollView` (`dock_scroll`). Its content is the
 // viewport's size or its own minimum, whichever is larger. The table keeps its

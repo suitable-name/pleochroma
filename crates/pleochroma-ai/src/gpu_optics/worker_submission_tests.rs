@@ -14,7 +14,7 @@ fn prepare(worker: &Worker) -> OpticalWork {
             &GemMaterial::diamond(),
             ObjectiveFidelity::Fast,
             LightingPreset::IsoHemisphere,
-            Some(1.0),
+            Some(StoneExtent::UNMEASURED),
         )
         .expect("owned preparation")
 }

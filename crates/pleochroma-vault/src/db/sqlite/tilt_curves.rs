@@ -3,29 +3,74 @@
 //! The schema reasoning is in `Database::migrate_diagram_tilt_curves_table` (in
 //! `super::migrations`); the types encoded here are in `crate::model::tilt_curves` and
 //! `crate::model::performance`.
+//!
+//! A row is keyed by `entry_id` and carries no revision of the design: the revision is checked
+//! when a sweep is written ([`Database::save_tilt_curves`]), and a geometry change removes the
+//! row by deleting it: [`Database::save_diagram_detail`] does so, in its own transaction, when
+//! the angle table it stores differs from the one it replaces (see also
+//! [`Database::delete_tilt_curves`] and [`Database::invalidate_design_caches`]). The scan
+//! ([`Database::entry_ids_missing_tilt_curves_with`]) believes a stamp only for a record of the
+//! exact stored length and the current fingerprint; the search reads whatever record is there.
 
 use super::Database;
 use crate::model::{
-    performance::{Extreme, all_global_extreme_columns, global_extreme_column_name},
+    performance::{
+        Extreme, PerformanceFilter, all_global_extreme_columns, global_extreme_column_name,
+    },
     preview::PreviewMaterialState,
-    tilt_curves::TiltPerformanceCurves,
+    tilt_curves::{TILT_CURVE_BLOB_BYTES, TiltPerformanceCurves},
 };
 use anyhow::{Context, Result, ensure};
-use rusqlite::{OptionalExtension, ToSql, params};
+use rusqlite::{OptionalExtension, ToSql, params, types::ValueRef};
+use std::sync::OnceLock;
+
+/// The `INSERT ... ON CONFLICT` of [`Database::save_tilt_curves`], built once.
+///
+/// `?1` is the entry id (selected from `diagram_entries`, which is also where the revision
+/// check reads); the row values follow as `?2..`, and the expected revision is the last
+/// parameter. Every column except `entry_id` is overwritten on conflict. The derived columns
+/// are located through [`all_global_extreme_columns`] rather than listed here, so their names
+/// have a single source.
+fn upsert_sql() -> &'static str {
+    static SQL: OnceLock<String> = OnceLock::new();
+    SQL.get_or_init(|| {
+        let mut columns: Vec<String> = ["entry_id", "curves", "generated_at", "params_fingerprint"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        columns.extend(
+            all_global_extreme_columns()
+                .map(|(metric, extreme)| global_extreme_column_name(metric, extreme)),
+        );
+        let values: Vec<String> = (2..=columns.len()).map(|i| format!("?{i}")).collect();
+        let update_assignments: Vec<String> = columns[1..]
+            .iter()
+            .map(|c| format!("{c} = excluded.{c}"))
+            .collect();
+        format!(
+            "INSERT INTO diagram_tilt_curves ({}) SELECT id, {} FROM diagram_entries
+             WHERE id = ?1 AND updated_at IS ?{}
+             ON CONFLICT(entry_id) DO UPDATE SET {}",
+            columns.join(", "),
+            values.join(", "),
+            columns.len() + 1,
+            update_assignments.join(", "),
+        )
+    })
+}
 
 impl Database {
     /// Stores `entry_id`'s full tilt-performance record in one statement.
     ///
     /// Writes the packed curve BLOB ([`TiltPerformanceCurves::to_bytes`]), the generation
     /// time, `params_fingerprint` (what the sweep was computed with; see
-    /// [`Self::entry_ids_missing_tilt_curves`]) and the six derived global min/max columns
+    /// [`Self::entry_ids_missing_tilt_curves_with`]) and the six derived global min/max columns
     /// ([`TiltPerformanceCurves::global_extremes`]). The search filters read those columns as
     /// a sound but incomplete SQL-level narrowing step; the exact per-filter test runs in Rust
     /// over the decoded curve.
     ///
     /// All of these columns are written together, so `generated_at IS NOT NULL` means every
-    /// derived column is populated too. The search exclusion count and
-    /// [`Self::has_tilt_curves`](Database::has_tilt_curves) rely on that. The `curve_image`
+    /// derived column is populated too. The search exclusion count relies on that. The `curve_image`
     /// column is never written, since nothing renders a stored graph. It is kept so existing
     /// databases need no rebuild.
     ///
@@ -68,52 +113,26 @@ impl Database {
         );
         let extremes = curves.global_extremes();
 
-        let mut columns: Vec<String> = vec![
-            "entry_id".to_string(),
-            "curves".to_string(),
-            "generated_at".to_string(),
-            "params_fingerprint".to_string(),
-        ];
         let mut params: Vec<Box<dyn ToSql>> = vec![
             Box::new(entry_id),
             Box::new(curves.to_bytes()),
             Box::new(generated_at_unix),
             Box::new(params_fingerprint.to_string()),
         ];
-
+        // The same order as the columns of `upsert_sql`.
         for (metric, extreme) in all_global_extreme_columns() {
             let global = extremes.get(metric);
             let value = match extreme {
                 Extreme::Min => global.min,
                 Extreme::Max => global.max,
             };
-            columns.push(global_extreme_column_name(metric, extreme));
             params.push(Box::new(f64::from(value)));
         }
-        // `?1` is the entry id (selected from `diagram_entries` below, which is also
-        // where the revision check reads); the row values follow as `?2..`, and the
-        // expected revision is the last parameter.
         params.push(Box::new(expected_updated_at));
-
-        let values: Vec<String> = (2..=columns.len()).map(|i| format!("?{i}")).collect();
-        // Every column except `entry_id` (index 0) is overwritten on conflict.
-        let update_assignments: Vec<String> = columns[1..]
-            .iter()
-            .map(|c| format!("{c} = excluded.{c}"))
-            .collect();
-        let sql = format!(
-            "INSERT INTO diagram_tilt_curves ({}) SELECT id, {} FROM diagram_entries
-             WHERE id = ?1 AND updated_at IS ?{}
-             ON CONFLICT(entry_id) DO UPDATE SET {}",
-            columns.join(", "),
-            values.join(", "),
-            params.len(),
-            update_assignments.join(", "),
-        );
 
         let mut stmt = self
             .conn
-            .prepare(&sql)
+            .prepare_cached(upsert_sql())
             .context("Failed to prepare tilt-curve upsert")?;
         let bound: Vec<&dyn ToSql> = params.iter().map(std::convert::AsRef::as_ref).collect();
         let written = stmt
@@ -126,10 +145,11 @@ impl Database {
     /// has never been generated (no `diagram_tilt_curves` row, or a row whose `curves`
     /// column is `NULL`).
     ///
-    /// This is what `crate::db::sqlite::search` calls to run a
-    /// `PerformanceFilter`'s exact, arbitrary-radius test against every candidate row
-    /// that survives SQL-level narrowing -- see that module's doc comment for the
-    /// two-stage design.
+    /// The whole decoded record, for a caller that needs the curves themselves (the Tilt
+    /// Performance dialog). The search runs a `PerformanceFilter`'s exact, arbitrary-radius test
+    /// against every candidate row that survives SQL-level narrowing with
+    /// [`Self::tilt_curves_match`], which does not decode the record -- see that module's doc
+    /// comment for the two-stage design.
     ///
     /// # Errors
     ///
@@ -153,17 +173,62 @@ impl Database {
             .transpose()
     }
 
+    /// Whether every one of `filters` accepts `entry_id`'s stored tilt curves, judged on the
+    /// stored bytes without decoding them.
+    ///
+    /// `Ok(None)` when the design has no curves (no `diagram_tilt_curves` row, or a row whose
+    /// `curves` column is `NULL`), which the search counts as "excluded for missing curves".
+    /// The statement is cached, the blob is read in place, and only the samples inside each
+    /// filter's tilt window are looked at (see
+    /// [`TiltPerformanceCurves::blob_matches_performance_filters`]); the answer is the one
+    /// [`Self::get_tilt_curves`] followed by
+    /// [`TiltPerformanceCurves::matches_performance_filter`] gives.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the `SELECT` fails, or the stored bytes are not a tilt-curve record
+    /// of the current shape (the wrong length, or a sample the filters read is not finite). A
+    /// caller treats that as "no curves" and logs it; a new sweep overwrites the row, and
+    /// [`Self::entry_ids_missing_tilt_curves_with`] lists a row of the wrong length for one.
+    pub fn tilt_curves_match(
+        &self,
+        entry_id: i64,
+        filters: &[PerformanceFilter],
+    ) -> Result<Option<bool>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT curves FROM diagram_tilt_curves WHERE entry_id = ?1")
+            .context("Failed to prepare the tilt-curve read")?;
+        let verdict = stmt
+            .query_row(params![entry_id], |row| match row.get_ref(0)? {
+                ValueRef::Null => Ok(None),
+                ValueRef::Blob(bytes) => Ok(Some(
+                    TiltPerformanceCurves::blob_matches_performance_filters(bytes, filters),
+                )),
+                other => Ok(Some(Err(anyhow::anyhow!(
+                    "tilt-curve column holds a {:?} value, not a BLOB",
+                    other.data_type()
+                )))),
+            })
+            .optional()
+            .with_context(|| format!("Failed to load tilt curves for entry_id: {entry_id}"))?
+            .flatten();
+        verdict.transpose()
+    }
+
     /// Whether `entry_id` has ever had tilt curves generated -- `generated_at IS NOT
     /// NULL`, which [`Self::save_tilt_curves`](Database::save_tilt_curves)'s doc
     /// comment establishes as equivalent to "every derived global-extreme column is
-    /// populated too". Cheaper than [`Self::get_tilt_curves`] for a caller that only
-    /// needs the yes/no answer (e.g. deciding whether a design needs (re)generating),
-    /// since it never reads or decodes the curve BLOB.
+    /// populated too". Never reads or decodes the curve BLOB.
+    ///
+    /// Only the vault's tests ask this; the batch pass asks
+    /// [`Self::entry_ids_missing_tilt_curves_with`] for every design at once.
     ///
     /// # Errors
     ///
     /// Returns an error if the underlying `SELECT` fails.
-    pub fn has_tilt_curves(&self, entry_id: i64) -> Result<bool> {
+    #[cfg(test)]
+    pub(in crate::db::sqlite) fn has_tilt_curves(&self, entry_id: i64) -> Result<bool> {
         Ok(self
             .conn
             .query_row(
@@ -212,507 +277,58 @@ impl Database {
     /// [`Self::entry_ids_missing_previews`](Database::entry_ids_missing_previews), so the
     /// batch tilt pass can test "needs (re)generating" without decoding every packed curve.
     ///
-    /// A design needs a sweep when it has no row, the row's `generated_at` is `NULL`, or the
-    /// row's `params_fingerprint` differs from `current_fingerprint(material)`, the fingerprint
-    /// a sweep made now would store. `material` is the design's persisted material state (name,
-    /// stone size and source; `PreviewMaterialState::default()` when there is none). The sweep
-    /// runs in that material at that size and is cached in `diagram_previews`, not in this
-    /// table. A `NULL` fingerprint counts as outdated.
+    /// A design needs a sweep when it has no row, the row's `generated_at` is `NULL`, its
+    /// `curves` column is `NULL` or not exactly [`TILT_CURVE_BLOB_BYTES`] long (a record of
+    /// another shape, which every search reads as "no curves"), or the row's
+    /// `params_fingerprint` differs from `current_fingerprint(entry_id, material)`, the
+    /// fingerprint a sweep made now would store. `material` is the design's persisted material
+    /// state (name, stone size and source; `PreviewMaterialState::default()` when there is
+    /// none). The sweep runs in that material at that size and is cached in `diagram_previews`,
+    /// not in this table. A `NULL` fingerprint counts as outdated. The entry id is handed to the
+    /// fingerprint function for a fingerprint that depends on the design as well as its
+    /// material.
     ///
     /// # Errors
     ///
     /// Returns an error if the underlying query fails.
-    pub fn entry_ids_missing_tilt_curves(
+    pub fn entry_ids_missing_tilt_curves_with(
         &self,
-        current_fingerprint: impl Fn(&PreviewMaterialState) -> String,
+        current_fingerprint: impl Fn(i64, &PreviewMaterialState) -> String,
     ) -> Result<Vec<i64>> {
-        self.outdated_entry_ids(
-            "SELECT de.id, tc.generated_at, tc.params_fingerprint, p.preview_material,
+        // A stamp is only believed for a record of the right length: `length(NULL)` is `NULL`,
+        // so a missing or `NULL` blob reads as "no stamp" as well.
+        let sql = format!(
+            "SELECT de.id,
+                    CASE WHEN length(tc.curves) IS {TILT_CURVE_BLOB_BYTES}
+                         THEN tc.generated_at END,
+                    tc.params_fingerprint, p.preview_material,
                     p.preview_girdle_mm, p.preview_material_source
              FROM diagram_entries de
              LEFT JOIN diagram_tilt_curves tc ON tc.entry_id = de.id
              LEFT JOIN diagram_previews p ON p.entry_id = de.id
              WHERE de.ignored = 0
-             ORDER BY de.id",
-            current_fingerprint,
-        )
-        .context("Failed to read entry ids missing tilt curves")
+             ORDER BY de.id"
+        );
+        self.outdated_entry_ids_with(&sql, current_fingerprint)
+            .context("Failed to read entry ids missing tilt curves")
+    }
+}
+
+/// A record whose every sample is `value`, for the tests of this module and of the search
+/// (`tests::performance`), where only the aggregate value matters.
+#[cfg(test)]
+pub(in crate::db::sqlite) const fn flat_tilt_curves(value: f32) -> TiltPerformanceCurves {
+    use crate::model::tilt_curves::{
+        AxisTiltCurves, TILT_CURVE_AXIS_COUNT, TILT_CURVE_POINTS_PER_AXIS,
+    };
+    TiltPerformanceCurves {
+        axes: [AxisTiltCurves {
+            brilliance_pct: [value; TILT_CURVE_POINTS_PER_AXIS],
+            extinction_pct: [value; TILT_CURVE_POINTS_PER_AXIS],
+            windowing_pct: [value; TILT_CURVE_POINTS_PER_AXIS],
+        }; TILT_CURVE_AXIS_COUNT],
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::model::{
-        entry::FacetingDiagramEntry,
-        tilt_curves::{AxisTiltCurves, TILT_CURVE_AXIS_COUNT, TILT_CURVE_POINTS_PER_AXIS},
-    };
-
-    fn temp_db_with_one_entry() -> (Database, i64, std::path::PathBuf) {
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "pleochroma-vault-tilt-curves-test-{}-{n}.sqlite",
-            std::process::id()
-        ));
-        let db = Database::new(Some(path.to_str().unwrap())).unwrap();
-        let entry_id = db
-            .save_diagram_entry(
-                &FacetingDiagramEntry {
-                    title: "Tilt Curve Test".to_string(),
-                    url: "local://tilt-curve-test.asc".to_string(),
-                    design_id: String::new(),
-                },
-                "local-import",
-            )
-            .unwrap();
-        (db, entry_id, path)
-    }
-
-    fn flat_curves(value: f32) -> TiltPerformanceCurves {
-        TiltPerformanceCurves {
-            axes: [AxisTiltCurves {
-                brilliance_pct: [value; TILT_CURVE_POINTS_PER_AXIS],
-                extinction_pct: [value; TILT_CURVE_POINTS_PER_AXIS],
-                windowing_pct: [value; TILT_CURVE_POINTS_PER_AXIS],
-            }; TILT_CURVE_AXIS_COUNT],
-        }
-    }
-
-    /// The fingerprint every test sweep is stored with.
-    const FINGERPRINT: &str = "test-fingerprint";
-
-    /// Saves `curves` from the design's CURRENT revision, as a sweep that raced with no
-    /// other writer would.
-    fn save_current(db: &Database, entry_id: i64, curves: &TiltPerformanceCurves, at: i64) {
-        let revision = db.entry_updated_at(entry_id).unwrap();
-        assert!(
-            db.save_tilt_curves(entry_id, curves, at, FINGERPRINT, revision)
-                .unwrap(),
-            "a write at the current revision must be stored"
-        );
-    }
-
-    /// Advances `entry_id`'s revision stamp, as a re-import or metadata edit does.
-    fn bump_revision(db: &Database, entry_id: i64) {
-        db.conn
-            .execute(
-                "UPDATE diagram_entries SET updated_at = COALESCE(updated_at, 0) + 1 WHERE id = ?1",
-                params![entry_id],
-            )
-            .unwrap();
-    }
-
-    #[test]
-    fn a_design_with_no_curves_reports_absence_consistently() {
-        let (db, entry_id, path) = temp_db_with_one_entry();
-        assert_eq!(db.get_tilt_curves(entry_id).unwrap(), None);
-        assert!(!db.has_tilt_curves(entry_id).unwrap());
-        drop(db);
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn save_then_get_round_trips_the_full_curve_record() {
-        let (db, entry_id, path) = temp_db_with_one_entry();
-        let curves = flat_curves(55.0);
-        save_current(&db, entry_id, &curves, 1_700_000_000);
-
-        let loaded = db.get_tilt_curves(entry_id).unwrap().unwrap();
-        assert_eq!(loaded, curves);
-        assert!(db.has_tilt_curves(entry_id).unwrap());
-        // The graph-image column is never written.
-        let image: Option<Vec<u8>> = db
-            .conn
-            .query_row(
-                "SELECT curve_image FROM diagram_tilt_curves WHERE entry_id = ?1",
-                params![entry_id],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(image, None);
-
-        drop(db);
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn save_tilt_curves_writes_every_derived_global_extreme_column() {
-        let (db, entry_id, path) = temp_db_with_one_entry();
-        let curves = flat_curves(42.0);
-        save_current(&db, entry_id, &curves, 1);
-
-        // Flat data at 42.0 everywhere: every global min/max, for every metric, must
-        // read back as exactly 42.0.
-        for (metric, extreme) in all_global_extreme_columns() {
-            let column = global_extreme_column_name(metric, extreme);
-            let value: f64 = db
-                .conn
-                .query_row(
-                    &format!("SELECT {column} FROM diagram_tilt_curves WHERE entry_id = ?1"),
-                    params![entry_id],
-                    |r| r.get(0),
-                )
-                .unwrap_or_else(|e| panic!("column {column} missing or unreadable: {e}"));
-            assert!(
-                (value - 42.0).abs() < 1e-4,
-                "{column} was {value}, expected 42.0"
-            );
-        }
-        drop(db);
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn save_tilt_curves_overwrites_a_previous_generation_for_the_same_design() {
-        let (db, entry_id, path) = temp_db_with_one_entry();
-        save_current(&db, entry_id, &flat_curves(10.0), 1);
-        save_current(&db, entry_id, &flat_curves(90.0), 2);
-
-        let loaded = db.get_tilt_curves(entry_id).unwrap().unwrap();
-        assert_eq!(loaded, flat_curves(90.0));
-        let global_max: f64 = db
-            .conn
-            .query_row(
-                "SELECT perf_brilliance_global_max FROM diagram_tilt_curves WHERE entry_id = ?1",
-                params![entry_id],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!((global_max - 90.0).abs() < 1e-4);
-
-        drop(db);
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn save_tilt_curves_global_extremes_span_the_whole_ramp() {
-        let (db, entry_id, path) = temp_db_with_one_entry();
-        // Ramp brilliance from 0 (index 0, tilt -90) to 180 (index 180, tilt +90).
-        let mut axis = AxisTiltCurves {
-            brilliance_pct: [0.0; TILT_CURVE_POINTS_PER_AXIS],
-            extinction_pct: [0.0; TILT_CURVE_POINTS_PER_AXIS],
-            windowing_pct: [0.0; TILT_CURVE_POINTS_PER_AXIS],
-        };
-        for (i, sample) in axis.brilliance_pct.iter_mut().enumerate() {
-            *sample = i as f32;
-        }
-        let curves = TiltPerformanceCurves {
-            axes: [axis; TILT_CURVE_AXIS_COUNT],
-        };
-        save_current(&db, entry_id, &curves, 1);
-
-        let global_min: f64 = db
-            .conn
-            .query_row(
-                "SELECT perf_brilliance_global_min FROM diagram_tilt_curves WHERE entry_id = ?1",
-                params![entry_id],
-                |r| r.get(0),
-            )
-            .unwrap();
-        let global_max: f64 = db
-            .conn
-            .query_row(
-                "SELECT perf_brilliance_global_max FROM diagram_tilt_curves WHERE entry_id = ?1",
-                params![entry_id],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(
-            (global_min - 0.0).abs() < 1e-4,
-            "global_min was {global_min}"
-        );
-        assert!(
-            (global_max - 180.0).abs() < 1e-4,
-            "global_max was {global_max}"
-        );
-
-        // Sanity: the in-memory computation this table is derived from agrees.
-        let extremes = curves.global_extremes();
-        assert!((f64::from(extremes.brilliance.min) - global_min).abs() < 1e-4);
-        assert!((f64::from(extremes.brilliance.max) - global_max).abs() < 1e-4);
-
-        drop(db);
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn entry_ids_missing_tilt_curves_excludes_generated_and_ignored_entries() {
-        let (db, entry_id, path) = temp_db_with_one_entry();
-        let generated_entry = db
-            .save_diagram_entry(
-                &FacetingDiagramEntry {
-                    title: "Has Curves".to_string(),
-                    url: "local://has-curves.asc".to_string(),
-                    design_id: String::new(),
-                },
-                "local-import",
-            )
-            .unwrap();
-        save_current(&db, generated_entry, &flat_curves(10.0), 1);
-        let ignored_entry = db
-            .save_diagram_entry(
-                &FacetingDiagramEntry {
-                    title: "Ignored".to_string(),
-                    url: "local://ignored.asc".to_string(),
-                    design_id: String::new(),
-                },
-                "local-import",
-            )
-            .unwrap();
-        db.set_diagram_ignored(ignored_entry, true).unwrap();
-
-        let missing = db
-            .entry_ids_missing_tilt_curves(|_| FINGERPRINT.to_string())
-            .unwrap();
-        assert_eq!(missing, vec![entry_id]);
-
-        drop(db);
-        std::fs::remove_file(&path).ok();
-    }
-
-    /// A sweep made with other parameters (or before fingerprints existed) is listed as
-    /// missing; one made with the current parameters is not.
-    #[test]
-    fn entry_ids_missing_tilt_curves_lists_a_row_whose_fingerprint_differs() {
-        let (db, entry_id, path) = temp_db_with_one_entry();
-        save_current(&db, entry_id, &flat_curves(10.0), 1);
-
-        assert_eq!(
-            db.entry_ids_missing_tilt_curves(|_| FINGERPRINT.to_string())
-                .unwrap(),
-            Vec::<i64>::new()
-        );
-        assert_eq!(
-            db.entry_ids_missing_tilt_curves(|_| "other-fingerprint".to_string())
-                .unwrap(),
-            vec![entry_id]
-        );
-
-        db.conn
-            .execute(
-                "UPDATE diagram_tilt_curves SET params_fingerprint = NULL WHERE entry_id = ?1",
-                params![entry_id],
-            )
-            .unwrap();
-        assert_eq!(
-            db.entry_ids_missing_tilt_curves(|_| FINGERPRINT.to_string())
-                .unwrap(),
-            vec![entry_id]
-        );
-
-        drop(db);
-        std::fs::remove_file(&path).ok();
-    }
-
-    /// The material handed to the fingerprint function is the design's persisted
-    /// `preview_material`, read from `diagram_previews`.
-    #[test]
-    fn entry_ids_missing_tilt_curves_hands_the_persisted_material_to_the_fingerprint_function() {
-        let (db, entry_id, path) = temp_db_with_one_entry();
-        let candidates = [crate::model::material_match::RiPresetCandidate {
-            name: "Sapphire".to_string(),
-            refractive_index: 1.762,
-        }];
-        let mut rng = || -> f64 { panic!("single match, must not be called") };
-        db.ensure_preview_material(entry_id, 1.762, &candidates, 0.01, &mut rng)
-            .unwrap();
-        let revision = db.entry_updated_at(entry_id).unwrap();
-        db.save_tilt_curves(
-            entry_id,
-            &flat_curves(10.0),
-            1,
-            "material=Sapphire",
-            revision,
-        )
-        .unwrap();
-
-        assert_eq!(
-            db.entry_ids_missing_tilt_curves(|state| {
-                format!("material={}", state.name.as_deref().unwrap_or("none"))
-            })
-            .unwrap(),
-            Vec::<i64>::new()
-        );
-
-        // The size and the source of the persisted state reach the function too.
-        db.set_preview_material(
-            entry_id,
-            "Sapphire",
-            Some(9.0),
-            crate::model::preview::PreviewMaterialSource::DesignFile,
-        )
-        .unwrap();
-        assert_eq!(
-            db.entry_ids_missing_tilt_curves(|state| {
-                format!(
-                    "material={}{}",
-                    state.name.as_deref().unwrap_or("none"),
-                    state
-                        .girdle_mm
-                        .map_or_else(String::new, |mm| format!(";size={mm}"))
-                )
-            })
-            .unwrap(),
-            vec![entry_id],
-            "a sweep stored without the design's size is outdated"
-        );
-
-        drop(db);
-        std::fs::remove_file(&path).ok();
-    }
-
-    /// The refuse path: a sweep whose design changed while it was being computed must
-    /// not overwrite anything.
-    #[test]
-    fn save_tilt_curves_refuses_a_write_after_the_design_changed() {
-        let (db, entry_id, path) = temp_db_with_one_entry();
-        save_current(&db, entry_id, &flat_curves(10.0), 10);
-
-        let read_before_sweep = db.entry_updated_at(entry_id).unwrap();
-        bump_revision(&db, entry_id);
-        let stored = db
-            .save_tilt_curves(
-                entry_id,
-                &flat_curves(90.0),
-                20,
-                FINGERPRINT,
-                read_before_sweep,
-            )
-            .unwrap();
-        assert!(!stored, "the stale sweep must be refused");
-        assert_eq!(
-            db.get_tilt_curves(entry_id).unwrap().unwrap(),
-            flat_curves(10.0),
-            "the old curves stay"
-        );
-
-        // Reading the revision again and sweeping afresh is accepted.
-        save_current(&db, entry_id, &flat_curves(90.0), 30);
-        assert_eq!(
-            db.get_tilt_curves(entry_id).unwrap().unwrap(),
-            flat_curves(90.0)
-        );
-
-        drop(db);
-        std::fs::remove_file(&path).ok();
-    }
-
-    /// A refused first write leaves no row behind, so the design still counts as
-    /// missing its curves.
-    #[test]
-    fn a_refused_first_write_creates_no_row() {
-        let (db, entry_id, path) = temp_db_with_one_entry();
-        let read_before_sweep = db.entry_updated_at(entry_id).unwrap();
-        bump_revision(&db, entry_id);
-
-        assert!(
-            !db.save_tilt_curves(
-                entry_id,
-                &flat_curves(1.0),
-                5,
-                FINGERPRINT,
-                read_before_sweep
-            )
-            .unwrap()
-        );
-        assert!(!db.has_tilt_curves(entry_id).unwrap());
-        assert_eq!(
-            db.entry_ids_missing_tilt_curves(|_| FINGERPRINT.to_string())
-                .unwrap(),
-            vec![entry_id]
-        );
-
-        drop(db);
-        std::fs::remove_file(&path).ok();
-    }
-
-    /// `None` is the legacy "never stamped" revision: it matches a `NULL`
-    /// `updated_at` and nothing else.
-    #[test]
-    fn a_null_revision_matches_only_an_expected_none() {
-        let (db, entry_id, path) = temp_db_with_one_entry();
-        db.conn
-            .execute(
-                "UPDATE diagram_entries SET updated_at = NULL WHERE id = ?1",
-                params![entry_id],
-            )
-            .unwrap();
-
-        assert!(
-            !db.save_tilt_curves(entry_id, &flat_curves(1.0), 1, FINGERPRINT, Some(7))
-                .unwrap()
-        );
-        assert!(
-            db.save_tilt_curves(entry_id, &flat_curves(1.0), 1, FINGERPRINT, None)
-                .unwrap()
-        );
-
-        drop(db);
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn save_tilt_curves_for_a_deleted_entry_writes_nothing() {
-        let (db, entry_id, path) = temp_db_with_one_entry();
-        let revision = db.entry_updated_at(entry_id).unwrap();
-        db.delete_diagram_entry(entry_id).unwrap();
-
-        assert!(
-            !db.save_tilt_curves(entry_id, &flat_curves(1.0), 1, FINGERPRINT, revision)
-                .unwrap()
-        );
-        assert!(!db.has_tilt_curves(entry_id).unwrap());
-
-        drop(db);
-        std::fs::remove_file(&path).ok();
-    }
-
-    /// A record with a non-finite sample could not be decoded again, so it is never
-    /// stored.
-    #[test]
-    fn save_tilt_curves_rejects_a_non_finite_sample() {
-        let (db, entry_id, path) = temp_db_with_one_entry();
-        let mut curves = flat_curves(10.0);
-        curves.axes[2].extinction_pct[17] = f32::NAN;
-        let revision = db.entry_updated_at(entry_id).unwrap();
-
-        assert!(
-            db.save_tilt_curves(entry_id, &curves, 1, FINGERPRINT, revision)
-                .is_err()
-        );
-        assert!(!db.has_tilt_curves(entry_id).unwrap());
-
-        drop(db);
-        std::fs::remove_file(&path).ok();
-    }
-
-    /// The row survives a `diagram_details` re-sync and is removed with its entry. See
-    /// `Database::migrate_diagram_tilt_curves_table` for why it is keyed by `entry_id`.
-    #[test]
-    fn tilt_curve_row_survives_a_diagram_details_re_sync_but_not_entry_deletion() {
-        let (db, entry_id, path) = temp_db_with_one_entry();
-        // A first import, then the curves.
-        db.save_diagram_detail(
-            &crate::model::detail::FacetingDiagramDetail::default(),
-            entry_id,
-        )
-        .unwrap();
-        save_current(&db, entry_id, &flat_curves(50.0), 1);
-
-        // A re-sync deletes and reinserts `diagram_details` for this entry; the curves are
-        // keyed by `entry_id`, so they stay.
-        db.save_diagram_detail(
-            &crate::model::detail::FacetingDiagramDetail::default(),
-            entry_id,
-        )
-        .unwrap();
-        assert!(db.has_tilt_curves(entry_id).unwrap());
-
-        db.delete_diagram_entry(entry_id).unwrap();
-        assert!(!db.has_tilt_curves(entry_id).unwrap());
-
-        drop(db);
-        std::fs::remove_file(&path).ok();
-    }
-}
+mod tests;

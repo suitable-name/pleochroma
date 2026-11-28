@@ -13,7 +13,7 @@ use crate::{
         render, rough_plan,
         solid_preview::preview_state::{SolidPickState, SolidPreviewState},
         tilt,
-        view_modes::{EditViewMode, LiveViewMode},
+        view_modes::EditViewMode,
         window_close::setup_close_confirm_callbacks,
     },
     settings::SettingsPersister,
@@ -57,9 +57,9 @@ pub(super) fn setup_render_callbacks(
                 ui.global::<ViewportModel>().set_figures_folded(folded);
             }
         });
-    // Persists the Edit sub-tab's dock width, inspector height and collapsed sections.
+    // Persists the side panel's Tiers width, inspector height and collapsed sections.
     editor_layout::setup_editor_layout_callbacks(ui, settings_store);
-    // The Parameters dock's open/tab state: restored now, saved on every change.
+    // The side panel's folded/tab state: restored now, saved on every change.
     crate::gui::parameters_dock::setup_parameters_dock(ui, settings_store);
     // The Preferences dialog and the header's Simple | Advanced pill: save each choice
     // and apply it -- see `gui::preferences`.
@@ -176,7 +176,7 @@ pub(super) fn setup_library_callbacks(
     library::detail::setup_filtered_row_count_callback(ui);
 }
 
-/// Wires the Edit sub-tab's callbacks against the Solid viewport's shared handles.
+/// Wires the editor's callbacks against the Solid viewport's shared handles.
 pub(super) fn setup_editor(
     ui: &MainWindow,
     db: &Arc<Mutex<Database>>,
@@ -214,9 +214,10 @@ pub(super) fn setup_solid_view_mode_callbacks(
     preview_state: &Arc<SolidPreviewState>,
 ) {
     // Persists the mode (see `AppSettings::solid_view_mode`). It also recomputes
-    // `render_ctx.tab_visible`, since the Edit tab traces live only in Path-traced and Both.
-    // It re-requests a redraw at the new mode too. Otherwise switching to Diagram or Both
-    // would keep whatever the previous mode left, usually the "Solve to preview" placeholder.
+    // `render_ctx.tab_visible`, since the picture traces live only in the traced modes.
+    // It re-requests a redraw at the new mode too, whoever owns the picture. Otherwise switching
+    // to Diagram or Both would keep whatever the previous mode left, usually the "Solve to
+    // preview" placeholder.
     let settings_store_solid_view_mode = settings_store.clone();
     let render_ctx_solid_view_mode = render_ctx.clone();
     let preview_state_solid_view_mode = Arc::clone(preview_state);
@@ -234,9 +235,9 @@ pub(super) fn setup_solid_view_mode_callbacks(
             if let Some(ui) = ui_weak_solid_view_mode.upgrade() {
                 render::render_visibility::recompute_tab_visible(&ui, &render_ctx_solid_view_mode);
                 let mut ctx = RenderContext::lock(&render_ctx_solid_view_mode);
-                // Path-traced and Both restart accumulation on entry, as the Live tab does
-                // below. Otherwise a finished accumulator leaves the render worker idle
-                // (`bridge/render_thread/mod.rs`), and the switch shows stale pixels.
+                // Every traced mode restarts accumulation on entry. Otherwise a finished
+                // accumulator leaves the render worker idle (`bridge/render_thread/mod.rs`),
+                // and the switch shows stale pixels.
                 if EditViewMode::from_raw(mode).is_traced() {
                     ctx.dirty = true;
                 }
@@ -248,10 +249,10 @@ pub(super) fn setup_solid_view_mode_callbacks(
                 drop(ctx);
             }
         });
-    // Handles the debounced `viewport_resized()` signal from `solid_viewport.slint`. Without it,
-    // a resize would leave the image scaled and the pick buffer misaligned until the next
-    // redraw. The resubmit is deferred one event-loop turn, so it reads the size after Slint's
-    // layout pass.
+    // Handles the debounced `viewport_resized()` signal from `solid_viewport.slint`, the one
+    // size signal for every owner of the picture. Without it, a resize would leave the image
+    // scaled and the pick buffer misaligned until the next redraw. The resubmit is deferred one
+    // event-loop turn, so it reads the size after Slint's layout pass.
     let render_ctx_viewport_resized = render_ctx.clone();
     let preview_state_viewport_resized = Arc::clone(preview_state);
     let ui_weak_viewport_resized = ui.as_weak();
@@ -275,78 +276,12 @@ pub(super) fn setup_solid_view_mode_callbacks(
         });
 }
 
-/// Persists the Live Render tab's view mode and the Edit sub-tab's auto-solve budget.
-pub(super) fn setup_live_view_mode_callbacks(
+/// Persists the editor's auto-solve budget.
+pub(super) fn setup_auto_solve_budget_callbacks(
     ui: &MainWindow,
-    render_ctx: &Arc<Mutex<RenderContext>>,
     settings_store: &Arc<SettingsPersister>,
-    preview_state: &Arc<SolidPreviewState>,
 ) {
-    // Persists the Live Render view mode (see `AppSettings::live_view_mode`) and recomputes
-    // `tab_visible`, as for the Solid mode above. Switching to Path-traced (`1`) restarts
-    // accumulation from the current planes. Switching to Solid (`0`) shows the solid raster at
-    // once.
-    let settings_store_live_view_mode = settings_store.clone();
-    let render_ctx_live_view_mode = render_ctx.clone();
-    let preview_state_live_view_mode = Arc::clone(preview_state);
-    let ui_weak_live_view_mode = ui.as_weak();
-    ui.global::<ViewportModel>()
-        .on_live_view_mode_changed(move |mode: i32| {
-            settings_store_live_view_mode.update(|s| {
-                s.settings.live_view_mode =
-                    u8::try_from(LiveViewMode::from_raw(mode).raw()).unwrap_or_default();
-            });
-            let Some(ui) = ui_weak_live_view_mode.upgrade() else {
-                return;
-            };
-            render::render_visibility::recompute_tab_visible(&ui, &render_ctx_live_view_mode);
-            let mut ctx = RenderContext::lock(&render_ctx_live_view_mode);
-            if LiveViewMode::from_raw(mode).is_traced() {
-                ctx.dirty = true;
-            } else if LiveViewMode::from_raw(mode) == LiveViewMode::Solid {
-                render::camera_lighting::resubmit_live_solid(
-                    &ui,
-                    &ctx,
-                    &preview_state_live_view_mode,
-                );
-            }
-            drop(ctx);
-        });
-    // Re-plans the solid frame when the Live tab's size changes. Otherwise the shared image
-    // stays at the old size and Slint scales it. Only in Solid mode, since traced modes show
-    // no solid raster. Debounced, so a drag re-plans once rather than per layout pass.
-    let resize_debounce = slint::Timer::default();
-    let render_ctx_live_resized = render_ctx.clone();
-    let preview_state_live_resized = Arc::clone(preview_state);
-    let ui_weak_live_resized = ui.as_weak();
-    ui.global::<SolidPreviewModel>()
-        .on_live_viewport_resized(move || {
-            let ui_weak = ui_weak_live_resized.clone();
-            let render_ctx = render_ctx_live_resized.clone();
-            let preview_state = Arc::clone(&preview_state_live_resized);
-            resize_debounce.start(
-                slint::TimerMode::SingleShot,
-                std::time::Duration::from_millis(50),
-                move || {
-                    let Some(ui) = ui_weak.upgrade() else {
-                        return;
-                    };
-                    // As for the Edit viewport above, for a stone framed at load.
-                    if ui.get_render_view_tab() == 0 {
-                        render::fit_view::reframe_for_viewport(&ui, &render_ctx);
-                    }
-                    if ui.get_render_view_tab() != 0
-                        || LiveViewMode::from_raw(ui.global::<ViewportModel>().get_live_view_mode())
-                            != LiveViewMode::Solid
-                    {
-                        return;
-                    }
-                    let ctx = RenderContext::lock(&render_ctx);
-                    render::camera_lighting::resubmit_live_solid(&ui, &ctx, &preview_state);
-                },
-            );
-        });
-    // Persists the Edit sub-tab's auto-solve budget (`AppSettings::editor_auto_solve_budget_ms`).
+    // Persists the auto-solve budget (`AppSettings::editor_auto_solve_budget_ms`).
     let settings_store_auto_solve_budget = settings_store.clone();
     ui.global::<EditorModel>()
         .on_auto_solve_budget_ms_changed(move |budget_ms: i32| {
@@ -404,7 +339,7 @@ pub(super) fn setup_window_close(
     // Signals the render thread to exit on close. `running` is set to false only here, since
     // the thread cannot be restarted. Without this the render thread would outlive the window.
     //
-    // Closing asks first while the Edit tab has unsaved changes, or while the rough planner
+    // Closing asks first while the open design has unsaved changes, or while the rough planner
     // or a render job is at work (`close_confirm_open` in `app.slint`). The guard's save and
     // discard actions finish the shutdown.
     let render_ctx_close = render_ctx.clone();

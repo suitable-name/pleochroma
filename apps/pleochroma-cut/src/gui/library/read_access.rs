@@ -10,10 +10,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 /// Runs `read` against the catalogue through a read-only connection.
 ///
-/// That connection is to [`crate::gui::db_path`], or the shared handle when no second
-/// connection is possible (the `:memory:` fallback library; see
-/// [`Database::with_read_connection`]). Unit tests always take the shared handle: their
-/// databases are temp files, and `db_path` is the user's real catalogue.
+/// That connection is to [`crate::gui::db_path`], the file the open handle reports (`Database::path`),
+/// or the shared handle when no second connection is possible (the `:memory:` fallback library,
+/// which has no path; see [`Database::with_read_connection_for`]). Unit tests always take the
+/// shared handle: their databases are temp files, and `db_path` is the user's real catalogue.
 pub(in crate::gui::library) fn with_read_db<T>(
     db: &Arc<Mutex<Database>>,
     read: impl FnOnce(&Database) -> T,
@@ -22,5 +22,5 @@ pub(in crate::gui::library) fn with_read_db<T>(
         let guard = db.lock().unwrap_or_else(PoisonError::into_inner);
         return read(&guard);
     }
-    Database::with_read_connection(&crate::gui::db_path(), db, read)
+    Database::with_read_connection_for(crate::gui::db_path().as_deref(), db, read)
 }

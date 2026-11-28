@@ -361,7 +361,7 @@ mod tests {
             .collect();
         cards.sort_unstable();
         cards.dedup();
-        assert!(!cards.is_empty(), "the catalogue has template lessons");
+        assert!(!cards.is_empty(), "the catalog has template lessons");
         for card in cards {
             let session =
                 started_session(&StartingState::Template(card)).expect("a template start");

@@ -3,12 +3,24 @@
 
 use std::{collections::BTreeSet, num::NonZeroUsize, panic, thread, time::Instant};
 
-use super::tests::assert_carats;
+use super::{tests::assert_carats, tests_common::TEST_PIECE_CAP};
 use crate::rough_plan::{
     Axis, BoxFace, CandidateDesign, DesignHull, PlanInput, PlanProgress, PlanSettings, RoughBase,
-    RoughCut, RoughLayout, RoughModel, plan,
+    RoughCut, RoughLayout, RoughModel, plan, plan_with_piece_cap,
     tests::{Lcg, random_designs, settings_with},
 };
+
+/// [`plan`] on the default grid, or on a table of at most `piece_cap` entries when it is set.
+fn plan_on(
+    input: &PlanInput<'_>,
+    piece_cap: Option<usize>,
+    on_progress: &mut dyn FnMut(PlanProgress) -> bool,
+) -> Option<Vec<RoughLayout>> {
+    match piece_cap {
+        Some(cap) => plan_with_piece_cap(input, cap, on_progress),
+        None => plan(input, on_progress),
+    }
+}
 
 /// Greatest common divisor.
 const fn gcd(a: u32, b: u32) -> u32 {
@@ -182,11 +194,12 @@ fn model_fixtures() -> [(&'static str, RoughModel); 4] {
 /// Plans every model of [`model_fixtures`] with `designs` and their outlines, and
 /// asserts what must hold of any plan: some layout, at most ten, no layout above the
 /// design cap, none yielding more than the rough and all with consistent carats.
-/// Returns the elapsed time and result count per model.
+/// Returns the elapsed time and result count per model. `piece_cap` is as in [`plan_on`].
 fn plan_every_model(
     designs: &[CandidateDesign],
     hulls: &[DesignHull],
     settings: &PlanSettings,
+    piece_cap: Option<usize>,
 ) -> Vec<(&'static str, std::time::Duration, usize)> {
     let mut timings = Vec::new();
     for (name, model) in &model_fixtures() {
@@ -197,7 +210,7 @@ fn plan_every_model(
             hulls,
         };
         let start = Instant::now();
-        let results = plan(&input, &mut |_| true).expect("plan");
+        let results = plan_on(&input, piece_cap, &mut |_| true).expect("plan");
         let elapsed = start.elapsed();
         assert!(!results.is_empty(), "{name}: no layout");
         assert!(results.len() <= 10, "{name}: {} layouts", results.len());
@@ -242,16 +255,18 @@ fn the_outline_shapes_have_more_than_100_points_inside_their_design_box() {
 }
 
 #[test]
-#[ignore = "slow rough-planner test (over 60 s); run with --ignored"]
 fn a_three_design_plan_over_the_four_model_kinds_with_large_outlines_is_sane() {
-    let designs = random_designs(&mut Lcg(1234), 4);
+    // Three designs, one of each outline shape (box, octahedron, round). What a plan must
+    // hold (a layout, the caps, the yield, the carats) does not depend on the resolution, so
+    // the shaped models plan on a small table; the uncut block takes the plain path.
+    let designs = random_designs(&mut Lcg(1234), 3);
     let hulls: Vec<DesignHull> = designs
         .iter()
         .enumerate()
         .map(|(kind, design)| hull_of(design, kind))
         .collect();
     let settings = settings_with(3, 0.3, 0.2, 0.5);
-    let timings = plan_every_model(&designs, &hulls, &settings);
+    let timings = plan_every_model(&designs, &hulls, &settings, Some(TEST_PIECE_CAP));
     assert_eq!(timings.len(), 4);
 }
 
@@ -265,15 +280,15 @@ fn timing_fixtures() {
         .map(|(kind, design)| hull_of(design, kind))
         .collect();
     let settings = settings_with(12, 0.3, 0.2, 0.5);
-    for (name, elapsed, count) in plan_every_model(&designs, &hulls, &settings) {
+    for (name, elapsed, count) in plan_every_model(&designs, &hulls, &settings, None) {
         println!("{name}: planned in {elapsed:?} with {count} results");
     }
 }
 
-/// The number of progress calls of an uncancelled plan.
+/// The number of progress calls of an uncancelled plan on a small table.
 fn count_calls(input: &PlanInput<'_>) -> usize {
     let mut calls = 0;
-    let results = plan(input, &mut |_: PlanProgress| {
+    let results = plan_with_piece_cap(input, TEST_PIECE_CAP, &mut |_: PlanProgress| {
         calls += 1;
         true
     });
@@ -292,8 +307,9 @@ fn sweep_stops(calls: usize) -> BTreeSet<usize> {
 }
 
 #[test]
-#[ignore = "slow rough-planner test (over 60 s); run with --ignored"]
 fn a_cancel_at_any_progress_call_gives_none_for_a_cut_block_and_a_pebble() {
+    // Every progress call of a plan is a cancel point, on any grid: the plans of the sweep
+    // (about thirty a model) run on a small table, so each costs a fraction of a default plan.
     let designs = random_designs(&mut Lcg(31), 2);
     let hulls: Vec<DesignHull> = designs.iter().map(small_hull_of).collect();
     let settings = settings_with(2, 0.3, 0.2, 0.5);
@@ -348,10 +364,11 @@ fn assert_every_stop_cancels(input: &PlanInput<'_>, calls: usize, stops: &[usize
                 scope.spawn(move || {
                     for stop in mine {
                         let mut seen = 0;
-                        let results: Option<Vec<RoughLayout>> = plan(input, &mut |_| {
-                            seen += 1;
-                            seen < stop
-                        });
+                        let results: Option<Vec<RoughLayout>> =
+                            plan_with_piece_cap(input, TEST_PIECE_CAP, &mut |_| {
+                                seen += 1;
+                                seen < stop
+                            });
                         assert!(
                             results.is_none(),
                             "a cancel at call {stop} of {calls} still gave a result"

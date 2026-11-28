@@ -112,7 +112,9 @@ pub fn run_image_comparison_concave(
     .with_studio_model(preset.model().gpu_id())
     .with_tent(preset.params().tent)
     .with_backdrop(BACKDROP_GREY)
-    .with_tool_count(u32::try_from(tools.len()).expect("a few tools"));
+    .with_tool_count(u32::try_from(tools.len()).expect("a few tools"))
+    // Tier 3 reads `out_xyz` only, as a production frame does.
+    .with_debug_buffers_disabled();
     let total_gpu = (width * height * gpu_samples_per_pixel) as usize;
     let gpu_dispatch = dispatch_transport_for_class(
         ctx,

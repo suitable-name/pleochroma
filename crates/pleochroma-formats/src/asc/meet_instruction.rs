@@ -50,8 +50,8 @@ pub(super) fn parse_meet_instruction(notes: &str) -> Option<MeetInstruction> {
     }
     let lower = text.to_ascii_lowercase();
 
-    if lower.starts_with("meet") {
-        return Some(MeetInstruction::Meet(extract_meet_names(text)));
+    if let Some(names) = extract_meet_names(text, &lower) {
+        return Some(MeetInstruction::Meet(names));
     }
     if lower.contains("gmp")
         || (lower.contains("girdle") && lower.contains("meet") && lower.contains("point"))
@@ -82,29 +82,67 @@ pub(super) fn parse_meet_instruction(notes: &str) -> Option<MeetInstruction> {
     Some(MeetInstruction::Other(text.to_string()))
 }
 
+/// The verbs that open a `"Meet ..."` instruction, matched ASCII case-insensitively as a
+/// whole leading word (`Meets P1`, `Meeting P1, P2`, `Meetpoint C1 C2`).
+const MEET_VERBS: [&str; 5] = ["meet", "meets", "meeting", "meetpoint", "meetpoints"];
+
+/// The length in bytes of the verb that opens `lower` (the lowercase form of the
+/// instruction), or `None` when the instruction does not start with one.
+///
+/// The verb is the leading run of ASCII letters, so `Meetings`, `Meety` and `Meeting`
+/// are told apart from `Meet`. One legacy spelling is kept: `meet` glued to a facet
+/// name of one letter and digits (`MeetG1`, `Meet1` is covered by the word rule), which
+/// real files contain.
+fn meet_verb_len(lower: &str) -> Option<usize> {
+    let word_len = lower
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(lower.len());
+    if MEET_VERBS.contains(&&lower[..word_len]) {
+        return Some(word_len);
+    }
+    let glued = lower.strip_prefix("meet")?;
+    let name_len = glued
+        .find(|c: char| !c.is_ascii_alphanumeric())
+        .unwrap_or(glued.len());
+    let name = &glued[..name_len];
+    let mut chars = name.chars();
+    let is_letter_and_digits = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && name.len() > 1
+        && chars.all(|c| c.is_ascii_digit());
+    is_letter_and_digits.then_some(4)
+}
+
 /// Extracts the facet-name list from a `"Meet ..."` instruction's text (original case
-/// preserved). Tolerant of both comma- and whitespace-separated lists, and strips
+/// preserved), or `None` when `text` does not open with a meet verb (`lower` is its
+/// lowercase form). Tolerant of both comma- and whitespace-separated lists, and strips
 /// stray leading/trailing punctuation from each name.
 ///
-/// Also drops lowercase English connector words ("Meet 2 and the culet" -> `["2", "culet"]`).
-/// A caller resolving a `Meet` instruction usually needs every listed name to resolve, so
-/// one stray "and" would fail the whole tier. Only multi-letter connectors are listed,
-/// since lowercase single-letter facet names are common; "a" and "an" are kept.
-fn extract_meet_names(text: &str) -> Vec<String> {
-    // `text` is known (by the caller) to start with an ASCII case-insensitive match
-    // of "meet", which is 4 ASCII bytes, so this slice is always on a char boundary.
-    let after = text.get(4..).unwrap_or("");
-    after
-        .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
-        .map(|s| s.trim_matches(|c: char| !c.is_alphanumeric()))
-        .filter(|s| !s.is_empty() && !is_connector_word(s))
-        .map(str::to_string)
-        .collect()
+/// Also drops lowercase English connector words ("Meet 2 and the culet" -> `["2", "culet"]`,
+/// "Meet at P1 with P2" -> `["P1", "P2"]`). A caller resolving a `Meet` instruction usually
+/// needs every listed name to resolve, so one stray "and" would fail the whole tier. Only
+/// multi-letter connectors are listed, since lowercase single-letter facet names are
+/// common; "a" and "an" are kept.
+fn extract_meet_names(text: &str, lower: &str) -> Option<Vec<String>> {
+    // `lower` is the ASCII lowercase form of `text`, so a byte length found in one is a
+    // char boundary in the other.
+    let verb_len = meet_verb_len(lower)?;
+    let after = text.get(verb_len..).unwrap_or("");
+    Some(
+        after
+            .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+            .map(|s| s.trim_matches(|c: char| !c.is_alphanumeric()))
+            .filter(|s| !s.is_empty() && !is_connector_word(s))
+            .map(str::to_string)
+            .collect(),
+    )
 }
 
 /// Lowercase English connector words that appear in hand-typed `"Meet ..."` prose but
 /// are never a facet name (see [`extract_meet_names`]). Case-sensitive, so capitalised
 /// words are kept.
 fn is_connector_word(token: &str) -> bool {
-    matches!(token, "and" | "the" | "or")
+    matches!(
+        token,
+        "and" | "the" | "or" | "at" | "of" | "with" | "to" | "point" | "points"
+    )
 }

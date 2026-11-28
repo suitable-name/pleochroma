@@ -124,9 +124,11 @@
 //!
 //! # Where the compute runs, and why not remote
 //!
-//! The search loop is plain, synchronous Rust with no threading of its own, so
+//! The search loop is plain, synchronous Rust: a call returns when the search is done, so
 //! `pleochroma-cut` wraps it in a cancellable background thread like
-//! `gui::editor::deep_solve`. Its remote-worker infrastructure can't help: a worker
+//! `gui::editor::deep_solve`. It does start short-lived scoped threads of its own (the two
+//! candidates of a tier decision, and the lanes of a multi-start run, see below). Its
+//! remote-worker infrastructure can't help: a worker
 //! only knows already-solved plane geometry, not `Design`/`Design::solve`
 //! (`pleochroma-cut-core` is intentionally not a dependency of it), and solving --
 //! not the optics metrics a worker can already compute -- is the dominant cost, so
@@ -135,9 +137,29 @@
 //! **Local parallelism** is used here: a coordinate search's two candidates per free tier
 //! per sweep (`angle + step`, `angle - step`) are independent `Design::solve` calls with no
 //! shared state, so [`optimize_design`] evaluates the pair concurrently via
-//! `std::thread::scope` (see [`candidate::evaluate_candidate_pair`]). That roughly halves
-//! each tier's decision cost on two free cores. It is the only parallelism available, since
-//! sweep N+1 starts from whichever of sweep N's candidates were accepted.
+//! `std::thread::scope` (see [`candidate::evaluate_candidate_pair`]). A multi-start run adds
+//! lanes between its descents (see "Several starts").
+//!
+//! Within one descent a decision starts from the state the one before left, so the decisions
+//! of a sweep form a chain. Most of them change nothing, though, so the search works out the
+//! next few against the present state at once and reads them in order; what was worked out
+//! past a decision that changed the state is thrown away and made again (`search::sweep`).
+//! How far it works ahead doubles while nothing changes and halves when something does. A
+//! thrown-away decision leaves no trace: not in the candidates, not in the evaluation count
+//! and not in the run's telemetry, so the result and its counts are the same for any number
+//! of threads.
+//!
+//! Inside one candidate the cost is the projection onto the meet network, and most of that
+//! is the Jacobian of each correction: one authoring solve per variable, none reading
+//! another's result. Those solves are shared between threads (`constrained`'s
+//! `projection_probes`): the thread that runs the projection takes part, and helpers are
+//! borrowed from a count of the whole process, so every projection at work (both candidates of
+//! a pair, every lane, a Shift or Retarget beside them) together uses the machine's threads
+//! and no more. A helper gives its thread back when no column is left for it, and a Jacobian
+//! under way takes the threads that come free. A column is the same bits whichever thread
+//! computes it, so no result depends on the thread count. A design whose solves take under a
+//! millisecond computes its columns one after the other as before, and so does `wasm32`; a
+//! run times one column to find out and remembers the answer.
 //!
 //! # Never proposes geometry that fails to close, or moves a tier past its own block boundary
 //!
@@ -151,10 +173,15 @@
 //!
 //! # Manufacturability must not regress
 //!
-//! An accepted candidate's [`crate::manufacturability::check_manufacturability`]
-//! warning counts for the two mesh-dependent checks (vanishing/undersized facets --
-//! the only two an angle-only edit can change) must not exceed the running
-//! baseline's own counts. See `candidate::manufacturability_regressed`.
+//! An accepted candidate's flat manufacturability checks
+//! ([`crate::manufacturability::check_manufacturability_flat_with_geometry`]) must not report
+//! more vanishing or undersized facets -- the only two an angle-only edit can change --
+//! than the starting design does. See `candidate::manufacturability_regressed`.
+//!
+//! The concave tool checks (a tool that misses the stone, breaks through, removes a meet,
+//! overlaps another, leaves a sliver) are outside this gate: the candidate path never runs
+//! them. A concave design is held to one thing instead: when the starting design's carved
+//! stone closes, so must every candidate's, or it is rejected.
 //!
 //! # `History` remains the sole mutator
 //!
@@ -209,8 +236,9 @@
 //!
 //! 1. **Screen.** Draw `4 * (starts - 1)` points (at most 64) from the search box (each
 //!    free tier's bounds, or +-5 degrees around its angle, see
-//!    `SearchSpace::start_box`) with a scrambled Halton sequence; every third
-//!    draw is local (30 % of the box around the design). Each draw is one `Fast`
+//!    `SearchSpace::start_box`) with a Halton sequence (digits permuted per dimension and
+//!    the dimension shifted by a seeded constant, so no two dimensions rise together);
+//!    every third draw is local (30 % of the box around the design). Each draw is one `Fast`
 //!    evaluation, reported as [`SearchStage::Screening`]. The best distinct draws become
 //!    the extra starts; the design itself is always start 0 and sweeps with the run's own
 //!    seed.
@@ -225,14 +253,18 @@
 //!    fallbacks).
 //!
 //! Cost rule: [`effective_starts`] caps the starts at the coordinate budget divided by
-//! `8 * free`, so each start gets eight sweeps. A large, slow design therefore degrades to
-//! one start on its own, and `starts <= 1` is bit for bit the single-start search.
+//! `8 * free`, so each start gets at least `8 * free` evaluations: a little under four
+//! sweeps, since a sweep costs `2 * free + 2` evaluations (the two axial tries and one pair
+//! per free tier). A large, slow design therefore degrades to one start on its own, and
+//! `starts <= 1` is bit for bit the single-start search.
 //!
 //! Determinism: per-start budgets, seeds and start points are fixed before a wave
 //! begins, results are collected by start index and merged in that order, so the result
 //! is the same for any [`OptimizeConfig::max_lanes`]. Lanes are `std::thread::scope`
 //! threads (the calling thread runs lane 0 and forwards progress; each lane's own
-//! candidate pair still uses two solve threads); `wasm32` runs the starts in sequence.
+//! candidate pair evaluates one direction on the lane's thread and the other on one more
+//! scoped thread). The screening draws are tasks over the same lanes, ranked by draw index
+//! afterwards. `wasm32` runs the draws and the starts in sequence.
 //! A cancelled run returns the merged best so far, as today. [`SearchHooks::on_start`]
 //! tells the caller which start its thread's lane is on; [`OptimizeResult::starts_run`]
 //! and [`OptimizeResult::best_start`] say what ran and what won.
@@ -251,8 +283,9 @@
 //! second stage, generic over the scoring function so it is testable without a real
 //! [`crate::design::Design`]), [`options`] (the extended request and result types),
 //! [`space`] (angle bounds and the hinge geometry), [`guard`] (the girdle/table
-//! guard), [`pool`] (the bounded list of distinct candidates), `multistart` (the generic
-//! multi-start driver; the design-specific engine is `search::multi`), [`preset`] (named
+//! guard), [`look`] (the keep-look gates and report), [`pool`] (the bounded list of distinct candidates), `multistart` (the generic
+//! multi-start driver; the design-specific engine is `search::multi`), `search::rows` (the row search a keep-look run may ask for: whole rows
+//! of a zone steeper, shallower or spread together, before the per-tier stages), [`preset`] (named
 //! objective weightings), [`constrained`] (the meet-preserving projection), and
 //! [`materialize`] and [`provenance`] (turning changes into `History` edits, and the
 //! operation identity).
@@ -266,6 +299,7 @@ pub use constrained::{
     project_preserved_design_report,
 };
 mod guard;
+pub mod look;
 mod materialize;
 mod multistart;
 pub use materialize::{MaterializeError, materialize_preserved_changes};
@@ -289,16 +323,16 @@ pub use candidate::{
     FinishedScore, MAX_SAFE_CANDIDATE_ANGLE_DEG, ScoringSetup, angle_is_variable,
     free_tier_indices, free_tier_indices_with, score_finished_design,
 };
+pub use look::{
+    LookBaseline, LookGuard, LookReport, OrderSwap, RowSearch, ShapeLimitHit, ShapeLimitKind,
+    ShareChange, ShareView, Zone,
+};
 pub use objective::{
     CANONICAL_LIGHT_PITCH, CANONICAL_LIGHT_YAW, CANONICAL_LIGHTING_PRESET, ObjectiveComponents,
     ObjectiveFidelity, ObjectiveWeights, ToneGoal, canonical_environment, display_score,
     evaluate_objective, evaluate_objective_finished_under,
-    evaluate_objective_finished_under_threaded, evaluate_objective_geom_under,
-    evaluate_objective_geom_under_threaded, evaluate_objective_threaded, evaluate_objective_under,
-    evaluate_objective_under_threaded, evaluate_objective_with_tone,
+    evaluate_objective_finished_under_threaded, evaluate_objective_under,
     evaluate_objective_with_tone_finished_under_threaded,
-    evaluate_objective_with_tone_geom_under_threaded, evaluate_objective_with_tone_under,
-    evaluate_objective_with_tone_under_threaded,
 };
 pub use options::{MastChange, OptimizeCandidate, OptimizeOptions, OptimizeResult, ShapeTarget};
 pub use pleochroma::color::metrics::FaceUpTone;

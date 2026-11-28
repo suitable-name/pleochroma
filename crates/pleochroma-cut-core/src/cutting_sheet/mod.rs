@@ -1,10 +1,9 @@
-//! [`crate::design::Design::cutting_sheet`]: a design's printable cutting sequence.
-//!
-//! [`crate::design::Design::cutting_sheet`]: a design's printable cutting sequence.
+//! [`crate::design::Design::try_cutting_sheet`]: a design's printable cutting sequence.
 //!
 //! Raw `.asc` text and catalogue TSV are not meant for a cutter to read at the machine.
-//! [`crate::design::Design::cutting_sheet`] takes a design and its
-//! already-solved masts and returns a [`CuttingSheet`]: every tier, in cutting order
+//! [`crate::design::Design::try_cutting_sheet`] takes a design and its
+//! already-solved masts and returns a [`CuttingSheet`] (or a [`crate::design::SolveMismatch`] when
+//! the masts are not one per tier): every tier, in cutting order
 //! ([`crate::design::Design::cutting_order`], planar designs included), with its code
 //! (`P1`, `G1`, `C1`, `T`), angle, index list, solved mast (cutting depth), and a printable
 //! meet instruction. The editor shows [`CuttingSheet::rows`] in a table and hands

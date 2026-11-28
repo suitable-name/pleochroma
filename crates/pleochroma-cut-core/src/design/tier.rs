@@ -4,7 +4,35 @@
 //! why a tier's constraint, not a stored mast, is the field this crate treats
 //! as authoritative.
 
-use pleochroma::geometry::meet_solver::MeetConstraint;
+use pleochroma::geometry::meet_solver::{MeetConstraint, MeetNameResolver};
+
+/// How far from 90 degrees a tier's angle magnitude may stand and still be a girdle tier:
+/// the angle at which `|cos t|` is `1e-6`, the threshold of `classify_blocks`, in degrees.
+const GIRDLE_ANGLE_TOLERANCE_DEG: f64 = 5.729_577_951_308_232e-5;
+
+/// Below this angle magnitude, in degrees, a tier is horizontal (a table or a culet).
+const HORIZONTAL_ANGLE_TOLERANCE_DEG: f64 = 1e-9;
+
+/// Whether a tier at `angle_deg` is a girdle tier.
+///
+/// Its angle magnitude is within [`GIRDLE_ANGLE_TOLERANCE_DEG`] (`5.7e-5` degrees, which is
+/// `|cos t| <= 1e-6`) of 90 degrees. The solver's own rule (`pleochroma::geometry::meet_solver::classify_blocks`),
+/// so a tier is a girdle tier to the solver, the cutting order, the labels, the hinge and the
+/// girdle band alike. `false` for an angle that is not a number.
+#[must_use]
+pub const fn is_girdle_angle(angle_deg: f64) -> bool {
+    (angle_deg.abs() - 90.0).abs() <= GIRDLE_ANGLE_TOLERANCE_DEG
+}
+
+/// Whether a tier at `angle_deg` is horizontal, a table or a culet.
+///
+/// Its angle is within `1e-9` degrees of zero on either side. Whether it is the table or the culet is the sign
+/// of the angle (a sign-negative zero is the culet), not this function's business.
+/// `false` for an angle that is not a number.
+#[must_use]
+pub const fn is_horizontal_angle(angle_deg: f64) -> bool {
+    angle_deg > -HORIZONTAL_ANGLE_TOLERANCE_DEG && angle_deg < HORIZONTAL_ANGLE_TOLERANCE_DEG
+}
 
 /// One authored facet tier: geometry that fixes a plane's *direction*, not its
 /// depth.
@@ -13,7 +41,10 @@ use pleochroma::geometry::meet_solver::MeetConstraint;
 /// [`pleochroma_formats::asc::AscTier`] carries besides `mast` and `notes`, plus the
 /// [`MeetConstraint`] that determines where its plane sits. There is
 /// deliberately no `mast` field here at all -- see the module docs.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Two tiers are equal when every field is, and the sign of a zero angle is part of the
+/// angle: the culet (`-0.0`) is not the table (`0.0`).
+#[derive(Debug, Clone)]
 pub struct ConstraintTier {
     /// Signed angle from the girdle plane, in degrees -- the same `GemCAD`
     /// convention [`pleochroma_formats::asc::AscTier::angle_deg`] documents (negative is
@@ -25,7 +56,8 @@ pub struct ConstraintTier {
     /// [`Self::names`].
     pub name: String,
     /// Index-wheel positions this tier's facet occurs at. Empty means a single
-    /// facet at azimuth 0.
+    /// facet whose normal leans toward +Z (azimuth 90 degrees), whatever the gear's
+    /// reference angle is: the plane builder applies that angle to index positions only.
     pub indices: Vec<f64>,
     /// What determines this tier's mast: meet an unspecified vertex, meet named
     /// facets, or an authored scale dimension. See the module docs.
@@ -65,6 +97,19 @@ pub struct ConstraintTier {
     pub detached: Vec<f64>,
 }
 
+impl PartialEq for ConstraintTier {
+    fn eq(&self, other: &Self) -> bool {
+        self.angle_deg == other.angle_deg
+            && self.angle_deg.is_sign_negative() == other.angle_deg.is_sign_negative()
+            && self.name == other.name
+            && self.indices == other.indices
+            && self.constraint == other.constraint
+            && self.imported_meet == other.imported_meet
+            && self.original_notes == other.original_notes
+            && self.detached == other.detached
+    }
+}
+
 impl ConstraintTier {
     /// Every distinct name this tier is known by -- see
     /// [`pleochroma_formats::asc::AscTier::names`], which this mirrors exactly (same `/`
@@ -83,29 +128,19 @@ impl ConstraintTier {
     /// For a cut sheet or inspector to show. Empty for any other constraint: `MeetExisting`
     /// has no name to resolve, and `ScaleReference` is not a meet.
     ///
-    /// A name matches a tier's [`Self::names`] exactly first, then ASCII-case-insensitively,
-    /// the same precedence `pleochroma::geometry::meet_solver::MeetNameResolver` uses for a
-    /// plain name. An unresolved name is skipped, since this is a display helper and not a
-    /// validator. For the full rules (girdle, culet and table synonyms, compound `"1-2-G1"`
-    /// specs) see [`super::Design::facet_meets`].
+    /// Names are resolved by `pleochroma::geometry::meet_solver::MeetNameResolver`, the
+    /// resolver the solver, the cutting order and the sheet use, so a name means the same
+    /// tier everywhere: exact and case-insensitive names, the girdle, culet and table
+    /// synonyms, the `P1`/`1` and `A`/`C1` forms, plurals and compound `"1-2-G1"` specs. The
+    /// indices are distinct and ascending. An unresolved name is skipped, since this is a
+    /// display helper and not a validator.
     #[must_use]
     pub fn meet_target_indices(&self, tiers: &[Self]) -> Vec<usize> {
         let MeetConstraint::MeetNamed(names) = &self.constraint else {
             return Vec::new();
         };
-        names
-            .iter()
-            .filter_map(|name| {
-                tiers
-                    .iter()
-                    .position(|t| t.names().contains(&name.as_str()))
-                    .or_else(|| {
-                        tiers
-                            .iter()
-                            .position(|t| t.names().iter().any(|n| n.eq_ignore_ascii_case(name)))
-                    })
-            })
-            .collect()
+        let inputs = super::cutting_order::meet_inputs(tiers);
+        MeetNameResolver::new(&inputs).resolve_names(names).refs
     }
 
     /// The most tiers one [`Self::step_series`] call builds; a larger `count` is
@@ -210,39 +245,46 @@ impl ConstraintTier {
     /// fixture of the solid preview, so both describe the same stone.
     #[must_use]
     pub fn standard_round_brilliant() -> Vec<Self> {
-        const GIRDLE_INDICES: [f64; 16] = [
-            0.0, 6.0, 12.0, 18.0, 24.0, 30.0, 36.0, 42.0, 48.0, 54.0, 60.0, 66.0, 72.0, 78.0, 84.0,
-            90.0,
-        ];
-        const BREAK_INDICES: [f64; 16] = [
-            95.0, 1.0, 11.0, 13.0, 23.0, 25.0, 35.0, 37.0, 47.0, 49.0, 59.0, 61.0, 71.0, 73.0,
-            83.0, 85.0,
-        ];
-        const MAIN_INDICES: [f64; 8] = [0.0, 12.0, 24.0, 36.0, 48.0, 60.0, 72.0, 84.0];
-        const STAR_INDICES: [f64; 8] = [6.0, 18.0, 30.0, 42.0, 54.0, 66.0, 78.0, 90.0];
-
-        fn tier(name: &str, angle_deg: f64, indices: &[f64], mast: f64) -> ConstraintTier {
-            ConstraintTier {
-                angle_deg,
-                name: name.to_string(),
-                indices: indices.to_vec(),
-                constraint: MeetConstraint::ScaleReference(mast),
-                imported_meet: None,
-                original_notes: None,
-                detached: Vec::new(),
-            }
-        }
-
         vec![
-            tier("Table", 0.0, &[], 0.32),
-            tier("Star", 15.0, &STAR_INDICES, 0.45),
-            tier("Crown Main", 34.5, &MAIN_INDICES, 0.59),
-            tier("Upper Girdle", 41.0, &BREAK_INDICES, 0.67),
-            tier("Girdle", 90.0, &GIRDLE_INDICES, 1.0),
-            tier("Pavilion Main", -41.0, &MAIN_INDICES, 0.67),
-            tier("Lower Girdle", -42.5, &BREAK_INDICES, 0.68),
-            tier("Culet", -0.0, &[], 0.88),
+            scale_tier("Table", 0.0, &[], 0.32),
+            scale_tier("Star", 15.0, &STAR_INDICES, 0.45),
+            scale_tier("Crown Main", 34.5, &MAIN_INDICES, 0.59),
+            scale_tier("Upper Girdle", 41.0, &BREAK_INDICES, 0.67),
+            scale_tier("Girdle", 90.0, &GIRDLE_INDICES, 1.0),
+            scale_tier("Pavilion Main", -41.0, &MAIN_INDICES, 0.67),
+            scale_tier("Lower Girdle", -42.5, &BREAK_INDICES, 0.68),
+            scale_tier("Culet", -0.0, &[], 0.88),
         ]
+    }
+}
+
+/// The girdle facets of a 96-tooth round brilliant: every sixth position.
+pub const GIRDLE_INDICES: [f64; 16] = [
+    0.0, 6.0, 12.0, 18.0, 24.0, 30.0, 36.0, 42.0, 48.0, 54.0, 60.0, 66.0, 72.0, 78.0, 84.0, 90.0,
+];
+
+/// The break facets (upper and lower girdle) of a 96-tooth round brilliant.
+pub const BREAK_INDICES: [f64; 16] = [
+    95.0, 1.0, 11.0, 13.0, 23.0, 25.0, 35.0, 37.0, 47.0, 49.0, 59.0, 61.0, 71.0, 73.0, 83.0, 85.0,
+];
+
+/// The main facets (crown and pavilion) of a 96-tooth round brilliant.
+pub const MAIN_INDICES: [f64; 8] = [0.0, 12.0, 24.0, 36.0, 48.0, 60.0, 72.0, 84.0];
+
+/// The star facets of a 96-tooth round brilliant.
+pub const STAR_INDICES: [f64; 8] = [6.0, 18.0, 30.0, 42.0, 54.0, 66.0, 78.0, 90.0];
+
+/// A tier at `angle_deg` and `indices`, pinned to `mast` by a
+/// [`MeetConstraint::ScaleReference`], with no imported meet, notes or detached positions.
+pub fn scale_tier(name: &str, angle_deg: f64, indices: &[f64], mast: f64) -> ConstraintTier {
+    ConstraintTier {
+        angle_deg,
+        name: name.to_string(),
+        indices: indices.to_vec(),
+        constraint: MeetConstraint::ScaleReference(mast),
+        imported_meet: None,
+        original_notes: None,
+        detached: Vec::new(),
     }
 }
 
@@ -253,7 +295,14 @@ impl ConstraintTier {
 /// Split out because a [`super::Design`]'s tiers are [`ConstraintTier`]s (authored
 /// constraints), not [`pleochroma_formats::asc::AscTier`]s (recorded masts). See the
 /// module docs.
-#[derive(Debug, Clone, PartialEq, Default)]
+///
+/// [`Default`] is a usable schedule: the 96-tooth gear, symmetry order 8 and refractive index
+/// [`super::Design::LEGACY_DEFAULT_REFRACTIVE_INDEX`] of [`Self::standard_round_brilliant`],
+/// without mirror symmetry and with empty text fields. A caller that needs another value sets
+/// it (struct-update syntax: `..ScheduleMeta::default()`), and a caller that needs a value
+/// `Edit::SetSchedule` and the design file reader refuse (gear 0, order 0) sets that one
+/// explicitly.
+#[derive(Debug, Clone, PartialEq)]
 pub struct ScheduleMeta {
     /// `GemCad` version string from the schedule header.
     pub gemcad_version: String,
@@ -281,6 +330,21 @@ pub struct ScheduleMeta {
     pub headers: Vec<String>,
     /// Free-text footnote lines of the schedule.
     pub footnotes: Vec<String>,
+}
+
+impl Default for ScheduleMeta {
+    fn default() -> Self {
+        Self {
+            gemcad_version: String::new(),
+            gear_teeth: 96,
+            gear_reference_angle: 0.0,
+            symmetry_order: 8,
+            mirror: false,
+            refractive_index: super::Design::LEGACY_DEFAULT_REFRACTIVE_INDEX,
+            headers: Vec::new(),
+            footnotes: Vec::new(),
+        }
+    }
 }
 
 impl ScheduleMeta {
@@ -347,6 +411,77 @@ mod tests {
         ];
         assert_eq!(tiers[2].meet_target_indices(&tiers), vec![0, 1]);
         assert_eq!(tiers[0].meet_target_indices(&tiers), Vec::<usize>::new());
+    }
+
+    /// A compound spec such as `1-2-G1` of an adopted imported meet names three tiers, as
+    /// the solver reads it: `meet_target_indices` uses the solver's own name resolver.
+    #[test]
+    fn meet_target_indices_resolves_a_compound_spec_like_the_solver() {
+        let tier = |name: &str, angle_deg: f64, constraint: MeetConstraint| ConstraintTier {
+            angle_deg,
+            ..named_tier(name, constraint)
+        };
+        let tiers = vec![
+            tier("1", -40.0, MeetConstraint::MeetExisting),
+            tier("2", -42.0, MeetConstraint::MeetExisting),
+            tier("G1", 90.0, MeetConstraint::MeetExisting),
+            tier(
+                "Meet 1-2-G1",
+                -45.0,
+                MeetConstraint::MeetNamed(vec!["1-2-G1".to_string()]),
+            ),
+        ];
+        assert_eq!(tiers[3].meet_target_indices(&tiers), vec![0, 1, 2]);
+    }
+
+    /// The sign of a zero angle is the only difference between the table and the culet, so
+    /// tiers and designs that differ in it are not equal.
+    #[test]
+    fn a_culet_is_not_equal_to_a_table() {
+        let table = named_tier("T", MeetConstraint::MeetExisting);
+        let mut culet = table.clone();
+        culet.angle_deg = -0.0;
+        assert_eq!(table, table.clone());
+        assert_ne!(table, culet);
+
+        let design_of = |tier: &ConstraintTier| {
+            Design::new(
+                PreformSpec::block(2.0, 1.0, 2.0),
+                ScheduleMeta::standard_round_brilliant(),
+                vec![tier.clone()],
+            )
+        };
+        assert_eq!(design_of(&table), design_of(&table));
+        assert_ne!(design_of(&table), design_of(&culet));
+    }
+
+    /// One threshold decides the girdle and one the horizontal tier.
+    #[test]
+    fn the_girdle_and_horizontal_thresholds_are_one_rule_each() {
+        for angle in [90.0, -90.0, 89.999_97, -89.999_97, 90.000_03] {
+            assert!(is_girdle_angle(angle), "{angle}");
+        }
+        for angle in [89.999, 90.001, 0.0, 45.0, f64::NAN, f64::INFINITY] {
+            assert!(!is_girdle_angle(angle), "{angle}");
+        }
+        for angle in [0.0, -0.0, 1e-12, -1e-12] {
+            assert!(is_horizontal_angle(angle), "{angle}");
+        }
+        for angle in [1e-6, -1e-6, 0.001, 90.0, f64::NAN] {
+            assert!(!is_horizontal_angle(angle), "{angle}");
+        }
+    }
+
+    /// The default schedule carries values `Edit::SetSchedule` accepts.
+    #[test]
+    fn the_default_schedule_is_usable() {
+        let meta = ScheduleMeta::default();
+        assert_ne!(meta.gear_teeth, 0, "gear");
+        assert!(meta.symmetry_order >= 1, "symmetry order");
+        assert!(
+            meta.refractive_index.is_finite() && meta.refractive_index > 0.0,
+            "refractive index"
+        );
     }
 
     /// `girdle` builds an exactly 90-degree tier pinned to `half_width`, which

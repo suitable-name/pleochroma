@@ -109,9 +109,9 @@ fn integer_reference(prepared: &PreparedEval<'_>, yaw: f32, pitch: f32) -> [f32;
     let (mut total, mut windowed, mut extinct, mut returned) = (0u32, 0u32, 0u32, 0u32);
     for ix in 0..18 {
         for iz in 0..18 {
-            let u = ((ix as f32 + 0.5) / 18.0).mul_add(2.0, -1.0);
-            let v = ((iz as f32 + 0.5) / 18.0).mul_add(2.0, -1.0);
-            if v.mul_add(v, u * u) > GRID_DISC_RADIUS_SQ {
+            let u = ((ix as f32 + 0.5) / 18.0) * 2.0 - 1.0;
+            let v = ((iz as f32 + 0.5) / 18.0) * 2.0 - 1.0;
+            if v * v + u * u > GRID_DISC_RADIUS_SQ {
                 continue;
             }
             for &(dx, dz) in &samples {

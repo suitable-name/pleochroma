@@ -27,9 +27,11 @@
 //! lighting stage keeps multiplying by `c̄(λ_node)` through `color::integrate_nodes_to_xyz`,
 //! so the result is
 //! `Σ_s w · T(λ_s) · F · c(λ_s)` summed over the three components with one scalar ratio: exact for
-//! the luminance-like sum and with only a second-order error in the individual components (the
-//! three CIE functions are smooth over one node bin). The ratio is folded into the weight so no
-//! per-node CIE vector reaches the lighting stage and `integrate_nodes_to_xyz` stays unchanged.
+//! the luminance-like sum. The error of an individual component is first order in the product of
+//! the chromaticity slope and the transmittance slope across the node bin when the transmittance is
+//! asymmetric over it, and second order only for a symmetric one (the three CIE functions are
+//! smooth over one node bin). The ratio is folded into the weight so no per-node CIE vector
+//! reaches the lighting stage and `integrate_nodes_to_xyz` stays unchanged.
 //!
 //! # Colorless dispersive stones
 //!
@@ -43,11 +45,8 @@
 //! interval and is left exactly as it was, bit for bit.
 
 use std::{
-    cell::RefCell,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    cell::{Cell, RefCell},
+    sync::Arc,
 };
 
 use glam::Vec3;
@@ -87,11 +86,11 @@ const WIDE_FOLD_EXPONENT: f32 = 60.0;
 thread_local! {
     /// The fixed wavelength factors of the fold of the grid last used on this thread.
     static RATIOS: RefCell<Option<RatioTable>> = const { RefCell::new(None) };
-}
 
-/// Nodes whose folded weight was zero while the fold needed more range than the stored throughput
-/// holds (see [`unrecoverable_nodes`]).
-static UNRECOVERABLE_NODES: AtomicU64 = AtomicU64::new(0);
+    /// Nodes whose folded weight was zero on this thread while the fold needed more range than the
+    /// stored throughput holds (see [`unrecoverable_nodes`]).
+    static UNRECOVERABLE_NODES: Cell<u64> = const { Cell::new(0) };
+}
 
 /// The fixed wavelength factors of the fold for one grid: the ratios
 /// `c(λ_sub) / c(λ_node)` depend only on `n_lambda` and `S_λ`, so they are built once per grid and
@@ -151,15 +150,15 @@ fn with_ratios<R>(n_lambda: u32, sub: usize, f: impl FnOnce(&RatioTable) -> R) -
     })
 }
 
-/// How many folds so far (process-wide) left a node weight at zero although the node's sub-node
-/// transmission is far above its node-centre transmission.
+/// How many nodes the folds so far on the calling thread left at zero weight although the node's
+/// sub-node transmission is far above its node-centre transmission.
 ///
 /// The Stokes intensity `F · exp(-d_node)` of such a node has underflowed in `f32`, and the
 /// interface throughput `F` is not stored anywhere, so the fold cannot recover it. A diagnostic
 /// only: it never feeds a render decision.
 #[must_use]
 pub fn unrecoverable_nodes() -> u64 {
-    UNRECOVERABLE_NODES.load(Ordering::Relaxed)
+    UNRECOVERABLE_NODES.with(Cell::get)
 }
 
 /// The per-zone, per-channel absorption coefficients of a comb.
@@ -494,7 +493,7 @@ fn wide_weight(weight: f32, ratios: &[Option<f32>], d_node: f32, subs: &[f32]) -
 /// in the log domain, so its interface throughput is not capped away.
 ///
 /// Returns the number of nodes left at zero although they are wide (see [`unrecoverable_nodes`]),
-/// which this call also adds to that process-wide count.
+/// which this call also adds to that count of the calling thread.
 pub fn fold_weights_counted(
     weights: &mut [f32],
     depth: &[f32],
@@ -531,7 +530,7 @@ pub fn fold_weights_counted(
             }
         }
     });
-    UNRECOVERABLE_NODES.fetch_add(lost, Ordering::Relaxed);
+    UNRECOVERABLE_NODES.with(|count| count.set(count.get().saturating_add(lost)));
     lost
 }
 

@@ -13,10 +13,10 @@ impl PathState<'_> {
     pub(super) fn record_facet(&mut self, bounce: u32, hit: HitRecord, inside_before: bool) {
         let (inside_after, dir_after) = (self.inside_gem, self.current_ray.dir);
         let is_ext = self.is_extraordinary;
-        let fluoresced = self.lambdas != self.camera_lambdas;
+        // Compared only when a recorder is attached: a plain trace pays nothing per facet.
         if let Some(events) = self.events.as_deref_mut() {
             events.facet(bounce, hit, inside_before, inside_after, dir_after, is_ext);
-            if fluoresced {
+            if self.lambdas != self.camera_lambdas {
                 events.fluoresce();
             }
         }
@@ -25,10 +25,9 @@ impl PathState<'_> {
     /// After the ray missed the stone (the escape block ran).
     pub(super) fn record_miss(&mut self, bounce: u32) {
         let dir = self.current_ray.dir;
-        let fluoresced = self.lambdas != self.camera_lambdas;
         if let Some(events) = self.events.as_deref_mut() {
             events.miss(bounce, dir);
-            if fluoresced {
+            if self.lambdas != self.camera_lambdas {
                 events.fluoresce();
             }
         }

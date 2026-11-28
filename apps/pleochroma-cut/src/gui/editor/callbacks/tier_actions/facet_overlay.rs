@@ -38,8 +38,7 @@ pub(super) fn facet_map_from_aligned_solve(design: &Design) -> FacetMap {
         })
         // The cache is tagged with its generation; only the masts matter here.
         .filter(|(_, solved)| solved.len() == design.tiers.len())
-        .map(|(_, solved)| solved)
-        .unwrap_or_default();
+        .map_or_default(|(_, solved)| solved);
     let drawn = facet_selection::drawn_tiers();
     facet_map_for_drawn_tiers(design, &solved, drawn.as_deref().map(Vec::as_slice))
 }

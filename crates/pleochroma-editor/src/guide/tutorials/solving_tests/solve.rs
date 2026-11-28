@@ -351,20 +351,15 @@ fn the_yield_lesson_can_be_played() {
 
 #[test]
 fn the_materials_the_lessons_name_are_known_and_in_the_order_the_text_says() {
-    // Opal has the lowest index (the verdict lesson), quartz moves to topaz (Retarget: Shift) and
-    // sapphire is a bigger step still (Retarget: Optimize).
+    // Opal has the lowest index (the verdict lesson), and sapphire moves to quartz, the lower
+    // index and so the larger critical angle (Retarget: Shift and Optimize).
     let index = |name: &str| {
         material(name)
             .resolve(&pleochroma_cut_core::BuiltinMaterials)
             .n_d
     };
-    let (opal, quartz, topaz, sapphire) = (
-        index("Opal"),
-        index("Quartz"),
-        index("Topaz"),
-        index("Sapphire"),
-    );
-    assert!(opal < quartz && quartz < topaz && topaz < sapphire);
+    let (opal, quartz, sapphire) = (index("Opal"), index("Quartz"), index("Sapphire"));
+    assert!(opal < quartz && quartz < sapphire);
     assert!(
         (opal - 1.45).abs() < 0.01,
         "the lesson says opal is 1.45, not {opal}"

@@ -8,8 +8,7 @@
 
 use burn::{optim::GradientsParams, prelude::*, tensor::TensorData};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::time::Instant;
+use std::{collections::HashMap, time::Instant};
 
 use super::{
     LrSchedule, TrainError,

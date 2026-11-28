@@ -36,7 +36,7 @@ fn girdle_radius_for_anchor(tiers: &[MeetTierInput], blocks: &[Block]) -> f64 {
             _ => None,
         })
         .collect();
-    radii.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    radii.sort_by(f64::total_cmp);
     radii.first().copied().unwrap_or(GIRDLE_REFERENCE_MAST)
 }
 

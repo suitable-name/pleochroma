@@ -14,13 +14,13 @@ A job lit by a turned HDR map (the map rotation above 0, or "Turns with the Came
 Pictures, tilt videos and jobs frame the stone where the live view has it (its pan); a job whose
 stone is off-centre is format 7, which wins over every other format, so an older build refuses
 it instead of rendering it centred. Catalogue thumbnails stay centred.
-Pictures and jobs also draw the stone in the Stone Pose of the Live Render view, also when the
-export is started from the Edit tab; a job whose stone is posed is format 8, which wins over
+Pictures and jobs also draw the stone in the Stone Pose that the picture of the Design place
+shows, whichever place starts the export; a job whose stone is posed is format 8, which wins over
 every other format, and tilt videos always show the stone as designed. An export with
 **Include Optical Diagnostics** is refused while the stone is posed ("Optical Diagnostics
 cannot be combined with a Stone Pose").
 A tilt video draws the tray reflection only when its **Tray Reflection** switch is on.
-The desktop app and remote workers must all use protocol 44. See the
+The desktop app and remote workers must all use protocol 45. See the
 [rendering manual](manual/09-rendering-and-export.md) for the approximation's limits.
 
 **Import**: the Import Designs panel has **Choose File...** (one `.psdd`, `.asc`,
@@ -40,14 +40,16 @@ in a summary rather than aborting the batch. When the import has finished, the
 program asks whether to generate catalogue previews (see `import_preview_choice` in
 [settings.md](settings.md)).
 
-**Designs that replace an existing entry are asked about first.** A locally imported
-design is keyed by `local://<file_name>`, and `diagram_entries.url` is unique, so
-re-importing the same *filename* updates that design in place — which is what you
-want for a genuine re-import, but means two different designs that happen to share
-a filename collapse into one. Before anything is imported, a "Replace Existing
-Design(s)?" question says how many of the files share a name with a design already
-in the catalogue; **Continue** goes ahead and declining leaves the catalogue
-untouched. The question cannot be switched off.
+**Designs that update an existing entry are asked about first.** A locally imported
+design is keyed by `local://<file_name>`, and `diagram_entries.url` is unique. A
+file with the name of a stored design is judged by its content: the same design
+updates that entry in place (the details you typed by hand are kept), and a
+different design is stored under a numbered name beside it (`round (2).asc`); the
+import summary lists both. Names that differ only in letter case or in the form of
+an accented letter are the same name. Before anything is imported, an "Update
+Existing Design(s)?" question says how many of the files share a name with a design
+already in the catalogue; **Continue** goes ahead and declining leaves the
+catalogue untouched. The question cannot be switched off.
 
 ### Metadata the `.asc` File Doesn't Carry
 

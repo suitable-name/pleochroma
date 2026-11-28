@@ -16,9 +16,8 @@ use super::{
     reflect_refract::{RefractSelection, apply_partial_reflect_bounce, apply_refract_bounce},
     uniaxial_entry::{apply_uniaxial_entry_bounce, entry_eigenmode_selection},
     uniaxial_internal::{
-        HeroInternalSolve, apply_uniaxial_internal_bounce,
-        apply_uniaxial_internal_reflect_channels, solve_hero_internal,
-        uniaxial_exit_leaf_intensities,
+        apply_uniaxial_internal_bounce, apply_uniaxial_internal_reflect_solved,
+        solve_hero_internal, solve_internal_channels, uniaxial_exit_leaf_intensities,
     },
 };
 use crate::optics::{
@@ -155,9 +154,9 @@ fn resolve_entry_mode_selection(
         None
     };
     let p_o = entry_selection.map_or(0.5, |(p, ..)| p);
-    let mode_split_rand =
-        (discrete_draw(rng_seed, bounce, BIREFRINGENT_SPLIT_STREAM) as f32) / 4_294_967_295.0;
     let use_extraordinary = if entering_anisotropic {
+        let mode_split_rand =
+            (discrete_draw(rng_seed, bounce, BIREFRINGENT_SPLIT_STREAM) as f32) / 4_294_967_295.0;
         mode_split_rand < (1.0 - p_o)
     } else {
         is_extraordinary
@@ -228,10 +227,12 @@ fn compute_entry_reflect_probability(
 /// Decides reflect vs. transmit from the hero's `r_unpol`, drawn from a hash of `(rng_seed,
 /// bounce)` with its own salt, so the draw is decorrelated from the Russian-roulette draw. Then
 /// applies the sampled event via [`apply_partial_reflect_bounce`] or [`apply_refract_bounce`].
-/// Returns the new wave normal `k'`, the new Poynting direction `S'` (a reflection's `k'` is
-/// converted with [`poynting_dir_for_mode`] using the mode still in effect, since reflection never
-/// changes `is_extraordinary`), the new `inside_gem` state, and the `is_extraordinary` update, if
-/// any (see [`super::reflect_refract::RefractBounceOutcome`]).
+/// Returns the new wave normal `k'`, the new Poynting direction `S'` (a scalar reflection's `k'` is
+/// converted with [`poynting_dir_for_mode`] using the mode in effect before the bounce; an
+/// internal reflection of an anisotropic material may then relabel the mode, and
+/// `transport::dispatch_bounce` re-derives `S'` from `k'` and the final label), the new
+/// `inside_gem` state, and the `is_extraordinary` update, if any (see
+/// [`super::reflect_refract::RefractBounceOutcome`]).
 ///
 /// At an air->crystal entry into an anisotropic material, which eigenmode
 /// (ordinary/mode-A vs extraordinary/mode-B) this path's single geometric transmission
@@ -482,13 +483,11 @@ fn collect_interior_event(
             frame: &frame,
         };
         let (hero_solve, p_o_exact) = solve_hero_internal(&ubctx, mode_state.is_extraordinary);
-        let intensities = uniaxial_exit_leaf_intensities(&ubctx, &hero_solve, state.stokes);
+        // One solve per channel serves the exit leaves and the undivided reflection.
+        let solves = solve_internal_channels(&ubctx, &hero_solve);
+        let intensities = uniaxial_exit_leaf_intensities(&ubctx, &solves, state.stokes);
         deposit_interior_leaves(bctx, state, (exit_event, collect), &dirs, &intensities);
-        let undivided = HeroInternalSolve {
-            r_branch: 1.0,
-            ..hero_solve
-        };
-        apply_uniaxial_internal_reflect_channels(&ubctx, &undivided, state);
+        apply_uniaxial_internal_reflect_solved(&ubctx, 1.0, &solves, state);
         restore_densities(&saved, state.path_pdf);
         let new_k = k_hat - 2.0 * k_hat.dot(normal) * normal;
         return (new_k, new_k, true, None, Some(p_o_exact));

@@ -163,9 +163,9 @@ fn a_paired_address_list_and_enrollment_port_round_trip() {
 #[test]
 fn no_address_means_an_empty_list_and_blank_entries_are_skipped() {
     let mut remote = RemoteSettings::default();
-    assert!(remote.endpoint_addresses().is_empty());
+    assert_eq!(remote.endpoint_addresses(), [] as [String; 0]);
     remote.address = "  ".to_owned();
-    assert!(remote.endpoint_addresses().is_empty());
+    assert_eq!(remote.endpoint_addresses(), [] as [String; 0]);
     remote.addresses = vec![String::new(), " 10.0.0.5:7878 ".to_owned()];
     assert_eq!(remote.endpoint_addresses(), ["10.0.0.5:7878".to_owned()]);
 }
@@ -184,7 +184,7 @@ fn clearing_the_server_forgets_the_list_and_the_port_but_not_the_preferences() {
     };
     remote.clear_server();
     assert_eq!(remote.name, "");
-    assert!(remote.endpoint_addresses().is_empty());
+    assert_eq!(remote.endpoint_addresses(), [] as [String; 0]);
     assert_eq!(remote.enroll_port, 0);
     assert!(!remote.enrolled);
     assert!(remote.allow_metered);

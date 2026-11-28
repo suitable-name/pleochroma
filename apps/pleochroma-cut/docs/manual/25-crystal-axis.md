@@ -74,13 +74,13 @@ Each built-in material brings its own axis: the table normal for most, and an ax
 
 In the Material Editor (Chapter 6), every custom material that is not isotropic has a **Crystal Axis** row: **Not Set** keeps the built-in behavior, **Set** takes a **Tilt** and an **Azimuth**. For a two-axis material the row sets the axis of the largest index, and a **Second Axis** row with a **Turn** follows once the axis is set. A design that uses the material takes this axis unless it sets its own. The order of precedence is always: the design's own setting, then the material's default, then the built-in axis.
 
-Saving the material stores the default with it, and a design file that carries the material in its `[material.custom]` table carries the default too. Changing the default turns every design on that material, and the catalogue thumbnails of those designs are drawn again.
+Saving the material stores the default with it, and a design file that carries the material in its `[material.custom]` table carries the default too. Changing the default turns every design on that material, and the catalog thumbnails of those designs are drawn again.
 
 ## The Editor
 
 ### The Stone Tab
 
-Open the **Stone** tab of the Parameters dock (Chapter 2). The **Crystal Axis** section has two switches:
+Open the **Stone** tab of the side panel (Chapter 2). The **Crystal Axis** section has two switches:
 
 - **As Material** keeps the material's axis (or its stored default). The stone is rendered as the material says.
 - **Set for This Stone** takes the tilt, azimuth and, for two-axis materials, the Second Axis you give below. They are saved in the design.
@@ -98,9 +98,9 @@ For an isotropic material the section reads "This material is isotropic (e.g. Di
 
 ### Showing the Axis on the Stone
 
-The **Crystal Axis** pill in the Solid viewport's toolbar draws the axis over the stone as a line through its centre, with a handle at the upper end. A two-axis stone also shows its Second Axis, with a handle of its own. The line is drawn in the Solid, Path-Traced, Solid + Path-Traced and Ray-Traced views and in the Diagram's profile panel. The pill is offered only for a material that has an axis.
+The **Crystal Axis** toggle in the picture's **Show** group draws the axis over the stone as a line through its center, with a handle at the upper end. A two-axis stone also shows its Second Axis, with a handle of its own. The line is drawn in the Solid, Path-Traced, Solid + Path-Traced and Ray-Traced views and in the Diagram's profile panel. The toggle is offered only for a material that has an axis.
 
-The pill is off the first time. It is remembered for you (the `show_crystal_axis` key of the settings file), and it also switches itself on for the rest of the session the first time you set an axis, and when you open a planned stone that came with one. Switching it off yourself keeps it off.
+The toggle is off the first time. It is remembered for you (the `show_crystal_axis` key of the settings file), and it also switches itself on for the rest of the session the first time you set an axis, and when you open a planned stone that came with one. Switching it off yourself keeps it off.
 
 **To turn the axis by hand,** drag its handle. The stone changes while you drag: the tilt and azimuth sliders follow the handle, and the picture re-renders. Releasing the mouse keeps the axis as one undo step. **Escape** during the drag puts the axis back the way it was. Pressing a handle of a stone that is on **As Material** turns **Set for This Stone** on, as moving a slider does. **Undo** takes the whole drag back.
 
@@ -117,7 +117,7 @@ When the material has an orientation rule (the table of rules below) the Verdict
 
 ### Where the Axis Is Used
 
-The axis a stone has is used by every picture and every figure of it: Live Render, exported pictures, render jobs, a remote worker, the catalogue thumbnail, tilt curves and videos, Compare, the Color Pattern preview, and the scoring behind Optimize, the angle sweeps, Tune, Baseline, Trials and Retarget (a Retarget to another material keeps the stone's orientation). The command-line tool renders with it too. A design that sets no axis, on a material that has no stored default, renders and scores as it always did, and its thumbnails are not redrawn.
+The axis a stone has is used by every picture and every figure of it: the Path-Traced and Ray-Traced views, exported pictures, render jobs, a remote worker, the catalog thumbnail, tilt curves and videos, Compare, the Color Pattern preview, and the scoring behind Optimize, the angle sweeps, Tune, Baseline, Trials and Retarget (a Retarget to another material keeps the stone's orientation). The command-line tool renders with it too. A design that sets no axis, on a material that has no stored default, renders and scores as it always did, and its thumbnails are not redrawn.
 
 For a birefringent built-in material the face-up color, the light-return figures and the Doubling follow the axis. Appendix C lists each material's optical character.
 
@@ -224,7 +224,7 @@ A saved plan holds the rough's axis, the rule and every override with its Reason
 
 ## Color Patterns That Follow the Axis
 
-A zoned custom material (a Watermelon tourmaline, for example) has an **Axis** in its Color Pattern Editor (Chapter 6). The entry **Follows Crystal Axis** turns the pattern with the stone's Crystal Axis: the zones' long direction runs along the axis wherever it points, whether it is the material's default, the design's own setting or a preset. Change the axis of the stone and the zones turn with it in Live Render, exported pictures, thumbnails and scoring. Table Normal, Across, Across Turned and Custom keep their fixed meaning. A pattern adopted from the Rough Color wizard keeps the frame it was measured in ("Imported") and does not follow.
+A zoned custom material (a Watermelon tourmaline, for example) has an **Axis** in its Color Pattern Editor (Chapter 6). The entry **Follows Crystal Axis** turns the pattern with the stone's Crystal Axis: the zones' long direction runs along the axis wherever it points, whether it is the material's default, the design's own setting or a preset. Change the axis of the stone and the zones turn with it in the traced views, exported pictures, thumbnails and scoring. Table Normal, Across, Across Turned and Custom keep their fixed meaning. A pattern adopted from the Rough Color wizard keeps the frame it was measured in ("Imported") and does not follow.
 
 ## The Cutting Sheet and Cutting Mode
 
@@ -271,7 +271,7 @@ A design's own axis is saved in its `[render_effects]` table (`c_axis_override_e
 | Symptom | Cause | What to do |
 |---|---|---|
 | The Crystal Axis section says the material is isotropic | The material has the same index and color in every direction. | Nothing to set. Pick a birefringent material if you want an axis. |
-| The **Crystal Axis** pill is missing | The material is isotropic, or the view does not draw the stone. | Pick a material with an axis; use Solid, Path-Traced, Solid + Path-Traced, Ray-Traced or Diagram. |
+| The **Crystal Axis** toggle is missing | The material is isotropic, or the view does not draw the stone. | Pick a material with an axis; use Solid, Path-Traced, Solid + Path-Traced, Ray-Traced or Diagram. |
 | **Along the Width** is missing | The design is not solved. | Solve it (Chapter 5). |
 | "Second axis not set; the color across the first axis is approximate." | The material has direction-dependent color and the stone has no Second Axis. | Choose a color-named preset, or set the Second Axis. |
 | The Doubling figure is not shown | The material has no birefringence, or the first measurement is not done yet. | Wait for the figures, or pick a birefringent material. |

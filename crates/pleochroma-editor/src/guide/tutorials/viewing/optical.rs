@@ -16,10 +16,13 @@ pub(super) fn guide() -> Guide {
     .starting(StartingState::Template(5))
     .step(
         GuideStep::new(
-            "Open Live Render",
-            "Open Live Render and keep Path-traced mode selected.",
+            "Choose Path-Traced",
+            "Optical Diagnostics belongs to the Path-Traced picture, so start there.",
         )
-        .actions(["Choose Live Render above the picture."])
+        .actions([
+            "Click Path-Traced in the mode segment at the top left of the picture; Solid together with Path-Traced works too.",
+        ])
+        .highlight("view_modes")
         .allow(ALLOWED),
     )
     .step(
@@ -67,7 +70,7 @@ pub(super) fn guide() -> Guide {
     .step(
         GuideStep::new(
             "Export With Its Legend",
-            "Open Export and explicitly include Optical Diagnostics.",
+            "Open Export, choose Picture\u{2026} in its menu, and explicitly include Optical Diagnostics.",
         )
         .actions([
             "Choose Include Optical Diagnostics (4 Samples/Pixel); the export then adds a companion legend. Set the desired output size and samples, then Start Export.",
@@ -105,7 +108,7 @@ mod tests {
         assert_eq!(
             titles,
             [
-                "Open Live Render",
+                "Choose Path-Traced",
                 "Enable Optical Diagnostics",
                 "Choose an Effect",
                 "Orbit and Inspect a Region",

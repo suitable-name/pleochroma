@@ -1,7 +1,7 @@
-//! Wires `pleochroma-cut-core`'s editor core into the "Edit" sub-tab -- tier list,
+//! Wires `pleochroma-cut-core`'s editor core into the Design place -- tier list,
 //! preform controls, undo/redo, live-solid validation status, loading the currently
 //! selected catalogue design (or starting fresh), feeding the edited geometry into the
-//! existing Live Render viewport, and exporting the edited schedule as `.asc`.
+//! Design viewport, and exporting the edited schedule as `.asc`.
 //!
 //! # `History` is the only thing that mutates `Design`
 //!
@@ -18,14 +18,14 @@
 //!
 //! # Feeding the viewport
 //!
-//! There is no separate 3D scene for the Edit tab -- it shares the exact
-//! `RenderContext::active_planes` the "Live Render" sub-tab already draws.
+//! There is no separate 3D scene for the editor -- it shares the exact
+//! `RenderContext::active_planes` the Design viewport draws for a library design.
 //! [`state::design_to_gpu_planes`] converts `Design::planes()`'s `(normal, offset)`
 //! half-spaces (the `n . x <= m` convention) into `GpuFacetPlane`s (`n . x + d = 0`)
 //! via the sign flip `GpuFacetPlane::to_halfspace_f64` documents (`m = -d`, so
 //! `d = -m`) -- this group only ever goes in that one direction, never the reverse.
 //!
-//! [`view::refresh_editor_panel`] runs once at startup so the tab isn't blank, but
+//! [`view::refresh_editor_panel`] runs once at startup so the panel isn't blank, but
 //! `refresh_viewport` does not, so wiring this group up cannot stomp whatever the
 //! currently selected catalogue design already put in the shared viewport.
 //! [`view::refresh_all`] (panel + viewport together) is what `New`/`Load Selected`/the
@@ -112,6 +112,18 @@ mod callbacks;
 mod compare;
 #[cfg(feature = "ui-harness")]
 pub use compare::harness_window as harness_compare_window;
+/// The design the editor builds for library record `full`, as a click on Load Selected does it
+/// (`loading::design_from_full_record`), for the UI harness's recordings; not part of the app.
+///
+/// # Errors
+///
+/// The record has no readable cutting instructions (the message the editor shows).
+#[cfg(feature = "ui-harness")]
+pub fn harness_design_from_record(
+    full: &pleochroma_vault::model::entry::FullDiagramRecord,
+) -> Result<pleochroma_cut_core::Design, String> {
+    loading::design_from_full_record(full).map(|loaded| loaded.design)
+}
 mod cut_sheet;
 // Cutting mode: the cutting instructions one step per page, with done marks kept in the
 // library -- see that module's own doc comment.
@@ -138,7 +150,7 @@ mod history_panel;
 // that module's own doc comment.
 #[cfg(test)]
 mod identity_pins;
-// A design landing in the editor (New, Open, Load Selected): showing the Edit view for it --
+// A design landing in the editor (New, Open, Load Selected): showing the Design place for it --
 // see that module's own doc comment.
 mod landing;
 // Findings that reach the tier table after their solid-preview frame (the plan worker runs
@@ -168,7 +180,7 @@ pub use pleochroma_editor::retarget;
 // save becomes, the refusal wording and the follower refresh -- see that module's own doc
 // comment.
 mod relation_ui;
-// The editor's half of the Live Render toolbar's "Color" control -- see that module's
+// The editor's half of the picture toolbar's "Color" control -- see that module's
 // own doc comment.
 mod render_color;
 pub(in crate::gui) mod ri_chart;
@@ -243,9 +255,11 @@ pub(in crate::gui) fn note_holders(out: &mut Vec<&'static str>) {
         out.push("editor::compare COMPARE (pop-out window, live session)");
     }
 }
-// A stone the Rough Planner hands to the editor: the design is loaded through Load Selected and
-// the planned piece, width and colour are applied to it -- see that module's own doc comment.
-pub(in crate::gui) use callbacks::planned_stone;
+// The library's questions to the editor: whether it holds a row (`editor_holds_row`) and the open
+// of a clicked row (`open_selection_if_safe`). `planned_stone` is the stone the Rough Planner
+// hands to the editor: the design is loaded through Load Selected and the planned piece, width and
+// colour are applied to it -- see that module's own doc comment.
+pub(in crate::gui) use callbacks::{editor_holds_row, open_selection_if_safe, planned_stone};
 // The high-resolution export, the tilt video, the tilt curves and the tilt hover preview ask
 // for it before they capture the scene; none of them solves on the UI thread.
 pub(in crate::gui) use finished_stone::{
@@ -272,8 +286,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// Hands the viewport back to the editor's design when the Edit sub-tab is entered
-/// after a Library selection took it -- see [`view::reclaim_viewport_for_editor`].
+/// Hands the picture back to the editor's design when a library design or a job view holds it.
+/// `MainWindow.edit_view_entered` fires from "Back to <name>" and from `commands::show_edit_view`
+/// -- see [`view::reclaim_viewport_for_editor`].
 fn setup_edit_view_entered_callback(
     ui: &MainWindow,
     state: &Rc<RefCell<EditorState>>,
@@ -504,7 +519,7 @@ fn setup_editor_secondary_callbacks(
         solid_last_solved,
     );
     // The RI range field in Design Settings' MATERIAL section.
-    ri_range::field::setup(ui, state);
+    ri_range::field::setup(ui, state, render_ctx);
     callbacks::setup_gear_apply_callback(ui, state);
     design_settings_model::setup_design_settings_model(ui);
     callbacks::setup_gear_remap_confirm_callback(
@@ -524,7 +539,7 @@ fn setup_editor_secondary_callbacks(
     );
     callbacks::setup_stone_tab_callbacks(ui, state, render_ctx, preview_state, solid_last_solved);
     callbacks::setup_printed_proportions_callback(ui, state, render_ctx);
-    // The Live Render toolbar's quick "Color" control (the open design's colour, or a
+    // The picture toolbar's quick "Color" control (the open design's colour, or a
     // view-only colour).
     render_color::setup_render_color_callbacks(
         ui,
@@ -739,6 +754,10 @@ pub fn apply_matching_preview_frame(
         &custom_sg,
         warnings,
     );
+    // A finish-only edit keeps this solve and reuses these findings instead of re-running the pass.
+    if let Some(findings) = warnings {
+        view::remember_worker_findings(generation, findings);
+    }
     // This frame may be a partial (subgraph-resolved) replan, still showing
     // "one edit behind" -- a no-op when it isn't.
     auto_solve::schedule_idle_replan_if_stale(ui, render_ctx, generation, &design, &multi_selected);

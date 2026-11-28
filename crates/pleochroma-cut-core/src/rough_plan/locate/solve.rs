@@ -4,6 +4,19 @@
 //! steps, no randomness. The matrices are tiny (at most a few dozen unknowns), so plain
 //! Gaussian elimination is enough.
 
+/// Why [`levenberg_marquardt`] stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LmStop {
+    /// The cost is zero, or a step lowered it by a negligible amount or moved nothing.
+    Converged,
+    /// No damped step lowered the cost.
+    NoDescent,
+    /// The iteration limit.
+    IterationCap,
+    /// The cost at the start was not finite.
+    NonFinite,
+}
+
 /// The fit [`levenberg_marquardt`] returns.
 #[derive(Debug, Clone)]
 pub(super) struct LmFit {
@@ -13,6 +26,8 @@ pub(super) struct LmFit {
     pub cost: f64,
     /// How many iterations were run.
     pub iterations: usize,
+    /// Why the run stopped.
+    pub stop: LmStop,
 }
 
 /// Solves `matrix * x = rhs` for a dense row-major square matrix by Gaussian elimination
@@ -112,7 +127,8 @@ fn normal_equations(columns: &[Vec<f64>], current: &[f64]) -> (Vec<f64>, Vec<f64
 ///
 /// It is a Levenberg-Marquardt iteration (Marquardt's diagonal scaling) and a central-difference
 /// Jacobian taken with `steps` (one per parameter). The residual vector must have the same
-/// length for every parameter vector.
+/// length for every parameter vector. The Jacobian is rebuilt only after a step was accepted: a
+/// rejected or unsolvable try changes the damping and nothing else.
 pub(super) fn levenberg_marquardt(
     start: &[f64],
     steps: &[f64],
@@ -125,39 +141,51 @@ pub(super) fn levenberg_marquardt(
     let mut cost = half_sum_squares(&current);
     let mut lambda = 1e-3;
     let mut iterations = 0;
-    for _ in 0..max_iterations {
+    let mut stop = if cost.is_finite() {
+        LmStop::IterationCap
+    } else {
+        LmStop::NonFinite
+    };
+    let mut equations: Option<(Vec<f64>, Vec<f64>)> = None;
+    for _ in 0..if cost.is_finite() { max_iterations } else { 0 } {
         if cost < 1e-24 {
+            stop = LmStop::Converged;
             break;
         }
         iterations += 1;
-        let columns = jacobian(&params, steps, residuals);
-        let (normal, rhs) = normal_equations(&columns, &current);
+        let (normal, rhs) = equations.get_or_insert_with(|| {
+            let columns = jacobian(&params, steps, residuals);
+            normal_equations(&columns, &current)
+        });
         let mut damped = normal.clone();
         for i in 0..count {
             let diag = normal[i * count + i];
             let bump = lambda * diag.max(1e-12);
             damped[i * count + i] = diag + bump;
         }
-        let Some(step) = solve_dense(&damped, &rhs) else {
+        let Some(update) = solve_dense(&damped, rhs) else {
             lambda = (lambda * 10.0).min(1e12);
             continue;
         };
-        let trial: Vec<f64> = params.iter().zip(&step).map(|(p, d)| p + d).collect();
+        let trial: Vec<f64> = params.iter().zip(&update).map(|(p, d)| p + d).collect();
         let trial_residuals = residuals(&trial);
         let trial_cost = half_sum_squares(&trial_residuals);
         if trial_cost < cost {
             let gain = (cost - trial_cost) / cost.max(1e-300);
-            let step_size = step.iter().map(|d| d * d).sum::<f64>().sqrt();
+            let step_size = update.iter().map(|d| d * d).sum::<f64>().sqrt();
             params = trial;
             current = trial_residuals;
             cost = trial_cost;
+            equations = None;
             lambda = (lambda / 3.0).max(1e-12);
             if gain < 1e-13 || step_size < 1e-12 {
+                stop = LmStop::Converged;
                 break;
             }
         } else {
             lambda *= 5.0;
             if lambda > 1e12 {
+                stop = LmStop::NoDescent;
                 break;
             }
         }
@@ -166,5 +194,6 @@ pub(super) fn levenberg_marquardt(
         params,
         cost,
         iterations,
+        stop,
     }
 }

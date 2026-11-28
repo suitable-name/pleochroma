@@ -21,8 +21,8 @@ pub const DESIGN_READ_EXTENSIONS: [&str; 1] = [DESIGN_EXTENSION];
 /// The media type of a design file (TOML text under a vendor type).
 pub const DESIGN_MIME_TYPE: &str = "application/vnd.pleochroma.design+toml";
 
-/// An HTML `accept` attribute value that admits a design file by either extension or
-/// by media type.
+/// An HTML `accept` attribute value that admits a design file by its extension or by
+/// media type.
 pub const DESIGN_ACCEPT: &str = ".psdd,application/vnd.pleochroma.design+toml";
 
 /// The human-readable name of the file type, for dialogs. It carries no extension: a
@@ -50,11 +50,12 @@ pub fn design_path_for(stem: &str) -> PathBuf {
 
 /// The design file path next to an existing file: `dir/foo.asc` gives `dir/foo.psdd`.
 ///
-/// `None` when `path` has no file stem.
+/// `None` when `path` has no file stem. A file name that is not valid UTF-8 text keeps its
+/// stem as it is.
 #[must_use]
 pub fn design_path_for_sibling(path: &Path) -> Option<PathBuf> {
-    let stem = path.file_stem()?.to_str()?;
-    Some(path.with_file_name(format!("{stem}{DESIGN_EXTENSION_DOTTED}")))
+    path.file_stem()
+        .map(|_| path.with_extension(DESIGN_EXTENSION))
 }
 
 /// Tells a design file from anything else by its file name alone.

@@ -1,7 +1,8 @@
-import { Slider, ComboBox } from "std-widgets.slint";
+import { Slider, ComboBox, CheckBox } from "std-widgets.slint";
 import { Theme } from "../../theme.slint";
 import { PhysicscolorModel, PhysicsRow } from "../../models/physics_color.slint";
 import { ColorPicker } from "color_picker.slint";
+import { FermiChart } from "fermi_chart.slint";
 import { ActionButton } from "../chip_toggle.slint";
 import { IconButton } from "../icon_button.slint";
 import { TipBox, FieldCaption } from "../tip_box.slint";
@@ -256,7 +257,12 @@ component PhysicsRowItem inherits Rectangle {
                 clicked => { PhysicscolorModel.remove_item(root.item.id); }
             }
         }
-        if root.item.estimated : Text {
+        if root.item.tier != "" : Text {
+            text: root.item.tier + (root.item.estimated ? " - treat the strength as approximate" : "");
+            font-size: 9px;
+            color: root.item.estimated ? Theme.accent-amber : Theme.success;
+        }
+        if root.item.estimated && root.item.tier == "" : Text {
             text: "estimated data (" + root.item.confidence + ") - treat the strength as approximate";
             font-size: 9px;
             color: Theme.accent-amber;
@@ -360,8 +366,171 @@ export component ChromophorePicker inherits VerticalLayout {
             }
             Chip {
                 text: "Update to Current Data";
-                hint: "Recompute the color from the current catalogue data. The recipe keeps rendering from its stored bands until you do.";
+                hint: "Recompute the color from the current catalog data. The recipe keeps rendering from its stored bands until you do.";
                 clicked => { PhysicscolorModel.update_data(); }
+            }
+        }
+    }
+
+    // ---- Growth chemistry: charge states from the growth conditions (a host with a Fermi model) ----
+    if PhysicscolorModel.growth_available : VerticalLayout {
+        spacing: 6px;
+        Text {
+            text: "Growth Chemistry";
+            font-size: 11px;
+            font-weight: 600;
+            color: Theme.text-secondary;
+            accessible-role: AccessibleRole.text;
+        }
+        TipBox {
+            hint: "Work out the charge state of every dopant from how the crystal is grown and where the Fermi level sits, instead of a fixed split. Off keeps the fixed split of the five classic dopants.";
+            CheckBox {
+                text: "Use Growth Chemistry";
+                checked <=> PhysicscolorModel.growth_on;
+                accessible-description: "Work out the charge state of every dopant from the growth conditions and the Fermi level.";
+                toggled => { PhysicscolorModel.growth_chemistry_toggled(self.checked); }
+            }
+        }
+        if PhysicscolorModel.growth_on : VerticalLayout {
+            spacing: 6px;
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                Text { text: "Growth:"; font-size: 10px; font-weight: 600; color: Theme.text-muted; width: 78px; vertical-alignment: center; }
+                Chip {
+                    text: "Melt";
+                    hint: "Grown from the melt (Czochralski, Verneuil): the charge states freeze in at a high temperature.";
+                    on: PhysicscolorModel.growth_index == 0;
+                    checkable: true;
+                    clicked => { PhysicscolorModel.growth_chosen(0); }
+                }
+                Chip {
+                    text: "Flux";
+                    hint: "Grown from a flux at a lower temperature: the charge states freeze in lower.";
+                    on: PhysicscolorModel.growth_index == 1;
+                    checkable: true;
+                    clicked => { PhysicscolorModel.growth_chosen(1); }
+                }
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                Text { text: "Atmosphere:"; font-size: 10px; font-weight: 600; color: Theme.text-muted; width: 78px; vertical-alignment: center; }
+                Chip {
+                    text: "Reducing";
+                    hint: "Hydrogen or forming gas: very little oxygen, so the dopants sit in low charge states.";
+                    on: PhysicscolorModel.atmosphere_index == 0;
+                    checkable: true;
+                    clicked => { PhysicscolorModel.atmosphere_chosen(0); }
+                }
+                Chip {
+                    text: "Neutral";
+                    hint: "Argon or nitrogen with a trace of oxygen.";
+                    on: PhysicscolorModel.atmosphere_index == 1;
+                    checkable: true;
+                    clicked => { PhysicscolorModel.atmosphere_chosen(1); }
+                }
+                Chip {
+                    text: "Oxidizing";
+                    hint: "Air.";
+                    on: PhysicscolorModel.atmosphere_index == 2;
+                    checkable: true;
+                    clicked => { PhysicscolorModel.atmosphere_chosen(2); }
+                }
+                Chip {
+                    text: "Strongly Oxidizing";
+                    hint: "Pure oxygen: the dopants sit in high charge states.";
+                    on: PhysicscolorModel.atmosphere_index == 3;
+                    checkable: true;
+                    clicked => { PhysicscolorModel.atmosphere_chosen(3); }
+                }
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                Text { text: "Charge States:"; font-size: 10px; font-weight: 600; color: Theme.text-muted; width: 78px; vertical-alignment: center; }
+                Chip {
+                    text: "From the Dopants";
+                    hint: "The Fermi level follows from the dopants, the native defects and the growth conditions.";
+                    on: !PhysicscolorModel.fermi_fixed;
+                    checkable: true;
+                    clicked => { PhysicscolorModel.fermi_mode_chosen(false); }
+                }
+                Chip {
+                    text: "Fixed Fermi Level";
+                    hint: "Set the Fermi level yourself, as if a co-dopant held it there. The readout says how much co-dopant that takes.";
+                    on: PhysicscolorModel.fermi_fixed;
+                    checkable: true;
+                    clicked => { PhysicscolorModel.fermi_mode_chosen(true); }
+                }
+            }
+            if PhysicscolorModel.fermi_fixed : VerticalLayout {
+                spacing: 4px;
+                HorizontalLayout {
+                    alignment: space-between;
+                    FieldCaption {
+                        text: "Fermi Level (eV):";
+                        hint: "The energy of the electrons that decides which charge state each dopant takes, in electron volts above the top of the valence band.";
+                    }
+                    Text { text: Math.round(PhysicscolorModel.fermi_level_ev * 100.0) / 100.0 + " eV"; font-size: 11px; font-weight: 700; color: Theme.accent-cyan; }
+                }
+                TipBox {
+                    hint: "From 0 eV up to the band gap, in steps of 0.01 eV.";
+                    Slider {
+                        minimum: 0.0;
+                        maximum: PhysicscolorModel.band_gap_ev;
+                        step: 0.01;
+                        value <=> PhysicscolorModel.fermi_level_ev;
+                        accessible-label: "Fermi Level in Electron Volts";
+                        changed(v) => { PhysicscolorModel.fermi_level_changed(v); }
+                        released(v) => { PhysicscolorModel.amount_released(); }
+                    }
+                }
+            }
+            Text {
+                text: PhysicscolorModel.fermi_readout;
+                font-size: 10px;
+                font-weight: 600;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+            }
+            if PhysicscolorModel.fermi_reach != "" : Text {
+                text: PhysicscolorModel.fermi_reach;
+                font-size: 10px;
+                font-weight: 600;
+                color: Theme.accent-purple;
+                wrap: word-wrap;
+            }
+            if PhysicscolorModel.fermi_columns.length > 0 : FermiChart {
+                columns: PhysicscolorModel.fermi_columns;
+                levels: PhysicscolorModel.fermi_levels;
+                band_gap: PhysicscolorModel.band_gap_ev;
+                fermi: PhysicscolorModel.fermi_level_ev;
+                description: "Fermi energy chart. " + PhysicscolorModel.fermi_readout;
+            }
+            if PhysicscolorModel.fermi_columns.length > 0 && PhysicscolorModel.fermi_has_estimated : Text {
+                text: "Dashed levels are estimated.";
+                font-size: 9px;
+                color: Theme.text-muted;
+            }
+            Text {
+                text: PhysicscolorModel.check_text;
+                font-size: 11px;
+                font-weight: 700;
+                color: PhysicscolorModel.check_verdict == 0 ? Theme.success : (PhysicscolorModel.check_verdict == 1 ? Theme.accent-amber : Theme.danger);
+                accessible-role: AccessibleRole.text;
+            }
+            for reason in PhysicscolorModel.check_reasons : Rectangle {
+                height: reason_text.preferred-height + 2px;
+                if reason.source != "" : Tooltip { text: @markdown("\{reason.source}"); }
+                reason_text := Text {
+                    x: 0px;
+                    width: parent.width;
+                    text: "\u{2022} " + reason.text;
+                    font-size: 10px;
+                    wrap: word-wrap;
+                    color: reason.verdict == 2 ? Theme.danger : (reason.verdict == 1 ? Theme.accent-amber : Theme.text-secondary);
+                }
             }
         }
     }
@@ -474,6 +643,25 @@ export component ChromophorePicker inherits VerticalLayout {
         }
     }
 
+    // ---- Total amount of the shares (growth chemistry): the shares stay, the total moves ----
+    if PhysicscolorModel.growth_on && PhysicscolorModel.view_fractions && PhysicscolorModel.total_text != "" : HorizontalLayout {
+        spacing: 6px;
+        Text {
+            text: PhysicscolorModel.total_text;
+            font-size: 10px;
+            font-weight: 600;
+            color: Theme.accent-cyan;
+            width: 120px;
+            vertical-alignment: center;
+        }
+        PhysSlider {
+            label: "Total Amount of All Items";
+            value: PhysicscolorModel.total_slider;
+            changed(v) => { PhysicscolorModel.total_changed(v); }
+            released => { PhysicscolorModel.amount_released(); }
+        }
+    }
+
     // ---- Strength: a multiplier on every item's absorption (hue unchanged) ----
     VerticalLayout {
         spacing: 4px;
@@ -526,18 +714,18 @@ export component ChromophorePicker inherits VerticalLayout {
             alignment: space-between;
             FieldCaption {
                 text: "Equivalent Path (mm):";
-                hint: "How far light travels through the stone, in millimetres. The color you see depends on it; the default is one and a half times the girdle width.";
+                hint: "How far light travels through the stone, in millimeters. The color you see depends on it; the default is one and a half times the girdle width.";
             }
             Text { text: Math.round(PhysicscolorModel.reference_path_mm * 10.0) / 10.0 + " mm"; font-size: 11px; font-weight: 700; color: Theme.accent-cyan; }
         }
         TipBox {
-            hint: "From 1 to 40 millimetres.";
+            hint: "From 1 to 40 millimeters.";
             Slider {
                 minimum: 1.0;
                 maximum: 40.0;
                 step: 0.5;
                 value <=> PhysicscolorModel.reference_path_mm;
-                accessible-label: "Equivalent Path in Millimetres";
+                accessible-label: "Equivalent Path in Millimeters";
                 changed(v) => { PhysicscolorModel.path_changed(v); }
                 released(v) => { PhysicscolorModel.path_released(); }
             }
@@ -592,9 +780,9 @@ export component ChromophorePicker inherits VerticalLayout {
                 spacing: 8px;
                 alignment: start;
                 Text { text: "UV 365"; font-size: 10px; font-weight: 600; color: Theme.text-muted; width: 44px; vertical-alignment: center; }
-                Swatch { swatch: PhysicscolorModel.glow365; caption: PhysicscolorModel.glow365_text; reader: "Glow under a 365 nanometre lamp"; }
+                Swatch { swatch: PhysicscolorModel.glow365; caption: PhysicscolorModel.glow365_text; reader: "Glow under a 365 nanometer lamp"; }
                 Text { text: "UV 395"; font-size: 10px; font-weight: 600; color: Theme.text-muted; width: 44px; vertical-alignment: center; }
-                Swatch { swatch: PhysicscolorModel.glow395; caption: PhysicscolorModel.glow395_text; reader: "Glow under a 395 nanometre lamp"; }
+                Swatch { swatch: PhysicscolorModel.glow395; caption: PhysicscolorModel.glow395_text; reader: "Glow under a 395 nanometer lamp"; }
             }
         }
     }

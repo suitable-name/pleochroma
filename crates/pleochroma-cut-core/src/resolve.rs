@@ -1,82 +1,135 @@
-//! Re-solve only what an edit could actually change, instead of
-//! [`Design::solve`](crate::design::Design::solve)'s whole-design re-solve every time.
+//! Re-solve after an edit, as cheaply as the edit allows.
 //!
-//! A full re-solve ranges from well under a millisecond to seconds on a large catalogue
-//! design. Cost tracks how badly `meet_solver`'s refinement sweeps thrash, not the tier
-//! count, so the editor offers an explicit "Solve" action instead of solving on every edit.
+//! [`resolve_after_edit`] answers one question for every [`Edit`]: does the edit leave the
+//! solved masts as they were (then the previous ones are returned without solving), or
+//! does the design have to be solved again? A solve ranges from well under a millisecond to
+//! seconds on a large catalogue design. Cost tracks how badly `meet_solver`'s refinement
+//! sweeps thrash, not the tier count, so the editor offers an explicit "Solve" action
+//! instead of solving on every edit.
 //!
-//! # No changes to the solver itself
+//! # No subgraph solve
 //!
 //! `solve_meet_points` takes every tier and returns every tier; there is no
-//! subgraph-only entry point, and this module does not add one.
-//! [`Design::resolve_dirty`](crate::design::Design::resolve_dirty) instead
-//! temporarily replaces every tier [`affected_tiers`] does *not* mark as possibly
-//! changed with [`MeetConstraint::ScaleReference`] at its last known mast, then calls
-//! the ordinary `solve_meet_points` over the whole (partially substituted) list --
-//! reusing the real solver rather than a second, subgraph-only implementation that
-//! could drift out of sync with `meet_solver`'s tie-breaking rules.
+//! subgraph-only entry point, and this module does not add one. A per-tier dependency
+//! graph (`MeetNamed`/`MeetExisting` depend only on the tiers they name or precede) would
+//! be wrong: `meet_solver::solve`'s phase 3 rebuilds the whole plane arrangement from every
+//! non-anchor tier's current mast on every sweep, ignoring file order and named
+//! references, so any non-anchor tier can move any other. On real fixtures, editing a
+//! design's last tier moved earlier tiers' masts by up to 3.8x10<sup>-2</sup> relative,
+//! including edits across crown and pavilion. Filtering by a tier's `SolveStrategy` does
+//! not help either: phase 3 still moves tiers whose strategy is `DependencyOrder`.
 //!
-//! # Rejected: a per-tier dependency graph
+//! A `MeetConstraint::ScaleReference` tier's mast is never written by anything but its
+//! own authored value, so on an all-`ScaleReference` design (a freshly imported one) an
+//! edit to one tier could only move that tier. A solver that exploited this would still
+//! have to solve the edited tier, and a design with one non-`ScaleReference` tier anywhere
+//! has no such saving. [`Design::resolve_dirty`](crate::design::Design::resolve_dirty)
+//! therefore solves the whole design, at the cost of [`Design::solve`]; the edits that
+//! need it are only told apart from the ones that need nothing.
 //!
-//! A per-tier graph (`MeetNamed`/`MeetExisting` depend only on the tiers they name or
-//! precede) is wrong. `meet_solver::solve`'s phase 3 rebuilds the whole plane arrangement
-//! from every non-anchor tier's current mast on every sweep, ignoring file order and
-//! named references, so any non-anchor tier can move any other. On real fixtures, editing
-//! a design's last tier moved earlier tiers' masts by up to 3.8x10<sup>-2</sup> relative,
-//! including edits across crown and pavilion, which a "preceding tiers only" rule would
-//! silently miss. Filtering by a tier's `SolveStrategy` does not help either: phase 3
-//! still moves tiers whose strategy is `DependencyOrder`.
-//!
-//! This is not the same claim as "the solve is order-independent" -- it is not.
-//! Phase 1 (finding each anchor's own candidate vertex) runs in strict file order
-//! (`meet_solver`'s own pipeline), so permuting a design's tiers changes its solved
-//! masts even before phase 3 ever substitutes anything -- exactly why
-//! [`Design::resolve_dirty`](crate::design::Design::resolve_dirty) always routes
-//! [`Edit::MoveTier`](crate::edit::Edit::MoveTier) to a full
-//! [`Design::solve`](crate::design::Design::solve) below, rather than treating a
-//! plain renumbering as geometrically inert.
-//!
-//! # The one guarantee that holds
-//!
-//! `run_pipeline`'s `is_anchor[i]` guard is unconditional in every mutating loop in
-//! `solve.rs`: a [`MeetConstraint::ScaleReference`] tier's mast is *never* written by
-//! anything but its own authored value. So [`affected_tiers`] is exactly: the edited
-//! tier(s), plus every tier whose current constraint is not `ScaleReference` -- no
-//! named-reference resolution, no file-order edges, no strategy inspection, since
-//! anything narrower risks a silently stale mast.
-//!
-//! # What this buys
-//!
-//! Immediately after import (which pins every tier to `ScaleReference` -- see
-//! [`Design::from_asc_schedule`](crate::design::Design::from_asc_schedule)), editing
-//! one tier's angle affects only that tier. It buys nothing once a design has more
-//! than one non-`ScaleReference` tier anywhere: [`affected_tiers`] then includes
-//! essentially the whole meet-derived remainder regardless of which tier was edited.
-//! See `resolve_dirty_speed_on_a_large_real_design` (ignored by default) for the cost.
+//! Phase 1 of the solver (finding each anchor's own candidate vertex) runs in strict file
+//! order, so permuting a design's tiers changes its solved masts:
+//! [`Edit::MoveTier`](crate::edit::Edit::MoveTier) is a full solve like any edit that
+//! renumbers tiers.
 
 use crate::{
     design::{Design, DesignSolveError},
     edit::Edit,
 };
-use pleochroma::geometry::meet_solver::{MeetConstraint, MeetTierInput, SolvedTier};
+use pleochroma::geometry::meet_solver::SolvedTier;
 use std::collections::BTreeSet;
 
-/// Every tier index that could possibly need re-solving: `dirty` itself, plus every
-/// tier whose CURRENT constraint is not [`MeetConstraint::ScaleReference`] -- see
-/// this module's doc comment for why this is the provably-safe rule rather than a
-/// narrower, edge-counting one.
-///
-/// `dirty` is included explicitly because the edited tier itself might BE a
-/// `ScaleReference` whose own value changed (e.g. `Edit::SetConstraint`) --
-/// otherwise invisible to the "not `ScaleReference`" filter.
-pub(crate) fn affected_tiers(inputs: &[MeetTierInput], dirty: &BTreeSet<usize>) -> BTreeSet<usize> {
-    let mut affected = dirty.clone();
-    for (i, tier) in inputs.iter().enumerate() {
-        if !matches!(tier.constraint, MeetConstraint::ScaleReference(_)) {
-            affected.insert(i);
+/// What an [`Edit`] does to the solved masts, from least to most. The order is the order in
+/// which a batch takes the strongest effect of its sub-edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum MastEffect {
+    /// A finish, a note, the crystal-axis plan, the RI-range choice or tier-id
+    /// bookkeeping: no mast, whatever the design authors.
+    Finish,
+    /// Concave tiers have no mast, meet constraint or target, and the flat solve never
+    /// reads them, so none of these can move a flat mast.
+    Inert,
+    /// The preform, its offset, the girdle diameter or the schedule meta: no mast moves,
+    /// unless a `TierTarget` is authored. A target's mast can depend on all
+    /// of these, and a resolved target looks like an ordinary anchor.
+    TargetInput,
+    /// Replaces exactly one tier's fields in place: every other tier keeps its index, so
+    /// `previous` stays aligned. `SetTierRelation` changes no mast itself, but it decides
+    /// what the driven tier's angle is (the session sets the angle in the same step), so
+    /// the driven tier counts as edited exactly like an angle edit of it.
+    Dirty,
+    /// Shifts every later tier's index against `previous`, which is keyed by position, or
+    /// feeds the solver itself (gear, symmetry, mirror), or can rewrite every tier's
+    /// indices at once, or changes one tier's mast source (a target), or moves a pick to
+    /// another corner, which can move any non-anchor tier.
+    Full,
+}
+
+impl Edit {
+    /// Whether this edit leaves every solved mast, and the cut geometry, exactly as they were:
+    /// it only changes a finish (render effects, material, frosting, surface), a note, the
+    /// crystal-axis plan, the RI-range choice or tier-id bookkeeping.
+    ///
+    /// [`resolve_after_edit`] uses it to keep `previous`, and the editor uses it to keep a
+    /// solved design solved after such an edit, so the two cannot drift apart. A batch keeps
+    /// the masts only when every sub-edit does. `_design` is the design after the edit; no
+    /// variant reads it today, and it stays in the signature so one that must (like the five
+    /// target-dependent edits of [`resolve_after_edit`]) needs no new one.
+    #[must_use]
+    pub fn keeps_masts(&self, _design: &Design) -> bool {
+        self.mast_effect() == MastEffect::Finish
+    }
+
+    /// The effect of this edit on the masts: the one classification of every [`Edit`]
+    /// variant. A batch has the strongest effect of its sub-edits.
+    fn mast_effect(&self) -> MastEffect {
+        match self {
+            Self::SetMaterial { .. }
+            | Self::SetRenderEffects { .. }
+            | Self::SetCrystalAxisPlan { .. }
+            | Self::SetRiRangeChoice { .. }
+            | Self::SetTierFrosting { .. }
+            | Self::SetTierSurface { .. }
+            | Self::SetTierNote { .. }
+            | Self::RestoreTierId { .. } => MastEffect::Finish,
+            Self::AddConcaveTier { .. }
+            | Self::InsertConcaveTier { .. }
+            | Self::RemoveConcaveTier { .. }
+            | Self::ModifyConcaveTier { .. }
+            | Self::MoveConcaveTier { .. }
+            | Self::RestoreConcaveTierId { .. }
+            | Self::RestoreConcaveIndices { .. } => MastEffect::Inert,
+            // `SetMeta`'s `gear_reference_angle` rotates the planes, not the masts:
+            // `Design::planes_from_solved` reads it fresh on every call.
+            Self::SetPreform { .. }
+            | Self::SetPreformYOffset { .. }
+            | Self::SetGirdleDiameterMm { .. }
+            | Self::SetMeta { .. } => MastEffect::TargetInput,
+            // A cheater offset turns the tier's index positions the solver reads
+            // (`Design::meet_tier_inputs`), so it can move any non-anchor tier's mast.
+            Self::SetCheaterOffset { .. }
+            | Self::ModifyTier { .. }
+            | Self::SetConstraint { .. }
+            | Self::SetIndices { .. }
+            | Self::SetTierRelation { .. }
+            | Self::RetargetAngles { .. } => MastEffect::Dirty,
+            Self::SetTierTarget { .. }
+            | Self::AddTier { .. }
+            | Self::InsertTier { .. }
+            | Self::RemoveTier { .. }
+            | Self::MoveTier { .. }
+            | Self::SetSchedule { .. }
+            | Self::RemapIndices { .. }
+            | Self::RestoreIndices { .. }
+            | Self::SetTierMeetPick { .. }
+            | Self::ReplaceSchedule(_) => MastEffect::Full,
+            Self::Batch(edits) => edits
+                .iter()
+                .map(Self::mast_effect)
+                .max()
+                .unwrap_or(MastEffect::Finish),
         }
     }
-    affected
 }
 
 /// Re-solves a design after `edit` was applied to it, as cheaply as the edit
@@ -91,9 +144,9 @@ pub(crate) fn affected_tiers(inputs: &[MeetTierInput], dirty: &BTreeSet<usize>) 
 /// [`crate::edit::History::undo`]/[`crate::edit::History::redo`] -- this
 /// function does not care which, only that `edit` is the exact value that was
 /// just applied to reach `design`'s current state). `previous` must be the
-/// design's own last valid solve, from immediately before `edit` -- see
-/// [`Design::resolve_dirty`]'s "Panics" section for the alignment invariant
-/// this relies on for the two variants that actually use it.
+/// design's own last valid solve, from immediately before `edit`, aligned with the
+/// design's tiers for an edit that replaces one tier's fields in place (see
+/// [`Design::resolve_dirty`]'s "Panics" section).
 ///
 /// # Errors
 ///
@@ -104,233 +157,139 @@ pub fn resolve_after_edit(
     previous: &[SolvedTier],
     edit: &Edit,
 ) -> Result<Vec<SolvedTier>, DesignSolveError> {
-    match edit {
-        // These edits leave every mast unchanged, so `previous` stays valid.
-        // `SetMeta`'s `gear_reference_angle` rotates the planes, not the masts:
-        // `Design::planes_from_solved` reads it fresh on every call.
-        //
-        // Exception: with any `TierTarget` authored, a target's mast can depend on the
-        // girdle diameter, the preform, the cheater offsets or another target (see
-        // `crate::design::targets`). A resolved target looks like an ordinary
-        // `ScaleReference` anchor to `affected_tiers`, so the six variants below need a
-        // full re-solve. `SetMaterial` and `SetTierNote` are not `TierTarget` inputs.
-        Edit::SetPreform { .. }
-        | Edit::SetPreformYOffset { .. }
-        | Edit::SetGirdleDiameterMm { .. }
-        | Edit::SetMeta { .. }
-        | Edit::SetCheaterOffset { .. }
-        | Edit::SetTierTarget { .. }
-            if !design.tier_targets.is_empty() =>
-        {
-            design.solve()
-        }
-        Edit::SetPreform { .. }
-        | Edit::SetPreformYOffset { .. }
-        | Edit::SetGirdleDiameterMm { .. }
-        | Edit::SetMaterial { .. }
-        | Edit::SetRenderEffects { .. }
-        | Edit::SetCrystalAxisPlan { .. }
-        // The RI range moves no mast, whatever else the design authors.
-        | Edit::SetRiRangeChoice { .. }
-        | Edit::SetMeta { .. }
-        | Edit::SetCheaterOffset { .. }
-        | Edit::SetTierNote { .. }
-        | Edit::SetTierTarget { .. }
-        // Frosting and surface finish are finishes on a plane, not geometry: no mast reads them.
-        | Edit::SetTierFrosting { .. }
-        | Edit::SetTierSurface { .. }
-        // Pure `TierId` bookkeeping, replayed only inside a `RemoveTier` undo's batch.
-        // It is mast-inert regardless of `tier_targets`.
-        | Edit::RestoreTierId { .. }
-        // Concave tiers have no mast, meet constraint or target, and the flat
-        // solve never reads them, so none of these can move a flat mast.
-        | Edit::AddConcaveTier { .. }
-        | Edit::RemoveConcaveTier { .. }
-        | Edit::ModifyConcaveTier { .. }
-        | Edit::MoveConcaveTier { .. }
-        | Edit::RestoreConcaveTierId { .. }
-        | Edit::RestoreConcaveIndices { .. } => Ok(previous.to_vec()),
-        // Shifts every later tier's index against `previous`, which is keyed by
-        // position -- always fully re-solve rather than reason about a moving index space.
-        // `MoveTier` renumbers every tier strictly between its two positions the same way.
-        // Gear/symmetry/mirror feed `solve_meet_points` itself, and
-        // `RemapIndices`/`RestoreIndices` can rewrite every tier's indices/detached
-        // at once -- the same "index-wheel position could have moved" case. So does
-        // `ReplaceSchedule`, which swaps the whole tier list.
-        Edit::AddTier { .. }
-        | Edit::RemoveTier { .. }
-        | Edit::MoveTier { .. }
-        | Edit::SetSchedule { .. }
-        | Edit::RemapIndices { .. }
-        | Edit::RestoreIndices { .. }
-        // A pick moves its tier to a different corner, which can move any non-anchor tier.
-        | Edit::SetTierMeetPick { .. }
-        | Edit::ReplaceSchedule(_) => design.solve(),
-        // All of these replace exactly one tier's fields in place; every other tier
-        // keeps its index, so `previous` stays aligned. `SetTierRelation` changes no
-        // mast itself, but it decides what the driven tier's angle is (the session
-        // sets the angle in the same step), so the driven tier counts as dirty
-        // exactly like an angle edit of it.
-        Edit::ModifyTier { index, .. }
-        | Edit::SetConstraint { index, .. }
-        | Edit::SetIndices { index, .. }
-        | Edit::SetTierRelation { index, .. } => {
-            design.resolve_dirty(previous, &BTreeSet::from([*index]))
-        }
-        // Same shape as `ModifyTier`, generalized to many indices at once.
-        Edit::RetargetAngles { changes } => {
-            let dirty: BTreeSet<usize> = changes.iter().map(|&(index, _, _)| index).collect();
-            design.resolve_dirty(previous, &dirty)
-        }
-        // A batch's own effect is the union of its sub-edits': full re-solve if ANY
-        // sub-edit would need one on its own, else `resolve_dirty` over the union of
-        // every sub-edit's own dirty tier set -- see `batch_needs_full_resolve`.
-        Edit::Batch(edits) => {
-            let mut dirty = BTreeSet::new();
-            if batch_needs_full_resolve(edits, &mut dirty, !design.tier_targets.is_empty()) {
-                design.solve()
-            } else {
-                design.resolve_dirty(previous, &dirty)
-            }
-        }
+    // The finish-only edits (see `Edit::keeps_masts`) keep `previous`, whatever else the
+    // design authors: none of them is a `TierTarget` input.
+    if edit.keeps_masts(design) {
+        return Ok(previous.to_vec());
     }
-}
-
-/// Whether `edits` (an [`Edit::Batch`]'s payload) needs a full [`Design::solve`]
-/// rather than [`Design::resolve_dirty`] -- generalizes [`resolve_after_edit`]'s own
-/// per-variant reasoning over every sub-edit, recursing into a nested [`Edit::Batch`]
-/// (never constructed today, but handled rather than assumed away). Collects every
-/// directly-dirtied tier index into `dirty` along the way, used by the caller when the
-/// answer turns out to be `false`.
-///
-/// `has_targets` is `!design.tier_targets.is_empty()` from the enclosing
-/// [`resolve_after_edit`] call -- see that function's own doc comment on its
-/// matching six-variant exception: a sub-edit that would otherwise be a
-/// mast no-op still needs a full re-solve when the design authors any
-/// `TierTarget` at all, since a resolved target's own mast can depend on
-/// exactly what those six variants change.
-fn batch_needs_full_resolve(
-    edits: &[Edit],
-    dirty: &mut BTreeSet<usize>,
-    has_targets: bool,
-) -> bool {
-    let mut needs_full = false;
-    for edit in edits {
-        match edit {
-            Edit::SetPreform { .. }
-            | Edit::SetPreformYOffset { .. }
-            | Edit::SetGirdleDiameterMm { .. }
-            | Edit::SetMeta { .. }
-            | Edit::SetCheaterOffset { .. }
-            | Edit::SetTierTarget { .. }
-                if has_targets =>
-            {
-                needs_full = true;
-            }
-            Edit::SetPreform { .. }
-            | Edit::SetPreformYOffset { .. }
-            | Edit::SetGirdleDiameterMm { .. }
-            | Edit::SetMaterial { .. }
-            | Edit::SetRenderEffects { .. }
-            | Edit::SetCrystalAxisPlan { .. }
-            | Edit::SetRiRangeChoice { .. }
-            | Edit::SetMeta { .. }
-            | Edit::SetCheaterOffset { .. }
-            | Edit::SetTierNote { .. }
-            | Edit::SetTierTarget { .. }
-            | Edit::SetTierFrosting { .. }
-            | Edit::SetTierSurface { .. }
-            | Edit::RestoreTierId { .. }
-            | Edit::AddConcaveTier { .. }
-            | Edit::RemoveConcaveTier { .. }
-            | Edit::ModifyConcaveTier { .. }
-            | Edit::MoveConcaveTier { .. }
-            | Edit::RestoreConcaveTierId { .. }
-            | Edit::RestoreConcaveIndices { .. } => {}
-            Edit::AddTier { .. }
-            | Edit::RemoveTier { .. }
-            | Edit::MoveTier { .. }
-            | Edit::SetSchedule { .. }
-            | Edit::RemapIndices { .. }
-            | Edit::RestoreIndices { .. }
-            | Edit::SetTierMeetPick { .. }
-            | Edit::ReplaceSchedule(_) => needs_full = true,
-            Edit::ModifyTier { index, .. }
-            | Edit::SetConstraint { index, .. }
-            | Edit::SetIndices { index, .. }
-            | Edit::SetTierRelation { index, .. } => {
-                dirty.insert(*index);
-            }
-            Edit::RetargetAngles { changes } => {
-                dirty.extend(changes.iter().map(|&(index, _, _)| index));
-            }
-            Edit::Batch(inner) => needs_full |= batch_needs_full_resolve(inner, dirty, has_targets),
-        }
+    match edit.mast_effect() {
+        MastEffect::Finish | MastEffect::Inert => Ok(previous.to_vec()),
+        // With any `TierTarget` authored, a target's mast can depend on the girdle
+        // diameter, the preform, the cheater offsets or another target (see
+        // `crate::design::targets`), so the edits that feed those need a solve.
+        MastEffect::TargetInput if design.tier_targets.is_empty() => Ok(previous.to_vec()),
+        MastEffect::TargetInput | MastEffect::Full => design.solve(),
+        // The solve does not depend on which tiers the edit touched (see the module docs).
+        MastEffect::Dirty => design.resolve_dirty(previous, &BTreeSet::new()),
     }
-    needs_full
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pleochroma::geometry::meet_solver::MeetConstraint;
 
-    fn input(constraint: MeetConstraint) -> MeetTierInput {
-        MeetTierInput {
-            angle_deg: 30.0,
-            indices: vec![0.0],
-            constraint,
-            names: Vec::new(),
-            pick: None,
+    /// Setting a target on a tier, and undoing it, always re-solves: the tier's mast source
+    /// changes, whether or not another target is authored. The undo of the first target
+    /// leaves the target map empty, and must still give the authored mast back.
+    #[test]
+    fn set_tier_target_is_a_full_solve_also_when_it_leaves_no_target() {
+        use crate::{
+            design::{ConstraintTier, Design, TierTarget},
+            edit::History,
+            preform::PreformSpec,
+        };
+
+        let mut design = Design::new(
+            PreformSpec::block(2.0, 1.0, 2.0),
+            crate::design::ScheduleMeta::standard_round_brilliant(),
+            ConstraintTier::standard_round_brilliant(),
+        );
+        design.girdle_diameter_mm = Some(6.5);
+        let pavilion_main = 5;
+        let baseline = design.solve().expect("every tier is pinned");
+
+        let mut history = History::new();
+        let set = Edit::SetTierTarget {
+            index: pavilion_main,
+            target: Some(TierTarget::DepthMm(2.8)),
+        };
+        history
+            .apply(&mut design, set.clone())
+            .expect("apply must succeed");
+        assert!(!design.tier_targets.is_empty());
+        let with_target = resolve_after_edit(&design, &baseline, &set).expect("must resolve");
+        assert_eq!(with_target.len(), baseline.len());
+        assert!(
+            (with_target[pavilion_main].mast - baseline[pavilion_main].mast).abs() > 1e-3,
+            "the depth target must have moved Pavilion Main"
+        );
+
+        let undo = history.peek_undo().cloned().expect("the edit is undoable");
+        assert!(history.undo(&mut design).unwrap(), "undo must succeed");
+        assert!(
+            design.tier_targets.is_empty(),
+            "the undo cleared the target"
+        );
+        let restored = resolve_after_edit(&design, &with_target, &undo).expect("must resolve");
+        for (r, b) in restored.iter().zip(&baseline) {
+            assert_eq!(
+                r.mast.to_bits(),
+                b.mast.to_bits(),
+                "the authored mast comes back, not the resolved target's"
+            );
         }
     }
 
-    /// Editing a `ScaleReference` tier in a design where every OTHER tier is also
-    /// `ScaleReference` affects only itself -- the "freshly imported" case this
-    /// module's whole value rests on.
+    /// `Edit::keeps_masts` and `resolve_after_edit` agree: every finish-only edit (and a batch of
+    /// only those) gets `previous` back unchanged, with and without authored targets, and an edit
+    /// that does move masts is not classified as keeping them.
     #[test]
-    fn an_all_scale_reference_design_affects_only_the_edited_tier() {
-        let inputs = vec![
-            input(MeetConstraint::ScaleReference(1.0)),
-            input(MeetConstraint::ScaleReference(0.5)),
-            input(MeetConstraint::ScaleReference(0.4)),
-        ];
-        assert_eq!(
-            affected_tiers(&inputs, &BTreeSet::from([1])),
-            BTreeSet::from([1])
-        );
-    }
+    fn keeps_masts_agrees_with_resolve_after_edit() {
+        use crate::{design::Design, preform::PreformSpec};
 
-    /// A single `MeetExisting`/`MeetNamed` tier anywhere in the design pulls EVERY
-    /// non-`ScaleReference` tier into the affected set, regardless of which tier was
-    /// actually edited or where either sits in file order.
-    #[test]
-    fn every_non_scale_reference_tier_is_affected_regardless_of_which_one_was_edited() {
-        let inputs = vec![
-            input(MeetConstraint::ScaleReference(1.0)),
-            input(MeetConstraint::MeetExisting),
-            input(MeetConstraint::ScaleReference(0.4)),
-            input(MeetConstraint::MeetNamed(vec!["whatever".to_string()])),
+        let mut design = Design::fresh(PreformSpec::block(1.0, 1.0, 2.0), 96, 4, 1.62);
+        design.tiers.push(crate::design::ConstraintTier {
+            angle_deg: 30.0,
+            name: "A".to_string(),
+            indices: vec![0.0, 24.0, 48.0, 72.0],
+            constraint: MeetConstraint::ScaleReference(0.5),
+            imported_meet: None,
+            original_notes: None,
+            detached: Vec::new(),
+        });
+        let previous = design.solve().expect("must solve");
+        let finish_only = [
+            Edit::SetMaterial {
+                material: Box::default(),
+            },
+            Edit::SetRenderEffects {
+                effects: crate::design::StoneRenderEffects::default(),
+            },
+            Edit::SetCrystalAxisPlan { plan: None },
+            Edit::SetTierFrosting {
+                index: 0,
+                frosting: None,
+            },
+            Edit::SetTierSurface {
+                index: 0,
+                surface: None,
+            },
+            Edit::SetTierNote {
+                index: 0,
+                note: None,
+            },
         ];
-        assert_eq!(
-            affected_tiers(&inputs, &BTreeSet::from([0])),
-            BTreeSet::from([0, 1, 3])
-        );
-        assert_eq!(
-            affected_tiers(&inputs, &BTreeSet::from([1])),
-            BTreeSet::from([1, 3])
-        );
-    }
-
-    /// `dirty` itself is always included even when it names a `ScaleReference`
-    /// tier -- otherwise editing an anchor's OWN value (not just tiers that
-    /// depend on it) would be invisible to the affected set.
-    #[test]
-    fn the_edited_tier_is_always_affected_even_if_it_is_a_scale_reference() {
-        let inputs = vec![input(MeetConstraint::ScaleReference(1.0))];
-        assert_eq!(
-            affected_tiers(&inputs, &BTreeSet::from([0])),
-            BTreeSet::from([0])
-        );
+        for edit in &finish_only {
+            assert!(edit.keeps_masts(&design), "{edit:?}");
+            let batch = Edit::Batch(vec![edit.clone(), edit.clone()]);
+            assert!(batch.keeps_masts(&design), "a batch of {edit:?}");
+            for candidate in [edit, &batch] {
+                let resolved =
+                    resolve_after_edit(&design, &previous, candidate).expect("must resolve");
+                assert_eq!(resolved.len(), previous.len());
+                for (r, p) in resolved.iter().zip(&previous) {
+                    assert_eq!(r.mast.to_bits(), p.mast.to_bits(), "{candidate:?}");
+                }
+            }
+        }
+        let moving = Edit::SetConstraint {
+            index: 0,
+            constraint: MeetConstraint::ScaleReference(0.7),
+        };
+        assert!(!moving.keeps_masts(&design));
+        assert!(!Edit::Batch(vec![finish_only[0].clone(), moving]).keeps_masts(&design));
+        assert!(!Edit::RemoveTier { index: 0 }.keeps_masts(&design));
     }
 
     /// Undo, composed with [`resolve_after_edit`], must restore byte-identical

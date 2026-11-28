@@ -67,8 +67,9 @@ impl Film<'_> {
         Ok(())
     }
 
-    /// Presses the Parameters dock control of `tab` (`"stone"`, `"lighting"`, `"render_output"`):
-    /// the rail button while the panel is folded, the tab pill while it is open.
+    /// Presses the side panel's control of `tab` (`"tiers"`, `"stone"`, `"lighting"`,
+    /// `"render_output"`): the rail button while the panel is folded, the tab cell while it is
+    /// open.
     pub(crate) fn extra_click_dock(&mut self, tab: &str) -> Result<(), String> {
         let spot = targets::dock_tab_button(&self.view(), tab)
             .ok_or_else(|| format!("the {tab} dock tab control is not visible"))?;
@@ -153,6 +154,7 @@ impl Film<'_> {
         ))
     }
 
+    #[expect(clippy::too_many_lines, reason = "one filmed route step by step")]
     pub(crate) fn extra_menu(&mut self, menu: &str, item: &'static str) -> Result<(), String> {
         if (menu, item) == ("Library", "Plan Rough...") {
             self.extra_click("Library")?;
@@ -272,53 +274,15 @@ impl Film<'_> {
     )]
     pub(crate) fn drive_extra_event(&mut self, n: usize, name: &str) -> Result<(), String> {
         match name {
-            "lighting_preset_chosen" => {
-                let model = self.ui.global::<ViewportModel>();
-                let before = model.get_selected_lighting_index();
-                let options = model.get_lighting_options();
-                if options.row_count() < 2 {
-                    return Err("the Lighting menu has no alternate rig".into());
-                }
-                // The Lighting chip opens the rig menu; each rig row is a button named as the
-                // old drop-down entry was (the full option name).
-                let next = if usize::try_from(before + 1).is_ok_and(|at| at < options.row_count()) {
-                    before + 1
-                } else {
-                    before - 1
-                };
-                let name = usize::try_from(next)
-                    .ok()
-                    .and_then(|at| options.row_data(at))
-                    .ok_or("the Lighting menu's next rig has no name")?;
-                let chip = targets::role_label(
-                    &self.view(),
-                    "Lighting",
-                    uiprobe::AccessibleRole::Button,
-                    None,
-                )
-                .ok_or("the Lighting chip is not visible")?;
-                self.click_and_invoke(&chip)?;
-                self.hold(pacing::MENU_HOLD)?;
-                let row = targets::role_label(
-                    &self.view(),
-                    name.as_str(),
-                    uiprobe::AccessibleRole::Button,
-                    None,
-                )
-                .ok_or_else(|| format!("the Lighting menu has no rig row {name:?}"))?;
-                self.click_and_invoke(&row)?;
-                if model.get_selected_lighting_index() == before {
-                    return Err("the Lighting menu did not select a new rig".into());
-                }
-            }
+            "lighting_preset_chosen" => self.film_lighting_rig()?,
             "design_lighting_saved" | "design_lighting_forgotten" => {
                 let model = self.ui.global::<DesignLightingModel>();
                 let editor = self.ui.global::<pleochroma_cut::EditorModel>();
                 let panel = self.ui.global::<ParametersModel>();
-                if !panel.get_open() || panel.get_active_tab() != 1 {
+                if !panel.get_open() || panel.get_panel_tab() != 2 {
                     self.extra_click_dock("lighting")?;
                 }
-                if !panel.get_open() || panel.get_active_tab() != 1 {
+                if !panel.get_open() || panel.get_panel_tab() != 2 {
                     return Err("Lighting and Environment panel did not open".into());
                 }
                 if !editor.get_has_design() || !model.get_available() {
@@ -446,12 +410,81 @@ impl Film<'_> {
         Ok(())
     }
 
+    /// Films choosing another lighting rig: the Lighting tab of the side panel, the "Change"
+    /// button of its rig card and a row of the rig gallery that opens over the tab. Each row is a
+    /// radio button named as its option (the full option name).
+    fn film_lighting_rig(&mut self) -> Result<(), String> {
+        let model = self.ui.global::<ViewportModel>();
+        let before = model.get_selected_lighting_index();
+        let options = model.get_lighting_options();
+        if options.row_count() < 2 {
+            return Err("the Lighting tab has no alternate rig".into());
+        }
+        let next = if usize::try_from(before + 1).is_ok_and(|at| at < options.row_count()) {
+            before + 1
+        } else {
+            before - 1
+        };
+        let name = usize::try_from(next)
+            .ok()
+            .and_then(|at| options.row_data(at))
+            .ok_or("the Lighting tab's next rig has no name")?;
+        let panel = self.ui.global::<ParametersModel>();
+        if !panel.get_open() || panel.get_panel_tab() != 2 {
+            self.extra_click_dock("lighting")?;
+        }
+        if !panel.get_open() || panel.get_panel_tab() != 2 {
+            return Err("Lighting tab did not open".into());
+        }
+        let change = targets::role_label(
+            &self.view(),
+            "Lighting Rig",
+            uiprobe::AccessibleRole::Button,
+            Some("LightingTab"),
+        )
+        .ok_or("the Change button of the rig card is not visible")?;
+        self.click_and_invoke(&change)?;
+        self.hold(pacing::MENU_HOLD)?;
+        let mut row = None;
+        for _ in 0..12 {
+            let view = self.view();
+            let gallery = view
+                .root
+                .query_descendants()
+                .match_inherits("RigGallery")
+                .find_first()
+                .map(|element| targets::Spot::of(&element))
+                .ok_or("the rig gallery did not open")?;
+            let found = targets::role_label(
+                &view,
+                name.as_str(),
+                uiprobe::AccessibleRole::RadioButton,
+                Some("RigGallery"),
+            );
+            if let Some(spot) = found
+                && let Some(clipped) = spot.clipped_to(&gallery, view.size)
+                && (clipped.h - spot.h).abs() < 0.5
+            {
+                row = Some(spot);
+                break;
+            }
+            self.wheel_over(&gallery, -150.0)?;
+            self.hold(Duration::from_millis(120))?;
+        }
+        let row = row.ok_or_else(|| format!("the rig gallery has no visible row {name:?}"))?;
+        self.click_and_invoke(&row)?;
+        if model.get_selected_lighting_index() == before {
+            return Err("the rig gallery did not select a new rig".into());
+        }
+        Ok(())
+    }
+
     fn film_material_save(&mut self, coefficients: bool) -> Result<(), String> {
         let panel = self.ui.global::<ParametersModel>();
-        if !panel.get_open() || panel.get_active_tab() != 0 {
+        if !panel.get_open() || panel.get_panel_tab() != 1 {
             self.extra_click_dock("stone")?;
         }
-        if !panel.get_open() || panel.get_active_tab() != 0 {
+        if !panel.get_open() || panel.get_panel_tab() != 1 {
             return Err("Stone panel did not open".into());
         }
         // New/Edit Material... is an item of the identity card's "..." menu.
@@ -635,34 +668,50 @@ impl Film<'_> {
     }
 
     pub(crate) fn film_context_help(&mut self) -> Result<(), String> {
-        // The places segment's first place is Live Render: it brings the 3D tab forward.
-        let overview = targets::run(&self.view(), &crate::targets::Query::Tab("Live Render"))
-            .ok_or("Live Render place is missing before F1")?;
+        // The places segment's first place is Design: it brings the 3D tab forward. The side
+        // panel is folded to its rail first, so F1 answers for the picture and not for a tab of
+        // the panel.
+        let overview =
+            targets::design_pill(&self.view()).ok_or("Design place is missing before F1")?;
         self.click_and_invoke(&overview)?;
         if self.ui.get_active_tab() != 0 {
-            return Err("Live Render place did not activate before F1".into());
+            return Err("Design place did not activate before F1".into());
+        }
+        let panel = self.ui.global::<ParametersModel>();
+        if panel.get_open() {
+            let fold = targets::role_label(
+                &self.view(),
+                "Fold the panel away to its rail: the picture takes the room",
+                uiprobe::AccessibleRole::Button,
+                None,
+            )
+            .ok_or("the fold button of the side panel is missing before F1")?;
+            self.click_and_invoke(&fold)?;
+            pump(60);
+            if panel.get_open() {
+                return Err("the fold button did not fold the side panel before F1".into());
+            }
         }
         self.rec
             .press_keys(self.ui.window(), "F1")
-            .map_err(|e| format!("Live Render F1: {e:?}"))?;
+            .map_err(|e| format!("Design F1: {e:?}"))?;
         if !pacing::wait_real(pacing::STEP_TIMEOUT, || {
             harness_support::help_window().is_some_and(|window| {
                 let model = window.global::<HelpModel>();
                 !model.get_searching()
                     && !model.get_scroll_pending()
                     && model.get_chapter_title().as_str()
-                        == "2. Browsing the Catalogue and Viewing a Design"
+                        == "2. Browsing the Catalog and Viewing a Design"
                     && model.get_scroll_section() == 6
             })
         }) {
-            return Err("F1 did not open context help for Live Render".into());
+            return Err("F1 did not open context help for the Design place's picture".into());
         }
         self.attach_help_window()?;
         let help = harness_support::help_window().ok_or("Help window disappeared")?;
         let help_model = help.global::<HelpModel>();
         let first_page = help_model.get_nav().iter().find(|row| row.current);
-        if help_model.get_chapter_title().as_str()
-            != "2. Browsing the Catalogue and Viewing a Design"
+        if help_model.get_chapter_title().as_str() != "2. Browsing the Catalog and Viewing a Design"
             || help_model.get_scroll_section() != 6
             || first_page
                 .as_ref()
@@ -695,7 +744,7 @@ impl Film<'_> {
             !model.get_searching()
                 && !model.get_scroll_pending()
                 && model.get_chapter_title().as_str()
-                    == "2. Browsing the Catalogue and Viewing a Design"
+                    == "2. Browsing the Catalog and Viewing a Design"
                 && model.get_scroll_section() == 5
                 && model
                     .get_nav()

@@ -287,7 +287,9 @@ impl ResolvedRule {
     /// The table normal makes the rule's target tilt with the rough's Crystal Axis line `a`: `0`
     /// for Table Across, `90` for In Plane, the folded tilt for Custom Angle, and rings for a
     /// color-named rule (whose through-table direction depends on the spin). A target tilt of
-    /// `0` is `a` itself; any other tilt is a ring of twelve normals around `a`.
+    /// `0` is `a` and `-a`; any other tilt is a ring of twelve normals around `a` and, because
+    /// the rule measures the angle to the line `a`, the ring around `-a` (the same set negated;
+    /// a tilt of `90` is its own negation, so it has the one ring).
     #[must_use]
     pub(crate) fn table_directions(&self) -> Vec<[f64; 3]> {
         const RING: u32 = 12;
@@ -308,25 +310,35 @@ impl ResolvedRule {
         let mut out = Vec::new();
         for &tilt in tilts {
             let (sin_t, cos_t) = tilt.to_radians().sin_cos();
+            let both_sides = cos_t.abs() >= 1e-12;
             if sin_t.abs() < 1e-12 {
                 out.push(axis.to_array());
+                out.push((-axis).to_array());
                 continue;
             }
             for k in 0..RING {
                 let (sin_p, cos_p) =
                     (std::f64::consts::TAU * f64::from(k) / f64::from(RING)).sin_cos();
-                let normal = axis * cos_t + (e1 * cos_p + e2 * sin_p) * sin_t;
-                out.push(normal.normalize().to_array());
+                let normal = (axis * cos_t + (e1 * cos_p + e2 * sin_p) * sin_t).normalize();
+                out.push(normal.to_array());
+                if both_sides {
+                    out.push((-normal).to_array());
+                }
             }
         }
         out
     }
 
-    /// The factor a deviation of `deviation` degrees gives (`1` when it could not be measured).
+    /// The factor a deviation of `deviation` degrees gives. A deviation that could not be
+    /// measured (`None`) gives `1` under a Preferred rule and `0` under a Required one: a
+    /// Required rule never lets a stone through that it cannot judge.
     #[must_use]
     pub fn factor_of(&self, deviation: Option<f64>) -> f64 {
         let Some(deviation) = deviation else {
-            return 1.0;
+            return match self.hold {
+                RuleHold::Required => 0.0,
+                RuleHold::Preferred { .. } => 1.0,
+            };
         };
         let excess = (deviation - self.tolerance_deg).max(0.0);
         match self.hold {
@@ -351,6 +363,13 @@ impl ResolvedRule {
     #[must_use]
     pub fn factor_for_axes(&self, axes: &[[f64; 3]; 3]) -> f64 {
         self.factor_of(self.deviation_with_pose(axes).0)
+    }
+
+    /// The factor of an exact single-stone fit placed with `axes`, judged in the pose it is
+    /// delivered in (no box-symmetric pose is tried: an exact fit has one pose).
+    #[must_use]
+    pub fn factor_for_exact_axes(&self, axes: &[[f64; 3]; 3]) -> f64 {
+        self.factor_of(self.deviation_for_axes(axes))
     }
 
     /// The factor of each of the six assignments of a design to a piece (the table faces rough

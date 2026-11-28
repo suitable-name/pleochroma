@@ -21,11 +21,11 @@ use crate::rough_plan::{
     build_piece_table_lanes, choose_grid,
     pareto::{pareto_front, sanitize},
     plan::{PlanInput, PlanPath},
-    plan_design_cap, plan_rough_for_order,
-    rank::best_layout,
+    plan_design_cap, plan_design_cap_branch, plan_rough_for_order,
+    rank::best_layout_valued,
     shaped::{
         BuildClipParams, ShapedAltParams, ShapedCtx, build_clipped_table, plan_shaped_design_cap,
-        plan_shaped_for_order, rule::plan_shaped_round,
+        plan_shaped_design_cap_branch, plan_shaped_for_order, rule::plan_shaped_round,
     },
 };
 
@@ -104,14 +104,19 @@ fn has_preferred_rule(designs: &[CandidateDesign]) -> bool {
         .any(|design| design.orientation.is_some_and(|rule| rule.is_preferred()))
 }
 
-/// The best layout of `layouts` the caps admit, `None` when none does.
-fn best_admitted(layouts: &[RoughLayout], caps: LayoutCaps) -> Option<RoughLayout> {
+/// The best layout of `layouts` the caps admit, `None` when none does. "Best" is the value of a
+/// layout under the rules of `designs` (the round's own).
+fn best_admitted(
+    layouts: &[RoughLayout],
+    caps: LayoutCaps,
+    designs: &[CandidateDesign],
+) -> Option<RoughLayout> {
     let admitted: Vec<RoughLayout> = layouts
         .iter()
         .filter(|layout| caps.admits(layout))
         .cloned()
         .collect();
-    best_layout(&admitted).cloned()
+    best_layout_valued(&admitted, designs).cloned()
 }
 
 /// The three alternatives of `input` for the cut order `order` (the order of the plan's best
@@ -174,9 +179,10 @@ fn capped_shaped(
         best,
         ..params.clone()
     };
-    let groups = plan_shaped_design_cap(&chain, on_progress).ok_or(Cancelled)?;
+    let mut groups = plan_shaped_design_cap(&chain, on_progress).ok_or(Cancelled)?;
+    groups.extend(plan_shaped_design_cap_branch(&chain, on_progress).ok_or(Cancelled)?);
     let all: Vec<RoughLayout> = groups.into_iter().flat_map(|group| group.layouts).collect();
-    Ok(best_admitted(&all, params.settings.caps()))
+    Ok(best_admitted(&all, params.settings.caps(), designs))
 }
 
 /// The three layout slots of the alternatives, in [`AlternativeKind::ALL`] order.
@@ -211,13 +217,13 @@ fn plain_block_slots(
         }
         let table = build_piece_table_lanes(&grid, &front, lanes, on_progress)?;
         let layouts = plan_rough_for_order(&grid, &table, &front, order, on_progress)?;
-        let Some(best) = best_layout(&layouts).cloned() else {
+        let Some(best) = best_layout_valued(&layouts, &designs).cloned() else {
             continue;
         };
         *slot = if settings.caps().admits(&best) {
             Some(best)
         } else {
-            let groups = plan_design_cap(
+            let mut groups = plan_design_cap(
                 &grid,
                 &designs,
                 &best,
@@ -225,9 +231,17 @@ fn plain_block_slots(
                 lanes,
                 on_progress,
             )?;
+            groups.extend(plan_design_cap_branch(
+                &grid,
+                &designs,
+                &best,
+                settings.max_designs_usize(),
+                lanes,
+                on_progress,
+            )?);
             let all: Vec<RoughLayout> =
                 groups.into_iter().flat_map(|group| group.layouts).collect();
-            best_admitted(&all, settings.caps())
+            best_admitted(&all, settings.caps(), &designs)
         };
     }
     Some(slots)
@@ -275,12 +289,13 @@ fn shaped_slots(
         settings,
         on_progress,
     )?;
-    let Some(knee_best) = best_layout(&knee_layouts).cloned() else {
+    let Some(knee_best) = best_layout_valued(&knee_layouts, &knee_designs).cloned() else {
         return Some(slots);
     };
+    let classes = clipped.into_classes();
     let params = ShapedAltParams {
         grid: &grid,
-        table: &clipped,
+        classes: &classes,
         ctx: &ctx,
         all_designs: clean,
         best: &knee_best,
@@ -299,7 +314,7 @@ fn shaped_slots(
             continue;
         }
         let layouts = plan_shaped_round(&params, &front, order, on_progress)?;
-        let Some(best) = best_layout(&layouts).cloned() else {
+        let Some(best) = best_layout_valued(&layouts, &designs).cloned() else {
             continue;
         };
         *slot = if settings.caps().admits(&best) {

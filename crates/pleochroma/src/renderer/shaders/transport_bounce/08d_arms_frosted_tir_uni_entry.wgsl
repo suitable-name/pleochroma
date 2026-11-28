@@ -66,43 +66,39 @@ fn bounce_arm_frosted(
         (*stokes)[k] = vec4<f32>(max((*stokes)[k].x, 0.0) * gs.weight, 0.0, 0.0, 0.0);
         (*path_pdf)[k] = (*path_pdf)[k] * gs.branch_prob;
     }
-    var fb: FrostedBounceResult;
-    fb.new_dir = gs.dir;
-    fb.new_inside_gem = select(0u, 1u, pre_bounce_inside_gem != gs.crossed);
-    fb.has_extraordinary_update = 0u;
-    fb.extraordinary_update = 0u;
+    let new_dir = gs.dir;
+    let new_inside_gem = pre_bounce_inside_gem != gs.crossed;
+    var has_extraordinary_update = false;
+    var extraordinary_update = false;
     if (gs.crossed && !pre_bounce_inside_gem && is_anisotropic) {
         // Mode SELECTION is a stochastic 50/50 draw with no throughput weighting, as for the
         // polished entry.
-        fb.has_extraordinary_update = 1u;
-        fb.extraordinary_update = select(
-            0u, 1u,
-            surface_unit_draw(seed0, bounce, BIREFRINGENT_SPLIT_STREAM) < 0.5,
-        );
+        has_extraordinary_update = true;
+        extraordinary_update = surface_unit_draw(seed0, bounce, BIREFRINGENT_SPLIT_STREAM) < 0.5;
     }
     (*s).stokes = local_stokes;
     (*s).path_pdf = local_path_pdf;
     (*s).radiance = local_radiance;
-    (*s).origin = hit_point + fb.new_dir * RAY_EPS;
-    (*s).dir = fb.new_dir;
+    (*s).origin = hit_point + new_dir * RAY_EPS;
+    (*s).dir = new_dir;
     // A frosted bounce depolarizes, so k collapses to S, as in `dispatch_bounce` for
     // `FacetFinish::Frosted`.
-    (*s).k = fb.new_dir;
-    (*s).inside_gem = fb.new_inside_gem != 0u;
-    if (fb.has_extraordinary_update != 0u) {
-        (*s).is_extraordinary = fb.extraordinary_update != 0u;
+    (*s).k = new_dir;
+    (*s).inside_gem = new_inside_gem;
+    if (has_extraordinary_update) {
+        (*s).is_extraordinary = extraordinary_update;
     }
     // Same `was_internal_reflection` as `dispatch_bounce`: true for the reflect branch,
     // including TIR (`inside_gem` unchanged, no extraordinary update), false for transmit
     // (`inside_gem` flips).
     let was_internal_reflection = pre_bounce_inside_gem
-        && (fb.has_extraordinary_update == 0u)
+        && !has_extraordinary_update
         && ((*s).inside_gem == pre_bounce_inside_gem);
     if (is_anisotropic && was_internal_reflection) {
         // No stokes or path_pdf scaling. This relabels the eigenmode for the next bounce and
         // does not split the ray (see `internal_mode_coupling_draw`).
         (*s).is_extraordinary = internal_mode_coupling_draw(
-            c_axis, is_biaxial, current_plane_normal, fb.new_dir,
+            c_axis, is_biaxial, current_plane_normal, new_dir,
             (*s).stokes[0].x, (*s).stokes[0].y, (*s).stokes[0].z, false, 0.0, seed0, bounce,
         );
     }
@@ -151,9 +147,9 @@ fn bounce_arm_tir_core(
     if (uniaxial_nondegenerate) {
         for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
             let n_inc_k = select(1.0, n_medium_ch[k], (*s).inside_gem);
-            let n2k_dbg = select(n_medium_ch[k], 1.0, (*s).inside_gem);
-            let etak_dbg = n_inc_k / n2k_dbg;
-            let sin2_t_k = etak_dbg * etak_dbg * fma(-cos_i, cos_i, 1.0);
+            let n_trans_k = select(n_medium_ch[k], 1.0, (*s).inside_gem);
+            let eta_k = n_inc_k / n_trans_k;
+            let sin2_t_k = eta_k * eta_k * fma(-cos_i, cos_i, 1.0);
             // Past its own critical angle a channel reflects all of its energy: the transmitted
             // wave is evanescent, so the solve's total reflectance is exactly 1 and is not
             // computed (Stokes and path_pdf are left as they are). The hero still solves, for
@@ -200,15 +196,8 @@ fn bounce_arm_tir_core(
             }
         }
     }
-    // Reflects the wave normal `k`, then re-derives the Poynting direction `S'` for `k'` via
-    // `poynting_dir_for_mode`.
+    // Reflects the wave normal `k`.
     let k_prime = wave_dir_at_bounce - 2.0 * dot(wave_dir_at_bounce, normal) * normal;
-    let s_prime = poynting_dir_for_mode(
-        is_anisotropic, is_biaxial, (*s).inside_gem, (*s).is_extraordinary, k_prime, c_axis,
-        n_o_hero, n_e_hero, n_alpha_hero, n_beta_hero, n_gamma_hero, biax_ax0, biax_ax1, biax_ax2,
-    );
-    (*s).origin = hit_point + s_prime * RAY_EPS;
-    (*s).dir = s_prime;
     (*s).k = k_prime;
 
     // TIR is always an internal reflection (`n1 > n2` for the hero
@@ -223,6 +212,15 @@ fn bounce_arm_tir_core(
             (*s).stokes[0].x, (*s).stokes[0].y, (*s).stokes[0].z, uniaxial_nondegenerate, tir_exact_p_o, seed0, bounce,
         );
     }
+    // The energy direction `S'` of the reflected wave: `poynting_dir_for_mode` for `k'` and the
+    // mode label the coupling draw above left (`dispatch_bounce` takes it after
+    // `maybe_apply_internal_mode_coupling`).
+    let s_prime = poynting_dir_for_mode(
+        is_anisotropic, is_biaxial, (*s).inside_gem, (*s).is_extraordinary, k_prime, c_axis,
+        n_o_hero, n_e_hero, n_alpha_hero, n_beta_hero, n_gamma_hero, biax_ax0, biax_ax1, biax_ax2,
+    );
+    (*s).origin = hit_point + s_prime * RAY_EPS;
+    (*s).dir = s_prime;
     return PHASE_NEXT;
 }
 
@@ -317,14 +315,11 @@ fn bounce_arm_uni_entry_core(
         // Interior dispersive event (air to crystal). A channel whose direction disagrees with
         // the hero keeps `path_pdf` accumulating through its own `t_unpol_k`, and `compat` is
         // narrowed below. No split. See `apply_uniaxial_entry_transmit_channels` on the CPU.
-        var entry_dirs: array<vec3<f32>, 8>;
+        var entry_dirs: array<vec3<f32>, 8> = array<vec3<f32>, 8>();
         // Bit k: channel k refracted (`entry_dirs[k]` holds its direction); that direction
         // matches the hero's.
         var entry_dirs_valid: u32 = 0u;
         var entry_hero_match: u32 = 0u;
-        for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-            entry_dirs[k] = vec3<f32>(0.0, 0.0, 0.0);
-        }
         for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
             let n_o_k = n_o_hoisted[k];
             // The incident state, for the mirror leaf of exit collection.

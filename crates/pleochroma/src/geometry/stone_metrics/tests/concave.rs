@@ -9,8 +9,8 @@ use glam::{DVec3, Vec3};
 use super::super::concave::polytope_volume;
 use crate::geometry::{
     stone_metrics::{
-        SolidMesh, SolidStatus, TOOL_ICOSPHERE_LEVEL, TOOL_SEGMENTS, build_solid_mesh,
-        build_solid_mesh_geom, mesh_volume, tessellate_tool,
+        SolidMesh, SolidStatus, TOOL_SEGMENTS, build_solid_mesh, build_solid_mesh_geom,
+        mesh_volume, tessellate_tool,
     },
     tool::ToolPrimitive,
 };
@@ -151,9 +151,6 @@ fn cube_minus_interior_ball_matches_icosphere_volume_constant() {
     let tool = ToolPrimitive::ball(Vec3::new(0.1, -0.05, 0.2), 0.5);
     let constant = polytope_volume(&tool, TOOL_SEGMENTS);
     let sphere = 4.0 * PI * 0.5_f64.powi(3) / 3.0;
-    println!(
-        "icosphere level {TOOL_ICOSPHERE_LEVEL} scaled volume constant = {constant} (sphere {sphere})"
-    );
     assert!(
         ((constant - sphere) / sphere).abs() < 0.01,
         "constant {constant} vs sphere {sphere}"
@@ -338,6 +335,114 @@ fn edge_visibility_hides_tessellation_seams_and_shows_facet_tool_boundaries() {
         }
     }
     assert!(seen.iter().all(|&c| c > 0), "every class occurs: {seen:?}");
+}
+
+/// A closed surface has zero total vector area.
+fn assert_zero_flux(mesh: &SolidMesh, width: f64) {
+    let mut flux = DVec3::ZERO;
+    for (_, ring) in &mesh.rings {
+        for w in ring[1..].windows(2) {
+            flux += 0.5 * (w[0] - ring[0]).cross(w[1] - ring[0]);
+        }
+    }
+    assert!(
+        flux.length() < 1e-9 * width * width,
+        "net area vector {flux:?}"
+    );
+}
+
+/// Area of the equal-area polygon a tool of `radius` tessellates to.
+fn tool_polygon_area(radius: f32) -> f64 {
+    let r = f64::from(radius);
+    PI * r * r
+}
+
+/// A cylinder whose cap plane is the table plane exactly opens a pocket: the cap is no
+/// surface of the carved stone.
+#[test]
+fn a_tool_cap_flush_with_a_facet_opens_a_pocket() {
+    let planes = slab(2.0, 0.5, 2.0);
+    // Spans y in [0, 0.5]; the top cap is the plane y = 0.5.
+    // The pocket is the tool's whole length, twice the half length, so 0.5 deep.
+    let tool = ToolPrimitive::cylinder(Vec3::new(0.3, 0.25, 0.2), Vec3::Y, 0.7, 0.25);
+    let mesh = carve(&planes, &[tool]);
+    let want = tool_polygon_area(0.7).mul_add(-0.5, 16.0);
+    let got = mesh_volume(&mesh);
+    assert!(
+        ((got - want) / want).abs() < 1e-9,
+        "volume {got} vs closed form {want}"
+    );
+    assert_zero_flux(&mesh, 4.0);
+}
+
+/// An exact repeat of a tool adds nothing.
+#[test]
+fn a_tool_listed_twice_carves_like_one() {
+    let planes = slab(2.0, 0.5, 2.0);
+    let tool = ToolPrimitive::cylinder(Vec3::new(0.3, 0.0, 0.2), Vec3::Y, 0.7, 0.25);
+    let once = mesh_volume(&carve(&planes, &[tool]));
+    let twice_mesh = carve(&planes, &[tool, tool]);
+    let twice = mesh_volume(&twice_mesh);
+    assert!(((twice - once) / once).abs() < 1e-12, "{twice} vs {once}");
+    assert_zero_flux(&twice_mesh, 4.0);
+}
+
+/// Two cylinders on one axis with the same radius share every side plane: the carved
+/// volume is that of their union.
+#[test]
+fn tools_sharing_side_planes_carve_their_union() {
+    let planes = slab(2.0, 0.5, 2.0);
+    // Axial ranges [-0.25, 0] and [-0.125, 0.375], overlapping on [-0.125, 0].
+    let a = ToolPrimitive::cylinder(Vec3::new(0.3, -0.125, 0.2), Vec3::Y, 0.7, 0.125);
+    let b = ToolPrimitive::cylinder(Vec3::new(0.3, 0.125, 0.2), Vec3::Y, 0.7, 0.25);
+    let want = tool_polygon_area(0.7).mul_add(-0.625, 16.0);
+    for order in [[a, b], [b, a]] {
+        let mesh = carve(&planes, &order);
+        let got = mesh_volume(&mesh);
+        assert!(
+            ((got - want) / want).abs() < 1e-9,
+            "volume {got} vs closed form {want}"
+        );
+        assert_zero_flux(&mesh, 4.0);
+    }
+}
+
+/// The carved volume of a tool wholly inside a stone is the stone's minus the tool
+/// polytope's, for the shapes and sweeps the through-cut tests do not reach.
+#[test]
+fn carved_volume_of_a_bicone_and_of_across_axis_sweeps_matches_the_polytope() {
+    use crate::geometry::tool::ToolSweep;
+    let planes = slab(1.5, 1.5, 1.5);
+    let centre = Vec3::new(0.1, -0.05, 0.2);
+    let tools = [
+        ToolPrimitive::bicone(centre, Vec3::Y, 0.5, 0.4),
+        ToolPrimitive::bicone(centre, Vec3::Y, 0.5, 0.4).with_sweep(
+            ToolSweep::AlongAxis,
+            0.2,
+            Vec3::ZERO,
+        ),
+        ToolPrimitive::cylinder(centre, Vec3::Y, 0.3, 0.4).with_sweep(
+            ToolSweep::AcrossAxis,
+            0.3,
+            Vec3::X,
+        ),
+        ToolPrimitive::frustum(centre, Vec3::Y, 0.2, 0.4, 0.4).with_sweep(
+            ToolSweep::AcrossAxis,
+            0.3,
+            Vec3::Z,
+        ),
+        ToolPrimitive::ball(centre, 0.4).with_sweep(ToolSweep::AcrossAxis, 0.3, Vec3::X),
+    ];
+    for tool in tools {
+        let removed = polytope_volume(&tool, TOOL_SEGMENTS);
+        assert!(removed > 0.0, "{tool:?}");
+        let got = mesh_volume(&carve(&planes, &[tool]));
+        assert!(
+            ((got - (27.0 - removed)) / removed).abs() < 1e-8,
+            "{tool:?}: volume {got} vs {}",
+            27.0 - removed
+        );
+    }
 }
 
 /// Every vertex of a tool's tessellated polytope lies inside the box `tool_bounds` reports,

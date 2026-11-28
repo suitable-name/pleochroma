@@ -165,8 +165,8 @@ fn report_catalogue_write_back(
             show_toast(
                 ui,
                 &format!(
-                    "Saved to disk; the catalogue already holds a design named '{file}' \
-                     (id {existing_id}, \"{title}\"), catalogue not updated. Import it \
+                    "Saved to disk; the catalog already holds a design named '{file}' \
+                     (id {existing_id}, \"{title}\"), catalog not updated. Import it \
                      explicitly to replace."
                 ),
                 "warning",
@@ -181,8 +181,8 @@ fn report_catalogue_write_back(
                 CatalogueWriteBack::SourceRowGoneNewRowCreated => {
                     show_toast(
                         ui,
-                        "This design's catalogue row no longer exists (it may have been \
-                         deleted) -- saved as a new catalogue entry instead of updating it.",
+                        "This design's catalog row no longer exists (it may have been \
+                         deleted) -- saved as a new catalog entry instead of updating it.",
                         "info",
                     );
                 }
@@ -208,6 +208,6 @@ fn report_catalogue_write_back(
                 | CatalogueWriteBack::UrlCollision { .. } => {}
             }
         }
-        Err(message) => show_toast(ui, &format!("Catalogue not updated: {message}"), "error"),
+        Err(message) => show_toast(ui, &format!("Catalog not updated: {message}"), "error"),
     }
 }

@@ -24,13 +24,15 @@ use naga::{
 };
 
 use super::{
-    buffers::{FragmentPlan, LeafBufferSet, split_into_batches, sub_batch},
+    buffers::{
+        FragmentPlan, LeafBufferSet, REDUCE_BEAM_FRAGMENTS_SRC, split_into_batches, sub_batch,
+    },
     fragments::{
         FRAGMENTS_ENTRY, FRAGMENTS_WGSL, FragmentOptions, REFINE_ENTRY, REFINE_WGSL,
         dispatch_fragments_with, fragment_kernel_source, refine_kernel_source,
     },
     kept::kept_wgsl,
-    reference_source::BRANCH_SIG_SRC,
+    reference_source::{BRANCH_SIG_SRC, REFERENCE_PATCH_SRC},
 };
 use crate::{
     geometry::cuts::StandardGemCuts,
@@ -204,17 +206,33 @@ fn context_or_skip(name: &str) -> Option<GpuContext> {
 fn the_per_node_kernels_are_naga_clean() {
     let fragments = fragment_kernel_source().expect("every anchor occurs exactly once");
     let refine = refine_kernel_source().expect("every anchor occurs exactly once");
-    validate(&fragments, "the fragment kernel");
-    validate(&refine, "the refine kernel");
+    validate(fragments, "the fragment kernel");
+    validate(refine, "the refine kernel");
     assert!(fragments.contains(FRAGMENTS_ENTRY));
     assert!(refine.contains(REFINE_ENTRY));
 }
 
 #[test]
 fn the_fragment_units_have_no_function_scope_arrays_and_initialise_every_var() {
-    for (name, source) in [("fragments", FRAGMENTS_WGSL), ("refine", REFINE_WGSL)] {
+    let sources = [
+        ("fragments", FRAGMENTS_WGSL),
+        ("refine", REFINE_WGSL),
+        ("kept", kept_wgsl()),
+        ("reduce_beam_fragments", REDUCE_BEAM_FRAGMENTS_SRC),
+        ("branch_sig", BRANCH_SIG_SRC),
+        ("reference_patch", REFERENCE_PATCH_SRC),
+    ];
+    for (name, source) in sources {
         for (number, line) in source.lines().enumerate() {
             let line = line.trim_start();
+            // A `let` array is as local as a `var` one.
+            if line.starts_with("let ") {
+                assert!(
+                    !line.contains("array<"),
+                    "{name}.wgsl:{}: a function-scope array (AMD/FXC crash)",
+                    number + 1
+                );
+            }
             // `var<private>` / `var<workgroup>` start with `var<`: only function-scope `var ` here.
             if !line.starts_with("var ") {
                 continue;
@@ -678,15 +696,25 @@ fn compare(
         .map(|v| DVec2::new(v.x, v.y))
         .collect();
     let mut pairs = Vec::new();
+    // The pixels whose CPU clip is empty: the GPU sum there must stay (near) zero.
+    let mut uncovered = Vec::new();
     for (&(px, py), &got) in &sums {
         let cell = clip_cell(&corners, f64::from(px), f64::from(py));
         let Some(polygon) = ConvexPolygon::from_image_points(&cell) else {
+            uncovered.push((px, py, got));
             continue;
         };
         let (expected, work) = cpu_fragment(scene, leaf, &polygon, case);
         pairs.push((px, py, expected, got, work));
     }
     let peak = pairs.iter().map(|p| p.2.y).fold(0.0, f32::max);
+    for (px, py, got) in uncovered {
+        assert!(
+            got.abs().max_element() <= FRAGMENT_TWIN_REL * peak,
+            "pixel ({px}, {py}) is outside the leaf on the CPU but the GPU sum holds {got:?} \
+             (peak Y {peak})"
+        );
+    }
     let mut errors = Errors {
         worst: 0.0,
         worst_glint: 0.0,

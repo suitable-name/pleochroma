@@ -6,7 +6,7 @@
 //! to the empty rig, from the records) and the view's gain `g_v = exp(gamma_v)`:
 //!
 //! ```text
-//! u = (obs_c - g_v r_c) / sigma,   sigma^2 = photo variance + (obs_c * rel_mc)^2 + floor
+//! u = (obs_c - g_v r_c) / sigma,   sigma^2 = max(photo variance + (obs_c * rel_mc)^2, floor)
 //! ```
 //!
 //! `rel_mc^2 = var / mean^2` is the relative Monte-Carlo variance of the pixel's records. The
@@ -27,6 +27,8 @@
 //!
 //! `x = [model parameters (np), log-gains (one per view)]`.
 
+use std::sync::atomic::AtomicBool;
+
 use pleochroma::color::body_color::{delta_e_2000, xyz_to_lab};
 
 use super::{
@@ -38,9 +40,15 @@ use super::{
 use crate::rough_plan::{
     colour_fit::forward::{
         ForwardRecords, PixelJacobian, SpectralModel, fold_pixel_jacobian, for_each_pixel_jacobian,
+        for_each_pixel_jacobian_in_view,
     },
     photometry::ResampledImage,
 };
+
+mod pass;
+
+use pass::{Frozen, NORMAL_CHUNK_PIXELS};
+pub(super) use pass::{NormalPart, PixelPass};
 
 /// The bound on a log-gain: gains between `e^-1` and `e`.
 pub(super) const GAIN_LOG_LIMIT: f64 = 1.0;
@@ -162,140 +170,6 @@ pub(super) struct ViewStats {
     pub s_pp: f64,
 }
 
-/// A model with its parameters frozen: no parameters, so the forward evaluator skips the
-/// Jacobian and returns the `f64` prediction only.
-struct Frozen<'a> {
-    inner: &'a dyn SpectralModel,
-    params: &'a [f64],
-}
-
-impl SpectralModel for Frozen<'_> {
-    fn n_params(&self) -> usize {
-        0
-    }
-
-    fn alpha(&self, zone: usize, lambda_nm: f64, _params: &[f64]) -> f64 {
-        self.inner.alpha(zone, lambda_nm, self.params)
-    }
-
-    fn dalpha(&self, _zone: usize, _lambda_nm: f64, _params: &[f64], _out: &mut [f64]) {}
-}
-
-/// Pixels per chunk of the normal-equation pass. Fixed (never derived from the core count): each
-/// chunk is summed serially in pixel order and the chunks are combined in order, so the sums are
-/// the same for any thread count. About 30 chunks per default view of 60 000 pixels.
-const NORMAL_CHUNK_PIXELS: usize = 2048;
-
-/// The data part of the normal equations over one chunk of pixels (or, merged, over all).
-pub(super) struct NormalPart {
-    /// Upper triangle of the `n x n` Gauss-Newton matrix (row-major, the lower half stays 0).
-    pub h: Vec<f64>,
-    pub g: Vec<f64>,
-    pub data_cost: f64,
-    pub chi2: f64,
-    pub chi2_robust: f64,
-    pub count: usize,
-    /// Scratch: the scaled Jacobian row of one channel.
-    pub row: Vec<f64>,
-}
-
-impl NormalPart {
-    /// An empty part for `np` model parameters and `n` unknowns.
-    pub(super) fn new(np: usize, n: usize) -> Self {
-        Self {
-            h: vec![0.0; n * n],
-            g: vec![0.0; n],
-            data_cost: 0.0,
-            chi2: 0.0,
-            chi2_robust: 0.0,
-            count: 0,
-            row: vec![0.0; np],
-        }
-    }
-
-    /// Adds `other` to `self`; called in chunk order.
-    fn merge(&mut self, other: &Self) {
-        for (a, b) in self.h.iter_mut().zip(&other.h) {
-            *a += b;
-        }
-        for (a, b) in self.g.iter_mut().zip(&other.g) {
-            *a += b;
-        }
-        self.data_cost += other.data_cost;
-        self.chi2 += other.chi2;
-        self.chi2_robust += other.chi2_robust;
-        self.count += other.count;
-    }
-}
-
-/// What the per-pixel accumulation of [`Problem::normal`] reads (shared by all chunks).
-pub(super) struct PixelPass<'a> {
-    pub views: &'a [ViewData],
-    pub gains: &'a [f64],
-    pub active: &'a [bool],
-    pub k: f64,
-    pub np: usize,
-    pub n: usize,
-}
-
-impl PixelPass<'_> {
-    /// Adds the residuals of one pixel to `part`.
-    pub(super) fn add(&self, part: &mut NormalPart, px: &PixelJacobian<'_>) {
-        let (np, n, k) = (self.np, self.n, self.k);
-        let slot = px.view_slot;
-        if !self.active[slot] {
-            return;
-        }
-        let view = &self.views[slot];
-        let s = view.inv_sigma[px.pixel];
-        let o = view.obs[px.pixel];
-        let gain = self.gains[slot];
-        let q = np + slot;
-        let NormalPart {
-            h,
-            g,
-            data_cost,
-            chi2,
-            chi2_robust,
-            count,
-            row,
-        } = part;
-        for c in 0..3 {
-            let sc = f64::from(s[c]);
-            if sc == 0.0 {
-                continue;
-            }
-            let u = sc * (f64::from(o[c]) - gain * px.rgb[c]);
-            let a = u.abs();
-            let w = if a <= k { 1.0 } else { k / a };
-            *data_cost += if a <= k {
-                0.5 * u * u
-            } else {
-                k * a - 0.5 * k * k
-            };
-            *chi2 += u * u;
-            *chi2_robust += w * u * u;
-            *count += 1;
-            let factor = -sc * gain;
-            let jac = &px.jacobian[c * np..(c + 1) * np];
-            for j in 0..np {
-                row[j] = factor * jac[j];
-            }
-            let row_gain = factor * px.rgb[c];
-            for j in 0..np {
-                let wj = w * row[j];
-                g[j] += wj * u;
-                for l in j..np {
-                    h[j * n + l] += wj * row[l];
-                }
-                h[j * n + q] += wj * row_gain;
-            }
-            g[q] += w * u * row_gain;
-            h[q * n + q] += w * row_gain * row_gain;
-        }
-    }
-}
-
 /// The observed photos prepared against a set of records.
 pub(super) struct Problem<'a> {
     pub records: &'a ForwardRecords,
@@ -393,6 +267,16 @@ impl<'a> Problem<'a> {
         self.views.len()
     }
 
+    /// The sum of `ln sigma` over every residual of the data term (every channel with a weight).
+    pub(super) fn log_sigma_sum(&self) -> f64 {
+        self.views
+            .iter()
+            .flat_map(|view| view.inv_sigma.iter().flatten())
+            .filter(|weight| **weight != 0.0)
+            .map(|weight| -f64::from(*weight).ln())
+            .sum()
+    }
+
     /// The pixels with at least one used channel, over all views.
     pub(super) fn used_pixels(&self) -> usize {
         self.views.iter().map(|v| v.used_pixels).sum()
@@ -401,13 +285,29 @@ impl<'a> Problem<'a> {
     /// The data part of the normal equations at `x`: the pixel pass, in fixed chunks of
     /// [`NORMAL_CHUNK_PIXELS`] pixels on `threads` threads, each chunk summed serially in pixel
     /// order and the chunk partials combined in chunk order here. The chunking does not depend
-    /// on `threads`, so the result is bitwise the same for any thread count.
+    /// on `threads`, so the result is bitwise the same for any thread count. A raised `cancel`
+    /// stops the pass between chunks with [`FitError::Cancelled`].
     pub(super) fn data_pass(
         &self,
         model: &dyn FitModel,
         x: &[f64],
         active: &[bool],
         threads: usize,
+        cancel: &AtomicBool,
+    ) -> Result<NormalPart, FitError> {
+        self.data_pass_chunked(model, x, active, threads, NORMAL_CHUNK_PIXELS, cancel)
+    }
+
+    /// [`Self::data_pass`] with chunks of `chunk_pixels` pixels (the pass uses
+    /// [`NORMAL_CHUNK_PIXELS`]; a smaller chunk lets a test cross chunk boundaries inside a view).
+    pub(super) fn data_pass_chunked(
+        &self,
+        model: &dyn FitModel,
+        x: &[f64],
+        active: &[bool],
+        threads: usize,
+        chunk_pixels: usize,
+        cancel: &AtomicBool,
     ) -> Result<NormalPart, FitError> {
         let np = model.n_params();
         let n = x.len();
@@ -424,8 +324,9 @@ impl<'a> Problem<'a> {
             self.records,
             &x[..np],
             model.as_spectral(),
-            NORMAL_CHUNK_PIXELS,
+            chunk_pixels,
             threads,
+            cancel,
             &|| NormalPart::new(np, n),
             &|part: &mut NormalPart, px: PixelJacobian<'_>| pass.add(part, &px),
         )?;
@@ -434,6 +335,82 @@ impl<'a> Problem<'a> {
             total.merge(part);
         }
         Ok(total)
+    }
+
+    /// The objective at `x` over the views marked `active`: the value of [`Normal::cost`] without
+    /// the derivatives. The data term is summed in the same chunks and the same order as in
+    /// [`Self::normal`], so the two agree to the bit.
+    pub(super) fn cost(
+        &self,
+        model: &dyn FitModel,
+        x: &[f64],
+        active: &[bool],
+        ctx: &PriorContext<'_>,
+        threads: usize,
+        cancel: &AtomicBool,
+    ) -> Result<f64, FitError> {
+        let np = model.n_params();
+        let n = x.len();
+        let params = &x[..np];
+        let frozen = Frozen {
+            inner: model.as_spectral(),
+            params,
+        };
+        let gains: Vec<f64> = x[np..].iter().map(|g| g.exp()).collect();
+        let views = &self.views;
+        let k = self.config.huber_k;
+        let parts = fold_pixel_jacobian(
+            self.records,
+            &[],
+            &frozen,
+            NORMAL_CHUNK_PIXELS,
+            threads,
+            cancel,
+            &|| 0.0_f64,
+            &|sum: &mut f64, px: PixelJacobian<'_>| {
+                let slot = px.view_slot;
+                if !active[slot] {
+                    return;
+                }
+                let s = views[slot].inv_sigma[px.pixel];
+                let o = views[slot].obs[px.pixel];
+                for c in 0..3 {
+                    let sc = f64::from(s[c]);
+                    if sc == 0.0 {
+                        continue;
+                    }
+                    let u = sc * (f64::from(o[c]) - gains[slot] * px.rgb[c]);
+                    let a = u.abs();
+                    *sum += if a <= k {
+                        0.5 * u * u
+                    } else {
+                        k * a - 0.5 * k * k
+                    };
+                }
+            },
+        )?;
+        let mut data_cost = 0.0;
+        for part in &parts {
+            data_cost += part;
+        }
+        let mut prior = PriorTerms::default();
+        let mut h = vec![0.0; n * n];
+        let mut g = vec![0.0; n];
+        self.add_gain_prior(
+            x,
+            np,
+            active,
+            ctx.pin_common_gain,
+            &mut h,
+            &mut g,
+            &mut prior.gain,
+        );
+        let mut rows: Vec<PriorRow> = Vec::new();
+        model.prior_rows(params, ctx, &mut rows)?;
+        for r in &rows {
+            prior.add(r.tag, 0.5 * r.value * r.value);
+        }
+        Ok(data_cost + prior.total())
     }
 
     /// The gradient and Gauss-Newton matrix at `x`, over the views marked `active`, with the
@@ -445,6 +422,7 @@ impl<'a> Problem<'a> {
         active: &[bool],
         ctx: &PriorContext<'_>,
         threads: usize,
+        cancel: &AtomicBool,
     ) -> Result<Normal, FitError> {
         let np = model.n_params();
         let n = x.len();
@@ -457,7 +435,7 @@ impl<'a> Problem<'a> {
             chi2_robust,
             count,
             ..
-        } = self.data_pass(model, x, active, threads)?;
+        } = self.data_pass(model, x, active, threads, cancel)?;
         // Mirror the upper triangle.
         for j in 0..n {
             for l in (j + 1)..n {
@@ -476,7 +454,7 @@ impl<'a> Problem<'a> {
             &mut prior.gain,
         );
         let mut rows: Vec<PriorRow> = Vec::new();
-        model.prior_rows(params, ctx, &mut rows);
+        model.prior_rows(params, ctx, &mut rows)?;
         for r in &rows {
             prior.add(r.tag, 0.5 * r.value * r.value);
             for &(i, vi) in &r.entries {
@@ -524,13 +502,17 @@ impl<'a> Problem<'a> {
 
     /// The prior terms alone at `params` and `log_gains` (all views active, the config's own gain
     /// prior), for a report of the objective at a given point.
+    ///
+    /// # Errors
+    ///
+    /// [`FitError::Numerical`] when the model's priors cannot be built.
     pub(super) fn prior_terms_at(
         &self,
         model: &dyn FitModel,
         params: &[f64],
         log_gains: &[f64],
         ctx: &PriorContext<'_>,
-    ) -> PriorTerms {
+    ) -> Result<PriorTerms, FitError> {
         let np = params.len();
         let n = np + log_gains.len();
         let mut x = params.to_vec();
@@ -549,11 +531,11 @@ impl<'a> Problem<'a> {
             &mut terms.gain,
         );
         let mut rows: Vec<PriorRow> = Vec::new();
-        model.prior_rows(params, ctx, &mut rows);
+        model.prior_rows(params, ctx, &mut rows)?;
         for r in &rows {
             terms.add(r.tag, 0.5 * r.value * r.value);
         }
-        terms
+        Ok(terms)
     }
 
     /// The plain chi-square of the data term, `sum u^2`, at `x` over all views: the evaluation of
@@ -678,24 +660,29 @@ impl<'a> Problem<'a> {
             s_pp: 0.0,
         };
         let view = &self.views[slot];
-        for_each_pixel_jacobian(self.records, &[], &frozen, &mut |px: PixelJacobian<'_>| {
-            if px.view_slot != slot {
-                return;
-            }
-            let s = view.inv_sigma[px.pixel];
-            if s.contains(&0.0) {
-                return;
-            }
-            let o = view.obs[px.pixel];
-            stats.pixels += 1;
-            for c in 0..3 {
-                let sc2 = f64::from(s[c]) * f64::from(s[c]);
-                stats.mean_obs[c] += f64::from(o[c]);
-                stats.mean_pred[c] += px.rgb[c];
-                stats.s_po += sc2 * px.rgb[c] * f64::from(o[c]);
-                stats.s_pp += sc2 * px.rgb[c] * px.rgb[c];
-            }
-        })?;
+        // Only this view is evaluated: its pixels come in the same order as in a pass over all
+        // views, so the sums are the same.
+        for_each_pixel_jacobian_in_view(
+            self.records,
+            &[],
+            &frozen,
+            slot,
+            &mut |px: PixelJacobian<'_>| {
+                let s = view.inv_sigma[px.pixel];
+                if s.contains(&0.0) {
+                    return;
+                }
+                let o = view.obs[px.pixel];
+                stats.pixels += 1;
+                for c in 0..3 {
+                    let sc2 = f64::from(s[c]) * f64::from(s[c]);
+                    stats.mean_obs[c] += f64::from(o[c]);
+                    stats.mean_pred[c] += px.rgb[c];
+                    stats.s_po += sc2 * px.rgb[c] * f64::from(o[c]);
+                    stats.s_pp += sc2 * px.rgb[c] * px.rgb[c];
+                }
+            },
+        )?;
         if stats.pixels > 0 {
             for c in 0..3 {
                 stats.mean_obs[c] /= stats.pixels as f64;

@@ -8,7 +8,12 @@ use pleochroma::{
     renderer::gpu::{GpuContext, estimator_check},
 };
 
-use crate::common::report_image_comparison_material;
+#[cfg(not(feature = "stone-shadow"))]
+use crate::summary::{NO_STONE_SHADOW, record_skipped};
+use crate::{
+    common::{new_frame_renderer, report_image_comparison_material},
+    summary::record_check,
+};
 
 /// Tier 3 image comparisons for the lighting models. Returns whether every check passed.
 pub fn run_lighting_model_checks(ctx: &GpuContext) -> bool {
@@ -59,7 +64,7 @@ pub fn run_lighting_model_checks(ctx: &GpuContext) -> bool {
     );
     #[cfg(not(feature = "stone-shadow"))]
     let shadow_passed = {
-        println!("Diamond, Stone Shadow: skipped (built without stone-shadow)");
+        record_skipped("Diamond, Stone Shadow", NO_STONE_SHADOW);
         true
     };
     // The mirror plane is the stone's tray plane (the culet), which every gpu build computes,
@@ -87,7 +92,7 @@ pub fn run_lighting_model_checks(ctx: &GpuContext) -> bool {
     };
     #[cfg(not(feature = "stone-shadow"))]
     let mirror_shadow_passed = {
-        println!("Diamond, Tray Reflection + Stone Shadow: skipped (no stone-shadow)");
+        record_skipped("Diamond, Tray Reflection + Stone Shadow", NO_STONE_SHADOW);
         true
     };
     iso_passed
@@ -113,19 +118,20 @@ pub fn run_lighting_model_checks(ctx: &GpuContext) -> bool {
 pub fn run_chunk_check() -> bool {
     println!();
     println!("== Production frame renderer: chunked dispatch ==");
-    match pleochroma::renderer::gpu::GpuFrameRenderer::new() {
+    match new_frame_renderer() {
         Ok(mut renderer) => {
             let r = pleochroma::renderer::gpu::frame::run_chunk_equivalence(&mut renderer);
+            let passed = record_check("chunked dispatch, bit-exact", r.total_pixels, r.passed());
             println!(
                 "[Chunking] one dispatch vs {} chunks, bit-exact ... {}",
                 r.chunks_forced,
-                if r.passed() { "PASS" } else { "FAIL" }
+                if passed { "PASS" } else { "FAIL" }
             );
             println!(
                 "  {} / {} pixels differ, max |delta| = {:e}",
                 r.differing_pixels, r.total_pixels, r.max_abs_diff
             );
-            r.passed()
+            passed
         }
         Err(e) => {
             println!("[Chunking] FAIL -- could not build a frame renderer: {e}");
@@ -144,12 +150,17 @@ pub fn run_chunk_check() -> bool {
 pub fn run_wavefront_pipeline_checks() -> bool {
     println!();
     println!("== Wavefront transport pipeline ==");
-    match pleochroma::renderer::gpu::GpuFrameRenderer::new() {
+    match new_frame_renderer() {
         Ok(mut renderer) => {
             let equiv = pleochroma::renderer::gpu::frame::run_pipeline_equivalence(&mut renderer);
+            let equiv_passed = record_check(
+                "wavefront vs megakernel, twin rule",
+                equiv.total_pixels,
+                equiv.passed(),
+            );
             println!(
                 "[Wavefront] megakernel vs wavefront, twin rule ... {}",
-                if equiv.passed() { "PASS" } else { "FAIL" }
+                if equiv_passed { "PASS" } else { "FAIL" }
             );
             println!(
                 "  {} / {} pixels differ, tier {:?}, max |delta| = {:e}",
@@ -157,16 +168,23 @@ pub fn run_wavefront_pipeline_checks() -> bool {
             );
 
             let det = pleochroma::renderer::gpu::frame::run_wavefront_determinism(&mut renderer);
+            // Bit-exact means no pixel differs at all: no tolerance, and a non-finite
+            // difference is a difference.
+            let det_passed = record_check(
+                "wavefront determinism, two runs",
+                det.total_pixels,
+                det.passed() && det.differing_pixels == 0 && det.max_abs_diff <= 0.0,
+            );
             println!(
                 "[Wavefront] two runs, bit-exact ... {}",
-                if det.passed() { "PASS" } else { "FAIL" }
+                if det_passed { "PASS" } else { "FAIL" }
             );
             println!(
                 "  {} / {} pixels differ, max |delta| = {:e}",
                 det.differing_pixels, det.total_pixels, det.max_abs_diff
             );
 
-            equiv.passed() && det.passed()
+            equiv_passed && det_passed
         }
         Err(e) => {
             println!("[Wavefront] FAIL -- could not build a frame renderer: {e}");
@@ -184,15 +202,23 @@ pub fn run_wavefront_pipeline_checks() -> bool {
 fn run_specialisation_check() -> bool {
     println!();
     println!("== Production frame renderer: material-class kernel specialisation ==");
-    match pleochroma::renderer::gpu::GpuFrameRenderer::new() {
+    match new_frame_renderer() {
         Ok(mut renderer) => {
             let r = pleochroma::renderer::gpu::frame::run_specialisation_equivalence(&mut renderer);
+            let mut all_passed =
+                record_check("specialisation cases ran", r.cases.len(), r.passed());
             for case in &r.cases {
+                let case_passed = record_check(
+                    &format!("specialisation self-determinism: {}", case.material_name),
+                    case.total_pixels,
+                    case.passed(),
+                );
+                all_passed &= case_passed;
                 println!(
                     "[Specialisation] {} (class={}): same pipeline twice, self-deterministic ... {}",
                     case.material_name,
                     case.material_class,
-                    if case.passed() { "PASS" } else { "FAIL" }
+                    if case_passed { "PASS" } else { "FAIL" }
                 );
                 println!(
                     "  self-determinism: {} / {} pixels differ",
@@ -205,7 +231,7 @@ fn run_specialisation_check() -> bool {
                     case.generic_vs_specialised_max_abs_diff
                 );
             }
-            r.passed()
+            all_passed
         }
         Err(e) => {
             println!("[Specialisation] FAIL -- could not build a frame renderer: {e}");

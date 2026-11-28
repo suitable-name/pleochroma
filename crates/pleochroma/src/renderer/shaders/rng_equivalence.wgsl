@@ -14,9 +14,9 @@
 //
 // `fma`, not `a * b + c`: the CPU uses `f32::mul_add`, a single-rounding fused multiply-add, and
 // WGSL's `fma()` gives the same guarantee. Some drivers lower `fma()` to a non-fused multiply-add,
-// so the `fma`-built floats (`lambdas`, `jx`, `jy`, `hero_rand`) can differ from the CPU by 1 ULP,
-// while integer fields stay exact. `renderer::gpu::rng_check` uses zero tolerance for integer
-// fields and 1 ULP for the `fma`-built floats.
+// so the `fma`-built floats (`lambdas`, `jx`, `jy`, `hero_rand`) can differ from the CPU by an ULP
+// (1 ULP observed), while integer fields stay exact. `renderer::gpu::rng_check` uses zero
+// tolerance for integer fields and `FLOAT_ULP_BUDGET` (4 ULP) for the `fma`-built floats.
 
 struct RngRecord {
     seed: u32,

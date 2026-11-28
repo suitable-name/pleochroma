@@ -97,9 +97,9 @@ fn every_payload_encoding_streams_frames_that_sum_bit_identically_to_raw() {
         let events = read_stream_until_done(&mut out);
 
         let mut wire_acc = Accumulator::new(w, h);
-        wire_acc.begin_request_for_range(21, 0, 32);
+        wire_acc.begin_request_contiguous(21, 0, 32);
         let mut raw_acc = Accumulator::new(w, h);
-        raw_acc.begin_request_for_range(21, 0, 32);
+        raw_acc.begin_request_contiguous(21, 0, 32);
         let mut decoder = PayloadDecoder::new();
         let mut used_negotiated = false;
         for (event, payload) in &events {
@@ -112,7 +112,8 @@ fn every_payload_encoding_streams_frames_that_sum_bit_identically_to_raw() {
                     .decode_to_vec(fh.encoding, fh.raw_len, bytes, w, h)
                     .unwrap();
                 let raw = pleochroma_net::radiance::encode(&delta);
-                let raw_header = FrameHeader::for_payload(21, fh.first_sample, fh.samples, &raw);
+                let raw_header =
+                    FrameHeader::for_payload_sized(21, fh.first_sample, fh.samples, (w, h), &raw);
                 raw_acc
                     .apply(&StreamEvent::Frame(raw_header), Some(&raw))
                     .unwrap();

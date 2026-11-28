@@ -75,7 +75,7 @@ fn every_sort_and_filter_word_is_known() {
     ] {
         assert_eq!(parsed(&format!("materials --filter {word}")).filter, filter);
     }
-    assert!(error("materials --sort colour").contains("unknown column"));
+    assert!(error("materials --sort color").contains("unknown column"));
     assert!(error("materials --filter rare").contains("unknown filter"));
     assert!(error("materials --dispersion gg").contains("unknown dispersion"));
 }

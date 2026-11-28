@@ -33,7 +33,7 @@ use super::{
 };
 use crate::optics::{
     birefringence::{BiaxialIndicatrix, BirefringenceParams, assigned_mode_e_field_uniaxial},
-    materials::{CrystalSystem, GemMaterial},
+    materials::GemMaterial,
 };
 
 /// The three spectral lines the metrics trace, in the slot order of the per-line arrays: the
@@ -82,7 +82,7 @@ pub(super) const MODE_WEIGHT: f32 = 0.5;
 /// `|birefringence_delta| > 1e-4` (`build_ray_material_context`, mirrored by the GPU material
 /// encode). The threshold is the renderer's, so the figures follow the renders.
 pub(super) fn is_anisotropic(material: &GemMaterial) -> bool {
-    material.crystal_system != CrystalSystem::Cubic && material.birefringence_delta.abs() > 1e-4
+    crate::renderer::buffers::is_anisotropic(material)
 }
 
 /// The optics of one material the two-mode trace needs, per spectral [`Line`].
@@ -182,7 +182,8 @@ fn effective_index(n_o: f32, n_e: f32, k: Vec3, c: Vec3) -> f32 {
     if cos_t >= 1.0 - 1e-7 {
         return n_o;
     }
-    BirefringenceParams::effective_extraordinary_index(n_o, n_e, cos_t.acos())
+    let sin_t = ((1.0 - cos_t) * (1.0 + cos_t)).max(0.0).sqrt();
+    BirefringenceParams::effective_extraordinary_index_sc(n_o, n_e, sin_t, cos_t)
 }
 
 impl<'a> ModeCtx<'a> {
@@ -214,6 +215,16 @@ impl<'a> ModeCtx<'a> {
                 }
             }
         }
+    }
+
+    /// `(index_at(k), ray_dir(k))`, bit for bit; a biaxial mode takes both from one
+    /// [`BiaxialIndicatrix::mode_state`] solve.
+    pub(super) fn state(&self, k: Vec3) -> (f32, Vec3) {
+        if let (Modes::Biaxial { indicatrix }, mode) = (self.modes, self.mode) {
+            let solved = indicatrix[self.line.slot()].mode_state(k, mode == Mode::Extraordinary);
+            return (solved.index, solved.poynting);
+        }
+        (self.index_at(k), self.ray_dir(k))
     }
 
     /// The direction the mode's energy travels along (the Poynting direction) for the wave
@@ -368,7 +379,7 @@ pub(super) fn trace_mode(
     };
     trace_interior(
         Interior {
-            hit_point: entry.point + ctx.ray_dir(start.k) * 1e-4,
+            hit_point: entry.point + ctx.ray_dir(start.k) * stone.offset,
             dir: start.k,
             entry_transmittance: start.transmittance,
             seed,

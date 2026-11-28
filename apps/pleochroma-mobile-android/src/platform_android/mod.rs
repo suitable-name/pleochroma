@@ -14,7 +14,7 @@
 //! print, clipboard, keep-awake, thermal, open URL, device facts, last exit, e-mail) are
 //! synchronous JNI calls; Kotlin hops to the UI thread itself where Android requires it.
 
-pub(crate) mod back;
+pub mod back;
 mod jvm;
 mod logging;
 mod natives;
@@ -35,7 +35,7 @@ use jvm::{
     error_message, into_unit, new_byte_array,
 };
 
-pub(crate) use logging::init as init_logging;
+pub use logging::init as init_logging;
 
 /// The `kind` codes `MainActivity.openDocuments` understands.
 const KIND_DESIGNS: i32 = 0;
@@ -121,7 +121,7 @@ impl pleochroma_mobile_core::platform::Platform for AndroidPlatform {
                 jni_str!("openDocuments"),
                 SIG_OPEN_DOCUMENTS,
                 &[
-                    JValue::Long(id as i64),
+                    JValue::Long(id.cast_signed()),
                     JValue::Int(kind),
                     JValue::Bool(multiple),
                 ],
@@ -144,7 +144,7 @@ impl pleochroma_mobile_core::platform::Platform for AndroidPlatform {
                 jni_str!("createDocument"),
                 SIG_CREATE_DOCUMENT,
                 &[
-                    JValue::Long(id as i64),
+                    JValue::Long(id.cast_signed()),
                     JValue::Object(&name),
                     JValue::Object(&mime),
                     JValue::Object(&bytes),
@@ -314,7 +314,7 @@ impl pleochroma_mobile_core::platform::Platform for AndroidPlatform {
             .as_deref()
             .map_or_else(DeviceFacts::default, jvm::parse_device_facts);
         if facts.app_version.is_empty() {
-            facts.app_version = env!("CARGO_PKG_VERSION").to_owned();
+            env!("CARGO_PKG_VERSION").clone_into(&mut facts.app_version);
         }
         facts.thermal_headroom = pleochroma_mobile_core::platform::Platform::thermal_headroom(self);
         facts

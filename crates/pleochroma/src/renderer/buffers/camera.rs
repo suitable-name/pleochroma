@@ -8,6 +8,7 @@
 //! and gets its own `layout_check` echo test. A vec3 followed by a scalar packs into its 16-byte
 //! slot without a `_pad*` field; the other structs name their padding explicitly.
 
+use crate::optics::raytracer::MAX_TRACER_BOUNCES;
 use core::mem::offset_of;
 
 /// Per-frame camera/render-target uniform.
@@ -30,7 +31,8 @@ pub struct CameraUniform {
     pub screen_width: u32,
     /// Screen height.
     pub screen_height: u32,
-    /// Maximum number of internal bounces per path.
+    /// Maximum number of internal bounces per path; set it through
+    /// [`CameraUniform::with_max_bounces`], which limits it to [`MAX_TRACER_BOUNCES`].
     pub max_bounces: u32,
     /// Gem material id.
     pub gem_material_id: u32,
@@ -38,6 +40,20 @@ pub struct CameraUniform {
     pub c_axis: [f32; 3],
     /// Env intensity.
     pub env_intensity: f32,
+}
+
+impl CameraUniform {
+    /// Returns the uniform with `max_bounces` set to `requested`, limited to
+    /// [`MAX_TRACER_BOUNCES`] as the transport parameters limit it.
+    #[must_use]
+    pub const fn with_max_bounces(mut self, requested: u32) -> Self {
+        self.max_bounces = if requested < MAX_TRACER_BOUNCES {
+            requested
+        } else {
+            MAX_TRACER_BOUNCES
+        };
+        self
+    }
 }
 
 const _: () = {

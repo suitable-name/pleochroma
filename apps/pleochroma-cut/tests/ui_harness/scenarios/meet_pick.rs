@@ -206,7 +206,7 @@ fn meet_pick_mode(ctx: &mut Ctx<'_>) {
     }
     pump(300);
     ctx.check_health("pick mode armed");
-    ctx.sweep_main_at_sizes("Edit tab in pick mode");
+    ctx.sweep_main_at_sizes("Design place in pick mode");
     // The sweep resized the window: the rings were laid out again for the restored size.
     wait_for_rings(ctx, &ui, "rings after the size sweep");
 

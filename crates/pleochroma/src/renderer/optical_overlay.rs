@@ -25,7 +25,8 @@ impl Default for OpticalPresentation {
     }
 }
 
-/// The windowing, extinction and brilliance layer colors (linear 0..1 RGB).
+/// The windowing, extinction and brilliance layer colors (display-referred 0..1 RGB, written
+/// to the overlay bytes without a transfer curve).
 #[must_use]
 pub(crate) const fn palette(high_contrast: bool) -> [[f32; 3]; 3] {
     if high_contrast {
@@ -41,7 +42,19 @@ const SCINTILLATION_RGB: [f32; 3] = [0.85, 0.8, 1.0];
 /// Whether projection pixel `(x, y)` carries the scintillation diamond pattern: both
 /// diagonals at period 5, distinct from Windowing's hatch (7) and Fire's stipple (3).
 const fn on_scintillation_diamond(x: u32, y: u32) -> bool {
-    (x + y).is_multiple_of(5) || (x + 5 - y % 5).is_multiple_of(5)
+    on_diagonal(x, y, 5) || on_anti_diagonal(x, y, 5)
+}
+
+/// Whether the diagonal `x + y` of projection pixel `(x, y)` is a multiple of `period`,
+/// summed in 64 bits so a coordinate near `u32::MAX` cannot overflow.
+pub(crate) const fn on_diagonal(x: u32, y: u32, period: u32) -> bool {
+    (x as u64 + y as u64).is_multiple_of(period as u64)
+}
+
+/// Whether the opposite diagonal of `(x, y)` hits a multiple of `period`: `x` plus the
+/// distance of `y` to the next multiple, summed in 64 bits.
+pub(crate) const fn on_anti_diagonal(x: u32, y: u32, period: u32) -> bool {
+    (x as u64 + period as u64 - (y % period) as u64).is_multiple_of(period as u64)
 }
 
 /// An 8-bit channel from a value already scaled to `0..=255`: rounded, saturating (NaN is 0).
@@ -119,8 +132,8 @@ pub fn optical_rgba_with_extent(
                 continue;
             }
             let pattern = match k {
-                0 => (x + y).is_multiple_of(7),
-                1 => (x + 7 - y % 7).is_multiple_of(7) || (x + y).is_multiple_of(7),
+                0 => on_diagonal(x, y, 7),
+                1 => on_anti_diagonal(x, y, 7) || on_diagonal(x, y, 7),
                 _ => x.is_multiple_of(7) && y.is_multiple_of(7),
             };
             let shade = if pattern { 0.6 } else { 1.0 };
@@ -197,6 +210,25 @@ mod tests {
     use crate::color::metrics::OpticalPixel;
 
     const SIZE: u32 = 7;
+
+    /// The hatch tests agree with the plain arithmetic below `u32::MAX` and do not overflow
+    /// at it.
+    #[test]
+    fn pattern_arithmetic_does_not_overflow_near_the_coordinate_limit() {
+        for (x, y) in [(0u32, 0u32), (3, 4), (6, 1), (13, 29), (1000, 2000)] {
+            for period in [5u32, 7] {
+                assert_eq!(on_diagonal(x, y, period), (x + y) % period == 0);
+                assert_eq!(
+                    on_anti_diagonal(x, y, period),
+                    (x + period - y % period) % period == 0
+                );
+            }
+        }
+        // 4_294_967_295 + 4_294_967_295 = 8_589_934_590 = 7 * 1_227_133_512 + 6.
+        assert!(!on_diagonal(u32::MAX, u32::MAX, 7));
+        assert!(on_diagonal(u32::MAX, 0, 5));
+        assert!(on_anti_diagonal(u32::MAX, u32::MAX, 5));
+    }
 
     fn pixel(hits: u32, classes: [u32; 4]) -> OpticalPixel {
         OpticalPixel {

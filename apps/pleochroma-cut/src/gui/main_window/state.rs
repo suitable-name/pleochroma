@@ -1,7 +1,7 @@
 //! The window's shared state: the design library, the Solid viewport's handles, the
 //! persisted settings and the background render thread with its UI-thread receivers.
 
-use super::resolve_db_path;
+use super::{remember_library_path, resolve_db_path};
 use crate::{
     MainWindow, RemoteWorkerModel, SolidPreviewModel, TiltModel, ViewportModel,
     bridge::render_thread::{GPU_PREPARING_STATUS, RenderContext, spawn_render_thread},
@@ -29,7 +29,7 @@ use pleochroma::{
     color::metrics::{AsetAreaShares, GemOpticalMetrics},
     geometry::plane::GpuFacetPlane,
 };
-use pleochroma_vault::db::sqlite::Database;
+use pleochroma_vault::db::sqlite::{Database, LibraryTooNew};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::sync::{Arc, Mutex};
 
@@ -56,7 +56,7 @@ pub(super) struct SolidView {
     trace_active_planes: ActivePlanes,
     /// The current solid's own bounding radius.
     pub(super) mesh_bounding_radius: Arc<Mutex<f64>>,
-    /// The Edit tab's solid-inspection preview controller.
+    /// The Design picture's solid-inspection preview controller.
     pub(super) preview_state: Arc<SolidPreviewState>,
 }
 
@@ -85,15 +85,27 @@ pub(super) fn open_design_library(ui: &MainWindow) -> anyhow::Result<Arc<Mutex<D
         tracing::warn!("could not create the library folder {}: {e}", dir.display());
     }
     let db = match Database::new(Some(&db_path)) {
-        Ok(db_inst) => Arc::new(Mutex::new(db_inst)),
+        Ok(db_inst) => {
+            // Read-only connections go to the file this handle opened, whatever the start asked for.
+            remember_library_path(db_inst.path().map(str::to_owned));
+            Arc::new(Mutex::new(db_inst))
+        }
         Err(e) => {
             match Database::new(Some(":memory:")) {
                 Ok(memory_db) => {
+                    // The temporary library has no file, so no read-only connection goes to the
+                    // library file: reads go through the shared handle.
+                    remember_library_path(memory_db.path().map(str::to_owned));
+                    // A library written by a newer Pleochroma is named as that, with what to do.
+                    let reason = e.downcast_ref::<LibraryTooNew>().map_or_else(
+                        || format!("Could not open the design library at {db_path} ({e})"),
+                        |too_new| format!("{too_new} ({db_path})"),
+                    );
                     show_toast(
                         ui,
                         &format!(
-                            "Could not open the design library at {db_path} ({e}) -- running \
-                             in a temporary, unsaved library for this session."
+                            "{reason} -- running in a temporary, unsaved library for this \
+                             session."
                         ),
                         "error",
                     );
@@ -123,7 +135,7 @@ pub(super) fn create_solid_view(
     ui: &MainWindow,
     render_ctx: &Arc<Mutex<RenderContext>>,
 ) -> SolidView {
-    // The Edit tab's solid-inspection preview controller (`gui::solid_preview::preview_state`).
+    // The Design picture's solid-inspection preview controller (`gui::solid_preview::preview_state`).
     // Its worker thread starts on the first `request_redraw`, so a session that never opens the
     // Solid view never pays for one.
     //
@@ -312,7 +324,7 @@ pub(super) fn load_settings(
         );
     }
     apply_loaded_settings(ui, render_ctx, &loaded_settings);
-    // The Edit sub-tab's dock width, inspector height and collapsed sections. Runs before
+    // The side panel's Tiers width, inspector height and collapsed sections. Runs before
     // `setup_editor_layout_callbacks` (see `editor_layout::apply_editor_layout_from_settings`).
     editor_layout::apply_editor_layout_from_settings(ui, &loaded_settings.settings);
     refresh_lighting_preset_options(ui, &loaded_settings.presets);
@@ -455,6 +467,59 @@ fn push_tilt_graphs(ui: &MainWindow, last_graphs: &Mutex<Option<TiltGraphs>>, gr
         .set_graph_windowing_path(tilt_curve_path(&graph_windowing).into());
 }
 
+/// Pushes one metrics update of the render thread to the UI: the figures, the zone figures, the
+/// doubling, the tilt graphs and the camera pitch.
+fn push_viewport_metrics(
+    ui: &MainWindow,
+    last_graphs: &Mutex<Option<TiltGraphs>>,
+    metrics: &GemOpticalMetrics,
+    measured_graphs: TiltGraphs,
+    cam_pitch_deg: f32,
+) {
+    // A stone with no geometry has placeholder figures, not measurements: it shows the
+    // state the window starts in (zeros, no zone figures, flat graphs).
+    let measured = metrics.measured;
+    let (brilliance_pct, windowing_pct, extinction_pct) = if measured {
+        (
+            metrics.brilliance_pct,
+            metrics.windowing_pct,
+            metrics.extinction_pct,
+        )
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+    let (fire_index, scintillation_pct) = if metrics.fire_and_scintillation_measured {
+        (metrics.fire_index, metrics.scintillation_pct)
+    } else {
+        (0.0, 0.0)
+    };
+    let graphs = if measured {
+        measured_graphs
+    } else {
+        ([0.0; 19], [0.0; 19], [0.0; 19])
+    };
+    ui.global::<ViewportModel>()
+        .set_brilliance_pct(brilliance_pct);
+    ui.global::<ViewportModel>().set_fire_index(fire_index);
+    ui.global::<ViewportModel>()
+        .set_scintillation_pct(scintillation_pct);
+    ui.global::<ViewportModel>()
+        .set_windowing_pct(windowing_pct);
+    ui.global::<ViewportModel>()
+        .set_extinction_pct(extinction_pct);
+    push_zone_figures(ui, metrics.aset.as_ref().filter(|_| measured));
+    crate::gui::render::crystal_axis_ui::push_doubling(
+        ui,
+        if measured {
+            metrics.doubling_arcmin
+        } else {
+            0.0
+        },
+    );
+    push_tilt_graphs(ui, last_graphs, graphs);
+    ui.global::<TiltModel>().set_cam_pitch_deg(cam_pitch_deg);
+}
+
 /// Spawns the background spectral ray tracer and the UI-thread closures that receive its
 /// frames, metrics and status texts.
 pub(super) fn spawn_viewport_render_thread(
@@ -523,24 +588,13 @@ pub(super) fn spawn_viewport_render_thread(
               graph_extinction: [f32; 19],
               graph_windowing: [f32; 19],
               cam_pitch_deg: f32| {
-            ui.global::<ViewportModel>()
-                .set_brilliance_pct(metrics.brilliance_pct);
-            ui.global::<ViewportModel>()
-                .set_fire_index(metrics.fire_index);
-            ui.global::<ViewportModel>()
-                .set_scintillation_pct(metrics.scintillation_pct);
-            ui.global::<ViewportModel>()
-                .set_windowing_pct(metrics.windowing_pct);
-            ui.global::<ViewportModel>()
-                .set_extinction_pct(metrics.extinction_pct);
-            push_zone_figures(ui, metrics.aset.as_ref());
-            crate::gui::render::crystal_axis_ui::push_doubling(ui, metrics.doubling_arcmin);
-            push_tilt_graphs(
+            push_viewport_metrics(
                 ui,
                 &last_graphs,
+                &metrics,
                 (graph_brilliance, graph_extinction, graph_windowing),
+                cam_pitch_deg,
             );
-            ui.global::<TiltModel>().set_cam_pitch_deg(cam_pitch_deg);
         },
         // Pushes `ViewportGpu`'s self-healing status text
         // (empty while healthy) to `ViewportModel.gpu_status_text` -- see

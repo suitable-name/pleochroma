@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use glam::Vec3;
 
 use crate::{
-    geometry::tool::{ToolPrimitive, pack_planes_and_tools},
+    geometry::tool::{GPU_MAX_TOOL_PRIMITIVES, ToolPrimitive, pack_planes_and_tools},
     optics::raytracer::environment::environment_white_balance,
     renderer::{
         buffers::{GpuCameraParams, GpuGemMaterial},
@@ -20,13 +20,62 @@ use crate::{
 
 use super::{
     AccumulateOutcome, ChunkCursor, ChunkFrameState, ChunkSlotResources, ChunkTurnOutcome,
-    GpuFrameError, GpuFrameScene, GpuPipelineKind, PendingChunk, TurnRequest, TurnSetup,
+    GpuFrameError, GpuFrameScene, GpuPipelineKind, MAX_WORKGROUPS_PER_DIMENSION, PendingChunk,
+    TurnRequest, TurnSetup, WORKGROUP_SIZE,
     bind_groups::wavefront_pixel_cap,
     classify_material,
     dispatch::{chunk_pixels_for, environment_params},
     renderer::{GpuFrameRenderer, collect_applies, resolve_estimator},
     scene_buffers::{FrameSceneBuffers, SceneBufferInputs},
 };
+
+/// Checks what a request must satisfy before any renderer state is touched.
+///
+/// One pixel's `spp` samples always stay in one dispatch, so `spp` is bounded by what one
+/// dispatch of [`MAX_WORKGROUPS_PER_DIMENSION`] workgroups holds. The tool bound is the one the
+/// packed record layout supports.
+///
+/// # Errors
+///
+/// [`GpuFrameError::InvalidRequest`] for an `accum_len` that is not `width * height`, more than
+/// [`GPU_MAX_TOOL_PRIMITIVES`] tools, or too many samples per pixel for one dispatch.
+pub(super) fn validate_turn_request(
+    request: &TurnRequest<'_>,
+    accum_len: usize,
+) -> Result<(), GpuFrameError> {
+    let scene = request.scene;
+    let num_pixels = scene.width as usize * scene.height as usize;
+    if accum_len != num_pixels {
+        return Err(GpuFrameError::InvalidRequest(format!(
+            "the accumulation buffer holds {accum_len} entries for a {}x{} frame",
+            scene.width, scene.height
+        )));
+    }
+    check_dispatch_bounds(request)
+}
+
+/// The part of [`validate_turn_request`] that bounds the tool count and the samples per pixel.
+///
+/// # Errors
+///
+/// [`GpuFrameError::InvalidRequest`] for more than [`GPU_MAX_TOOL_PRIMITIVES`] tools or too many
+/// samples per pixel for one dispatch.
+pub(super) fn check_dispatch_bounds(request: &TurnRequest<'_>) -> Result<(), GpuFrameError> {
+    if request.tools.len() > GPU_MAX_TOOL_PRIMITIVES {
+        return Err(GpuFrameError::InvalidRequest(format!(
+            "{} tools exceed the limit of {GPU_MAX_TOOL_PRIMITIVES}",
+            request.tools.len()
+        )));
+    }
+    let max_spp = MAX_WORKGROUPS_PER_DIMENSION * WORKGROUP_SIZE;
+    if request.spp as usize > max_spp {
+        return Err(GpuFrameError::InvalidRequest(format!(
+            "{} samples per pixel exceed the {max_spp} one dispatch holds",
+            request.spp
+        )));
+    }
+    Ok(())
+}
 
 impl GpuFrameRenderer {
     /// Traces `spp` samples per pixel, starting at sample index `sample_offset`, and
@@ -41,20 +90,25 @@ impl GpuFrameRenderer {
     ///
     /// # Errors
     ///
-    /// [`GpuFrameError::UnsupportedEnvironment`] if the scene uses an environment the
-    /// megakernel has no `env_mode` for -- currently unreachable (see that variant's own
-    /// doc comment; HDR maps render on the GPU).
+    /// [`GpuFrameError::InvalidRequest`] if `accum.len()` is not `width * height`, the plane
+    /// list is empty, or the request holds more tools or samples per pixel than one dispatch
+    /// takes; nothing is written and the renderer is untouched.
+    /// [`GpuFrameError::UnsupportedEnvironment`] if the scene's HDR map does not fit one
+    /// storage binding of the device (see that variant's own doc comment).
     /// [`GpuFrameError::TrayVariant`] if the scene carries a Stone Shadow or a Tray Reflection
     /// this renderer cannot bind (the legacy wavefront, or a device short of buffer bindings);
     /// nothing is written.
+    /// [`GpuFrameError::Declined`] if the device rejected the work with a validation or
+    /// out-of-memory error; the renderer stays usable.
     /// [`GpuFrameError::DeviceLost`] if the device stops making forward progress
     /// mid-frame -- see that variant's own doc comment; `renderer::gpu_backend::GpuBackend`
     /// is the caller expected to react to it by suspending GPU rendering, then replacing
     /// this renderer once its recovery cool-down has passed.
     ///
-    /// # Panics
-    ///
-    /// Panics if `accum.len()` is not `width * height`.
+    /// After an `Err` from a frame that had started, `accum` holds the sums of the chunks
+    /// already drained and nothing of the rest. A caller that retries the same sample range
+    /// elsewhere must sum into a scratch buffer and add it only on `Ok`, as
+    /// `renderer::gpu_backend::GpuBackend` does.
     pub fn accumulate(
         &mut self,
         scene: &GpuFrameScene<'_>,
@@ -78,10 +132,6 @@ impl GpuFrameRenderer {
     /// abandoned request, such as a disconnected client, frees the GPU.
     ///
     /// # Errors
-    ///
-    /// Same conditions as [`Self::accumulate`]'s.
-    ///
-    /// # Panics
     ///
     /// Same conditions as [`Self::accumulate`]'s.
     pub fn accumulate_cancellable(
@@ -113,11 +163,8 @@ impl GpuFrameRenderer {
     ///
     /// # Errors
     ///
-    /// Same conditions as [`Self::accumulate`]'s.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `accum.len()` is not `width * height`.
+    /// Same conditions as [`Self::accumulate`]'s; more than `GPU_MAX_TOOL_PRIMITIVES` tools
+    /// is a [`GpuFrameError::InvalidRequest`].
     pub fn accumulate_with_tools(
         &mut self,
         scene: &GpuFrameScene<'_>,
@@ -142,7 +189,7 @@ impl GpuFrameRenderer {
     /// The body behind [`Self::accumulate`] and [`Self::accumulate_cancellable`].
     ///
     /// The pipeline class (one of `super::material_class`'s values) is passed in rather than
-    /// derived from `scene.material`. [`super::equivalence::run_specialisation_equivalence`]
+    /// derived from `scene.material`. `run_specialisation_equivalence`
     /// uses this to force the GENERIC pipeline for a material that [`classify_material`] would
     /// route elsewhere, and the reverse, which is what shows the pipelines agree.
     ///
@@ -151,10 +198,6 @@ impl GpuFrameRenderer {
     /// self-test and for [`Self::accumulate`].
     ///
     /// # Errors
-    ///
-    /// Same conditions as [`Self::accumulate`]'s.
-    ///
-    /// # Panics
     ///
     /// Same conditions as [`Self::accumulate`]'s.
     pub(super) fn accumulate_via_pipeline(
@@ -181,10 +224,6 @@ impl GpuFrameRenderer {
     /// carving tools (`&[]` for a convex one, which is exactly the planar path).
     ///
     /// # Errors
-    ///
-    /// Same conditions as [`Self::accumulate`]'s.
-    ///
-    /// # Panics
     ///
     /// Same conditions as [`Self::accumulate`]'s.
     #[expect(
@@ -245,10 +284,6 @@ impl GpuFrameRenderer {
     ///
     /// Same conditions as [`Self::accumulate`]'s, plus [`GpuFrameError::DeviceLost`] if
     /// this renderer is (or just became) poisoned.
-    ///
-    /// # Panics
-    ///
-    /// Same conditions as [`Self::accumulate`]'s.
     pub(crate) fn accumulate_turn(
         &mut self,
         request: &TurnRequest<'_>,
@@ -266,14 +301,17 @@ impl GpuFrameRenderer {
                 "GPU renderer poisoned: a previous turn unwound without completing".to_string(),
             ));
         }
+        // Before `turn_in_progress` is set, so a request that is wrong on its face cannot poison a
+        // healthy renderer.
+        validate_turn_request(request, accum.len())?;
         self.check_uncaptured_error()?;
         self.turn_in_progress = true;
         timing::begin_turn();
         let result = self.accumulate_turn_body(request, accum, cursor);
         timing::end_turn();
         self.turn_in_progress = false;
-        if matches!(&result, Err(GpuFrameError::DeviceLost(_))) {
-            self.abandon_in_flight();
+        if let Err(error) = &result {
+            self.settle_after_error(error);
         }
         result
     }
@@ -288,19 +326,15 @@ impl GpuFrameRenderer {
     ) -> Result<ChunkTurnOutcome, GpuFrameError> {
         let scene = request.scene;
         let num_pixels = scene.width as usize * scene.height as usize;
-        assert_eq!(
-            accum.len(),
-            num_pixels,
-            "accumulation buffer must have one entry per pixel"
-        );
         if request.spp == 0 || num_pixels == 0 {
             return Ok(ChunkTurnOutcome::Done);
         }
 
-        // GemMaterial::gpu_supported is the crate's routing predicate; a caller assembling
-        // a full scene must consult it before routing to the GPU. Currently unreachable
-        // (unconditionally true), but enforced so a future material kind the megakernel
-        // cannot handle produces an error here rather than a plausible-looking wrong image.
+        // GemMaterial::gpu_supported is the crate's routing predicate (it declines zoned
+        // materials and ones with more absorption bands than the GPU encoding holds); a
+        // caller assembling a full scene must consult it before routing to the GPU. Enforced
+        // here so a material the megakernel cannot handle produces an error rather than a
+        // plausible-looking wrong image.
         if !scene.material.gpu_supported() {
             return Err(GpuFrameError::UnsupportedMaterial(
                 scene.material.name.clone(),
@@ -351,6 +385,7 @@ impl GpuFrameRenderer {
     ///
     /// # Errors
     ///
+    /// [`GpuFrameError::InvalidRequest`] -- the plane list is empty.
     /// [`GpuFrameError::UnsupportedEnvironment`] -- see [`FrameSceneBuffers::ensure`]'s
     /// `# Errors`. [`GpuFrameError::TrayVariant`] -- the scene carries a Stone Shadow or a Tray
     /// Reflection this renderer cannot bind (the legacy wavefront, or a device short of buffer
@@ -363,6 +398,14 @@ impl GpuFrameRenderer {
         let num_pixels = scene.width as usize * scene.height as usize;
 
         let packed = pack_planes_and_tools(scene.planes, request.tools);
+        // The shader takes its plane count from the binding's length and the plane buffer
+        // never shrinks, so an empty list would trace the previous stone. Declined before any
+        // buffer is touched.
+        if packed.is_empty() {
+            return Err(GpuFrameError::InvalidRequest(
+                "the scene has no facet planes".to_string(),
+            ));
+        }
 
         let (
             env_mode,
@@ -658,8 +701,8 @@ impl GpuFrameRenderer {
                 // Chunk i+1 is already queued. If this drain fails, abandon both slots now:
                 // draining chunk i+1 could fail or hang too, and a later chunk reusing chunk
                 // i's slot would submit into a still-mapped buffer.
-                if let Err(err) = self.drain_pending_chunk(prev, state.spp, Some(&mut *accum)) {
-                    self.abandon_in_flight();
+                if let Err(err) = self.drain_pending_chunk(&prev, state.spp, Some(&mut *accum)) {
+                    self.settle_after_error(&err);
                     return Err(err);
                 }
             }
@@ -677,15 +720,15 @@ impl GpuFrameRenderer {
         if let Some(chunk) = pending.take() {
             let mut tail_mark = timing::Mark::now();
             let drain_result = if cancelled {
-                self.drain_pending_chunk(chunk, state.spp, None)
+                self.drain_pending_chunk(&chunk, state.spp, None)
             } else {
-                self.drain_pending_chunk(chunk, state.spp, Some(&mut *accum))
+                self.drain_pending_chunk(&chunk, state.spp, Some(&mut *accum))
             };
             tail_mark.lap_turn(TurnSlot::TailDrain);
             // As above: a failed drain leaves a staging slot mapped, so the renderer must not
             // dispatch again.
             if let Err(err) = drain_result {
-                self.abandon_in_flight();
+                self.settle_after_error(&err);
                 return Err(err);
             }
         }
@@ -740,5 +783,58 @@ impl GpuFrameRenderer {
             staging_buffer,
             params_buf,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        GpuFrameError, MAX_WORKGROUPS_PER_DIMENSION, TurnRequest, WORKGROUP_SIZE,
+        validate_turn_request,
+    };
+    use crate::{
+        optics::{
+            materials::GemMaterial,
+            raytracer::{Camera, LightingPreset},
+        },
+        renderer::gpu::frame::GpuFrameScene,
+    };
+
+    fn invalid(result: &Result<(), GpuFrameError>) -> bool {
+        matches!(result, Err(GpuFrameError::InvalidRequest(_)))
+    }
+
+    #[test]
+    fn a_request_wrong_on_its_face_is_declined_instead_of_asserting() {
+        let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+        let gem = GemMaterial::diamond();
+        let scene = GpuFrameScene {
+            camera: &camera,
+            width: 4,
+            height: 3,
+            planes: &[],
+            facet_finishes: &[],
+            material: &gem,
+            max_bounces: 4,
+            environment: LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
+        };
+        let request = |spp| TurnRequest {
+            scene: &scene,
+            tools: &[],
+            pipeline_class: 1,
+            sample_offset: 0,
+            spp,
+            cancel: None,
+            max_chunks: 1,
+            surface: None,
+            estimator: None,
+        };
+        assert!(validate_turn_request(&request(1), 12).is_ok());
+        assert!(invalid(&validate_turn_request(&request(1), 11)));
+        assert!(invalid(&validate_turn_request(&request(1), 13)));
+        let max_spp = u32::try_from(MAX_WORKGROUPS_PER_DIMENSION * WORKGROUP_SIZE)
+            .expect("one dispatch's tuples fit u32");
+        assert!(validate_turn_request(&request(max_spp), 12).is_ok());
+        assert!(invalid(&validate_turn_request(&request(max_spp + 1), 12)));
     }
 }

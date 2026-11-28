@@ -1,4 +1,4 @@
-//! Persists the Edit sub-tab's dock width, inspector height and section collapse states.
+//! Persists the side panel's Tiers width, inspector height and section collapse states.
 //!
 //! [`apply_editor_layout_from_settings`] restores them at startup and
 //! [`setup_editor_layout_callbacks`] writes them back on every change.

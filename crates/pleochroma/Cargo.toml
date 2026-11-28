@@ -42,9 +42,9 @@ tracing = { workspace = true }
 # tiles on disk, `renderer::path_cache::{compress, persist}`). The desktop app and the CLI
 # enable it; the base crate, the web build and the mobile build never see these. Versions
 # match `pleochroma-net`'s (`zstd` builds its C library with the MSVC toolchain).
-zstd = { version = "0.14.3", optional = true }
-lz4_flex = { version = "0.14.0", optional = true }
-crc32fast = { version = "1.5.4", optional = true }
+zstd = { version = "0.14.5", optional = true }
+lz4_flex = { version = "0.14.2", optional = true }
+crc32fast = { version = "1.5.6", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # `wgpu`'s own default features (`dx12`, `metal`, `gles`, `vulkan`, `webgpu`, ...) --
@@ -87,20 +87,20 @@ js-sys = "0.3.107"
 wasm-bindgen = "0.2.130"
 
 [dev-dependencies]
-# Used only by examples/meet_solver_validation.rs, which validates
-# geometry::meet_solver against a real design corpus by reading a
+# Used only by examples/meet_solver_validation/ and examples/meet_oracle_probe/, which
+# validate geometry::meet_solver against a real design corpus by reading a
 # facet_diagrams.sqlite catalogue directly. A dev-dependency, so it never reaches a
-# built binary -- see that example's own doc comment for why that validation cannot
-# live in this crate's test suite instead.
+# built binary -- see the meet_solver_validation example's own doc comment for why that
+# validation cannot live in this crate's test suite instead.
 rusqlite = { workspace = true }
 # Parses and validates every WGSL shader (the three build.rs-generated transport
 # units and the standalone check kernels) in `renderer::gpu::shader_validation_tests`.
 # Nothing else validates WGSL before a pipeline is created at runtime, so without
 # this a syntax error in a shader only surfaces on a machine with a GPU. Pinned to
 # the same version `wgpu` bundles so accepted syntax matches what runs.
-naga = { version = "30.0.1", default-features = false, features = ["wgsl-in"] }
-# `examples/gpu_equivalence_harness.rs` installs a `fmt` subscriber
-# at `warn` level so a `tracing::error!` from `GpuContext::acquire_async`'s
+naga = { version = "30.0.2", default-features = false, features = ["wgsl-in"] }
+# `examples/gpu_equivalence_harness/` and `examples/gpu_golden_capture/` install a `fmt`
+# subscriber at `warn` level so a `tracing::error!` from `GpuContext::acquire_async`'s
 # `on_uncaptured_error` handler (the actual wgpu validation error text) is printed
 # instead of silently discarded -- see that example's `main` and
 # `GpuContext::last_uncaptured_error`.
@@ -111,6 +111,12 @@ divan = { workspace = true }
 [features]
 default = []
 gpu = ["dep:wgpu", "dep:pollster"]
+# The GPU self-test code: the `*_check` modules, `renderer::gpu::{zoned_cases, z_stats}`, the frame
+# equivalence runners (`renderer::gpu::frame::run_*_equivalence`) and the blocking
+# `renderer::gpu::compute::{readback, dispatch_and_wait}` helpers. Needed by
+# `examples/gpu_equivalence_harness` and the integration tests that call them; the unit tests of this
+# crate (`cfg(test)`) always have them. Off by default, and never enabled by the applications.
+gpu-self-test = ["gpu"]
 # Loads Radiance `.hdr` equirectangular environment maps for
 # `renderer::env_map::EnvironmentMap`, and turns on `render_setup::png_encode`
 # (in-memory PNG+ICC encoding for wide-gamut export). Off by default so the base
@@ -149,12 +155,14 @@ name = "gpu_equivalence_harness"
 # Needs a real GPU adapter (see the example's own doc comment) -- `cargo check
 # --workspace --all-targets` / `cargo test` without `--features gpu` must skip
 # building it entirely, not merely skip running it, since `renderer::gpu` (which it
-# imports) doesn't exist without the feature either.
-required-features = ["gpu"]
+# imports) doesn't exist without the feature either. `gpu-self-test` gates the
+# `renderer::gpu` check modules it runs. Add `stone-shadow` to qualify the tray-shadow checks too.
+required-features = ["gpu", "gpu-self-test"]
 
 [[example]]
 name = "gpu_golden_capture"
-required-features = ["gpu"]
+# `gpu-self-test` gates `renderer::gpu::z_stats` and `zoned_cases`, which it uses.
+required-features = ["gpu", "gpu-self-test"]
 
 [[example]]
 name = "ew_kernel_probe"
@@ -188,6 +196,24 @@ harness = false
 [[bench]]
 name = "diagnostic_image"
 harness = false
+
+[[bench]]
+name = "shadow_build"
+harness = false
+required-features = ["stone-shadow"]
+
+[[bench]]
+name = "carve_tools"
+harness = false
+
+[[bench]]
+name = "pleochroic_tone"
+harness = false
+
+[[bench]]
+name = "gpu_host"
+harness = false
+required-features = ["gpu"]
 
 [lints]
 workspace = true

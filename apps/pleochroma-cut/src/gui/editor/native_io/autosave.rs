@@ -257,9 +257,9 @@ pub(super) fn write_autosave(path: &Path, native_toml: &str) -> Result<(), Strin
         let cleanup = std::fs::remove_file(&tmp)
             .err()
             .filter(|cleanup_error| cleanup_error.kind() != std::io::ErrorKind::NotFound);
-        let cleanup_context = cleanup
-            .map(|cleanup_error| format!("; also failed to remove staged file: {cleanup_error}"))
-            .unwrap_or_default();
+        let cleanup_context = cleanup.map_or_default(|cleanup_error| {
+            format!("; also failed to remove staged file: {cleanup_error}")
+        });
         return Err(format!(
             "Failed to write and sync staged recovery file {} for {}: {error}{cleanup_context}",
             tmp.display(),
@@ -270,9 +270,9 @@ pub(super) fn write_autosave(path: &Path, native_toml: &str) -> Result<(), Strin
         let cleanup = std::fs::remove_file(&tmp)
             .err()
             .filter(|cleanup_error| cleanup_error.kind() != std::io::ErrorKind::NotFound);
-        let cleanup_context = cleanup
-            .map(|cleanup_error| format!("; also failed to remove staged file: {cleanup_error}"))
-            .unwrap_or_default();
+        let cleanup_context = cleanup.map_or_default(|cleanup_error| {
+            format!("; also failed to remove staged file: {cleanup_error}")
+        });
         return Err(format!(
             "Failed to publish staged recovery file {} as {}: {error}{cleanup_context}",
             tmp.display(),

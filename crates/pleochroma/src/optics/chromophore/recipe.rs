@@ -25,6 +25,11 @@ pub struct ColorRecipe {
     pub reference_path_mm: f32,
     /// Budgeted absorption bands; rendering reads these, so they are the single source of truth.
     pub resolved_bands: ResolvedBands,
+    /// Growth chemistry: with it, a host with a Fermi model takes the charge states from the
+    /// Fermi level ([`super::fermi`]); without it (every older recipe) the fixed valence split
+    /// and the treatments' effects apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fermi: Option<super::fermi::FermiInput>,
 }
 
 impl ColorRecipe {
@@ -39,6 +44,7 @@ impl ColorRecipe {
             strength: 1.0,
             reference_path_mm: 5.0,
             resolved_bands: ResolvedBands::default(),
+            fermi: None,
         }
     }
 
@@ -84,6 +90,7 @@ impl ColorRecipe {
         };
         let selectable = catalogue.selectable_elements(&self.host);
         let before = self.entries.clone();
+        self.merge_duplicate_entries();
         // Which elements are present gates the treatments' `requires`; read it before editing.
         let present: BTreeSet<String> = self
             .entries
@@ -115,13 +122,26 @@ impl ColorRecipe {
         before.iter().filter(|b| !self.entries.contains(b)).count()
     }
 
-    /// Gets an entry amount, or 0.0 if absent.
+    /// Gets an entry amount, or 0.0 if absent. A recipe read from a file may hold several entries
+    /// of one id; their amounts add up, as `resolve` reads them.
     #[must_use]
     pub fn amount(&self, id: &str) -> f64 {
-        self.entries
-            .iter()
-            .find(|e| e.id == id)
-            .map_or(0.0, |e| e.amount)
+        let mut found = self.entries.iter().filter(|e| e.id == id);
+        found.next().map_or(0.0, |first| {
+            first.amount + found.map(|e| e.amount).sum::<f64>()
+        })
+    }
+
+    /// Folds the entries of one id into the first of them, adding their amounts.
+    fn merge_duplicate_entries(&mut self) {
+        let mut merged: Vec<RecipeEntry> = Vec::with_capacity(self.entries.len());
+        for entry in self.entries.drain(..) {
+            match merged.iter_mut().find(|m| m.id == entry.id) {
+                Some(first) => first.amount += entry.amount,
+                None => merged.push(entry),
+            }
+        }
+        self.entries = merged;
     }
 
     /// Removes an entry by ID.
@@ -274,7 +294,7 @@ pub enum ResolveError {
 impl std::fmt::Display for ResolveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::HostNotFound(h) => write!(f, "Host crystal '{h}' not found in catalogue"),
+            Self::HostNotFound(h) => write!(f, "Host crystal '{h}' not found in catalog"),
             Self::NonFinite(what) => write!(f, "Non-finite value in color recipe: {what}"),
             Self::EndMemberSumExceeded(sum) => write!(f, "End-member fractions sum to {sum} > 1"),
         }

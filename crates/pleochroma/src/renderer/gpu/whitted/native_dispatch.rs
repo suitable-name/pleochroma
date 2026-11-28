@@ -246,7 +246,7 @@ impl Pending {
         for xyz in floats.as_chunks::<3>().0 {
             let value = Vec3::new(xyz[0], xyz[1], xyz[2]);
             if !value.is_finite() {
-                return Err(WhittedGpuError::DeviceLost(
+                return Err(WhittedGpuError::NonFinite(
                     "Ray-Traced GPU returned non-finite output".into(),
                 ));
             }
@@ -330,6 +330,13 @@ impl WhittedGpuRenderer {
         let started = Instant::now();
         let result = self.trace_ranges(scene, &ranges, cancel)?;
         if let Some(values) = &result {
+            // The caller advances by `values.len()`: it holds exactly the ranges' pixels.
+            let expected: usize = ranges.iter().map(|range| range.pixels as usize).sum();
+            if values.len() != expected {
+                return Err(WhittedGpuError::Declined(
+                    "Ray-Traced readback has the wrong pixel count".into(),
+                ));
+            }
             let tuples = values.len() as u128 * u128::from(remaining.spp);
             self.timing
                 .observe(started.elapsed().as_nanos(), tuples, chunk);
@@ -391,6 +398,16 @@ impl WhittedGpuRenderer {
         ranges: &[WhittedGpuRange],
         cancel: &dyn Fn() -> bool,
     ) -> Result<Option<Vec<Vec3>>, WhittedGpuError> {
+        // A slot this turn does not use would keep the previous scene's buffers bound.
+        for slot in self.slots.iter_mut().flatten() {
+            if slot
+                .binding
+                .as_ref()
+                .is_some_and(|(id, _)| *id != scene.upload_id)
+            {
+                slot.binding = None;
+            }
+        }
         let mut pending = Vec::with_capacity(2);
         let mut first_trace = (self.traced_upload != scene.upload_id)
             .then(|| FirstTrace::begin(self.traced_upload == 0));

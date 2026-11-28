@@ -26,8 +26,8 @@
 //! uploaded as one storage buffer (tile words back to back) plus a small table of tile word
 //! offsets. The video-memory tier keeps every uploaded slab resident across passes; the
 //! system-RAM tier uploads slab `s + 1` while slab `s` shades and drops slab `s` after it.
-//! Uploads use `Queue::write_buffer`, which orders the copy before every later submission, so
-//! the output of a pass never depends on when an upload happens. Phase A runs on worker threads
+//! Uploads fill the buffer's creation mapping, whose unmap is ordered before every later
+//! submission, so the output of a pass never depends on when an upload happens. Phase A runs on worker threads
 //! ahead of the pass (`GpuPathCache::with_prefetch`).
 //!
 //! # Residual completion

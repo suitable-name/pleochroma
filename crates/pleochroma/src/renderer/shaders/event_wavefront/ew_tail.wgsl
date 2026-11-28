@@ -19,8 +19,8 @@ fn ew_tail(@builtin(global_invocation_id) gid: vec3<u32>) {
     ew_hit_store(i, h);
 
     if (r == PHASE_TERMINATE) {
-        ray_core[i].ray_meta.z = TAG_FINALIZE;
+        ew_set_tag(i, TAG_FINALIZE);
     } else {
-        ray_core[i].ray_meta.z = TAG_EXTEND;
+        ew_set_tag(i, TAG_EXTEND);
     }
 }

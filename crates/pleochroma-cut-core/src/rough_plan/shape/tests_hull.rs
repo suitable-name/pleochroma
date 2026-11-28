@@ -3,7 +3,7 @@
 use glam::DVec3;
 
 use super::{
-    HullError, MAX_HULL_PLANES, RoughBase, RoughModel, ShapeError,
+    HullError, MAX_HULL_PLANES, RoughBase, RoughCut, RoughModel, ShapeError,
     hull::{
         BUILT_SCALED_CAP, OUTLINE_PLANES, built_scaled_copies, import_hull, import_mesh, is_built,
         is_registered, mesh,
@@ -60,7 +60,7 @@ fn a_scaled_hull_scales_the_volume_cubically() {
             .expect("m")
             .volume_mm3
     };
-    let ratio = volume(base.scaled(2.0)) / volume(base);
+    let ratio = volume(base.try_scaled(2.0).expect("scales")) / volume(base);
     assert!((ratio - 8.0).abs() < 1e-6, "ratio {ratio}");
 }
 
@@ -84,7 +84,7 @@ fn many_scalings_of_a_mesh_keep_a_bounded_number_of_copies_and_every_id_valid() 
     let mut history = vec![(root, 1.0_f64)];
     for _ in 0..30 {
         let (last, total) = *history.last().expect("a base");
-        history.push((last.scaled(1.02), total * 1.02));
+        history.push((last.try_scaled(1.02).expect("scales"), total * 1.02));
         assert!(built_scaled_copies() <= BUILT_SCALED_CAP);
     }
     // Far more copies than the cap were made, so most are no longer built.
@@ -114,7 +114,7 @@ fn many_scalings_of_a_mesh_keep_a_bounded_number_of_copies_and_every_id_valid() 
         })
         .collect();
     assert_eq!(ids.len(), history.len());
-    assert_eq!(root.scaled(1.02), history[1].0);
+    assert_eq!(root.try_scaled(1.02), Some(history[1].0));
 }
 
 #[test]
@@ -127,7 +127,7 @@ fn validating_a_base_does_not_build_a_dropped_scaled_copy_again() {
     let mut copies = vec![root];
     for factor in [1.011, 1.012, 1.013, 1.014, 1.015, 1.016] {
         let last = *copies.last().expect("a base");
-        copies.push(last.scaled(factor));
+        copies.push(last.try_scaled(factor).expect("scales"));
     }
     // Six copies went through a list that keeps four built, so the first is dropped.
     let first = copies[1];
@@ -145,7 +145,7 @@ fn validating_a_base_does_not_build_a_dropped_scaled_copy_again() {
         y_mm: 1.0,
         z_mm: 1.0,
     };
-    assert_eq!(unknown.validate(), Err(ShapeError::NothingLeft));
+    assert_eq!(unknown.validate(), Err(ShapeError::OutlineUnavailable));
     assert!(!is_registered(0xdead_beef_u64));
     // The copy still resolves when something does need it: its planes build it again.
     let planes = first.to_halfspaces(true).expect("planes");
@@ -155,8 +155,11 @@ fn validating_a_base_does_not_build_a_dropped_scaled_copy_again() {
 #[test]
 fn scaling_a_convex_hull_twice_is_one_scaling_by_the_product() {
     let base = import_hull(&box_points(2.0, 3.0, 4.0, DVec3::ZERO)).expect("hull");
-    let twice = base.scaled(2.0).scaled(1.5);
-    assert_eq!(twice, base.scaled(2.0 * 1.5));
+    let twice = base
+        .try_scaled(2.0)
+        .and_then(|doubled| doubled.try_scaled(1.5))
+        .expect("scales");
+    assert_eq!(twice, base.try_scaled(2.0 * 1.5).expect("scales"));
     let volume = |b: RoughBase| {
         RoughModel::new(b, Vec::new())
             .measure()
@@ -164,21 +167,6 @@ fn scaling_a_convex_hull_twice_is_one_scaling_by_the_product() {
             .volume_mm3
     };
     assert!((volume(twice) / volume(base) - 27.0).abs() < 1e-6);
-}
-
-#[test]
-fn scaling_an_unregistered_hull_or_by_a_bad_factor_changes_nothing() {
-    let base = import_hull(&box_points(2.0, 3.0, 4.0, DVec3::ZERO)).expect("hull");
-    for factor in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-        assert_eq!(base.scaled(factor), base, "factor {factor}");
-    }
-    let unknown = RoughBase::Hull {
-        id: 0xdead_beef,
-        x_mm: 1.0,
-        y_mm: 1.0,
-        z_mm: 1.0,
-    };
-    assert_eq!(unknown.scaled(2.0), unknown);
 }
 
 #[test]
@@ -192,6 +180,121 @@ fn flat_and_non_finite_points_are_refused() {
         DVec3::new(0.0, 0.0, f64::NAN),
     ];
     assert_eq!(import_hull(&bad), Err(HullError::NotFinite));
+}
+
+#[test]
+fn fewer_than_four_points_are_refused_without_a_panic() {
+    assert_eq!(import_hull(&[]), Err(HullError::Flat));
+    assert_eq!(import_hull(&[DVec3::ONE]), Err(HullError::Flat));
+    assert_eq!(import_hull(&[DVec3::ZERO, DVec3::X]), Err(HullError::Flat));
+    assert_eq!(
+        import_hull(&[DVec3::ZERO, DVec3::X, DVec3::Y]),
+        Err(HullError::Flat)
+    );
+    assert!(import_mesh(&[], &[]).is_err());
+    assert!(import_mesh(&[DVec3::ZERO, DVec3::X, DVec3::Y], &[]).is_err());
+}
+
+#[test]
+fn a_stray_vertex_that_no_face_uses_does_not_change_a_convex_rough() {
+    let (points, tris) = parse_obj(CUBE_OBJ);
+    let (clean, note) = import_mesh(&points, &tris).expect("a cube imports");
+    assert_eq!(note, None);
+    let mut with_stray = points;
+    with_stray.push(DVec3::new(50.0, -40.0, 60.0));
+    let (strayed, note) = import_mesh(&with_stray, &tris).expect("the stray is ignored");
+    assert_eq!(note, None);
+    for (a, b) in strayed
+        .bounding_box_extents()
+        .into_iter()
+        .zip(clean.bounding_box_extents())
+    {
+        assert!((a - b).abs() < 1e-9, "{a} against {b}");
+    }
+    assert_eq!(strayed.to_halfspaces(true).expect("planes").len(), 6);
+}
+
+#[test]
+fn a_large_cloud_on_a_curved_surface_is_refused_quickly() {
+    // 50,000 points on a sphere: the hull has about 100,000 faces. The refusal comes from the
+    // quickhull's face count, without the quadratic exact hull.
+    let n = 50_000_u32;
+    let golden = std::f64::consts::PI * (3.0 - 5.0_f64.sqrt());
+    let points: Vec<DVec3> = (0..n)
+        .map(|i| {
+            let z = 1.0 - 2.0 * (f64::from(i) + 0.5) / f64::from(n);
+            let ring = z.mul_add(-z, 1.0).sqrt();
+            let angle = golden * f64::from(i);
+            DVec3::new(ring * angle.cos(), ring * angle.sin(), z) * 10.0
+        })
+        .collect();
+    assert!(matches!(
+        import_hull(&points),
+        Err(HullError::TooComplex(faces)) if faces > MAX_HULL_PLANES
+    ));
+}
+
+#[test]
+fn a_hull_that_cannot_be_scaled_is_not_scaled_in_part() {
+    let base = import_hull(&box_points(2.0, 3.0, 4.0, DVec3::ZERO)).expect("hull");
+    assert!(base.try_scaled(2.0).is_some());
+    for factor in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(base.try_scaled(factor), None, "factor {factor}");
+    }
+    let unknown = RoughBase::Hull {
+        id: 0xdead_beef_u64,
+        x_mm: 1.0,
+        y_mm: 1.0,
+        z_mm: 1.0,
+    };
+    assert_eq!(unknown.try_scaled(2.0), None);
+    let cut = RoughCut::Face {
+        normal: [1.0, 0.0, 0.0],
+        depth_mm: 1.0,
+    };
+    let model = RoughModel::new(unknown, vec![cut]);
+    // No half-scaled model: the cut's depth is not doubled beside an unscaled base.
+    assert_eq!(model.try_scaled(2.0), None);
+    let block = RoughBase::Block {
+        x_mm: 1.0,
+        y_mm: 1.0,
+        z_mm: 1.0,
+    };
+    assert_eq!(block.try_scaled(0.0), None);
+}
+
+#[test]
+fn the_volume_of_a_mesh_rough_does_not_depend_on_the_order_of_its_cuts() {
+    let (points, tris) = parse_obj(C_SHAPE_OBJ);
+    let (base, _) = import_mesh(&points, &tris).expect("imports");
+    let cuts = [
+        RoughCut::Face {
+            normal: [1.0, 1.0, 0.0],
+            depth_mm: 1.7,
+        },
+        RoughCut::Face {
+            normal: [0.0, 1.0, 1.0],
+            depth_mm: 2.3,
+        },
+        RoughCut::Face {
+            normal: [1.0, 0.0, -1.0],
+            depth_mm: 1.1,
+        },
+    ];
+    let measure = |order: [usize; 3]| {
+        RoughModel::new(base, order.map(|i| cuts[i].clone()).to_vec())
+            .measure()
+            .expect("measures")
+    };
+    let first = measure([0, 1, 2]);
+    for order in [[2, 1, 0], [1, 2, 0], [0, 2, 1]] {
+        let other = measure(order);
+        assert_eq!(
+            first.volume_mm3.to_bits(),
+            other.volume_mm3.to_bits(),
+            "{order:?}"
+        );
+    }
 }
 
 #[test]
@@ -218,6 +321,48 @@ fn the_corners_of_a_hull_come_back_for_saving() {
         }
         .hull_corners(),
         None
+    );
+}
+
+/// A face cut on a scan with a simplified outline is measured from the scan's own surface. The
+/// outline's corners lie outside the scan, so a depth measured from them leaves the cut
+/// shallower than the depth entered.
+#[test]
+fn a_face_cut_on_a_simplified_scan_is_measured_from_the_scan() {
+    let (points, tris) = pebble_scan(5, 1);
+    let (base, _) = import_mesh(&points, &tris).expect("a large scan imports");
+    let RoughBase::Hull { id, .. } = base else {
+        panic!("not a hull");
+    };
+    let scan = mesh(id).expect("a smooth scan keeps its mesh");
+
+    let normal = DVec3::new(1.0, 1.0, 1.0).normalize();
+    let outermost = |points: &[DVec3]| {
+        points
+            .iter()
+            .map(|point| normal.dot(*point))
+            .fold(f64::NEG_INFINITY, f64::max)
+    };
+    let surface = outermost(scan.outer_vertices());
+    let outline = outermost(&base.vertices(false).expect("the outline's corners"));
+    assert!(
+        outline > surface + 1e-6,
+        "the outline holds air along the cut's normal: {outline} against {surface}"
+    );
+
+    let model = RoughModel::new(
+        base,
+        vec![RoughCut::Face {
+            normal: [1.0, 1.0, 1.0],
+            depth_mm: 1.0,
+        }],
+    );
+    let planes = model.halfspaces().expect("planes");
+    let (cut_normal, cut_offset) = *planes.last().expect("the cut's plane comes last");
+    assert!((cut_normal - normal).length() < 1e-12);
+    assert!(
+        (cut_offset - (surface - 1.0)).abs() < 1e-9,
+        "the cut sits at {cut_offset}, not 1 mm below the scan's surface at {surface}"
     );
 }
 

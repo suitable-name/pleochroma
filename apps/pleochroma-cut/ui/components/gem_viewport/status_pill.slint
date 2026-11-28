@@ -29,19 +29,23 @@ export component TraceNoteChip inherits Rectangle {
 }
 
 // The render's own status, bottom right: a pause or resume button, the stage, "96 / 256 samples"
-// and the time left. Amber while paused, or held still by an export or a catalogue batch; the
-// button is disabled then, so a click cannot flip the user's own pause behind the shown state.
-// The button is path-traced only (`live_view_mode == 1`): the ray tracer has nothing to pause.
+// and the time left. Amber while paused, or held still by an export, a catalogue batch or a running
+// action (`hold`); the button is disabled then, so a click cannot flip the user's own pause behind
+// the shown state. The button is path-traced only (`has_button`): the ray tracer has nothing to
+// pause.
 export component StatusPill inherits KitGlass {
     in property <bool> narrow: false;
+    // The pause button shows: a Path-Traced picture is on screen.
+    in property <bool> has_button: false;
+    // Why a running action holds the render still (`ViewportModel.render_hold_reason`), "" for none.
+    in property <string> hold: "";
 
     // A running catalogue batch (tilt sweep or preview render) suspends the live tracer like an
     // explicit pause. Same property as `batch_suspends_tracer` in `solid_viewport/toolbar.slint`.
     property <bool> batch_suspends_tracer: BatchModel.tilt_batch_running || BatchModel.preview_batch_running;
-    property <bool> pause_displayed: ViewportModel.render_paused || ExportModel.is_exporting || root.batch_suspends_tracer;
-    property <bool> has_button: ViewportModel.live_view_mode == 1;
+    property <bool> pause_displayed: root.hold != "" || ViewportModel.render_paused || ExportModel.is_exporting || root.batch_suspends_tracer;
     // The accessible name of the button: the state, as the old toolbar button announced it.
-    property <string> state_label: ViewportModel.render_paused ? "Paused" : (ExportModel.is_exporting ? "Exporting" : (root.batch_suspends_tracer ? "Paused (Batch)" : "Live"));
+    property <string> state_label: root.hold != "" ? root.hold : (ViewportModel.render_paused ? "Paused" : (ExportModel.is_exporting ? "Exporting" : (root.batch_suspends_tracer ? "Paused (Batch)" : "Live")));
     property <string> stage_text: root.pause_displayed ? root.state_label : (ViewportModel.render_progress_visible ? ViewportModel.render_progress_stage : "Live");
 
     height: 36px;
@@ -64,7 +68,7 @@ export component StatusPill inherits KitGlass {
                 accessible-role: AccessibleRole.button;
                 accessible-label: root.state_label;
                 accessible-description: root.pause_displayed && !ViewportModel.render_paused
-                    ? "The live render is held still while an export or a catalogue batch runs."
+                    ? "The live render is held still while an action, an export or a catalog batch runs."
                     : (ViewportModel.render_paused ? "Resume the live render." : "Pause the live render. While paused the picture stops improving, which frees the processor.");
                 accessible-checkable: true;
                 accessible-checked: root.pause_displayed;
@@ -77,7 +81,7 @@ export component StatusPill inherits KitGlass {
                 }
 
                 Tooltip { text: root.pause_displayed && !ViewportModel.render_paused
-                    ? @markdown("The live render is held still while an export or a catalogue batch runs.")
+                    ? @markdown("The live render is held still while an action, an export or a catalog batch runs.")
                     : (ViewportModel.render_paused ? @markdown("Resume the live render.") : @markdown("Pause the live render. While paused the picture stops improving, which frees the processor.")); }
                 pause_focus := FocusScope {
                     enabled: pause_touch.enabled;
@@ -101,7 +105,7 @@ export component StatusPill inherits KitGlass {
                 // Disabled during an export or a batch: the button shows a state that is not
                 // `render_paused`, and a click must not change the user's real pause state.
                 pause_touch := TouchArea {
-                    enabled: !ExportModel.is_exporting && !root.batch_suspends_tracer;
+                    enabled: root.hold == "" && !ExportModel.is_exporting && !root.batch_suspends_tracer;
                     mouse-cursor: self.enabled ? MouseCursor.pointer : MouseCursor.default;
                     clicked => {
                         ViewportModel.render_paused = !ViewportModel.render_paused;
@@ -111,7 +115,7 @@ export component StatusPill inherits KitGlass {
             }
         }
         Text {
-            max-width: 170px;
+            max-width: root.hold != "" ? 280px : 170px;
             text: root.stage_text;
             font-size: 12px;
             font-weight: 600;

@@ -30,8 +30,37 @@ use pleochroma_cut_core::{
 };
 use pleochroma_solid::preview::StoneGeometryBuf;
 use slint::ComponentHandle;
-use std::sync::{Arc, Mutex};
+use std::{
+    cell::Cell,
+    sync::{Arc, Mutex},
+};
 use tracing::info;
+
+thread_local! {
+    /// The library row whose picture the cutter turned down, see [`decline_picture_of`].
+    static DECLINED_PICTURE: Cell<Option<i64>> = const { Cell::new(None) };
+}
+
+/// Records that the cutter asked for the editor's design while library row `entry_id` was the
+/// selected one ("Back to <name>", or a command that works on the editor's design).
+///
+/// The row's planes are built in the background and can still be on their way then. Without
+/// this they would land afterwards and put the view-only row back over the design the cutter
+/// had just asked for. [`apply_reconstructed_planes`] leaves the picture alone for this row
+/// until the next detail load begins ([`picture_asked_for`]).
+pub(in crate::gui) fn decline_picture_of(entry_id: i64) {
+    DECLINED_PICTURE.with(|cell| cell.set(Some(entry_id)));
+}
+
+/// A detail load begins, so its row's picture is wanted: no row is turned down any more.
+pub(super) fn picture_asked_for() {
+    DECLINED_PICTURE.with(|cell| cell.set(None));
+}
+
+/// Whether the picture of row `entry_id` was turned down since its detail load began.
+fn picture_declined(entry_id: i64) -> bool {
+    DECLINED_PICTURE.with(Cell::get) == Some(entry_id)
+}
 
 /// The material and size a catalogue design's own file records.
 ///
@@ -56,7 +85,7 @@ impl DesignFileMaterial {
     /// diameter, or `0.0` -- "not set", the 7 mm the built-in colors are tuned for.
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "a girdle diameter in millimetres is a small positive value; f32 is the viewport precision"
+        reason = "a girdle diameter in millimeters is a small positive value; f32 is the viewport precision"
     )]
     pub(super) fn stone_width_mm(&self) -> f32 {
         self.girdle_mm
@@ -162,7 +191,9 @@ pub(super) fn remote_tools(
         .copied()
         .map(GpuFacetPlane::to_halfspace_f64)
         .collect();
+    // A remote record carries no design file, so its rows were written before frame `v1`.
     crate::gui::editor::tools_from_table_rows(
+        pleochroma_cut_core::design::ConcaveFrame::V0,
         rows.iter().map(|row| ConcaveTableRow {
             facet: &row.facet,
             angle: &row.angle,
@@ -328,6 +359,11 @@ pub(super) fn apply_reconstructed_planes(
     entry_id: i64,
     input: ReconstructedPlanesInput<'_>,
 ) {
+    // The cutter asked for the editor's design while these planes were on their way: they leave
+    // the picture, its material and a job's view alone.
+    if picture_declined(entry_id) {
+        return;
+    }
     let ReconstructedPlanesInput {
         shape,
         index_gear,
@@ -368,17 +404,31 @@ pub(super) fn apply_reconstructed_planes(
     // An explicit Library selection takes the viewport, also from a design loaded in the
     // editor, which reclaims it on its next load or edit. The planes and tools go in
     // together, so they never mix two designs. A planar design claims no tools.
-    let claimed = claim_catalogue_stone(
-        &mut ctx,
-        entry_id,
-        StoneGeometryBuf {
-            planes,
-            tools,
-            placements: tool_placements,
-            frosted,
-        },
-        Some((gear_teeth, gear_reference_angle)),
-    );
+    // A click opens the row for editing, and this row's own planes can land after the opened
+    // design has. The editor's design of this very row (with or without unsaved changes: the row a
+    // design came from never covers it) then keeps the picture, so the view-only row is not put
+    // back over it.
+    let editor_holds_row = crate::gui::editor::editor_holds_row(entry_id);
+    let held_by_editor = matches!(ctx.planes_owner, PlanesOwner::Editor { .. }) && editor_holds_row;
+    let claimed = !held_by_editor
+        && claim_catalogue_stone(
+            &mut ctx,
+            entry_id,
+            StoneGeometryBuf {
+                planes,
+                tools,
+                placements: tool_placements,
+                frosted,
+            },
+            Some((gear_teeth, gear_reference_angle)),
+        );
+    // The planes can also land between the opened design and its first solve: the editor holds
+    // the row but does not own the picture yet. The row then shows the stone until that solve
+    // lands, and the claim leaves no take-over mark, so the solve is not held off the picture
+    // (`RenderContext::library_took_over_since`).
+    if claimed && editor_holds_row {
+        ctx.catalogue_over_generation = None;
+    }
     let (resolved_material, c_axis_available, stone_width_mm) = if claimed {
         let resolved = apply_catalogue_material(
             &mut ctx,
@@ -405,8 +455,9 @@ pub(super) fn apply_reconstructed_planes(
             .material_override
             .as_ref()
             .is_some_and(is_c_axis_override_available);
-        // The viewport now shows a Library row, drawn whole: Live Render drops its
-        // "Cut: ..." pill (the Cut slider belongs to the editor's design).
+        // The viewport now shows a Library row, drawn whole: the picture drops its
+        // "Cut: ..." pill (the Cut slider belongs to the editor's design), and the Diagram, which
+        // needs the editor's design, gives way to Solid (see `push_viewport_owner`).
         crate::gui::editor::push_viewport_owner(ui, ctx.planes_owner);
         (resolved, c_axis_available, ctx.stone_width_mm)
     } else {
@@ -625,6 +676,24 @@ pub fn reconstruct_planes(
         StandardGemCuts::from_database_angles(facet_specs, gear_num)
     } else {
         StandardGemCuts::standard_round_brilliant()
+    }
+}
+
+#[cfg(test)]
+mod declined_picture_tests {
+    use super::{decline_picture_of, picture_asked_for, picture_declined};
+
+    /// "Back to <name>" turns down the planes of the row selected then, and only that row's; the
+    /// next detail load asks for a picture again.
+    #[test]
+    fn a_declined_row_stays_declined_until_the_next_load() {
+        picture_asked_for();
+        assert!(!picture_declined(7));
+        decline_picture_of(7);
+        assert!(picture_declined(7));
+        assert!(!picture_declined(8), "another row's planes still draw");
+        picture_asked_for();
+        assert!(!picture_declined(7));
     }
 }
 

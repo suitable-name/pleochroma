@@ -18,6 +18,9 @@ pub mod detail;
 pub mod entry;
 /// Parsing for the scraped `facets_count` field -- see [`facets::parse_facets_count`].
 pub mod facets;
+/// The set of catalogue fields a re-import treats on their own -- see
+/// [`field_set::FieldSet`].
+pub mod field_set;
 /// One attachment's bytes plus its display-only metadata counterpart -- see
 /// [`file::AttachedFile`].
 pub mod file;
@@ -68,4 +71,5 @@ pub mod tilt_curves;
 /// Rough colour and colour zoning side-table rows -- see [`zoning::RoughColourRow`].
 pub mod zoning;
 
+pub use field_set::FieldSet;
 pub use shapes::DEFAULT_SHAPES;

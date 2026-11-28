@@ -69,14 +69,14 @@ impl Film<'_> {
         Ok(())
     }
 
-    /// Switches to Live Render with its pill, unless the view is already there.
-    fn jobs_ensure_live_render(&mut self) -> Result<(), String> {
-        if self.ui.get_active_tab() == 0 && self.ui.get_render_view_tab() == 0 {
+    /// Switches to the Design place with its pill, unless the place is already showing.
+    fn jobs_ensure_design_place(&mut self) -> Result<(), String> {
+        if self.ui.get_active_tab() == 0 {
             return Ok(());
         }
-        self.film_command("view.live_render")?;
-        if self.ui.get_active_tab() != 0 || self.ui.get_render_view_tab() != 0 {
-            return Err("render jobs: the Live Render pill did not open Live Render".into());
+        self.film_command("view.design")?;
+        if self.ui.get_active_tab() != 0 {
+            return Err("render jobs: the Design pill did not open the Design place".into());
         }
         Ok(())
     }
@@ -95,18 +95,22 @@ impl Film<'_> {
         Ok(())
     }
 
-    /// Step "Open the export dialog": the Export button of the Live Render toolbar.
+    /// Step "Open the export dialog": the Export button of the picture's toolbar opens the Export
+    /// menu, and its "Picture…" row opens the dialog.
     pub(super) fn film_render_export_open(&mut self) -> Result<(), String> {
         self.jobs_clear_inherited()?;
-        self.jobs_ensure_live_render()?;
+        self.jobs_ensure_design_place()?;
         let model = self.ui.global::<ExportModel>();
         if model.get_is_open() {
             return Err("render jobs: the export dialog is already open".into());
         }
         let export = self.jobs_button("Export", None)?;
         self.click_and_invoke(&export)?;
+        self.hold(pacing::MENU_HOLD)?;
+        let picture = self.jobs_button("Picture\u{2026}", Some("ExportMenu"))?;
+        self.click_and_invoke(&picture)?;
         if !pacing::wait_real(pacing::STEP_TIMEOUT, || model.get_is_open()) {
-            return Err("render jobs: Export did not open the export dialog".into());
+            return Err("render jobs: Export, Picture did not open the export dialog".into());
         }
         self.hold(pacing::RESULT_HOLD)
     }
@@ -141,8 +145,8 @@ impl Film<'_> {
         self.hold(pacing::RESULT_HOLD)
     }
 
-    /// Step "Queue a picture" of the queue lesson: Live Render, the export dialog, Add to Queue,
-    /// and Close, so the Render Jobs window can be opened next.
+    /// Step "Queue a picture" of the queue lesson: the Design place, the export dialog, Add to
+    /// Queue, and Close, so the Render Jobs window can be opened next.
     pub(super) fn film_render_job_queue_picture(&mut self) -> Result<(), String> {
         self.film_render_export_open()?;
         self.film_render_job_add()?;

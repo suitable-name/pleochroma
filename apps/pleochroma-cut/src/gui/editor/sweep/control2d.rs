@@ -22,6 +22,7 @@ use crate::{
         editor::{relation_ui::refresh_with_followers, state::EditorState},
         library::clipboard::copy_to_clipboard_with_toast,
         pickers::{PickerFilter, PickerKind, PickerRequest, pick},
+        render::render_hold::{self, HoldReason},
         show_toast,
         tutorial_events::raise,
     },
@@ -64,6 +65,8 @@ impl Controller {
         self.timer_2d.stop();
         // Dropping the run handle stops the sweep.
         self.two.borrow_mut().reset();
+        // Opening and closing the dialog both come through here, whichever mode ran.
+        render_hold::end(ui, &self.render_ctx, HoldReason::AngleSweep);
         let model = ui.global::<SweepModel>();
         model.set_mode(0);
         model.set_confirm_tilt_text("".into());
@@ -354,6 +357,8 @@ impl Controller {
             two.pending = None;
             two.run = Some(handle);
         }
+        // The live render waits for the sweep; every way it ends lets go of it again.
+        render_hold::begin(ui, &self.render_ctx, HoldReason::AngleSweep);
         let model = ui.global::<SweepModel>();
         model.set_confirm_tilt_text("".into());
         model.set_running(true);
@@ -399,6 +404,7 @@ impl Controller {
                     // A sweep stopped before its first pair has nothing to show.
                     two.outcome = (!outcome.cells.is_empty()).then_some(*outcome);
                 }
+                render_hold::end(&ui, &self.render_ctx, HoldReason::AngleSweep);
                 model.set_running(false);
                 model.set_progress(1.0);
                 model.set_status_text(status.into());
@@ -411,6 +417,7 @@ impl Controller {
             Some((Poll2d::Died, _)) => {
                 self.timer_2d.stop();
                 self.two.borrow_mut().run = None;
+                render_hold::end(&ui, &self.render_ctx, HoldReason::AngleSweep);
                 model.set_running(false);
                 model.set_status_text("The sweep stopped unexpectedly.".into());
                 show_toast(&ui, "The sweep stopped unexpectedly.", "error");
@@ -641,13 +648,12 @@ impl Controller {
             .borrow()
             .outcome
             .as_ref()
-            .map(|outcome| {
+            .map_or_default(|outcome| {
                 (
                     outcome.plan.tier_a_name.clone(),
                     outcome.plan.tier_b_name.clone(),
                 )
-            })
-            .unwrap_or_default();
+            });
         let design_title = self
             .editor
             .borrow()

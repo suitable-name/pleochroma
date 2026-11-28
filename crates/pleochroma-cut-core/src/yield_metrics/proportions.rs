@@ -6,7 +6,7 @@
 use crate::design::Design;
 use pleochroma::geometry::{
     meet_solver::SolvedTier,
-    stone_metrics::{SolidStatus, StoneProportions, build_solid_mesh, measure_solid},
+    stone_metrics::{SolidStatus, StoneProportions, build_solid_mesh_and_measure},
 };
 
 impl Design {
@@ -27,10 +27,12 @@ impl Design {
     #[must_use]
     pub fn stone_proportions(&self, solved: &[SolvedTier]) -> Option<StoneProportions> {
         let planes = self.planes_from_solved(solved);
-        let SolidStatus::Closed(mesh) = build_solid_mesh(&planes) else {
+        // One arrangement walk gives the mesh and the metrics.
+        let (status, measured) = build_solid_mesh_and_measure(&planes);
+        let SolidStatus::Closed(mesh) = status else {
             return None;
         };
-        let metrics = measure_solid(&planes)?;
+        let metrics = measured?;
         Some(StoneProportions::from_solid(&metrics, &mesh, &planes))
     }
 }

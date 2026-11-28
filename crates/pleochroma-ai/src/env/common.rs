@@ -32,8 +32,10 @@ use pleochroma_cut_core::{
 };
 use std::sync::Arc;
 
-pub(crate) use super::evaluation::evaluate_design;
-pub(crate) use super::moves::{MoveSpace, apply_action};
+pub(crate) use super::{
+    evaluation::evaluate_design,
+    moves::{MoveSpace, apply_action},
+};
 
 /// Default score below which an episode counts as solved.
 ///

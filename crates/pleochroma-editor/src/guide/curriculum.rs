@@ -221,7 +221,7 @@ mod tests {
         assert_eq!(
             guides.len(),
             listed.len(),
-            "the table and the catalogue differ"
+            "the table and the catalog differ"
         );
         for guide in &guides {
             assert!(

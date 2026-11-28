@@ -19,8 +19,8 @@ android {
         applicationId = "com.indicatrixsuite.mobile"
         minSdk = 28
         targetSdk = 37
-        versionCode = 14
-        versionName = "0.12.1"
+        versionCode = 18
+        versionName = "0.12.2"
 
         ndk {
             abiFilters += rustAbis
@@ -65,6 +65,9 @@ dependencies {
     implementation("androidx.camera:camera-lifecycle:1.4.2")
     implementation("androidx.camera:camera-view:1.4.2")
     implementation("com.google.zxing:core:3.5.3")
+    // camera-view (1.4.2, and still 1.7.0) pulls appcompat 1.1.0 and with it fragment 1.1.0, which
+    // Play Console reports as an outdated SDK. Declared directly, Gradle resolves the newer one.
+    implementation("androidx.fragment:fragment:1.9.1")
 }
 
 // ---------------------------------------------------------------------------------------

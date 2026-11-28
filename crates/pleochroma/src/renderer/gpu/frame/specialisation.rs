@@ -6,7 +6,7 @@
 
 use crate::{
     optics::{
-        materials::{CrystalSystem, GemMaterial},
+        materials::GemMaterial,
         tables::{OpticsTables, default_optics_tables},
     },
     renderer::buffers::GpuGemMaterial,
@@ -234,9 +234,7 @@ pub fn classify_material_with_tables(material: &GemMaterial, tables: OpticsTable
     };
     let kind = if material.biaxial_delta_beta_alpha.is_some() {
         material_class::BIAXIAL
-    } else if material.crystal_system != CrystalSystem::Cubic
-        && material.birefringence_delta.abs() > 1e-4
-    {
+    } else if crate::renderer::buffers::is_anisotropic(material) {
         material_class::UNIAXIAL
     } else {
         material_class::ISOTROPIC

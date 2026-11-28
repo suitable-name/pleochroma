@@ -59,7 +59,7 @@ fn route_event_applies_a_matching_frame_and_reports_it() {
     let (cur, updates) = current_request(1, 2, 2);
     let mut current = Some(cur);
     let bytes = radiance::encode(&[Vec3::splat(1.0); 4]);
-    let header = FrameHeader::for_payload(1, 0, 3, &bytes);
+    let header = FrameHeader::for_payload_sized(1, 0, 3, (2, 2), &bytes);
 
     route_event(&mut current, &StreamEvent::Frame(header), Some(&bytes));
 
@@ -83,7 +83,7 @@ fn route_event_drops_a_stale_frame_for_a_superseded_request() {
     let (cur, updates) = current_request(2, 2, 2); // current epoch is 2, not 1
     let mut current = Some(cur);
     let bytes = radiance::encode(&[Vec3::splat(9.0); 4]);
-    let stale_header = FrameHeader::for_payload(1, 0, 3, &bytes); // a leftover from id 1
+    let stale_header = FrameHeader::for_payload_sized(1, 0, 3, (2, 2), &bytes); // a leftover from id 1
 
     route_event(
         &mut current,

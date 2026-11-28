@@ -559,20 +559,14 @@ pub fn apply_sweep_angles(
     let mut changes = Vec::with_capacity(2);
     for (tier, new_deg) in [a, b] {
         let Some(old_deg) = session.design.tiers.get(tier).map(|t| t.angle_deg) else {
-            return Err(SessionEditError::Edit(EditError {
-                index: tier,
-                tier_count,
-            }));
+            return Err(SessionEditError::Edit(EditError::at(tier, tier_count)));
         };
         if (old_deg - new_deg).abs() >= 1e-9 {
             changes.push((tier, old_deg, new_deg));
         }
     }
     if a.0 == b.0 {
-        return Err(SessionEditError::Edit(EditError {
-            index: a.0,
-            tier_count,
-        }));
+        return Err(SessionEditError::Edit(EditError::at(a.0, tier_count)));
     }
     if changes.is_empty() {
         return Ok(None);
@@ -613,7 +607,7 @@ pub fn sweep2d_csv(outcome: &Sweep2dOutcome) -> String {
         "valid",
     ];
     header.extend(metrics.iter().map(|metric| metric.csv_name()));
-    header.push("facet_warnings");
+    header.push("problem_facets");
     header.push("notes");
     header.extend(APPENDED_COLUMNS);
     let mut text = header.join(",");

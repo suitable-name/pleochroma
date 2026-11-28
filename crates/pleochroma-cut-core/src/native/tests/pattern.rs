@@ -1,7 +1,7 @@
 //! A custom material's color pattern surviving a design-file round trip inside the
 //! `[material.custom]` snapshot (`CustomMaterialSnapshot::pattern`, the `encode_pattern` text).
 
-use super::fixtures::simple_design;
+use super::fixtures::{round_trip_snapshot, simple_design};
 use crate::{
     material::{
         decode_pattern, encode_pattern,
@@ -31,17 +31,7 @@ fn solved_bicolor() -> ColorPattern {
 
 /// `snapshot` attached to a design named [`NAME`], written and opened again.
 fn round_trip(snapshot: &CustomMaterialSnapshot) -> CustomMaterialSnapshot {
-    let mut design = simple_design();
-    design.material.name = Some(NAME.to_string());
-    let extras = DesignExtras {
-        custom_material: Some(snapshot),
-        ..DesignExtras::default()
-    };
-    let text = design_to_string(&design, None, &extras).expect("must save");
-    design_from_str(&text)
-        .expect("must load back")
-        .restorable_custom_material
-        .expect("the snapshot is restorable")
+    round_trip_snapshot(NAME, snapshot).1
 }
 
 /// The pattern text reaches the file and comes back as the identical pattern.
@@ -167,4 +157,22 @@ fn an_invalid_or_future_stone_pattern_is_refused_on_load() {
     );
     file.material.color_pattern_override = Some(encode_pattern(&pattern).expect("JSON"));
     assert!(design_from_file(file).is_err());
+}
+
+/// The writer of the bare file ([`pleochroma_formats::native::design::to_string`]) does not
+/// read the pattern, so the checked writers are what keeps a pattern the reader refuses out of
+/// a saved file.
+#[test]
+fn a_stone_pattern_the_reader_refuses_is_not_written_by_the_checked_writers() {
+    use crate::native::{design_file_to_string, design_to_file};
+    let mut pattern = solved_bicolor();
+    pattern.base.color = crate::material::pattern::PatternColor::Single(
+        crate::material::pattern::ZoneColor::unsolved([50.0, 30.0, 20.0]),
+    );
+    let mut design = simple_design();
+    design.material.color_pattern_override = Some(pattern);
+    let file = design_to_file(&design, None, &DesignExtras::default());
+    assert!(pleochroma_formats::native::design::to_string(&file).is_ok());
+    assert!(design_to_string(&design, None, &DesignExtras::default()).is_err());
+    assert!(design_file_to_string(&file).is_err());
 }

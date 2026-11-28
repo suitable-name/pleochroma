@@ -9,6 +9,14 @@
 //! Entry points: `android_main` (in `android_entry`, called by the `NativeActivity`
 //! glue) and the `pleochroma-mobile-preview` binary. Both end in [`run::run`].
 
+#![cfg_attr(
+    target_os = "android",
+    expect(
+        clippy::missing_const_for_thread_local,
+        reason = "clippy false alarm on Android: the thread-local initializers are const already; the desktop steps check this lint"
+    )
+)]
+
 #[cfg(target_os = "android")]
 mod android_entry;
 #[cfg(target_os = "android")]

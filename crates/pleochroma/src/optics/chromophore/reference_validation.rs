@@ -449,9 +449,22 @@ mod tests {
             seen += 1;
         }
         assert_eq!(seen, PINNED.len());
-        // Every measured color of every fixture is pinned (the S-Met unpolarised c-cut row
-        // duplicates E_perp_c and is covered by it).
-        assert!(table.len() >= PINNED.len());
+        // Every measured color of every fixture is pinned (the S-Met row that repeats E_perp_c
+        // with other numbers has the same key and is covered by that pin).
+        for (name, lab, _, _) in &table {
+            assert!(
+                PINNED.iter().any(|(n, spec, ill, path, _)| {
+                    n == name
+                        && *spec == lab.spec
+                        && *ill == lab.illuminant_name
+                        && (lab.path_cm - path).abs() < 1e-9
+                }),
+                "{name} {} {} L={}: a measured color without a pin",
+                lab.spec,
+                lab.illuminant_name,
+                lab.path_cm
+            );
+        }
         let consistent: Vec<&str> = table
             .iter()
             .filter(|(_, _, aware, _)| *aware <= 4.5)

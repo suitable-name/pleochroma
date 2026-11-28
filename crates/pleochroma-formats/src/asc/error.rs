@@ -9,6 +9,7 @@ use std::fmt;
 /// that print it or match on its substrings keep working. Match on the variant to branch
 /// on a specific failure, such as a missing header versus a bad numeric token.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum AscParseError {
     /// `content` was empty or contained only whitespace.
     EmptyInput,
@@ -83,6 +84,16 @@ pub enum AscParseError {
     /// the crate divides by the symmetry order (directly or via the gear-tooth
     /// count it partitions), so a zero order is nonsensical, not merely unusual.
     SymmetryOrderZero { line: usize },
+    /// The `y` line's symmetry order was larger than [`AscParseError::MAX_GEAR_TEETH`].
+    /// An order above the tooth count of any real gear has no meaning, and consumers
+    /// walk the orbit of an order (one entry per step), so a count in the billions
+    /// is a hostile file, not a design.
+    SymmetryOrderTooLarge {
+        /// 1-based line of the `y` record.
+        line: usize,
+        /// The order as written.
+        order: u32,
+    },
     /// The `I` line's refractive index was not greater than `1.0`. A refractive
     /// index of `1.0` or less has no physical meaning for a faceted gemstone (it is
     /// the index of a vacuum), and a negative one is nonsensical outright.
@@ -90,9 +101,10 @@ pub enum AscParseError {
 }
 
 impl AscParseError {
-    /// The largest gear tooth count (in magnitude) [`super::parse_asc`] accepts. The
-    /// `.gem`/`.gcs` converters substitute a default gear beyond it, so their text
-    /// always parses.
+    /// The largest gear tooth count (in magnitude) and the largest symmetry order
+    /// [`super::parse_asc`] accepts: an order above the tooth count has no meaning, so
+    /// one bound serves both. The `.gem`/`.gcs` converters substitute a default beyond
+    /// it, so their text always parses.
     pub const MAX_GEAR_TEETH: u32 = 720;
 }
 
@@ -175,6 +187,11 @@ impl fmt::Display for AscParseError {
             Self::SymmetryOrderZero { line } => {
                 write!(f, "line {line}: 'y' (symmetry) order must not be zero")
             }
+            Self::SymmetryOrderTooLarge { line, order } => write!(
+                f,
+                "line {line}: 'y' (symmetry) order {order} exceeds the limit of {}",
+                Self::MAX_GEAR_TEETH
+            ),
             Self::RefractiveIndexOutOfRange { line, value } => write!(
                 f,
                 "line {line}: refractive index {value} must be greater than 1.0"

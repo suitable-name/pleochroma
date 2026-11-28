@@ -5,8 +5,10 @@
 //! desktop and Android use), the design is solved and measured (proportions, volume and shape
 //! through the vault's one rule, [`SolvedSolid`] being the browser's geometry), a thumbnail is
 //! drawn from the same solve, and `library_record::plan_import` settles it against the entry
-//! already stored under the file's id or url (the desktop's dedupe rule: the same bytes are
-//! skipped, other bytes replace the entry and keep its tags and marks).
+//! that holds the file's id or its file name (the desktop's rule: the same bytes are skipped,
+//! an edited file of the same design replaces the entry and keeps its tags, its marks and the
+//! fields the owner edited by hand, another design under a taken name is stored beside the
+//! first under a numbered name).
 //!
 //! A small design is solved on the page; a large one in the analysis Worker, one file at a
 //! time, with a browser task between files so the status line moves. A design the Worker
@@ -33,7 +35,9 @@ use pleochroma_vault::local::{
 };
 use pleochroma_web_core::{
     library_measure::{SolvedSolid, design_of_attachments},
-    library_record::{ImportPlan, StoreError, StoreImport, plan_import, url_taken_by_other},
+    library_record::{
+        ImportPlan, LocalNames, StoreError, StoreImport, local_file_name, plan_import,
+    },
     library_view::{ImportReport, Severity, meta_id_of, open_candidate, thumbnail_stamp},
     open_route::design_file_name_for_asc,
     solve::{SolveRequest, SolveResponse, design_to_toml},
@@ -52,6 +56,23 @@ enum Stored {
     Added,
     Updated,
     Identical,
+}
+
+/// What storing one design did, and the numbered name it was stored under when another design
+/// held its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Written {
+    stored: Stored,
+    renamed_to: Option<String>,
+}
+
+impl Written {
+    const fn of(stored: Stored) -> Self {
+        Self {
+            stored,
+            renamed_to: None,
+        }
+    }
 }
 
 /// Why one file did not make it into the library.
@@ -124,38 +145,32 @@ async fn solid_of(design: &Design) -> Option<SolvedSolid> {
     }
 }
 
+/// The names the library's entries hold, read once before a run of imports.
+#[expect(clippy::future_not_send, reason = "wasm is single-threaded")]
+async fn load_names() -> Result<LocalNames, Refusal> {
+    let list = library::list_entries().await?;
+    Ok(LocalNames::of_entries(&list.entries))
+}
+
 /// Settles `parsed` against the library and writes it, with `thumbnail` (a PNG) as its picture.
+///
+/// The entry it replaces is the one its `[meta]` id names, else the one that holds its file
+/// name (`names`); `names` follows what is stored.
 #[expect(clippy::future_not_send, reason = "wasm is single-threaded")]
 async fn store_parsed(
     parsed: ImportedAsc,
     meta_id: Option<String>,
     thumbnail: Option<Vec<u8>>,
-) -> Result<Stored, Refusal> {
-    let url = parsed.entry.url.clone();
+    names: &mut LocalNames,
+) -> Result<Written, Refusal> {
     let mut existing: Option<StoredDesignRecord> = match &meta_id {
         Some(id) => library::get_design(id).await?,
         None => None,
     };
-    let by_url = library::find_by_url(&url).await?;
-    // The id found one entry and the url names another: replacing the first would leave two
-    // entries on one url, and `find_by_url` would then pick between them arbitrarily.
-    if let Some(owner) = url_taken_by_other(
-        existing.as_ref().map(|record| &record.entry),
-        by_url.as_ref(),
-    ) {
-        return Err(Refusal::file(format!(
-            "another library entry (\"{}\") already uses this file name: rename the design or \
-             delete that entry first",
-            owner.item.title
-        )));
-    }
     if existing.is_none()
-        && let Some(entry) = by_url
+        && let Some(design_id) = names.design_id_of(local_file_name(&parsed.entry.url))
     {
-        let files = library::get_files(&entry.design_id)
-            .await?
-            .unwrap_or_default();
-        existing = Some(StoredDesignRecord { entry, files });
+        existing = library::get_design(design_id).await?;
     }
     let plan = plan_import(
         parsed,
@@ -163,18 +178,28 @@ async fn store_parsed(
         existing
             .as_ref()
             .map(|record| (&record.entry, record.files.as_slice())),
+        names,
         js_sys::Date::now(),
         true,
     );
-    let ImportPlan::Store(store) = plan else {
-        return Ok(Stored::Identical);
+    let store = match plan {
+        ImportPlan::Store(store) => store,
+        ImportPlan::Identical { .. } => return Ok(Written::of(Stored::Identical)),
+        ImportPlan::NoFreeName { file_name } => {
+            return Err(Refusal::file(format!(
+                "the library already holds 999 designs under the name \"{file_name}\" and its \
+                 numbered variants: rename the file and import it again"
+            )));
+        }
     };
     let StoreImport {
         entry,
         attachments,
         replaced,
+        renamed_to,
     } = *store;
     let stored = library::put_design(entry, &attachments).await?;
+    names.record(&stored);
     ask_for_persistence().await;
     forget_thumb(&stored.design_id);
     // A picture that fails to store (quota) is only a missing picture.
@@ -189,16 +214,19 @@ async fn store_parsed(
     if !written {
         let _ = library::delete_thumbnail(&stored.design_id).await;
     }
-    Ok(if replaced {
-        Stored::Updated
-    } else {
-        Stored::Added
+    Ok(Written {
+        stored: if replaced {
+            Stored::Updated
+        } else {
+            Stored::Added
+        },
+        renamed_to,
     })
 }
 
 /// What reading, measuring and storing one design came to.
 struct Imported {
-    stored: Stored,
+    written: Written,
     /// The design could not be solved here, so its proportions are the file's own.
     unmeasured: bool,
     /// What the converter noted.
@@ -213,6 +241,7 @@ async fn measure_and_store(
     design: Option<Design>,
     solid: Option<SolvedSolid>,
     custom: &[pleochroma::optics::materials::GemMaterial],
+    names: &mut LocalNames,
 ) -> Result<Imported, Refusal> {
     let ImportedBytes {
         mut parsed,
@@ -227,9 +256,9 @@ async fn measure_and_store(
         }
     }
     fill_designer_info(&mut parsed.detail);
-    let stored = store_parsed(parsed, meta_id, thumbnail).await?;
+    let written = store_parsed(parsed, meta_id, thumbnail, names).await?;
     Ok(Imported {
-        stored,
+        written,
         unmeasured,
         warnings,
     })
@@ -237,7 +266,11 @@ async fn measure_and_store(
 
 /// Reads one picked file, measures it and stores it.
 #[expect(clippy::future_not_send, reason = "wasm is single-threaded")]
-async fn import_one(file: &IncomingFile, kind: InputFileKind) -> Result<Imported, Refusal> {
+async fn import_one(
+    file: &IncomingFile,
+    kind: InputFileKind,
+    names: &mut LocalNames,
+) -> Result<Imported, Refusal> {
     let import_kind = match kind {
         InputFileKind::Design => ImportKind::Design,
         InputFileKind::Gem => ImportKind::Gem,
@@ -252,7 +285,7 @@ async fn import_one(file: &IncomingFile, kind: InputFileKind) -> Result<Imported
         None => None,
     };
     let meta_id = meta_id_of(&file.name, &file.bytes);
-    measure_and_store(imported, meta_id, design, solid, &[]).await
+    measure_and_store(imported, meta_id, design, solid, &[], names).await
 }
 
 /// Import Designs: stores the picked files one by one and ends with one notice.
@@ -282,6 +315,21 @@ pub(super) fn import_files(ctx: &Ctx, files: Vec<IncomingFile>) {
 async fn run(ctx: &Ctx, files: Vec<IncomingFile>) -> ImportReport {
     let mut report = ImportReport::default();
     let total = files.len();
+    let mut names = match load_names().await {
+        Ok(names) => names,
+        Err(refusal) => {
+            // Nothing can be stored without the library's names: every file is refused.
+            report.out_of_space = refusal.out_of_space;
+            if !refusal.out_of_space {
+                report.failed.extend(
+                    files
+                        .into_iter()
+                        .map(|file| (file.name, refusal.message.clone())),
+                );
+            }
+            return report;
+        }
+    };
     let mut seen: HashSet<String> = HashSet::new();
     for (n, file) in files.into_iter().enumerate() {
         set_busy(
@@ -301,12 +349,15 @@ async fn run(ctx: &Ctx, files: Vec<IncomingFile>) -> ImportReport {
             report.identical += 1;
             continue;
         }
-        match import_one(&file, kind).await {
+        match import_one(&file, kind, &mut names).await {
             Ok(done) => {
-                match done.stored {
+                match done.written.stored {
                     Stored::Added => report.added += 1,
                     Stored::Updated => report.updated += 1,
                     Stored::Identical => report.identical += 1,
+                }
+                if let Some(stored_as) = done.written.renamed_to {
+                    report.renamed.push((file.name.clone(), stored_as));
                 }
                 if done.unmeasured {
                     report.unmeasured += 1;
@@ -366,25 +417,45 @@ pub fn add_open_design(ctx: &Ctx, built: BuiltDesign, tiers: Option<Vec<SolvedTi
         };
         let outcome = add_built(&text, &file_name, design, solid, &custom).await;
         match outcome {
-            Ok(Stored::Added) => notify(
-                &ctx,
-                if draft {
+            Ok(Written {
+                stored: Stored::Added,
+                renamed_to,
+            }) => {
+                let stored_as = renamed_to.as_deref().unwrap_or(&file_name);
+                let mut text = if draft {
+                    format!("Added {stored_as} to the library as a draft: it does not solve.")
+                } else {
+                    format!("Added {stored_as} to the library.")
+                };
+                if renamed_to.is_some() {
+                    text.push_str(" Another design already has the name ");
+                    text.push_str(&file_name);
+                    text.push_str(", so this one was kept beside it.");
+                }
+                let kind = if draft {
                     MessageKind::Warning
                 } else {
                     MessageKind::Success
-                },
-                &if draft {
-                    format!("Added {file_name} to the library as a draft: it does not solve.")
-                } else {
-                    format!("Added {file_name} to the library.")
-                },
-            ),
-            Ok(Stored::Updated) => notify(
-                &ctx,
-                MessageKind::Success,
-                &format!("Updated {file_name} in the library."),
-            ),
-            Ok(Stored::Identical) => notify(
+                };
+                notify(&ctx, kind, &text);
+            }
+            Ok(Written {
+                stored: Stored::Updated,
+                renamed_to,
+            }) => {
+                let stored_as = renamed_to.as_deref().unwrap_or(&file_name);
+                let mut text = format!("Updated {stored_as} in the library.");
+                if renamed_to.is_some() {
+                    text.push_str(" Another design already has the name ");
+                    text.push_str(&file_name);
+                    text.push_str(", so this one took a numbered name.");
+                }
+                notify(&ctx, MessageKind::Success, &text);
+            }
+            Ok(Written {
+                stored: Stored::Identical,
+                ..
+            }) => notify(
                 &ctx,
                 MessageKind::Info,
                 &format!("{file_name} is already in the library, unchanged."),
@@ -404,7 +475,7 @@ async fn add_built(
     design: Option<Design>,
     solid: Option<SolvedSolid>,
     custom: &[pleochroma::optics::materials::GemMaterial],
-) -> Result<Stored, Refusal> {
+) -> Result<Written, Refusal> {
     let imported = import_bytes(
         file_name,
         ImportKind::Design,
@@ -415,7 +486,8 @@ async fn add_built(
     )
     .map_err(|failure| Refusal::file(failure_text(failure)))?;
     let meta_id = meta_id_of(file_name, text.as_bytes());
-    measure_and_store(imported, meta_id, design, solid, custom)
+    let mut names = load_names().await?;
+    measure_and_store(imported, meta_id, design, solid, custom, &mut names)
         .await
-        .map(|done| done.stored)
+        .map(|done| done.written)
 }

@@ -4,12 +4,11 @@
 //! of one bounce.
 
 use super::{
-    complex::{CVec3, Cplx},
+    complex::Cplx,
     frame::{
-        ModeFields, UniaxialFrame, extraordinary_mode_fields, ordinary_mode_fields, poynting_z,
-        uniaxial_q_roots,
+        FrameMode, UniaxialFrame, extraordinary_frame_mode, ordinary_frame_mode, uniaxial_q_roots,
     },
-    linalg::{solve4_two_rhs, tangential_components},
+    linalg::solve2_two_rhs,
 };
 use glam::Vec3;
 
@@ -18,8 +17,9 @@ use glam::Vec3;
 /// reflected amplitudes in the iso (s, p) basis and the transmitted amplitudes in the
 /// crystal (o, e) basis -- Lekner's `r_ss/r_ps` (or `r_sp/r_pp`) and `t_so/t_eo` (or
 /// `t_sp/t_ep`) for this incident polarization, plus each mode's own intrinsic Poynting
-/// flux (amplitude-1 `poynting_z`, needed to turn a transmitted AMPLITUDE into a
+/// flux (amplitude-1 [`FrameMode::flux`], needed to turn a transmitted AMPLITUDE into a
 /// transmitted POWER).
+#[derive(Clone, Copy)]
 pub(crate) struct EntryPolarizationSolution {
     pub r_s: Cplx,
     pub r_p: Cplx,
@@ -39,7 +39,7 @@ pub(crate) struct EntryPolarizationSolution {
 
 /// Single-polarization form of [`entry_solve_pair`]: returns the solution for `incident_s`
 /// and discards the other. Production code needs both polarizations, so it calls
-/// [`entry_solve_pair`] directly.
+/// [`entry_solve_pair_with_incidence`].
 #[must_use]
 #[cfg_attr(
     not(test),
@@ -60,61 +60,39 @@ pub(crate) fn entry_solve(
     if incident_s { s_sol } else { p_sol }
 }
 
-/// The incidence-side isotropic (s, p) modes and their tangential components, which depend
-/// only on `n1` and `frame`, not on the crystal indices. Built once per bounce and shared
-/// by all hero channels; the result is bit-identical to building it per channel.
+/// The incidence-side tangential wave number `k_tan = n1 sin_i`, normal wave number
+/// `q1 = n1 cos_i` and `q1 / n1^2`, which depend only on `n1` and `frame`, not on the crystal
+/// indices. Built once per bounce and shared by all hero channels; the result is bit-identical
+/// to building it per channel.
+///
+/// The isotropic modes have the tangential components `(0, 1, -q, 0)` (s) and
+/// `(q / n1^2, 0, 0, 1)` (p), with `q = q1` for the incident and `q = -q1` for the reflected
+/// wave, so these numbers are all the incidence side contributes to the boundary system.
 #[derive(Clone, Copy)]
 pub(crate) struct EntryIncidenceFrame {
-    incident_s: [Cplx; 4],
-    incident_p: [Cplx; 4],
-    reflected_s: [Cplx; 4],
-    reflected_p: [Cplx; 4],
+    k_tan: f32,
+    q1: f32,
+    q1_over_n2: f32,
 }
 
 #[must_use]
-#[expect(
-    clippy::similar_names,
-    reason = "k_fwd/k_bwd and ep_fwd/ep_bwd are the established forward/backward mode names"
-)]
 pub(crate) fn entry_incidence_frame(n1: f32, frame: &UniaxialFrame) -> EntryIncidenceFrame {
-    let k_tan = n1 * frame.sin_i;
-    // Isotropic incidence-side modes (forward = incident, backward = reflected), with the
-    // scalar r_s/r_p sign convention, checked by the zero-birefringence test in `tests.rs`.
-    let k_fwd = CVec3::wavevector(frame.that, frame.zhat, k_tan, Cplx::re(n1 * frame.cos_i));
-    let k_bwd = CVec3::wavevector(frame.that, frame.zhat, k_tan, Cplx::re(-n1 * frame.cos_i));
-    let s_axis_c = CVec3::from_real(frame.s_axis);
-    let es_fwd = s_axis_c;
-    let hs_fwd = k_fwd.cross(es_fwd);
-    let ep_bwd = k_bwd.cross(s_axis_c).scale_real(-1.0 / (n1 * n1));
-    let ep_fwd = k_fwd.cross(s_axis_c).scale_real(-1.0 / (n1 * n1));
-
-    let inc_s = ModeFields {
-        k: k_fwd,
-        e: es_fwd,
-        h: hs_fwd,
-    };
-    let inc_p = ModeFields {
-        k: k_fwd,
-        e: ep_fwd,
-        h: k_fwd.cross(ep_fwd),
-    };
-    let refl_s = ModeFields {
-        k: k_bwd,
-        e: s_axis_c,
-        h: k_bwd.cross(s_axis_c),
-    };
-    let refl_p = ModeFields {
-        k: k_bwd,
-        e: ep_bwd,
-        h: k_bwd.cross(ep_bwd),
-    };
-
+    let q1 = n1 * frame.cos_i;
     EntryIncidenceFrame {
-        incident_s: tangential_components(&inc_s, frame.that, frame.s_axis),
-        incident_p: tangential_components(&inc_p, frame.that, frame.s_axis),
-        reflected_s: tangential_components(&refl_s, frame.that, frame.s_axis),
-        reflected_p: tangential_components(&refl_p, frame.that, frame.s_axis),
+        k_tan: n1 * frame.sin_i,
+        q1,
+        q1_over_n2: q1 / (n1 * n1),
     }
+}
+
+/// The two continuity rows of one crystal mode against the incidence side: the reflected
+/// `s` and `p` amplitudes are eliminated.
+fn entry_rows(mode: &FrameMode, q1: f32, q1_over_n2: f32) -> [Cplx; 2] {
+    let comps = mode.comps;
+    [
+        comps[2] - comps[1].scale(q1),
+        comps[0] + comps[3].scale(q1_over_n2),
+    ]
 }
 
 /// Solves the entry interface for both incident polarizations, returning
@@ -132,67 +110,56 @@ pub(crate) fn entry_solve_pair(
     entry_solve_pair_with_incidence(&inc, n1, n_o, n_e, c_axis, frame)
 }
 
-/// The per-channel part of [`entry_solve_pair`]: the q-roots, the crystal-side mode fields
-/// and the boundary solve, which depend on this channel's `n_o` and `n_e`. Takes an
+/// The per-channel part of [`entry_solve_pair`]: the q-roots, the crystal-side modes and the
+/// 2x2 boundary solve, which depend on this channel's `n_o` and `n_e`. Takes an
 /// [`EntryIncidenceFrame`] already built for the bounce.
+///
+/// With `G = t_o O + t_e E` the crystal-side field, continuity against the incident and
+/// reflected isotropic modes reduces to `G_Hthat - q1 G_Es = I_Hthat - q1 I_Es` and
+/// `G_Ethat + (q1 / n1^2) G_Hs = I_Ethat + (q1 / n1^2) I_Hs`: one 2x2 matrix for both incident
+/// polarizations. The reflected amplitudes are `r_s = G_Es - I_Es` and `r_p = G_Hs - I_Hs`.
 #[must_use]
 pub(crate) fn entry_solve_pair_with_incidence(
     inc: &EntryIncidenceFrame,
-    n1: f32,
+    _n1: f32,
     n_o: f32,
     n_e: f32,
-    c_axis: Vec3,
+    _c_axis: Vec3,
     frame: &UniaxialFrame,
 ) -> (EntryPolarizationSolution, EntryPolarizationSolution) {
-    let k_tan = n1 * frame.sin_i;
+    let k_tan = inc.k_tan;
     let roots = uniaxial_q_roots(n_o, n_e, frame, k_tan);
-    let fo = ordinary_mode_fields(n_o, c_axis, frame.that, frame.zhat, k_tan, roots.qo_plus);
-    let fe = extraordinary_mode_fields(
-        n_o,
-        n_e,
-        c_axis,
-        frame.that,
-        frame.zhat,
-        k_tan,
-        roots.qe_plus,
+    let ord_mode = ordinary_frame_mode(n_o, frame, k_tan, roots.qo_plus);
+    let ext_mode = extraordinary_frame_mode(n_o, n_e, frame, k_tan, roots.qe_plus);
+
+    let rows_ord = entry_rows(&ord_mode, inc.q1, inc.q1_over_n2);
+    let rows_ext = entry_rows(&ext_mode, inc.q1, inc.q1_over_n2);
+    let (amp_s, amp_p) = solve2_two_rhs(
+        [[rows_ord[0], rows_ext[0]], [rows_ord[1], rows_ext[1]]],
+        [Cplx::re(-2.0 * inc.q1), Cplx::ZERO],
+        [Cplx::ZERO, Cplx::re(2.0 * inc.q1_over_n2)],
     );
-
-    let ord_c = tangential_components(&fo, frame.that, frame.s_axis);
-    let ext_c = tangential_components(&fe, frame.that, frame.s_axis);
-
-    let mut a = [[Cplx::ZERO; 4]; 4];
-    let mut b_s = [Cplx::ZERO; 4];
-    let mut b_p = [Cplx::ZERO; 4];
-    for i in 0..4 {
-        a[i] = [
-            inc.reflected_s[i],
-            inc.reflected_p[i],
-            Cplx::ZERO.sub(ord_c[i]),
-            Cplx::ZERO.sub(ext_c[i]),
-        ];
-        b_s[i] = Cplx::ZERO.sub(inc.incident_s[i]);
-        b_p[i] = Cplx::ZERO.sub(inc.incident_p[i]);
-    }
-    let (sol_s, sol_p) = solve4_two_rhs(a, b_s, b_p);
-    let flux_o = poynting_z(&fo, Cplx::re(1.0), frame.zhat).abs();
-    let flux_e = poynting_z(&fe, Cplx::re(1.0), frame.zhat).abs();
-    let o_hat = fo.e.re.normalize_or_zero();
-    let e_hat = fe.e.re.normalize_or_zero();
+    let flux_o = ord_mode.flux().abs();
+    let flux_e = ext_mode.flux().abs();
+    let o_hat = ord_mode.e_world(frame).normalize_or_zero();
+    let e_hat = ext_mode.e_world(frame).normalize_or_zero();
+    // Reflected amplitudes: `G_Es - I_Es` and `G_Hs - I_Hs`, with `(I_Es, I_Hs)` equal to
+    // `(1, 0)` for incident s and `(0, 1)` for incident p.
     let s_sol = EntryPolarizationSolution {
-        r_s: sol_s[0],
-        r_p: sol_s[1],
-        t_o: sol_s[2],
-        t_e: sol_s[3],
+        r_s: amp_s[0] * ord_mode.comps[1] + amp_s[1] * ext_mode.comps[1] - Cplx::re(1.0),
+        r_p: amp_s[0] * ord_mode.comps[3] + amp_s[1] * ext_mode.comps[3],
+        t_o: amp_s[0],
+        t_e: amp_s[1],
         flux_o,
         flux_e,
         o_hat,
         e_hat,
     };
     let p_sol = EntryPolarizationSolution {
-        r_s: sol_p[0],
-        r_p: sol_p[1],
-        t_o: sol_p[2],
-        t_e: sol_p[3],
+        r_s: amp_p[0] * ord_mode.comps[1] + amp_p[1] * ext_mode.comps[1],
+        r_p: amp_p[0] * ord_mode.comps[3] + amp_p[1] * ext_mode.comps[3] - Cplx::re(1.0),
+        t_o: amp_p[0],
+        t_e: amp_p[1],
         flux_o,
         flux_e,
         o_hat,

@@ -18,7 +18,7 @@ use pleochroma::geometry::meet_solver::{MeetConstraint, SolvedTier};
 /// this. The point three such planes form then moves by about `2e-5` of the stone at most for
 /// the `f32` rounding of the facet planes, well inside the meet tolerance; a triple below it is
 /// degenerate (parallel or nearly so).
-const INDEPENDENT: f64 = 5e-3;
+pub(super) const INDEPENDENT: f64 = 5e-3;
 
 /// A depth change smaller than this fraction of the stone's size is no change: far below the
 /// `f32` resolution of a facet plane, so [`Design::reanchor_meets`] leaves the mast as it is
@@ -182,7 +182,10 @@ fn nearest_within(facet: (DVec3, f64), targets: &[Target], tolerance: f64) -> Op
 /// The first three of `planes` (in their order) that are independent of the ones chosen before
 /// them: the second not parallel to the first, the third not in their pencil. `None` when there
 /// are no three.
-fn independent_triple(walk: &CutWalk, planes: &[(usize, usize)]) -> Option<[(usize, usize); 3]> {
+pub(super) fn independent_triple(
+    walk: &CutWalk,
+    planes: &[(usize, usize)],
+) -> Option<[(usize, usize); 3]> {
     let mut chosen: Vec<((usize, usize), DVec3)> = Vec::with_capacity(3);
     for &plane in planes {
         let Some((normal, _)) = facet_plane(walk, plane) else {
@@ -205,7 +208,7 @@ fn independent_triple(walk: &CutWalk, planes: &[(usize, usize)]) -> Option<[(usi
 }
 
 /// The plane of facet `facet` of tier `tier`, as `walk` holds it.
-fn facet_plane(walk: &CutWalk, (tier, facet): (usize, usize)) -> Option<(DVec3, f64)> {
+pub(super) fn facet_plane(walk: &CutWalk, (tier, facet): (usize, usize)) -> Option<(DVec3, f64)> {
     walk.facets.get(tier)?.get(facet).copied()
 }
 
@@ -213,9 +216,17 @@ fn facet_plane(walk: &CutWalk, (tier, facet): (usize, usize)) -> Option<(DVec3, 
 /// when one is missing or the three are not independent ([`INDEPENDENT`]).
 fn point_of(walk: &CutWalk, planes: &[(usize, usize); 3]) -> Option<DVec3> {
     let [first, second, third] = *planes;
-    let (n1, d1) = facet_plane(walk, first)?;
-    let (n2, d2) = facet_plane(walk, second)?;
-    let (n3, d3) = facet_plane(walk, third)?;
+    meeting_point([
+        facet_plane(walk, first)?,
+        facet_plane(walk, second)?,
+        facet_plane(walk, third)?,
+    ])
+}
+
+/// The point where three planes `(normal, offset)` meet, `None` when their normals are not
+/// independent ([`INDEPENDENT`]).
+pub(super) fn meeting_point(planes: [(DVec3, f64); 3]) -> Option<DVec3> {
+    let [(n1, d1), (n2, d2), (n3, d3)] = planes;
     let det = n1.dot(n2.cross(n3));
     if det.is_nan() || det.abs() < INDEPENDENT {
         return None;

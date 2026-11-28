@@ -78,6 +78,34 @@ fn failed_replacement_cleans_up_temporary_file() {
 }
 
 #[test]
+fn a_write_sweeps_only_the_stale_temporary_files() {
+    let dir = scratch_dir();
+    let stale = dir.join("shard.1.2.3.tmp");
+    let young = dir.join("shard.4.5.6.tmp");
+    for path in [&stale, &young] {
+        std::fs::write(path, b"partial").unwrap();
+    }
+    let two_days = std::time::Duration::from_hours(48);
+    std::fs::File::options()
+        .write(true)
+        .open(&stale)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - two_days)
+        .unwrap();
+    let path = dir.join("shard.bin");
+    write_atomic(&path, b"driver data").unwrap();
+    assert!(!stale.exists(), "a day-old temporary file is removed");
+    assert!(
+        young.exists(),
+        "a recent temporary file may be a live writer's"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"driver data");
+    std::fs::remove_file(young).unwrap();
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
 fn an_unchanged_blob_is_not_rewritten() {
     let dir = scratch_dir();
     let path = dir.join("shard.bin");

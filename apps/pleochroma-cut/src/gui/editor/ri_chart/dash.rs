@@ -67,6 +67,10 @@ pub(super) fn dash_path(
             let ((ax, ay), (bx, by)) = (pair[0], pair[1]);
             let length = ((bx - ax) * kx).hypot((by - ay) * ky);
             let mut done = 0.0_f64;
+            #[expect(
+                clippy::while_float,
+                reason = "the number of dashes along a segment is not bounded in advance; each step advances `done` toward `length`"
+            )]
             while done < length {
                 let on = phase < dash_px;
                 let remaining = (if on { dash_px } else { cycle }) - phase;

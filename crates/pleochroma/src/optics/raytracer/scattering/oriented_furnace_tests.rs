@@ -121,3 +121,16 @@ fn a_bragg_structure_in_a_lossless_stone_passes_the_white_furnace() {
     let (mean, target) = furnace_mean_and_target(&material, 0xB4A6_6001);
     assert_furnace("bragg opal", mean, target, 0.04);
 }
+
+/// An opal's domains and a plain haze in one lossless stone, under an HDR map (scattering-point
+/// next-event estimation requested): a haze scatter's light sample would ignore the structure's
+/// reflection along its shadow ray, so the stone would read brighter than the environment.
+#[test]
+fn haze_and_a_bragg_structure_in_a_lossless_stone_pass_the_white_furnace() {
+    let spec = StructureSpec::default_for("Precious Opal (White)").expect("opal default");
+    let mut material = lossless_stone().with_structure_spec_as(StructureKind::Opal, &spec);
+    material.scattering_sigma_s = 1.2;
+    assert!(material.oriented_inclusions().is_some());
+    let (mean, target) = furnace_mean_and_target(&material, 0xB4A6_6002);
+    assert_furnace("haze and bragg opal", mean, target, 0.04);
+}

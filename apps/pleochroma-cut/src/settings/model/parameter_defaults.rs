@@ -1,5 +1,5 @@
 //! Rust-side defaults, reset functions and the one-shot stone-effects migration of the
-//! parameter panels (Stone / Lighting & Environment / Render & Output).
+//! look tabs of the side panel (Stone / Lighting & Environment / Render & Output).
 //!
 //! The panels' "Reset this tab" buttons call [`reset_tab`] (through a callback) instead of
 //! assigning literals in Slint, so there is exactly one place that knows the defaults: the
@@ -10,7 +10,7 @@ use super::{
 };
 use pleochroma_cut_core::StoneRenderEffects;
 
-/// The three tabs of the Parameters dock.
+/// The three look tabs of the side panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParameterTab {
     /// Stone: the per-design render effects (material and geometry are undoable design
@@ -77,15 +77,15 @@ impl AppSettings {
         if self.migrated_stone_effects {
             return None;
         }
-        let effects = StoneRenderEffects::from_render_values(
-            self.inclusion_sigma_s,
-            self.c_axis_override_enabled,
-            self.c_axis_tilt_deg,
-            self.c_axis_azimuth_deg,
-            None,
-            self.girdle_frosted,
-            self.edge_rounding_radius,
-        );
+        let effects = StoneRenderEffects::from_render_values(pleochroma_cut_core::RenderValues {
+            inclusion_sigma_s: self.inclusion_sigma_s,
+            c_axis_override_enabled: self.c_axis_override_enabled,
+            c_axis_tilt_deg: self.c_axis_tilt_deg,
+            c_axis_azimuth_deg: self.c_axis_azimuth_deg,
+            c_axis_second_azimuth_deg: None,
+            girdle_frosted: self.girdle_frosted,
+            edge_rounding_radius: self.edge_rounding_radius,
+        });
         let width = f64::from(self.stone_width_mm);
         let stone_width_mm = (width.is_finite() && width > 0.0).then_some(width);
         (!effects.is_default() || stone_width_mm.is_some()).then_some(LegacyStoneDefaults {
@@ -197,8 +197,8 @@ mod tests {
             toml::from_str("[settings]\ntarget_samples = 64\nexposure = 1.5\n").expect("parse");
         let s = parsed.settings;
         assert_eq!(s.target_samples, 64);
-        assert!(!s.parameters_dock_open, "the dock starts folded");
-        assert_eq!(s.parameters_dock_tab, 0, "on the Stone tab");
+        assert!(!s.design_panel_folded, "the panel starts expanded");
+        assert_eq!(s.design_panel_tab, 0, "on the Tiers tab");
         assert_eq!(s.output, OutputSettings::default());
         assert!(
             !s.migrated_stone_effects,
@@ -210,8 +210,8 @@ mod tests {
     #[test]
     fn the_dock_state_and_the_output_defaults_survive_a_round_trip() {
         let mut settings = AppSettings {
-            parameters_dock_open: true,
-            parameters_dock_tab: 2,
+            design_panel_folded: true,
+            design_panel_tab: 2,
             ..AppSettings::default()
         };
         settings.output.still.sample_exponent = 12;
@@ -223,8 +223,8 @@ mod tests {
         };
         let text = toml::to_string_pretty(&file).expect("serialises");
         let back: SettingsFile = toml::from_str(&text).expect("parses");
-        assert!(back.settings.parameters_dock_open);
-        assert_eq!(back.settings.parameters_dock_tab, 2);
+        assert!(back.settings.design_panel_folded);
+        assert_eq!(back.settings.design_panel_tab, 2);
         assert_eq!(back.settings.output, file.settings.output);
         assert!(back.settings.migrated_stone_effects);
     }
@@ -250,15 +250,15 @@ mod tests {
         assert!(default_stone_effects().is_default());
         let d = AppSettings::default();
         assert!(
-            StoneRenderEffects::from_render_values(
-                d.inclusion_sigma_s,
-                d.c_axis_override_enabled,
-                d.c_axis_tilt_deg,
-                d.c_axis_azimuth_deg,
-                None,
-                d.girdle_frosted,
-                d.edge_rounding_radius,
-            )
+            StoneRenderEffects::from_render_values(pleochroma_cut_core::RenderValues {
+                inclusion_sigma_s: d.inclusion_sigma_s,
+                c_axis_override_enabled: d.c_axis_override_enabled,
+                c_axis_tilt_deg: d.c_axis_tilt_deg,
+                c_axis_azimuth_deg: d.c_axis_azimuth_deg,
+                c_axis_second_azimuth_deg: None,
+                girdle_frosted: d.girdle_frosted,
+                edge_rounding_radius: d.edge_rounding_radius,
+            })
             .is_default()
         );
     }
@@ -309,14 +309,14 @@ mod tests {
         s.exposure = 3.0;
         s.selected_material = "Ruby".to_string();
         s.camera_yaw = 0.9;
-        s.parameters_dock_tab = 2;
+        s.design_panel_tab = 2;
 
         assert!(reset_tab(&mut s, ParameterTab::RenderOutput).is_none());
         let expected = AppSettings {
             exposure: 3.0,
             selected_material: "Ruby".to_string(),
             camera_yaw: 0.9,
-            parameters_dock_tab: 2,
+            design_panel_tab: 2,
             ..AppSettings::default()
         };
         assert_eq!(s, expected);

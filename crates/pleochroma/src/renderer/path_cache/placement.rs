@@ -79,9 +79,8 @@ pub fn sample_cost(estimate: &SizeEstimate) -> f64 {
     )
 }
 
-/// The status line of a render that asked for the cache without keeping it.
-///
-/// The status line of a render that would build a cache for itself alone, which is traced instead.
+/// The status line of a render that asked for a cache it would build for itself alone, so the
+/// stone is traced instead.
 ///
 /// A cache pays its build only when it is kept and the same view is rendered again. The line
 /// names the dialog's keep box and the command line's flag.
@@ -114,8 +113,10 @@ pub const fn with_margin(bytes: u64) -> u64 {
 
 /// Chooses the first tier the cache fits in, with the safety margin: video memory, then system RAM.
 ///
-/// A cache that needs exactly the usable bytes fits. An estimate of 0 bytes means there is no
-/// stone and gives [`OffReason::NothingToCache`]. Never fails.
+/// Phase A builds every tile in system RAM and the video-memory tier uploads a second copy, so a
+/// cache is placed in video memory only if its host copy also fits the usable RAM (when the RAM is
+/// known). A cache that needs exactly the usable bytes fits. An estimate of 0 bytes means there is
+/// no stone and gives [`OffReason::NothingToCache`]. Never fails.
 #[must_use]
 pub fn choose_placement(estimate_bytes: u64, budget: &MemoryBudget) -> Placement {
     if estimate_bytes == 0 {
@@ -123,13 +124,17 @@ pub fn choose_placement(estimate_bytes: u64, budget: &MemoryBudget) -> Placement
     }
     let required = with_margin(estimate_bytes);
     let (vram, ram) = (budget.vram_usable(), budget.ram_usable());
-    if vram.is_some_and(|usable| required <= usable) {
+    let video_fits = vram.is_some_and(|usable| required <= usable);
+    let system_fits = ram.is_some_and(|usable| required <= usable);
+    if video_fits && (system_fits || ram.is_none()) {
         return Placement::Vram;
     }
-    if ram.is_some_and(|usable| required <= usable) {
+    if system_fits {
         return Placement::SystemRam;
     }
-    vram.max(ram).map_or(
+    // A cache that fits video memory but not the RAM that builds it is limited by the RAM.
+    let best = if video_fits { ram } else { vram.max(ram) };
+    best.map_or(
         Placement::Off(OffReason::MemoryUnknown),
         |best_available_bytes| {
             Placement::Off(OffReason::TooLarge {

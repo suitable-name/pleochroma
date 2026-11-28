@@ -37,6 +37,31 @@ fn only_the_editor_owning_the_viewport_shows_the_cut() {
     assert!(!shows_editor_design(PlanesOwner::Job { job_id: 9 }));
 }
 
+#[test]
+fn each_owner_has_its_own_view_owner_code() {
+    assert_eq!(view_owner_code(PlanesOwner::Builtin), 0);
+    assert_eq!(view_owner_code(PlanesOwner::Editor { generation: 4 }), 1);
+    assert_eq!(view_owner_code(PlanesOwner::Catalogue { entry_id: 9 }), 2);
+    assert_eq!(view_owner_code(PlanesOwner::Job { job_id: 9 }), 3);
+}
+
+#[test]
+fn only_the_editors_design_and_the_placeholder_end_a_held_back_click() {
+    assert!(clears_view_only_reason(0), "the placeholder holds nothing");
+    assert!(
+        clears_view_only_reason(1),
+        "the editor's design holds nothing"
+    );
+    assert!(
+        !clears_view_only_reason(2),
+        "a library design keeps the reason its click set"
+    );
+    assert!(
+        !clears_view_only_reason(3),
+        "a job's view keeps its own reason"
+    );
+}
+
 /// A one-tier design that cannot be solved: its only tier meets nothing.
 fn unsolvable() -> Design {
     use pleochroma::geometry::meet_solver::MeetConstraint;

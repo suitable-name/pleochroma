@@ -27,7 +27,9 @@ pub const NULL_OVER_3_SIGMA_RATE: f64 = 0.0027;
 #[must_use]
 pub fn draw(i: u32, salt: u32) -> (u32, f32) {
     let seed = hash_u32(i.wrapping_mul(0x9E37_79B9) ^ salt);
-    let offset = hash_u32(salt) as f32 / 4_294_967_295.0;
+    // `hash as f32` rounds up to 2^32 for the largest hashes, so the quotient can reach 1.0;
+    // the offset stays below it, as the draw ranges of the renderer do.
+    let offset = (hash_u32(salt) as f32 / 4_294_967_295.0).min(f32::from_bits(0x3F7F_FFFF));
     (
         seed,
         cranley_patterson_rotate(radical_inverse_base(i, 5), offset),
@@ -88,13 +90,33 @@ pub fn assert_z_stats(zs: &[f64], limit: f64, label: &str) {
         "{label}: |z| = {worst:.2} (limit {limit}), all: {zs:?}"
     );
     let above_three = zs.iter().filter(|z| z.abs() > SIGMA_THRESHOLD).count();
-    // `ceil(2 * 0.0027 * n)` in integers: twice `NULL_OVER_3_SIGMA_RATE`, in units of 1e-4.
-    let allowed = (zs.len() * 54).div_ceil(10_000) + 1;
+    let allowed = allowed_above_three(zs.len());
     assert!(
         above_three <= allowed,
         "{label}: {above_three} of {} values above 3 sigma (allowed {allowed}): {zs:?}",
         zs.len()
     );
+}
+
+/// How many of `count` z scores may exceed 3: twice the Gaussian rate, plus one value of slack
+/// for a short list.
+const fn allowed_above_three(count: usize) -> usize {
+    // `ceil(2 * 0.0027 * n)` in integers: twice `NULL_OVER_3_SIGMA_RATE`, in units of 1e-4.
+    (count * 54).div_ceil(10_000) + 1
+}
+
+/// `true` when `zs` passes the rule of [`assert_z_stats`] at `limit`: the list is not empty, every
+/// `|z|` is below `limit` and no more values exceed 3 than that rule allows.
+///
+/// The staged rows decide on this whether to draw more samples before they assert.
+#[must_use]
+pub fn z_stats_hold(zs: &[f64], limit: f64) -> bool {
+    if zs.is_empty() {
+        return false;
+    }
+    let worst = zs.iter().fold(0.0_f64, |a, z| a.max(z.abs()));
+    let above_three = zs.iter().filter(|z| z.abs() > SIGMA_THRESHOLD).count();
+    worst < limit && above_three <= allowed_above_three(zs.len())
 }
 
 /// A smooth studio environment without small lights, for stable statistics.
@@ -219,7 +241,7 @@ mod tests {
         for i in 0..64 {
             let (seed, hero) = draw(i, 7);
             assert_eq!((seed, hero), draw(i, 7));
-            assert!((0.0..=1.0).contains(&hero), "hero {hero}");
+            assert!((0.0..1.0).contains(&hero), "hero {hero}");
         }
         assert_ne!(draw(1, 7).0, draw(1, 8).0);
     }

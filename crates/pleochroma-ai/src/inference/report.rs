@@ -12,9 +12,9 @@
 
 use super::error::InferenceError;
 use crate::env::common::{evaluate_design, preform_volume};
-use pleochroma::geometry::meet_solver::MeetConstraint;
 use pleochroma::{
     color::metrics::FaceUpTone,
+    geometry::meet_solver::MeetConstraint,
     optics::{materials::GemMaterial, raytracer::LightingPreset},
 };
 use pleochroma_cut_core::{

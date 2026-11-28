@@ -25,16 +25,31 @@ use super::{
 pub struct SpectralDebugResult {
     /// Total number of cases run.
     pub total_cases: usize,
-    /// Largest ULP distance among the comparisons over budget; 0 when none is. The
-    /// comparison re-integrates the GPU's per-channel `(radiance, lambdas, path_pdf)` debug
-    /// output on the CPU and is checked against the GPU's own `out_xyz`.
+    /// Largest ULP distance among all comparisons, over budget or not. The comparison
+    /// re-integrates the GPU's per-channel `(radiance, lambdas, path_pdf)` debug output on the
+    /// CPU and is checked against the GPU's own `out_xyz`.
     pub max_self_consistency_ulp: u32,
-    /// Number of comparisons that exceeded the budget.
+    /// Number of comparisons that exceeded the budget, plus the tuples whose recombined or
+    /// GPU XYZ is not finite.
     pub over_budget_count: usize,
+    /// Number of tuples whose GPU XYZ is not all zero.
+    pub non_zero_tuples: usize,
 }
 
 const SPECTRAL_DEBUG_ULP_BUDGET: u32 = 64;
 const SPECTRAL_DEBUG_ABS_FLOOR: f32 = 1e-5;
+
+/// Share of the tuples, as a divisor, that must carry light: an all-zero dispatch recombines to
+/// zero against zero, so it would pass the budget on its own.
+const MIN_NON_ZERO_DIVISOR: usize = 10;
+
+/// What the comparison loops accumulate.
+#[derive(Default)]
+struct Tally {
+    max_ulp: u32,
+    over_budget: usize,
+    non_zero_tuples: usize,
+}
 
 /// Isolates the integration step from everything upstream, using the GPU's own per-channel
 /// debug output (no reimplementation of the bounce loop).
@@ -55,30 +70,29 @@ const SPECTRAL_DEBUG_ABS_FLOOR: f32 = 1e-5;
 /// into one [`SpectralDebugResult`], since the same integration step is isolated either way.
 #[must_use]
 pub fn run_spectral_debug(ctx: &crate::renderer::gpu::GpuContext) -> SpectralDebugResult {
-    let mut max_ulp = 0u32;
-    let mut over_budget = 0usize;
+    let mut tally = Tally::default();
     let mut total_cases = 0usize;
 
-    let studio_total = run_spectral_debug_studio_case(ctx, &mut max_ulp, &mut over_budget);
+    let studio_total = run_spectral_debug_studio_case(ctx, &mut tally);
     total_cases += studio_total;
-    let hdr_total = run_spectral_debug_hdr_case(ctx, &mut max_ulp, &mut over_budget);
+    let hdr_total = run_spectral_debug_hdr_case(ctx, &mut tally);
     total_cases += hdr_total;
 
     SpectralDebugResult {
         total_cases,
-        max_self_consistency_ulp: max_ulp,
-        over_budget_count: over_budget,
+        max_self_consistency_ulp: tally.max_ulp,
+        over_budget_count: tally.over_budget,
+        non_zero_tuples: tally.non_zero_tuples,
     }
 }
 
 /// The `EnvironmentSource::Studio` half of [`run_spectral_debug`] -- white balance
 /// applied on both the GPU kernel and the CPU recombination, `env_mode ==
 /// STUDIO_RIG`. Returns the number of (pixel, sample) tuples it dispatched, folding its
-/// own comparisons into `max_ulp`/`over_budget`.
+/// own comparisons into `tally`.
 fn run_spectral_debug_studio_case(
     ctx: &crate::renderer::gpu::GpuContext,
-    max_ulp: &mut u32,
-    over_budget: &mut usize,
+    tally: &mut Tally,
 ) -> usize {
     let camera = test_camera();
     let (width, height, samples) = (16u32, 16u32, 8u32);
@@ -114,7 +128,7 @@ fn run_spectral_debug_studio_case(
         &finishes,
         total,
     );
-    accumulate_spectral_debug_case(&dispatch, total, Some(wb), max_ulp, over_budget);
+    accumulate_spectral_debug_case(&dispatch, total, Some(wb), tally);
     total
 }
 
@@ -123,11 +137,7 @@ fn run_spectral_debug_studio_case(
 /// way `trace_spectral_ray_inner`'s `EnvironmentSource::HdrMap { .. } => xyz` no-op does on
 /// the CPU), so the recombination below applies none either. Otherwise identical in
 /// shape to [`run_spectral_debug_studio_case`]; see that function's doc comment.
-fn run_spectral_debug_hdr_case(
-    ctx: &crate::renderer::gpu::GpuContext,
-    max_ulp: &mut u32,
-    over_budget: &mut usize,
-) -> usize {
+fn run_spectral_debug_hdr_case(ctx: &crate::renderer::gpu::GpuContext, tally: &mut Tally) -> usize {
     let camera = test_camera();
     let (width, height, samples) = (16u32, 16u32, 8u32);
     let planes = round_brilliant_planes();
@@ -170,7 +180,7 @@ fn run_spectral_debug_hdr_case(
         },
         total,
     );
-    accumulate_spectral_debug_case(&dispatch, total, None, max_ulp, over_budget);
+    accumulate_spectral_debug_case(&dispatch, total, None, tally);
     total
 }
 
@@ -182,8 +192,7 @@ fn accumulate_spectral_debug_case(
     dispatch: &TransportDispatch,
     total: usize,
     wb: Option<Vec3>,
-    max_ulp: &mut u32,
-    over_budget: &mut usize,
+    tally: &mut Tally,
 ) {
     for idx in 0..total {
         let mut radiance = [0.0f32; 8];
@@ -210,16 +219,23 @@ fn accumulate_spectral_debug_case(
         // Bradford round trip dips below zero would otherwise compare `-4.9e-4` against `0`.
         let integrated =
             integrate_channels_to_xyz_families(&radiance, &lambdas, &path_pdf, 0, compat);
-        let recombined = wb
-            .map_or(integrated, |wb| {
-                apply_von_kries_white_balance(integrated, wb)
-            })
-            .max(Vec3::ZERO);
+        let unclamped = wb.map_or(integrated, |wb| {
+            apply_von_kries_white_balance(integrated, wb)
+        });
         let gpu_xyz = Vec3::new(
             dispatch.xyz[idx * 3],
             dispatch.xyz[idx * 3 + 1],
             dispatch.xyz[idx * 3 + 2],
         );
+        // The clamp turns a NaN into 0, so a non-finite recombination (or GPU value) is counted
+        // before it.
+        if !unclamped.is_finite() || !gpu_xyz.is_finite() {
+            tally.over_budget += 1;
+        }
+        if gpu_xyz != Vec3::ZERO {
+            tally.non_zero_tuples += 1;
+        }
+        let recombined = unclamped.max(Vec3::ZERO);
 
         for (cpu, gpu) in [
             (recombined.x, gpu_xyz.x),
@@ -227,23 +243,25 @@ fn accumulate_spectral_debug_case(
             (recombined.z, gpu_xyz.z),
         ] {
             let ulp = crate::renderer::gpu::ulp::ulp_distance(cpu, gpu);
+            tally.max_ulp = tally.max_ulp.max(ulp);
             if !crate::renderer::gpu::ulp::within_tolerance(
                 cpu,
                 gpu,
                 SPECTRAL_DEBUG_ULP_BUDGET,
                 SPECTRAL_DEBUG_ABS_FLOOR,
             ) {
-                *over_budget += 1;
-                *max_ulp = (*max_ulp).max(ulp);
+                tally.over_budget += 1;
             }
         }
     }
 }
 
 impl SpectralDebugResult {
-    /// Whether every compared value stayed within its budget.
+    /// Whether every compared value stayed within its budget and at least a tenth of the tuples
+    /// carry light.
     #[must_use]
     pub const fn passed(&self) -> bool {
         self.over_budget_count == 0
+            && self.non_zero_tuples * MIN_NON_ZERO_DIVISOR >= self.total_cases
     }
 }

@@ -78,7 +78,7 @@ fn refusal_text(error: &HullError, base: &RoughBase) -> String {
     }
     match error {
         HullError::Inclusion(MeshError::InclusionOutside(_)) => {
-            "The inclusion is not inside the rough's material. Its position is the centre of the \
+            "The inclusion is not inside the rough's material. Its position is the center of the \
              inclusion in mm from the rough's corner: check the position and the size."
                 .to_owned()
         }

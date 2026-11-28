@@ -31,7 +31,8 @@ pub fn apply_optimize_outcome(
     design: &mut Design,
     outcome: &OptimizeOutcome,
 ) -> Result<usize, EditError> {
-    let (_, edit, count) = super::materialize_outcome(design, outcome)?;
+    let (_, edit, count) = super::materialize_outcome(design, outcome)
+        .map_err(|error| error.into_edit_error(design.tiers.len()))?;
     if count > 0 {
         history.apply(design, edit)?;
     }
@@ -64,12 +65,10 @@ pub fn apply_optimize_result(
     design: &mut Design,
     result: &OptimizeResult,
 ) -> Result<usize, EditError> {
-    super::materialize::preflight(design, &result.outcome.changes, &result.mast_changes)?;
+    super::materialize::preflight(design, &result.outcome.changes, &result.mast_changes)
+        .map_err(|error| error.into_edit_error(design.tiers.len()))?;
     let Some(source) = &result.outcome.provenance else {
-        return Err(EditError {
-            index: 0,
-            tier_count: design.tiers.len(),
-        });
+        return Err(EditError::whole_design(design.tiers.len()));
     };
     if source.masts
         != result
@@ -78,20 +77,14 @@ pub fn apply_optimize_result(
             .map(|m| (m.index, m.from_mast, m.to_mast))
             .collect::<Vec<_>>()
     {
-        return Err(EditError {
-            index: 0,
-            tier_count: design.tiers.len(),
-        });
+        return Err(EditError::whole_design(design.tiers.len()));
     }
     if let Some(candidate) = result.candidates.first() {
         if candidate.provenance.as_ref() != Some(source)
             || candidate.changes != result.outcome.changes
             || candidate.mast_changes != result.mast_changes
         {
-            return Err(EditError {
-                index: 0,
-                tier_count: design.tiers.len(),
-            });
+            return Err(EditError::whole_design(design.tiers.len()));
         }
         return apply_optimize_candidate(history, design, candidate);
     }
@@ -110,7 +103,8 @@ pub fn apply_optimize_candidate(
     design: &mut Design,
     candidate: &OptimizeCandidate,
 ) -> Result<usize, EditError> {
-    let (_, edit, count) = super::materialize_candidate(design, candidate)?;
+    let (_, edit, count) = super::materialize_candidate(design, candidate)
+        .map_err(|error| error.into_edit_error(design.tiers.len()))?;
     if count > 0 {
         history.apply(design, edit)?;
     }

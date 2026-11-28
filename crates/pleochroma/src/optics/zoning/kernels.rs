@@ -188,7 +188,7 @@ macro_rules! zone_kernel_impl {
                 ExportedKernel, ExportedZone, FromF64, K_CYL, K_HALF, K_NONE, K_PRISM, K_SECTOR,
                 K_SLAB, SOFT_SUBDIV, SPAN_CAP, ToF32, perp_basis,
             };
-            use crate::optics::zoning::{MAX_ZONES, ZoneShape, ZonedAbsorption};
+            use crate::optics::zoning::{MAX_PRISM_SIDES, MAX_ZONES, ZoneShape, ZonedAbsorption};
             use glam::{DMat3, DVec3};
 
             type F = $f;
@@ -219,6 +219,7 @@ macro_rules! zone_kernel_impl {
                 0.101_228_536_290_376_3,
             ];
 
+            const MAX_SIDES: usize = MAX_PRISM_SIDES as usize;
             const BP_SHARP: usize = 2 + MAX_ZONES * SPAN_CAP * 2;
             const BP_SOFT: usize = 2 + MAX_ZONES * (2 * SPAN_CAP * 2 + 1);
 
@@ -366,16 +367,16 @@ macro_rules! zone_kernel_impl {
                 Spans::one(tc - half, tc + half)
             }
 
-            /// `{ t : gauge(q0 + t qd) <= r }` for the regular polygon of apothem `r`.
-            fn polygon(q0: [F; 2], qd: [F; 2], n_sides: u32, phase: F, r: F) -> Spans {
+            /// `{ t : gauge(q0 + t qd) <= r }` for the regular polygon of apothem `r`, whose side
+            /// normals `(cos, sin)` are `sides`.
+            fn polygon(q0: [F; 2], qd: [F; 2], sides: &[[F; 2]], r: F) -> Spans {
                 if r <= 0.0 {
                     return Spans::EMPTY;
                 }
                 let mut s = Spans::full();
-                for k in 0..n_sides {
-                    let ang = phase + TWO_PI * (k as F) / (n_sides as F);
-                    let sa = ang.sin();
-                    let ca = ang.cos();
+                for side in sides {
+                    let ca = side[0];
+                    let sa = side[1];
                     let m0 = ca * q0[0] + sa * q0[1];
                     let md = ca * qd[0] + sa * qd[1];
                     s = s.intersect(ge0(r - m0, -md));
@@ -383,11 +384,10 @@ macro_rules! zone_kernel_impl {
                 s
             }
 
-            fn polygon_gauge(q: [F; 2], n_sides: u32, phase: F) -> F {
+            fn polygon_gauge(q: [F; 2], sides: &[[F; 2]]) -> F {
                 let mut g = -F::MAX;
-                for k in 0..n_sides {
-                    let ang = phase + TWO_PI * (k as F) / (n_sides as F);
-                    let m = ang.cos() * q[0] + ang.sin() * q[1];
+                for side in sides {
+                    let m = side[0] * q[0] + side[1] * q[1];
                     if m > g {
                         g = m;
                     }
@@ -420,6 +420,9 @@ macro_rules! zone_kernel_impl {
                 wide: bool,
                 /// Sector: span of a full turn.
                 full: bool,
+                /// Prism: the `(cos, sin)` of the side normal angles `phase + 2 pi k / n_sides`,
+                /// evaluated once when the kernel is built.
+                sides: [[F; 2]; MAX_SIDES],
             }
 
             impl Flat {
@@ -437,7 +440,13 @@ macro_rules! zone_kernel_impl {
                     e1: [0.0; 2],
                     wide: false,
                     full: false,
+                    sides: [[0.0; 2]; MAX_SIDES],
                 };
+
+                /// The side normals of a prism zone (empty for every other kind).
+                fn side_normals(&self) -> &[[F; 2]] {
+                    &self.sides[..(self.n_sides as usize).min(MAX_SIDES)]
+                }
 
                 fn set_axis(&mut self, point: DVec3, dir: DVec3) {
                     let (u, v) = perp_basis(dir);
@@ -490,6 +499,10 @@ macro_rules! zone_kernel_impl {
                             z.x0 = F::from_f64(*r_in);
                             z.x1 = F::from_f64(*r_out);
                             z.x2 = F::from_f64(*phase);
+                            for k in 0..(*n_sides as usize).min(MAX_SIDES) {
+                                let ang = z.x2 + TWO_PI * (k as F) / (*n_sides as F);
+                                z.sides[k] = [ang.cos(), ang.sin()];
+                            }
                         }
                         ZoneShape::Sector {
                             axis_point,
@@ -531,13 +544,13 @@ macro_rules! zone_kernel_impl {
                         let outer = if z.kind == K_CYL {
                             disc(q0, qd, z.x1 - c)
                         } else {
-                            polygon(q0, qd, z.n_sides, z.x2, z.x1 - c)
+                            polygon(q0, qd, z.side_normals(), z.x1 - c)
                         };
                         if z.x0 > 0.0 && z.x0 + c > 0.0 {
                             let inner = if z.kind == K_CYL {
                                 disc(q0, qd, z.x0 + c)
                             } else {
-                                polygon(q0, qd, z.n_sides, z.x2, z.x0 + c)
+                                polygon(q0, qd, z.side_normals(), z.x0 + c)
                             };
                             outer.subtract(inner)
                         } else {
@@ -563,10 +576,27 @@ macro_rules! zone_kernel_impl {
                 }
             }
 
+            /// The segment's 2-D position about the axis of an axial zone, `(q0, qd)`; zeros for a
+            /// zone that has no axis. The input of [`depth_with`], so a caller that asks for many
+            /// depths along one segment projects it once.
+            fn segment_q(z: &Flat, p0: V3, dv: V3) -> ([F; 2], [F; 2]) {
+                if matches!(z.kind, K_CYL | K_PRISM | K_SECTOR) {
+                    q_of(z, p0, dv)
+                } else {
+                    ([0.0; 2], [0.0; 2])
+                }
+            }
+
             /// Signed depth into the zone at `p(t)` (positive inside, zero on the boundary).
+            fn depth(z: &Flat, p0: V3, dv: V3, t: F) -> F {
+                depth_with(z, p0, dv, segment_q(z, p0, dv), t)
+            }
+
+            /// [`depth`] with the segment's projection `q` (from [`segment_q`]) already computed.
             // The WGSL port is sqrt(q.x * q.x + q.y * q.y); hypot would round differently.
             #[allow(clippy::imprecise_flops)]
-            fn depth(z: &Flat, p0: V3, dv: V3, t: F) -> F {
+            fn depth_with(z: &Flat, p0: V3, dv: V3, segment: ([F; 2], [F; 2]), t: F) -> F {
+                let (q0, qd) = segment;
                 match z.kind {
                     K_HALF => {
                         let p = [p0[0] + t * dv[0], p0[1] + t * dv[1], p0[2] + t * dv[2]];
@@ -578,12 +608,11 @@ macro_rules! zone_kernel_impl {
                         (s - z.x0).min(z.x1 - s)
                     }
                     K_CYL | K_PRISM => {
-                        let (q0, qd) = q_of(z, p0, dv);
                         let q = [q0[0] + t * qd[0], q0[1] + t * qd[1]];
                         let g = if z.kind == K_CYL {
                             (q[0] * q[0] + q[1] * q[1]).sqrt()
                         } else {
-                            polygon_gauge(q, z.n_sides, z.x2)
+                            polygon_gauge(q, z.side_normals())
                         };
                         let outer = z.x1 - g;
                         if z.x0 > 0.0 {
@@ -596,7 +625,6 @@ macro_rules! zone_kernel_impl {
                         if z.full {
                             return F::MAX;
                         }
-                        let (q0, qd) = q_of(z, p0, dv);
                         let q = [q0[0] + t * qd[0], q0[1] + t * qd[1]];
                         if z.wide {
                             -cross2(z.e1, q).min(cross2(q, z.e0))
@@ -832,6 +860,10 @@ macro_rules! zone_kernel_impl {
                     }
                     sort_small(&mut bp[..nb]);
 
+                    let mut segments = [([0.0; 2], [0.0; 2]); MAX_ZONES];
+                    for j in 0..self.count {
+                        segments[j] = segment_q(&self.zones[j], p0, dv);
+                    }
                     let mut acc = [0.0; MAX_ZONES + 1];
                     for i in 0..nb - 1 {
                         let a = F::max(bp[i], 0.0);
@@ -842,7 +874,7 @@ macro_rules! zone_kernel_impl {
                         let mid = 0.5 * (a + b);
                         let mut banded = false;
                         for j in 0..self.count {
-                            if depth(&self.zones[j], p0, dv, mid).abs() < half {
+                            if depth_with(&self.zones[j], p0, dv, segments[j], mid).abs() < half {
                                 banded = true;
                             }
                         }
@@ -856,7 +888,7 @@ macro_rules! zone_kernel_impl {
                                 let mut w = [0.0; MAX_ZONES];
                                 for j in 0..self.count {
                                     w[j] = smoothstep_weight(
-                                        depth(&self.zones[j], p0, dv, t),
+                                        depth_with(&self.zones[j], p0, dv, segments[j], t),
                                         inv_width,
                                     );
                                 }
@@ -931,10 +963,7 @@ impl ZoneKernel {
                 ZoneShape::MeshShell {
                     vertices,
                     triangles,
-                } => Some(MeshData {
-                    vertices: vertices.clone(),
-                    triangles: triangles.clone(),
-                }),
+                } => Some(MeshData::new(vertices.clone(), triangles.clone())),
                 _ => None,
             })
             .collect();
@@ -962,14 +991,14 @@ impl ZoneKernel {
         if len <= 0.0 || len.is_nan() {
             return out;
         }
-        let mut spans: Vec<Vec<(f64, f64)>> = Vec::with_capacity(self.meshes.len());
-        for (j, mesh_data) in self.meshes.iter().enumerate() {
-            spans.push(mesh_data.as_ref().map_or_else(
+        let mut spans: [Vec<(f64, f64)>; MAX_ZONES] = std::array::from_fn(|_| Vec::new());
+        for (j, (slot, mesh_data)) in spans.iter_mut().zip(&self.meshes).enumerate() {
+            *slot = mesh_data.as_ref().map_or_else(
                 || self.flat.zone_spans_vec(j, p0, dv),
                 |m| mesh::line_spans(m, p0, dv),
-            ));
+            );
         }
-        let frac = partition_dyn(&spans);
+        let frac = partition_dyn(&spans[..self.meshes.len()]);
         for (o, f) in out.iter_mut().zip(frac) {
             *o = f * len;
         }

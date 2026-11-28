@@ -104,14 +104,19 @@ impl<L> Expr<L> {
         }
     }
 
-    /// Writes the tree with the fewest brackets that read back as the same tree.
+    /// Writes the tree with the fewest brackets that read back as the same tree, and no
+    /// more nesting than the text the parser accepts allows (`MAX_NESTING`).
     fn write(&self, out: &mut String, leaf: &mut dyn FnMut(&L, &mut String)) {
         match self {
             Self::Number(number) => out.push_str(&format_number(*number)),
             Self::Ref(reference) => leaf(reference, out),
             Self::Neg(inner) => {
                 out.push('-');
-                inner.write_wrapped(out, leaf, inner.precedence() <= 3);
+                // A minus sign in front of a minus sign needs no bracket (`--x` reads back as
+                // the same tree), and a bracket per sign would nest twice as deep as the
+                // text a cutter typed.
+                let bare = matches!(**inner, Self::Neg(_));
+                inner.write_wrapped(out, leaf, inner.precedence() <= 3 && !bare);
             }
             Self::Add(a, b) => Self::write_binary(out, leaf, a, " + ", b, 1),
             Self::Sub(a, b) => Self::write_binary(out, leaf, a, " - ", b, 1),

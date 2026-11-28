@@ -2,24 +2,28 @@
 //!
 //! A side table with the same rules as the ones in `pattern_store`: created by
 //! `CREATE TABLE IF NOT EXISTS` in the same migrate step, no foreign keys (an older build never
-//! reads or deletes it; this build removes the rows of a deleted material with
-//! [`Database::prune_color_variant_orphans`]). A read-only database of a file this build has not
-//! opened answers "nothing stored".
+//! reads or deletes it). The rows of a deleted custom material are removed by the caller with
+//! [`Database::delete_color_variants_of_material`]; the start-up prune of the other side tables
+//! does not touch this table, so no other code removes the rows of a deleted material. A
+//! read-only database of a file this build has not opened answers "nothing stored".
 //!
 //! The one table, `material_color_variants`, is keyed by `key` (`user.<uuid>`) and holds the
 //! material name, the label, the variant JSON, its format version and two UTC timestamps.
 //!
 //! The vault never parses the JSON: `pleochroma-cut` owns the format (a tensor of band rows and
-//! its unit). A variant of a built-in material is stored too, under the built-in's name, so the
-//! orphan prune takes the built-in names from the caller.
+//! its unit). A variant of a built-in material is stored too, under the built-in's name.
 //!
 //! The table is named `material_color_variants`, not `variants`: `design_variants` already holds
 //! the design-history variants.
 
-use super::Database;
+use super::{
+    Database,
+    preview_axis::{tolerate_missing_table, u32_col},
+    store_clock::NOW_UTC,
+};
 use crate::model::zoning::MaterialColorVariantRow;
 use anyhow::{Context, Result};
-use rusqlite::{OptionalExtension, params, params_from_iter};
+use rusqlite::{OptionalExtension, params};
 
 /// The `CREATE TABLE IF NOT EXISTS` text of the color variant table and its index (text columns
 /// last, no BLOBs).
@@ -41,18 +45,13 @@ const COLOR_VARIANT_TABLES_SQL: &str = "
 /// The columns every reader selects, in the order [`color_variant_of`] reads them.
 const COLUMNS: &str = "key, material_name, label, version, variant_json, created_utc, updated_utc";
 
-/// The SQLite expression for "now" as UTC text (`YYYY-MM-DDTHH:MM:SSZ`).
-const NOW_UTC: &str = "strftime('%Y-%m-%dT%H:%M:%SZ', 'now')";
-
 /// Reads the [`COLUMNS`] of one row.
 fn color_variant_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<MaterialColorVariantRow> {
-    let version: i64 = row.get(3)?;
     Ok(MaterialColorVariantRow {
         key: row.get(0)?,
         material_name: row.get(1)?,
         label: row.get(2)?,
-        version: u32::try_from(version)
-            .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(3, version))?,
+        version: u32_col(row, 3)?,
         variant_json: row.get(4)?,
         created_utc: row.get(5)?,
         updated_utc: row.get(6)?,
@@ -71,22 +70,6 @@ impl Database {
         self.conn
             .execute_batch(COLOR_VARIANT_TABLES_SQL)
             .context("Failed to create the color variant table")
-    }
-
-    /// Whether the color variant table exists (a read-only database of an older file may lack
-    /// it).
-    fn color_variant_table_exists(&self) -> Result<bool> {
-        let found: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT 1 FROM sqlite_master
-                 WHERE type = 'table' AND name = 'material_color_variants'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .context("Failed to look for the color variant table")?;
-        Ok(found.is_some())
     }
 
     // ---- writers ------------------------------------------------------------------------
@@ -132,43 +115,17 @@ impl Database {
     ///
     /// Returns an error if the update fails.
     pub fn rename_color_variant_label(&self, key: &str, label: &str) -> Result<usize> {
-        if !self.color_variant_table_exists()? {
-            return Ok(0);
-        }
-        self.conn
-            .execute(
+        tolerate_missing_table(
+            self.conn.execute(
                 &format!(
                     "UPDATE material_color_variants
                      SET label = ?2, updated_utc = {NOW_UTC} WHERE key = ?1"
                 ),
                 params![key, label],
-            )
-            .with_context(|| format!("Failed to rename the color variant '{key}'"))
-    }
-
-    /// Moves every variant of material `from` to material `to` (both ASCII case-insensitive).
-    /// Returns how many rows moved.
-    ///
-    /// For a material that is renamed in place; the desktop's "save under a new name" copies
-    /// instead and leaves the old name's rows to its delete.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the update fails.
-    pub fn rename_color_variant_material(&self, from: &str, to: &str) -> Result<usize> {
-        if !self.color_variant_table_exists()? {
-            return Ok(0);
-        }
-        self.conn
-            .execute(
-                &format!(
-                    "UPDATE material_color_variants
-                     SET material_name = ?2, updated_utc = {NOW_UTC}
-                     WHERE material_name = ?1 COLLATE NOCASE"
-                ),
-                params![from, to],
-            )
-            .with_context(|| format!("Failed to move the color variants of '{from}' to '{to}'"))
+            ),
+            0,
+        )
+        .with_context(|| format!("Failed to rename the color variant '{key}'"))
     }
 
     /// Removes variant `key`. Returns how many rows were removed.
@@ -177,15 +134,14 @@ impl Database {
     ///
     /// Returns an error if the `DELETE` fails.
     pub fn delete_color_variant(&self, key: &str) -> Result<usize> {
-        if !self.color_variant_table_exists()? {
-            return Ok(0);
-        }
-        self.conn
-            .execute(
+        tolerate_missing_table(
+            self.conn.execute(
                 "DELETE FROM material_color_variants WHERE key = ?1",
                 params![key],
-            )
-            .with_context(|| format!("Failed to delete the color variant '{key}'"))
+            ),
+            0,
+        )
+        .with_context(|| format!("Failed to delete the color variant '{key}'"))
     }
 
     /// Removes every variant of `material_name` (ASCII case-insensitive). Returns how many rows
@@ -195,15 +151,14 @@ impl Database {
     ///
     /// Returns an error if the `DELETE` fails.
     pub fn delete_color_variants_of_material(&self, material_name: &str) -> Result<usize> {
-        if !self.color_variant_table_exists()? {
-            return Ok(0);
-        }
-        self.conn
-            .execute(
+        tolerate_missing_table(
+            self.conn.execute(
                 "DELETE FROM material_color_variants WHERE material_name = ?1 COLLATE NOCASE",
                 params![material_name],
-            )
-            .with_context(|| format!("Failed to delete the color variants of '{material_name}'"))
+            ),
+            0,
+        )
+        .with_context(|| format!("Failed to delete the color variants of '{material_name}'"))
     }
 
     // ---- readers ------------------------------------------------------------------------
@@ -214,17 +169,15 @@ impl Database {
     ///
     /// Returns an error if the query fails or a stored version is out of range.
     pub fn load_color_variant(&self, key: &str) -> Result<Option<MaterialColorVariantRow>> {
-        if !self.color_variant_table_exists()? {
-            return Ok(None);
-        }
-        self.conn
-            .query_row(
-                &format!("SELECT {COLUMNS} FROM material_color_variants WHERE key = ?1"),
-                params![key],
-                color_variant_of,
-            )
-            .optional()
-            .with_context(|| format!("Failed to read the color variant '{key}'"))
+        tolerate_missing_table(
+            self.conn
+                .prepare_cached(&format!(
+                    "SELECT {COLUMNS} FROM material_color_variants WHERE key = ?1"
+                ))
+                .and_then(|mut stmt| stmt.query_row(params![key], color_variant_of).optional()),
+            None,
+        )
+        .with_context(|| format!("Failed to read the color variant '{key}'"))
     }
 
     /// Every variant of `material_name` (ASCII case-insensitive), ordered by label (ASCII
@@ -237,74 +190,19 @@ impl Database {
         &self,
         material_name: &str,
     ) -> Result<Vec<MaterialColorVariantRow>> {
-        if !self.color_variant_table_exists()? {
-            return Ok(Vec::new());
-        }
-        let mut stmt = self
-            .conn
-            .prepare(&format!(
-                "SELECT {COLUMNS} FROM material_color_variants
-                 WHERE material_name = ?1 COLLATE NOCASE
-                 ORDER BY label COLLATE NOCASE, key"
-            ))
-            .context("Failed to prepare the color variant listing")?;
-        let rows = stmt
-            .query_map(params![material_name], color_variant_of)
-            .with_context(|| format!("Failed to list the color variants of '{material_name}'"))?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .with_context(|| format!("Failed to read the color variants of '{material_name}'"))
-    }
-
-    // ---- housekeeping -------------------------------------------------------------------
-
-    /// Removes the variants whose material is neither a custom material nor one of
-    /// `built_in_names` (ASCII case-insensitive): the rows a deleted custom material left behind.
-    /// Returns how many rows were removed; a missing table, or a table with no orphans, removes
-    /// nothing and writes nothing (so the prune also succeeds on a read-only connection).
-    ///
-    /// The vault does not know the built-in materials, so the caller passes their names. An
-    /// empty `built_in_names` treats every variant of a non-custom material as an orphan.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the orphan count or the `DELETE` fails.
-    pub fn prune_color_variant_orphans(&self, built_in_names: &[&str]) -> Result<usize> {
-        if !self.color_variant_table_exists()? {
-            return Ok(0);
-        }
-        let placeholders = (0..built_in_names.len())
-            .map(|i| format!("?{}", i + 1))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let built_in_clause = if built_in_names.is_empty() {
-            String::new()
-        } else {
-            format!("AND material_name NOT IN ({placeholders})")
-        };
-        let orphans: i64 = self
-            .conn
-            .query_row(
-                &format!(
-                    "SELECT COUNT(*) FROM material_color_variants
-                     WHERE material_name NOT IN (SELECT name FROM custom_gem_materials)
-                     {built_in_clause}"
-                ),
-                params_from_iter(built_in_names.iter()),
-                |row| row.get(0),
-            )
-            .context("Failed to count the material_color_variants orphans")?;
-        if orphans == 0 {
-            return Ok(0);
-        }
-        self.conn
-            .execute(
-                &format!(
-                    "DELETE FROM material_color_variants
-                     WHERE material_name NOT IN (SELECT name FROM custom_gem_materials)
-                     {built_in_clause}"
-                ),
-                params_from_iter(built_in_names.iter()),
-            )
-            .context("Failed to prune material_color_variants")
+        tolerate_missing_table(
+            self.conn
+                .prepare_cached(&format!(
+                    "SELECT {COLUMNS} FROM material_color_variants
+                     WHERE material_name = ?1 COLLATE NOCASE
+                     ORDER BY label COLLATE NOCASE, key"
+                ))
+                .and_then(|mut stmt| {
+                    stmt.query_map(params![material_name], color_variant_of)?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                }),
+            Vec::new(),
+        )
+        .with_context(|| format!("Failed to read the color variants of '{material_name}'"))
     }
 }

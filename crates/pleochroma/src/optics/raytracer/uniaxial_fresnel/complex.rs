@@ -1,9 +1,11 @@
-//! Minimal complex-number and complex-3-vector arithmetic.
+//! Minimal complex-number arithmetic.
 //!
 //! This crate has no `num-complex` dependency, and the WGSL mirror needs the exact
-//! same explicit re/im arithmetic (a `vec2<f32>`-based complex type there,
-//! hand-written `add`/`mul`/`div`/`sqrt`, exactly mirrors [`Cplx`]).
+//! same explicit re/im arithmetic (a `Cplx { re, im }` struct there, with
+//! hand-written `add`/`mul`/`div`/`sqrt`, exactly mirrors [`Cplx`]). The complex 3-vector
+//! type exists for the tests' world-space reference only.
 
+#[cfg(test)]
 use glam::Vec3;
 
 /// Minimal complex number. Hand-written so the WGSL `vec2<f32>` mirror can match it
@@ -39,6 +41,10 @@ impl Cplx {
     }
 
     #[inline]
+    #[expect(
+        clippy::suboptimal_flops,
+        reason = "the product is pinned bit for bit against its WGSL twin: plain multiplies and adds, not fused ones"
+    )]
     pub(crate) const fn mul(self, o: Self) -> Self {
         Self {
             re: self.re * o.re - self.im * o.im,
@@ -149,12 +155,14 @@ impl std::ops::Mul for Cplx {
 
 /// A complex 3-vector: `re + i*im`, both real `Vec3`s. Used for the (possibly
 /// evanescent) wavevector `k` and the mode field vectors `D`/`E`/`H` it produces.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CVec3 {
     pub re: Vec3,
     pub im: Vec3,
 }
 
+#[cfg(test)]
 impl CVec3 {
     #[inline]
     pub(crate) const fn from_real(v: Vec3) -> Self {
@@ -234,6 +242,7 @@ impl CVec3 {
     }
 }
 
+#[cfg(test)]
 impl std::ops::Add for CVec3 {
     type Output = Self;
     #[inline]

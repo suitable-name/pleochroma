@@ -38,14 +38,12 @@ pub(super) fn rows_of(verdict: &Verdict) -> Vec<ReasonRow> {
             fix_label: reason
                 .fix
                 .as_ref()
-                .map(FixAction::label)
-                .unwrap_or_default()
+                .map_or_default(FixAction::label)
                 .to_string(),
             fix_hint: reason
                 .fix
                 .as_ref()
-                .map(FixAction::hint)
-                .unwrap_or_default()
+                .map_or_default(FixAction::hint)
                 .to_string(),
         })
         .collect()
@@ -82,7 +80,15 @@ pub(super) fn push_hidden(ui: &MainWindow) {
     ));
     model.set_stale(false);
     model.set_busy(false);
+    model.set_problem_banner_hidden(false);
     set_vanish_notice(ui, None);
+}
+
+/// Hides the problem banner of the design viewport (the cutter pressed its cross), or lets it
+/// show again.
+pub(super) fn set_problem_banner_hidden(ui: &MainWindow, hidden: bool) {
+    ui.global::<VerdictModel>()
+        .set_problem_banner_hidden(hidden);
 }
 
 /// Shows the vanished-facet notice for `notice`, or hides it for `None`.

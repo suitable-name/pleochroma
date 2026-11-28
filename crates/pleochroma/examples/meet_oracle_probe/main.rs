@@ -1,4 +1,4 @@
-//! Temporary oracle probe for the vertex-incidence meet model.
+//! Oracle probe for the vertex-incidence meet model.
 //!
 //! For every tier of every corpus design, the other tiers are pinned at their recorded
 //! masts, and the probe asks whether this tier's recorded mast is realized as `n . v` for a
@@ -19,12 +19,13 @@
 //! - a global-solve ceiling: with the true incidence structure known, whether the whole
 //!   mast vector is uniquely determined by the anchors alone (one linear system).
 //!
-//! Run from the workspace root:
+//! Run from the workspace root (or pass `--db <path>`); the catalogue is opened read-only and a
+//! missing file ends the run with a message:
 //! ```text
 //! cargo run --profile probe -p pleochroma --example meet_oracle_probe
 //! ```
 
-// Temporary measurement tooling: readability wins over the production lint bar here.
+// Measurement tooling: readability wins over the production lint bar here.
 // The allowed lints are style and performance shape, not correctness.
 #![allow(
     clippy::doc_markdown,
@@ -38,7 +39,6 @@
     clippy::useless_let_if_seq
 )]
 
-use rusqlite::Connection;
 use std::collections::HashSet;
 
 mod analyze;
@@ -49,24 +49,56 @@ mod report;
 mod types;
 
 use analyze::analyze_one;
-use db::{find_db_path, load_asc_rows};
+use db::{find_db_path, load_asc_rows, open_read_only};
 use report::{frac_below, pct, print_dist, print_rank_hist};
-use types::{AscRow, DesignResult, MATCH_REL, THREADS, TierStats};
+use types::{AscRow, DesignResult, MATCH_REL, TierStats, thread_count};
+
+/// Parses `[--db <path>]`; any other argument is an error.
+fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<String>, String> {
+    let mut db_path = None;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--db" => db_path = Some(args.next().ok_or("--db needs a path")?),
+            other => return Err(format!("unknown argument `{other}` (usage: [--db <path>])")),
+        }
+    }
+    Ok(db_path)
+}
 
 fn main() {
-    let db_path = find_db_path();
+    let explicit_db = parse_args(std::env::args().skip(1)).unwrap_or_else(|message| {
+        eprintln!("meet_oracle_probe: {message}");
+        std::process::exit(2);
+    });
+    let db_path = find_db_path(explicit_db.as_deref()).unwrap_or_else(|message| {
+        eprintln!("meet_oracle_probe: {message}");
+        std::process::exit(2);
+    });
     println!("Using database: {db_path}");
-    let conn = Connection::open(&db_path).expect("open facet_diagrams.sqlite");
-    let rows = load_asc_rows(&conn);
+    let conn = open_read_only(&db_path).unwrap_or_else(|message| {
+        eprintln!("meet_oracle_probe: {message}");
+        std::process::exit(2);
+    });
+    let loaded = load_asc_rows(&conn);
+    if loaded.dropped > 0 {
+        eprintln!(
+            "meet_oracle_probe: WARNING: {} row(s) of attached_files dropped because a column did \
+             not convert; the first error: {}",
+            loaded.dropped,
+            loaded.first_error.as_deref().unwrap_or("?")
+        );
+    }
     let mut seen: HashSet<i64> = HashSet::new();
-    let unique_rows: Vec<AscRow> = rows
+    let unique_rows: Vec<AscRow> = loaded
+        .rows
         .into_iter()
         .filter(|r| seen.insert(r.detail_id))
         .collect();
     println!("{} unique designs.", unique_rows.len());
 
     let start = std::time::Instant::now();
-    let chunk_len = unique_rows.len().div_ceil(THREADS).max(1);
+    let chunk_len = unique_rows.len().div_ceil(thread_count()).max(1);
     let chunks: Vec<&[AscRow]> = unique_rows.chunks(chunk_len).collect();
     let mut results: Vec<DesignResult> = Vec::with_capacity(unique_rows.len());
     std::thread::scope(|s| {
@@ -82,7 +114,12 @@ fn main() {
 
     let parsed = results.iter().filter(|d| d.parsed).count();
     let skipped = results.iter().filter(|d| d.skipped_too_big).count();
-    println!("parsed={parsed} skipped_too_big={skipped}");
+    let degenerate = results.iter().filter(|d| d.degenerate).count();
+    println!(
+        "parsed={parsed} parse_failed={} skipped_too_big={skipped} degenerate={degenerate} \
+         (parse-failed, too-big and degenerate designs are left out of every statistic below)",
+        results.len() - parsed
+    );
 
     let all_tiers: Vec<&TierStats> = results
         .iter()

@@ -124,7 +124,7 @@ export struct DataRow {
     missing: bool,
 }
 
-// One design of "Your designs that work here". `id` is the library entry id; `range` is the traced
+// One design of "Designs that work here". `id` is the library entry id; `range` is the traced
 // range as it prints ("RI 1.63 and up (estimate)").
 export struct DesignRow {
     id: int,
@@ -219,8 +219,8 @@ export global MaterialReferenceModel {
     // A design is open: "Use for Design" is offered.
     in-out property <bool> can_use_for_design: false;
 
-    // Your designs that work here: the "Mine" designs whose stored RI range holds this material's
-    // index, at most 12 (`design_more` is how many more there are). `design_state`: 0 the list,
+    // Designs that work here: the library designs ("Mine" first, then the catalog) whose stored RI
+    // range holds this material's index, at most 50 (`design_more` is how many more there are). `design_state`: 0 the list,
     // 1 no RI range is computed yet (the section offers "Compute RI Ranges..."), 2 ranges exist
     // but none of them holds this material.
     in-out property <[DesignRow]> design_rows;
@@ -247,7 +247,7 @@ export global MaterialReferenceModel {
     // A variant row was clicked.
     callback variant_selected(int);
     callback use_variant(int);
-    // A design of "Your designs that work here" was clicked: its library entry id.
+    // A design of "Designs that work here" was clicked: its library entry id.
     callback design_clicked(int);
     // The section's "Compute RI Ranges..." button.
     callback compute_ri_ranges();

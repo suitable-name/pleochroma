@@ -277,7 +277,7 @@ fn the_scene_of_the_job_carries_the_estimator_it_is_rendered_with() {
             assert_eq!(ruled.job.scene.estimator, estimator);
         }
         // A job recorded with the other estimator is rewritten, so remote parts carry it too.
-        let mut other = job.clone();
+        let mut other = job;
         other.scene.estimator = COLLECT;
         assert_eq!(
             job_for_estimator(&other, BRANCHING).job.scene.estimator,

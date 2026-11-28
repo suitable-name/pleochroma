@@ -16,15 +16,15 @@ import { FormRowMetrics } from "editor_inspector/form_row.slint";
 import { ScrollFade } from "editor_inspector/scroll_fade.slint";
 import { InspectorTabPills } from "editor_inspector/tab_pills.slint";
 
-// The Edit sub-tab's inspector: a resizable dock panel below the tier table, with tabs for the
-// tier form, preform, optimize and history (see `app.slint`'s Edit-mode layout).
+// The Tiers tab's inspector: a resizable panel below the tier table, with tabs for the
+// tier form, preform, optimize and history (see `editor_view.slint`).
 // `EditorModel.inspector_tab` (0 = Tier, 1 = Preform, 2 = Optimize, 4 = History; 3 was the
 // Schedule tab and is retired) is the open tab. The `SectionHeader` (title "INSPECTOR") carries
 // the tab bar, so a tab stays reachable while collapsed; picking one also expands the section.
-// The figures against the Baseline are on the Edit viewport's card, not here.
+// The figures against the Baseline are on the viewport's card, not here.
 //
-// The Tier tab's Save/Add Tier row is pinned outside the scrollable body, so it stays visible
-// even when the inspector is shorter than the form.
+// The Tier tab's Save/Add button is the last row of the form itself (no pinned row); in Simple
+// mode the inspector grows to fit the form (`grows_to_fit`), so the button is never cut.
 export component EditorInspector inherits Rectangle {
     // Header-row-only height while collapsed (the `SectionHeader`'s own 24px
     // plus this component's 8px top/bottom padding) -- see `EditorModel.
@@ -38,23 +38,26 @@ export component EditorInspector inherits Rectangle {
     property <bool> fills_dock: EditorModel.tier_table_collapsed && !EditorModel.inspector_collapsed;
     property <length> fixed_height: EditorModel.inspector_collapsed ? root.header_height : EditorModel.inspector_height;
     vertical-stretch: root.fills_dock ? 1 : 0;
-    // The least height the open tab needs: its header, a form area of `body_min` and, on the Tier
-    // tab, the pinned Save/Add Tier row. A shorter dock scrolls as a whole (`EditorView`'s
-    // `dock_scroll`) rather than squeezing the form.
+    // The least height the open tab needs: its header and a form area of `body_min`. A shorter
+    // dock scrolls as a whole (`EditorView`'s `dock_scroll`) rather than squeezing the form.
     // The Tier form's body is taller (Angle and Meets with their labels need ~130 px).
     property <length> body_min: EditorModel.inspector_tab == 4 ? 190px : (EditorModel.inspector_tab == 0 ? 150px : 120px);
-    // 8 px padding twice, the 24 px header row, the 6 px gap above the body, and the 6 px gap
-    // plus 32 px of the Save/Add Tier row.
+    // 8 px padding twice, the 24 px header row and the 6 px gap above the body; no pinned
+    // Save/Add row, so nothing is added for one.
     property <length> button_row_h: 0px;
     property <length> content_min: 16px + 24px + 6px + root.body_min + root.button_row_h;
     // The Optimize tab is long (objective, run settings, status, the candidate list with Preview,
     // Compare and Apply, the figures of the picked one). It does not scroll inside the inspector: the
     // inspector grows by what the tab needs beyond `body_min` and the dock scrolls as a whole, so
     // "Apply This Candidate" is one wheel turn of the dock away, not hidden behind a second,
-    // small scroll area. `body_content_h` is the measured minimum height of the open tab's content
+    // small scroll area. The same holds in Simple mode for a new flat tier form and for the concave
+    // form, whose Add/Save button is the last row: it must never be cut by the stored height.
+    // `body_content_h` is the measured minimum height of the open tab's content
     // (written by `inspector_body` below).
     property <length> body_content_h: 0px;
-    property <length> grow: (EditorModel.inspector_tab == 2 && !EditorModel.inspector_collapsed) ? max(0px, root.body_content_h - root.body_min) : 0px;
+    property <bool> grows_to_fit: EditorModel.inspector_tab == 2
+        || (EditorModel.inspector_tab == 0 && !root.advanced && (root.concave_loaded || root.loaded_tier_index < 0));
+    property <length> grow: (root.grows_to_fit && !EditorModel.inspector_collapsed) ? max(0px, root.body_content_h - root.body_min) : 0px;
     // The inspector's own least height WITHOUT that growth: what `EditorView` clamps the stored
     // height against (the stored height must not be inflated by one tab's long content).
     out property <length> base_floor: EditorModel.inspector_collapsed ? root.header_height : (root.fills_dock ? max(160px, root.content_min) : root.content_min);

@@ -107,6 +107,10 @@ pub struct LiveProgress {
 
 /// The whole window: the rows, the queue line, and the header chip.
 #[derive(Debug, Clone, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent flags that mirror the window's queue line and header chip"
+)]
 pub struct QueueView {
     pub rows: Vec<RowView>,
     /// Whether a started queue is running (the window shows Pause Queue instead of Start).

@@ -1,6 +1,60 @@
-use super::Database;
-use anyhow::Result;
-use rusqlite::params;
+//! The user's custom materials (`custom_gem_materials`).
+//!
+//! # One material per name, whatever its letter case
+//!
+//! A material is found by its name without regard to letter case (ASCII, SQLite's `NOCASE`):
+//! the pattern, zoning and color-variant tables key the name that way, and the app decides
+//! "this save overwrites that material" that way. The table's own `UNIQUE` on `name` is
+//! case-sensitive, so [`Database::save_custom_material`] and
+//! [`Database::delete_custom_material`] look the row up with `NOCASE` themselves, and the
+//! unique index of [`Database::migrate_custom_material_name_nocase`] makes the database refuse
+//! a second row.
+
+use super::{Database, preview_axis::is_unreadable_row};
+use crate::model::material::CustomMaterialRow;
+use anyhow::{Context, Result};
+use rusqlite::{OptionalExtension, params};
+use tracing::warn;
+
+/// The columns of a material read, in the order [`material_of_row`] reads them.
+const MATERIAL_COLUMNS: &str = "name, refractive_index, dispersion, birefringence, absorption_r, \
+     absorption_g, absorption_b, crystal_system, optical_character, biaxial_delta_beta_alpha, \
+     per_axis_dispersion_json, specific_gravity, color_recipe_json, dispersion_model_json, \
+     absorption_bands_json, c_axis_tilt_deg, c_axis_azimuth_deg, c_axis_second_azimuth_deg, \
+     inclusion_families_json, structure_json, gem_data_json";
+
+/// The unique index on a custom material's name with letter case ignored.
+const NAME_NOCASE_INDEX: &str = "idx_custom_gem_materials_name_nocase";
+
+/// Rewrites the row whose name equals `?1` with letter case ignored: the new spelling and all
+/// twenty values. The parameters are those of [`INSERT_MATERIAL_SQL`], in the same order.
+const UPDATE_MATERIAL_SQL: &str = "
+    UPDATE custom_gem_materials SET
+        name = ?1, refractive_index = ?2, dispersion = ?3, birefringence = ?4,
+        absorption_r = ?5, absorption_g = ?6, absorption_b = ?7,
+        crystal_system = ?8, optical_character = ?9, biaxial_delta_beta_alpha = ?10,
+        per_axis_dispersion_json = ?11, specific_gravity = ?12, color_recipe_json = ?13,
+        dispersion_model_json = ?14, absorption_bands_json = ?15, c_axis_tilt_deg = ?16,
+        c_axis_azimuth_deg = ?17, c_axis_second_azimuth_deg = ?18,
+        inclusion_families_json = ?19, structure_json = ?20, gem_data_json = ?21
+    WHERE id = (
+        SELECT id FROM custom_gem_materials
+        WHERE name = ?1 COLLATE NOCASE
+        ORDER BY id DESC LIMIT 1
+    )";
+
+/// Adds a material row.
+const INSERT_MATERIAL_SQL: &str = "
+    INSERT INTO custom_gem_materials (
+        name, refractive_index, dispersion, birefringence,
+        absorption_r, absorption_g, absorption_b,
+        crystal_system, optical_character, biaxial_delta_beta_alpha,
+        per_axis_dispersion_json, specific_gravity, color_recipe_json,
+        dispersion_model_json, absorption_bands_json, c_axis_tilt_deg,
+        c_axis_azimuth_deg, c_axis_second_azimuth_deg,
+        inclusion_families_json, structure_json, gem_data_json
+    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
+              ?19, ?20, ?21)";
 
 /// A stored custom-material value (SQLite REAL, `f64`) as the `f32` the material model holds.
 #[expect(
@@ -9,6 +63,38 @@ use rusqlite::params;
 )]
 const fn to_f32(value: f64) -> f32 {
     value as f32
+}
+
+/// Reads the columns of [`MATERIAL_COLUMNS`] from `row`.
+fn material_of_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CustomMaterialRow> {
+    let optional_f32 = |index: usize| -> rusqlite::Result<Option<f32>> {
+        Ok(row.get::<_, Option<f64>>(index)?.map(to_f32))
+    };
+    Ok(CustomMaterialRow {
+        name: row.get(0)?,
+        refractive_index: to_f32(row.get(1)?),
+        dispersion: to_f32(row.get(2)?),
+        birefringence: to_f32(row.get(3)?),
+        absorption_rgb: [
+            to_f32(row.get(4)?),
+            to_f32(row.get(5)?),
+            to_f32(row.get(6)?),
+        ],
+        crystal_system: row.get(7)?,
+        optical_character: row.get(8)?,
+        biaxial_delta_beta_alpha: optional_f32(9)?,
+        per_axis_dispersion_json: row.get(10)?,
+        specific_gravity: optional_f32(11)?,
+        color_recipe_json: row.get(12)?,
+        dispersion_model_json: row.get(13)?,
+        absorption_bands_json: row.get(14)?,
+        c_axis_tilt_deg: optional_f32(15)?,
+        c_axis_azimuth_deg: optional_f32(16)?,
+        c_axis_second_azimuth_deg: optional_f32(17)?,
+        inclusion_families_json: row.get(18)?,
+        structure_json: row.get(19)?,
+        gem_data_json: row.get(20)?,
+    })
 }
 
 /// Bundled parameters for [`Database::save_custom_material`].
@@ -70,75 +156,100 @@ pub struct CustomMaterialParams<'a> {
 }
 
 impl Database {
+    /// Makes a custom material's name unique with letter case ignored (see the module docs).
+    ///
+    /// An earlier build added a second row when a material was saved under a retyped name
+    /// (`melon` over `Melon`). Of rows that differ only in letter case this keeps the one
+    /// stored last (the highest `id`) and removes the others, then adds the unique index. The
+    /// rows of the pattern, zoning and color-variant tables are keyed without regard to case,
+    /// were shared by such rows, and stay.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if looking for the index, removing the rows or creating the index
+    /// fails; nothing is committed in that case.
+    pub(super) fn migrate_custom_material_name_nocase(&self) -> Result<()> {
+        let present: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
+                params![NAME_NOCASE_INDEX],
+                |row| row.get(0),
+            )
+            .context("Failed to look for the custom-material name index")?;
+        if present {
+            return Ok(());
+        }
+
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .context("Failed to start the custom-material name migration")?;
+        let removed = tx
+            .execute(
+                "DELETE FROM custom_gem_materials
+                 WHERE id NOT IN (
+                     SELECT MAX(id) FROM custom_gem_materials GROUP BY name COLLATE NOCASE
+                 )",
+                [],
+            )
+            .context("Failed to merge custom materials whose names differ only in letter case")?;
+        tx.execute_batch(&format!(
+            "CREATE UNIQUE INDEX {NAME_NOCASE_INDEX}
+             ON custom_gem_materials (name COLLATE NOCASE);"
+        ))
+        .context("Failed to create the custom-material name index")?;
+        tx.commit()
+            .context("Failed to commit the custom-material name migration")?;
+        if removed > 0 {
+            warn!(
+                "removed {removed} custom material row(s) whose name differed from another \
+                 row's only in letter case; of each such group the row stored last was kept"
+            );
+        }
+        Ok(())
+    }
+
     /// Retrieves all user-defined custom gemstone materials
     ///
     /// # Errors
     ///
-    /// Returns an error if preparing or running the underlying `SELECT` query fails.
-    /// A row that fails to decode is silently skipped (via `.flatten()`) rather than
-    /// failing the whole call.
-    pub fn get_custom_materials(&self) -> Result<Vec<crate::model::material::CustomMaterialRow>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT name, refractive_index, dispersion, birefringence, absorption_r, absorption_g, absorption_b,
-                    crystal_system, optical_character, biaxial_delta_beta_alpha, per_axis_dispersion_json,
-                    specific_gravity, color_recipe_json, dispersion_model_json, absorption_bands_json,
-                    c_axis_tilt_deg, c_axis_azimuth_deg, c_axis_second_azimuth_deg,
-                    inclusion_families_json, structure_json, gem_data_json
-             FROM custom_gem_materials
-             ORDER BY name ASC"
-        )?;
-
-        let rows = stmt.query_map([], |row| {
-            let name: String = row.get(0)?;
-            let ri: f64 = row.get(1)?;
-            let disp: f64 = row.get(2)?;
-            let biref: f64 = row.get(3)?;
-            let abs_r: f64 = row.get(4)?;
-            let abs_g: f64 = row.get(5)?;
-            let abs_b: f64 = row.get(6)?;
-            let crystal_system: Option<String> = row.get(7)?;
-            let optical_character: Option<String> = row.get(8)?;
-            let biaxial_delta_beta_alpha: Option<f64> = row.get(9)?;
-            let per_axis_dispersion_json: Option<String> = row.get(10)?;
-            let specific_gravity: Option<f64> = row.get(11)?;
-            let color_recipe_json: Option<String> = row.get(12)?;
-            let dispersion_model_json: Option<String> = row.get(13)?;
-            let absorption_bands_json: Option<String> = row.get(14)?;
-            let c_axis_tilt_deg: Option<f64> = row.get(15)?;
-            let c_axis_azimuth_deg: Option<f64> = row.get(16)?;
-            let c_axis_second_azimuth_deg: Option<f64> = row.get(17)?;
-            let inclusion_families_json: Option<String> = row.get(18)?;
-            let structure_json: Option<String> = row.get(19)?;
-            let gem_data_json: Option<String> = row.get(20)?;
-
-            Ok(crate::model::material::CustomMaterialRow {
-                name,
-                refractive_index: to_f32(ri),
-                dispersion: to_f32(disp),
-                birefringence: to_f32(biref),
-                absorption_rgb: [to_f32(abs_r), to_f32(abs_g), to_f32(abs_b)],
-                crystal_system,
-                optical_character,
-                biaxial_delta_beta_alpha: biaxial_delta_beta_alpha.map(to_f32),
-                per_axis_dispersion_json,
-                specific_gravity: specific_gravity.map(to_f32),
-                color_recipe_json,
-                dispersion_model_json,
-                absorption_bands_json,
-                c_axis_tilt_deg: c_axis_tilt_deg.map(to_f32),
-                c_axis_azimuth_deg: c_axis_azimuth_deg.map(to_f32),
-                c_axis_second_azimuth_deg: c_axis_second_azimuth_deg.map(to_f32),
-                inclusion_families_json,
-                structure_json,
-                gem_data_json,
-            })
-        })?;
-
+    /// Returns an error if preparing or running the underlying `SELECT` query fails, or a step
+    /// of it fails (busy, I/O, corruption): a shortened list is never returned as if it were
+    /// the whole one. A row whose values cannot be decoded is skipped and logged at warn, so
+    /// one damaged row does not hide the other materials.
+    pub fn get_custom_materials(&self) -> Result<Vec<CustomMaterialRow>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {MATERIAL_COLUMNS} FROM custom_gem_materials ORDER BY name ASC"
+        ))?;
+        let rows = stmt.query_map([], material_of_row)?;
         let mut materials = Vec::new();
-        for m in rows.flatten() {
-            materials.push(m);
+        for row in rows {
+            match row {
+                Ok(material) => materials.push(material),
+                Err(err) if is_unreadable_row(&err) => {
+                    warn!("a custom material row could not be decoded and is skipped: {err}");
+                }
+                Err(err) => return Err(err).context("Failed to read the custom materials"),
+            }
         }
         Ok(materials)
+    }
+
+    /// The custom material called `name` (found with letter case ignored, see the module
+    /// docs), or `None` when there is none. One row instead of the whole table.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query fails, or the row cannot be decoded.
+    pub fn get_custom_material(&self, name: &str) -> Result<Option<CustomMaterialRow>> {
+        self.conn
+            .prepare_cached(&format!(
+                "SELECT {MATERIAL_COLUMNS} FROM custom_gem_materials
+                 WHERE name = ?1 COLLATE NOCASE ORDER BY id DESC LIMIT 1"
+            ))
+            .and_then(|mut stmt| stmt.query_row(params![name], material_of_row).optional())
+            .with_context(|| format!("Failed to read the custom material '{name}'"))
     }
 
     /// Saves or updates a custom gemstone material.
@@ -155,78 +266,116 @@ impl Database {
     /// and for what `None` means to a caller that does (fall back to whatever
     /// `GemMaterial::new_custom` infers).
     ///
+    /// A material whose name equals `material.name` with letter case ignored is the same
+    /// material: its row is rewritten and takes the spelling given here (see the module docs).
+    /// Only a name no row has adds a row.
+    ///
+    /// The two statements run on the caller's transaction when it holds one
+    /// (`save_custom_material_with_zoning`), else each on its own.
+    ///
     /// # Errors
     ///
-    /// Returns an error if preparing the upsert statement or executing it (`INSERT
-    /// ... ON CONFLICT(name) DO UPDATE`) fails.
+    /// Returns an error if the refractive index is not a finite number above zero, the
+    /// dispersion is not a finite number of at least zero, or any other number of the material
+    /// is not finite (a stored `NaN` would read back as a missing value, an infinity as an
+    /// index no tracer can use); nothing is written then. Also returns an error if
+    /// preparing or executing the update or the insert fails.
     pub fn save_custom_material(&self, material: &CustomMaterialParams<'_>) -> Result<()> {
-        let mut stmt = self.conn.prepare(
-            "INSERT INTO custom_gem_materials (name, refractive_index, dispersion, birefringence, absorption_r, absorption_g, absorption_b,
-                crystal_system, optical_character, biaxial_delta_beta_alpha, per_axis_dispersion_json, specific_gravity, color_recipe_json,
-                dispersion_model_json, absorption_bands_json, c_axis_tilt_deg, c_axis_azimuth_deg,
-                c_axis_second_azimuth_deg, inclusion_families_json, structure_json, gem_data_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
-             ON CONFLICT(name) DO UPDATE SET
-                refractive_index = excluded.refractive_index,
-                dispersion = excluded.dispersion,
-                birefringence = excluded.birefringence,
-                absorption_r = excluded.absorption_r,
-                absorption_g = excluded.absorption_g,
-                absorption_b = excluded.absorption_b,
-                crystal_system = excluded.crystal_system,
-                optical_character = excluded.optical_character,
-                biaxial_delta_beta_alpha = excluded.biaxial_delta_beta_alpha,
-                per_axis_dispersion_json = excluded.per_axis_dispersion_json,
-                specific_gravity = excluded.specific_gravity,
-                color_recipe_json = excluded.color_recipe_json,
-                dispersion_model_json = excluded.dispersion_model_json,
-                absorption_bands_json = excluded.absorption_bands_json,
-                c_axis_tilt_deg = excluded.c_axis_tilt_deg,
-                c_axis_azimuth_deg = excluded.c_axis_azimuth_deg,
-                c_axis_second_azimuth_deg = excluded.c_axis_second_azimuth_deg,
-                inclusion_families_json = excluded.inclusion_families_json,
-                structure_json = excluded.structure_json,
-                gem_data_json = excluded.gem_data_json"
-        )?;
-
-        stmt.execute(params![
+        check_material_values(material)?;
+        let refractive_index = f64::from(material.refractive_index);
+        let dispersion = f64::from(material.dispersion);
+        let birefringence = f64::from(material.birefringence);
+        let [absorption_r, absorption_g, absorption_b] = material.absorption_rgb.map(f64::from);
+        let biaxial_delta_beta_alpha = material.biaxial_delta_beta_alpha.map(f64::from);
+        let specific_gravity = material.specific_gravity.map(f64::from);
+        let c_axis_tilt_deg = material.c_axis_tilt_deg.map(f64::from);
+        let c_axis_azimuth_deg = material.c_axis_azimuth_deg.map(f64::from);
+        let c_axis_second_azimuth_deg = material.c_axis_second_azimuth_deg.map(f64::from);
+        let values = params![
             material.name,
-            f64::from(material.refractive_index),
-            f64::from(material.dispersion),
-            f64::from(material.birefringence),
-            f64::from(material.absorption_rgb[0]),
-            f64::from(material.absorption_rgb[1]),
-            f64::from(material.absorption_rgb[2]),
+            refractive_index,
+            dispersion,
+            birefringence,
+            absorption_r,
+            absorption_g,
+            absorption_b,
             material.crystal_system,
             material.optical_character,
-            material.biaxial_delta_beta_alpha.map(f64::from),
+            biaxial_delta_beta_alpha,
             material.per_axis_dispersion_json,
-            material.specific_gravity.map(f64::from),
+            specific_gravity,
             material.color_recipe_json,
             material.dispersion_model_json,
             material.absorption_bands_json,
-            material.c_axis_tilt_deg.map(f64::from),
-            material.c_axis_azimuth_deg.map(f64::from),
-            material.c_axis_second_azimuth_deg.map(f64::from),
+            c_axis_tilt_deg,
+            c_axis_azimuth_deg,
+            c_axis_second_azimuth_deg,
             material.inclusion_families_json,
             material.structure_json,
             material.gem_data_json,
-        ])?;
+        ];
+
+        let rewritten = self.conn.prepare(UPDATE_MATERIAL_SQL)?.execute(values)?;
+        if rewritten == 0 {
+            self.conn.prepare(INSERT_MATERIAL_SQL)?.execute(values)?;
+        }
         Ok(())
     }
 
-    /// Deletes a user-defined custom gemstone material
+    /// Deletes a user-defined custom gemstone material, found by its name with letter case
+    /// ignored (see the module docs).
+    ///
+    /// Returns how many rows were deleted: 0 when no material has that name.
     ///
     /// # Errors
     ///
     /// Returns an error if preparing or executing the underlying `DELETE` statement
     /// fails. Deleting a `name` that doesn't exist is not an error -- it simply
     /// affects zero rows.
-    pub fn delete_custom_material(&self, name: &str) -> Result<()> {
+    pub fn delete_custom_material(&self, name: &str) -> Result<usize> {
         let mut stmt = self
             .conn
-            .prepare("DELETE FROM custom_gem_materials WHERE name = ?1")?;
-        stmt.execute(params![name])?;
-        Ok(())
+            .prepare("DELETE FROM custom_gem_materials WHERE name = ?1 COLLATE NOCASE")?;
+        Ok(stmt.execute(params![name])?)
     }
+}
+
+/// Refuses the values of `material` that no stored material may hold: see
+/// [`Database::save_custom_material`].
+fn check_material_values(material: &CustomMaterialParams<'_>) -> Result<()> {
+    let name = material.name;
+    if !(material.refractive_index.is_finite() && material.refractive_index > 0.0) {
+        anyhow::bail!(
+            "the refractive index of '{name}' must be a finite number above zero, not {}",
+            material.refractive_index
+        );
+    }
+    if !(material.dispersion.is_finite() && material.dispersion >= 0.0) {
+        anyhow::bail!(
+            "the dispersion of '{name}' must be a finite number of at least zero, not {}",
+            material.dispersion
+        );
+    }
+    let others = [
+        ("birefringence", Some(material.birefringence)),
+        ("absorption (red)", Some(material.absorption_rgb[0])),
+        ("absorption (green)", Some(material.absorption_rgb[1])),
+        ("absorption (blue)", Some(material.absorption_rgb[2])),
+        ("biaxial delta", material.biaxial_delta_beta_alpha),
+        ("specific gravity", material.specific_gravity),
+        ("crystal axis tilt", material.c_axis_tilt_deg),
+        ("crystal axis azimuth", material.c_axis_azimuth_deg),
+        (
+            "second crystal axis azimuth",
+            material.c_axis_second_azimuth_deg,
+        ),
+    ];
+    for (what, value) in others {
+        if let Some(value) = value
+            && !value.is_finite()
+        {
+            anyhow::bail!("the {what} of '{name}' must be a finite number, not {value}");
+        }
+    }
+    Ok(())
 }

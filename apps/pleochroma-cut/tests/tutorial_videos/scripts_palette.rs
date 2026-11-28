@@ -1,31 +1,31 @@
-//! Explicit UI actions in the Command Palette and Live Render lessons.
+//! Explicit UI actions in the Command Palette and viewing lessons.
 use crate::{director::Film, pacing, targets};
-use pleochroma_cut::{CommandPaletteModel, SolidPreviewModel};
+use pleochroma_cut::{CommandPaletteModel, ParametersModel, SolidPreviewModel};
 use slint::{ComponentHandle, Model};
 use uiprobe::AccessibleRole;
 
 use crate::targets::Spot;
 
 impl Film<'_> {
-    /// Clicks the Edit pill after the Live Render lesson's final explanatory step.
-    pub(crate) fn return_to_edit_from_live_render(&mut self) -> Result<(), String> {
-        if self.ui.get_active_tab() != 0 || self.ui.get_render_view_tab() != 0 {
+    /// Clicks the Tiers tab of the side panel after the lesson's last step on a look tab.
+    pub(crate) fn return_to_tiers_tab(&mut self) -> Result<(), String> {
+        if self.ui.get_active_tab() != 0 {
             return Err(format!(
-                "Back to the Edit tab started on top_tab={} render_view={}",
-                self.ui.get_active_tab(),
-                self.ui.get_render_view_tab()
+                "Back to the Tiers tab started on top_tab={}",
+                self.ui.get_active_tab()
             ));
         }
-        let edit = targets::edit_pill(&self.view())
-            .ok_or("Edit view pill is not visible from Live Render")?;
-        self.click_and_invoke(&edit)?;
+        let tiers = targets::dock_tab_button(&self.view(), "tiers")
+            .ok_or("the Tiers tab of the side panel is not visible")?;
+        self.click_and_invoke(&tiers)?;
+        let panel = self.ui.global::<ParametersModel>();
         if !pacing::wait_real(pacing::START_TIMEOUT, || {
-            self.ui.get_active_tab() == 0 && self.ui.get_render_view_tab() == 1
+            self.ui.get_active_tab() == 0 && panel.get_open() && panel.get_panel_tab() == 0
         }) {
             return Err(format!(
-                "clicking Edit left top_tab={} render_view={}",
+                "clicking Tiers left top_tab={} panel_tab={}",
                 self.ui.get_active_tab(),
-                self.ui.get_render_view_tab()
+                panel.get_panel_tab()
             ));
         }
         self.hold(pacing::RESULT_HOLD)
@@ -38,7 +38,7 @@ impl Film<'_> {
         let preview = self.ui.global::<SolidPreviewModel>();
         if self.ui.get_active_tab() != 0 || preview.get_view_mode() != 3 {
             return Err(format!(
-                "disabled palette example requires Edit/Diagram: top_tab={}, view_mode={}",
+                "disabled palette example requires the Design place in the Diagram view: top_tab={}, view_mode={}",
                 self.ui.get_active_tab(),
                 preview.get_view_mode()
             ));

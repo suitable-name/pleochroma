@@ -238,11 +238,12 @@ pub const FLOAT_ULP_BUDGET: u32 = 4;
 
 /// Absolute-difference floor for `jx`/`jy`/`hero_rand`/`lambdas` comparisons.
 ///
-/// See [`crate::renderer::gpu::ulp::within_tolerance`]. `jx`/`jy` range over `[-0.5, 0.5)` and
-/// can sit near zero, where two values that agree in absolute terms can be hundreds of thousands
-/// of ULP apart across a sign boundary. `lambdas` stays in `[380, 780]`, so the floor is inert
-/// there.
-pub const FLOAT_ABS_FLOOR: f32 = 1e-4;
+/// See [`crate::renderer::gpu::ulp::within_tolerance`]. `jx`/`jy` are a draw in `[0, 1)` minus
+/// `0.5`, so a one-ULP difference of the draw (6e-8 near `0.5`) becomes hundreds of thousands of
+/// ULP when the difference lands near zero. `1e-6` covers that and is 8 ULP of `0.5`, so for
+/// `hero_rand` and values of order one the ULP budget still decides. `lambdas` stays in
+/// `[380, 780]`, so the floor is inert there.
+pub const FLOAT_ABS_FLOOR: f32 = 1e-6;
 
 /// One float field's ULP distance from the CPU reference, kept only when it's the
 /// running argmax -- see [`FloatUlpResult`].
@@ -379,7 +380,7 @@ impl FloatUlpAccumulator {
 ///
 /// # Panics
 ///
-/// Panics on `wgpu` API misuse.
+/// Panics if the context recorded a GPU failure, and on `wgpu` API misuse.
 #[must_use]
 pub fn run(
     ctx: &crate::renderer::gpu::GpuContext,
@@ -426,6 +427,7 @@ pub fn run(
     );
 
     let gpu_records: Vec<RngRecord> = compute::readback(&ctx.device, &ctx.queue, &out_buf, total);
+    ctx.assert_no_failure("rng_check::run");
 
     // Both tiers walk every record in one pass. Tier 1's diagnostic list caps at 64
     // entries (plenty to diagnose a break), but that cap must not cut the Tier 2 scan
@@ -472,6 +474,11 @@ mod tests {
             result.tier1_passed(),
             "integer fields differ between the GPU and the CPU: {:#?}",
             result.mismatches
+        );
+        assert!(
+            result.float_ulp.passed(),
+            "float fields exceed the ULP budget: {:#?}",
+            result.float_ulp
         );
     }
 }

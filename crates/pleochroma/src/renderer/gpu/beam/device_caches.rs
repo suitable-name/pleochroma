@@ -8,7 +8,19 @@
 
 use std::sync::{Arc, Mutex};
 
-use crate::renderer::env_map_gpu::HdrEnvGpuData;
+use super::buffers::ReduceScratch;
+
+/// The HDR environment of the beam kernels: the texels (binding 10) and the size uniform
+/// (binding 11), the only two environment buffers they bind.
+pub(crate) struct BeamHdr {
+    /// `vec4<f32>` texels, row-major.
+    pub(crate) texels: wgpu::Buffer,
+    /// The `HdrEnvDims` uniform.
+    pub(crate) dims: wgpu::Buffer,
+}
+
+/// The identity of an uploaded HDR map: its process-unique id and its size.
+pub(crate) type HdrKey = (u64, usize, usize);
 
 /// The compiled fragment and refine kernels of one device.
 pub(crate) struct BeamFragmentPipelines {
@@ -25,8 +37,13 @@ pub(crate) struct DeviceCaches {
     pub(crate) fragment_pipelines: Mutex<Option<Arc<BeamFragmentPipelines>>>,
     /// The per-pixel reduction kernel, compiled once.
     pub(crate) reduce_pipeline: Mutex<Option<Arc<wgpu::ComputePipeline>>>,
-    /// The last HDR environment uploaded for the beam kernels: the map's hash and its buffers.
-    pub(crate) hdr: Mutex<Option<(u64, Arc<HdrEnvGpuData>)>>,
+    /// The last HDR environment uploaded for the beam kernels: the map's identity and its buffers.
+    pub(crate) hdr: Mutex<Option<(HdrKey, Arc<BeamHdr>)>>,
+    /// The one-texel placeholder bound while the environment is not an HDR map.
+    pub(crate) studio_hdr: Mutex<Option<Arc<BeamHdr>>>,
+    /// The reduction buffers of the last finished batch, taken by the next one (a batch that is
+    /// running holds them, so a concurrent batch starts with fresh buffers).
+    pub(crate) reduce_scratch: Mutex<Option<ReduceScratch>>,
     /// The last beam submission whose wait timed out and may still occupy the device.
     pub(crate) abandoned: Mutex<Option<wgpu::SubmissionIndex>>,
 }

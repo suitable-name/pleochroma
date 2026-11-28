@@ -76,8 +76,7 @@ pub fn export_diagram_file_via_source(
             kind: crate::gui::pickers::PickerKind::SaveFile,
             title: None,
             filters: extension_filter
-                .map(|ext| vec![crate::gui::pickers::PickerFilter::single(ext)])
-                .unwrap_or_default(),
+                .map_or_default(|ext| vec![crate::gui::pickers::PickerFilter::single(ext)]),
             default_file_name: Some(file_name_owned.clone()),
             starting_dir: default_dir.is_dir().then(|| default_dir.to_path_buf()),
         },

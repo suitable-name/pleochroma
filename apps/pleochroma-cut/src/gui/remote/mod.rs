@@ -35,7 +35,7 @@ pub(in crate::gui) use worker_settings::{current_availability, publish_availabil
 
 use crate::settings::LiveComputeTarget;
 
-/// Maps the Parameters panel's "Live Compute" pill index (0/1/2) to a [`LiveComputeTarget`].
+/// Maps the Render tab's "Live Compute" pill index (0/1/2) to a [`LiveComputeTarget`].
 ///
 /// It follows the same index convention as the export dialog's Compute pill
 /// (`gui::render_export::compute_target_from_index`), duplicated because the two pickers use

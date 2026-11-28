@@ -5,9 +5,8 @@
 //! `kept = index.kept` bound to the sample's image point: the difference is the radiance of the
 //! branches the beams claim, which the beam image must equal (z-tests with the CPU helpers of
 //! `renderer/test_stats.rs`). Only pixels the primary beams cover fully are compared (a ray that
-//! meets no facet is never offered to `kept`). The reference samples are white-balanced with the
-//! environment's balance, like the beam image (the identity for the daylight presets and an HDR
-//! map).
+//! meets no facet is never offered to `kept`). The reference tracer's samples are already
+//! white-balanced with the environment's balance, like the beam image.
 //!
 //! The thresholds and sample counts are named constants. The counts the tree logs (entry pieces,
 //! partitions, snapped vertices, TIR splits, drops by reason) are printed with `eprintln!` and
@@ -30,17 +29,15 @@ use super::{
     snap::exit_facet,
     spectral::leaf_peak,
     stone::BeamStone,
-    tests_support::{BeamRig, MAX_BOUNCES, glass},
+    tests_support::{BeamRig, MAX_BOUNCES, compare_streams_checked, glass},
 };
 use crate::{
     geometry::tool::StoneGeometry,
     optics::{
         fluorescence::Fluorescence,
         raytracer::{
-            BACKDROP_GREY, EnvironmentSource, LightingPreset, apply_von_kries_white_balance,
-            cranley_patterson_rotate,
-            environment::environment_white_balance,
-            hash_u32, radical_inverse_base,
+            BACKDROP_GREY, EnvironmentSource, LightingPreset, cranley_patterson_rotate, hash_u32,
+            radical_inverse_base,
             surface::SurfaceScene,
             transport::{
                 PreparedMaterial,
@@ -52,7 +49,7 @@ use crate::{
         env_map::EnvironmentMap,
         frame_scene::FrameScene,
         path_cache::signature::pack_sig,
-        test_stats::{assert_z_stats, compare_streams, draw},
+        test_stats::{assert_z_stats, draw},
     },
 };
 
@@ -130,6 +127,9 @@ const PENTALUME_SMALL: Case = Case {
 /// The fewest fully covered interior pixels a case must offer.
 const MIN_PIXELS: usize = 4;
 
+/// The fewest boundary pixels a boundary row must compare.
+const MIN_BOUNDARY_PIXELS: usize = 2;
+
 /// Samples per candidate pixel for the "every sample hits the stone" screen.
 const SCREEN_SAMPLES: u32 = 64;
 
@@ -180,22 +180,12 @@ struct Reference<'r> {
     n_lambda: u32,
     /// The side of the square frame in pixels.
     frame: u32,
-    /// The white balance of a studio environment (`None` for an HDR map), which the beam image
-    /// carries and the raw reference samples do not.
-    white_balance: Option<Vec3>,
 }
 
 impl Reference<'_> {
-    /// Sample `i` of pixel `pixel` through the reference tracer with `filter`, white-balanced like
-    /// the beam image (the identity for the daylight presets and an HDR map).
+    /// Sample `i` of pixel `pixel` through the reference tracer with `filter`. The tracer's sample
+    /// is already white-balanced with the environment's balance, like the beam image.
     fn sample(&self, pixel: (u32, u32), i: u32, filter: Filter<'_>) -> Vec3 {
-        let xyz = self.raw_sample(pixel, i, filter);
-        self.white_balance
-            .map_or(xyz, |scale| apply_von_kries_white_balance(xyz, scale))
-    }
-
-    /// Sample `i` of pixel `pixel` through the reference tracer with `filter`, unbalanced.
-    fn raw_sample(&self, pixel: (u32, u32), i: u32, filter: Filter<'_>) -> Vec3 {
         self.traced(pixel, i, filter, None)
     }
 
@@ -500,10 +490,6 @@ fn reference_for<'r>(
         environment,
         n_lambda: super::leaf::node_count(&case.settings()),
         frame: case.frame,
-        white_balance: match environment {
-            EnvironmentSource::Studio { .. } => Some(environment_white_balance(environment)),
-            EnvironmentSource::HdrMap { .. } => None,
-        },
     }
 }
 
@@ -523,7 +509,7 @@ fn check_interior(rig: &BeamRig, preset: LightingPreset, label: &str, case: Case
     );
     let beam_value = |pixel: (u32, u32)| image.xyz[(pixel.1 * case.frame + pixel.0) as usize];
     let mut reference_sum = 0.0_f64;
-    let zs = compare_streams(
+    let zs = compare_streams_checked(
         pixels.len(),
         (case.samples, 2),
         |k, i| {
@@ -532,6 +518,7 @@ fn check_interior(rig: &BeamRig, preset: LightingPreset, label: &str, case: Case
             value
         },
         |k, _| beam_value(pixels[k]),
+        label,
     );
     let beam_sum: f64 = pixels.iter().map(|&p| f64::from(beam_value(p).y)).sum();
     let reference_mean = reference_sum / f64::from(case.samples);
@@ -1059,10 +1046,11 @@ fn check_boundary(rig: &BeamRig, preset: LightingPreset, label: &str, case: Case
     let reference = reference_for(rig, environment, case);
     let pixels = screened(&reference, candidates(rig, &image, true, case), case);
     eprintln!("{label}: {} boundary pixels compared", pixels.len());
-    if pixels.is_empty() {
-        eprintln!("{label}: no boundary pixel in the frame, nothing to compare");
-        return;
-    }
+    assert!(
+        pixels.len() >= MIN_BOUNDARY_PIXELS,
+        "{label}: only {} boundary pixels in the frame, the over-count bound is not evaluated",
+        pixels.len()
+    );
     let beam_value = |pixel: (u32, u32)| image.xyz[(pixel.1 * case.frame + pixel.0) as usize];
     let stream = stream_reference(&reference, &image, &pixels, case);
     let beam_sum: f64 = pixels.iter().map(|&p| f64::from(beam_value(p).y)).sum();
@@ -1078,7 +1066,7 @@ fn check_boundary(rig: &BeamRig, preset: LightingPreset, label: &str, case: Case
     let verdicts = report_pixels(rig, environment, label, case, &pixels, &evidence, &image);
     // The zero-sample signatures are judged by the Poisson assertions below, so the z-test sees
     // neither their samples (none exist) nor their beam value; every other signature stays in.
-    let zs = compare_streams(
+    let zs = compare_streams_checked(
         pixels.len(),
         (case.samples, 2),
         |k, i| match stream.first_sig[k][i as usize] {
@@ -1086,6 +1074,7 @@ fn check_boundary(rig: &BeamRig, preset: LightingPreset, label: &str, case: Case
             _ => stream.kept_values[k][i as usize],
         },
         |k, _| beam_value(pixels[k]) - verdicts.excluded_xyz[k],
+        label,
     );
     for (name, (beam_total, reference_total, count)) in
         ["branch boundary", "seam"].iter().zip(verdicts.by_crossing)
@@ -1137,7 +1126,7 @@ fn check_furnace(rig: &BeamRig, label: &str, case: Case) {
     let beam_value = |pixel: (u32, u32)| image.xyz[(pixel.1 * case.frame + pixel.0) as usize];
     let mut plain_sum = 0.0_f64;
     let mut total_sum = 0.0_f64;
-    let zs = compare_streams(
+    let zs = compare_streams_checked(
         pixels.len(),
         (samples, samples),
         |k, i| {
@@ -1156,6 +1145,7 @@ fn check_furnace(rig: &BeamRig, label: &str, case: Case) {
             total_sum += f64::from(value.y);
             value
         },
+        label,
     );
     eprintln!(
         "{label}: furnace plain Y {:.6}, beams + residual Y {:.6}",
@@ -1194,6 +1184,52 @@ fn glass_cube_branches_match_the_reference_under_daylight_sun() {
         LightingPreset::DaylightSun,
         "cube glass daylight sun",
         FULL,
+    );
+}
+
+#[test]
+#[ignore = "beam equivalence: long; scripts/run_beam_tests.sh --with-long (step 09) runs it"]
+fn glass_cube_branches_match_the_reference_under_the_ring_lights() {
+    check_interior(
+        &BeamRig::cube(glass()),
+        LightingPreset::RingLights,
+        "cube glass ring lights (small)",
+        SMALL,
+    );
+}
+
+#[test]
+#[ignore = "beam equivalence: long; scripts/run_beam_tests.sh --with-long (step 09) runs it"]
+fn glass_cube_branches_match_the_reference_under_aset() {
+    check_interior(
+        &BeamRig::cube(glass()),
+        LightingPreset::Aset,
+        "cube glass aset (small)",
+        SMALL,
+    );
+}
+
+#[test]
+#[ignore = "beam equivalence: long; scripts/run_beam_tests.sh --with-long (step 09) runs it"]
+fn glass_cube_branches_match_the_reference_under_the_daylight_dome() {
+    check_interior(
+        &BeamRig::cube(glass()),
+        LightingPreset::DaylightDome,
+        "cube glass daylight dome (small)",
+        SMALL,
+    );
+}
+
+#[test]
+#[ignore = "beam equivalence: long; scripts/run_beam_tests.sh --with-long (step 09) runs it"]
+fn glass_cube_branches_match_the_reference_under_a_planckian_preset() {
+    // A preset with a non-identity white balance: the beam image and the reference tracer's
+    // samples must carry the balance once each.
+    check_interior(
+        &BeamRig::cube(glass()),
+        LightingPreset::IlluminantA,
+        "cube glass illuminant A (small)",
+        SMALL,
     );
 }
 
@@ -1454,8 +1490,7 @@ fn pack_kept_lays_out_the_regions_and_the_per_pixel_csr() {
         tile(0, 0, 4, 4),
         &[leaf_over(&square(1.0, 3.0), sig, 8, 15)],
     );
-    // The right region lies inside its tile. A polygon outside the tile's rows is listed for
-    // none of its pixels.
+    // The right region lies inside its tile.
     let right_corners = [
         DVec2::new(5.0, 1.0),
         DVec2::new(7.0, 1.0),

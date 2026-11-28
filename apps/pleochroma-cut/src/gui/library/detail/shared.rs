@@ -431,7 +431,7 @@ fn format_proportion(raw: &str) -> String {
 /// `DiagramDetailData` already uses (see `detail_header.slint`'s `if root.detail.xxx
 /// != "":` chips).
 pub(super) fn format_optional_proportion(raw: Option<&str>) -> String {
-    raw.map(format_proportion).unwrap_or_default()
+    raw.map_or_default(format_proportion)
 }
 
 /// Trims `text`, and maps a blank result to `None`. A cleared metadata field is stored as

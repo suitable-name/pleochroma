@@ -106,6 +106,13 @@ export component CandidateRowView inherits Rectangle {
                     arrow: root.item.score_dir > 0 ? 1 : (root.item.score_dir < 0 ? -1 : 0);
                     hint: "One number combining all the measurements, using your objective.\nHigher is better: 100 is best, 0 is worst.";
                 }
+                if root.item.look_state != 0: R3Delta {
+                    text: root.item.look_label;
+                    trend: root.item.look_state == 1 ? 1 : -1;
+                    arrow: 0;
+                    reader_label: root.item.look_label;
+                    hint: root.item.look_tooltip;
+                }
                 R3Delta {
                     text: "Bril. " + root.item.brilliance;
                     trend: root.item.brilliance_dir;

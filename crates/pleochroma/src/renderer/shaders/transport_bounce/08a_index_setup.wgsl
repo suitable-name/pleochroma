@@ -6,7 +6,7 @@
 struct IndexSetup {
     cos_i: f32,
     sin_i: f32,
-    theta_c: f32,
+    sin_cos_theta_c: vec2<f32>,
     n_eff_ch: array<f32, 8>,
     n_e_raw_ch: array<f32, 8>,
     n_o_hero: f32,
@@ -61,39 +61,35 @@ fn bounce_index_setup(
     let sin_i = sqrt(max(fma(-cos_i, cos_i, 1.0), 0.0));
 
     // theta_c fixed-point iteration (optics::raytracer::theta_c_for_bounce). Per-channel
-    // effective extraordinary indices come from `per_channel_uniaxial_index` in
-    // transport_physics.wgsl. An isotropic material gives n_eff_ch[k] == n_o_ch[k]. For a
-    // biaxial material this result is unused. Fed `wave_dir_at_bounce` (`k`), not `S`.
-    let theta_c = theta_c_for_bounce(normal, wave_dir_at_bounce, cos_i, (*s).inside_gem, is_anisotropic, c_axis, n_o_hero_seed, n_e_hero_seed);
+    // effective extraordinary indices follow `per_channel_effective_extraordinary_indices`
+    // (`optics::raytracer::refraction::geometry`).
+    // An isotropic material gives n_eff_ch[k] == n_o_ch[k]. For a biaxial material this result
+    // is unused. Fed `wave_dir_at_bounce` (`k`), not `S`.
+    let sin_cos_theta_c = theta_c_for_bounce(normal, wave_dir_at_bounce, cos_i, (*s).inside_gem, is_anisotropic, c_axis, n_o_hero_seed, n_e_hero_seed);
 
-    // `n_o_ch[k]` equals the hoisted `n_o_hoisted[k]`, so only the theta_c-dependent half of
-    // `per_channel_uniaxial_index` runs per bounce. It is bit-identical to calling the full
-    // function.
+    // `n_o_ch[k]` equals the hoisted `n_o_hoisted[k]`, so only the theta_c-dependent indices
+    // are computed per bounce, as on the CPU.
     //
     // n_e_k matches `GemMaterial::extraordinary_index_at`: the material's own extraordinary
     // curve when `material.has_extraordinary_dispersion != 0` (Quartz/Amethyst/Citrine),
     // else `n_o_hoisted[k] + birefringence_delta`.
-    var n_eff_ch: array<f32, 8>;
+    var n_eff_ch: array<f32, 8> = array<f32, 8>();
     // Raw per-channel extraordinary index, before the theta_c projection. The uniaxial
     // arms read it directly.
-    var n_e_raw_ch: array<f32, 8>;
-    for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-        n_eff_ch[k] = 0.0;
-        n_e_raw_ch[k] = 0.0;
-    }
-    // sin and cos of theta_c, computed once for the channel loop.
+    var n_e_raw_ch: array<f32, 8> = array<f32, 8>();
+    // sin and cos of theta_c for the channel loop; (0, 1) for an isotropic stone.
     var sin_theta_c: f32 = 0.0;
     var cos_theta_c: f32 = 1.0;
     if (is_anisotropic) {
-        sin_theta_c = sin(theta_c);
-        cos_theta_c = cos(theta_c);
+        sin_theta_c = sin_cos_theta_c.x;
+        cos_theta_c = sin_cos_theta_c.y;
     }
     for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
         var n_eff_k = n_o_hoisted[k];
         if (is_anisotropic) {
             // Gated on the anisotropy flag. Every read of `n_e_raw_ch` sits under
             // `uniaxial_nondegenerate`, which implies `is_anisotropic`.
-            var n_e_k: f32;
+            var n_e_k: f32 = 0.0;
             if (EXTRAORDINARY_DISPERSION && material.has_extraordinary_dispersion != 0u) {
                 n_e_k = extraordinary_dispersion_evaluate(material.extraordinary_model_type, material.extraordinary_param_a, material.extraordinary_param_b, (*s).lambdas[k]);
             } else {
@@ -118,24 +114,9 @@ fn bounce_index_setup(
     // (Lekner 1991). Built only under `uniaxial_nondegenerate`, since every read sits behind
     // that guard. `entry_incidence_frame` (with `n1 == 1.0` for air to crystal) is built only
     // for rays outside the gem, because only the entry arm uses it.
-    var uframe: UniaxialFrameW;
-    uframe.that = vec3<f32>(0.0, 0.0, 0.0);
-    uframe.zhat = vec3<f32>(0.0, 0.0, 0.0);
-    uframe.s_axis = vec3<f32>(0.0, 0.0, 0.0);
-    uframe.p_axis = vec3<f32>(0.0, 0.0, 0.0);
-    uframe.cos_i = 0.0;
-    uframe.sin_i = 0.0;
-    uframe.alpha = 0.0;
-    uframe.beta = 0.0;
-    uframe.gamma = 0.0;
+    var uframe = UniaxialFrameW();
 
-    var uinc_frame: EntryIncidenceFrameW;
-    for (var i: u32 = 0u; i < 4u; i = i + 1u) {
-        uinc_frame.incident_s[i] = cplx_zero();
-        uinc_frame.incident_p[i] = cplx_zero();
-        uinc_frame.reflected_s[i] = cplx_zero();
-        uinc_frame.reflected_p[i] = cplx_zero();
-    }
+    var uinc_frame = EntryIncidenceFrameW();
 
     // Mirrors `BounceRefractionGeometry::uniaxial_frame`'s `Some` condition
     // exactly -- the plain uniaxial-vs-biaxial-vs-isotropic material classification,
@@ -160,18 +141,11 @@ fn bounce_index_setup(
     // `is_biaxial`, and are read only under that guard.
     var wave_dir_a_hero = vec3<f32>(0.0, 0.0, 0.0);
     var wave_dir_b_hero = vec3<f32>(0.0, 0.0, 0.0);
-    var n_biax_a_ch: array<f32, 8>;
-    var n_biax_b_ch: array<f32, 8>;
-    var n_alpha_ch: array<f32, 8>;
-    var n_beta_ch: array<f32, 8>;
-    var n_gamma_ch: array<f32, 8>;
-    for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-        n_biax_a_ch[k] = 0.0;
-        n_biax_b_ch[k] = 0.0;
-        n_alpha_ch[k] = 0.0;
-        n_beta_ch[k] = 0.0;
-        n_gamma_ch[k] = 0.0;
-    }
+    var n_biax_a_ch: array<f32, 8> = array<f32, 8>();
+    var n_biax_b_ch: array<f32, 8> = array<f32, 8>();
+    var n_alpha_ch: array<f32, 8> = array<f32, 8>();
+    var n_beta_ch: array<f32, 8> = array<f32, 8>();
+    var n_gamma_ch: array<f32, 8> = array<f32, 8>();
     if (is_biaxial) {
         if ((*s).inside_gem) {
             // Inside the gem both biaxial modes walk off, so the wave direction is `k`, not S.
@@ -207,7 +181,11 @@ fn bounce_index_setup(
             n_beta_ch[k] = n_beta_k;
             n_gamma_ch[k] = n_gamma_k;
             let ni_a = biaxial_wave_indices(n_alpha_k, n_beta_k, n_gamma_k, biax_ax0, biax_ax1, biax_ax2, wave_dir_a_hero);
-            let ni_b = biaxial_wave_indices(n_alpha_k, n_beta_k, n_gamma_k, biax_ax0, biax_ax1, biax_ax2, wave_dir_b_hero);
+            // Inside the gem both hero wave directions are `k`: the same call.
+            var ni_b = ni_a;
+            if (!(*s).inside_gem) {
+                ni_b = biaxial_wave_indices(n_alpha_k, n_beta_k, n_gamma_k, biax_ax0, biax_ax1, biax_ax2, wave_dir_b_hero);
+            }
             n_biax_a_ch[k] = ni_a.y;
             n_biax_b_ch[k] = ni_b.x;
         }
@@ -220,16 +198,13 @@ fn bounce_index_setup(
     // which for a cubic material equals n_o_hoisted. `is_biaxial` selects the biaxial pair
     // computed above, or the uniaxial n_o_hoisted / n_eff_ch pair.
     let use_mode_a_medium = is_anisotropic && (*s).inside_gem && !(*s).is_extraordinary;
-    var n_medium_ch: array<f32, 8>;
+    var n_medium_ch: array<f32, 8> = array<f32, 8>();
     for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-        var mode_a_k: f32;
-        var mode_b_k: f32;
+        var mode_a_k = n_o_hoisted[k];
+        var mode_b_k = n_eff_ch[k];
         if (is_biaxial) {
             mode_a_k = n_biax_a_ch[k];
             mode_b_k = n_biax_b_ch[k];
-        } else {
-            mode_a_k = n_o_hoisted[k];
-            mode_b_k = n_eff_ch[k];
         }
         n_medium_ch[k] = select(mode_b_k, mode_a_k, use_mode_a_medium);
     }
@@ -239,10 +214,10 @@ fn bounce_index_setup(
     let eta = n1 / n2;
     let sin2_t = eta * eta * fma(-cos_i, cos_i, 1.0);
 
-    var idx: IndexSetup;
+    var idx = IndexSetup();
     idx.cos_i = cos_i;
     idx.sin_i = sin_i;
-    idx.theta_c = theta_c;
+    idx.sin_cos_theta_c = sin_cos_theta_c;
     idx.n_eff_ch = n_eff_ch;
     idx.n_e_raw_ch = n_e_raw_ch;
     idx.n_o_hero = n_o_hero;

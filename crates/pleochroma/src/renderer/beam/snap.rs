@@ -5,7 +5,9 @@
 //! `ε_chord` is in pixels):
 //!
 //! 1. endpoints on a parent edge: 1-D bisection **along the edge** to `bisect_px`, keyed by the
-//!    edge's canonical endpoints and shared through the [`SeamStore`] (kinds 0, 2, 3);
+//!    edge's canonical endpoints and shared through the [`SeamStore`] (kind 0, or kind 3 on an edge
+//!    that lies on the tile rectangle; the store belongs to one tile, so a kind-3 value is not
+//!    shared with the tile across that edge);
 //! 2. junctions (the image of a stone vertex): a safeguarded 2-D Newton solve, stored once
 //!    (kind 1);
 //! 3. chord refinement: bisection along the chord normal, a crossing is inserted when the chord
@@ -96,8 +98,7 @@ pub struct SnapRequest<'c> {
     pub classifier: &'c dyn Classifier,
     /// The two class ids the boundary separates: `.0` left of the model's direction, `.1` right.
     pub sides: (u32, u32),
-    /// What the boundary is (selects the key tag; `Seam` and `TileEdge` file the parent edge
-    /// crossings under kinds 2 and 3).
+    /// What the boundary is (selects the key tag).
     pub boundary: BoundaryKind,
     /// The tile; a parent edge lying on its rectangle is filed under kind 3.
     pub tile: TileRect,
@@ -187,9 +188,6 @@ fn boundary_words(kind: BoundaryKind) -> (u64, u64, u64) {
     match kind {
         BoundaryKind::Facet { a, b } => (1, u64::from(a), u64::from(b)),
         BoundaryKind::Tir { facet } => (2, u64::from(facet), 0),
-        BoundaryKind::Mode => (3, 0, 0),
-        BoundaryKind::Seam => (4, 0, 0),
-        BoundaryKind::TileEdge => (5, 0, 0),
     }
 }
 
@@ -198,14 +196,15 @@ fn boundary_words(kind: BoundaryKind) -> (u64, u64, u64) {
 struct Pair {
     sides: (u32, u32),
     tag: u64,
-    /// The key kind of a crossing on a parent edge: 0, or 2 for a seam.
-    edge_kind: u8,
 }
 
 fn request_pair(req: &SnapRequest<'_>) -> Pair {
     let (k, a, b) = boundary_words(req.boundary);
+    // The tag mixes the sides in canonical (smaller, larger) order, so two neighbours that name the
+    // same boundary with opposite model directions build the same key.
+    let (low, high) = (req.sides.0.min(req.sides.1), req.sides.0.max(req.sides.1));
     let mut tag = mix(u64::from(req.lambda_nm.to_bits()), k);
-    for w in [a, b, u64::from(req.sides.0), u64::from(req.sides.1)] {
+    for w in [a, b, u64::from(low), u64::from(high)] {
         tag = mix(tag, w);
     }
     for &w in req.prefix.steps() {
@@ -214,11 +213,6 @@ fn request_pair(req: &SnapRequest<'_>) -> Pair {
     Pair {
         sides: req.sides,
         tag,
-        edge_kind: match req.boundary {
-            BoundaryKind::Seam => 2,
-            BoundaryKind::TileEdge => 3,
-            _ => 0,
-        },
     }
 }
 
@@ -397,11 +391,7 @@ impl Snapper<'_> {
         hint: DVec2,
     ) -> Result<DVec2, SnapFailure> {
         let (ca, cb) = canon(start, end);
-        let kind = if self.on_tile_boundary(ca, cb) {
-            3
-        } else {
-            pair.edge_kind
-        };
+        let kind = if self.on_tile_boundary(ca, cb) { 3 } else { 0 };
         let key = SnapKey {
             kind,
             words: [pair.tag, point_word(ca), point_word(cb), 0],
@@ -777,10 +767,15 @@ pub fn snap_partition(
     seams: &mut SeamStore,
     stats: &mut BeamStats,
 ) -> Option<Vec<PartitionPiece>> {
+    let tol = Tolerances {
+        chord_px: kit.settings.chord_tolerance_px,
+        ..Tolerances::DEFAULT
+    };
     snap_partition_cancellable(
         beam,
         partition,
         (&kit.retrace, kit.tile, kit.cancel),
+        &tol,
         seams,
         stats,
     )
@@ -796,14 +791,23 @@ pub fn snap_partition_with(
     seams: &mut SeamStore,
     stats: &mut BeamStats,
 ) -> Option<Vec<PartitionPiece>> {
-    snap_partition_cancellable(beam, partition, (retrace, tile, None), seams, stats)
+    snap_partition_cancellable(
+        beam,
+        partition,
+        (retrace, tile, None),
+        &Tolerances::DEFAULT,
+        seams,
+        stats,
+    )
 }
 
-/// [`snap_partition_with`] that also polls a cancel token between root finds.
+/// [`snap_partition_with`] with the tolerances `tol` that also polls a cancel token between root
+/// finds.
 fn snap_partition_cancellable(
     beam: &Beam,
     partition: &Partition,
     (retrace, tile, cancel): (&RetraceKit<'_>, TileRect, Option<&AtomicBool>),
+    tol: &Tolerances,
     seams: &mut SeamStore,
     stats: &mut BeamStats,
 ) -> Option<Vec<PartitionPiece>> {
@@ -833,12 +837,11 @@ fn snap_partition_cancellable(
     for &w in beam.prefix.steps() {
         branch_tag = mix(branch_tag, u64::from(w));
     }
-    let tol = Tolerances::DEFAULT;
     let classifier = FacetClassifier::new(*retrace, beam.prefix, lambda_nm);
     let parent_ring = ring_of(&parent);
     let mut snapper = Snapper {
         classifier: &classifier,
-        tol: &tol,
+        tol,
         seams,
         tile,
         parent: &parent_ring,
@@ -860,7 +863,7 @@ fn snap_partition_cancellable(
         stats.bracket_failures += 1;
         return None;
     };
-    to_pieces(beam, &snapped_rings, &tol)
+    to_pieces(beam, &snapped_rings, tol, stats)
 }
 
 // ---- the partition's subdivision ----
@@ -1093,7 +1096,6 @@ impl PartitionRun<'_> {
         Pair {
             sides,
             tag: mix(mix(mix(self.branch_tag, k), a), b),
-            edge_kind: 0,
         }
     }
 
@@ -1151,9 +1153,11 @@ impl PartitionRun<'_> {
         Ok(rings)
     }
 
-    /// Rejects rings that left the parent, lost area or turned inside out: every point lies inside
-    /// the parent within `cell_eps`, every ring keeps its orientation, and the areas add up to the
-    /// model's.
+    /// Rejects rings that left the parent or turned inside out: every point lies inside the parent
+    /// within `cell_eps` and every ring keeps its positive orientation. The sum of the signed ring
+    /// areas must also equal the model's; shared interior edges cancel in that sum, so it fires
+    /// only for a sliver hole next to a moved boundary. A ring that crosses itself with a positive
+    /// net area passes here; the hit check of `project_to` is what catches it.
     fn check_rings(
         &self,
         rings: &[(u32, Vec<DVec2>)],
@@ -1218,10 +1222,14 @@ impl PartitionRun<'_> {
 
 /// The snapped rings as convex carrier-plane pieces (non-convex rings are decomposed by diagonals
 /// between existing vertices, so the pieces still tile).
+///
+/// A ring that is degenerate after the dedupe is skipped and counted as a silent gap; a ring that
+/// cannot be rebuilt on the carrier plane fails the whole partition and counts a bracket failure.
 fn to_pieces(
     beam: &Beam,
     rings: &[(u32, Vec<DVec2>)],
     tol: &Tolerances,
+    stats: &mut BeamStats,
 ) -> Option<Vec<PartitionPiece>> {
     let mut out = Vec::new();
     for (to, pts) in rings {
@@ -1234,14 +1242,66 @@ fn to_pieces(
             .collect();
         dedupe_ring(&mut ring, tol.bisect_px * 0.01);
         if ring.len() < 3 || ring_area(&ring) <= 0.0 {
+            stats.silent_gaps += 1;
             continue;
         }
         for convex in decompose_convex(ring, MAX_VERTICES) {
             let q: Vec<DVec2> = convex.iter().map(|rp| rp.q).collect();
-            let image = ConvexPolygon::from_image_points(&q)?;
-            let polygon = image.to_plane(beam.image_to_plane, *beam.polygon.frame())?;
+            let rebuilt = ConvexPolygon::from_image_points(&q)
+                .and_then(|image| image.to_plane(beam.image_to_plane, *beam.polygon.frame()));
+            let Some(polygon) = rebuilt else {
+                stats.bracket_failures += 1;
+                return None;
+            };
             out.push(PartitionPiece { to: *to, polygon });
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+#[cfg(beam_tests)]
+mod tests {
+    use super::*;
+
+    struct Never;
+
+    impl Classifier for Never {
+        fn classify(&self, _image_point: DVec2) -> Option<u32> {
+            None
+        }
+    }
+
+    /// Two neighbours that name one boundary with opposite model directions swap the sides; the
+    /// shared tag must not depend on that order.
+    #[test]
+    fn the_pair_tag_does_not_depend_on_the_side_order() {
+        let parent = ConvexPolygon::from_image_points(&[
+            DVec2::new(0.0, 0.0),
+            DVec2::new(1.0, 0.0),
+            DVec2::new(1.0, 1.0),
+            DVec2::new(0.0, 1.0),
+        ])
+        .expect("a unit square");
+        let request = |sides: (u32, u32)| SnapRequest {
+            parent,
+            model: Vec::new(),
+            classifier: &Never,
+            sides,
+            boundary: BoundaryKind::Tir { facet: 3 },
+            tile: TileRect {
+                x0: 0,
+                y0: 0,
+                x1: 1,
+                y1: 1,
+            },
+            lambda_nm: 550.0,
+            prefix: BranchPrefix::EMPTY,
+            cancel: None,
+        };
+        let forward = request_pair(&request((4, 9)));
+        let backward = request_pair(&request((9, 4)));
+        assert_eq!(forward.tag, backward.tag);
+        assert_ne!(forward.tag, request_pair(&request((4, 8))).tag);
+    }
 }

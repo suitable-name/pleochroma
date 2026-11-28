@@ -6,6 +6,10 @@ use pleochroma_vault::{db::sqlite::Database, local};
 use slint::ComponentHandle;
 use std::sync::{Arc, Mutex};
 
+/// The refractive index a reconstructed schedule carries when the diagram has none (the
+/// export says so; the editor logs it). Quartz-like, and a value every `.asc` reader accepts.
+pub const RECONSTRUCT_FALLBACK_INDEX: f64 = 1.54;
+
 /// How many of `full`'s schedule rows are concave tiers (rows carrying a tool).
 fn concave_row_count(full: &pleochroma_vault::model::entry::FullDiagramRecord) -> usize {
     full.angle_settings
@@ -484,6 +488,35 @@ fn write_converted_asc(
     }
 }
 
+/// Exports the `.asc` attached to entry `entry_id` (file name `name`) to `dest_path`. Reading
+/// the attachment and writing the file run on a worker.
+fn export_attached_asc(
+    ui: &MainWindow,
+    db: &Arc<Mutex<Database>>,
+    entry_id: i32,
+    name: String,
+    dest_path: std::path::PathBuf,
+) {
+    let db = Arc::clone(db);
+    let ui_weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let result = crate::gui::library::detail::export_diagram_file(
+            &db,
+            i64::from(entry_id),
+            &name,
+            &dest_path,
+        );
+        let _ = ui_weak.upgrade_in_event_loop(move |ui| match result {
+            Ok(msg) => {
+                ui.global::<LibraryModel>()
+                    .set_status_message(msg.clone().into());
+                show_toast(&ui, &msg, "success");
+            }
+            Err(e) => show_toast(&ui, &e, "error"),
+        });
+    });
+}
+
 /// The picker continuation of [`setup_export_asc_callback`], split out to keep that function
 /// under clippy's length lint. `dest_path` is `None` when the picker was cancelled.
 fn finish_export_asc(
@@ -503,25 +536,7 @@ fn finish_export_asc(
     };
 
     if let Some(name) = existing_name {
-        // Reading the attachment and writing the file run on a worker.
-        let db = Arc::clone(db);
-        let ui_weak = ui.as_weak();
-        std::thread::spawn(move || {
-            let result = crate::gui::library::detail::export_diagram_file(
-                &db,
-                i64::from(entry_id),
-                &name,
-                &dest_path,
-            );
-            let _ = ui_weak.upgrade_in_event_loop(move |ui| match result {
-                Ok(msg) => {
-                    ui.global::<LibraryModel>()
-                        .set_status_message(msg.clone().into());
-                    show_toast(&ui, &msg, "success");
-                }
-                Err(e) => show_toast(&ui, &e, "error"),
-            });
-        });
+        export_attached_asc(ui, db, entry_id, name, dest_path);
         return;
     }
     // No `.asc` of its own, but a `.gem`/`.gcs`: its converted cutting
@@ -532,15 +547,20 @@ fn finish_export_asc(
     }
 
     let (flat_rows, concave_footnotes) = split_concave_rows(full);
-    let schedule = match local::reconstruct_asc_schedule(
-        &full.title,
-        full.refractive_index.as_deref(),
-        full.index_gear.as_deref(),
-        &flat_rows,
-    ) {
-        Ok(Some(mut schedule)) => {
-            schedule.footnotes.extend(concave_footnotes);
-            schedule
+    let input = local::ReconstructInput {
+        title: &full.title,
+        refractive_index: full.refractive_index.as_deref(),
+        fallback_refractive_index: RECONSTRUCT_FALLBACK_INDEX,
+        index_gear: full.index_gear.as_deref(),
+        symmetry_order: full.symmetry_order.as_deref(),
+        mirror: full.mirror_symmetry,
+        angle_settings: &flat_rows,
+    };
+    let (schedule, refractive_index_missing) = match local::reconstruct_asc_schedule_checked(&input)
+    {
+        Ok(Some(mut found)) => {
+            found.schedule.footnotes.extend(concave_footnotes);
+            (found.schedule, found.refractive_index_missing)
         }
         Ok(None) => {
             show_toast(
@@ -576,9 +596,16 @@ fn finish_export_asc(
     }
     match std::fs::write(&dest_path, text) {
         Ok(()) => {
+            let index_note = if refractive_index_missing {
+                format!(
+                    " This diagram has no refractive index; the file carries {RECONSTRUCT_FALLBACK_INDEX}."
+                )
+            } else {
+                String::new()
+            };
             let msg = format!(
                 "Exported reconstructed schedule to {} \
-                 (mast distances are placeholders -- see the file's RECONSTRUCTED header).",
+                 (mast distances are placeholders -- see the file's RECONSTRUCTED header).{index_note}",
                 dest_path.display()
             );
             ui.global::<LibraryModel>()

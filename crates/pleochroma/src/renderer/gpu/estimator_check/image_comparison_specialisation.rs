@@ -198,6 +198,8 @@ fn daylight_studio_params(pixels: u32, max_bounces: u32, sample_offset: u32) -> 
     .with_studio_use_d65(preset.uses_d65())
     .with_studio_model(preset.model().gpu_id())
     .with_tent(preset.params().tent)
+    // The comparison reads `out_xyz` only, as a production frame does.
+    .with_debug_buffers_disabled()
 }
 
 impl SpecialisationComparison<'_> {
@@ -249,6 +251,7 @@ impl SpecialisationComparison<'_> {
                     0.0,
                     [1.0, 1.0, 1.0],
                 )
+                .with_debug_buffers_disabled()
             } else {
                 daylight_studio_params(width * height, max_bounces, sample_offset)
             }

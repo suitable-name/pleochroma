@@ -1,12 +1,11 @@
-//! Test rigs for the beam tracer: scenes, the Pentalume planes, `dump_svg`.
+//! Test rigs for the beam tracer: scenes, the Pentalume planes, `svg_text`.
 //!
 //! The rigs mirror the path cache's `Rig` (a stone, its intersection arena, its material and a
 //! camera) for the three stones the beam tests use: the unit cube, the standard round brilliant
 //! and the Pentalume Sapphire of the benchmark scene S2. The frame builders give the 16, 32 and
-//! 64 pixel square test frames, and [`dump_svg`] writes polygons to the temp directory for a
-//! failing test to leave behind. Never call [`dump_svg`] in a passing test.
+//! 64 pixel square test frames, and [`svg_text`] renders polygons as SVG text.
 
-use std::fmt::Write as _;
+use std::{fmt::Write as _, time::Duration};
 
 use glam::{DVec2, DVec4, Vec3};
 
@@ -16,7 +15,10 @@ use crate::{
         materials::GemMaterial,
         raytracer::{Camera, DEFAULT_FOV_DEG, Ray, build_plane_soa},
     },
-    renderer::{frame_scene::FrameScene, test_stats::smooth_environment},
+    renderer::{
+        frame_scene::FrameScene,
+        test_stats::{Stats, smooth_environment, z_stats_hold},
+    },
     simd::PlanesSoA32,
 };
 
@@ -550,26 +552,167 @@ pub fn svg_text(polygons: &[Vec<DVec2>]) -> String {
     text
 }
 
-/// Writes `polygons` to `beam_<name>.svg` in the temp directory, for a failing test.
-///
-/// Characters of `name` that are not ASCII letters, digits, `-` or `_` become `_`. A write
-/// failure is reported on stderr and otherwise ignored. Never call this in a passing test.
-pub fn dump_svg(name: &str, polygons: &[Vec<DVec2>]) {
-    let clean: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
+/// Whether the ray through the centre of `pixel` of the square frame of `size` pixels meets the
+/// convex stone of `rig`.
+#[must_use]
+pub fn hits_stone(rig: &BeamRig, size: u32, pixel: (u32, u32)) -> bool {
+    let ray = rig.pixel_ray(size, pixel);
+    let (mut entry, mut exit) = (f32::NEG_INFINITY, f32::INFINITY);
+    for plane in &rig.planes {
+        let normal = Vec3::from(plane.normal);
+        let along = normal.dot(ray.dir);
+        let outside = normal.dot(ray.origin) + plane.d;
+        if along.abs() < f32::EPSILON {
+            if outside > 0.0 {
+                return false;
             }
-        })
-        .collect();
-    let path = std::env::temp_dir().join(format!("beam_{clean}.svg"));
-    match std::fs::write(&path, svg_text(polygons)) {
-        Ok(()) => eprintln!("beam test: wrote {}", path.display()),
-        Err(error) => eprintln!("beam test: could not write {}: {error}", path.display()),
+            continue;
+        }
+        let at = -outside / along;
+        if along < 0.0 {
+            entry = entry.max(at);
+        } else {
+            exit = exit.min(at);
+        }
     }
+    entry <= exit && exit > 0.0
+}
+
+/// The pixels of the square frame of `size` pixels whose center ray meets the stone of `rig`, in
+/// row-major order.
+#[must_use]
+pub fn stone_pixels(rig: &BeamRig, size: u32) -> Vec<(u32, u32)> {
+    (0..size)
+        .flat_map(|y| (0..size).map(move |x| (x, y)))
+        .filter(|&pixel| hits_stone(rig, size, pixel))
+        .collect()
+}
+
+/// The environment switch that turns the wall-clock bounds of the beam tests into assertions.
+pub const TIME_ASSERTS_ENV: &str = "PLEOCHROMA_BEAM_TIME_ASSERTS";
+
+/// Prints the time `label` took against its `bound`, and fails when it is over the bound and the
+/// environment switch [`TIME_ASSERTS_ENV`] is set.
+///
+/// A loaded or slow machine changes a wall-clock time without any change of the code, so the bound
+/// is an assertion only on request.
+///
+/// # Panics
+///
+/// When `elapsed` exceeds `bound` and [`TIME_ASSERTS_ENV`] is set.
+pub fn assert_time_within(label: &str, elapsed: Duration, bound: Duration) {
+    eprintln!("{label}: took {elapsed:?} (bound {bound:?})");
+    if std::env::var_os(TIME_ASSERTS_ENV).is_some() {
+        assert!(
+            elapsed <= bound,
+            "{label}: took {elapsed:?}, bound {bound:?}"
+        );
+    }
+}
+
+/// The z scores of `test_stats::compare_streams`, and a failure for a component that has no z score while the
+/// two means differ.
+///
+/// A component where neither stream varies has no z score, so `compare_streams` skips it. In the
+/// beam rows the second stream is the constant beam value, and a reference that is constant too
+/// (a pixel the kept index claims nothing at) would otherwise hide a difference of the means.
+///
+/// # Panics
+///
+/// When a component has no z score and the means differ by more than rounding.
+pub fn compare_streams_checked(
+    positions: usize,
+    samples: (u32, u32),
+    mut first: impl FnMut(usize, u32) -> Vec3,
+    mut second: impl FnMut(usize, u32) -> Vec3,
+    label: &str,
+) -> Vec<f64> {
+    let mut zs = Vec::new();
+    for position in 0..positions {
+        let mut a = Stats::default();
+        for i in 0..samples.0 {
+            a.add(first(position, i));
+        }
+        let mut b = Stats::default();
+        for i in 0..samples.1 {
+            b.add(second(position, i));
+        }
+        for component in 0..3 {
+            if let Some(z) = a.z_against(&b, component) {
+                zs.push(z);
+            } else {
+                let (ma, mb) = (a.mean(component), b.mean(component));
+                assert!(
+                    (ma - mb).abs() <= 1.0e-6 * (1.0 + ma.abs().max(mb.abs())),
+                    "{label}: position {position}, component {component}: both streams are \
+                     constant and differ ({ma} against {mb})"
+                );
+            }
+        }
+    }
+    zs
+}
+
+/// The reference samples of the stages of an equivalence row, as multiples of the row's own count.
+///
+/// A stage is drawn only when the stage before it fails the row's rule.
+pub const ROW_STAGE_FACTORS: [u32; 3] = [1, 4, 16];
+
+/// The z scores of an equivalence row, drawn in stages ([`ROW_STAGE_FACTORS`]).
+///
+/// Stage `s` draws `samples * ROW_STAGE_FACTORS[s]` reference samples per position at fresh
+/// indices: stage 0 uses `0..count`, every later stage the indices after those of the stages
+/// before it. `on_stage(first, count)` is called before a stage draws, so the caller can reset what
+/// it accumulates per stage. The scores are those of the first stage for which `limit` is `None` or
+/// [`z_stats_hold`] holds at `limit`, or those of the last stage. Before a further stage is drawn
+/// one line gives the label, the stage's sample count, its worst `|z|`, the limit and the next
+/// stage's sample count.
+///
+/// A stage's scores come from its own fresh samples alone, never pooled with an earlier stage. A
+/// narrow bright leaf the first samples missed is drawn by more samples, and the score falls into
+/// the Gaussian range. A real difference between the beams and the reference does not go away: its
+/// score grows with the square root of the sample count.
+///
+/// # Panics
+///
+/// When a component has no z score and the means differ by more than rounding (see
+/// [`compare_streams_checked`]).
+pub fn staged_row_zs(
+    positions: usize,
+    samples: u32,
+    limit: Option<f64>,
+    label: &str,
+    mut reference: impl FnMut(usize, u32) -> Vec3,
+    beam: impl Fn(usize) -> Vec3,
+    mut on_stage: impl FnMut(u32, u32),
+) -> Vec<f64> {
+    let mut zs = Vec::new();
+    let mut first = 0_u32;
+    for (stage, &factor) in ROW_STAGE_FACTORS.iter().enumerate() {
+        let count = samples * factor;
+        on_stage(first, count);
+        let start = first;
+        zs = compare_streams_checked(
+            positions,
+            (count, 2),
+            |k, i| reference(k, start + i),
+            |k, _| beam(k),
+            label,
+        );
+        first += count;
+        let Some(limit) = limit.filter(|&l| !z_stats_hold(&zs, l)) else {
+            break;
+        };
+        let Some(&next) = ROW_STAGE_FACTORS.get(stage + 1) else {
+            break;
+        };
+        let worst = zs.iter().fold(0.0_f64, |a, z| a.max(z.abs()));
+        eprintln!(
+            "{label}: {count} samples: worst |z| = {worst:.2} (limit {limit}), drawing {} samples",
+            samples * next
+        );
+    }
+    zs
 }
 
 #[cfg(test)]
@@ -587,13 +730,15 @@ mod tests {
     }
 
     #[test]
-    fn the_pentalume_literal_has_the_planes_of_the_job_file() {
+    fn the_pentalume_literal_has_57_origin_enclosing_unit_planes_with_two_pinned() {
         assert_eq!(PENTALUME_PLANES.len(), 57);
         assert_eq!(pentalume_planes().len(), 57);
-        // Unit normals (single precision rounding of the job file).
-        for [nx, ny, nz, _] in PENTALUME_PLANES {
+        // Unit normals (single precision rounding of the job file) and the origin inside every
+        // half space (a negative offset).
+        for [nx, ny, nz, d] in PENTALUME_PLANES {
             let length = (nx * nx + ny * ny + nz * nz).sqrt();
             assert!((length - 1.0).abs() < 1e-6, "normal length {length}");
+            assert!(*d < 0.0, "offset {d}");
         }
         // The last plane is the table at d = -0.35 and the first the +X girdle plane.
         assert_eq!(

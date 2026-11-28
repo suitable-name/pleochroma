@@ -31,8 +31,9 @@ fn same_concave(current: &Design, variant: &Design) -> bool {
             })
 }
 
-/// Whether the cutting instructions of `current` and `variant` differ.
-fn schedule_differs(current: &Design, variant: &Design) -> bool {
+/// Whether the cutting instructions of `current` and `variant` differ. `current_text` is
+/// [`exact_authoring`] of `current`, which the caller already holds.
+fn schedule_differs(current: &Design, current_text: &str, variant: &Design) -> bool {
     // Everything that is not part of the schedule is copied over from the open design, so the
     // comparison can only be decided by the schedule.
     let mut probe = variant.clone();
@@ -43,7 +44,7 @@ fn schedule_differs(current: &Design, variant: &Design) -> bool {
     probe.concave_tiers.clone_from(&current.concave_tiers);
     probe.concave_tier_ids.clone_from(&current.concave_tier_ids);
     probe.render_effects = current.render_effects;
-    exact_authoring(&probe).ok() != exact_authoring(current).ok()
+    exact_authoring(&probe).ok().as_deref() != Some(current_text)
 }
 
 /// Whether two numbers are the same value, the sign of zero included.
@@ -52,7 +53,7 @@ const fn same_bits(a: f64, b: f64) -> bool {
 }
 
 /// The edits that turn `current` into `variant`, in the order they apply.
-fn edits_between(current: &Design, variant: &Design) -> Vec<Edit> {
+fn edits_between(current: &Design, current_text: &str, variant: &Design) -> Vec<Edit> {
     let concave_differs = !same_concave(current, variant);
     let mut edits = Vec::new();
     // The old concave tiers go first, so none of them can clash with the new flat names.
@@ -63,7 +64,7 @@ fn edits_between(current: &Design, variant: &Design) -> Vec<Edit> {
                 .map(|index| Edit::RemoveConcaveTier { index }),
         );
     }
-    if schedule_differs(current, variant) {
+    if schedule_differs(current, current_text, variant) {
         edits.push(Edit::ReplaceSchedule(Box::new(ScheduleState::of(variant))));
     }
     if current.preform != variant.preform {
@@ -134,10 +135,16 @@ pub fn open_label(name: &str) -> String {
 /// A plain sentence when the edit is refused, or when it would not give exactly the saved
 /// design.
 pub fn replacement_edit(current: &Design, variant: &Design) -> Result<Option<Edit>, String> {
-    if exact_authoring(current)? == exact_authoring(variant)? {
+    // Each design is written out once: the text is what "the same design" means here.
+    let current_text = exact_authoring(current)?;
+    // A variant the file writer refuses (a concave index off its wheel, a relation that gives an
+    // angle no facet has) cannot be put in place either, and is refused in the same words.
+    let variant_text = exact_authoring(variant)
+        .map_err(|error| format!("The design cannot take this variant. {error}"))?;
+    if current_text == variant_text {
         return Ok(None);
     }
-    let mut edits = edits_between(current, variant);
+    let mut edits = edits_between(current, &current_text, variant);
     let edit = if edits.len() == 1 {
         edits.remove(0)
     } else {
@@ -147,7 +154,7 @@ pub fn replacement_edit(current: &Design, variant: &Design) -> Result<Option<Edi
     scratch
         .apply_edit(edit.clone())
         .map_err(|error| format!("The design cannot take this variant. {error}"))?;
-    if exact_authoring(&scratch)? != exact_authoring(variant)? {
+    if exact_authoring(&scratch)? != variant_text {
         return Err("The design cannot be put back exactly as this variant was saved.".to_owned());
     }
     Ok(Some(edit))

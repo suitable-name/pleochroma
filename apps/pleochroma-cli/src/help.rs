@@ -30,8 +30,10 @@ Commands:
   render      Render a still picture from a render job file (*.job.json).
   tilt-video  Render a tilt video from a render job file; resumes from its frames.
   image-compare  Compare two PLRAW1 renders as a viewer sees them (render-acceleration benchmark).
+  sapphire  Growth chemistry of a lab-grown sapphire: Fermi level, charge states, crystal check, color.
 
 render and tilt-video take a job file instead of a design: pleochroma-cli render --help.
+sapphire takes dopants instead of a design: pleochroma-cli sapphire --help.
 
 Options for every command:
   -h, --help     Show the page of a command (pleochroma-cli retarget --help).
@@ -116,7 +118,7 @@ Usage: pleochroma-cli materials [NAME] [--json | --csv | --markdown TABLE] [--so
                                 [--curves FILE.csv] [--out FILE] [--db FILE]
 
 Without NAME: the Material Reference table of every built-in material (and the custom materials
-of --db), in catalogue order: crystal system, optic character, refractive index (n_D),
+of --db), in catalog order: crystal system, optic character, refractive index (n_D),
 birefringence, dispersion, specific gravity, Mohs hardness, toughness and cleavage. A dash
 means the value is not recorded. Values are typical for each species.
 
@@ -142,7 +144,7 @@ the weight against diamond.
                The dispersion shown: bg (default), n at 430.8 nm minus n at 686.7 nm, the
                figure gem references print; or fc, n at 486.1 nm minus n at 656.3 nm, the
                figure the Material Editor takes. Both come from the material's index curve.
-  --bands      With NAME: list the absorption bands of every ray (centre, width, peak).
+  --bands      With NAME: list the absorption bands of every ray (center, width, peak).
   --curves FILE.csv
                With NAME: write wavelength and the refractive index of every direction
                (380 to 750 nm, every 5 nm) to FILE.csv.
@@ -191,7 +193,7 @@ and bounds. With --csv the report is that table (a header line, the own row, the
 line per step, the bounds repeated on each line) instead of the one row of figures.
 
 Contrast (0 to 100) is Pleochroma's own measure: 100 times the mean difference in Blue share
-between neighbouring spots of the 18 x 18 face-up grid (left-right and up-down pairs of
+between neighboring spots of the 18 x 18 face-up grid (left-right and up-down pairs of
 spots that are both on the stone). The zone shares are the percentages of the stone's face
 whose light leaves in the red (45-75 deg), green (0-45 deg) or blue (75-90 deg) zone of the
 Contrast view (ASET-style) lighting, or goes dark. Dark is leak (out through the pavilion,
@@ -249,11 +251,15 @@ and at least one is a Problem.
 
 const OPTIMIZE: &str = "\
 Usage: pleochroma-cli optimize <design>... [--preset NAME] [--budget N] [--starts N] [--seed N]
-                               [--vary-anchored] [--candidates N] [--lighting NAME]
+                               [--vary-anchored] [--candidates N]
+                               [--keep-look [--share-tolerance X] [--share-floor X]
+                                [--share-view top|true] [--row-search] [--row-share X]]
+                               [--lighting NAME]
                                [--json] [--out FILE.psdd | --out-dir DIR] [--db FILE]
 
 Runs the Optimize tab's search on the design's own material and lists the ranked candidates.
 The best one is saved with --out. When the search finds nothing better, nothing is written.
+Without --keep-look the table also says whether each candidate keeps the design's look.
 
   --preset NAME      balanced (default), brilliance, low-windowing, low-extinction,
                      keep-weight, lighten-dark or intensify-pale. The last two also steer the
@@ -267,6 +273,20 @@ The best one is saved with --out. When the search finds nothing better, nothing 
   --vary-anchored    Turn pinned (scale-reference) tiers about their girdle edges too. On by
                      default when every tier is pinned, as in the tab.
   --candidates N     How many ranked candidates to keep, 1 to 5 (default 3).
+  --keep-look        Keep the design's look: fine-tune angles only (each facet's share within a
+                     fifth, rows in order, tight proportions). Off by default here, as in
+                     Advanced.
+  --share-tolerance X  Tuning: how much of itself a facet's share may change, above 0 and at
+                     most 1 (default 0.2). Needs --keep-look.
+  --share-floor X    Tuning: the share allowance as a fraction of the zone, 0 to 0.1 (default
+                     0.002), so a very small facet may still move. Needs --keep-look.
+  --share-view top|true  Tuning: measure shares in the top view (default) or by true facet
+                     area. Needs --keep-look.
+  --row-search       Tuning: try coordinated row moves first (every tier of a row steeper or
+                     shallower together), then fine-tune from there and from the design
+                     itself. Takes two to three times as long. Needs --keep-look.
+  --row-share X      Tuning: turn the row search on and set the part of the budget it may
+                     spend, 0 to 0.5 (default 0.15). Needs --keep-look.
   --lighting NAME    The light the search scores and tones under (default grading, the canonical
                      preset: a run without --lighting is scored under the grading tray).
   --json             Print JSON instead of text.
@@ -293,21 +313,30 @@ option to let one through. The design's material is set to the target in the sav
 
   --material NAME      The material to retarget for.
   --ri N               A bare refractive index instead.
-  --mode shift         The critical-angle shift only (default).
-  --mode optimize      The shift, then a search around it for better angles.
+  --mode shift         The Shift only (default): the pavilion gets just steep enough to stay
+                       safe in the material (2 degrees over its critical angle, or the margin a
+                       facet has if that is less), and the crown follows. A material with a
+                       higher index needs no angle to move, so the material alone changes.
+  --mode optimize      The Shift, then a search around it for better angles.
   --crown-follow       Scale every crown angle's tangent by the pavilion's vertical stretch, so
                        the stone keeps its silhouette and table size (default: the crown
                        follows the pavilion's stretch).
   --crown-fraction F   Move the crown by this share (0 to 1) of the pavilion's shift
                        instead (0 leaves the crown where it is).
   --crown-ratio        Scale the crown angle by the ratio of the two critical angles instead.
-  --preset NAME        What the search favours (optimize mode; default balanced).
+  --preset NAME        What the search favors (optimize mode; default balanced).
   --range DEG          Degrees either side of each angle the search may move (default 6).
   --budget N           Evaluations of the search (default 300).
   --seed N             The search seed (default 0).
-  --no-keep-look       Do not penalise options that drift from the design's table size and
-                       crown-to-pavilion ratio (optimize mode; by default every option is
-                       scored with that penalty).
+  --no-keep-look       Do not hold the search to the design's look (optimize mode). By default
+                       it only accepts stones in which every facet row keeps its share of the
+                       crown, pavilion or girdle within a fifth and the rows keep their order,
+                       and scores every option with a penalty for drifting from the design's
+                       table size and crown-to-pavilion ratio. When the Shift result itself
+                       changes the look and the search finds no stone that keeps it, it starts
+                       again from the largest part of the Shift change that keeps the look;
+                       when no valid option keeps the look even then, it runs without the
+                       first limit and says so.
   --girdle-allowance   Allow a thicker girdle, as the dialog's \"Allow a Thicker Girdle (up to
                        +10 %)\": when the new angles would pinch the girdle at its corners, thicken
                        the band by 5 % and then 10 % (never thinner) before giving up. Plan view,
@@ -429,14 +458,17 @@ const CENSUS: &str = "Usage: pleochroma-cli census [DESIGN...] [--templates] [--
                              [--db FILE (--all | --ids LIST) [--limit N] [--offset M]]
                              [--targets LIST] [--modes shift[,optimize]]
                              [--crown follow|fixed|ratio|fraction=F] [--budget N] [--timings]
-                             [--out FILE] [--out-dir DIR] [--json]
+                             [--identify-ppm N] [--shift-part F] [--out FILE] [--out-dir DIR]
+                             [--json]
 
 Measures what the meet-preserving gate does to many designs and writes one row for each
 design, target material and mode: the verdict under the Retarget bounds, the raw shape changes
 under bounds no stone reaches, the travel the turn is granted, and for a refused shift whether
 the refusal is a branch mismatch (the ideal masts reproduce the meets, the authored constraints
-pick another vertex) or a real infeasibility. It changes no design and no library: the library
-is opened read-only. A design that cannot be read or captured is a row, never an error.
+pick another vertex) or a real infeasibility. A Valid row also says how its result keeps the
+look of the design it started from (the look_ columns: each facet row's share of its zone
+within a fifth, the rows in order of steepness). It changes no design and no library: the
+library is opened read-only. A design that cannot be read or captured is a row, never an error.
 
   DESIGN...         Design files to measure.
   --templates       The nine built-in templates.
@@ -453,6 +485,14 @@ is opened read-only. A design that cannot be read or captured is a row, never an
   --crown RULE      follow (default), fixed, ratio or fraction=F, as retarget.
   --budget N        Evaluations of the optimize mode (default 100).
   --timings         Add the timing columns; they differ from run to run, the rest does not.
+  --identify-ppm N  An experiment of the shift mode: read planes within N millionths of the
+                    stone of one point as one meet, instead of the product's 300 (10 to 5000).
+                    It shows how the verdicts move with the length of edge that counts as a meet.
+  --shift-part F    An experiment: move the pavilion by the part F of the whole change of the
+                    critical angle (more than 0, at most 1; 1 is the whole change) instead of
+                    the part the Shift's rule gives, which is only as far as safety asks. A
+                    search starts from that stone. It shows how the verdicts and the brilliance
+                    move with the size of the Shift.
   --out FILE        Write the report (CSV, or JSON with --json) to FILE; the percentile summary
                     is printed. Without it the report is printed.
   --out-dir DIR     Write the retargeted .psdd of every Valid row to DIR/<key>__<target>__<mode>.psdd
@@ -460,8 +500,8 @@ is opened read-only. A design that cannot be read or captured is a row, never an
   --json            JSON instead of CSV.
 
 The CSV starts with a comment line carrying census_version, and ends with comment lines (#)
-holding the percentile tables. A whole library at five targets takes hours: start with
---targets sapphire --limit 200. Exit code 0 when the census ran.
+holding the percentile tables and the look table. A whole library at five targets takes
+hours: start with --targets sapphire --limit 200. Exit code 0 when the census ran.
 ";
 
 const RENDER: &str = "\
@@ -772,6 +812,57 @@ Exit codes: 0 done; 1 the command line is wrong, or the images differ in size; 2
 cannot be used; 3 a file could not be read (not a PLRAW1 image, or the wrong length) or written.
 ";
 
+const SAPPHIRE: &str = "\
+Usage: pleochroma-cli sapphire --dopant ELEMENT=PPMA [--dopant ELEMENT=PPMA]...
+                               [--atmosphere reducing|neutral|oxidizing|strongly_oxidizing]
+                               [--growth melt|flux] [--fermi EV]
+                               [--anneal reducing|oxidizing|beryllium]... [--path-mm MM] [--json]
+
+Works out the growth chemistry of a lab-grown sapphire (corundum) and its color. The charge
+state of every dopant follows from the Fermi level: the level the dopants, the native
+vacancies and the free carriers settle at in the growth atmosphere, at the temperature where
+the charge states freeze in (the growth temperature, or the last anneal's). The command
+prints the conditions, the Fermi level, the charge states of each dopant, the native
+vacancies, the crystal check and the color at a path, from the same model as the Material
+Editor.
+
+Every amount is in ppma of all atoms, whatever unit the Material Editor keeps the element in.
+Elements: Ti, V, Cr, Mn, Fe, Co, Ni, Cu, Mo, Ru and Pd as dopants, and Mg, Be, Si and Ge as
+co-dopants that move the Fermi level. Co-dopants go through --dopant too. An element that is
+not offered is refused with the list.
+
+  --dopant ELEMENT=PPMA
+               A dopant and its amount in ppma of all atoms (for example Cr=20); repeat it for
+               more elements, each once. At least one is needed.
+  --atmosphere NAME
+               The growth atmosphere: reducing, neutral (default), oxidizing or
+               strongly_oxidizing (strongly-oxidizing is accepted too).
+  --growth melt|flux
+               The growth method: melt (default) or flux (a lower freeze-in temperature).
+  --fermi EV   Fix the Fermi level, in eV above the valence band (0 to the band gap, 9.31).
+               The charge states then follow your level, and the report says how much of a
+               co-dopant (Mg, Be, Si or Ge) brings the dopants' own level there.
+  --anneal reducing|oxidizing|beryllium
+               An anneal after growth: it sets the atmosphere and temperature again, and the
+               charge states settle there. Repeat it for several; each once.
+  --path-mm MM The path through the stone for the color, in millimeters (default 5).
+  --json       Print JSON instead of text: the same data in one object.
+
+Text report: the growth method, atmosphere and freeze-in temperature (in degrees Celsius),
+whether an anneal set them, the Fermi level used and the dopants' own; for each element its
+charge states with their shares (shares above 0.5 %, and whether its levels are only
+estimates); the native vacancies in ppma; with --fermi the co-dopant amount that reaches the
+level; the crystal check (Passes, At Risk or Fails) with each reason and its rule; and the
+unpolarised color in CIE L*a*b* under D65 and illuminant A, with the sRGB hex.
+
+Examples:
+  pleochroma-cli sapphire --dopant Ni=20 --dopant Cr=20 --atmosphere oxidizing
+  pleochroma-cli sapphire --dopant Cr=40 --dopant Mg=5 --fermi 3.0 --json
+
+Exit codes: 0 done; 1 the command line is wrong, or an element is not offered or the Fermi
+level lies outside the band gap; 2 the model cannot be used.
+";
+
 #[cfg(feature = "beam")]
 const BEAM_USAGE_RENDER: &str =
     "                             [--beam] [--beam-residual-min-spp N] [--beam-batch-tiles N]
@@ -988,6 +1079,7 @@ pub fn text(topic: Topic) -> String {
         Topic::Render => RENDER,
         Topic::TiltVideo => TILT_VIDEO,
         Topic::ImageCompare => IMAGE_COMPARE,
+        Topic::Sapphire => SAPPHIRE,
     };
     // The beam tracing and adaptive sampling parts of the render and tilt-video pages (see
     // `BEAM_PARTS` and `ADAPTIVE_PARTS`).
@@ -1011,7 +1103,8 @@ pub fn text(topic: Topic) -> String {
 mod tests {
     use super::*;
 
-    const EVERY_TOPIC: [Topic; 15] = [
+    const EVERY_TOPIC: [Topic; 16] = [
+        Topic::Sapphire,
         Topic::Materials,
         Topic::Render,
         Topic::TiltVideo,
@@ -1055,6 +1148,7 @@ mod tests {
             (Topic::Render, "render"),
             (Topic::TiltVideo, "tilt-video"),
             (Topic::ImageCompare, "image-compare"),
+            (Topic::Sapphire, "sapphire"),
         ] {
             let page = text(topic);
             assert!(
@@ -1083,6 +1177,7 @@ mod tests {
             "render",
             "tilt-video",
             "image-compare",
+            "sapphire",
         ] {
             assert!(page.contains(&format!("  {word} ")), "{word}");
         }
@@ -1395,6 +1490,12 @@ mod tests {
                     "--seed",
                     "--vary-anchored",
                     "--candidates",
+                    "--keep-look",
+                    "--share-tolerance",
+                    "--share-floor",
+                    "--share-view",
+                    "--row-search",
+                    "--row-share",
                     "--out",
                     "--out-dir",
                 ],

@@ -5,8 +5,10 @@
 // The CPU is the reference: every constant, RNG stream and arithmetic order below mirrors it.
 // The stone's domain map is a jittered grid (a seed point in every cell, the domain at x is the one
 // with the nearest seed point among the 27 cells around x) whose per-domain quantities are hashes
-// of the cell and the design seed, so it is rebuilt here bit for bit: the hash floats are
-// `(h >> 8) / 2^24`. A ray travelling through it is tracked by spectral delta tracking with the
+// of the cell and the design seed, so the cell choice, the jitter and the active flag are rebuilt
+// here bit for bit (the hash floats are `(h >> 8) / 2^24`); the Bragg wavelength and the random
+// opal normals go through `log`, `sqrt`, `cos` and `sin` with the angle reduced to [-pi, pi]
+// first, so they agree with the CPU to the accuracy of those functions. A ray travelling through it is tracked by spectral delta tracking with the
 // hero wavelength (channel 0): a majorant drives tentative collisions, the hero accepts a real
 // reflection with probability sigma_hero / majorant, and every channel owes the ratio of its own
 // collision probability to the hero's. A reflection is a specular event with a mosaic lobe; its
@@ -33,6 +35,11 @@ const BRAGG_ACCEPT_STREAM: u32 = 0xE3D28F51u;
 const BRAGG_MOSAIC_U_STREAM: u32 = 0x1D8E4E27u;
 const BRAGG_MOSAIC_V_STREAM: u32 = 0x8CC70208u;
 const BRAGG_MAX_COLLISIONS: u32 = 1024u;
+// The most tentative collisions one GPU segment loops over, whatever the CPU's cap is. A loop of
+// many thousand passes per segment, run by every ray of a dispatch, can outlast the driver's
+// watchdog and lose the device. The host declines a scene whose CPU cap could exceed it
+// (`gpu_backend::bragg_density_decline`), so within what the GPU is given the two agree.
+const BRAGG_GPU_COLLISION_LIMIT: u32 = 1024u;
 
 // optics::inclusions::bragg::{SECOND_ORDER_STRENGTH, MIN_SECOND_ORDER_NM}.
 const BRAGG_SECOND_ORDER_STRENGTH: f32 = 0.3;
@@ -118,14 +125,20 @@ fn bragg_sin_tau(u: f32) -> f32 {
     return sin(BRAGG_TAU * select(u, u - 1.0, u > 0.5));
 }
 
-// domains::seed_point.
-fn bragg_seed_point(st: BraggStructure, cell: vec3<i32>) -> vec3<f32> {
-    let jitter = vec3<f32>(
-        bragg_unit_float(bragg_cell_hash(cell, st.seed, BRAGG_SALT_JITTER_X)),
-        bragg_unit_float(bragg_cell_hash(cell, st.seed, BRAGG_SALT_JITTER_Y)),
-        bragg_unit_float(bragg_cell_hash(cell, st.seed, BRAGG_SALT_JITTER_Z)),
+// domains::jitter_hashes: the seed-and-salt parts `hash_u32(seed ^ salt)` of the three jitter
+// hashes (x, y, z), which depend on the structure's seed only.
+fn bragg_jitter_hashes(seed: u32) -> vec3<u32> {
+    return vec3<u32>(
+        hash_u32(seed ^ BRAGG_SALT_JITTER_X),
+        hash_u32(seed ^ BRAGG_SALT_JITTER_Y),
+        hash_u32(seed ^ BRAGG_SALT_JITTER_Z),
     );
-    return (vec3<f32>(cell) + jitter) * st.cell_size;
+}
+
+// One more stage of the three chained jitter hashes: `hash_u32(h ^ c)` for each component.
+fn bragg_jitter_stage(h: vec3<u32>, c: i32) -> vec3<u32> {
+    let cu = bitcast<u32>(c);
+    return vec3<u32>(hash_u32(h.x ^ cu), hash_u32(h.y ^ cu), hash_u32(h.z ^ cu));
 }
 
 // domains::domain_of_cell.
@@ -159,6 +172,12 @@ fn bragg_domain_of_cell(st: BraggStructure, cell: vec3<i32>) -> BraggDomain {
 // domains::domain_at: the domain with the nearest seed point among the 27 cells around `p`
 // (a tie goes to the cell met first in the fixed x, y, z loop order).
 fn bragg_domain_at(st: BraggStructure, p_world: vec3<f32>) -> BraggDomain {
+    return bragg_domain_at_with(st, bragg_jitter_hashes(st.seed), p_world);
+}
+
+// `bragg_domain_at` with the structure's `bragg_jitter_hashes` given. The chained hash of a cell's
+// jitter is kept per loop level: the x stage once per `dx`, the y stage once per `dy`.
+fn bragg_domain_at_with(st: BraggStructure, jh: vec3<u32>, p_world: vec3<f32>) -> BraggDomain {
     // The point in the domain map's own coordinates; `p_world` itself when not posed.
     var p = p_world;
     if (st.posed != 0u) {
@@ -168,10 +187,22 @@ fn bragg_domain_at(st: BraggStructure, p_world: vec3<f32>) -> BraggDomain {
     var best = home;
     var best_d2: f32 = 3.0e38;
     for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
+        let cx = home.x + dx;
+        let hx = bragg_jitter_stage(jh, cx);
         for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
+            let cy = home.y + dy;
+            let hy = bragg_jitter_stage(hx, cy);
             for (var dz: i32 = -1; dz <= 1; dz = dz + 1) {
-                let cell = vec3<i32>(home.x + dx, home.y + dy, home.z + dz);
-                let d = bragg_seed_point(st, cell) - p;
+                let cz = home.z + dz;
+                let hz = bragg_jitter_stage(hy, cz);
+                let cell = vec3<i32>(cx, cy, cz);
+                let jitter = vec3<f32>(
+                    bragg_unit_float(hz.x),
+                    bragg_unit_float(hz.y),
+                    bragg_unit_float(hz.z),
+                );
+                let seed_point = (vec3<f32>(cell) + jitter) * st.cell_size;
+                let d = seed_point - p;
                 let d2 = dot(d, d);
                 if (d2 < best_d2) {
                     best_d2 = d2;
@@ -230,6 +261,19 @@ fn bragg_draw(rng_seed: u32, bounce: u32, stream: u32, index: u32) -> f32 {
     return min(u, 1.0 - 1e-6);
 }
 
+// delta_tracking::tentative_collision_cap: `BRAGG_MAX_COLLISIONS`, or twice the expected count
+// `sigma_bar * t_max_model` plus 64 (at most 2^20) where that is more. A non-finite or
+// non-positive expected count keeps `BRAGG_MAX_COLLISIONS`. The result never exceeds
+// `BRAGG_GPU_COLLISION_LIMIT`.
+fn bragg_collision_cap(sigma_bar: f32, t_max_model: f32) -> u32 {
+    let expected = sigma_bar * t_max_model;
+    if (expected > 0.0 && expected <= 3.4028235e38) {
+        let wanted = min(fma(2.0, expected, 64.0), 1048576.0);
+        return min(max(BRAGG_MAX_COLLISIONS, u32(wanted)), BRAGG_GPU_COLLISION_LIMIT);
+    }
+    return BRAGG_MAX_COLLISIONS;
+}
+
 // delta_tracking::BraggTrack: no reflection (`reflect == 0u`) or the hero's first accepted one,
 // with the per-channel null-collision products before it (a reflection's own ratio included
 // for the non-hero channels, as the CPU folds it into the same weight). Channel k is
@@ -258,13 +302,15 @@ fn bragg_track_hero(
     var w_lo = vec4<f32>(1.0, 1.0, 1.0, 1.0);
     var w_hi = vec4<f32>(1.0, 1.0, 1.0, 1.0);
     var t: f32 = 0.0;
-    for (var i: u32 = 0u; i < BRAGG_MAX_COLLISIONS; i = i + 1u) {
+    let jitter_hashes = bragg_jitter_hashes(st.seed);
+    let cap = bragg_collision_cap(sigma_bar, t_max_model);
+    for (var i: u32 = 0u; i < cap; i = i + 1u) {
         let u_step = bragg_draw(rng_seed, bounce, BRAGG_STEP_STREAM, i);
         t = t + (-log(1.0 - u_step)) / sigma_bar;
         if (t >= t_max_model) {
             break;
         }
-        let dom = bragg_domain_at(st, origin + dir * t);
+        let dom = bragg_domain_at_with(st, jitter_hashes, origin + dir * t);
         let cos_theta = abs(dot(dir, dom.normal));
         let s_lo = bragg_sigma4(st, dom, cos_theta, lam_lo);
         let s_hi = bragg_sigma4(st, dom, cos_theta, lam_hi);
@@ -359,7 +405,7 @@ fn maybe_scatter_oriented_bragg(
 ) -> BraggScatterResult {
     // The homogeneous extinction per channel, per absorption-length unit, and the hero's free
     // flight.
-    var sigma_s: array<f32, 8>;
+    var sigma_s = array<f32, 8>();
     for (var k: u32 = 0u; k < 8u; k = k + 1u) {
         sigma_s[k] = ori_sigma_s(m, ray_dir, lambdas[k]) / m.path_scale;
     }

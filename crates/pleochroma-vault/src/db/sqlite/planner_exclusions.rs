@@ -8,10 +8,34 @@
 //! The mark is independent of `diagram_entries.ignored`: an excluded design stays in the
 //! library list, in `all_entry_ids` and in every search; only the planner reads this table.
 
-use super::Database;
+use super::{Database, preview_axis::tolerate_missing_table, solid_extents::ids_json};
 use anyhow::{Context, Result};
-use rusqlite::params;
+use rusqlite::{Connection, params};
 use std::collections::BTreeSet;
+
+/// [`Database::set_planner_excluded`]'s body, on `conn` (a plain connection or an open
+/// transaction), so [`Database::save_design_with_extras`] can write the mark inside its own
+/// transaction.
+pub(super) fn write_planner_excluded(
+    conn: &Connection,
+    entry_id: i64,
+    excluded: bool,
+) -> Result<()> {
+    if excluded {
+        conn.execute(
+            "INSERT OR IGNORE INTO diagram_planner_exclusions (entry_id) VALUES (?1)",
+            params![entry_id],
+        )
+        .with_context(|| format!("Failed to exclude diagram entry {entry_id} from the planner"))?;
+    } else {
+        conn.execute(
+            "DELETE FROM diagram_planner_exclusions WHERE entry_id = ?1",
+            params![entry_id],
+        )
+        .with_context(|| format!("Failed to include diagram entry {entry_id} in the planner"))?;
+    }
+    Ok(())
+}
 
 impl Database {
     /// Marks `entry_id` as excluded from the Rough Planner (`excluded == true`) or lets
@@ -34,26 +58,7 @@ impl Database {
     /// Returns an error if the `INSERT` or `DELETE` fails, including when excluding an
     /// `entry_id` that matches no `diagram_entries` row.
     pub fn set_planner_excluded(&self, entry_id: i64, excluded: bool) -> Result<()> {
-        if excluded {
-            self.conn
-                .execute(
-                    "INSERT OR IGNORE INTO diagram_planner_exclusions (entry_id) VALUES (?1)",
-                    params![entry_id],
-                )
-                .with_context(|| {
-                    format!("Failed to exclude diagram entry {entry_id} from the planner")
-                })?;
-        } else {
-            self.conn
-                .execute(
-                    "DELETE FROM diagram_planner_exclusions WHERE entry_id = ?1",
-                    params![entry_id],
-                )
-                .with_context(|| {
-                    format!("Failed to include diagram entry {entry_id} in the planner")
-                })?;
-        }
-        Ok(())
+        write_planner_excluded(&self.conn, entry_id, excluded)
     }
 
     /// The id of every design excluded from the Rough Planner, ascending.
@@ -62,14 +67,16 @@ impl Database {
     ///
     /// Returns an error if preparing or running the underlying `SELECT` fails.
     pub fn planner_excluded_ids(&self) -> Result<BTreeSet<i64>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT entry_id FROM diagram_planner_exclusions ORDER BY entry_id")
-            .context("Failed to prepare the planner exclusions query")?;
-        stmt.query_map([], |row| row.get::<_, i64>(0))
-            .context("Failed to run the planner exclusions query")?
-            .collect::<rusqlite::Result<BTreeSet<i64>>>()
-            .context("Failed to read the planner exclusions")
+        tolerate_missing_table(
+            self.conn
+                .prepare_cached("SELECT entry_id FROM diagram_planner_exclusions ORDER BY entry_id")
+                .and_then(|mut stmt| {
+                    stmt.query_map([], |row| row.get::<_, i64>(0))?
+                        .collect::<rusqlite::Result<BTreeSet<i64>>>()
+                }),
+            BTreeSet::new(),
+        )
+        .context("Failed to read the planner exclusions")
     }
 
     /// The members of `entry_ids` that are excluded from the Rough Planner, ascending.
@@ -87,25 +94,19 @@ impl Database {
         if entry_ids.is_empty() {
             return Ok(BTreeSet::new());
         }
-        let ids_json = format!(
-            "[{}]",
-            entry_ids
-                .iter()
-                .map(i64::to_string)
-                .collect::<Vec<_>>()
-                .join(",")
-        );
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT entry_id FROM diagram_planner_exclusions
-                 WHERE entry_id IN (SELECT value FROM json_each(?1))
-                 ORDER BY entry_id",
-            )
-            .context("Failed to prepare the planner exclusions lookup")?;
-        stmt.query_map(params![ids_json], |row| row.get::<_, i64>(0))
-            .context("Failed to run the planner exclusions lookup")?
-            .collect::<rusqlite::Result<BTreeSet<i64>>>()
-            .context("Failed to read the planner exclusions lookup")
+        tolerate_missing_table(
+            self.conn
+                .prepare_cached(
+                    "SELECT entry_id FROM diagram_planner_exclusions
+                     WHERE entry_id IN (SELECT value FROM json_each(?1))
+                     ORDER BY entry_id",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_map(params![ids_json(entry_ids)], |row| row.get::<_, i64>(0))?
+                        .collect::<rusqlite::Result<BTreeSet<i64>>>()
+                }),
+            BTreeSet::new(),
+        )
+        .context("Failed to read the planner exclusions lookup")
     }
 }

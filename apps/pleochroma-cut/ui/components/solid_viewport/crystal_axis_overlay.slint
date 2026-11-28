@@ -8,7 +8,8 @@ import { ManipulateModel } from "../../models/manipulate.slint";
 
 // The marker at the end of an axis line: a circle with the axis's letter beside it. The marker
 // the pointer is over or is dragging is drawn larger and brighter. Purely presentational: the
-// pointer events reach `SolidViewportView`'s `drag_area`, as with `ManipulateOverlay`.
+// pointer events reach `SolidViewportView`'s `drag_area`, as with `ManipulateOverlay`. With `live`
+// it is the read-only overlay of a view-only picture (`CrystalAxisModel.live_*`).
 // Everything scales with `ManipulateModel.handle_scale` (the "Larger handles" preference), which
 // the Rust hit test multiplies its radius by too.
 component AxisMarker inherits Rectangle {
@@ -158,7 +159,7 @@ export component CrystalAxisOverlay inherits Rectangle {
 // the material, the toolbar toggle, the view), so it recomputes the Stone tab's section, the
 // readouts and the overlay. A global's property cannot get a `changed` handler outside its own
 // file, so each input is mirrored into a local property here. Zero-sized and invisible; mounted
-// once in each viewport (the Edit tab's and the Live Render tab's).
+// once, in the design viewport.
 export component CrystalAxisWatcher inherits Rectangle {
     x: 0px;
     y: 0px;
@@ -174,9 +175,9 @@ export component CrystalAxisWatcher inherits Rectangle {
     property <string> material: ViewportModel.traced_material_name;
     property <bool> shown: CrystalAxisModel.show_axis;
     property <int> view_mode: SolidPreviewModel.view_mode;
-    property <int> live_mode: ViewportModel.live_view_mode;
-    property <length> live_width: SolidPreviewModel.live_viewport_width;
-    property <length> live_height: SolidPreviewModel.live_viewport_height;
+    property <int> live_mode: SolidPreviewModel.view_mode;
+    property <length> live_width: SolidPreviewModel.viewport_width;
+    property <length> live_height: SolidPreviewModel.viewport_height;
     property <image> rendered_image: ViewportModel.render_image;
 
     changed axis_on => { CrystalAxisModel.overlay_changed(); }

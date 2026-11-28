@@ -83,6 +83,8 @@ pub fn angle_table_record() -> FullDiagramRecord {
         angle_settings,
         attached_files: Vec::new(),
         frosting: Vec::new(),
+        hand_edits: pleochroma_vault::model::FieldSet::EMPTY,
+        file_fields: pleochroma_vault::model::FieldSet::EMPTY,
     }
 }
 

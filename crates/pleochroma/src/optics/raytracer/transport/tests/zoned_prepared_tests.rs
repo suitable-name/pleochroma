@@ -111,6 +111,11 @@ fn zoned_probe(zoning: ZonedAbsorption) -> GemMaterial {
 }
 
 /// How many `PreparedZoneKernels` this thread built while `work` ran.
+///
+/// The counter is per thread, so `work` must trace on the calling thread. Every call in this
+/// file does: `trace_spectral_ray_prepared` is a plain call, and `trace_pixels_interleaved` loops
+/// over its pixels and samples on the thread that calls it (a build on another thread would not be
+/// counted).
 fn kernel_builds_during(work: impl FnOnce()) -> usize {
     let before = KERNEL_BUILDS.with(std::cell::Cell::get);
     work();

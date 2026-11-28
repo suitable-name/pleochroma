@@ -12,7 +12,7 @@
 
 use super::{
     MAX_PLANES, MeetConstraint, MeetTierInput, SolveControl, SolveError, SolvedTier,
-    first_non_finite_tier,
+    SolvedTierFacts, first_non_finite_tier,
     solve::{PipelineResult, SolveContext},
 };
 use crate::geometry::stone_metrics::ExternalProportions;
@@ -31,9 +31,9 @@ use std::collections::BTreeMap;
 pub const VERIFY_ACCEPT_TOL: f64 = 0.01;
 
 /// Repair-search budget: greedy rounds (each committing at most one decision override)
-/// and the alternative vertex levels tried per decision. Level 1 is the default pick, so
-/// the alternatives are levels 0, 2 and 3. The true level is almost always among the
-/// first three levels.
+/// and the alternative vertex levels tried per decision. The alternatives are levels 0, 2 and
+/// 3 of phase 1's level list, each skipped when it is the phase-1 pick (level 1 by default) or
+/// does not exist in that list. The true level is almost always among the first three levels.
 const VERIFY_MAX_ROUNDS: usize = 4;
 const VERIFY_ALT_LEVELS: [usize; 3] = [0, 2, 3];
 
@@ -79,6 +79,20 @@ enum RepairMove {
     Level(usize, usize),
     /// Set this adjustable anchor tier's mast to this value.
     Anchor(usize, f64),
+}
+
+/// The level overrides of tier `i` for one greedy round: every level of [`VERIFY_ALT_LEVELS`]
+/// other than the phase-1 pick `(level index, level count)` that exists in phase 1's list.
+/// No pick, no moves.
+fn level_moves(i: usize, phase1_pick: Option<(usize, usize)>) -> Vec<RepairMove> {
+    let Some((current_li, n_levels)) = phase1_pick else {
+        return Vec::new();
+    };
+    VERIFY_ALT_LEVELS
+        .iter()
+        .filter(|&&alt| alt != current_li && alt < n_levels)
+        .map(|&alt| RepairMove::Level(i, alt))
+        .collect()
 }
 
 /// What [`solve_meet_points_verified`]'s repair search did, for reporting.
@@ -151,7 +165,7 @@ pub fn solve_meet_points_verified(
         &SolveControl::default(),
     ) {
         Ok(result) => result,
-        Err(SolveError::TooManyPlanes { .. } | SolveError::NonFiniteInput { .. }) => {
+        Err(err @ (SolveError::TooManyPlanes { .. } | SolveError::NonFiniteInput { .. })) => {
             let ctx = SolveContext::new(gear_teeth_abs, tiers);
             let report = VerifiedSolveReport {
                 initial_score: f64::INFINITY,
@@ -162,7 +176,7 @@ pub fn solve_meet_points_verified(
                 anchor_moves_applied: 0,
                 pipeline_runs: 0,
             };
-            (ctx.failed_solved(), report)
+            (ctx.failed_solved(&err), report)
         }
         Err(SolveError::Cancelled) => {
             unreachable!("SolveControl::default() never sets cancel")
@@ -193,6 +207,31 @@ pub fn solve_meet_points_verified_with(
     adjustable_anchors: &[usize],
     control: &SolveControl<'_>,
 ) -> Result<(Vec<SolvedTier>, VerifiedSolveReport), SolveError> {
+    solve_meet_points_verified_with_facts(
+        gear_teeth_abs,
+        tiers,
+        targets,
+        adjustable_anchors,
+        control,
+    )
+    .map(|(solved, _, report)| (solved, report))
+}
+
+/// [`solve_meet_points_verified_with`] plus the facts behind each tier's prose.
+///
+/// The facts behind the [`SolvedTier::detail`] prose come back as data
+/// ([`SolvedTierFacts`]) for the returned configuration. The solved tiers and the report are the same bit for bit.
+///
+/// # Errors
+///
+/// Exactly those of [`solve_meet_points_verified_with`].
+pub fn solve_meet_points_verified_with_facts(
+    gear_teeth_abs: u32,
+    tiers: &[MeetTierInput],
+    targets: &ExternalProportions,
+    adjustable_anchors: &[usize],
+    control: &SolveControl<'_>,
+) -> Result<(Vec<SolvedTier>, Vec<SolvedTierFacts>, VerifiedSolveReport), SolveError> {
     if let Some(err) = first_non_finite_tier(tiers) {
         return Err(err);
     }
@@ -279,7 +318,11 @@ pub fn solve_meet_points_verified_with(
         anchor_moves_applied: search.anchor_moves,
         pipeline_runs: search.runs,
     };
-    Ok((ctx.to_solved(&search.best), report))
+    Ok((
+        ctx.to_solved(&search.best),
+        SolveContext::to_facts(&search.best),
+        report,
+    ))
 }
 
 /// Mutable state of one verified repair search, shared by its phases (the
@@ -301,6 +344,10 @@ impl VerifiedSearch<'_, '_> {
     /// True once no further trial should run: the configuration is accepted,
     /// unmeasurable (no printed-figure overlap -- nothing to optimize), or the
     /// run budget is spent.
+    ///
+    /// An infinite score stops the search whatever its cause: "no printed figure overlaps the
+    /// solid" and "the solid cannot be measured" both give `INFINITY`, and neither is told
+    /// apart or retried with another move.
     fn done(&self) -> bool {
         !self.best_score.is_finite()
             || self.best_score <= VERIFY_ACCEPT_TOL
@@ -352,14 +399,9 @@ impl VerifiedSearch<'_, '_> {
             if self.ctx.is_anchor[i] || self.level_overrides.contains_key(&i) {
                 continue;
             }
-            let Some((current_li, n_levels)) = self.best.last_pick[i] else {
-                continue;
-            };
-            for &alt in &VERIFY_ALT_LEVELS {
-                if alt != current_li && alt < n_levels {
-                    moves.push(RepairMove::Level(i, alt));
-                }
-            }
+            // The override acts in phase 1, so the alternatives index phase 1's level list: the
+            // pick and the level count of phase 1, not the final pick of phase 3.
+            moves.extend(level_moves(i, self.best.phase1_pick[i]));
         }
         for &ai in self.adjustable {
             let base = self.anchor_values[&ai];
@@ -443,6 +485,86 @@ impl VerifiedSearch<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The alternatives of a tier follow the phase-1 pick: levels 0, 2, 3 when phase 1 picked
+    /// level 1 of four or more, whatever index phase 3 ended on (it never enters), and only
+    /// the levels that exist in phase 1's list.
+    #[test]
+    fn the_repair_alternatives_follow_the_phase_1_pick() {
+        let levels = |pick: Option<(usize, usize)>| -> Vec<usize> {
+            level_moves(5, pick)
+                .into_iter()
+                .map(|mv| match mv {
+                    RepairMove::Level(tier, alt) => {
+                        assert_eq!(tier, 5);
+                        alt
+                    }
+                    RepairMove::Anchor(..) => unreachable!("level moves only"),
+                })
+                .collect()
+        };
+        assert_eq!(levels(Some((1, 4))), [0, 2, 3]);
+        assert_eq!(levels(Some((1, 3))), [0, 2]);
+        assert_eq!(levels(Some((0, 4))), [2, 3]);
+        assert_eq!(levels(Some((2, 4))), [0, 3]);
+        assert_eq!(levels(Some((0, 1))), Vec::<usize>::new());
+        assert_eq!(levels(None), Vec::<usize>::new());
+    }
+
+    /// The search takes its alternatives from the phase-1 pick even when phase 3 ended on
+    /// another index of its own list: with phase 1 on level 1 and the final pick rewritten
+    /// to level 0 of a single level, tier 3 still gets the alternative level 0.
+    #[test]
+    fn candidate_moves_ignore_the_final_phase_3_pick() {
+        let anchor = |angle_deg: f64, indices: Vec<f64>, mast: f64| MeetTierInput {
+            angle_deg,
+            indices,
+            constraint: MeetConstraint::ScaleReference(mast),
+            names: vec![],
+            pick: None,
+        };
+        let tiers = vec![
+            anchor(90.0, vec![0.0, 1.0, 2.0, 3.0], 1.0),
+            anchor(0.0, vec![], 0.6),
+            anchor(-0.0, vec![], 0.6),
+            MeetTierInput {
+                angle_deg: 45.0,
+                indices: vec![0.5],
+                constraint: MeetConstraint::MeetExisting,
+                names: vec![],
+                pick: None,
+            },
+        ];
+        let ctx = SolveContext::new(4, &tiers);
+        let mut best = ctx
+            .run_pipeline(&BTreeMap::new(), &BTreeMap::new(), &SolveControl::default())
+            .expect("an unused control never cancels");
+        assert_eq!(best.phase1_pick[3].map(|(li, _)| li), Some(1));
+        best.last_pick[3] = Some((0, 1));
+        let targets = ExternalProportions::default();
+        let search = VerifiedSearch {
+            ctx: &ctx,
+            targets: &targets,
+            adjustable: &[],
+            max_runs: 10,
+            level_overrides: BTreeMap::new(),
+            anchor_values: BTreeMap::new(),
+            best,
+            best_score: 1.0,
+            runs: 1,
+            anchor_moves: 0,
+        };
+        let alternatives: Vec<usize> = search
+            .candidate_moves()
+            .into_iter()
+            .filter_map(|mv| match mv {
+                RepairMove::Level(3, alt) => Some(alt),
+                _ => None,
+            })
+            .collect();
+        assert!(alternatives.contains(&0));
+        assert!(!alternatives.contains(&1));
+    }
 
     /// The calibrated search must recover a corrupted *estimated* anchor from
     /// printed figures alone: a hip-roofed stone whose crown-roof anchor starts

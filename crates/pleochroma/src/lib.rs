@@ -13,6 +13,13 @@
 // 256 clears current nesting with headroom; raise only if a future `wgpu`
 // upgrade nests deeper.
 #![recursion_limit = "256"]
+#![cfg_attr(
+    target_os = "android",
+    expect(
+        clippy::missing_const_for_thread_local,
+        reason = "clippy false alarm on Android: the thread-local initializers are const already; the desktop steps check this lint"
+    )
+)]
 
 /// color science: CIE 1931 color matching, gamut mapping, tone mapping, and the
 /// brilliance/fire/scintillation optical metrics.
@@ -55,7 +62,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Deterministic content hash of this crate's source tree.
 ///
-/// Covers `src/**/*.rs`, `src/**/*.wgsl` and `Cargo.toml`; 16 lowercase hex chars,
+/// Covers `src/**/*.rs`, `src/**/*.wgsl`, every file under `data/` and `build/`,
+/// `build.rs` and `Cargo.toml`; 16 lowercase hex chars,
 /// stable across OS, toolchain, line endings and `.git` state for byte-identical
 /// source. Reveals a physics-affecting edit that didn't bump [`VERSION`] (which
 /// [`BUILD_ID`] is keyed on, and [`BUILD_ID`] disagreeing is always a hard handshake

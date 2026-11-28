@@ -11,9 +11,9 @@ use pleochroma::optics::{
 use pleochroma_cut_core::{
     material::ColorMode,
     native::{
-        CustomMaterialSnapshot, MaterialResolution, SnapshotColor,
-        gem_material_from_custom_snapshot, gem_material_from_custom_snapshot_keeping_recipe,
-        snapshot_color,
+        CustomMaterialSnapshot, MaterialResolution, SnapshotColor, snapshot_color,
+        try_gem_material_from_custom_snapshot,
+        try_gem_material_from_custom_snapshot_keeping_recipe,
     },
 };
 use slint::ComponentHandle;
@@ -37,7 +37,19 @@ pub(super) fn restore_custom_material(
         // the top-level color (it differs from the fallback the file recorded), the edited
         // color is restored and the user is asked whether to keep the recipe.
         let color = snapshot_color(snapshot);
-        let gem: GemMaterial = gem_material_from_custom_snapshot(name, snapshot);
+        let gem: GemMaterial = match try_gem_material_from_custom_snapshot(name, snapshot) {
+            Ok(gem) => gem,
+            Err(error) => {
+                tracing::warn!("Material '{name}': the saved material data is not usable: {error}");
+                return (
+                    Some(format!(
+                        " '{name}' could not be restored from this file's saved material data: \
+                         {error}"
+                    )),
+                    true,
+                );
+            }
+        };
         let edited_elsewhere = matches!(color, SnapshotColor::EditedElsewhere(_));
         let mut ctx = RenderContext::lock(render_ctx);
         let materials = Arc::make_mut(&mut ctx.custom_materials);
@@ -60,11 +72,11 @@ pub(super) fn restore_custom_material(
             },
         );
         ctx.pending_color_choice = match &color {
-            SnapshotColor::EditedElsewhere(mode) => Some((
-                name.to_string(),
-                gem_material_from_custom_snapshot_keeping_recipe(name, snapshot),
-                glow(mode),
-            )),
+            SnapshotColor::EditedElsewhere(mode) => {
+                try_gem_material_from_custom_snapshot_keeping_recipe(name, snapshot)
+                    .ok()
+                    .map(|kept| (name.to_string(), kept, glow(mode)))
+            }
             _ => None,
         };
         // Without the physics color editor in this build there is nobody to ask: the recipe

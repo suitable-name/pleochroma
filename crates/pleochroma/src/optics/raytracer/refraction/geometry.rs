@@ -26,6 +26,8 @@ pub(crate) struct BounceRefractionGeometry {
     pub(crate) n_biax_a_hero: f32,
     pub(crate) n_biax_b_hero: f32,
     pub(crate) n_o_ch: [f32; NUM_CHANNELS],
+    /// The per-sample `RayWavelengthCache::n_e_ch`, for the closed-form uniaxial solves.
+    pub(crate) n_e_ch: [f32; NUM_CHANNELS],
     pub(crate) n_biax_a_ch: [f32; NUM_CHANNELS],
     pub(crate) n1: f32,
     pub(crate) n2: f32,
@@ -56,6 +58,9 @@ pub(crate) struct BounceRefractionGeometry {
 /// (`current_k` in `transport`, carried and re-evaluated across bounces -- see
 /// [`poynting_dir_for_mode`]), so the angle is read directly from it.
 ///
+/// Returns `(sin, cos)` of that angle: the cosine is `|k . c|` clamped to `[0, 1]`, the sine
+/// follows from it, so no inverse trigonometry runs.
+///
 /// Only applies to the uniaxial ordinary/extraordinary approximation -- a biaxial
 /// material never consults its result (see the biaxial per-channel/per-mode block in
 /// [`compute_bounce_refraction_geometry`] for its own, separate iteration via
@@ -72,7 +77,7 @@ pub(crate) fn theta_c_for_bounce(
     inside_gem: bool,
     is_biaxial: bool,
     n_o_hero_seed: f32,
-) -> f32 {
+) -> (f32, f32) {
     let material = ctx.material;
     let c_axis = ctx.c_axis;
     let is_anisotropic = ctx.is_anisotropic;
@@ -84,7 +89,7 @@ pub(crate) fn theta_c_for_bounce(
         let n_e_hero_seed =
             material.extraordinary_index_at(ctx.lambdas[ctx.hero_idx], n_o_hero_seed);
         let mut n_guess = n_o_hero_seed;
-        let mut theta = 0.0f32;
+        let mut sin_cos = (0.0f32, 1.0f32);
         for _ in 0..2 {
             let eta_guess = 1.0 / n_guess;
             let sin2_t_guess = eta_guess * eta_guess * cos_i.mul_add(-cos_i, 1.0);
@@ -95,75 +100,35 @@ pub(crate) fn theta_c_for_bounce(
             let wave_dir_guess =
                 (eta_guess * k_hat + eta_guess.mul_add(cos_i, -cos_t_guess) * normal).normalize();
             let cos_theta_wave = wave_dir_guess.dot(c_axis).clamp(-1.0, 1.0).abs();
-            theta = cos_theta_wave.acos();
-            n_guess = BirefringenceParams::effective_extraordinary_index(
+            sin_cos = (sin_from_cos(cos_theta_wave), cos_theta_wave);
+            n_guess = BirefringenceParams::effective_extraordinary_index_sc(
                 n_o_hero_seed,
                 n_e_hero_seed,
-                theta,
+                sin_cos.0,
+                sin_cos.1,
             );
         }
-        theta
+        sin_cos
     } else {
-        k_hat.dot(c_axis).clamp(-1.0, 1.0).abs().acos()
+        let cos_t = k_hat.dot(c_axis).clamp(-1.0, 1.0).abs();
+        (sin_from_cos(cos_t), cos_t)
     }
 }
 
-/// Per-channel ordinary indices only -- the `theta_c`-independent half of
-/// `per_channel_uniaxial_indices`, evaluated with the identical
-/// `dispersion.evaluate(lambdas[k])` expression, for callers (the per-sample
-/// [`RayWavelengthCache`] build) that never use the effective-extraordinary half.
+/// Sine of an angle from its non-negative cosine, factored to avoid cancellation near 1.
+fn sin_from_cos(cos_t: f32) -> f32 {
+    ((1.0 - cos_t) * (1.0 + cos_t)).max(0.0).sqrt()
+}
+
+/// Per-channel ordinary indices only, `dispersion.evaluate(lambdas[k])` per channel, for the
+/// per-sample [`RayWavelengthCache`] build.
 pub(super) fn per_channel_ordinary_indices(ctx: &RayMaterialContext) -> [f32; NUM_CHANNELS] {
     std::array::from_fn(|k| ctx.material.dispersion.evaluate(ctx.lambdas[k]))
 }
 
-/// Per-channel uniaxial ordinary (`n_o_ch`) and effective-extraordinary (`n_eff_ch`)
-/// indices, each channel evaluated at its OWN wavelength against the shared
-/// `theta_c` (see [`theta_c_for_bounce`]).
-///
-/// The scalar reference the GPU transport self-test compares the shader's per-mode index
-/// evaluation against; production tracing uses the cached split form instead, so this
-/// exists only under the `gpu` feature.
-#[cfg(feature = "gpu")]
-#[expect(
-    clippy::similar_names,
-    reason = "n_o/n_e are the established ordinary/extraordinary index names"
-)]
-pub(crate) fn per_channel_uniaxial_indices(
-    ctx: &RayMaterialContext,
-    theta_c: f32,
-) -> ([f32; NUM_CHANNELS], [f32; NUM_CHANNELS]) {
-    let material = ctx.material;
-    let is_anisotropic = ctx.is_anisotropic;
-    let mut n_o_ch = [0.0f32; NUM_CHANNELS];
-    let mut n_eff_ch = [0.0f32; NUM_CHANNELS];
-    // One sin/cos of the shared `theta_c` for all channels, and none for an isotropic stone
-    // (the WGSL twin `bounce_index_setup` guards it the same way).
-    let (sin_t, cos_t) = if is_anisotropic {
-        theta_c.sin_cos()
-    } else {
-        (0.0, 1.0)
-    };
-    for k in 0..NUM_CHANNELS {
-        let n_o_k = material.dispersion.evaluate(ctx.lambdas[k]);
-        // Wavelength-dependent extraordinary index when the material carries one
-        // (Quartz, Amethyst, Citrine and Rutile); falls back to the constant-offset
-        // `n_o_k + birefringence_delta` otherwise -- see
-        // `GemMaterial::extraordinary_index_at`'s own doc comment.
-        n_o_ch[k] = n_o_k;
-        n_eff_ch[k] = if is_anisotropic {
-            // Evaluated only on the anisotropic path: `n_e_k` has no other reader.
-            let n_e_k = material.extraordinary_index_at(ctx.lambdas[k], n_o_k);
-            BirefringenceParams::effective_extraordinary_index_sc(n_o_k, n_e_k, sin_t, cos_t)
-        } else {
-            n_o_k
-        };
-    }
-    (n_o_ch, n_eff_ch)
-}
-
-/// The per-bounce (`theta_c`-dependent) half of `per_channel_uniaxial_indices`, reading
-/// the theta_c-independent half (`n_o_ch`) back from [`RayWavelengthCache`] instead of
-/// recomputing it.
+/// Per-channel effective-extraordinary indices (`n_eff_ch`) against the shared `theta_c`, given
+/// as its `(sin, cos)` pair (see [`theta_c_for_bounce`]), reading the `theta_c`-independent ordinary and extraordinary
+/// indices (`n_o_ch`, `n_e_ch`) back from [`RayWavelengthCache`].
 #[expect(
     clippy::similar_names,
     reason = "n_o/n_e are the established ordinary/extraordinary index names"
@@ -171,25 +136,22 @@ pub(crate) fn per_channel_uniaxial_indices(
 fn per_channel_effective_extraordinary_indices(
     ctx: &RayMaterialContext,
     n_o_ch: &[f32; NUM_CHANNELS],
-    theta_c: f32,
+    n_e_ch: &[f32; NUM_CHANNELS],
+    sin_cos_theta_c: (f32, f32),
 ) -> [f32; NUM_CHANNELS] {
-    let material = ctx.material;
     let is_anisotropic = ctx.is_anisotropic;
     let mut n_eff_ch = [0.0f32; NUM_CHANNELS];
-    // One sin/cos of the shared `theta_c` for all channels, and none for an isotropic stone
+    // The shared `theta_c` pair for all channels, and (0, 1) for an isotropic stone
     // (the WGSL twin `bounce_index_setup` guards it the same way).
     let (sin_t, cos_t) = if is_anisotropic {
-        theta_c.sin_cos()
+        sin_cos_theta_c
     } else {
         (0.0, 1.0)
     };
     for k in 0..NUM_CHANNELS {
         let n_o_k = n_o_ch[k];
         n_eff_ch[k] = if is_anisotropic {
-            // Evaluated only on the anisotropic path: an isotropic bounce would discard
-            // all eight lookups.
-            let n_e_k = material.extraordinary_index_at(ctx.lambdas[k], n_o_k);
-            BirefringenceParams::effective_extraordinary_index_sc(n_o_k, n_e_k, sin_t, cos_t)
+            BirefringenceParams::effective_extraordinary_index_sc(n_o_k, n_e_ch[k], sin_t, cos_t)
         } else {
             n_o_k
         };
@@ -265,10 +227,18 @@ fn per_channel_biaxial_indices(
     let mut n_biax_a_ch = [0.0f32; NUM_CHANNELS];
     let mut n_biax_b_ch = [0.0f32; NUM_CHANNELS];
     if is_biaxial {
+        // Inside the stone both modes share the wave normal, so one solve serves both.
+        let shared_dir = wave_dir_a_hero == wave_dir_b_hero;
         for k in 0..NUM_CHANNELS {
             if let Some(ind_k) = cache.biaxial_ch[k] {
-                n_biax_a_ch[k] = ind_k.wave_indices(wave_dir_a_hero).1;
-                n_biax_b_ch[k] = ind_k.wave_indices(wave_dir_b_hero).0;
+                let indices_a = ind_k.wave_indices(wave_dir_a_hero);
+                let indices_b = if shared_dir {
+                    indices_a
+                } else {
+                    ind_k.wave_indices(wave_dir_b_hero)
+                };
+                n_biax_a_ch[k] = indices_a.1;
+                n_biax_b_ch[k] = indices_b.0;
             }
         }
     }
@@ -332,7 +302,7 @@ pub(crate) fn compute_bounce_refraction_geometry(
     let is_biaxial = material.biaxial_delta_beta_alpha.is_some();
 
     let n_o_hero_seed = cache.n_o_ch[hero_idx];
-    let theta_c = theta_c_for_bounce(
+    let sin_cos_theta_c = theta_c_for_bounce(
         ctx,
         normal,
         k_hat,
@@ -343,13 +313,15 @@ pub(crate) fn compute_bounce_refraction_geometry(
     );
 
     let n_o_ch = cache.n_o_ch;
-    let n_eff_ch = per_channel_effective_extraordinary_indices(ctx, &n_o_ch, theta_c);
+    let n_e_ch = cache.n_e_ch;
+    let n_eff_ch =
+        per_channel_effective_extraordinary_indices(ctx, &n_o_ch, &n_e_ch, sin_cos_theta_c);
     let n_o_hero = n_o_ch[hero_idx];
     // The hero's true extraordinary index, from `extraordinary_index_at` (the same value
     // `theta_c_for_bounce`'s seed uses), so the walk-off direction
     // (`BirefringenceParams::extraordinary_poynting_dir`) follows n_e(lambda). A material
     // with no e-curve falls back to `n_o + birefringence_delta`.
-    let n_e_hero = material.extraordinary_index_at(ctx.lambdas[hero_idx], n_o_hero);
+    let n_e_hero = n_e_ch[hero_idx];
 
     let (hero_indicatrix, wave_dir_a_hero, wave_dir_b_hero) = hero_biaxial_wave_dirs(
         cache,
@@ -398,7 +370,7 @@ pub(crate) fn compute_bounce_refraction_geometry(
     // Built once per bounce, shared by every channel's own closed-form solve at this
     // interface -- see `BounceRefractionGeometry::uniaxial_frame`'s own doc comment.
     let uniaxial_frame = (is_anisotropic && !is_biaxial)
-        .then(|| UniaxialFrame::build(k_hat, normal, material.c_axis, cos_i, sin_i));
+        .then(|| UniaxialFrame::build(k_hat, normal, ctx.c_axis, cos_i, sin_i));
 
     BounceRefractionGeometry {
         cos_i,
@@ -410,6 +382,7 @@ pub(crate) fn compute_bounce_refraction_geometry(
         n_biax_a_hero,
         n_biax_b_hero,
         n_o_ch,
+        n_e_ch,
         n_biax_a_ch,
         n1,
         n2,
@@ -446,7 +419,7 @@ pub(crate) fn poynting_dir_for_mode(
     }
     if geo.is_biaxial {
         geo.hero_indicatrix
-            .map_or(k, |ind| ind.mode_poynting_dir(k, is_extraordinary))
+            .map_or(k, |ind| ind.mode_state_memo(k, is_extraordinary).poynting)
     } else if is_extraordinary {
         BirefringenceParams::extraordinary_poynting_dir(k, ctx.c_axis, geo.n_o_hero, geo.n_e_hero)
     } else {
@@ -557,6 +530,44 @@ mod walk_off_dispersion_tests {
                 (geo.n_o_hero + zircon.birefringence_delta).to_bits(),
                 "Zircon (no e-curve) at {lambda_nm} nm keeps the constant offset"
             );
+        }
+    }
+
+    /// The per-sample cache holds each channel's extraordinary index, bit for bit what
+    /// `extraordinary_index_at` returns, and the closed-form uniaxial solves read it from the
+    /// geometry.
+    #[test]
+    fn cached_extraordinary_indices_equal_the_dispersion_evaluation() {
+        let lambdas = [420.0, 460.0, 500.0, 540.0, 580.0, 620.0, 660.0, 700.0];
+        for name in ["Quartz", "Rutile", "Zircon", "Sapphire"] {
+            let material = GemMaterial::by_name(name).expect("built-in material");
+            let ctx = RayMaterialContext {
+                material: &material,
+                lambdas,
+                hero_idx: 2,
+                c_axis: Vec3::Y,
+                is_anisotropic: true,
+                enable_internal_mode_coupling: false,
+            };
+            let cache = build_ray_wavelength_cache(&ctx);
+            let geo = compute_bounce_refraction_geometry(
+                &ctx,
+                &cache,
+                Vec3::Z,
+                Vec3::new(0.3, 0.1, -1.0).normalize(),
+                true,
+                true,
+            );
+            for (k, &lambda) in lambdas.iter().enumerate() {
+                let n_o = material.dispersion.evaluate(lambda);
+                let n_e = material.extraordinary_index_at(lambda, n_o);
+                assert_eq!(
+                    cache.n_e_ch[k].to_bits(),
+                    n_e.to_bits(),
+                    "{name} channel {k}"
+                );
+                assert_eq!(geo.n_e_ch[k].to_bits(), n_e.to_bits(), "{name} channel {k}");
+            }
         }
     }
 }

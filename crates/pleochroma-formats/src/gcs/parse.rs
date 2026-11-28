@@ -56,6 +56,9 @@ fn warn_unknown_attrs(tag: &RawTag, known: &[&str], warnings: &mut Vec<String>) 
 }
 
 /// Records a warning for an unknown opening element (closing tags are silent).
+///
+/// Only the element's own tag is skipped: the elements inside an unknown wrapper are read as if
+/// the wrapper were not there, so a newer file that wraps its tiers still yields them.
 fn warn_unknown_element(tag: &RawTag, warnings: &mut Vec<String>) {
     if !tag.closing {
         warnings.push(format!(
@@ -67,7 +70,8 @@ fn warn_unknown_element(tag: &RawTag, warnings: &mut Vec<String>) {
 
 /// Parses `raw` as a finite number, tolerating surrounding whitespace. `nan`, `inf`
 /// and `infinity` parse as `f64` but poison every angle, depth, normal and vertex
-/// they reach, so they read as garbled (`None`) like any other non-number.
+/// they reach, so they read as garbled (`None`) like any other non-number. (A huge
+/// finite number does the same once it is squared or summed: see [`coordinate`].)
 fn number(raw: &str) -> Option<f64> {
     raw.trim()
         .parse()
@@ -75,10 +79,21 @@ fn number(raw: &str) -> Option<f64> {
         .filter(|value: &f64| value.is_finite())
 }
 
+/// The largest magnitude any numeric attribute (other than the `<index>` integers) may
+/// have. Real designs are normalised to `max(|x|,|y|) = 1` with angles up to 180, so a
+/// bound of a million is generous, and it keeps every product and sum the readers and
+/// the converter form (`n·v` sums, `angle * teeth`) finite.
+const MAX_MAGNITUDE: f64 = 1e6;
+
+/// Like [`number`], and additionally within [`MAX_MAGNITUDE`] in magnitude.
+fn coordinate(raw: &str) -> Option<f64> {
+    number(raw).filter(|value| value.abs() <= MAX_MAGNITUDE)
+}
+
 fn index_f64(tag: &RawTag, key: &'static str) -> Result<Option<f64>, GcsParseError> {
     tag.attr(key)
         .map(|raw| {
-            number(raw).ok_or_else(|| GcsParseError::IndexAttributeNotNumeric {
+            coordinate(raw).ok_or_else(|| GcsParseError::IndexAttributeNotNumeric {
                 attr: key,
                 value: raw.to_string(),
             })
@@ -89,10 +104,14 @@ fn index_f64(tag: &RawTag, key: &'static str) -> Result<Option<f64>, GcsParseErr
 fn index_u32(tag: &RawTag, key: &'static str) -> Result<Option<u32>, GcsParseError> {
     // Parsed via f64 so a stray "4.0" works; bounded at `u32::MAX` because `as u32`
     // on a finite `f64` saturates rather than failing.
-    let Some(value) = index_f64(tag, key)? else {
+    let Some(raw) = tag.attr(key) else {
         return Ok(None);
     };
-    if value.is_finite() && (0.0..=f64::from(u32::MAX)).contains(&value) {
+    let value = number(raw).ok_or_else(|| GcsParseError::IndexAttributeNotNumeric {
+        attr: key,
+        value: raw.to_string(),
+    })?;
+    if (0.0..=f64::from(u32::MAX)).contains(&value) {
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
@@ -103,7 +122,7 @@ fn index_u32(tag: &RawTag, key: &'static str) -> Result<Option<u32>, GcsParseErr
     } else {
         Err(GcsParseError::IndexAttributeNotNumeric {
             attr: key,
-            value: tag.attr(key).unwrap_or_default().to_string(),
+            value: raw.to_string(),
         })
     }
 }
@@ -126,7 +145,7 @@ fn tier_f64(
 ) -> Result<Option<f64>, GcsParseError> {
     tag.attr(key)
         .map(|raw| {
-            number(raw).ok_or_else(|| GcsParseError::TierAttributeNotNumeric {
+            coordinate(raw).ok_or_else(|| GcsParseError::TierAttributeNotNumeric {
                 tier_index,
                 attr: key,
                 value: raw.to_string(),
@@ -142,7 +161,7 @@ fn facet_f64(
 ) -> Result<Option<f64>, GcsParseError> {
     tag.attr(key)
         .map(|raw| {
-            number(raw).ok_or_else(|| GcsParseError::FacetAttributeNotNumeric {
+            coordinate(raw).ok_or_else(|| GcsParseError::FacetAttributeNotNumeric {
                 tier_index,
                 attr: key,
                 value: raw.to_string(),
@@ -158,7 +177,7 @@ fn vertex_f64(tag: &RawTag, tier_index: usize, key: &'static str) -> Result<f64,
         tier_index,
         attr: key,
     })?;
-    number(raw).ok_or_else(|| GcsParseError::VertexAttributeNotNumeric {
+    coordinate(raw).ok_or_else(|| GcsParseError::VertexAttributeNotNumeric {
         tier_index,
         attr: key,
         value: raw.to_string(),
@@ -168,7 +187,7 @@ fn vertex_f64(tag: &RawTag, tier_index: usize, key: &'static str) -> Result<f64,
 /// A `<render>` number: `0.0` when absent, an error when present but garbled.
 fn render_f64(tag: &RawTag, key: &'static str) -> Result<f64, GcsParseError> {
     tag.attr(key).map_or(Ok(0.0), |raw| {
-        number(raw).ok_or_else(|| GcsParseError::RenderAttributeNotNumeric {
+        coordinate(raw).ok_or_else(|| GcsParseError::RenderAttributeNotNumeric {
             attr: key,
             value: raw.to_string(),
         })
@@ -178,7 +197,7 @@ fn render_f64(tag: &RawTag, key: &'static str) -> Result<f64, GcsParseError> {
 /// A `<color>` channel: same rule as [`render_f64`].
 fn color_f64(tag: &RawTag, key: &'static str) -> Result<f64, GcsParseError> {
     tag.attr(key).map_or(Ok(0.0), |raw| {
-        number(raw).ok_or_else(|| GcsParseError::ColorAttributeNotNumeric {
+        coordinate(raw).ok_or_else(|| GcsParseError::ColorAttributeNotNumeric {
             attr: key,
             value: raw.to_string(),
         })
@@ -202,6 +221,14 @@ fn facet_normal(tag: &RawTag, tier_index: usize) -> Result<Option<[f64; 3]>, Gcs
             attr: KEYS[parts.iter().position(Option::is_none).unwrap_or(0)],
         }),
     }
+}
+
+/// Whether `tag` ends the element being read without its own close tag: an opening tag
+/// named in `openings` (the same kind, or an ancestor kind, starting again) or a closing
+/// tag named in `closings` (an ancestor ending).
+fn breaks_out_of(tag: &RawTag, openings: &[&str], closings: &[&str]) -> bool {
+    let names = if tag.closing { closings } else { openings };
+    names.contains(&tag.name.as_str())
 }
 
 /// Consumes tags from `tags[*pos..]` until (and including) the `</facet>` that
@@ -241,6 +268,11 @@ fn parse_facet(
             if tag.name == "facet" && tag.closing {
                 break;
             }
+            // Another facet or tier opening, or a parent closing, means this facet was
+            // never closed: reading on would fold the next elements into its outline.
+            if breaks_out_of(tag, &["facet", "tier"], &["tier", "GemCutStudio"]) {
+                return Err(GcsParseError::UnterminatedElement { name: "facet" });
+            }
             if tag.name == "vertex" && !tag.closing {
                 warn_unknown_attrs(tag, VERTEX_ATTRS, warnings);
                 vertices.push(GcsVertex {
@@ -261,6 +293,28 @@ fn parse_facet(
     })
 }
 
+/// How far outside `0..=180` a tier angle may lie and still read as the nearest end:
+/// Gem Cut Studio writes `f32` residue (`180.00000000000003`) on a culet.
+const ANGLE_TOLERANCE: f64 = 1e-3;
+
+/// A tier's polar angle clamped into `0..=180`, or `None` when it lies more than
+/// [`ANGLE_TOLERANCE`] outside that range (a damaged angle would change sides silently).
+fn checked_tier_angle(angle_deg: f64) -> Option<f64> {
+    (-ANGLE_TOLERANCE..=180.0 + ANGLE_TOLERANCE)
+        .contains(&angle_deg)
+        .then(|| angle_deg.clamp(0.0, 180.0))
+}
+
+/// A boolean attribute: `true`/`1` and `false`/`0` in any letter case, `default` when the
+/// attribute is absent or says anything else.
+fn flag(tag: &RawTag, key: &str, default: bool) -> bool {
+    match tag.attr(key).map(|raw| raw.trim().to_ascii_lowercase()) {
+        Some(raw) if raw == "true" || raw == "1" => true,
+        Some(raw) if raw == "false" || raw == "0" => false,
+        _ => default,
+    }
+}
+
 /// The mean `n·v` over every vertex of `facets`, or `None` without vertices: the
 /// manual's fallback for a tier with no `depth` (p.58).
 fn mean_depth(facets: &[GcsFacet]) -> Option<f64> {
@@ -273,7 +327,7 @@ fn mean_depth(facets: &[GcsFacet]) -> Option<f64> {
                 count + 1,
             )
         });
-    (count > 0).then(|| sum / count as f64)
+    (count > 0).then_some(sum / count as f64)
 }
 
 /// Consumes tags from `tags[*pos..]` until (and including) the `</tier>` that
@@ -291,6 +345,11 @@ fn parse_tier(
             tier_index,
             attr: "angle",
         })?;
+    let angle_deg =
+        checked_tier_angle(angle_deg).ok_or_else(|| GcsParseError::TierAngleOutOfRange {
+            tier_index,
+            value: open.attr("angle").unwrap_or_default().to_string(),
+        })?;
     let depth = tier_f64(open, tier_index, "depth")?;
     let frosting = tier_f64(open, tier_index, "frosting")?;
     *pos += 1;
@@ -303,6 +362,9 @@ fn parse_tier(
             if tag.name == "tier" && tag.closing {
                 *pos += 1;
                 break;
+            }
+            if breaks_out_of(tag, &["tier"], &["GemCutStudio"]) {
+                return Err(GcsParseError::UnterminatedElement { name: "tier" });
             }
             if tag.name == "facet" && !tag.closing {
                 facets.push(parse_facet(tags, pos, tier_index, angle_deg, warnings)?);
@@ -324,8 +386,8 @@ fn parse_tier(
         depth,
         name: open.attr("name").unwrap_or_default().to_string(),
         instructions: open.attr("instructions").unwrap_or_default().to_string(),
-        visible: open.attr("visible") != Some("false"),
-        guide: open.attr("guide") == Some("true"),
+        visible: flag(open, "visible", true),
+        guide: flag(open, "guide", false),
         frosting,
         facets,
     })
@@ -360,6 +422,9 @@ fn parse_render(
         *pos += 1;
         if tag.name == "render" && tag.closing {
             return Ok(render);
+        }
+        if breaks_out_of(tag, &["render"], &["GemCutStudio"]) {
+            return Err(GcsParseError::UnterminatedElement { name: "render" });
         }
         if tag.name == "color" && !tag.closing {
             warn_unknown_attrs(tag, COLOR_ATTRS, warnings);
@@ -422,12 +487,20 @@ pub fn parse_gcs_bytes(bytes: &[u8]) -> Result<GcsDesign, GcsParseError> {
 ///
 /// # Errors
 ///
-/// Returns `Err` if `content` is empty, a tag or quoted value is unterminated, the
-/// `<GemCutStudio>` root or its `<index gear>` is missing, a tier has no `angle`,
-/// a facet has neither a normal nor an `index_angle` (or only part of a normal), a
-/// tier has neither `depth` nor vertices, a present vertex lacks a coordinate, or a
-/// present numeric attribute does not parse as a finite number (`nan` and `inf`
-/// are rejected).
+/// Returns `Err` if `content` is empty, a tag or quoted value is unterminated, an
+/// attribute has no quoted value, the `<GemCutStudio>` root or its `<index gear>` is
+/// missing, a tier has no `angle` or one outside `0..=180` degrees, a facet has
+/// neither a normal nor an `index_angle` (or only part of a normal), a tier has neither
+/// `depth` nor vertices, a present vertex lacks a coordinate, a `<facet>`, `<tier>` or
+/// `<render>` is not closed before the next one of its kind opens or a parent closes,
+/// or a present numeric attribute does not parse as a finite number of at most 1e6 in
+/// magnitude (`nan`, `inf` and larger values are rejected; the `<index>` integers are
+/// bounded by `u32::MAX` instead).
+///
+/// A `visible` or `guide` value is read in any letter case, `0` and `1` included.
+///
+/// An unknown element is warned about and its tag skipped; the known elements inside it are read
+/// in its place, wherever it stands.
 pub fn parse_gcs(content: &str) -> Result<GcsDesign, GcsParseError> {
     if content.trim().is_empty() {
         return Err(GcsParseError::EmptyInput);

@@ -12,7 +12,7 @@
 ///
 /// Panics if `n < 2` or `n` is not a power of two.
 #[must_use]
-pub fn half_step_cos(n: usize) -> f64 {
+pub(crate) fn half_step_cos(n: usize) -> f64 {
     assert!(
         n >= 2 && n.is_power_of_two(),
         "n must be a power of two >= 2"
@@ -214,7 +214,7 @@ fn icosahedron_faces(vertices: &[[f64; 3]]) -> Vec<[usize; 3]> {
 ///
 /// Panics if `frequency == 0`.
 #[must_use]
-pub fn pebble_directions(frequency: usize) -> Vec<[f64; 3]> {
+pub(crate) fn pebble_directions(frequency: usize) -> Vec<[f64; 3]> {
     assert!(frequency > 0, "frequency must be positive");
     let vertices = icosahedron_vertices();
     let scale = frequency as f64;

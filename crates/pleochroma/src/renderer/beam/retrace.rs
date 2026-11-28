@@ -65,8 +65,6 @@ pub enum RetraceError {
         /// The step.
         step: u8,
     },
-    /// Not produced: birefringent steps are retraced by the uniaxial and biaxial retracers.
-    Anisotropic,
 }
 
 /// The exact ray after a prefix: the final ray, the hit points and the segment lengths.

@@ -4,11 +4,15 @@
 //! (optionally) offloading `pleochroma` spectral ray-sample computation to it as a
 //! remote render worker.
 //!
-//! Types, codec, and framing, plus one small client: [`enroll::claim`] opens a
-//! `TcpStream` to a worker's enrollment listener. Everything else operates on an
-//! in-memory buffer, a `[u8]` slice, or a generic `Read`/`Write`, so the crate is
-//! testable with `std::io::Cursor`. `apps/pleochroma-worker` wires these to a real
-//! `TcpStream`/TLS connection.
+//! Types, codec, and framing, plus a few small pieces that touch the machine:
+//! [`enroll::claim`] and `enroll::claim_any` open outbound `TcpStream`s to a worker's
+//! enrollment listener (`claim_any` one per address, each on its own thread); the key writer
+//! behind [`tls::write_private_key_pem`] starts `whoami` and `icacls` on Windows; and, with
+//! the `pairing` feature, `discovery` runs an mDNS responder and browser and `netinfo`
+//! binds a UDP socket to find the default route. The crate runs no server and accepts no
+//! connections. Everything else operates on an in-memory buffer, a `[u8]` slice, or a
+//! generic `Read`/`Write`, so it is testable with `std::io::Cursor`.
+//! `apps/pleochroma-worker` wires these to a real `TcpStream`/TLS connection.
 //!
 //! # The `render` feature
 //!
@@ -16,6 +20,14 @@
 //! need `pleochroma`'s resolved scene/material types; everything else ([`library`],
 //! [`tls`], [`enroll`], [`token`], [`framing`], [`handshake`]) is always available,
 //! `pleochroma`-free.
+//!
+//! # The `pairing` feature
+//!
+//! Off by default. Adds `pairing` (the `pleochroma://pair` link), `netinfo` (the machine's
+//! LAN IPv4 addresses, default route first), `discovery` (mDNS announce and browse) and
+//! `tls::client_config_fixed_name`, which verifies a coordinator against
+//! [`tls::COORDINATOR_TLS_NAME`] whatever address was dialed. Every dialer in the apps
+//! uses it.
 //!
 //! # The `compression` feature
 //!
@@ -60,6 +72,12 @@
 //!   enrollment listener against the CA fingerprint a token commits to, then redeems it
 //!   for a certificate bundle. Shared by `pleochroma-worker`'s `cert claim` and
 //!   `pleochroma-cut`'s token-redeem UI.
+//! - [`admin`]: the coordinator's status, events, settings patch and permissions, shared
+//!   by its window and remote administration, plus the admin protocol messages.
+//! - `pairing` (`pairing` feature): the `pleochroma://pair` link.
+//! - `netinfo` (`pairing` feature): the machine's LAN IPv4 addresses.
+//! - `discovery` (`pairing` feature): coordinator discovery over mDNS.
+//! - [`hex`]: lower-case hex encoding and strict fixed-size decoding.
 
 /// The coordinator's status, events, settings patch and permissions, shared by its window
 /// and remote administration.
@@ -77,6 +95,8 @@ pub mod enroll;
 pub mod framing;
 /// Build-compatibility check between viewer and worker.
 pub mod handshake;
+/// Lower-case hex encoding and strict fixed-size hex decoding.
+pub mod hex;
 /// Read-only design-library sync protocol, always available.
 pub mod library;
 pub mod messages;

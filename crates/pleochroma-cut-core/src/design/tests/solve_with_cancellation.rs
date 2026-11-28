@@ -91,6 +91,96 @@ fn resolve_dirty_still_panics_on_a_mismatch() {
     let _ = design.resolve_dirty(&bogus_previous, &dirty);
 }
 
+/// A control that is cancelled before the call stops `resolve_dirty_with` as it stops
+/// `solve_with`, and a cancelled `solve_with` of a design with a target stops before the
+/// first trial solve of the target's resolution.
+#[test]
+fn a_cancelled_control_stops_resolve_dirty_with_and_a_target_resolution() {
+    use crate::design::TierTarget;
+    use std::sync::atomic::AtomicBool;
+
+    let cancelled = AtomicBool::new(true);
+    let control = SolveControl::with_cancel(&cancelled);
+
+    let design = three_anchor_design();
+    let previous = design.solve().expect("hand-built design must solve");
+    let dirty = std::collections::BTreeSet::from([0]);
+    assert_eq!(
+        design
+            .resolve_dirty_with(&previous, &dirty, &control)
+            .expect_err("a cancelled control cancels"),
+        DesignSolveError::Solve(SolveError::Cancelled)
+    );
+
+    let mut with_target = Design::new(
+        PreformSpec::block(2.0, 1.0, 2.0),
+        crate::design::ScheduleMeta::standard_round_brilliant(),
+        ConstraintTier::standard_round_brilliant(),
+    );
+    with_target.girdle_diameter_mm = Some(6.5);
+    let pavilion_main = with_target.tier_id_at(5).expect("tier must exist");
+    with_target
+        .tier_targets
+        .insert(pavilion_main, TierTarget::DepthMm(2.8));
+    let before = Design::solve_call_count();
+    assert_eq!(
+        with_target
+            .solve_with(&control)
+            .expect_err("a cancelled control cancels"),
+        DesignSolveError::Solve(SolveError::Cancelled)
+    );
+    assert_eq!(
+        Design::solve_call_count() - before,
+        1,
+        "no trial solve ran for the target after the cancel"
+    );
+    // Not cancelled, the same design resolves its target.
+    with_target
+        .solve_with(&SolveControl::default())
+        .expect("the target resolves");
+}
+
+/// A stop predicate that says stop after a few polls ends the resolution of a girdle-thickness
+/// target after a few trial solves, not after the 16 or more it needs: the control is polled
+/// before every trial.
+#[test]
+fn a_cancel_between_trials_stops_a_girdle_thickness_resolution() {
+    use crate::design::TierTarget;
+    use std::cell::Cell;
+
+    let mut design = Design::new(
+        PreformSpec::block(2.0, 1.0, 2.0),
+        crate::design::ScheduleMeta::standard_round_brilliant(),
+        ConstraintTier::standard_round_brilliant(),
+    );
+    design.girdle_diameter_mm = Some(6.5);
+    let girdle = design.tier_id_at(4).expect("tier must exist");
+    design
+        .tier_targets
+        .insert(girdle, TierTarget::GirdleThicknessMm(0.3));
+
+    // The predicate is polled before every trial: it says "go on" three times, then stops.
+    let polls = Cell::new(0_u32);
+    let stop = || {
+        polls.set(polls.get() + 1);
+        polls.get() > 3
+    };
+    let control = SolveControl::with_stop(&stop);
+    let before = Design::solve_call_count();
+    assert_eq!(
+        design
+            .solve_with(&control)
+            .expect_err("the stop predicate trips"),
+        DesignSolveError::Solve(SolveError::Cancelled)
+    );
+    let calls = Design::solve_call_count() - before;
+    assert!(
+        calls <= 1 + 3,
+        "{calls} solves ran: the resolution must stop at the first poll that says stop, \
+         not run its 16 or more trials"
+    );
+}
+
 /// Above the plane cap, `solve_with` reports an error.
 ///
 /// The hand-built designs stay far below `MAX_PLANES`, so this uses a synthetic design with

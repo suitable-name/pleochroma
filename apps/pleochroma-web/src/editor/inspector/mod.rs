@@ -54,7 +54,7 @@ use crate::{
         Ctx,
         state::{DesignState, WebApp},
     },
-    editor::edit::{Dirty, finish_edit},
+    editor::edit::{Dirty, finish_edit, finish_edit_after_solve},
 };
 use pleochroma::{geometry::meet_solver::SolvedTier, optics::materials::GemMaterial};
 use pleochroma_cut_core::Design;
@@ -142,6 +142,13 @@ impl PushCtx<'_> {
 /// Call with no `RefCell` borrow held.
 pub fn finish(ctx: &Ctx, dirty: Dirty) {
     finish_edit(ctx, dirty);
+    refresh(ctx);
+}
+
+/// [`finish`] for a History-tab jump, whose solve was already kept or left stale by
+/// `WebApp::keep_solve_after_jump`.
+pub fn finish_jump(ctx: &Ctx, dirty: Dirty) {
+    finish_edit_after_solve(ctx, dirty);
     refresh(ctx);
 }
 

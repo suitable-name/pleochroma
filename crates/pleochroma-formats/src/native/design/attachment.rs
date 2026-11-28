@@ -5,7 +5,9 @@
 //! In memory an attachment is an [`AttachmentBlob`] (plain bytes); in the file it is an
 //! [`AttachmentTable`] carrying the same bytes as one-line standard base64 plus the
 //! declared size and SHA-256, both checked on read. The cap on the total payload is
-//! [`MAX_ATTACHMENT_BYTES`], enforced identically when writing and reading.
+//! [`MAX_ATTACHMENT_BYTES`], enforced identically when writing and reading. The name rules are
+//! not: the writer also refuses names that are unsafe to extract on some file systems, while the
+//! reader keeps the rules it always had, so a file that opened before still opens.
 
 use super::base64;
 use crate::native::sha256_hex;
@@ -36,9 +38,9 @@ pub enum AttachmentRole {
     Gem,
     /// The original `.asc` text the design was imported from, byte for byte.
     Asc,
-    /// Any other file; also what a role this build does not know reads back as.
+    /// Any other file; also what a role this build does not know reads back as in an
+    /// [`AttachmentTable`], which keeps the unknown value (see [`AttachmentTable::unknown`]).
     #[default]
-    #[serde(other)]
     Other,
 }
 
@@ -94,6 +96,7 @@ pub fn mime_type_for_name(name: &str) -> &'static str {
 
 /// Why one attachment is refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AttachmentProblem {
     /// The name is empty.
     EmptyName,
@@ -102,9 +105,12 @@ pub enum AttachmentProblem {
         /// The name's length in bytes.
         len: usize,
     },
-    /// The name holds a path separator or a control character.
+    /// The name is not a plain file name: it holds a path separator or a control character
+    /// (refused on read and on write), or, on write only, a colon, is `.` or `..`, ends in a
+    /// dot or a space, or is a reserved device name (`NUL`, `CON.pdf`, `COM1`, ...).
     NameInvalid,
-    /// Another attachment has the same name.
+    /// Another attachment has the same name: compared exactly on read, without regard to case
+    /// on write.
     DuplicateName,
     /// The media type is too long or not printable ASCII (an empty one is allowed and
     /// means "unknown").
@@ -137,7 +143,7 @@ impl fmt::Display for AttachmentProblem {
                 f,
                 "the name is {len} bytes; at most {MAX_ATTACHMENT_NAME_BYTES} are allowed"
             ),
-            Self::NameInvalid => write!(f, "the name holds a path separator or control character"),
+            Self::NameInvalid => write!(f, "the name is not a plain file name"),
             Self::DuplicateName => write!(f, "another attachment has the same name"),
             Self::MimeTypeInvalid => write!(f, "the media type is too long or not ASCII"),
             Self::TooLarge { size } => write!(
@@ -156,18 +162,20 @@ impl fmt::Display for AttachmentProblem {
 }
 
 /// One `[[attachments]]` entry as stored: metadata, size, hash and base64 data.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+///
+/// A `role` this build does not know reads as [`AttachmentRole::Other`] and the raw value is
+/// kept in [`Self::unknown`] under `role`; the entry is then written with that raw value, so
+/// a save does not turn a newer build's role into `other`.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(from = "AttachmentTableWire")]
 pub struct AttachmentTable {
     /// File name, unique within the file.
     pub name: String,
-    /// What the file is for.
-    #[serde(default)]
+    /// What the file is for. Ignored when writing while [`Self::unknown`] holds a `role`.
     pub role: AttachmentRole,
     /// Media type.
-    #[serde(default)]
     pub mime_type: String,
     /// Source page URL; omitted when empty.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub url: String,
     /// Decoded size in bytes.
     pub size: u64,
@@ -175,9 +183,97 @@ pub struct AttachmentTable {
     pub sha256: String,
     /// The bytes, standard base64 with padding, on one line.
     pub data: String,
-    /// Keys a newer build wrote that this build does not claim; written back as read.
-    #[serde(flatten, default)]
+    /// Keys a newer build wrote that this build does not claim, and a `role` this build does
+    /// not know; written back as read.
     pub unknown: toml::Table,
+}
+
+/// The key of an attachment's role, under which an unknown role is parked in
+/// [`AttachmentTable::unknown`].
+const ROLE_KEY: &str = "role";
+
+/// What [`AttachmentTable`] is parsed through: the role is held as a loose value so one this
+/// build does not know can be parked in `unknown`.
+#[derive(serde::Deserialize)]
+struct AttachmentTableWire {
+    name: String,
+    #[serde(default)]
+    role: Option<toml::Value>,
+    #[serde(default)]
+    mime_type: String,
+    #[serde(default)]
+    url: String,
+    size: u64,
+    sha256: String,
+    data: String,
+    #[serde(flatten, default)]
+    unknown: toml::Table,
+}
+
+impl From<AttachmentTableWire> for AttachmentTable {
+    fn from(wire: AttachmentTableWire) -> Self {
+        let AttachmentTableWire {
+            name,
+            role,
+            mime_type,
+            url,
+            size,
+            sha256,
+            data,
+            mut unknown,
+        } = wire;
+        let role = role.map_or(AttachmentRole::Other, |raw| {
+            raw.clone()
+                .try_into::<AttachmentRole>()
+                .unwrap_or_else(|_| {
+                    unknown.insert(ROLE_KEY.to_owned(), raw);
+                    AttachmentRole::Other
+                })
+        });
+        Self {
+            name,
+            role,
+            mime_type,
+            url,
+            size,
+            sha256,
+            data,
+            unknown,
+        }
+    }
+}
+
+/// What [`AttachmentTable`] is written through: the same keys in the same order, the role
+/// left out while `unknown` carries the raw one.
+#[derive(serde::Serialize)]
+struct AttachmentTableOut<'a> {
+    name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    role: Option<AttachmentRole>,
+    mime_type: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<&'a str>,
+    size: u64,
+    sha256: &'a str,
+    data: &'a str,
+    #[serde(flatten)]
+    unknown: &'a toml::Table,
+}
+
+impl serde::Serialize for AttachmentTable {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let out = AttachmentTableOut {
+            name: &self.name,
+            role: (!self.unknown.contains_key(ROLE_KEY)).then_some(self.role),
+            mime_type: &self.mime_type,
+            url: (!self.url.is_empty()).then_some(self.url.as_str()),
+            size: self.size,
+            sha256: &self.sha256,
+            data: &self.data,
+            unknown: &self.unknown,
+        };
+        serde::Serialize::serialize(&out, serializer)
+    }
 }
 
 impl AttachmentTable {
@@ -208,6 +304,7 @@ impl AttachmentTable {
         if self.size > MAX_ATTACHMENT_BYTES {
             return Err(AttachmentProblem::TooLarge { size: self.size });
         }
+        self.check_encoded_length()?;
         let data = base64::decode(&self.data).ok_or(AttachmentProblem::BadEncoding)?;
         let actual = data.len() as u64;
         if actual != self.size {
@@ -216,9 +313,7 @@ impl AttachmentTable {
                 actual,
             });
         }
-        if self.sha256.len() != 64 || !self.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(AttachmentProblem::BadHash);
-        }
+        self.check_hash_shape()?;
         if !self.sha256.eq_ignore_ascii_case(&sha256_hex(&data)) {
             return Err(AttachmentProblem::HashMismatch);
         }
@@ -230,10 +325,60 @@ impl AttachmentTable {
             data,
         })
     }
+
+    /// Compares the length of `data` with the length the declared `size` encodes to, before
+    /// anything is decoded, so a small declared size over a huge `data` string allocates
+    /// nothing.
+    ///
+    /// The size must already be within [`MAX_ATTACHMENT_BYTES`].
+    fn check_encoded_length(&self) -> Result<(), AttachmentProblem> {
+        let encoded = self.data.len();
+        let expected = usize::try_from(self.size)
+            .ok()
+            .map(|size| size.div_ceil(3) * 4);
+        if expected == Some(encoded) {
+            return Ok(());
+        }
+        if !encoded.is_multiple_of(4) {
+            return Err(AttachmentProblem::BadEncoding);
+        }
+        let padding = self
+            .data
+            .bytes()
+            .rev()
+            .take(2)
+            .take_while(|&b| b == b'=')
+            .count();
+        let decoded = (encoded / 4 * 3).saturating_sub(padding);
+        Err(AttachmentProblem::SizeMismatch {
+            declared: self.size,
+            actual: decoded as u64,
+        })
+    }
+
+    /// `sha256` must be 64 hexadecimal digits.
+    fn check_hash_shape(&self) -> Result<(), AttachmentProblem> {
+        if self.sha256.len() == 64 && self.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Ok(())
+        } else {
+            Err(AttachmentProblem::BadHash)
+        }
+    }
+
+    /// The checks of an entry that need no decoding: the size limit, the length of `data`
+    /// against the declared size, and the shape of the hash.
+    fn check_shallow(&self) -> Result<(), AttachmentProblem> {
+        if self.size > MAX_ATTACHMENT_BYTES {
+            return Err(AttachmentProblem::TooLarge { size: self.size });
+        }
+        self.check_encoded_length()?;
+        self.check_hash_shape()
+    }
 }
 
 /// Why a set of attachments is refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AttachmentsError {
     /// More than [`MAX_ATTACHMENTS`] entries.
     TooMany(usize),
@@ -266,18 +411,46 @@ impl fmt::Display for AttachmentsError {
 
 impl std::error::Error for AttachmentsError {}
 
-fn check_name(name: &str) -> Result<(), AttachmentProblem> {
+/// Which name rules a check of the array applies.
+///
+/// A file that opened once must open again, so reading keeps the rules the reader always had
+/// (no path separator or control character; names that differ only in case are different
+/// names). Writing adds the rules that keep a name safe to extract on any file system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NameRules {
+    /// The reader's rules.
+    Read,
+    /// The writer's rules: the reader's, plus no colon, no `.` or `..`, no trailing dot or
+    /// space, no Windows device name, and no two names equal without regard to case.
+    Write,
+}
+
+fn check_name(name: &str, rules: NameRules) -> Result<(), AttachmentProblem> {
     if name.is_empty() {
         Err(AttachmentProblem::EmptyName)
     } else if name.len() > MAX_ATTACHMENT_NAME_BYTES {
         Err(AttachmentProblem::NameTooLong { len: name.len() })
     } else if name
         .chars()
-        .any(|c| c == '/' || c == '\\' || c.is_control())
+        .any(|c| matches!(c, '/' | '\\') || c.is_control())
+        || (rules == NameRules::Write
+            && (name.contains(':') || name.ends_with(['.', ' ']) || is_reserved_device_name(name)))
     {
         Err(AttachmentProblem::NameInvalid)
     } else {
         Ok(())
+    }
+}
+
+/// Whether `name` is a Windows device name (`NUL`, `CON.pdf`, `COM1`, ...), which names the
+/// device whatever the extension and the case.
+fn is_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default().trim_end();
+    let upper = stem.to_ascii_uppercase();
+    match upper.as_bytes() {
+        b"CON" | b"PRN" | b"AUX" | b"NUL" => true,
+        [b'C', b'O', b'M', digit] | [b'L', b'P', b'T', digit] => matches!(*digit, b'1'..=b'9'),
+        _ => false,
     }
 }
 
@@ -290,9 +463,10 @@ fn check_mime(mime: &str) -> Result<(), AttachmentProblem> {
     }
 }
 
-/// The cheap checks over the whole array: count, names (valid, unique), media types and
-/// the total of the declared sizes. Nothing is decoded.
-fn check_entries(tables: &[AttachmentTable]) -> Result<(), AttachmentsError> {
+/// The cheap checks over the whole array: count, names (valid and unique under `rules`; the
+/// writer's rules compare without regard to case, since a Windows file system holds `A.pdf` and
+/// `a.pdf` as one file), media types and the total of the declared sizes. Nothing is decoded.
+fn check_entries(tables: &[AttachmentTable], rules: NameRules) -> Result<(), AttachmentsError> {
     if tables.len() > MAX_ATTACHMENTS {
         return Err(AttachmentsError::TooMany(tables.len()));
     }
@@ -303,8 +477,12 @@ fn check_entries(tables: &[AttachmentTable]) -> Result<(), AttachmentsError> {
             name: table.name.clone(),
             problem,
         };
-        check_name(&table.name).map_err(fail)?;
-        if !seen.insert(table.name.as_str()) {
+        check_name(&table.name, rules).map_err(fail)?;
+        let key = match rules {
+            NameRules::Read => table.name.clone(),
+            NameRules::Write => table.name.to_lowercase(),
+        };
+        if !seen.insert(key) {
             return Err(fail(AttachmentProblem::DuplicateName));
         }
         check_mime(&table.mime_type).map_err(fail)?;
@@ -325,18 +503,49 @@ fn decode_entry(table: &AttachmentTable) -> Result<AttachmentBlob, AttachmentsEr
 
 /// Checks every entry of the `[[attachments]]` array.
 ///
-/// Count, names (valid, unique), media types and the total of the declared sizes
-/// against [`MAX_ATTACHMENT_BYTES`] come first, then each entry's encoding, size and
-/// SHA-256 by decoding it.
+/// Count, names (no path separator or control character, unique by exact comparison),
+/// media types and the total of the declared sizes against [`MAX_ATTACHMENT_BYTES`] come
+/// first, then each entry's encoding, size and SHA-256 by decoding it.
+///
+/// These are the reader's name rules. The stricter ones the writer applies (colon, `.` and
+/// `..`, trailing dot or space, device names, duplicates without regard to case) are not
+/// checked here, so a file that opened before still opens.
 ///
 /// # Errors
 ///
 /// [`AttachmentsError`]; the first problem found, in file order.
 pub fn validate_attachments(tables: &[AttachmentTable]) -> Result<(), AttachmentsError> {
-    check_entries(tables)?;
+    check_entries(tables, NameRules::Read)?;
     tables
         .iter()
         .try_for_each(|table| decode_entry(table).map(drop))
+}
+
+/// The checks of the `[[attachments]]` array that need no decoding: everything
+/// [`validate_attachments`] checks except that each entry's bytes decode and match the
+/// declared SHA-256. Entries built by [`AttachmentTable::from_blob`] hold those by
+/// construction, so the writer checks the array this way; the reader decodes every entry
+/// once (see [`attachment_blobs`]).
+///
+/// The length of each entry's `data` is compared with its declared size and the hash is
+/// checked for shape. The names are held to the writer's rules, which are stricter than the
+/// reader's (see [`NameRules`]).
+///
+/// # Errors
+///
+/// [`AttachmentsError`]; the first problem found, in file order.
+pub(super) fn check_attachments_encoded(
+    tables: &[AttachmentTable],
+) -> Result<(), AttachmentsError> {
+    check_entries(tables, NameRules::Write)?;
+    tables.iter().try_for_each(|table| {
+        table
+            .check_shallow()
+            .map_err(|problem| AttachmentsError::Entry {
+                name: table.name.clone(),
+                problem,
+            })
+    })
 }
 
 /// Encodes `blobs` as `[[attachments]]` entries, in the order given.
@@ -354,6 +563,6 @@ pub fn attachment_tables(blobs: &[AttachmentBlob]) -> Vec<AttachmentTable> {
 pub fn attachment_blobs(
     tables: &[AttachmentTable],
 ) -> Result<Vec<AttachmentBlob>, AttachmentsError> {
-    check_entries(tables)?;
+    check_entries(tables, NameRules::Read)?;
     tables.iter().map(decode_entry).collect()
 }

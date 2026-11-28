@@ -7,7 +7,7 @@ use super::{
         ScoringSetup, SearchHooks, candidate, evaluate_objective_finished_under,
         evaluate_objective_under, objective, optimize_design, score_finished_design,
     },
-    fixtures::rbc_445,
+    fixtures::{component_bits as bits, rbc_445},
 };
 use crate::{
     design::{Design, TierFrosting},
@@ -41,14 +41,6 @@ fn solved_and_planes(design: &Design) -> (Vec<SolvedTier>, Vec<(glam::DVec3, f64
     (solved, planes)
 }
 
-fn bits(components: &objective::ObjectiveComponents) -> [u32; 3] {
-    [
-        components.windowing_pct.to_bits(),
-        components.extinction_pct.to_bits(),
-        components.tilt_brilliance_pct.to_bits(),
-    ]
-}
-
 #[test]
 fn an_unfrosted_design_has_no_finishes_and_scores_the_polished_stone_bit_for_bit() {
     let design = rbc_445();
@@ -74,7 +66,8 @@ fn an_unfrosted_design_has_no_finishes_and_scores_the_polished_stone_bit_for_bit
         &material,
         ObjectiveFidelity::Fast,
         CANONICAL_LIGHTING_PRESET,
-    );
+    )
+    .expect("a stone has planes");
     assert_eq!(bits(&via_stone), bits(&direct));
 }
 

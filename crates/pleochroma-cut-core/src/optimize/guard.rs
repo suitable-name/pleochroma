@@ -25,7 +25,7 @@ use crate::design::{Design, GirdleBand, girdle_band_in, tier_plane_ranges};
 use glam::DVec3;
 use pleochroma::geometry::{
     meet_solver::SolvedTier,
-    stone_metrics::{SolidMesh, SolidMetrics, measure_solid},
+    stone_metrics::{SolidMesh, SolidMetrics},
 };
 use std::ops::Range;
 
@@ -96,15 +96,17 @@ pub(super) struct ShapeGuard {
 
 impl ShapeGuard {
     /// Measures the starting design: `solved`, `planes` and `mesh` are its solve, its
-    /// plane arrangement and the closed solid those planes bound.
+    /// plane arrangement and the closed solid those planes bound, and `metrics` is
+    /// `measure_solid(planes)`, which the caller already holds.
     pub(super) fn measure(
         design: &Design,
         solved: &[SolvedTier],
         planes: &[(DVec3, f64)],
         mesh: &SolidMesh,
+        metrics: Option<&SolidMetrics>,
         min_girdle_fraction: f64,
     ) -> Self {
-        let baseline_girdle = measure_solid(planes)
+        let baseline_girdle = metrics
             .and_then(|metrics| metrics.girdle_thickness)
             .filter(|&thickness| thickness > 0.0);
         let ranges = tier_plane_ranges(design, solved);

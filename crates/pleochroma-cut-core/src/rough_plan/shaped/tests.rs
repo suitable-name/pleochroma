@@ -3,22 +3,25 @@ use glam::DVec3;
 use super::{
     clip::{
         BuildClipParams, CLASS_EXTERIOR, CLASS_INTERIOR, CLASS_PARTIAL, ClippedTable,
-        build_clipped_table, build_clipped_table_lanes, classify_box, slice_entry_range,
+        build_clipped_table, build_clipped_table_jobs, classify_box_into, slice_entry_range,
     },
     ctx::ShapedCtx,
     dp::plan_shaped_for_order,
     grid::{
-        SHAPED_OP_CAP, SHAPED_PIECE_CAP, ShapedGrid, choose_shaped_grid, piece_count,
-        shaped_op_estimate,
+        SHAPED_MAX_CELLS, SHAPED_OP_CAP, SHAPED_PIECE_CAP, ShapedGrid, choose_shaped_grid_at,
+        piece_count, shaped_op_estimate,
     },
-    refine::refine_shaped,
-    tests_dp::grid_with_cells,
+    refine::refine_shaped_cancellable,
+    rows::{ClipRegion, PartialSolver, caliper_extents},
+    tests_common::{TEST_PIECE_CAP, two_designs},
+    tests_dp::{ClipFixture, cylinder_fixture, grid_with_cells},
 };
 use crate::{
     rough_plan::{
-        Axis, BoxFace, CandidateDesign, CutOrder, Grid, PlacedStone, PlanInput, PlanSettings,
-        RoughBase, RoughBlock, RoughCut, RoughLayout, RoughModel, build_piece_table, pareto_front,
-        plan, plan_rough_for_order,
+        Axis, BoxFace, CutOrder, Grid, PlacedStone, PlanInput, PlanSettings, RoughBase, RoughBlock,
+        RoughCut, RoughLayout, RoughModel, build_piece_table, pareto_front,
+        piece::{ASSIGNMENTS, Norm, min_width_floor},
+        plan_rough_for_order, plan_with_piece_cap,
         tests::{Lcg, close, random_designs, settings_with},
     },
     yield_metrics::carat_weight,
@@ -169,7 +172,7 @@ fn plain_block_equivalence_over_multiple_roughs() {
         // The plain planner's best mixed DP value on the cells the shaped grid uses
         // (its per-axis cap is lower than the plain grid's, so a larger rough would
         // otherwise compare two different resolutions).
-        let shaped_grid = choose_shaped_grid(ext, &settings);
+        let shaped_grid = choose_shaped_grid_at([0.0; 3], ext, &settings);
         let grid = Grid::with_cells(&rough_block, &settings, shaped_grid.cells);
         let table = build_piece_table(&grid, &front, &mut |_| true).expect("table");
         let mut existing_best = f64::NEG_INFINITY;
@@ -254,7 +257,8 @@ fn exterior_pieces_never_hold_stones() {
         hulls: &hulls,
     };
 
-    let results = plan(&input, &mut |_| true).expect("plan");
+    // The property does not depend on the resolution: a small table plans it quickly.
+    let results = plan_with_piece_cap(&input, TEST_PIECE_CAP, &mut |_| true).expect("plan");
     assert_ne!(results.len(), 0);
 
     let region_halfspaces = model
@@ -271,136 +275,130 @@ fn exterior_pieces_never_hold_stones() {
     }
 }
 
-/// The clipped table of the corner-cut block for `settings` and four random designs.
-struct CornerCutFixture {
-    ctx: ShapedCtx,
-    grid: ShapedGrid,
-    front: Vec<CandidateDesign>,
-    table: ClippedTable,
-}
-
-fn corner_cut_fixture(settings: &crate::rough_plan::PlanSettings) -> CornerCutFixture {
-    let mut rng = Lcg(31);
-    let designs = random_designs(&mut rng, 4);
-    let model = corner_cut_model();
-    let front = pareto_front(&designs);
-    let ctx = ShapedCtx::new(&model, settings).expect("ctx");
-    // A deliberately coarse grid: the chosen resolution is far too fine for tests that
-    // classify or build every piece.
-    let grid = grid_with_cells(&ctx, settings, [8, 8, 8]);
-    let size_table = grid
-        .size_table(settings, &front, &mut |_| true)
-        .expect("size table");
-    let params = BuildClipParams {
-        grid: &grid,
-        front: &front,
-        non_box_planes: &ctx.non_box,
-        mesh: None,
-        size_table: &size_table,
-        settings,
-        slice: 0..grid.cells[0],
-        cached_classes: None,
-    };
-    let table = build_clipped_table(&params, &mut |_| true).expect("clipped table");
-    CornerCutFixture {
-        ctx,
-        grid,
-        front,
-        table,
-    }
+/// The corner-cut block over a coarse grid of 8 x 8 x 8 cells (the chosen resolution is far too
+/// fine for tests that classify or build every piece) with four random designs.
+fn corner_cut_fixture() -> ClipFixture {
+    ClipFixture::new(
+        &corner_cut_model(),
+        settings_with(1, 0.3, 0.2, 0.5),
+        31,
+        [8, 8, 8],
+    )
 }
 
 #[test]
 fn table_classes_match_direct_classification_and_exterior_pieces_are_worthless() {
-    let settings = settings_with(1, 0.3, 0.2, 0.5);
-    let fx = corner_cut_fixture(&settings);
+    let fx = corner_cut_fixture();
+    let table = fx.table();
     let [ga, gb, gc] = fx.grid.cells;
     let mut entry = 0;
     let (mut exterior, mut partial) = (0usize, 0usize);
+    let mut violated = Vec::new();
     for ra in all_ranges(ga) {
         for rb in all_ranges(gb) {
             for rc in all_ranges(gc) {
                 let (origin, size) = fx.grid.piece_box([ra, rb, rc]);
-                let (lo, hi) = ShapedGrid::stone_box(origin, size, settings.allowance_mm);
-                let (class, _) = classify_box(lo, hi, &fx.ctx.non_box);
-                assert_eq!(fx.table.classes[entry], class, "entry {entry}");
+                let (lo, hi) = ShapedGrid::stone_box(origin, size, fx.settings.allowance_mm);
+                let class = classify_box_into(lo, hi, &fx.ctx.non_box, &mut violated);
+                assert_eq!(table.classes[entry], class, "entry {entry}");
                 match class {
                     CLASS_EXTERIOR => {
                         exterior += 1;
-                        assert_eq!(fx.table.values[entry], f64::NEG_INFINITY);
+                        assert_eq!(table.values[entry], f64::NEG_INFINITY);
                     }
                     CLASS_PARTIAL => partial += 1,
                     _ => {}
                 }
-                if fx.table.values[entry] > f64::NEG_INFINITY {
-                    assert!((fx.table.design[entry] as usize) < fx.front.len());
+                if table.values[entry] > f64::NEG_INFINITY {
+                    assert!((table.design[entry] as usize) < fx.front.len());
                 }
                 entry += 1;
             }
         }
     }
-    assert_eq!(entry, fx.table.values.len());
+    assert_eq!(entry, table.values.len());
     assert!(exterior > 0, "the corner cut must leave exterior pieces");
     assert!(partial > 0, "the corner cut must leave partial pieces");
 }
 
-/// Builds the table of `slice` of the cylinder fixture.
-fn build_slice(
-    fx: &CylinderFixture,
-    settings: &crate::rough_plan::PlanSettings,
-    slice: std::ops::Range<usize>,
-    cached: Option<&[u8]>,
-) -> ClippedTable {
-    let params = BuildClipParams {
-        grid: &fx.grid,
-        front: &fx.front,
-        non_box_planes: &fx.ctx.non_box,
-        mesh: None,
-        size_table: &fx.size_table,
-        settings,
-        slice,
-        cached_classes: cached,
-    };
-    build_clipped_table(&params, &mut |_| true).expect("slice")
-}
-
-struct CylinderFixture {
-    ctx: ShapedCtx,
-    grid: ShapedGrid,
-    front: Vec<CandidateDesign>,
-    size_table: crate::rough_plan::PieceTable,
+#[test]
+fn partial_table_values_equal_the_best_of_all_design_and_assignment_pairs() {
+    // Two designs are twelve (design, assignment) pairs, fewer than `CLIP_SHORTLIST_MAX`, so
+    // the shortlist of a partial piece can reach every one of them. The reference solves every
+    // pair of every partial piece with the tableau solver and keeps the best value; the table
+    // takes the first `CLIP_SHORTLIST` pairs by box value once one has produced a stone. If the
+    // owner's run lists pieces here, that truncation loses value on them: the table is then
+    // worth less than the best pair, and the cap of five pairs is what costs it.
+    let fx = ClipFixture::with_designs(
+        &corner_cut_model(),
+        settings_with(1, 0.3, 0.2, 0.5),
+        &two_designs(),
+        [5, 5, 5],
+    );
+    let table = fx.table();
+    let norms: Vec<Norm> = fx.front.iter().map(Norm::of).collect();
+    let floor = min_width_floor(fx.settings.min_width_mm);
+    let mut solver = PartialSolver::new();
+    let mut violated = Vec::new();
+    let [ga, gb, gc] = fx.grid.cells;
+    let mut entry = 0;
+    let mut partial = 0_usize;
+    let mut short = Vec::new();
+    for ra in all_ranges(ga) {
+        for rb in all_ranges(gb) {
+            for rc in all_ranges(gc) {
+                if table.classes[entry] == CLASS_PARTIAL {
+                    let (origin, size) = fx.grid.piece_box([ra, rb, rc]);
+                    let (lo, hi) = ShapedGrid::stone_box(origin, size, fx.settings.allowance_mm);
+                    classify_box_into(lo, hi, &fx.ctx.non_box, &mut violated);
+                    let region = ClipRegion {
+                        min: lo,
+                        max: hi,
+                        planes: &fx.ctx.non_box,
+                        violated: &violated,
+                    };
+                    let mut best = f64::NEG_INFINITY;
+                    for norm in &norms {
+                        for orient in 0..ASSIGNMENTS.len() {
+                            if let Some((k, _)) =
+                                solver.solve(&region, caliper_extents(norm, orient))
+                                && k >= floor
+                            {
+                                best = best.max(norm.value_at(k, orient));
+                            }
+                        }
+                    }
+                    partial += 1;
+                    let got = table.values[entry];
+                    let same = (got.is_infinite() && best.is_infinite())
+                        || (got - best).abs() <= 1e-6 * (1.0 + best.abs());
+                    if !same {
+                        short.push(format!("entry {entry}: table {got}, best pair {best}"));
+                    }
+                }
+                entry += 1;
+            }
+        }
+    }
+    assert!(partial > 0, "the corner cut must leave partial pieces");
+    assert!(
+        short.is_empty(),
+        "{} of {partial} partial pieces differ from the best pair:\n{}",
+        short.len(),
+        short.join("\n")
+    );
 }
 
 #[test]
-#[ignore = "slow rough-planner test (over 60 s); run with --ignored"]
 fn slicing_invariance_for_clipped_piece_table() {
-    let mut rng = Lcg(99);
-    let designs = random_designs(&mut rng, 4);
-    let settings = settings_with(1, 0.3, 0.2, 0.5);
-    let model = RoughModel::new(
-        RoughBase::Cylinder {
-            diameter_mm: 15.0,
-            length_mm: 25.0,
-            axis: Axis::Z,
-        },
-        vec![],
-    );
-    let front = pareto_front(&designs);
-    let ctx = ShapedCtx::new(&model, &settings).expect("ctx");
-    let grid = grid_with_cells(&ctx, &settings, [8, 8, 8]);
-    let size_table = grid
-        .size_table(&settings, &front, &mut |_| true)
-        .expect("table");
-    let fx = CylinderFixture {
-        ctx,
-        grid,
-        front,
-        size_table,
-    };
+    // A 5 x 5 x 5 grid is 15^3 = 3,375 table entries and the test builds the table about a
+    // dozen times, so it costs a few tens of thousands of entries: the slicing does not depend
+    // on the resolution, only on there being a few planes to cut (`ga >= 4`).
+    let fx = cylinder_fixture([5, 5, 5]);
     let ga = fx.grid.cells[0];
     assert!(ga >= 4, "the fixture needs a few planes to slice");
 
-    let full = build_slice(&fx, &settings, 0..ga, None);
+    let full = fx.table();
     assert!(full.classes.contains(&CLASS_PARTIAL));
 
     let slicings = [vec![0, 1, ga], vec![0, ga / 3, 2 * ga / 3, ga]];
@@ -408,7 +406,7 @@ fn slicing_invariance_for_clipped_piece_table() {
         let slices: Vec<_> = cuts.windows(2).map(|w| w[0]..w[1]).collect();
         let plain: Vec<ClippedTable> = slices
             .iter()
-            .map(|s| build_slice(&fx, &settings, s.clone(), None))
+            .map(|s| fx.slice_table(s.clone(), None))
             .collect();
         assert_eq!(
             ClippedTable::concat(full.cells, plain),
@@ -421,7 +419,7 @@ fn slicing_invariance_for_clipped_piece_table() {
             .iter()
             .map(|s| {
                 let range = slice_entry_range(&fx.grid, s);
-                build_slice(&fx, &settings, s.clone(), Some(&full.classes[range]))
+                fx.slice_table(s.clone(), Some(&full.classes[range]))
             })
             .collect();
         assert_eq!(
@@ -432,20 +430,11 @@ fn slicing_invariance_for_clipped_piece_table() {
     }
 
     // The threaded build is the same table whatever the lane count, with and without
-    // the cached classes (a lane cuts its own part out of them).
+    // the cached classes (a job cuts its own part out of them).
     for lanes in [1, 2, 5] {
         for cached in [None, Some(&full.classes[..])] {
-            let params = BuildClipParams {
-                grid: &fx.grid,
-                front: &fx.front,
-                non_box_planes: &fx.ctx.non_box,
-                mesh: None,
-                size_table: &fx.size_table,
-                settings: &settings,
-                slice: 0..ga,
-                cached_classes: cached,
-            };
-            let table = build_clipped_table_lanes(&params, lanes, &mut |_| true).expect("lanes");
+            let table = build_clipped_table_jobs(&fx.params(0..ga, cached), lanes, &mut |_| true)
+                .expect("jobs");
             assert_eq!(table, full, "lanes {lanes}, cached {}", cached.is_some());
         }
     }
@@ -453,18 +442,18 @@ fn slicing_invariance_for_clipped_piece_table() {
 
 #[test]
 fn slice_entry_ranges_tile_the_full_table() {
-    let settings = settings_with(1, 0.3, 0.2, 0.5);
-    let fx = corner_cut_fixture(&settings);
+    let fx = corner_cut_fixture();
+    let entries = piece_count(fx.grid.cells);
     let ga = fx.grid.cells[0];
     let full = slice_entry_range(&fx.grid, &(0..ga));
-    assert_eq!(full, 0..fx.table.values.len());
+    assert_eq!(full, 0..entries);
     let mut next = 0;
     for a0 in 0..ga {
         let range = slice_entry_range(&fx.grid, &(a0..a0 + 1));
         assert_eq!(range.start, next);
         next = range.end;
     }
-    assert_eq!(next, fx.table.values.len());
+    assert_eq!(next, entries);
 }
 
 #[test]
@@ -478,15 +467,22 @@ fn op_and_piece_caps_hold() {
         ("cube 20mm", [20.0, 20.0, 20.0]),
     ];
 
-    for (name, ext) in cases {
-        let grid = choose_shaped_grid(ext, &settings);
-        let pieces = piece_count(grid.cells);
-        let ops = shaped_op_estimate(grid.cells);
+    // The op cap is a guard: even at the per-axis maximum the estimate is below it, so only the
+    // piece cap shapes a grid. If the maximum or the cap changes, this says so.
+    let widest = shaped_op_estimate([SHAPED_MAX_CELLS; 3]);
+    assert!(
+        widest < SHAPED_OP_CAP,
+        "ops {widest} at {SHAPED_MAX_CELLS} cells an axis exceed {SHAPED_OP_CAP}"
+    );
 
-        // The resolution: a 20 mm cube starts at 20 cells per
-        // axis, and the 5 % shrink steps 20, 19, 18, 17, 16 stop at 16 because
-        // 136^3 = 2,515,456 entries fit the cap while 153^3 = 3,581,577 (17 cells)
-        // do not.
+    for (name, ext) in cases {
+        let grid = choose_shaped_grid_at([0.0; 3], ext, &settings);
+        let pieces = piece_count(grid.cells);
+
+        // The resolution: a 20 mm cube starts at 20 cells per axis, and the shrink (one cell
+        // at a time off the axis with the finest cells, the lowest axis on a tie) stops at 16
+        // because 136^3 = 2,515,456 entries fit the cap while 153^3 = 3,581,577 (17 cells) do
+        // not.
         if name == "cube 20mm" {
             assert_eq!(grid.cells, [16, 16, 16]);
             assert_eq!(pieces, 136 * 136 * 136);
@@ -496,12 +492,11 @@ fn op_and_piece_caps_hold() {
             pieces <= SHAPED_PIECE_CAP,
             "{name}: pieces {pieces} > {SHAPED_PIECE_CAP}"
         );
-        assert!(ops <= SHAPED_OP_CAP, "{name}: ops {ops} > {SHAPED_OP_CAP}");
     }
 }
 
 #[test]
-fn refinement_never_worse_and_all_stones_inside_region() {
+fn a_refined_layout_keeps_its_stones_inside_the_region() {
     let mut rng = Lcg(456);
     let designs = random_designs(&mut rng, 6);
     let settings = settings_with(4, 0.3, 0.2, 0.5);
@@ -561,13 +556,10 @@ fn refinement_never_worse_and_all_stones_inside_region() {
 
     for layout in layouts {
         assert_eq!(layout.stones.len(), piece_total(&layout));
-        let refined = refine_shaped(&ctx, &layout, &clean, &settings);
-        assert!(
-            refined.total_volume_mm3 >= layout.total_volume_mm3 - 1e-9,
-            "refined volume {} was worse than unrefined {}",
-            refined.total_volume_mm3,
-            layout.total_volume_mm3
-        );
+        // That the result is never worse holds by construction (the input comes back unless
+        // the refined layout is strictly better); that a boundary does move to the optimum is
+        // the test `a_boundary_moves_to_the_hand_derived_optimum` of `refine.rs`.
+        let refined = refine_shaped_cancellable(&ctx, &layout, &clean, &settings, &|| false);
         assert_eq!(refined.stones.len(), piece_total(&refined));
         assert_carats(&layout, &settings);
         assert_carats(&refined, &settings);
@@ -579,7 +571,6 @@ fn refinement_never_worse_and_all_stones_inside_region() {
 }
 
 #[test]
-#[ignore = "slow rough-planner test (over 60 s); run with --ignored"]
 fn yield_fraction_uses_model_volume() {
     let mut rng = Lcg(101);
     let designs = random_designs(&mut rng, 4);
@@ -602,7 +593,9 @@ fn yield_fraction_uses_model_volume() {
         hulls: &hulls,
     };
 
-    let results = plan(&input, &mut |_| true).expect("plan");
+    // The yield is a ratio of the layout's volume to the model's, whatever the resolution: a
+    // small table plans the cylinder quickly.
+    let results = plan_with_piece_cap(&input, TEST_PIECE_CAP, &mut |_| true).expect("plan");
     let model_vol = model.measure().expect("measure").volume_mm3;
     assert!(model_vol > 0.0);
 

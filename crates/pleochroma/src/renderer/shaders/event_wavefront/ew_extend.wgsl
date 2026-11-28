@@ -24,14 +24,14 @@ fn ew_extend(
     ew_hit_store(i, h);
 
     if (r == PHASE_TERMINATE) {
-        ray_core[i].ray_meta.z = TAG_FINALIZE;
+        ew_set_tag(i, TAG_FINALIZE);
     } else if (ew.has_scatter != 0u) {
         // A stone with oriented inclusions or a domain structure scatters in its own kernel, so
         // the plain haze kernel carries none of the oriented / Bragg / zoned estimators. In a
         // pipeline built with `ORIENTED_INCLUSIONS = false` the test is constant false and
         // `ew_scatter_oriented` is not in the dispatch list (`kernels_for`).
-        ray_core[i].ray_meta.z = select(TAG_SCATTER, TAG_SCATTER_ORIENTED, material_oriented_active());
+        ew_set_tag(i, select(TAG_SCATTER, TAG_SCATTER_ORIENTED, material_oriented_active()));
     } else {
-        ray_core[i].ray_meta.z = TAG_SURFACE;
+        ew_set_tag(i, TAG_SURFACE);
     }
 }

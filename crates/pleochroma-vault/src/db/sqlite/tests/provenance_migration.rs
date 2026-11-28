@@ -6,75 +6,75 @@
 //! designs that carry a native design file are marked outdated in both cache tables, and
 //! none of that repeats on a later open.
 
-use super::{super::*, fixtures::temp_db_path};
-use crate::model::{
-    detail::FacetingDiagramDetail,
-    entry::FacetingDiagramEntry,
-    file::AttachedFile,
-    preview::{PreviewMaterialSource, PreviewMaterialState},
+use super::{
+    super::*,
+    fixtures::{seed_pre_migration_db, temp_db_path},
 };
+use crate::model::preview::{PreviewMaterialSource, PreviewMaterialState};
 
-/// Saves one design whose attachments are named `names` and returns its entry id.
-fn save_design_with_files(db: &Database, title: &str, names: &[&str]) -> i64 {
-    let entry_id = db
-        .save_diagram_entry(
-            &FacetingDiagramEntry {
-                title: title.to_string(),
-                url: format!("local://{title}.asc"),
-                design_id: String::new(),
-            },
-            "local-import",
-        )
-        .unwrap();
-    let detail = FacetingDiagramDetail {
-        attached_files: names
-            .iter()
-            .map(|name| AttachedFile {
-                name: (*name).to_string(),
-                url: String::new(),
-                content: vec![1],
-            })
-            .collect(),
-        ..FacetingDiagramDetail::default()
-    };
-    db.save_diagram_detail(&detail, entry_id).unwrap();
-    entry_id
-}
-
-/// A database file in the shape before the provenance columns existed: three designs
-/// (entry ids 1 to 3) -- one with a self-contained `.psdd` file, one with a `.psdd` file
-/// under an upper-case name, one with an `.asc` and a PDF only -- each holding a finished
-/// preview render and a tilt-curve row stored under the fingerprint `fp`. Closed, so the
-/// next `Database::new` runs the migration.
+/// A database file in the shape before the provenance columns existed, written by hand: the
+/// oldest catalogue tables ([`seed_pre_migration_db`]) with three designs (entry ids 1 to 3)
+/// -- one with a self-contained `.psdd` file, one with a `.psdd` file under an upper-case
+/// name, one with an `.asc` and a PDF only -- and the two cache tables as they were then
+/// (`diagram_previews` without the material size and source, `diagram_tilt_curves` with its
+/// fingerprint), each holding a row per design stored under the fingerprint `fp`. Closed, so
+/// the next `Database::new` runs every migration, this one included.
 fn seed_pre_provenance_db(label: &str) -> std::path::PathBuf {
     let path = temp_db_path(label);
-    let db = Database::new(Some(path.to_str().unwrap())).unwrap();
-    save_design_with_files(&db, "native", &["a.asc", "a.psdd"]);
-    save_design_with_files(&db, "psdd", &["b.asc", "B.PSDD"]);
-    save_design_with_files(&db, "plain", &["c.asc", "c.pdf"]);
-    db.conn
-        .execute_batch(
-            "DROP TABLE diagram_previews;
-             CREATE TABLE diagram_previews (
-                 entry_id INTEGER PRIMARY KEY,
-                 preview_material TEXT,
-                 preview_generated_at INTEGER,
-                 params_fingerprint TEXT,
-                 preview_front BLOB,
-                 preview_top BLOB,
-                 FOREIGN KEY (entry_id) REFERENCES diagram_entries (id) ON DELETE CASCADE
-             );
-             INSERT INTO diagram_previews
-                 (entry_id, preview_material, preview_generated_at, params_fingerprint,
-                  preview_front, preview_top)
-             VALUES (1, 'Quartz', 10, 'fp', X'01', X'02'),
-                    (2, 'Quartz', 10, 'fp', X'01', X'02'),
-                    (3, 'Quartz', 10, 'fp', X'01', X'02');
-             INSERT INTO diagram_tilt_curves (entry_id, generated_at, params_fingerprint)
-             VALUES (1, 10, 'fp'), (2, 10, 'fp'), (3, 10, 'fp');",
-        )
-        .unwrap();
-    drop(db);
+    seed_pre_migration_db(
+        &path,
+        &[
+            ("native", "local://native.asc", None, None, None, None, None),
+            ("psdd", "local://psdd.asc", None, None, None, None, None),
+            ("plain", "local://plain.asc", None, None, None, None, None),
+        ],
+    );
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "INSERT INTO attached_files (detail_id, name, url, content)
+         VALUES (1, 'a.asc', '', X'01'), (1, 'a.psdd', '', X'01'),
+                (2, 'b.asc', '', X'01'), (2, 'B.PSDD', '', X'01'),
+                (3, 'c.asc', '', X'01'), (3, 'c.pdf', '', X'01');
+         CREATE TABLE diagram_previews (
+             entry_id INTEGER PRIMARY KEY,
+             preview_material TEXT,
+             preview_generated_at INTEGER,
+             params_fingerprint TEXT,
+             preview_front BLOB,
+             preview_top BLOB,
+             FOREIGN KEY (entry_id) REFERENCES diagram_entries (id) ON DELETE CASCADE
+         );
+         INSERT INTO diagram_previews
+             (entry_id, preview_material, preview_generated_at, params_fingerprint,
+              preview_front, preview_top)
+         VALUES (1, 'Quartz', 10, 'fp', X'01', X'02'),
+                (2, 'Quartz', 10, 'fp', X'01', X'02'),
+                (3, 'Quartz', 10, 'fp', X'01', X'02');
+         CREATE TABLE diagram_tilt_curves (
+             entry_id INTEGER PRIMARY KEY,
+             generated_at INTEGER,
+             params_fingerprint TEXT,
+             perf_brilliance_global_min REAL,
+             perf_brilliance_global_max REAL,
+             perf_extinction_global_min REAL,
+             perf_extinction_global_max REAL,
+             perf_windowing_global_min REAL,
+             perf_windowing_global_max REAL,
+             curves BLOB,
+             curve_image BLOB,
+             FOREIGN KEY (entry_id) REFERENCES diagram_entries (id) ON DELETE CASCADE
+         );
+         INSERT INTO diagram_tilt_curves (entry_id, generated_at, params_fingerprint)
+         VALUES (1, 10, 'fp'), (2, 10, 'fp'), (3, 10, 'fp');",
+    )
+    .unwrap();
+    // A stored sweep is believed only with a curves record of the right length.
+    conn.execute_batch(&format!(
+        "UPDATE diagram_tilt_curves SET curves = zeroblob({});",
+        crate::model::tilt_curves::TILT_CURVE_BLOB_BYTES
+    ))
+    .unwrap();
+    drop(conn);
     path
 }
 
@@ -169,7 +169,7 @@ fn designs_with_a_design_file_are_marked_outdated_once_and_the_others_are_not() 
         vec![1, 2]
     );
     assert_eq!(
-        db.entry_ids_missing_tilt_curves(|_| "fp".to_string())
+        db.entry_ids_missing_tilt_curves_with(|_, _| "fp".to_string())
             .unwrap(),
         vec![1, 2]
     );

@@ -12,11 +12,11 @@
 
 use glam::{DVec2, DVec3};
 
-use super::{
-    linear::{LinearImage, PhotometryError},
-    resample::WorkingGrid,
+use super::{linear::PhotometryError, resample::WorkingGrid};
+use crate::rough_plan::{
+    locate::{InclusionShell, Scene, predict_ghosts, trace_pixel},
+    shape::RoughMesh,
 };
-use crate::rough_plan::locate::{InclusionShell, Scene, predict_ghosts, trace_pixel};
 
 /// The bit flags of a [`PixelMask`].
 pub mod flag {
@@ -34,9 +34,11 @@ pub mod flag {
     pub const GHOST: u8 = 1 << 5;
     /// Painted by the user.
     pub const USER: u8 = 1 << 6;
+    /// The holder stands between the camera and the stone, so the photo shows the holder.
+    pub const HOLDER: u8 = 1 << 7;
     /// Every flag.
     pub const ALL: u8 =
-        SATURATED | BELOW_NOISE | OUTSIDE_OUTLINE | EDGE_BAND | INCLUSION | GHOST | USER;
+        SATURATED | BELOW_NOISE | OUTSIDE_OUTLINE | EDGE_BAND | INCLUSION | GHOST | USER | HOLDER;
 }
 
 /// One byte of [`flag`] bits per pixel.
@@ -49,12 +51,16 @@ pub struct PixelMask {
 
 impl PixelMask {
     /// A clear mask.
+    ///
+    /// # Panics
+    ///
+    /// When `width * height` overflows `usize` (the allocation then fails).
     #[must_use]
     pub fn new(width: usize, height: usize) -> Self {
         Self {
             width,
             height,
-            bits: vec![0; width * height],
+            bits: vec![0; width.saturating_mul(height)],
         }
     }
 
@@ -137,19 +143,6 @@ impl PixelMask {
             *mine |= *theirs;
         }
         Ok(())
-    }
-
-    /// The saturated pixels of an image: any channel at or above `fraction` of its full scale.
-    #[must_use]
-    pub fn from_saturation(image: &LinearImage, fraction: f32) -> Self {
-        let limit = image.full_scale * fraction;
-        let mut mask = Self::new(image.width, image.height);
-        for (bits, pixel) in mask.bits.iter_mut().zip(&image.pixels) {
-            if pixel.iter().any(|&v| v >= limit) {
-                *bits |= flag::SATURATED;
-            }
-        }
-        mask
     }
 }
 
@@ -262,6 +255,43 @@ pub fn mesh_masks(
     inclusions: &[InclusionMarker],
     options: &MeshMaskOptions,
 ) -> PixelMask {
+    mesh_masks_with_holder(scene, view, grid, inclusions, options, None)
+}
+
+/// Whether the holder (a mesh in the rig frame) stands between the camera and the point `entry`
+/// (mesh frame) where the ray of `centre` meets the stone: the photo then shows the holder.
+fn holder_in_front(
+    scene: &Scene<'_>,
+    view: usize,
+    centre: DVec2,
+    holder: &RoughMesh,
+    entry: DVec3,
+) -> bool {
+    let Some(pose) = scene.rig.views.get(view) else {
+        return false;
+    };
+    let (origin, dir) = pose.pixel_ray(centre);
+    let to_stone = (scene.alignment.to_rig(entry) - origin).dot(dir);
+    let (lo, hi) = holder.bounds();
+    holder
+        .first_hit(origin, dir, 1e-7 * (hi - lo).length())
+        .is_some_and(|hit| hit.t < to_stone)
+}
+
+/// [`mesh_masks`] that also flags [`flag::HOLDER`] where the `holder` stands in front of the stone.
+///
+/// The holder is a closed mesh in the rig frame, as `RigLighting::holder` of the colour fit. The
+/// flag is set where the camera ray meets the holder before the stone. The forward model treats
+/// such a path as dark, and the photo shows the holder, so the pixel must not be fitted.
+#[must_use]
+pub fn mesh_masks_with_holder(
+    scene: &Scene<'_>,
+    view: usize,
+    grid: &WorkingGrid,
+    inclusions: &[InclusionMarker],
+    options: &MeshMaskOptions,
+    holder: Option<&RoughMesh>,
+) -> PixelMask {
     let (width, height) = (grid.width, grid.height);
     let mut mask = PixelMask::new(width, height);
     let mut inside = vec![false; width * height];
@@ -273,6 +303,11 @@ pub fn mesh_masks(
                 continue;
             };
             inside[y * width + x] = true;
+            if let Some(holder) = holder
+                && holder_in_front(scene, view, centre, holder, best.entry)
+            {
+                mask.set(x, y, flag::HOLDER);
+            }
             for bounces in 1..=options.max_bounces {
                 match trace_pixel(scene, view, centre, bounces) {
                     Ok(path) => best = path,

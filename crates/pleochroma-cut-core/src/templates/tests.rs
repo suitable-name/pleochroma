@@ -8,7 +8,7 @@ use crate::{
 };
 use pleochroma::{
     geometry::{
-        GpuFacetPlane,
+        GpuFacetPlane, MeetConstraint,
         stone_metrics::{SolidStatus, StoneProportions, build_solid_mesh, measure_solid},
     },
     optics::{LightingPreset, materials::GemMaterial},
@@ -233,7 +233,8 @@ fn featured_shapes_do_not_window_catastrophically_in_their_default_material() {
             &gem,
             ObjectiveFidelity::Fast,
             LightingPreset::RingLights,
-        );
+        )
+        .expect("the stone has planes");
         assert!(
             figures.windowing_pct.is_finite() && figures.windowing_pct < 60.0,
             "{:?}: windowing {:.1} %",
@@ -485,13 +486,28 @@ fn the_teaching_designs_are_stored_pavilion_girdle_crown_table() {
     }
 }
 
-/// Template names are unique: the gallery shows each as the label of its card.
+/// Template names are unique: the gallery shows each as the label of its card, and the gallery
+/// holds the nine designs the module documents.
 #[test]
 fn template_names_are_unique_and_gallery_is_non_empty() {
-    // No emptiness check: `TEMPLATES` is a const, so `is_empty` on it is decided at compile time.
+    // A length check, not `is_empty`: `TEMPLATES` is a const, so `is_empty` on it is decided at
+    // compile time.
+    assert_eq!(TEMPLATES.len(), 9);
     for (i, a) in TEMPLATES.iter().enumerate() {
         for b in &TEMPLATES[i + 1..] {
             assert_ne!(a.name, b.name, "duplicate template name {:?}", a.name);
         }
+    }
+}
+
+/// A gear above the largest one a design file holds is never offered, whatever the arithmetic of
+/// the remap says: such a design could not be saved.
+#[test]
+fn no_template_allows_a_gear_a_design_file_cannot_hold() {
+    for spec in TEMPLATES {
+        assert!(spec.allows_gear(spec.gear_teeth), "{}", spec.name);
+        // 960 is a multiple of every symmetry order of the gallery.
+        assert!(!spec.allows_gear(960), "{}", spec.name);
+        assert!(!spec.allows_gear(i32::MAX), "{}", spec.name);
     }
 }

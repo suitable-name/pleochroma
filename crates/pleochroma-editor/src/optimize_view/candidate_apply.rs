@@ -81,6 +81,16 @@ pub fn edits_for_relation_session(design: &Design, edit: Edit) -> Edit {
     }
 }
 
+/// The words the history shows for applying an Optimize candidate that changes `tiers` tiers
+/// (`Optimize 3 tiers`, `Optimize 1 tier`).
+#[must_use]
+pub fn optimize_step_label(tiers: usize) -> String {
+    format!(
+        "Optimize {tiers} {}",
+        if tiers == 1 { "tier" } else { "tiers" }
+    )
+}
+
 /// Applies `candidate` to `session` as ONE undo step: its angles and masts, and the tiers
 /// that follow a relation moved to the angles their relations give.
 ///
@@ -113,8 +123,14 @@ pub fn apply_candidate(
         return Ok(0);
     }
     let before = session.design.tiers.clone();
+    // One `ModifyTier` per changed tier: the step is worded for the cutter's action, not as
+    // "N combined edits".
+    let label = optimize_step_label(edits.len());
     let edit = edits_for_relation_session(&session.design, Edit::Batch(edits));
-    match session.try_apply(edit) {
+    match session
+        .try_apply_mapped(edit, Some(&label))
+        .map(|(change, _)| change)
+    {
         Ok(_) => Ok(session
             .design
             .tiers
@@ -179,6 +195,7 @@ mod tests {
             score: 0.0,
             tone: None,
             yield_loss_pct: 0.0,
+            look: None,
         }
     }
 
@@ -245,6 +262,12 @@ mod tests {
         assert!(preview.is_err(), "missing tiers cannot be silently skipped");
     }
 
+    #[test]
+    fn the_apply_step_is_worded_by_how_many_tiers_it_changes() {
+        assert_eq!(optimize_step_label(1), "Optimize 1 tier");
+        assert_eq!(optimize_step_label(3), "Optimize 3 tiers");
+    }
+
     // --- the edits ---
 
     #[test]
@@ -257,7 +280,7 @@ mod tests {
     fn refused_tier(error: &MaterializeError) -> Option<usize> {
         match error {
             MaterializeError::Edit(edit) => Some(edit.index),
-            MaterializeError::Preservation(_) => None,
+            _ => None,
         }
     }
 

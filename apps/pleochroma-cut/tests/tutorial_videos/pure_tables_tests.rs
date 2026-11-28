@@ -20,7 +20,7 @@ const SCRIPT_COMMANDS: &[&str] = &[
     CMD_UNDO,
     CMD_ADOPT_ALL,
     "solve.snapshot",
-    "view.live_render",
+    "view.design",
     "view.snap",
     "view.slice",
     "help.tutorials",

@@ -77,46 +77,13 @@ const PHASE_PARK: u32 = 3u;        // unchanged; the other half of a split arm t
 const BOUNCE_STATUS_PARKED: u32 = 2u;
 
 fn bounce_park_blank() -> BouncePark {
-    var p: BouncePark;
-    p.pending = false;
-    p.hit.hit = false;
-    p.hit.t = 0.0;
-    p.hit.normal = vec3<f32>(0.0, 0.0, 0.0);
-    p.hit.facet_idx = 0u;
-    p.hit.side = HIT_SIDE_NONE;
-    p.hit_point = vec3<f32>(0.0, 0.0, 0.0);
-    p.shading_normal = vec3<f32>(0.0, 0.0, 0.0);
-    p.wave_dir_at_bounce = vec3<f32>(0.0, 0.0, 0.0);
-    p.phase_pdf_this_check = 0.0;
-    p.phase_dir_this_check = vec3<f32>(0.0, 0.0, 0.0);
-    p.pre_bounce_inside_gem = false;
-    p.finish = 0u;
-    p.arm = 0u;
-    return p;
+    // Every field zero (`HIT_SIDE_NONE` is 0).
+    return BouncePark();
 }
 
 fn bounce_hit_blank() -> BounceHit {
-    var h: BounceHit;
-    h.idx_valid = false;
-    h.hit.hit = false;
-    h.hit.t = 0.0;
-    h.hit.normal = vec3<f32>(0.0, 0.0, 0.0);
-    h.hit.facet_idx = 0u;
-    h.hit.side = HIT_SIDE_NONE;
-    h.hit_point = vec3<f32>(0.0, 0.0, 0.0);
-    h.shading_normal = vec3<f32>(0.0, 0.0, 0.0);
-    h.wave_dir_at_bounce = vec3<f32>(0.0, 0.0, 0.0);
-    h.phase_pdf_this_check = 0.0;
-    h.phase_dir_this_check = vec3<f32>(0.0, 0.0, 0.0);
-    h.pre_bounce_inside_gem = false;
-    h.finish = 0u;
-    h.arm = 0u;
-    h.split_mask = 0u;
-    h.split_mis_weight = 0.0;
-    for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-        h.split_dir[k] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    }
-    return h;
+    // Every field zero (`HIT_SIDE_NONE` is 0, `idx_valid` false).
+    return BounceHit();
 }
 
 // Exit collection: stages the leaf of channel `k` for `bounce_resolve_splits`, which multiplies
@@ -152,7 +119,7 @@ fn bounce_ray_from_pointers(
     split_radiance: ptr<function, array<f32, 8>>,
     compat: ptr<function, array<u32, 8>>,
 ) -> BounceRay {
-    var s: BounceRay;
+    var s = BounceRay();
     s.origin = (*current_origin);
     s.dir = (*current_dir);
     s.k = (*current_k);

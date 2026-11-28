@@ -1,13 +1,13 @@
 //! The optional `[crystal_axis_plan]` table of the design file: written only when the Rough
 //! Planner's hand-off stored a rule, read back exactly, and undoable as one edit.
 
-use super::fixtures::simple_design;
+use super::fixtures::{design_text as text_of, simple_design};
 use crate::{
     crystal_axis::{
         CrystalAxisPlan, OrientationRule, OrientationRuleKind, PlanRuleOrigin, RuleStrength,
     },
     edit::Edit,
-    native::{DesignExtras, design_from_str, design_to_string},
+    native::design_from_str,
 };
 
 fn plan() -> CrystalAxisPlan {
@@ -25,10 +25,6 @@ fn plan() -> CrystalAxisPlan {
         origin: PlanRuleOrigin::Design,
         reason: "keeps the window clean".to_owned(),
     }
-}
-
-fn text_of(design: &crate::design::Design) -> String {
-    design_to_string(design, None, &DesignExtras::default()).expect("serializes")
 }
 
 #[test]

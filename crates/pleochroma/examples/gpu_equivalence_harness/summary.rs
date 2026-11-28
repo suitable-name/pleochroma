@@ -1,8 +1,10 @@
 //! Machine-readable record of one harness run.
 //!
 //! The report helpers in `common` and the phase modules feed every ULP comparison and
-//! every Tier 3 image comparison into a process-global recorder as they print it, and
-//! `main` adds one pass/fail entry per check group. When `--json <path>` was given,
+//! every Tier 3 image comparison into a process-global recorder as they print it, the named
+//! checks without ULP statistics (layout echoes, RNG bit-exactness, determinism runs, polyhedron,
+//! tools, chunking, wavefront, specialisation, event wavefront, exit collection) go through
+//! [`record_check`], and `main` adds one pass/fail entry per check group. When `--json <path>` was given,
 //! [`write_json`] serialises the lot: the run date passed on the command line (the
 //! harness never reads the clock), the adapter label, `pleochroma::BUILD_ID`, the maximum
 //! genuine ULP per tier, every ULP check's statistics, every image comparison's z-score
@@ -13,6 +15,7 @@
 //! dependency (the crate's near-zero-dependency policy).
 
 use std::{
+    fmt::Write as _,
     path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
 };
@@ -170,7 +173,29 @@ struct ImageRecord {
 struct GroupRecord {
     name: &'static str,
     passed: bool,
+    /// The panic message when the group ended in a panic instead of a verdict.
+    panic: Option<String>,
 }
+
+/// One check recorded by name: a layout echo, an RNG comparison, a determinism run and the like,
+/// which have no ULP statistics of their own.
+struct CheckRecord {
+    name: String,
+    /// How many values, cases or pixels the check compared.
+    comparisons: u64,
+    passed: bool,
+}
+
+/// One check the build left out, with the reason. A skipped check proves nothing, so it is
+/// listed in the JSON and on the verdict line and never counts as a pass.
+struct SkippedRecord {
+    name: String,
+    reason: &'static str,
+}
+
+/// The reason of a check that needs the `stone-shadow` cargo feature.
+#[cfg(not(feature = "stone-shadow"))]
+pub const NO_STONE_SHADOW: &str = "built without the stone-shadow feature";
 
 /// One energy anchor with its existing-output contribution diagnostics.
 struct FurnaceRecord {
@@ -185,6 +210,10 @@ struct Recorder {
     images: Vec<ImageRecord>,
     groups: Vec<GroupRecord>,
     furnaces: Vec<FurnaceRecord>,
+    checks: Vec<CheckRecord>,
+    skipped: Vec<SkippedRecord>,
+    /// The distinct adapter labels the production frame renderers of the run picked.
+    frame_renderer_adapters: Vec<String>,
 }
 
 impl Recorder {
@@ -194,12 +223,19 @@ impl Recorder {
             images: Vec::new(),
             groups: Vec::new(),
             furnaces: Vec::new(),
+            checks: Vec::new(),
+            skipped: Vec::new(),
+            frame_renderer_adapters: Vec::new(),
         }
     }
 
-    /// The `tiers` entry for one ULP family.
+    /// The `tiers` entry for one ULP family; a family with no check reports `null`, never a
+    /// vacuous "within budget".
     fn tier_json(&self, tier: UlpTier) -> String {
         let records: Vec<&UlpRecord> = self.ulp.iter().filter(|r| r.tier == tier).collect();
+        if records.is_empty() {
+            return format!("    {}: null", json_string(tier.label()));
+        }
         let max_genuine_ulp = records.iter().map(|r| r.max_genuine_ulp).max().unwrap_or(0);
         let max_raw_ulp = records.iter().map(|r| r.max_raw_ulp).max().unwrap_or(0);
         let within_budget = records.iter().all(|r| r.passed);
@@ -211,36 +247,109 @@ impl Recorder {
         )
     }
 
+    /// The verdict line of a finished run, built from what was recorded.
+    fn verdict(&self, passed: bool, focused: bool) -> String {
+        let suite = if focused {
+            "TRANSPORT REGRESSION CHECKS PASSED (focused suite, not a full qualification)"
+        } else {
+            "ALL EXECUTED CHECKS PASSED"
+        };
+        if !passed {
+            return "FAILED -- see diagnostics above".to_owned();
+        }
+        let mut line = format!(
+            "{suite}: {} groups, {} named checks, {} ULP checks, {} image comparisons, {} furnace anchors",
+            self.groups.len(),
+            self.checks.len(),
+            self.ulp.len(),
+            self.images.len(),
+            self.furnaces.len()
+        );
+        if !self.skipped.is_empty() {
+            let names: Vec<String> = self
+                .skipped
+                .iter()
+                .map(|s| format!("{} ({})", s.name, s.reason))
+                .collect();
+            let _ = write!(
+                line,
+                "; {} check(s) SKIPPED, not qualified: {}",
+                names.len(),
+                names.join(", ")
+            );
+        }
+        line
+    }
+
     /// The whole summary document.
     fn to_json(&self, header: &RunHeader<'_>, passed: bool) -> String {
         let groups: Vec<String> = self
             .groups
             .iter()
             .map(|g| {
+                let panic = g
+                    .panic
+                    .as_deref()
+                    .map_or_else(|| "null".to_owned(), json_string);
                 format!(
-                    "    {{ \"name\": {}, \"passed\": {} }}",
+                    "    {{ \"name\": {}, \"passed\": {}, \"panic\": {panic} }}",
                     json_string(g.name),
                     g.passed
                 )
             })
             .collect();
+        let skipped: Vec<String> = self
+            .skipped
+            .iter()
+            .map(|s| {
+                format!(
+                    "    {{ \"name\": {}, \"reason\": {} }}",
+                    json_string(&s.name),
+                    json_string(s.reason)
+                )
+            })
+            .collect();
+        let frame_adapters: Vec<String> = self
+            .frame_renderer_adapters
+            .iter()
+            .map(|label| json_string(label))
+            .collect();
+        let staged_env = std::env::var("PLEOCHROMA_STAGED")
+            .ok()
+            .map_or_else(|| "null".to_owned(), |value| json_string(&value));
+        let checks: Vec<String> = self.checks.iter().map(CheckRecord::to_json).collect();
         let tiers: Vec<String> = UlpTier::ALL.iter().map(|&t| self.tier_json(t)).collect();
         let ulp_checks: Vec<String> = self.ulp.iter().map(UlpRecord::to_json).collect();
         let images: Vec<String> = self.images.iter().map(ImageRecord::to_json).collect();
         let furnaces: Vec<String> = self.furnaces.iter().map(FurnaceRecord::to_json).collect();
         format!(
-            "{{\n  \"schema\": 1,\n  \"date\": {},\n  \"build_id\": {},\n  \"adapter\": {},\n  \"suite\": {},\n  \
-             \"passed\": {passed},\n  \"groups\": [\n{}\n  ],\n  \"tiers\": {{\n{}\n  }},\n  \
+            "{{\n  \"schema\": 2,\n  \"date\": {},\n  \"build_id\": {},\n  \"adapter\": {},\n  \
+             \"frame_renderer_adapters\": [{}],\n  \"pleochroma_staged_env\": {staged_env},\n  \"suite\": {},\n  \
+             \"passed\": {passed},\n  \"skipped_checks\": [\n{}\n  ],\n  \"checks\": [\n{}\n  ],\n  \"groups\": [\n{}\n  ],\n  \"tiers\": {{\n{}\n  }},\n  \
              \"ulp_checks\": [\n{}\n  ],\n  \"image_comparisons\": [\n{}\n  ],\n  \"furnace_components\": [\n{}\n  ]\n}}\n",
             json_string(header.date),
             json_string(header.build_id),
             json_string(header.adapter),
+            frame_adapters.join(", "),
             json_string(header.suite),
+            skipped.join(",\n"),
+            checks.join(",\n"),
             groups.join(",\n"),
             tiers.join(",\n"),
             ulp_checks.join(",\n"),
             images.join(",\n"),
             furnaces.join(",\n"),
+        )
+    }
+}
+
+impl CheckRecord {
+    fn to_json(&self) -> String {
+        format!(
+            "    {{ \"name\": {}, \"comparisons\": {}, \"passed\": {} }}",
+            json_string(&self.name),
+            self.comparisons,
+            self.passed
         )
     }
 }
@@ -376,6 +485,29 @@ pub fn record_ulp(summary: &UlpComparison<'_>) {
     with_recorder(|recorder| recorder.ulp.push(record));
 }
 
+/// Whether a check that compared `comparisons` values and `passed` its own gate counts as passed:
+/// a check that compared nothing proves nothing.
+const fn check_verdict(comparisons: usize, passed: bool) -> bool {
+    passed && comparisons > 0
+}
+
+/// Records one named check and returns whether it passed. A check with zero comparisons fails.
+/// `comparisons` is what the check compared: values, cases, bytes, pixels or runs.
+pub fn record_check(name: &str, comparisons: usize, passed: bool) -> bool {
+    let verdict = check_verdict(comparisons, passed);
+    if comparisons == 0 {
+        println!("  {name}: FAIL -- the check compared nothing");
+    }
+    with_recorder(|recorder| {
+        recorder.checks.push(CheckRecord {
+            name: name.to_owned(),
+            comparisons: comparisons as u64,
+            passed: verdict,
+        });
+    });
+    verdict
+}
+
 /// Records one Tier 3 statistical image comparison.
 pub fn record_image(label: &str, result: &ImageComparisonResult, passed: bool) {
     let record = ImageRecord {
@@ -395,9 +527,91 @@ pub fn record_image(label: &str, result: &ImageComparisonResult, passed: bool) {
     with_recorder(|recorder| recorder.images.push(record));
 }
 
-/// Records one check group's overall verdict.
-pub fn record_group(name: &'static str, passed: bool) {
-    with_recorder(|recorder| recorder.groups.push(GroupRecord { name, passed }));
+/// A named check group, run by [`run_groups`].
+pub type Group<'a> = (&'static str, Box<dyn FnOnce() -> bool + 'a>);
+
+/// Records the adapter a production frame renderer picked (once per distinct label).
+pub fn record_frame_renderer_adapter(label: &str) {
+    with_recorder(|recorder| {
+        if !recorder
+            .frame_renderer_adapters
+            .iter()
+            .any(|known| known == label)
+        {
+            recorder.frame_renderer_adapters.push(label.to_owned());
+        }
+    });
+}
+
+/// A named group that runs `check`.
+pub fn group<'a>(name: &'static str, check: impl FnOnce() -> bool + 'a) -> Group<'a> {
+    (name, Box::new(check))
+}
+
+/// The message of a panic payload.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|message| (*message).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a panic with no text".to_owned())
+}
+
+/// Runs every group in order -- a failing or panicking group never stops the later ones --
+/// records each group's verdict and returns whether all of them passed.
+///
+/// A library check that panics (many `expect` a readback, and a rejected dispatch panics the
+/// checks that read the device's failure flag) ends its group as failed, with the message in the
+/// JSON, instead of ending the run with no summary.
+pub fn run_groups(groups: Vec<Group<'_>>) -> bool {
+    let mut all_passed = true;
+    for (name, run) in groups {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+        let (passed, panic) = match outcome {
+            Ok(passed) => (passed, None),
+            Err(payload) => {
+                let message = panic_message(payload.as_ref());
+                println!("[{name}] FAIL -- the group panicked: {message}");
+                (false, Some(message))
+            }
+        };
+        all_passed &= passed;
+        record_group(name, passed, panic);
+    }
+    all_passed
+}
+
+/// Records one check group's overall verdict; `panic` is the message of a group that panicked
+/// (recorded as failed).
+fn record_group(name: &'static str, passed: bool, panic: Option<String>) {
+    with_recorder(|recorder| {
+        recorder.groups.push(GroupRecord {
+            name,
+            passed,
+            panic,
+        });
+    });
+}
+
+/// Records one check the build left out. It is listed in the JSON and on the verdict line and
+/// does not count as passed.
+#[cfg_attr(
+    feature = "stone-shadow",
+    expect(dead_code, reason = "only a build without stone-shadow skips checks")
+)]
+pub fn record_skipped(name: &str, reason: &'static str) {
+    println!("{name}: SKIPPED ({reason}); this check is not qualified by this run");
+    with_recorder(|recorder| {
+        recorder.skipped.push(SkippedRecord {
+            name: name.to_owned(),
+            reason,
+        });
+    });
+}
+
+/// The final verdict line, built from what the recorder holds.
+pub fn verdict_line(passed: bool, focused: bool) -> String {
+    with_recorder(|recorder| recorder.verdict(passed, focused))
 }
 
 /// Records one HDR furnace with its host-only decomposition of existing readback.
@@ -487,5 +701,29 @@ mod tests {
         };
         let json = Recorder::new().to_json(&header, true);
         assert!(json.contains("\"suite\": \"transport_regressions\""));
+    }
+
+    #[test]
+    fn a_check_with_zero_comparisons_fails_and_every_check_is_named_in_the_json() {
+        assert!(check_verdict(1, true));
+        assert!(!check_verdict(0, true));
+        assert!(!check_verdict(5, false));
+        let mut recorder = Recorder::new();
+        recorder.checks.push(CheckRecord {
+            name: "layout echo".to_owned(),
+            comparisons: 16,
+            passed: true,
+        });
+        let header = RunHeader {
+            suite: "full",
+            date: "2026-11-20",
+            build_id: "test",
+            adapter: "test",
+        };
+        let json = recorder.to_json(&header, true);
+        assert!(
+            json.contains("{ \"name\": \"layout echo\", \"comparisons\": 16, \"passed\": true }")
+        );
+        assert!(recorder.verdict(true, false).contains("1 named checks"));
     }
 }

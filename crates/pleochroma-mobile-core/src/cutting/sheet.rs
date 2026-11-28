@@ -35,8 +35,10 @@ impl SheetJob {
     }
 
     /// The self-contained cutting sheet HTML.
-    #[must_use]
-    pub fn html(&self) -> String {
+    ///
+    /// # Errors
+    /// The reason when the solve does not have one entry per tier of the design.
+    pub fn html(&self) -> Result<String, String> {
         cutting_sheet_document_with_default(
             &self.design,
             &self.solved,
@@ -44,6 +46,7 @@ impl SheetJob {
             self.stored_default,
             &self.details,
         )
+        .map_err(|mismatch| mismatch.to_string())
     }
 
     /// The cutting sheet as a PDF: the standard template on US Letter pages, the same sheet as
@@ -101,9 +104,11 @@ pub fn sheet_job(state: &AppState, date_text: &str) -> Result<SheetJob, NotSolve
 /// The cutting sheet HTML of the open design.
 ///
 /// # Errors
-/// [`NotSolved`] when the design has no solve of its current generation (or no tiers).
-pub fn cutting_sheet_html(state: &AppState, date_text: &str) -> Result<String, NotSolved> {
-    sheet_job(state, date_text).map(|job| job.html())
+/// [`CutError::NotSolved`] without a current solve, [`CutError::Failed`] when the solve does not
+/// have one entry per tier of the design.
+pub fn cutting_sheet_html(state: &AppState, date_text: &str) -> Result<String, CutError> {
+    let job = sheet_job(state, date_text)?;
+    job.html().map_err(CutError::Failed)
 }
 
 /// The cutting sheet of the open design as PDF bytes.

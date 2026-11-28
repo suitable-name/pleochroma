@@ -7,13 +7,13 @@
 use super::{
     InclusionSet,
     bragg::{
-        BraggStructure, DEFAULT_SEED, LABRADORITE_NORMAL, LAMELLA_INDEX, StructureKind,
-        StructurePattern, StructureSpec, bragg_reflect, bragg_wavelength_nm, lamella_wavelength_nm,
-        opal_bragg_ratio, opal_diameter_nm, opal_effective_index, opal_wavelength_nm,
-        spectral_profile, structure_kind,
+        BraggStructure, DEFAULT_SEED, LABRADORITE_NORMAL, LAMELLA_INDEX, MIN_SECOND_ORDER_NM,
+        StructureKind, StructurePattern, StructureSpec, bragg_reflect, bragg_wavelength_nm,
+        lamella_wavelength_nm, opal_bragg_ratio, opal_diameter_nm, opal_effective_index,
+        opal_wavelength_nm, profile_bound, spectral_profile, spectral_profile_x8, structure_kind,
     },
     catalogue::catalogue_arm,
-    domains::{cell_of, domain_at, domain_of_cell, seed_point},
+    domains::{active_domain_at, cell_of, domain_at, domain_of_cell, seed_point},
     spec::{DEFAULT_DENSITY, InclusionSpec},
 };
 use crate::optics::materials::GemMaterial;
@@ -33,6 +33,124 @@ fn opal_structure(seed: u32) -> BraggStructure {
 
 fn relative_error(value: f32, expected: f64) -> f64 {
     ((f64::from(value) - expected) / expected).abs()
+}
+
+#[test]
+fn a_zero_width_mirror_has_a_finite_density() {
+    use crate::optics::inclusions::platelet::{ggx_d, platelet_pdf};
+    assert_eq!(ggx_d(1.0, 0.0).to_bits(), 0.0_f32.to_bits());
+    let w_i = Vec3::new(0.6, 0.0, -0.8);
+    let reflected = bragg_reflect(w_i, Vec3::Z, 0.0, 0.3, 0.7);
+    assert!(platelet_pdf(w_i, Vec3::Z, 0.0, reflected).is_finite());
+}
+
+#[cfg(feature = "serde")]
+mod serde_limits {
+    use super::{BraggStructure, InclusionSet, Vec3, opal_structure};
+    use crate::optics::inclusions::{FamilyKind, MAX_FAMILIES, ResolvedFamily};
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Holder<T> {
+        value: T,
+    }
+
+    fn through_toml<T: serde::Serialize + serde::de::DeserializeOwned>(
+        value: T,
+    ) -> Result<T, toml::de::Error> {
+        let text = toml::to_string(&Holder { value }).expect("serialises");
+        toml::from_str::<Holder<T>>(&text).map(|holder| holder.value)
+    }
+
+    fn needle() -> ResolvedFamily {
+        ResolvedFamily {
+            kind: FamilyKind::Needle,
+            dir: Vec3::Z,
+            sigma: 1.0,
+            p: 2,
+            lobe: 0.1,
+            rho: 0.2,
+        }
+    }
+
+    #[test]
+    fn a_valid_structure_and_set_survive_the_round_trip_unchanged() {
+        let structure = opal_structure(7);
+        assert_eq!(through_toml(structure).expect("valid"), structure);
+        let set = InclusionSet::new(&[needle()]).with_structure(structure);
+        assert_eq!(through_toml(set).expect("valid"), set);
+    }
+
+    #[test]
+    fn a_structure_past_the_constructor_limits_is_refused() {
+        let base = opal_structure(1);
+        let bad = [
+            BraggStructure {
+                lambda_low_nm: 700.0,
+                lambda_high_nm: 500.0,
+                ..base
+            },
+            BraggStructure {
+                lambda_low_nm: f32::NAN,
+                ..base
+            },
+            BraggStructure {
+                cell_size: 0.0,
+                ..base
+            },
+            BraggStructure {
+                peak_reflectance: 1.0,
+                ..base
+            },
+            BraggStructure {
+                purity: 0.0,
+                ..base
+            },
+            BraggStructure {
+                normal: Vec3::new(0.0, 0.0, 3.0),
+                ..base
+            },
+        ];
+        for structure in bad {
+            assert!(through_toml(structure).is_err(), "{structure:?}");
+        }
+    }
+
+    #[test]
+    fn a_set_past_the_constructor_limits_is_refused() {
+        let too_many = InclusionSet {
+            len: u8::try_from(MAX_FAMILIES + 1).expect("small"),
+            ..InclusionSet::EMPTY
+        };
+        assert!(through_toml(too_many).is_err());
+        let with_family = |family: ResolvedFamily| {
+            let mut set = InclusionSet::EMPTY;
+            set.families[0] = family;
+            set.len = 1;
+            set
+        };
+        let bad = [
+            ResolvedFamily {
+                dir: Vec3::new(0.0, 0.0, 2.0),
+                ..needle()
+            },
+            ResolvedFamily {
+                dir: Vec3::new(f32::NAN, 0.0, 1.0),
+                ..needle()
+            },
+            ResolvedFamily {
+                lobe: 0.0,
+                ..needle()
+            },
+            ResolvedFamily {
+                rho: 1.0,
+                ..needle()
+            },
+            ResolvedFamily { p: 3, ..needle() },
+        ];
+        for family in bad {
+            assert!(through_toml(with_family(family)).is_err(), "{family:?}");
+        }
+    }
 }
 
 #[test]
@@ -97,6 +215,48 @@ fn the_spectral_profile_peaks_at_the_bragg_wavelength_with_the_stated_width() {
     assert_eq!(spectral_profile(500.0, 0.0, purity), 0.0);
 }
 
+/// The eight-channel profile is the scalar profile per channel up to the few ULP of the vector
+/// exponential, with and without the second order, and zero for a non-positive Bragg wavelength.
+#[test]
+fn the_eight_channel_profile_matches_the_scalar_profile() {
+    let mut state = 0x9E37_79B9_u32;
+    let mut unit = || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        f32::from(u16::try_from(state >> 16).expect("sixteen bits")) / 65_536.0
+    };
+    let mut with_second = 0;
+    let mut without_second = 0;
+    for _ in 0..500 {
+        let lambdas: [f32; 8] = std::array::from_fn(|_| unit().mul_add(400.0, 380.0));
+        let lambda_b = unit().mul_add(700.0, 300.0);
+        let purity = unit().mul_add(0.29, 0.01);
+        if 0.5 * lambda_b >= MIN_SECOND_ORDER_NM {
+            with_second += 1;
+        } else {
+            without_second += 1;
+        }
+        let wide = spectral_profile_x8(&lambdas, lambda_b, purity);
+        for (k, &lambda) in lambdas.iter().enumerate() {
+            let scalar = spectral_profile(lambda, lambda_b, purity);
+            let tolerance = if scalar < 1e-6 { 1e-12 } else { 4e-6 * scalar };
+            assert!(
+                (wide[k] - scalar).abs() <= tolerance,
+                "channel {k} at {lambda} nm, lambda_b {lambda_b}, purity {purity}: {} vs {scalar}",
+                wide[k]
+            );
+        }
+    }
+    assert!(
+        with_second > 50 && without_second > 50,
+        "both branches are exercised"
+    );
+    let lambdas = [450.0, 480.0, 510.0, 540.0, 570.0, 600.0, 630.0, 660.0];
+    assert_eq!(spectral_profile_x8(&lambdas, 0.0, 0.05), [0.0; 8]);
+    assert_eq!(spectral_profile_x8(&lambdas, -10.0, 0.05), [0.0; 8]);
+}
+
 #[test]
 fn the_majorant_bounds_the_coefficient_everywhere() {
     for structure in [
@@ -117,6 +277,47 @@ fn the_majorant_bounds_the_coefficient_everywhere() {
             }
         }
     }
+}
+
+/// The scalar profile stays at or below the tight bound, and every lane of the eight-channel
+/// profile within 1e-4 of it (the vector exponential's rounding), for every purity, peak and
+/// wavelength scanned.
+#[test]
+fn the_profile_never_exceeds_its_bound() {
+    for purity in [0.02f32, 0.05, 0.1, 0.2, 0.35, 0.5] {
+        let bound = profile_bound(purity, true);
+        let wide_bound = bound * (1.0 + 1.0e-4);
+        for peak_step in 0..=185u16 {
+            let peak = f32::from(peak_step).mul_add(7.0, 300.0);
+            for chunk in 0..800u16 {
+                let base = f32::from(chunk).mul_add(2.0, 200.0);
+                let lambdas =
+                    [0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0].map(|k| k.mul_add(0.25, base));
+                let wide = spectral_profile_x8(&lambdas, peak, purity);
+                for (k, &lambda) in lambdas.iter().enumerate() {
+                    let scalar = spectral_profile(lambda, peak, purity);
+                    assert!(
+                        scalar <= bound,
+                        "{scalar} > {bound} at {lambda} nm, peak {peak}, purity {purity}"
+                    );
+                    assert!(
+                        wide[k] <= wide_bound,
+                        "{} > {wide_bound} at {lambda} nm, peak {peak}, purity {purity}",
+                        wide[k]
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_bound_is_tight_for_a_pure_structure() {
+    let pure = profile_bound(0.05, true);
+    assert!((1.0..1.0 + 1e-6).contains(&pure), "{pure}");
+    assert!((profile_bound(0.05, false) - 1.0).abs() < 1e-9);
+    assert!((profile_bound(0.0, true) - 1.3).abs() < 1e-6);
+    assert!((profile_bound(f32::NAN, true) - 1.3).abs() < 1e-6);
 }
 
 #[test]
@@ -180,6 +381,98 @@ fn a_seed_point_belongs_to_its_own_domain() {
         );
         assert_eq!(domain_at(&s, p).cell, cell);
         assert_eq!(domain_at(&s, p), domain_of_cell(&s, cell));
+    }
+}
+
+/// The structures the domain-search tests run on: an opal, a labradorite, a posed opal and two
+/// more cell sizes.
+fn search_structures() -> Vec<BraggStructure> {
+    use glam::Mat3;
+
+    let opal = opal_structure(4321);
+    let lab = BraggStructure::new(
+        9,
+        0.5,
+        (470.0, 740.0),
+        0.06,
+        0.9,
+        0.5,
+        0.1,
+        Vec3::new(0.0, 0.6, 0.8),
+    );
+    let posed = opal_structure(77).rotated(Mat3::from_rotation_y(0.9) * Mat3::from_rotation_x(1.2));
+    let fine = BraggStructure::new(31, 0.05, (440.0, 680.0), 0.05, 0.5, 0.6, 0.03, Vec3::ZERO);
+    let coarse = BraggStructure::new(32, 1.5, (440.0, 680.0), 0.05, 0.5, 0.6, 0.03, Vec3::ZERO);
+    vec![opal, lab, posed, fine, coarse]
+}
+
+/// 20,000 points inside and around a stone-sized box: hashed coordinates, and every fourth point
+/// a corner or a face of the cells (multiples of `cell_size`).
+fn search_points(cell_size: f32) -> Vec<Vec3> {
+    use crate::optics::raytracer::sampling::hash_u32;
+
+    let unit =
+        |i: u32| hash_u32(i.wrapping_mul(0x9E37_79B9) ^ 0x5bd1_e995) as f32 / 4_294_967_295.0;
+    (0..20_000u32)
+        .map(|i| {
+            let coordinate = |axis: u32| (unit(i * 3 + axis) - 0.5) * 12.0;
+            let mut p = Vec3::new(coordinate(0), coordinate(1), coordinate(2));
+            if i % 4 == 0 {
+                // Snap one to three axes onto a cell face.
+                let axes = 1 + (i / 4) % 3;
+                for axis in 0..axes as usize {
+                    p[axis] = (p[axis] / cell_size).round() * cell_size;
+                }
+            }
+            p
+        })
+        .collect()
+}
+
+/// The 27-cell search written out with `seed_point`, the reference for `domain_at`.
+fn domain_at_reference(structure: &BraggStructure, p: Vec3) -> super::domains::Domain {
+    let p = structure.to_lattice(p);
+    let home = cell_of(structure.cell_size, p);
+    let mut best = home;
+    let mut best_d2 = f32::INFINITY;
+    for dx in -1..=1 {
+        for dy in -1..=1 {
+            for dz in -1..=1 {
+                let cell = [home[0] + dx, home[1] + dy, home[2] + dz];
+                let d2 = (seed_point(structure, cell) - p).length_squared();
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best = cell;
+                }
+            }
+        }
+    }
+    domain_of_cell(structure, best)
+}
+
+#[test]
+fn the_domain_search_finds_the_domain_of_the_reference_loop() {
+    for structure in search_structures() {
+        for p in search_points(structure.cell_size) {
+            assert_eq!(domain_at(&structure, p), domain_at_reference(&structure, p));
+        }
+    }
+}
+
+#[test]
+fn active_domain_at_is_domain_at_without_the_gaps() {
+    for structure in search_structures() {
+        let mut gaps = 0u32;
+        for p in search_points(structure.cell_size) {
+            let d = domain_at(&structure, p);
+            if d.active {
+                assert_eq!(active_domain_at(&structure, p), Some(d));
+            } else {
+                gaps += 1;
+                assert_eq!(active_domain_at(&structure, p), None);
+            }
+        }
+        assert!(gaps > 0, "the structure has clear gaps to compare");
     }
 }
 

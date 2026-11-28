@@ -321,7 +321,7 @@ export component FilterPanel inherits PopupWindow {
                     spacing: 6px;
                     alignment: space-between;
                     Text {
-                        text: "Centre " + (Math.round(LibraryModel.ri_tolerance_center * 1000) / 1000)
+                        text: "Center " + (Math.round(LibraryModel.ri_tolerance_center * 1000) / 1000)
                             + " \u{b1} " + (Math.round(LibraryModel.ri_tolerance_value * 1000) / 1000);
                         font-size: 11px;
                         font-weight: 700;
@@ -344,7 +344,7 @@ export component FilterPanel inherits PopupWindow {
                         }
                         use_current_touch := TouchButton {
                             label: "Use Current Material";
-                            hint: "Set the centre to the refractive index of the material the viewport is showing.";
+                            hint: "Set the center to the refractive index of the material the viewport is showing.";
                             ring_radius: 3px;
                             clicked => {
                                 LibraryModel.ri_tolerance_center = LibraryModel.ri_material_default;
@@ -353,12 +353,12 @@ export component FilterPanel inherits PopupWindow {
                         }
                     }
                 }
-                Text { text: "Centre"; font-size: 9px; color: Theme.text-muted; }
+                Text { text: "Center"; font-size: 9px; color: Theme.text-muted; }
                 Slider {
                     minimum: LibraryModel.ri_bounds_min;
                     maximum: LibraryModel.ri_bounds_max;
                     value <=> LibraryModel.ri_tolerance_center;
-                    accessible-label: "RI Match Centre";
+                    accessible-label: "RI Match Center";
                     changed => { LibraryModel.filters_changed(); }
                 }
                 Text { text: "Tolerance (\u{b1})"; font-size: 9px; color: Theme.text-muted; }
@@ -399,7 +399,7 @@ export component FilterPanel inherits PopupWindow {
             text: "My Designs Only";
             hint: RemoteWorkerModel.library_is_remote
                 ? "\"My designs\" applies to the library on this computer only."
-                : "Show only the designs you imported yourself, not the wider catalogue.";
+                : "Show only the designs you imported yourself, not the wider catalog.";
             checked: LibraryModel.local_only_filter;
             enabled: !RemoteWorkerModel.library_is_remote;
             toggled => {

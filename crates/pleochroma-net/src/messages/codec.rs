@@ -3,6 +3,20 @@
 //!
 //! These three items are the part every other submodule (`hello`, `render`, `stream`)
 //! depends on; none of them depends on another submodule.
+//!
+//! # A frame holds exactly one message
+//!
+//! Every reader here refuses a frame with bytes after the decoded value
+//! ([`NetError::TrailingBytes`]). `postcard` is not self-describing, and its `from_bytes` stops
+//! after the value: a frame of another message family whose first bytes happen to decode as the
+//! expected type would otherwise pass as that type. (A `StreamEvent::CapabilityChanged` sent
+//! between requests starts with variant index 8, and index 8 of `LibraryResponse` is a unit
+//! variant.) Refused, such a frame is a connection error and the caller reconnects, instead of
+//! reading every later reply one request late.
+//!
+//! The handshake is the one place with bytes after a value, the capability marker of
+//! `super::zoning`. It does not use these readers: a server decodes `HELLO` with
+//! `crate::handshake::read_hello`, a client decodes `WELCOME` in `crate::client::handshake`.
 
 use crate::framing::{self, FramingError};
 use serde::{Serialize, de::DeserializeOwned};
@@ -21,6 +35,11 @@ pub enum NetError {
     /// A payload-carrying `StreamEvent` was handed no payload, or another variant was
     /// handed one; writing it would desynchronise the stream.
     PayloadPresenceMismatch,
+    /// A frame decoded as the expected message and `extra` bytes were left over: it is not
+    /// that message (see the module docs).
+    TrailingBytes {
+        extra: usize,
+    },
 }
 
 impl std::fmt::Display for NetError {
@@ -38,11 +57,25 @@ impl std::fmt::Display for NetError {
                 f,
                 "a payload-carrying stream event needs a payload and every other variant must not have one"
             ),
+            Self::TrailingBytes { extra } => write!(
+                f,
+                "the frame holds {extra} more bytes than the expected message: it is another kind of message"
+            ),
         }
     }
 }
 
-impl std::error::Error for NetError {}
+impl std::error::Error for NetError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Framing(e) => Some(e),
+            Self::Postcard(e) => Some(e),
+            Self::FramePayloadLenMismatch { .. }
+            | Self::PayloadPresenceMismatch
+            | Self::TrailingBytes { .. } => None,
+        }
+    }
+}
 
 impl From<FramingError> for NetError {
     fn from(e: FramingError) -> Self {
@@ -58,9 +91,8 @@ impl From<postcard::Error> for NetError {
 
 /// Encodes `msg` with `postcard` and writes it as one length-prefixed frame.
 ///
-/// Works for any `Serialize` message that isn't the raw-bytes `FRAME`/`PREVIEW` case
-/// (see [`super::stream::write_frame_message`]/[`super::stream::write_preview_message`]
-/// for those).
+/// Works for any `Serialize` message that isn't a payload-carrying stream event (see
+/// [`super::stream::write_stream_event`] for those).
 ///
 /// # Errors
 ///
@@ -75,17 +107,73 @@ pub fn write_message<W: std::io::Write, T: Serialize>(
     Ok(())
 }
 
+/// Encodes `msg` with `postcard` and writes it as one length-prefixed frame, refusing a
+/// message longer than [`framing::MAX_CONTROL_FRAME_LEN`] before anything is written.
+///
+/// The write-side twin of [`read_control_message`]: every control reader refuses a frame
+/// above that bound, so a message that cannot be read back is not sent (it would cost the
+/// connection at the receiver).
+///
+/// # Errors
+///
+/// Returns [`NetError::Postcard`] if `msg` fails to serialize, and
+/// [`NetError::Framing`] with [`FramingError::FrameTooLarge`] if the encoding is longer than
+/// the control bound, or if writing the frame fails.
+pub fn write_control_message<W: std::io::Write, T: Serialize>(
+    writer: &mut W,
+    msg: &T,
+) -> Result<(), NetError> {
+    let bytes = postcard::to_allocvec(msg)?;
+    write_control_frame(writer, &bytes)
+}
+
+/// Writes already-encoded `bytes` as one length-prefixed frame, refusing more than
+/// [`framing::MAX_CONTROL_FRAME_LEN`] before anything is written.
+///
+/// For a writer that builds the encoding itself (see [`write_control_message`] for the rest).
+///
+/// # Errors
+///
+/// [`NetError::Framing`] with [`FramingError::FrameTooLarge`] above the bound, or if writing
+/// the frame fails.
+pub fn write_control_frame<W: std::io::Write>(
+    writer: &mut W,
+    bytes: &[u8],
+) -> Result<(), NetError> {
+    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    if len > framing::MAX_CONTROL_FRAME_LEN {
+        return Err(FramingError::FrameTooLarge {
+            len,
+            max: framing::MAX_CONTROL_FRAME_LEN,
+        }
+        .into());
+    }
+    framing::write_frame(writer, bytes)?;
+    Ok(())
+}
+
+/// Decodes `bytes` as exactly one `T`: every byte must belong to the value (see the module
+/// docs).
+fn decode_exact<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, NetError> {
+    let (msg, rest) = postcard::take_from_bytes::<T>(bytes)?;
+    if rest.is_empty() {
+        Ok(msg)
+    } else {
+        Err(NetError::TrailingBytes { extra: rest.len() })
+    }
+}
+
 /// Reads one length-prefixed frame and `postcard`-decodes it as `T`. The inverse of
 /// [`write_message`].
 ///
 /// # Errors
 ///
-/// Returns [`NetError::Framing`] if reading the frame fails, or [`NetError::Postcard`]
-/// if the frame's bytes don't decode as `T`.
+/// Returns [`NetError::Framing`] if reading the frame fails, [`NetError::Postcard`]
+/// if the frame's bytes don't decode as `T`, or [`NetError::TrailingBytes`] if bytes follow
+/// the decoded value.
 pub fn read_message<R: std::io::Read, T: DeserializeOwned>(reader: &mut R) -> Result<T, NetError> {
     let bytes = framing::read_frame(reader)?;
-    let msg = postcard::from_bytes(&bytes)?;
-    Ok(msg)
+    decode_exact(&bytes)
 }
 
 /// Reads one length-prefixed frame and `postcard`-decodes it as `T`, exactly like
@@ -99,14 +187,14 @@ pub fn read_message<R: std::io::Read, T: DeserializeOwned>(reader: &mut R) -> Re
 /// # Errors
 ///
 /// Returns [`NetError::Framing`] if reading the frame fails (including exceeding
-/// `max`), or [`NetError::Postcard`] if the frame's bytes don't decode as `T`.
+/// `max`), [`NetError::Postcard`] if the frame's bytes don't decode as `T`, or
+/// [`NetError::TrailingBytes`] if bytes follow the decoded value.
 pub fn read_message_bounded<R: std::io::Read, T: DeserializeOwned>(
     reader: &mut R,
     max: u32,
 ) -> Result<T, NetError> {
     let bytes = framing::read_frame_bounded(reader, max)?;
-    let msg = postcard::from_bytes(&bytes)?;
-    Ok(msg)
+    decode_exact(&bytes)
 }
 
 /// Reads one control message bounded by [`framing::MAX_CONTROL_FRAME_LEN`].
@@ -129,17 +217,83 @@ pub fn read_control_message<R: std::io::Read, T: DeserializeOwned>(
 ///
 /// # Errors
 ///
-/// [`NetError::Postcard`] if the bytes don't decode as `T`.
+/// [`NetError::Postcard`] if the bytes don't decode as `T`, [`NetError::TrailingBytes`] if
+/// bytes follow the decoded value.
 pub fn decode_control_frame<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, NetError> {
-    Ok(postcard::from_bytes(bytes)?)
+    decode_exact(bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        super::{PROTOCOL_VERSION, hello::Hello},
+        super::{PROTOCOL_VERSION, StreamEvent, hello::Hello},
         *,
     };
+    use crate::library::{LibraryRequest, LibraryResponse};
+
+    /// A coordinator writes `CAPABILITY_CHANGED` between requests on the connection that also
+    /// answers library requests. Both it and `LibraryResponse::DesignSourceNotAvailable` are
+    /// variant 8 of their family, so a lenient decode read the notice as that reply and left
+    /// the true reply queued for the next request.
+    #[test]
+    fn a_stream_event_is_not_read_as_a_library_reply() {
+        let mut wire = Vec::new();
+        write_message(&mut wire, &StreamEvent::CapabilityChanged { render: None }).unwrap();
+        write_message(&mut wire, &LibraryResponse::NotFound).unwrap();
+
+        let mut reader = std::io::Cursor::new(wire);
+        let first = read_message::<_, LibraryResponse>(&mut reader);
+        assert!(
+            matches!(first, Err(NetError::TrailingBytes { extra: 1 })),
+            "the notice must not pass as a reply, got {first:?}"
+        );
+    }
+
+    #[test]
+    fn every_reader_refuses_bytes_after_the_message() {
+        let mut body = postcard::to_allocvec(&LibraryRequest::FilterOptions).unwrap();
+        body.push(0);
+        let mut wire = Vec::new();
+        framing::write_frame(&mut wire, &body).unwrap();
+
+        let trailing = |result: Result<LibraryRequest, NetError>| {
+            matches!(result, Err(NetError::TrailingBytes { extra: 1 }))
+        };
+        assert!(trailing(read_message(&mut wire.as_slice())));
+        assert!(trailing(read_message_bounded(&mut wire.as_slice(), 4096)));
+        assert!(trailing(read_control_message(&mut wire.as_slice())));
+        assert!(trailing(decode_control_frame(&body)));
+    }
+
+    #[test]
+    fn write_control_message_refuses_a_message_a_control_reader_would_refuse() {
+        // A `String` encodes as a varint length and the bytes: one byte over the bound.
+        let too_long = "x".repeat(framing::MAX_CONTROL_FRAME_LEN as usize);
+        let mut wire = Vec::new();
+        let err = write_control_message(&mut wire, &too_long).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                NetError::Framing(FramingError::FrameTooLarge { max, .. })
+                    if max == framing::MAX_CONTROL_FRAME_LEN
+            ),
+            "{err:?}"
+        );
+        assert!(wire.is_empty(), "nothing is written before the refusal");
+
+        let fits = "x".repeat(1000);
+        write_control_message(&mut wire, &fits).unwrap();
+        let back: String = read_control_message(&mut wire.as_slice()).unwrap();
+        assert_eq!(back, fits);
+    }
+
+    #[test]
+    fn a_net_error_names_its_cause() {
+        use std::error::Error as _;
+        let err = NetError::from(FramingError::FrameTooLarge { len: 9, max: 8 });
+        assert!(err.source().is_some());
+        assert!(NetError::TrailingBytes { extra: 1 }.source().is_none());
+    }
 
     #[test]
     fn read_control_message_refuses_a_frame_over_one_mebibyte() {

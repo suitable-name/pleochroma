@@ -406,7 +406,7 @@ fn commit_plain_design(
 /// reset.
 ///
 /// The refresh here is not deferred, so the viewport is claimed (or a background solve is on
-/// its way) when this returns. The caller then reports the landing, which shows the Edit view
+/// its way) when this returns. The caller then reports the landing, which shows the Design place
 /// unless the file came from the command line (`open_native::dispatch_picked`).
 fn finish_state_replace(
     ui: &MainWindow,

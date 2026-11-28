@@ -1,17 +1,16 @@
 //! Absorption and pleochroism checks.
 //!
-//! Covers `spectral_absorption` (both band shapes), `pleochroic_channel_alpha` (uniaxial:
-//! `alpha_beta = None`), the isotropic eigenmode midpoint (`isotropic_channel_alpha` in
-//! WGSL), and the uniaxial `assigned_mode_alpha` (via `assigned_mode_e_field_uniaxial`).
+//! Covers `spectral_absorption` (both band shapes), the isotropic eigenmode midpoint
+//! (`isotropic_channel_alpha` in WGSL), and the uniaxial `assigned_mode_alpha` (via
+//! `assigned_mode_e_field_uniaxial`).
 
 use crate::{
     optics::{
         birefringence::{
             AbsorptionTensor3, BirefringenceParams, assigned_mode_alpha,
-            assigned_mode_e_field_uniaxial, pleochroic_channel_alpha,
+            assigned_mode_e_field_uniaxial,
         },
         materials::GemMaterial,
-        polarization::StokesVector,
         raytracer::spectral_absorption,
     },
     renderer::gpu::compute,
@@ -70,15 +69,17 @@ fn build_absorption_cases() -> Vec<(
     let materials = GemMaterial::all_materials();
     let mut band_sets: Vec<Vec<AbsorptionBand>> = Vec::new();
     for name in ["Ruby", "Sapphire", "Emerald", "Spinel"] {
-        if let Some(m) = materials.iter().find(|m| m.name == name) {
-            for wavelength_bands in [&m.absorption.o_ray, &m.absorption.e_ray] {
-                band_sets.push(wavelength_bands.clone());
-                let energy_bands: Vec<AbsorptionBand> = wavelength_bands
-                    .iter()
-                    .map(|b| AbsorptionBand::energy(b.center_nm, b.width_nm * 8.0, b.peak))
-                    .collect();
-                band_sets.push(energy_bands);
-            }
+        let m = materials
+            .iter()
+            .find(|m| m.name == name)
+            .unwrap_or_else(|| panic!("the absorption bank needs the built-in material {name}"));
+        for wavelength_bands in [&m.absorption.o_ray, &m.absorption.e_ray] {
+            band_sets.push(wavelength_bands.clone());
+            let energy_bands: Vec<AbsorptionBand> = wavelength_bands
+                .iter()
+                .map(|b| AbsorptionBand::energy(b.center_nm, b.width_nm * 8.0, b.peak))
+                .collect();
+            band_sets.push(energy_bands);
         }
     }
     band_sets.push(vec![
@@ -143,7 +144,8 @@ fn build_absorption_cases() -> Vec<(
 ///
 /// # Panics
 ///
-/// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches.
+/// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches,
+/// or if a built-in material the bank is built from no longer exists.
 #[must_use]
 pub fn run_absorption(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<AbsorptionCase> {
     let with_bands = build_absorption_cases();
@@ -198,10 +200,14 @@ pub fn run_absorption(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<
 }
 
 // ---------------------------------------------------------------------------------
-// pleochroic_channel_alpha
+// isotropic_channel_alpha
 // ---------------------------------------------------------------------------------
 
-/// One input case for the pleochroic check.
+/// One input case for the isotropic channel-alpha check.
+///
+/// The record keeps the layout of the WGSL `PleochroicCase`; the kernel reads only the two
+/// coefficients, the c axis and the two eigen polarizations. The three `_unused_*` slots are the
+/// WGSL record's `s_axis`, `propagation_dir` and `stokes`, which no kernel reads.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct PleochroicCase {
@@ -211,15 +217,13 @@ pub struct PleochroicCase {
     _pad1: f32,
     c_axis: [f32; 3],
     _pad2: f32,
-    s_axis: [f32; 3],
-    _pad3: f32,
-    propagation_dir: [f32; 3],
-    _pad4: f32,
+    _unused_s_axis: [f32; 4],
+    _unused_propagation_dir: [f32; 4],
     eigen_a: [f32; 3],
     _pad5: f32,
     eigen_b: [f32; 3],
     _pad6: f32,
-    stokes: [f32; 4],
+    _unused_stokes: [f32; 4],
 }
 
 const PLEOCHROIC_ULP_BUDGET: u32 = 48;
@@ -236,39 +240,32 @@ fn build_pleochroic_cases() -> Vec<PleochroicCase> {
     ];
     let alphas = [(0.0f32, 0.0f32), (1.0, 1.0), (0.5, 2.0), (3.0, 0.2)];
     for &c_axis in &dirs {
-        for &s_axis in &dirs {
-            for &prop in &dirs {
-                for &(alpha_o, alpha_e) in &alphas {
-                    let eigen_a = BirefringenceParams::ordinary_eigen_polarization(prop, c_axis);
-                    let eigen_b =
-                        BirefringenceParams::extraordinary_eigen_polarization(prop, c_axis);
-                    for s in [STOKES_SAMPLES[0], STOKES_SAMPLES[4]] {
-                        cases.push(PleochroicCase {
-                            alpha_o,
-                            alpha_e,
-                            _pad0: 0.0,
-                            _pad1: 0.0,
-                            c_axis: c_axis.to_array(),
-                            _pad2: 0.0,
-                            s_axis: s_axis.to_array(),
-                            _pad3: 0.0,
-                            propagation_dir: prop.to_array(),
-                            _pad4: 0.0,
-                            eigen_a: eigen_a.to_array(),
-                            _pad5: 0.0,
-                            eigen_b: eigen_b.to_array(),
-                            _pad6: 0.0,
-                            stokes: s,
-                        });
-                    }
-                }
+        for &prop in &dirs {
+            for &(alpha_o, alpha_e) in &alphas {
+                let eigen_a = BirefringenceParams::ordinary_eigen_polarization(prop, c_axis);
+                let eigen_b = BirefringenceParams::extraordinary_eigen_polarization(prop, c_axis);
+                cases.push(PleochroicCase {
+                    alpha_o,
+                    alpha_e,
+                    _pad0: 0.0,
+                    _pad1: 0.0,
+                    c_axis: c_axis.to_array(),
+                    _pad2: 0.0,
+                    _unused_s_axis: [0.0; 4],
+                    _unused_propagation_dir: [0.0; 4],
+                    eigen_a: eigen_a.to_array(),
+                    _pad5: 0.0,
+                    eigen_b: eigen_b.to_array(),
+                    _pad6: 0.0,
+                    _unused_stokes: STOKES_SAMPLES[0],
+                });
             }
         }
     }
     cases
 }
 
-/// Dispatches the standalone pleochroism kernel `entry_point` over `cases` and reads back
+/// Dispatches the standalone isotropic-alpha kernel `entry_point` over `cases` and reads back
 /// one `f32` per case.
 fn dispatch_pleochroic(
     ctx: &crate::renderer::gpu::GpuContext,
@@ -309,19 +306,19 @@ fn dispatch_pleochroic(
     compute::readback(&ctx.device, &ctx.queue, &out_buf, total)
 }
 
-/// Checks the pleochroic and isotropic channel-alpha kernels against their CPU twins.
+/// Checks the isotropic channel-alpha kernel against its CPU twin.
 ///
-/// Covers `pleochroic_channel_alpha` (degree-of-polarization blend) and the isotropic
-/// eigenmode midpoint (Stokes-independent) over one case bank. The bank includes
-/// `alpha_o != alpha_e` tensors, where the midpoint and the polarized blend differ.
+/// Covers the isotropic eigenmode midpoint (`isotropic_channel_alpha`, Stokes-independent). The
+/// bank includes `alpha_o != alpha_e` tensors.
 #[must_use]
-pub fn run_pleochroic(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<PleochroicCase> {
+pub fn run_isotropic_alpha(
+    ctx: &crate::renderer::gpu::GpuContext,
+) -> UlpCheckResult<PleochroicCase> {
     let cases = build_pleochroic_cases();
-    let gpu_out = dispatch_pleochroic(ctx, "pleochroic_main", &cases);
     let gpu_isotropic = dispatch_pleochroic(ctx, "isotropic_alpha_main", &cases);
 
     let mut acc = UlpAccumulator::new(
-        "pleochroic_channel_alpha",
+        "isotropic_channel_alpha",
         PLEOCHROIC_ULP_BUDGET,
         PLEOCHROIC_ABS_FLOOR,
     );
@@ -333,24 +330,6 @@ pub fn run_pleochroic(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<
             tensor.quadratic_form(Vec3::from_array(case.eigen_b)),
         );
         acc.record(case, "isotropic alpha", cpu_isotropic, gpu_isotropic[idx]);
-        let s = StokesVector::new(
-            case.stokes[0],
-            case.stokes[1],
-            case.stokes[2],
-            case.stokes[3],
-        );
-        let cpu = pleochroic_channel_alpha(
-            case.alpha_o,
-            case.alpha_e,
-            None, // GPU never sees a biaxial material -- see spectral_transport.wgsl's doc comment
-            Vec3::from_array(case.c_axis),
-            Vec3::from_array(case.s_axis),
-            Vec3::from_array(case.propagation_dir),
-            Vec3::from_array(case.eigen_a),
-            Vec3::from_array(case.eigen_b),
-            &s,
-        );
-        acc.record(case, "alpha", cpu, gpu_out[idx]);
     }
     acc.finish()
 }
@@ -358,8 +337,7 @@ pub fn run_pleochroic(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<
 // ---------------------------------------------------------------------------------
 // assigned_mode_alpha_uniaxial: optics::birefringence::assigned_mode_alpha with
 // assigned_mode_e_field_uniaxial, evaluated against an AbsorptionTensor3::uniaxial tensor.
-// This is the anisotropic branch of the interior transport path. `run_pleochroic` above
-// stays a separate check.
+// This is the anisotropic branch of the interior transport path.
 // ---------------------------------------------------------------------------------
 
 /// One input case for the assigned mode alpha uniaxial check.

@@ -109,7 +109,9 @@ fn surf_custom_angle_deg(word: u32) -> f32 {
     return f32((word >> 20u) & 0x3ffu) * (180.0 / 1023.0);
 }
 
-// `FacetSurface::with_rq_at_least`'s quantiser: `(value * scale).round().clamp(0, max)`.
+// `FacetSurface::with_rq_at_least`'s quantiser, `(value * scale).round().clamp(0, max)`, as
+// `floor(x + 0.5)`: it differs from `round` for an `x` just below a half (`x + 0.5` rounds up to
+// the next integer in f32) and for a negative half, which the clamp sends to 0 either way.
 fn surf_quantise(value: f32, scale: f32, max_code: f32) -> u32 {
     return u32(clamp(floor(value * scale + 0.5), 0.0, max_code));
 }
@@ -309,7 +311,7 @@ struct SurfRefract {
 
 // `refract_about`; `ok == false` past the critical angle.
 fn surf_refract_about(i: vec3<f32>, m: vec3<f32>, n1: f32, n2: f32) -> SurfRefract {
-    var out: SurfRefract;
+    var out = SurfRefract();
     out.ok = false;
     out.dir = vec3<f32>(0.0, 0.0, 0.0);
     let eta = n1 / n2;
@@ -461,7 +463,7 @@ fn ground_alpha_node(i: u32) -> f32 {
 
 // The cell of `ground_albedo(alpha, cos_i, eta_rel)`.
 fn ground_albedo_cell(alpha: f32, cos_i: f32, eta_rel: f32) -> GroundCell {
-    var cell: GroundCell;
+    var cell = GroundCell();
     // `bracket` on the alpha nodes.
     cell.a0 = 0u;
     cell.ta = 0.0;
@@ -542,7 +544,7 @@ fn ground_frame_new(normal: vec3<f32>, across: vec3<f32>, has_across: bool) -> G
     if (!found) {
         t = frosted_orthonormal_basis(normal).t;
     }
-    var frame: GroundFrame;
+    var frame = GroundFrame();
     frame.t = t;
     frame.b = cross(normal, t);
     frame.n = normal;
@@ -581,7 +583,7 @@ fn ground_ctx_new(
     cos_i: f32,
     sin2_t: f32,
 ) -> GroundCtx {
-    var ctx: GroundCtx;
+    var ctx = GroundCtx();
     ctx.frame = ground_frame_new(normal, across, has_across);
     var i = ground_to_local(ctx.frame, -k_in);
     i.z = max(i.z, SURF_MIN_COSINE);
@@ -634,7 +636,7 @@ struct GroundSample {
 fn ground_sample(ctx: GroundCtx, u1: f32, u2: f32, u_branch: f32) -> GroundSample {
     let i = ctx.i;
     let is_refl = u_branch < ctx.r_sel;
-    var out: GroundSample;
+    var out = GroundSample();
     out.branch_prob = 1.0 - ctx.r_sel;
     if (is_refl) {
         out.branch_prob = ctx.r_sel;
@@ -684,7 +686,7 @@ struct GroundEval {
 
 // `GroundCtx::eval`.
 fn ground_eval(ctx: GroundCtx, o_world: vec3<f32>, is_refl: bool) -> GroundEval {
-    var out: GroundEval;
+    var out = GroundEval();
     out.ok = false;
     out.weight = 0.0;
     out.pdf = 0.0;

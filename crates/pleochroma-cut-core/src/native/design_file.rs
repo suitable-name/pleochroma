@@ -1,119 +1,52 @@
-//! Conversions between a [`Design`] and the self-contained `.psdd` design file
-//! ([`pleochroma_formats::native::design::DesignFile`]).
+//! Conversions from a [`Design`] to the self-contained `.psdd` design file
+//! ([`pleochroma_formats::native::design::DesignFile`]). The reading side is
+//! [`super::design_load`].
 //!
 //! The per-field conversions live in [`super::convert`], so a design survives
 //! `Design -> file -> Design` unchanged, including one that came from a catalogue
-//! `.asc`. Every tier is written in full with its stable tier id; notes, cheater
-//! offsets and targets travel inside the tier's own record, never matched to a tier by
-//! array position.
+//! `.asc` and its refractive-index range choice (stored in `[meta]`). Every tier is
+//! written in full with its stable tier id; notes, cheater offsets and targets travel
+//! inside the tier's own record, never matched to a tier by array position.
 
 use super::{
     convert::{
-        SaveExtras, concave_tier_tables, external_proportions_from_source,
-        material_selection_from_table, material_table_from_selection, preform_spec_from_table,
+        concave_tier_tables, material_selection_from_table, material_table_from_selection,
         preform_table_from_spec, source_table_from_proportions, tier_table_from_tier,
     },
-    effects_io::{
-        apply_tier_surfaces, inclusion_table, inclusions_from_table, structure_from_table,
-        structure_table, surface_columns,
-    },
-    load::{
-        MaterialResolution, apply_tier_frosting, apply_tier_ids_and_targets, apply_tier_meet_picks,
-        apply_tier_relations, cheater_offsets_from_native, material_resolution_of,
-        raw_tier_frosting_from_native, raw_tier_ids_from_native, raw_tier_meet_picks_from_native,
-        raw_tier_relations_from_native, raw_tier_targets_from_native, restore_concave_tiers,
-        tier_from_table_with_full_geometry, tier_notes_from_native,
-    },
+    effects_io::{inclusions_to_write, structure_to_write, surface_columns_to_write},
+    snapshot::check_custom_snapshot,
     unknown_keys::UnknownFileKeys,
+    variant_io::parked_variant_still_applies,
 };
 use crate::{
     crystal_axis::CrystalAxisPlan,
     design::{
-        Design, EdgeAbrasionEffects, ScheduleMeta, StoneRenderEffects, TierFrosting, TierId,
-        TierMeetPick, TierRelation,
+        Design, ScheduleMeta, StoneRenderEffects, TierFrosting, TierId, TierMeetPick, TierRelation,
     },
 };
 use pleochroma::geometry::stone_metrics::ExternalProportions;
 use pleochroma_formats::native::{
-    CustomMaterialSnapshot, HistoryTable, MeetPickFacetTable, SourceTable, TierTable,
+    CustomMaterialSnapshot, HistoryTable, MeetPickFacetTable, SourceTable,
     design::{
-        self, AttachmentBlob, DesignFile, DesignFileError, DesignMetadata, RenderEffectsTable,
-        ScheduleTable, attachment_blobs,
+        self, AttachmentBlob, CrystalAxisPlanTable, DesignFile, DesignFileError, DesignMetadata,
+        RenderEffectsTable, RiRangeChoice, ScheduleTable,
     },
 };
-use std::{fmt, sync::Arc};
 
 /// The most history entries a design file keeps; the newest are retained.
 pub const DESIGN_HISTORY_LIMIT: usize = 200;
-
-/// Why a design file could not be turned into a [`Design`].
-#[derive(Debug)]
-pub enum DesignLoadError {
-    /// The text is not a valid design file (see [`DesignFileError`]).
-    File(DesignFileError),
-    /// A tier has no `angle_deg` or `indices` (only reachable from a hand-built
-    /// [`DesignFile`]; [`design::parse`] already refuses such a file).
-    TierMissingGeometry {
-        /// Zero-based position of the tier in the file.
-        index: usize,
-    },
-    /// A concave tier names a tool or motion this build does not know, or holds a
-    /// value that fails validation (an out-of-range angle or index, a name that
-    /// clashes with a flat tier). Refused rather than repaired: the file is the
-    /// only copy of what the cutter authored.
-    ConcaveTier {
-        /// Zero-based position among the concave tiers in the file.
-        index: usize,
-        /// What is wrong with it.
-        reason: String,
-    },
-    /// A tier's `angle_relation` cannot be read or satisfied: the text is not
-    /// canonical, it names a tier the file does not have, tiers read each other in a
-    /// loop, or the result is not a facet angle. Refused rather than repaired, like a
-    /// concave tier.
-    Relation {
-        /// Zero-based position of the tier in the file.
-        index: usize,
-        /// What is wrong with it.
-        reason: String,
-    },
-}
-
-impl fmt::Display for DesignLoadError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::File(e) => write!(f, "{e}"),
-            Self::TierMissingGeometry { index } => write!(
-                f,
-                "tier {} has no recorded angle/indices to rebuild it from",
-                index + 1
-            ),
-            Self::ConcaveTier { index, reason } => {
-                write!(f, "concave tier {} is not usable: {reason}", index + 1)
-            }
-            Self::Relation { index, reason } => {
-                write!(
-                    f,
-                    "the relation for tier {} is not usable: {reason}",
-                    index + 1
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for DesignLoadError {}
 
 /// What a design file carries besides the [`Design`] itself and its printed
 /// proportions: the custom-material snapshot, the history trail, the `[meta]`
 /// descriptive table and the byte-exact attachments.
 ///
-/// `Default` is "none of it". Convert from [`SaveExtras`] with
-/// `DesignExtras::from(&save_extras)` (which carries the snapshot and history only).
+/// `Default` is "none of it".
 #[derive(Debug, Clone, Default)]
 pub struct DesignExtras<'a> {
-    /// Snapshot of a custom material the design names; see
-    /// [`SaveExtras::custom_material`].
+    /// See [`CustomMaterialSnapshot`]. `Some` only when `design.material.name` names a custom
+    /// material (not a built-in [`pleochroma::optics::materials::GemMaterial::by_name`] preset)
+    /// that the caller's catalogue resolved. This crate has no catalogue to check that, so the
+    /// caller must get it right.
     pub custom_material: Option<&'a CustomMaterialSnapshot>,
     /// Edit trail, oldest first; the newest [`DESIGN_HISTORY_LIMIT`] are written.
     pub history_entries: &'a [String],
@@ -123,42 +56,6 @@ pub struct DesignExtras<'a> {
     /// Files kept byte for byte, written in this order; limits (names, 64 MiB total)
     /// are checked by [`design::to_string`].
     pub attachments: &'a [AttachmentBlob],
-}
-
-impl<'a> From<&SaveExtras<'a>> for DesignExtras<'a> {
-    fn from(extras: &SaveExtras<'a>) -> Self {
-        Self {
-            custom_material: extras.custom_material,
-            history_entries: extras.history_entries,
-            metadata: None,
-            attachments: &[],
-        }
-    }
-}
-
-/// Everything [`design_from_file`] found.
-#[derive(Debug)]
-pub struct LoadedDesign {
-    /// The loaded design.
-    pub design: Design,
-    /// Whether the material name is a built-in preset (see [`MaterialResolution`]).
-    pub material_resolution: MaterialResolution,
-    /// The printed proportions of the catalogue row the design came from, if any.
-    pub printed_proportions: Option<ExternalProportions>,
-    /// The custom-material snapshot, when the material is not a built-in preset and
-    /// the file carried one -- see [`super::gem_material_from_custom_snapshot`].
-    pub restorable_custom_material: Option<CustomMaterialSnapshot>,
-    /// The history trail, oldest first.
-    pub history_entries: Vec<String>,
-    /// The file's `draft` flag: the design did not solve when it was saved.
-    pub draft: bool,
-    /// The `[meta]` table (all fields unset when the file has none).
-    pub metadata: DesignMetadata,
-    /// The attachments with their bytes decoded and verified, in file order.
-    pub attachments: Vec<AttachmentBlob>,
-    /// What the loader set aside or repaired while reading the file, one sentence per item
-    /// (for example a saved meet pick it could not keep). Empty for a file read as written.
-    pub load_notes: Vec<String>,
 }
 
 fn schedule_table_from_meta(meta: &ScheduleMeta) -> ScheduleTable {
@@ -175,20 +72,12 @@ fn schedule_table_from_meta(meta: &ScheduleMeta) -> ScheduleTable {
     }
 }
 
-fn schedule_meta_from_table(table: &ScheduleTable) -> ScheduleMeta {
-    ScheduleMeta {
-        gemcad_version: table.gemcad_version.clone(),
-        gear_teeth: table.gear_teeth,
-        gear_reference_angle: table.gear_reference_angle,
-        symmetry_order: table.symmetry_order,
-        mirror: table.mirror,
-        refractive_index: table.refractive_index,
-        headers: table.headers.clone(),
-        footnotes: table.footnotes.clone(),
-    }
-}
-
-fn render_effects_table(effects: &StoneRenderEffects) -> RenderEffectsTable {
+/// The `[render_effects]` table of `effects`. `extras` is what the file this design was opened
+/// from held that this build could not hold whole (see [`UnknownFileKeys`]).
+fn render_effects_table(
+    effects: &StoneRenderEffects,
+    extras: Option<&UnknownFileKeys>,
+) -> RenderEffectsTable {
     RenderEffectsTable {
         inclusion_sigma_s: effects.inclusion_sigma_s,
         c_axis_override_enabled: effects.c_axis_override_enabled,
@@ -200,30 +89,16 @@ fn render_effects_table(effects: &StoneRenderEffects) -> RenderEffectsTable {
         edge_abrasion_width: effects.edge_abrasion.width,
         edge_abrasion_alpha: effects.edge_abrasion.alpha,
         edge_abrasion_halo_rq_nm: effects.edge_abrasion.halo_rq_nm,
-        inclusions: effects.inclusions.as_ref().map(inclusion_table),
-        structure: effects.structure.as_ref().map(structure_table),
-        unknown: toml::Table::new(),
+        inclusions: inclusions_to_write(
+            effects.inclusions.as_ref(),
+            extras.and_then(|keys| keys.inclusions.as_ref()),
+        ),
+        structure: structure_to_write(
+            effects.structure.as_ref(),
+            extras.and_then(|keys| keys.structure.as_ref()),
+        ),
+        unknown: extras.map_or_default(|keys| keys.render_effects.clone()),
     }
-}
-
-fn render_effects_from_table(table: &RenderEffectsTable) -> StoneRenderEffects {
-    StoneRenderEffects {
-        inclusion_sigma_s: table.inclusion_sigma_s,
-        c_axis_override_enabled: table.c_axis_override_enabled,
-        c_axis_tilt_deg: table.c_axis_tilt_deg,
-        c_axis_azimuth_deg: table.c_axis_azimuth_deg,
-        c_axis_second_azimuth_deg: table.c_axis_second_azimuth_deg,
-        girdle_frosted: table.girdle_frosted,
-        edge_rounding_radius: table.edge_rounding_radius,
-        inclusions: table.inclusions.as_ref().and_then(inclusions_from_table),
-        structure: table.structure.as_ref().and_then(structure_from_table),
-        edge_abrasion: EdgeAbrasionEffects {
-            width: table.edge_abrasion_width,
-            alpha: table.edge_abrasion_alpha,
-            halo_rq_nm: table.edge_abrasion_halo_rq_nm,
-        },
-    }
-    .sanitised()
 }
 
 /// The newest [`DESIGN_HISTORY_LIMIT`] entries of `entries`.
@@ -254,15 +129,47 @@ fn frosting_columns(frosting: Option<&TierFrosting>) -> (bool, Vec<f64>) {
     }
 }
 
+/// The `[crystal_axis_plan]` table to write for `plan`. `parked` is the table the opened file
+/// held: it is written back as read while the plan is still what the loader derived from it, and
+/// only its unknown keys stay once the plan has changed.
+fn plan_table_to_write(
+    plan: Option<&CrystalAxisPlan>,
+    parked: Option<&CrystalAxisPlanTable>,
+) -> Option<CrystalAxisPlanTable> {
+    let table = plan.map(CrystalAxisPlan::to_table);
+    let Some(parked) = parked else {
+        return table;
+    };
+    let held = Some(CrystalAxisPlan::from_table(parked)).filter(|record| !record.is_blank());
+    if plan == held.as_ref() {
+        return Some(parked.clone());
+    }
+    table.map(|mut table| {
+        table.unknown.clone_from(&parked.unknown);
+        table
+    })
+}
+
 fn build_file(
     design: &Design,
     source: Option<SourceTable>,
     custom: Option<&CustomMaterialSnapshot>,
     history: &[String],
 ) -> DesignFile {
+    let extras = design.file_extras.as_deref();
     // A design whose id list is not in step with its tiers (built by pushing onto
-    // `tiers` directly) gets one synthetic id per position, consistently.
+    // `tiers` directly) gets one synthetic id per position, consistently. Everything that is
+    // looked up by the tier's id is then left out together: relations, frosting, meet picks,
+    // targets and surfaces.
     let ids_in_step = design.tier_ids.len() == design.tiers.len();
+    if !ids_in_step {
+        tracing::debug!(
+            ids = design.tier_ids.len(),
+            tiers = design.tiers.len(),
+            "the tier ids are not in step with the tiers: relations, frosting, meet picks, \
+             targets and surfaces are not written"
+        );
+    }
     let tiers = design
         .tiers
         .iter()
@@ -274,12 +181,13 @@ fn build_file(
                 .unwrap_or(TierId(index as u64));
             let (frosted, frosted_facets) =
                 frosting_columns(ids_in_step.then(|| design.tier_frosting(index)).flatten());
+            let surface = ids_in_step.then(|| design.tier_surface(index)).flatten();
             tier_table_from_tier(
                 tier,
                 design.tier_notes.get(&index).cloned(),
                 design.cheater_offsets_deg.get(&index).copied(),
                 Some(id),
-                design.tier_target(index),
+                ids_in_step.then(|| design.tier_target(index)).flatten(),
             )
             .with_angle_deg(Some(tier.angle_deg))
             .with_angle_relation(
@@ -293,33 +201,54 @@ fn build_file(
                 ids_in_step
                     .then(|| design.tier_meet_pick(index))
                     .flatten()
-                    .map(meet_pick_columns)
-                    .unwrap_or_default(),
+                    .map_or_default(meet_pick_columns),
             )
-            .with_surface(surface_columns(design.tier_surface(index)))
+            .with_surface(surface_columns_to_write(
+                surface,
+                extras.and_then(|keys| keys.surfaces.get(&id)),
+            ))
         })
         .collect();
+    let mut material = material_table_from_selection(&design.material).with_custom(custom.cloned());
+    if let Some(extras) = extras {
+        match &extras.color_variant {
+            Some(parked)
+                if parked_variant_still_applies(
+                    parked,
+                    design.material.color_variant_override.is_some(),
+                    design.material.body_color_override,
+                ) =>
+            {
+                material.color_variant = Some(parked.clone());
+            }
+            Some(_) => {}
+            None => {
+                if let Some(variant) = material.color_variant.as_mut() {
+                    variant.unknown.clone_from(&extras.color_variant_keys);
+                }
+            }
+        }
+    }
     // The version follows the content (see the schema docs in `pleochroma_formats::native`).
     // A concave tier list needs version 2 at least.
     let file = DesignFile::new(
         preform_table_from_spec(&design.preform, design.preform_y_offset),
-        material_table_from_selection(&design.material).with_custom(custom.cloned()),
+        material,
         schedule_table_from_meta(&design.meta),
         design.girdle_diameter_mm,
         tiers,
     )
     .with_history(HistoryTable::new(bounded_history(history)))
     // Written only when an effect is on, so a design without effects keeps its bytes.
-    .with_render_effects(render_effects_table(&design.render_effects))
+    .with_render_effects(render_effects_table(&design.render_effects, extras))
     // Written only for a design the Rough Planner handed over, so other files keep their bytes.
-    .with_crystal_axis_plan(
-        design
-            .crystal_axis_plan
-            .as_ref()
-            .map(CrystalAxisPlan::to_table),
-    )
-    // Also sets `version = 2` and the frame, and only when the list is non-empty.
-    .with_concave_tiers(concave_tier_tables(design));
+    .with_crystal_axis_plan(plan_table_to_write(
+        design.crystal_axis_plan.as_ref(),
+        extras.and_then(|keys| keys.crystal_axis_plan.as_ref()),
+    ))
+    // Also sets `version = 2` and the frame, and only when the list is non-empty. The
+    // frame is the design's own, so a design opened as `v0` is saved as `v0`.
+    .with_concave_tiers_in(design.concave_frame.as_str(), concave_tier_tables(design));
     let file = with_unknown_keys(file, design);
     match source {
         Some(source) => file.with_source(source),
@@ -362,8 +291,10 @@ fn with_unknown_keys(mut file: DesignFile, design: &Design) -> DesignFile {
 /// `printed_proportions` becomes the `[source]` table (nothing is written when it is
 /// all-`None`). `extras` supplies the custom-material snapshot, the history trail
 /// (bounded to [`DESIGN_HISTORY_LIMIT`], newest kept), the `[meta]` table and the
-/// attachments. The `draft` flag is `false`; a caller that knows the design did not
-/// solve sets [`DesignFile::draft`] afterwards (or uses [`DesignFile::with_draft`]).
+/// attachments. A design whose [`Design::ri_range_choice`] is not `Off` writes it into the
+/// `[meta]` table it gets (an `Off` choice leaves the table as given). The `draft` flag is
+/// `false`; a caller that knows the design did not solve uses [`design_to_string_with_draft`]
+/// or sets [`DesignFile::draft`] and writes the file with [`design_file_to_string`].
 ///
 /// Infallible: `[meta]` and attachment limits are checked by [`design::to_string`]
 /// (and so by [`design_to_string`]), which is where an oversize or duplicate-named
@@ -374,22 +305,82 @@ pub fn design_to_file(
     printed_proportions: Option<&ExternalProportions>,
     extras: &DesignExtras<'_>,
 ) -> DesignFile {
-    build_file(
+    let mut meta = extras.metadata.cloned().unwrap_or_default();
+    if design.ri_range_choice != RiRangeChoice::Off {
+        meta.set_ri_range_choice(design.ri_range_choice);
+    }
+    let mut file = build_file(
         design,
         printed_proportions.map(source_table_from_proportions),
         extras.custom_material,
         extras.history_entries,
     )
-    .with_meta(extras.metadata.cloned().unwrap_or_default())
-    .with_attachments(extras.attachments)
+    .with_meta(meta)
+    .with_attachments(extras.attachments);
+    if let Some(keys) = design.file_extras.as_deref() {
+        for table in &mut file.attachments {
+            if let Some(unknown) = keys.attachments.get(&table.name) {
+                table.unknown.clone_from(unknown);
+            }
+        }
+    }
+    file
 }
 
-/// [`design_to_file`] plus [`design::to_string`]: the text to write to a `.psdd`
-/// file.
+/// What [`design_to_string`] and [`design_to_string_with_draft`] check of the design itself:
+/// the tier relations must evaluate and the concave tiers must be valid, so the file they
+/// write is one this build opens.
+fn check_design_for_save(design: &Design) -> Result<(), DesignFileError> {
+    design
+        .evaluate_relations()
+        .map_err(|error| DesignFileError::InvalidField {
+            field: "tiers.angle_relation",
+            reason: error.to_string(),
+        })?;
+    design
+        .validate_concave_tiers()
+        .map_err(|(index, error)| DesignFileError::InvalidField {
+            field: "concave_tiers",
+            reason: format!("concave tier {}: {error}", index + 1),
+        })
+}
+
+/// What the checked writers check of the material tables of `file`: the selection must read
+/// back as this build reads it, and a custom-material snapshot must hold usable numbers.
+fn check_file_material(file: &DesignFile) -> Result<(), DesignFileError> {
+    material_selection_from_table(&file.material)?;
+    if let Some(custom) = &file.material.custom {
+        check_custom_snapshot(custom)?;
+    }
+    Ok(())
+}
+
+/// [`design::to_string`] for a file built by [`design_to_file`], after a check.
+///
+/// The check covers what that
+/// function leaves to the writer: the material tables must read back as this build reads them
+/// (a color variant with a non-positive width or more bands than the GPU holds, a color
+/// pattern the codec refuses, a non-finite color, a custom-material snapshot with an unusable
+/// number). Every save of a design goes through this function or [`design_to_string`], so the
+/// file written is never one the reader refuses.
 ///
 /// # Errors
 ///
-/// [`DesignFileError::InvalidField`] for a `[meta]` value the reader would refuse,
+/// [`DesignFileError::InvalidField`] for a material table the reader would refuse or a `[meta]`
+/// value it would refuse, [`DesignFileError::Attachments`] for a bad, duplicate or oversize
+/// attachment, and [`DesignFileError::Serialize`] (in practice unreachable).
+pub fn design_file_to_string(file: &DesignFile) -> Result<String, DesignFileError> {
+    check_file_material(file)?;
+    design::to_string(file)
+}
+
+/// [`design_to_file`] plus [`design_file_to_string`]: the text to write to a `.psdd`
+/// file. The design's own tier relations and concave tiers are checked too.
+///
+/// # Errors
+///
+/// [`DesignFileError::InvalidField`] for a `[meta]` value or a material table the reader would
+/// refuse, for a tier relation that does not evaluate and for a concave tier that is not valid,
 /// [`DesignFileError::Attachments`] for a bad, duplicate or oversize attachment, and
 /// [`DesignFileError::Serialize`] (in practice unreachable).
 pub fn design_to_string(
@@ -397,147 +388,22 @@ pub fn design_to_string(
     printed_proportions: Option<&ExternalProportions>,
     extras: &DesignExtras<'_>,
 ) -> Result<String, DesignFileError> {
-    let file = design_to_file(design, printed_proportions, extras);
-    // Validate the same persisted representation the reader accepts before writing it.
-    material_selection_from_table(&file.material)?;
-    design::to_string(&file)
+    design_to_string_with_draft(design, printed_proportions, extras, false)
 }
 
-/// Rebuilds a [`Design`] from a design file.
-///
-/// Every tier's id, note, cheater offset and target are read from the tier's own
-/// record. A tier with no id gets a fresh one; ids the file names are kept. The
-/// attachments are decoded and their size and SHA-256 re-checked. Tier relations are
-/// restored and applied (a stored angle that drifted from its relation is corrected),
-/// and keys this build does not claim are kept on [`Design::file_extras`] so the next
-/// save writes them back.
+/// [`design_to_string`] with the file's `draft` flag set to `draft`: the design did not solve
+/// when it was saved (see [`crate::native::CatalogueAsc::draft_reason`]).
 ///
 /// # Errors
 ///
-/// [`DesignLoadError::TierMissingGeometry`] for a tier without `angle_deg`/`indices`;
-/// [`DesignLoadError::File`] wrapping [`DesignFileError::Attachments`] for attachments
-/// that do not verify; [`DesignLoadError::Relation`] for a relation that cannot be
-/// read or satisfied.
-pub fn design_from_file(file: DesignFile) -> Result<LoadedDesign, DesignLoadError> {
-    let DesignFile {
-        girdle_diameter_mm,
-        draft,
-        preform,
-        material,
-        schedule,
-        source,
-        history,
-        render_effects,
-        crystal_axis_plan,
-        tiers,
-        concave_tiers,
-        meta,
-        attachments,
-        unknown,
-        ..
-    } = file;
-    let attachments = attachment_blobs(&attachments)
-        .map_err(|e| DesignLoadError::File(DesignFileError::Attachments(e)))?;
-    let notes = tier_notes_from_native(&tiers);
-    let offsets = cheater_offsets_from_native(&tiers);
-    let raw_ids = raw_tier_ids_from_native(&tiers);
-    let raw_targets = raw_tier_targets_from_native(&tiers);
-    let raw_relations = raw_tier_relations_from_native(&tiers);
-    let raw_frosting = raw_tier_frosting_from_native(&tiers);
-    let raw_meet_picks = raw_tier_meet_picks_from_native(&tiers);
-    let raw_surfaces: Vec<_> = tiers.iter().map(TierTable::surface_columns).collect();
-    // The keys this build does not claim, set aside before the tables are consumed;
-    // the per-tier ones are matched to their tier's id once the ids are assigned.
-    let tier_unknown: Vec<toml::Table> = tiers.iter().map(|t| t.unknown.clone()).collect();
-    let concave_unknown: Vec<toml::Table> =
-        concave_tiers.iter().map(|t| t.unknown.clone()).collect();
-    let history_unknown = history
-        .as_ref()
-        .map(|h| h.unknown.clone())
-        .unwrap_or_default();
-    let constraint_tiers = tiers
-        .into_iter()
-        .enumerate()
-        .map(|(index, saved)| {
-            tier_from_table_with_full_geometry(saved)
-                .ok_or(DesignLoadError::TierMissingGeometry { index })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let mut design = Design::new(
-        preform_spec_from_table(&preform),
-        schedule_meta_from_table(&schedule),
-        constraint_tiers,
-    );
-    design.girdle_diameter_mm = girdle_diameter_mm;
-    design.render_effects = render_effects
-        .as_ref()
-        .map_or_else(StoneRenderEffects::default, render_effects_from_table);
-    design.crystal_axis_plan = crystal_axis_plan
-        .as_ref()
-        .map(CrystalAxisPlan::from_table)
-        .filter(|plan| !plan.is_blank());
-    design.preform_y_offset = preform.y_offset;
-    design.material = material_selection_from_table(&material).map_err(DesignLoadError::File)?;
-    design.tier_notes = notes;
-    design.cheater_offsets_deg = offsets;
-    apply_tier_ids_and_targets(&mut design, raw_ids, raw_targets);
-    apply_tier_frosting(&mut design, &raw_frosting);
-    let load_notes = apply_tier_meet_picks(&mut design, &raw_meet_picks);
-    apply_tier_surfaces(&mut design, &raw_surfaces);
-    apply_tier_relations(&mut design, &raw_relations)
-        .map_err(|(index, reason)| DesignLoadError::Relation { index, reason })?;
-    restore_concave_tiers(&mut design, concave_tiers)
-        .map_err(|(index, reason)| DesignLoadError::ConcaveTier { index, reason })?;
-    let extras = UnknownFileKeys {
-        top: unknown,
-        preform: preform.unknown,
-        material: material.unknown.clone(),
-        schedule: schedule.unknown,
-        history: history_unknown,
-        tiers: unknown_keys_by_id(&design.tier_ids, tier_unknown),
-        concave_tiers: unknown_keys_by_id(&design.concave_tier_ids, concave_unknown),
-    };
-    if !extras.is_empty() {
-        design.file_extras = Some(Arc::new(extras));
-    }
-
-    let material_resolution = material_resolution_of(design.material.name.as_deref());
-    let restorable_custom_material = matches!(material_resolution, MaterialResolution::Unresolved)
-        .then(|| material.custom.clone())
-        .flatten();
-    Ok(LoadedDesign {
-        design,
-        material_resolution,
-        printed_proportions: source.as_ref().map(external_proportions_from_source),
-        restorable_custom_material,
-        history_entries: history.map_or_else(Vec::new, |h| h.entries),
-        draft,
-        metadata: meta,
-        attachments,
-        load_notes,
-    })
-}
-
-/// The non-empty unknown-key tables of a tier list, matched to the tier ids in order.
-fn unknown_keys_by_id(
-    ids: &[TierId],
-    unknown: Vec<toml::Table>,
-) -> std::collections::BTreeMap<TierId, toml::Table> {
-    ids.iter()
-        .copied()
-        .zip(unknown)
-        .filter(|(_, keys)| !keys.is_empty())
-        .collect()
-}
-
-/// [`design::parse`] plus [`design_from_file`]: the one call that opens a
-/// `.psdd` file's text.
-///
-/// # Errors
-///
-/// [`DesignLoadError::File`] for text that is not a valid design file (including a
-/// newer major version), or the error [`design_from_file`] returns.
-pub fn design_from_str(text: &str) -> Result<LoadedDesign, DesignLoadError> {
-    design_from_file(design::parse(text).map_err(DesignLoadError::File)?)
+/// The same as [`design_to_string`].
+pub fn design_to_string_with_draft(
+    design: &Design,
+    printed_proportions: Option<&ExternalProportions>,
+    extras: &DesignExtras<'_>,
+    draft: bool,
+) -> Result<String, DesignFileError> {
+    check_design_for_save(design)?;
+    let file = design_to_file(design, printed_proportions, extras).with_draft(draft);
+    design_file_to_string(&file)
 }

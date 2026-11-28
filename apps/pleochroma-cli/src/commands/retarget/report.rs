@@ -64,7 +64,7 @@ fn crown_text(crown: CrownShift) -> String {
         "left alone".to_string()
     } else {
         format!(
-            "{} of the pavilion's critical-angle shift",
+            "{} of the pavilion's shift",
             fixed(crown.fraction, PERCENT_DECIMALS)
         )
     }
@@ -80,7 +80,11 @@ fn mode_text(args: &RetargetArgs, search: Option<&SearchFacts>) -> String {
             fixed(facts.range_deg, 1),
             facts.budget,
             facts.seed,
-            if facts.keep_look {
+            if facts.look_fallback {
+                ", no valid option keeps the look"
+            } else if facts.look_start {
+                ", keeping the look from a second start, the part of the Shift change that keeps it"
+            } else if facts.keep_look {
                 ", keeping the look"
             } else {
                 ""
@@ -304,6 +308,8 @@ fn search_json(search: Option<&SearchFacts>) -> Value {
             "budget": facts.budget,
             "seed": facts.seed,
             "keep_look": facts.keep_look,
+            "look_fallback": facts.look_fallback,
+            "look_start": facts.look_start,
             "evaluations": facts.evaluations,
             "free_tiers": facts.free_tiers,
             "options": facts.options,
@@ -337,6 +343,10 @@ pub(super) fn json_report(report: &Report<'_>) -> String {
             "status": status_word(decision.validity.status),
             "headline": decision.validity.headline(),
             "details": decision.validity.detail_lines(),
+            "look": decision
+                .validity
+                .keeps_look()
+                .map(|kept| if kept { "kept" } else { "changed" }),
         },
         "changes": changes,
         "re_anchored": decision.anchors,

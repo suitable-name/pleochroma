@@ -12,8 +12,8 @@ use pleochroma::{
 use pleochroma_cut_core::{
     Design, built_in_refractive_index,
     native::{
-        CatalogueAsc, CustomMaterialSnapshot, DesignExtras, SaveError, SaveExtras,
-        catalogue_asc_extended, catalogue_asc_extended_from_solved, design_to_file,
+        CatalogueAsc, CustomMaterialSnapshot, DesignExtras, SaveError, catalogue_asc_extended,
+        catalogue_asc_extended_from_solved, design_to_string_with_draft,
     },
 };
 use pleochroma_vault::db::sqlite::Database;
@@ -54,9 +54,8 @@ pub(super) fn degenerate_marker_header(headers: &[String], message: &str) -> Opt
 /// That covers a design that does not solve (`solved` is `None`, and a `MissingAnchor` fails
 /// fast) and a tier-less draft, which never solves.
 ///
-/// The caller sets `extras.custom_catalogue` from [`snapshot_custom_materials`], so a custom
-/// material writes its own refractive index to the `I` line
-/// (see [`SaveExtras::custom_catalogue`]).
+/// The caller passes `custom_catalogue` from [`snapshot_custom_materials`], so a custom
+/// material writes its own refractive index to the `I` line.
 ///
 /// The "not a closed solid" question is asked separately, by `decide_write_status`.
 pub(super) fn catalogue_asc_reusing_solve(
@@ -64,7 +63,7 @@ pub(super) fn catalogue_asc_reusing_solve(
     solved: Option<&[SolvedTier]>,
     original_asc_text: Option<&str>,
     placeholder_note: Option<&str>,
-    extras: &SaveExtras<'_>,
+    custom_catalogue: &[GemMaterial],
 ) -> Result<CatalogueAsc, SaveError> {
     match solved {
         Some(solved) if !design.tiers.is_empty() => catalogue_asc_extended_from_solved(
@@ -72,9 +71,14 @@ pub(super) fn catalogue_asc_reusing_solve(
             solved,
             original_asc_text,
             placeholder_note,
-            extras,
+            custom_catalogue,
         ),
-        _ => catalogue_asc_extended(design, original_asc_text, placeholder_note, extras),
+        _ => catalogue_asc_extended(
+            design,
+            original_asc_text,
+            placeholder_note,
+            custom_catalogue,
+        ),
     }
 }
 
@@ -103,7 +107,7 @@ pub(super) fn stamp_source_entry_footnote(
 /// Reads the database row, not a resolved `GemMaterial`: the row holds the typed numbers
 /// directly, and re-deriving them from a resolved dispersion curve would refit the Cauchy
 /// fit for nothing. `crystal_system` and `optical_character` are stored as their plain text
-/// (`""` for rows that predate them). [`gem_material_from_custom_snapshot`] reads them back,
+/// (`""` for rows that predate them). `try_gem_material_from_custom_snapshot` reads them back,
 /// and falls back to the sign of `birefringence_delta` for an empty or unknown name.
 pub(super) fn custom_material_snapshot_for_save(
     design: &Design,
@@ -114,11 +118,7 @@ pub(super) fn custom_material_snapshot_for_save(
         return None;
     }
     let guard = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let row = guard
-        .get_custom_materials()
-        .ok()?
-        .into_iter()
-        .find(|r| r.name.eq_ignore_ascii_case(name))?;
+    let row = guard.get_custom_material(name).ok()??;
     // The material's color pattern, when it has one that can still be read, travels as its JSON
     // text. A stored pattern this build cannot decode is left out (the plain colors still go).
     let pattern = crate::gui::color_pattern::load_pattern(&guard, &row.name)
@@ -138,14 +138,14 @@ pub(super) fn custom_material_snapshot_for_save(
 /// # Errors
 ///
 /// A ready-to-toast message: a `[meta]` value or an attachment the file format refuses
-/// (a bad or repeated name, a total over the size limit). Without metadata and
-/// attachments the serializer cannot fail for the fields written here.
+/// (a bad or repeated name, a total over the size limit), or a design the writer's checks
+/// refuse (a version below what the content needs, a value out of range).
 pub(super) fn design_file_text(
     design: &Design,
     printed_proportions: Option<&ExternalProportions>,
     extras: &DesignExtras<'_>,
     draft: bool,
 ) -> Result<String, String> {
-    let file = design_to_file(design, printed_proportions, extras).with_draft(draft);
-    pleochroma_formats::native::design::to_string(&file).map_err(|e| e.to_string())
+    design_to_string_with_draft(design, printed_proportions, extras, draft)
+        .map_err(|e| e.to_string())
 }

@@ -91,7 +91,7 @@ fn while_opening<R>(f: impl FnOnce() -> R) -> R {
 /// Selected. The guard may ask first; a Cancel drops the request ([`clear`]).
 ///
 /// The page of the main window is left alone here. The unsaved-changes question floats over
-/// every page, so a Cancel leaves the cutter where they were; the Edit view is shown when the
+/// every page, so a Cancel leaves the cutter where they were; the Design place is shown when the
 /// design lands, like every Load Selected (`lifecycle::apply_loaded_design`). The planner's own
 /// caller raises the main window.
 ///

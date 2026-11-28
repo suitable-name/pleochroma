@@ -55,7 +55,7 @@ fn main() -> ExitCode {
     pleochroma::optics::raytracer::set_default_estimator(
         pleochroma::optics::raytracer::Estimator::APP_DEFAULT,
     );
-    // Every process (the parent and each worker runs this `main`): the live viewport traces
+    // Every process (the parent and each worker runs this `main`): the design viewport traces
     // nothing, see `disable_viewport_rendering`.
     pleochroma_cut::harness_support::disable_viewport_rendering();
     let harness = Harness::new()
@@ -126,22 +126,47 @@ fn main() -> ExitCode {
 /// kit widgets live in `crates/pleochroma-ui-kit/ui` and only stubs that re-export them are left
 /// under this crate's `ui/`. So the scan root is a copy (under `target/ui-harness/coverage-ui`)
 /// of this crate's `.slint` files with the kit's files at the same relative paths, which keeps
-/// the file keys of the allow list (`components/kit/table.slint|*`) as they were. Delete the
-/// folder after removing a `.slint` file.
+/// the file keys of the allow list (`components/kit/table.slint|*`) as they were. A `.slint`
+/// file that was removed from both source folders is removed from the copy as well
+/// ([`prune_copied_files`]): left there, its controls would be reported as never activated.
 fn coverage_scan_root() -> PathBuf {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let kit = manifest.join("../../crates/pleochroma-ui-kit/ui");
+    let ui = manifest.join("ui");
     let root = uiprobe::target_dir!()
         .join("ui-harness")
         .join("coverage-ui");
     copy_slint_files(&kit, &kit, &root, None);
-    copy_slint_files(
-        &manifest.join("ui"),
-        &manifest.join("ui"),
-        &root,
-        Some(&kit),
-    );
+    copy_slint_files(&ui, &ui, &root, Some(&kit));
+    prune_copied_files(&root, &root, [&kit, &ui]);
     root
+}
+
+/// Removes the `.slint` files under `dir` (a folder of the copy `root`) that neither of
+/// `sources` holds at the same relative path.
+///
+/// Only files without a source go, so the workers of a parallel run, which all build this copy,
+/// cannot take a file from one another.
+fn prune_copied_files(root: &Path, dir: &Path, sources: [&Path; 2]) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            prune_copied_files(root, &path, sources);
+            continue;
+        }
+        if path.extension().is_none_or(|ext| ext != "slint") {
+            continue;
+        }
+        let Ok(relative) = path.strip_prefix(root) else {
+            continue;
+        };
+        if !sources.iter().any(|source| source.join(relative).is_file()) {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 /// Copies the `.slint` files under `dir` (relative to `base`) into `root`, leaving out the ones

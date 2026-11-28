@@ -126,14 +126,14 @@ fn write_named_files(dir: &std::path::Path, files: &[(&str, &str)]) {
 
 /// Writes up to about 300 `.asc` files, rebuilt from the catalogue's stored angle settings.
 ///
-/// The rebuild uses `local::reconstruct_asc_schedule` and `pleochroma_formats::asc`.
+/// The rebuild uses `local::reconstruct_asc_schedule_checked` and `pleochroma_formats::asc`.
 ///
 /// Entries that yield no schedule, or fail to rebuild, are skipped. Returns how many were written.
 fn write_catalogue_derived_corpus(db: &Arc<Mutex<Database>>, dir: &std::path::Path) -> usize {
     let items = {
         let conn = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        conn.search_diagrams_page("", "All", "All", &RangeFilter::default(), None, 5000)
-            .expect("search_diagrams_page must succeed against the migrated catalogue")
+        conn.search_diagrams_page("", None, None, &RangeFilter::default(), None, 5000)
+            .expect("search_diagrams_page must succeed against the migrated catalog")
     };
     if items.is_empty() {
         return 0;
@@ -147,15 +147,18 @@ fn write_catalogue_derived_corpus(db: &Arc<Mutex<Database>>, dir: &std::path::Pa
                 .unwrap_or_else(|e| panic!("get_diagram_full_meta({}) failed: {e}", item.id))
         };
         let Some(meta) = meta else { continue };
-        let Ok(Some(schedule)) = local::reconstruct_asc_schedule(
-            &meta.title,
-            meta.refractive_index.as_deref(),
-            meta.index_gear.as_deref(),
-            &meta.angle_settings,
-        ) else {
+        let Ok(Some(rebuilt)) = local::reconstruct_asc_schedule_checked(&local::ReconstructInput {
+            title: &meta.title,
+            refractive_index: meta.refractive_index.as_deref(),
+            fallback_refractive_index: 1.54,
+            index_gear: meta.index_gear.as_deref(),
+            symmetry_order: meta.symmetry_order.as_deref(),
+            mirror: meta.mirror_symmetry,
+            angle_settings: &meta.angle_settings,
+        }) else {
             continue;
         };
-        let Ok(text) = pleochroma_formats::asc::to_asc_string(&schedule) else {
+        let Ok(text) = pleochroma_formats::asc::to_asc_string(&rebuilt.schedule) else {
             continue;
         };
         std::fs::write(dir.join(format!("catalogue_entry_{}.asc", item.id)), text)
@@ -215,7 +218,7 @@ fn write_design_pairs(dir: &std::path::Path) {
 ///
 /// Skips itself, without failing, when `PLEOCHROMA_SCRATCH_DB` is unset or names a missing file.
 #[test]
-#[ignore = "manual: needs a real-layout scratch catalogue named by PLEOCHROMA_SCRATCH_DB"]
+#[ignore = "manual: needs a real-layout scratch catalog named by PLEOCHROMA_SCRATCH_DB"]
 fn manual_import_stress_against_the_migrated_scratch_catalogue() {
     let Ok(scratch_path) = std::env::var("PLEOCHROMA_SCRATCH_DB") else {
         eprintln!(
@@ -234,7 +237,7 @@ fn manual_import_stress_against_the_migrated_scratch_catalogue() {
 
     let db_path = temp_db_path_for_test("scratch_migrated");
     std::fs::copy(&scratch_path, &db_path)
-        .unwrap_or_else(|e| panic!("copy the scratch catalogue to a scratch temp file: {e}"));
+        .unwrap_or_else(|e| panic!("copy the scratch catalog to a scratch temp file: {e}"));
     // `Database::new` runs every migration against this copy.
     let db = open_temp_db(&db_path);
 
@@ -261,7 +264,7 @@ fn manual_import_stress_against_the_migrated_scratch_catalogue() {
 
     let outcome = run_import_catching_panics(&db, &corpus_dir).unwrap_or_else(|panic_msg| {
         panic!(
-            "import_path PANICKED against the migrated scratch catalogue (this is exactly the \
+            "import_path PANICKED against the migrated scratch catalog (this is exactly the \
              crash this probe exists to catch): {panic_msg}"
         )
     });
@@ -339,7 +342,7 @@ fn manual_import_stress_against_a_fresh_empty_db() {
 /// read-only file. Every write failure must surface as a `had_failures` entry, not as a panic
 /// or a silent success.
 #[test]
-#[ignore = "manual: needs a real-layout scratch catalogue named by PLEOCHROMA_SCRATCH_DB"]
+#[ignore = "manual: needs a real-layout scratch catalog named by PLEOCHROMA_SCRATCH_DB"]
 fn manual_import_against_a_read_only_scratch_catalogue_surfaces_errors_not_panics() {
     let Ok(scratch_path) = std::env::var("PLEOCHROMA_SCRATCH_DB") else {
         eprintln!(
@@ -358,7 +361,7 @@ fn manual_import_against_a_read_only_scratch_catalogue_surfaces_errors_not_panic
 
     let db_path = temp_db_path_for_test("scratch_readonly");
     std::fs::copy(&scratch_path, &db_path)
-        .unwrap_or_else(|e| panic!("copy the scratch catalogue to a scratch temp file: {e}"));
+        .unwrap_or_else(|e| panic!("copy the scratch catalog to a scratch temp file: {e}"));
     {
         // Open read-write once, purely so every migration (including
         // `migrate_blob_columns_last`) has already run before the read-only

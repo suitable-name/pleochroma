@@ -101,7 +101,7 @@ struct CtCarve {
 }
 
 fn ct_tool_from_vecs(v0: vec4<f32>, v1: vec4<f32>, v2: vec4<f32>, v3: vec4<f32>, v4: vec4<f32>) -> CtTool {
-    var t: CtTool;
+    var t = CtTool();
     t.kind = u32(v0.x);
     t.sweep_kind = u32(v0.y);
     t.origin = v1.xyz;
@@ -120,7 +120,7 @@ fn ct_copysign(x: f32, s: f32) -> f32 {
 }
 
 fn ct_none() -> CtInterval {
-    var r: CtInterval;
+    var r = CtInterval();
     r.hit = false;
     r.lo = 0.0;
     r.hi = 0.0;
@@ -128,7 +128,7 @@ fn ct_none() -> CtInterval {
 }
 
 fn ct_some(lo: f32, hi: f32) -> CtInterval {
-    var r: CtInterval;
+    var r = CtInterval();
     r.hit = true;
     r.lo = lo;
     r.hi = hi;
@@ -197,7 +197,7 @@ fn ct_peak(t: CtTool) -> vec2<f32> {
 }
 
 fn ct_piece(t: CtTool, i: u32) -> CtPiece {
-    var p: CtPiece;
+    var p = CtPiece();
     p.shape = 0u;
     p.c = t.origin;
     p.a = t.axis;
@@ -368,6 +368,12 @@ fn ct_frustum_interval(o_world: vec3<f32>, dir: vec3<f32>, c: vec3<f32>, a: vec3
     }
     let roots = ct_quadratic_roots(qa, qb, qc);
     if (!roots.hit) {
+        // No usable roots. A tangent ray (`qa > 0`) touches the cone only in a measure-zero
+        // set; a ray steeper than the cone (`qa < 0`) never leaves the double cone, so the
+        // whole cap range is inside.
+        if (qa < 0.0) {
+            return ct_some(s0, s1);
+        }
         return ct_none();
     }
     if (qa > 0.0) {
@@ -443,11 +449,11 @@ fn ct_any_orthonormal(v: vec3<f32>) -> vec3<f32> {
     let sgn = ct_copysign(1.0, v.z);
     let a = -1.0 / (sgn + v.z);
     let b = v.x * v.y * a;
-    return vec3<f32>(b, sgn + v.x * v.x * a, -v.x);
+    return vec3<f32>(b, sgn + v.y * v.y * a, -v.y);
 }
 
 fn ct_piece_sd_normal(pc: CtPiece, p: vec3<f32>) -> CtSd {
-    var out: CtSd;
+    var out = CtSd();
     out.sd = 0.0;
     out.n = vec3<f32>(0.0, 0.0, 1.0);
     if (pc.shape == 0u) {
@@ -580,8 +586,9 @@ fn ct_tool_contains(t: CtTool, p: vec3<f32>) -> bool {
 // one by `stroke` across it).
 fn ct_reach(t: CtTool) -> f32 {
     let rmax = max(t.rim, max(t.r_neg, t.r_pos));
-    let ext_a = t.half_len + t.stroke;
-    let ext_r = rmax + t.stroke;
+    let stroke = max(t.stroke, 0.0);
+    let ext_a = t.half_len + stroke;
+    let ext_r = rmax + stroke;
     return sqrt(fma(ext_a, ext_a, ext_r * ext_r)) * 1.001 + 1e-4;
 }
 
@@ -614,7 +621,7 @@ fn ct_point_may_be_inside(t: CtTool, p: vec3<f32>) -> bool {
 // either settles the answer or moves `pos` to the end of the tool union covering it.
 
 fn ct_scan_init() -> CtScan {
-    var s: CtScan;
+    var s = CtScan();
     s.covered = false;
     s.cover_end = -CT_BIG;
     s.cover_k = 0u;
@@ -647,7 +654,7 @@ fn ct_scan_add(s_in: CtScan, k: u32, iv: CtInterval, pos: f32) -> CtScan {
 }
 
 fn ct_carve_begin(a: f32, b: f32) -> CtCarve {
-    var st: CtCarve;
+    var st = CtCarve();
     st.state = CT_STATE_SCAN;
     st.pos = CT_T_FLOOR;
     st.start_kind = 0u;

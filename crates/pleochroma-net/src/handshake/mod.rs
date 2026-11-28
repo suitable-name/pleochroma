@@ -19,12 +19,20 @@
 //! guarantee rests on a release-process promise ("bump the version whenever anything
 //! under `src/` that affects a traced sample changes"). [`pleochroma::SOURCE_HASH`] is a
 //! content hash of the `pleochroma` source tree; it is carried in `HELLO` and `WELCOME`
-//! for diagnostics only and is never compared, so builds of the same version from
-//! different machines pair normally (a test pins that).
+//! and is never a reason to refuse, so builds of the same version from different
+//! machines pair normally (a test pins that).
 //!
-//! [`verify_compatible`] compares only the protocol version and `build_hash`: a
+//! When both source hashes are known and differ, the two peers run the same version from
+//! different source (two checkouts on different commits). [`verify_compatible`] still
+//! accepts the pairing, logs a warning on the side that runs it, and
+//! [`source_hashes_differ`] gives the front ends the same answer to show next to the
+//! connection ("same version, different source").
+//!
+//! [`verify_compatible`] refuses on the protocol version and `build_hash`: a
 //! `build_hash` that disagrees (or is [`UNKNOWN_BUILD_HASH`] on either side) is always a
 //! hard refusal -- see [`Incompatible::BuildHashMismatch`]/[`Incompatible::UnknownBuild`].
+//! Nothing else is compared: features, target CPU flags, role and capability, the
+//! negotiated encodings and process-wide render defaults are not part of the identity.
 //!
 //! # This is an accident detector, not a security control
 //!
@@ -41,7 +49,8 @@
 //!
 //! [`verify_compatible`] returns `Ok(())` only for a matching protocol version and an exact,
 //! known `build_hash` match. Everything else is an [`Incompatible`] error: there is
-//! deliberately no "close enough" tier for anything it can compare.
+//! deliberately no "close enough" tier for the values it refuses on. A differing
+//! `source_hash` is the one disagreement it accepts, with a warning.
 //!
 //! # Library-only builds
 //!
@@ -62,23 +71,13 @@ pub const UNKNOWN_BUILD_HASH: [u8; 8] = [0xFF; 8];
 
 /// Parses a `pleochroma::BUILD_ID`-shaped string into its `[u8; 8]` wire representation.
 ///
-/// Expects exactly 16 lowercase hex characters. Any string that isn't that shape --
-/// including `pleochroma`'s own `"unknown"` fallback -- becomes [`UNKNOWN_BUILD_HASH`]
-/// rather than panicking, since a malformed build id is itself a sign this build's
-/// identity can't be trusted.
+/// Expects exactly 16 hex characters (`pleochroma` writes lower case; either case is read).
+/// Any string that isn't that shape -- including `pleochroma`'s own `"unknown"` fallback,
+/// a sign, or non-ASCII text -- becomes [`UNKNOWN_BUILD_HASH`] rather than panicking, since
+/// a malformed build id is itself a sign this build's identity can't be trusted.
 #[must_use]
 pub fn parse_build_id(id: &str) -> [u8; 8] {
-    if id.len() != 16 {
-        return UNKNOWN_BUILD_HASH;
-    }
-    let mut out = [0u8; 8];
-    for (i, byte_slot) in out.iter_mut().enumerate() {
-        match u8::from_str_radix(&id[i * 2..i * 2 + 2], 16) {
-            Ok(b) => *byte_slot = b,
-            Err(_) => return UNKNOWN_BUILD_HASH,
-        }
-    }
-    out
+    crate::hex::decode_array(id).unwrap_or(UNKNOWN_BUILD_HASH)
 }
 
 /// This process's own `pleochroma` build hash, parsed from [`pleochroma::BUILD_ID`].
@@ -96,8 +95,10 @@ pub fn local_build_hash() -> [u8; 8] {
 ///
 /// Parsed exactly the way [`local_build_hash`] parses [`pleochroma::BUILD_ID`] -- see
 /// [`parse_build_id`]. Unlike [`local_build_hash`] (a hash of the crate VERSION, a
-/// release-process promise), this fingerprints the actual source tree, so it catches a
-/// physics-affecting edit that didn't bump the version -- see the module doc comment.
+/// release-process promise), this fingerprints the actual source tree, so two builds of
+/// one version from different source differ here. That never refuses a pairing; it is
+/// reported by [`source_hashes_differ`] and logged by [`verify_compatible`] -- see the
+/// module doc comment.
 #[cfg(feature = "render")]
 #[must_use]
 pub fn local_source_hash() -> [u8; 8] {
@@ -148,6 +149,7 @@ pub fn local_worker_hello(capability: crate::messages::RenderCapability) -> Hell
 
 /// Why [`read_hello`]/[`decode_hello`] could not produce a [`Hello`].
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum HelloReadError {
     /// Reading the frame failed, or a same-version `HELLO` did not decode.
     Net(crate::messages::NetError),
@@ -220,13 +222,12 @@ fn decode_hello_body(bytes: &[u8]) -> Result<Hello, HelloReadError> {
 /// encoding flags, nowhere near 64 KiB) but far short of
 /// [`crate::framing::MAX_FRAME_LEN`] (512 MiB).
 ///
-/// `HELLO` is the first thing read off ANY connection, including one that hasn't
-/// authenticated yet (the enrollment listener has no client-certificate check at all;
-/// even the render listener's `check_auth` lets a certificate of the wrong role through
-/// to this read -- see `apps/pleochroma-worker`'s `serve::tls` module doc comment).
-/// A hostile or merely buggy peer's 4-byte length prefix must never be able to
-/// commit this process to a `vec![0u8; 512 * 1024 * 1024]` allocation before a single
-/// content byte has arrived.
+/// `HELLO` is the first thing read off a render or library connection, which may not have
+/// been authorized yet (even the render listener's `check_auth` lets a certificate of the
+/// wrong role through to this read -- see `apps/pleochroma-worker`'s `serve::tls` module
+/// doc comment). The enrollment listener reads an `EnrollRequest` instead, under its own
+/// 4096-byte cap. A hostile or merely buggy peer's 4-byte length prefix must never be able
+/// to commit this process to a 512 MiB buffer before a single content byte has arrived.
 pub const MAX_HELLO_LEN: u32 = 64 * 1024;
 
 /// Reads one frame and decodes it with [`decode_hello`] -- what a server calls instead of
@@ -248,16 +249,23 @@ pub fn read_hello<R: std::io::Read>(reader: &mut R) -> Result<Hello, HelloReadEr
 
 /// Why [`verify_compatible`] refused to pair two builds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Incompatible {
+    /// The two sides speak different protocol versions.
     ProtocolVersionMismatch {
+        /// This side's protocol version.
         local: u16,
+        /// The peer's protocol version.
         remote: u16,
     },
     /// At least one side's build hash is [`UNKNOWN_BUILD_HASH`] -- an unidentifiable
     /// build can never be vouched for, even against another unidentifiable build.
     UnknownBuild,
+    /// Both build hashes are known and differ.
     BuildHashMismatch {
+        /// This side's build hash.
         local: [u8; 8],
+        /// The peer's build hash.
         remote: [u8; 8],
     },
 }
@@ -291,11 +299,12 @@ impl std::error::Error for Incompatible {}
 /// Verifies that `local` and `remote` describe compatible `pleochroma` builds.
 ///
 /// Typically one side's own [`local_hello`] and the `HELLO`/`WELCOME` just received
-/// from the other side. Runs the two-level check the module doc comment describes:
-/// `build_hash` must match exactly (and be known on both sides) or this refuses
-/// outright. `source_hash` is never compared (diagnostic only), so builds of the same
-/// version from different machines pair normally. Deliberately no "close enough" tier
-/// for anything this function DOES compare.
+/// from the other side. Runs the check the module doc comment describes: the protocol
+/// version must match, and `build_hash` must match exactly (and be known on both sides) or
+/// this refuses outright, with no "close enough" tier. `source_hash` never refuses, so
+/// builds of the same version from different machines pair normally; when both source
+/// hashes are known and differ (see [`source_hashes_differ`]) this logs a warning, so both
+/// sides that run it say so.
 ///
 /// # Errors
 ///
@@ -318,8 +327,29 @@ pub fn verify_compatible(local: &Hello, remote: &Hello) -> Result<(), Incompatib
             remote: remote.build_hash,
         });
     }
+    if source_hashes_differ(local, remote) {
+        tracing::warn!(
+            local_source = %crate::hex::encode(&local.source_hash),
+            remote_source = %crate::hex::encode(&remote.source_hash),
+            "the peer runs the same pleochroma version from different source; \
+             rendered samples may not match exactly"
+        );
+    }
 
     Ok(())
+}
+
+/// Whether `local` and `remote` run the same version from different source: both
+/// `source_hash` values are known (not [`UNKNOWN_BUILD_HASH`]) and they differ.
+///
+/// Pairing is still allowed; front ends show this next to the connection ("same version,
+/// different source"). It says nothing about the protocol version or `build_hash`, which
+/// [`verify_compatible`] checks.
+#[must_use]
+pub fn source_hashes_differ(local: &Hello, remote: &Hello) -> bool {
+    local.source_hash != UNKNOWN_BUILD_HASH
+        && remote.source_hash != UNKNOWN_BUILD_HASH
+        && local.source_hash != remote.source_hash
 }
 
 #[cfg(test)]
@@ -473,6 +503,20 @@ mod tests {
         assert!(verify_compatible(&local, &remote).is_ok());
     }
 
+    /// The flag front ends show: both source hashes known and different.
+    #[test]
+    fn source_hashes_differ_only_when_both_are_known_and_unequal() {
+        let local = Hello::viewer(1, [4; 8], [5; 8]);
+        let other_source = Hello::viewer(1, [4; 8], [6; 8]);
+        let unknown_source = Hello::viewer(1, [4; 8], UNKNOWN_BUILD_HASH);
+        assert!(source_hashes_differ(&local, &other_source));
+        assert!(source_hashes_differ(&other_source, &local));
+        assert!(!source_hashes_differ(&local, &local));
+        assert!(!source_hashes_differ(&local, &unknown_source));
+        assert!(!source_hashes_differ(&unknown_source, &local));
+        assert!(!source_hashes_differ(&unknown_source, &unknown_source));
+    }
+
     #[test]
     fn an_unknown_source_hash_on_either_side_is_not_a_refusal() {
         // build_hash matches on both; source_hash unknown on one side (or both) must
@@ -591,6 +635,21 @@ mod tests {
         assert_eq!(parse_build_id(""), UNKNOWN_BUILD_HASH);
         assert_eq!(parse_build_id("zzzzzzzzzzzzzzzz"), UNKNOWN_BUILD_HASH); // 16 chars, not hex
         assert_eq!(parse_build_id("00112233445566778899"), UNKNOWN_BUILD_HASH); // too long
+    }
+
+    /// A sign is not a hex digit, and 16 bytes of non-ASCII text must not panic at a slice.
+    #[test]
+    fn parse_build_id_rejects_a_sign_and_non_ascii_text_without_panicking() {
+        assert_eq!(parse_build_id("+1+1+1+1+1+1+1+1"), UNKNOWN_BUILD_HASH);
+        assert_eq!(parse_build_id("-1-1-1-1-1-1-1-1"), UNKNOWN_BUILD_HASH);
+        assert_eq!(
+            parse_build_id("\u{20ac}\u{20ac}\u{20ac}\u{20ac}\u{20ac}a"),
+            UNKNOWN_BUILD_HASH
+        );
+        assert_eq!(
+            parse_build_id("0011223344556677"),
+            [0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77]
+        );
     }
 
     #[cfg(feature = "render")]

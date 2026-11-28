@@ -8,18 +8,24 @@
 //!
 //! An entry is keyed by its design id: the file's `[meta] id` when it has one, else the
 //! name-based UUID of its url ([`catalogue_design_uuid`]), like the desktop's side tables. The
-//! dedupe key is the entry's `url` (`local://<file name>`).
+//! entry's `url` is `local://<file name>`; two names that differ only in letter case or in the
+//! Unicode form of an accent are one name ([`LocalNames`]).
+//!
+//! # Importing the same name again
+//!
+//! [`plan_import`] settles a parsed file against the entry that holds its design with the
+//! vault's `reconcile_import`: the same design replaces the entry (a field the owner edited by
+//! hand keeps its value, see [`LibraryEntry::hand_edits`]), another design under a taken name is
+//! stored beside the first under a numbered name.
 //!
 //! [`LibraryEntry`] is the summary record: [`DiagramListItem`] plus the light
 //! `FacetingDiagramDetail`, tags and planner mark. Attachment bytes are a separate record
 //! ([`StoredFiles`]), never part of a listing.
 
 use pleochroma_vault::{
-    local::{
-        ExistingRow, ImportedAsc, primary_design_attachment, reconcile_with_existing,
-        search::SearchRecord,
-    },
+    local::{primary_design_attachment, search::SearchRecord},
     model::{
+        FieldSet,
         cut_progress::CutProgressMark,
         design_key::{catalogue_design_uuid, normalize_design_uuid},
         design_lighting::DesignLighting,
@@ -31,6 +37,9 @@ use pleochroma_vault::{
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, fmt};
+
+/// The url scheme of every design the library holds (`local://<file name>`).
+const LOCAL_URL_PREFIX: &str = "local://";
 
 /// The version of the JSON shapes in this file.
 ///
@@ -198,7 +207,14 @@ pub fn design_id_for(url: &str, meta_id: Option<&str>) -> String {
 /// The url every file imported under `file_name` is stored under (the desktop rule).
 #[must_use]
 pub fn local_url(file_name: &str) -> String {
-    format!("local://{file_name}")
+    format!("{LOCAL_URL_PREFIX}{file_name}")
+}
+
+/// The file name of a library url (`local://round.asc` gives `round.asc`); a url without the
+/// scheme is its own name.
+#[must_use]
+pub fn local_file_name(url: &str) -> &str {
+    url.strip_prefix(LOCAL_URL_PREFIX).unwrap_or(url)
 }
 
 /// What a side-data record holds.
@@ -292,19 +308,28 @@ pub struct LibraryEntry {
     pub updated_ms: f64,
     /// The name of the attachment that is the design file, if the import had one.
     pub design_file: Option<String>,
+    /// The fields the owner edited by hand (the title, the designer, the shape, ...). A
+    /// re-import of the design keeps their values. An entry stored before this field existed
+    /// reads as empty.
+    #[serde(default)]
+    pub hand_edits: FieldSet,
+    /// The fields the file imported last supplied a value for. A re-import whose file no longer
+    /// has one of them clears it, unless the owner edited it by hand. An entry stored before
+    /// this field existed reads as empty.
+    #[serde(default)]
+    pub file_fields: FieldSet,
 }
 
 impl LibraryEntry {
     /// Whether the entry is one of the user's own imports (`local://` url).
     #[must_use]
     pub fn is_local(&self) -> bool {
-        self.item.url.starts_with("local://")
+        self.item.url.starts_with(LOCAL_URL_PREFIX)
     }
 
     /// The full vault record of this entry with `attachments` attached.
     ///
-    /// It is what the vault's re-import rules (`reconcile_with_existing`,
-    /// `merge_reimport_metadata`) compare a fresh parse against.
+    /// It is what the vault's `reconcile_import` compares a fresh parse against.
     #[must_use]
     pub fn full_record(&self, attachments: Vec<AttachedFile>) -> FullDiagramRecord {
         let detail = &self.detail;
@@ -339,6 +364,8 @@ impl LibraryEntry {
             angle_settings: detail.angle_settings_table.clone(),
             attached_files: attachments,
             frosting: Vec::new(),
+            hand_edits: self.hand_edits,
+            file_fields: self.file_fields,
         }
     }
 
@@ -440,116 +467,8 @@ pub fn design_attachment(files: &[AttachedFile]) -> Option<&AttachedFile> {
     primary_design_attachment(files)
 }
 
-/// What importing one parsed file into the library comes to.
-#[derive(Debug, Clone)]
-pub enum ImportPlan {
-    /// The library already holds exactly this file under its url: write nothing.
-    Identical {
-        /// The existing entry's design id.
-        design_id: String,
-    },
-    /// Write this entry and these attachments.
-    Store(Box<StoreImport>),
-}
-
-/// The payload of [`ImportPlan::Store`].
-#[derive(Debug, Clone)]
-pub struct StoreImport {
-    /// The entry to write (`item.id` is `0` for a new entry).
-    pub entry: LibraryEntry,
-    /// The attachments to write beside it.
-    pub attachments: StoredFiles,
-    /// An entry with this url existed and is being replaced (its id, tags and ignored mark
-    /// are kept; hand-entered metadata is merged by the vault rule).
-    pub replaced: bool,
-}
-
-/// Settles a parsed import against the entry already stored under its url.
-///
-/// `meta_id` is the design file's `[meta] id` (the web page parses it from the design);
-/// a new entry is keyed by it, else by the url's UUID. An existing entry keeps its id so its
-/// side data stays attached. `existing` is that entry with its attachments; with
-/// `skip_identical`, an entry holding the same design file bytes ends the import.
-///
-/// The tags and marks of the file are added to an existing entry's (union of tags, ignored
-/// and planner marks stay set), never removed.
-#[must_use]
-pub fn plan_import(
-    parsed: ImportedAsc,
-    meta_id: Option<&str>,
-    existing: Option<(&LibraryEntry, &[AttachedFile])>,
-    now_ms: f64,
-    skip_identical: bool,
-) -> ImportPlan {
-    let ImportedAsc {
-        entry,
-        mut detail,
-        extras,
-        ..
-    } = parsed;
-    let record = existing.map(|(old, files)| old.full_record(files.to_vec()));
-    let row = reconcile_with_existing(&mut detail, record.as_ref(), skip_identical);
-    if let (ExistingRow::Identical, Some((old, _))) = (row, existing) {
-        return ImportPlan::Identical {
-            design_id: old.design_id.clone(),
-        };
-    }
-    let attachments = std::mem::take(&mut detail.attached_files);
-    detail.diagram_image_data = None;
-    let design_file = design_attachment(&attachments).map(|file| file.name.clone());
-
-    let (design_id, id, added_ms, tags, ignored, planner_excluded) = match existing {
-        Some((old, _)) => (
-            old.design_id.clone(),
-            old.item.id,
-            old.added_ms,
-            normalize_tags(old.tags.iter().chain(&extras.tags)),
-            old.item.ignored || extras.ignored,
-            old.planner_excluded || extras.planner_excluded,
-        ),
-        None => (
-            design_id_for(&entry.url, meta_id),
-            0,
-            now_ms,
-            normalize_tags(&extras.tags),
-            extras.ignored,
-            extras.planner_excluded,
-        ),
-    };
-    let item_design_id = (!entry.design_id.is_empty()).then(|| entry.design_id.clone());
-    let item = list_item(id, entry.title, entry.url, item_design_id, &detail, ignored);
-    ImportPlan::Store(Box::new(StoreImport {
-        entry: LibraryEntry {
-            version: RECORD_VERSION,
-            design_id,
-            item,
-            detail,
-            tags,
-            planner_excluded,
-            added_ms,
-            updated_ms: now_ms,
-            design_file,
-        },
-        attachments,
-        replaced: row == ExistingRow::Replaced,
-    }))
-}
-
-/// The entry that already owns the url an import is about to write onto `existing`, when it is
-/// a different entry.
-///
-/// `existing` is the entry the import replaces (found by the file's `[meta]` id), `by_url` the
-/// entry the url index returns for the file. Both present with different design ids means the
-/// replacement would leave two entries on one url, which the url lookup cannot tell apart; the
-/// caller refuses the import. With no `existing`, `by_url` is simply the entry to replace.
-#[must_use]
-pub fn url_taken_by_other<'a>(
-    existing: Option<&LibraryEntry>,
-    by_url: Option<&'a LibraryEntry>,
-) -> Option<&'a LibraryEntry> {
-    let (old, owner) = (existing?, by_url?);
-    (old.design_id != owner.design_id).then_some(owner)
-}
+mod import;
+pub use import::{ImportPlan, LocalNames, StoreImport, plan_import};
 
 // ---------------------------------------------------------------------------------------
 // Thumbnails

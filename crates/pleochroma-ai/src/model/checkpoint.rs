@@ -117,7 +117,10 @@ impl Checkpoint {
     }
 
     pub(crate) fn validate_probe_scale(&self) -> Result<(), WeightError> {
-        if self.probe_scale_deg.is_some_and(|degrees| !crate::env::is_observable_displacement(degrees)) {
+        if self
+            .probe_scale_deg
+            .is_some_and(|degrees| !crate::env::is_observable_displacement(degrees))
+        {
             return Err(WeightError::Invalid(
                 "invalid checkpoint probe displacement".into(),
             ));

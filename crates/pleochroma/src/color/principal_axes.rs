@@ -238,6 +238,10 @@ fn normalised_weights(w: [f32; 3]) -> [f64; 3] {
     clippy::manual_midpoint,
     reason = "`f64::midpoint` rounds differently from `0.5 * (a + b)`; the swatch hues pinned in the crystal-axis presets must not move"
 )]
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "the depth is plain `a * w + ...`: this module has no GPU twin, and a fused multiply-add is a library call without hardware FMA"
+)]
 fn two_mode_transmittance(
     tensor: &AbsorptionTensor,
     w_a: [f64; 3],
@@ -246,7 +250,7 @@ fn two_mode_transmittance(
     lambda_nm: f64,
 ) -> f64 {
     let a = principal_alphas(tensor, lambda_nm);
-    let depth = |w: [f64; 3]| (path * a[2].mul_add(w[2], a[1].mul_add(w[1], a[0] * w[0]))).max(0.0);
+    let depth = |w: [f64; 3]| (path * (a[2] * w[2] + (a[1] * w[1] + a[0] * w[0]))).max(0.0);
     0.5 * ((-depth(w_a)).exp() + (-depth(w_b)).exp())
 }
 

@@ -25,7 +25,11 @@ use scanner::{Event, Kind, events, scan};
 /// Callbacks (`Owner.name`) that are deliberately unhandled, each with the reason. Add an entry
 /// only after reading the code that shows the callback is not needed. Callbacks with a Slint
 /// body (such as `TutorialsModel.open_browser`) need no entry: the body counts as the handler.
-const CALLBACK_ALLOW_LIST: &[(&str, &str)] = &[];
+const CALLBACK_ALLOW_LIST: &[(&str, &str)] = &[(
+    "KitInlineSlider.released",
+    "the shared kit's slider row offers the let-go next to `moved`, as its `KitSlider` does; every \
+     row of this app acts on `moved` alone, and an unbound let-go does nothing",
+)];
 
 /// `accessible-role` values that make an element interactive and so require a label.
 const INTERACTIVE_ROLES: &[&str] = &[
@@ -149,6 +153,8 @@ enum Block {
     Element(String),
     /// A callback handler body.
     Handler,
+    /// The name list of an `import { ... }` or `export { ... }` statement.
+    Names,
     /// Anything else (functions, struct literals, `states`, `animate`, ...).
     Other,
 }
@@ -264,6 +270,9 @@ fn classify_open(stmt: &str, stack: &[Block], model: &mut Model) -> Block {
         return Block::Handler;
     }
     if stack.is_empty() {
+        if trimmed == "import" || trimmed == "export" {
+            return Block::Names;
+        }
         return match component_header(trimmed) {
             Some((name, base)) => {
                 if let Some(base) = base {
@@ -290,8 +299,30 @@ fn classify_open(stmt: &str, stack: &[Block], model: &mut Model) -> Block {
     }
 }
 
+/// Records the renames of an `import { ... }` or `export { ... }` name list: `Card as KitCard`
+/// makes `KitCard` another name of `Card`, kept as if `KitCard` inherited `Card`, so a binding on
+/// an element of the new name counts for the component's own callbacks. A name that already has
+/// a base keeps it.
+fn record_renames(list: &str, model: &mut Model) {
+    for item in list.split(',') {
+        let words: Vec<&str> = item.split_whitespace().collect();
+        if let [original, "as", alias] = words.as_slice()
+            && original != alias
+        {
+            model
+                .bases
+                .entry((*alias).to_string())
+                .or_insert_with(|| (*original).to_string());
+        }
+    }
+}
+
 /// Records a `;`-terminated statement: callback declarations and `name <=> target` bindings.
 fn record_statement(file: &str, ev: &Event, stack: &[Block], model: &mut Model) {
+    if matches!(stack.last(), Some(Block::Names)) {
+        record_renames(&ev.text, model);
+        return;
+    }
     let Some(ty) = block_type(stack.last()).map(str::to_string) else {
         return;
     };
@@ -695,6 +726,36 @@ fn callback_check_follows_bodies_bindings_and_forwarding() {
     assert!(!findings.contains("Demo.with-body"), "{findings}");
     assert!(!findings.contains("Row.picked"), "{findings}");
     assert!(!findings.contains("commented"), "{findings}");
+}
+
+/// A component used under another name (`export { Card as KitCard }`, as the shared kit exports
+/// its parts): a binding on the new name counts for the component's own callbacks.
+#[test]
+fn callback_check_follows_renamed_exports_and_imports() {
+    let kit = r#"
+export component Card inherits Rectangle {
+    callback shown();
+    callback folded(bool);
+    callback unseen();
+}
+"#;
+    let names = r#"export { Card as KitCard } from "card.slint";"#;
+    let page = r#"
+import { KitCard as Panel, Other } from "names.slint";
+export component Page inherits Window {
+    KitCard { shown => { } }
+    Panel { folded(f) => { } }
+}
+"#;
+    let files = vec![
+        ("card.slint".to_string(), kit.to_string()),
+        ("names.slint".to_string(), names.to_string()),
+        ("page.slint".to_string(), page.to_string()),
+    ];
+    let findings = callback_findings(&files, &BTreeSet::new()).join("\n");
+    assert!(!findings.contains("Card.shown"), "{findings}");
+    assert!(!findings.contains("Card.folded"), "{findings}");
+    assert!(findings.contains("Card.unseen"), "{findings}");
 }
 
 #[test]

@@ -17,7 +17,9 @@ use pleochroma::{
     geometry::{GpuFacetPlane, cuts::StandardGemCuts},
     optics::{
         materials::GemMaterial,
-        raytracer::{EnvironmentSource, LightingPreset, Ray, trace_spectral_ray},
+        raytracer::{
+            EnvironmentSource, LightingPreset, Ray, intersect_polyhedron, trace_spectral_ray,
+        },
     },
     render_setup::Backdrop,
 };
@@ -322,6 +324,7 @@ fn an_emerald_cut_leaks_the_tray_into_its_windows() {
     let as_lit = environment(preset, 1.0, 0.0);
     let (mut white, mut black) = (0.0f64, 0.0f64);
     let mut windows = 0u32;
+    let mut hits = 0u32;
     for iz in 0..GRID {
         for ix in 0..GRID {
             let i = iz * GRID + ix;
@@ -331,6 +334,11 @@ fn an_emerald_cut_leaks_the_tray_into_its_windows() {
                 origin: Vec3::new(fx * 1.4, 2.5, fz * 1.4),
                 dir: Vec3::new(0.05, -1.0, 0.03).normalize(),
             };
+            // A ray that misses the stone sees the tray directly; it is no window.
+            if intersect_polyhedron(ray, &planes).is_none() {
+                continue;
+            }
+            hits += 1;
             let with_tray = trace_y(&planes, &material, ray, lit, i);
             let without = trace_y(&planes, &material, ray, as_lit, i);
             assert!(
@@ -345,8 +353,10 @@ fn an_emerald_cut_leaks_the_tray_into_its_windows() {
             black += f64::from(without);
         }
     }
-    println!(
-        "emerald cut: {windows} of {} rays show the tray",
+    println!("emerald cut: {windows} of {hits} rays that enter the stone show the tray");
+    assert!(
+        hits > GRID * GRID / 2,
+        "only {hits} of {} grid rays enter the stone",
         GRID * GRID
     );
     assert!(white > black, "White {white} vs As Lit {black}");

@@ -9,9 +9,9 @@ use super::{
     panel_stale::refresh_deep_solve_availability,
     state::{
         EditorState, ScratchDelta, apply_multi_selection, apply_proposed_angles,
-        cutting_instructions_rows, manufacturability_warnings_tagged, preform_y_offset_mm_text,
-        proportion_verdicts, push_multi_selected_count, push_rows, push_tiers,
-        tier_items_from_result,
+        cutting_instructions_rows, preform_y_offset_mm_text, proportion_verdicts,
+        push_multi_selected_count, push_rows, push_tiers, tier_items_from_result,
+        tier_items_from_solved_with_warnings,
     },
 };
 // The `_from_solved` text helpers are re-exported here and through `view`.
@@ -20,13 +20,14 @@ use crate::{
     bridge::render_thread::RenderContext,
 };
 use pleochroma::geometry::meet_solver::SolvedTier;
-use pleochroma_cut_core::{Design, DesignSolveError, PreformShape};
+use pleochroma_cut_core::{Design, DesignSolveError, ManufacturabilityWarning, PreformShape};
 pub(in crate::gui::editor) use pleochroma_editor::view_model::yield_report::{
     girdle_and_ratio_texts_from_solved, preform_mm_texts_from_solved, proportions_texts_from_solved,
 };
 use pleochroma_editor::{
     loading::preform_source_note,
     view_model::{
+        rows::{manufacturability_warnings_counted, manufacturability_warnings_counted_with},
         solid_status::status_text_and_is_problem_from_result,
         yield_report::{proportions_texts_from_result, yield_report_texts_from_result},
     },
@@ -61,6 +62,32 @@ pub(in crate::gui::editor) fn refresh_editor_panel_from_solve(
     state: &EditorState,
     solved_result: Result<Vec<SolvedTier>, DesignSolveError>,
 ) -> Option<Vec<SolvedTier>> {
+    refresh_editor_panel_from_solve_with(ui, render_ctx, state, solved_result, FindingsPass::Inline)
+}
+
+/// Where the manufacturability findings of a panel refresh come from.
+#[derive(Clone, Copy)]
+pub(in crate::gui::editor) enum FindingsPass<'a> {
+    /// The full pass, run on the calling (UI) thread: its concave-tool check builds the stone's
+    /// solid.
+    Inline,
+    /// The plan worker's findings for these same masts (the geometry is unchanged, so a
+    /// finish-only edit may reuse them), or `None` when none are at hand: the row builders then
+    /// run the cheap pass, as for a frame without findings (see
+    /// `rows::tier_items_from_solved_with_warnings`).
+    Worker(Option<&'a [ManufacturabilityWarning]>),
+}
+
+/// [`refresh_editor_panel_from_solve`] with the findings' source named. The finish-only refresh
+/// passes [`FindingsPass::Worker`], so a haze or frosting commit never re-runs the whole
+/// manufacturability pass on the UI thread.
+pub(in crate::gui::editor) fn refresh_editor_panel_from_solve_with(
+    ui: &MainWindow,
+    render_ctx: &Arc<Mutex<RenderContext>>,
+    state: &EditorState,
+    solved_result: Result<Vec<SolvedTier>, DesignSolveError>,
+    pass: FindingsPass<'_>,
+) -> Option<Vec<SolvedTier>> {
     // Computed once per refresh. Each group below is gated on its own `ScratchDelta` flag.
     let delta = state.record_scratch_push();
     let n_d = refresh_design_settings(ui, render_ctx, state, &delta);
@@ -78,7 +105,12 @@ pub(in crate::gui::editor) fn refresh_editor_panel_from_solve(
     let solved = solved_result.as_ref().ok();
 
     // The rows come from the held result, failed or not: a failed solve is not repeated.
-    let tiers = tier_items_from_result(&state.design, &solved_result, n_d);
+    let tiers = match (pass, &solved_result) {
+        (FindingsPass::Worker(findings), Ok(solved)) => {
+            tier_items_from_solved_with_warnings(&state.design, solved, n_d, findings)
+        }
+        _ => tier_items_from_result(&state.design, &solved_result, n_d),
+    };
     push_tier_list_and_undo_redo(ui, state, tiers);
     // The inspector form follows the design the list now shows: an adopt, retarget
     // apply, optimize apply or deep-solve pin changes the selected tier's values.
@@ -98,7 +130,7 @@ pub(in crate::gui::editor) fn refresh_editor_panel_from_solve(
         ui.global::<EditorModel>().set_anchor_explainer_open(true);
     }
 
-    push_solve_dependent_panel_fields(ui, render_ctx, state, &delta, &solved_result, n_d);
+    push_solve_dependent_panel_fields(ui, render_ctx, state, &delta, &solved_result, n_d, pass);
 
     ui.global::<EditorModel>()
         .set_design_label(design_label(state).into());
@@ -128,8 +160,9 @@ fn push_solve_dependent_panel_fields(
     delta: &ScratchDelta,
     solved_result: &Result<Vec<SolvedTier>, DesignSolveError>,
     n_d: f64,
+    pass: FindingsPass<'_>,
 ) {
-    push_manufacturability_and_preform_scratch(ui, state, delta, solved_result.as_ref().ok());
+    push_manufacturability_and_preform_scratch(ui, state, delta, solved_result.as_ref().ok(), pass);
     push_yield_and_proportions(ui, render_ctx, state, delta, solved_result, n_d);
 }
 
@@ -140,13 +173,19 @@ fn push_manufacturability_and_preform_scratch(
     state: &EditorState,
     delta: &ScratchDelta,
     solved: Option<&Vec<SolvedTier>>,
+    pass: FindingsPass<'_>,
 ) {
     // Kept as tagged pairs so each warning keeps its tier index.
-    let tagged_warnings =
-        manufacturability_warnings_tagged(&state.design, solved.map(Vec::as_slice));
+    let (tagged_warnings, counts) = match (pass, solved) {
+        (FindingsPass::Worker(findings), Some(solved)) => {
+            manufacturability_warnings_counted_with(&state.design, solved, findings)
+        }
+        _ => manufacturability_warnings_counted(&state.design, solved.map(Vec::as_slice)),
+    };
+    super::panel_stale::push_warning_counts(ui, counts);
     let warning_tiers: Vec<i32> = tagged_warnings
         .iter()
-        .map(|(index, _)| i32::try_from(*index).unwrap_or(i32::MAX))
+        .map(|(index, _)| pleochroma_editor::view_model::rows::log_row_index(*index))
         .collect();
     let warnings: Vec<SharedString> = tagged_warnings
         .into_iter()
@@ -198,7 +237,7 @@ fn push_manufacturability_and_preform_scratch(
         ui.global::<EditorModel>()
             .set_preform_depth_mm_text(preform_depth_mm.into());
         // From the same solve as the mm texts above.
-        let mm_per_unit = solved.and_then(|solved| state.design.yield_report(solved).mm_per_unit);
+        let mm_per_unit = solved.and_then(|solved| state.design.mm_per_unit_from_solved(solved));
         ui.global::<EditorModel>().set_preform_y_offset_mm(
             preform_y_offset_mm_text(state.design.preform_y_offset, mm_per_unit).into(),
         );

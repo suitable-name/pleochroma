@@ -374,6 +374,8 @@ fn source_id_migration_backfills_legacy_rows_and_is_idempotent_across_two_opens(
             "created_at",
             "derived_from_entry_id",
             "design_id",
+            "file_fields",
+            "hand_edits",
             "id",
             "ignored",
             "source_id",
@@ -383,6 +385,47 @@ fn source_id_migration_backfills_legacy_rows_and_is_idempotent_across_two_opens(
         ]
     );
 
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A design that predates the timestamp and provenance columns keeps `NULL` in them: its real
+/// creation time is unknown and no provenance is guessed. A direct re-run of either migration
+/// changes neither the values nor the column set.
+#[test]
+fn timestamp_and_provenance_migrations_leave_old_rows_null_and_are_idempotent() {
+    let path = temp_db_path("timestamps_provenance");
+    seed_pre_migration_db(
+        &path,
+        &[
+            ("A", "url-a", None, None, None, None, None),
+            ("B", "url-b", None, None, None, None, None),
+        ],
+    );
+    let db = Database::new(Some(path.to_str().unwrap())).expect("open + migrate");
+
+    let stamps = |db: &Database| -> Vec<(Option<i64>, Option<i64>, Option<i64>)> {
+        db.conn
+            .prepare(
+                "SELECT created_at, updated_at, derived_from_entry_id
+                 FROM diagram_entries ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    let columns = |db: &Database| Database::column_names(&db.conn, "diagram_entries").unwrap();
+
+    assert_eq!(stamps(&db), vec![(None, None, None); 2]);
+    let columns_before = columns(&db);
+
+    db.migrate_diagram_entries_timestamps().expect("re-run");
+    db.migrate_diagram_entries_provenance().expect("re-run");
+    assert_eq!(stamps(&db), vec![(None, None, None); 2]);
+    assert_eq!(columns(&db), columns_before);
+
+    drop(db);
     let _ = std::fs::remove_file(&path);
 }
 

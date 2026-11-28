@@ -221,7 +221,7 @@ fn render_design(request: &Request, latest: &AtomicU64, emit: &mut dyn FnMut(Ren
         .map_or(1.0, CachedMesh::bounding_radius);
     let girdle = request.design.girdle_diameter_mm.unwrap_or(0.0);
     // Drawn in the orientation the design gives the stone, so the pattern's colors are the ones
-    // the Live Render shows.
+    // the Design picture shows.
     let orientation = orientation_override(&request.design.render_effects, &request.material);
     let mut material = material_for_stone_oriented(
         request.material.clone(),

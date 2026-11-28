@@ -670,10 +670,10 @@ pub fn apply_sweep_angle(
     new_deg: f64,
 ) -> Result<Option<EditChange>, SessionEditError> {
     let Some(old_deg) = session.design.tiers.get(tier).map(|t| t.angle_deg) else {
-        return Err(SessionEditError::Edit(EditError {
-            index: tier,
-            tier_count: session.design.tiers.len(),
-        }));
+        return Err(SessionEditError::Edit(EditError::at(
+            tier,
+            session.design.tiers.len(),
+        )));
     };
     if (old_deg - new_deg).abs() < 1e-9 {
         return Ok(None);

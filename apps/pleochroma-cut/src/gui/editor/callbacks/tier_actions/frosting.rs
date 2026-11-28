@@ -7,7 +7,6 @@
 
 use std::{
     cell::RefCell,
-    collections::BTreeSet,
     rc::Rc,
     sync::{Arc, Mutex, PoisonError},
 };
@@ -24,7 +23,7 @@ use crate::{
     gui::{
         editor::{
             state::EditorState,
-            view::{SolidLastSolved, refresh_editor_panel_stale},
+            view::{SolidLastSolved, refresh_editor_panel_finish_only},
         },
         show_toast,
         solid_preview::cut_slider,
@@ -96,7 +95,7 @@ fn apply_frosting(
         show_toast(ui, &e.to_string(), "error");
         return;
     }
-    refresh_editor_panel_stale(ui, render_ctx, &st, &BTreeSet::new());
+    refresh_editor_panel_finish_only(ui, render_ctx, &mut st);
     push_frosted_planes(ui, render_ctx, solid_last_solved, &st);
 }
 

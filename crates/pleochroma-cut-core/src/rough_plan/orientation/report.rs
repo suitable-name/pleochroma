@@ -17,7 +17,7 @@
 
 use pleochroma::optics::materials::GemMaterial;
 
-use super::StoneChoice;
+use super::{ResolvedRule, StoneChoice};
 use crate::{
     crystal_axis::{
         CrystalOrientation, OrientationRule, OrientationRuleKind, PrincipalDirection,
@@ -28,6 +28,10 @@ use crate::{
         placement::{DesignPlacement, rough_to_stone_map},
     },
 };
+
+/// Slack on "within the tolerance": a stone exactly at it (to rounding) follows the rule, as in
+/// the search.
+const RESOLVED_SLACK_DEG: f64 = 1e-9;
 
 /// The stone's crystal orientation in its own model frame.
 ///
@@ -71,7 +75,9 @@ impl RuleStatus {
         match self {
             Self::NoRule => String::new(),
             Self::Followed => "\u{2713}".to_string(),
-            Self::Off { degrees } => format!("{degrees:.0}\u{b0} off"),
+            // Rounded up, so a stone that is a fraction of a degree beyond the tolerance never
+            // reads as exactly on it ("15° off" for 15.3 degrees off a 15 degree rule).
+            Self::Off { degrees } => format!("{:.0}\u{b0} off", (degrees - 1e-6).ceil().max(0.0)),
             Self::Overridden { reason } if reason.is_empty() => "overridden".to_string(),
             Self::Overridden { reason } => format!("overridden ({reason})"),
         }
@@ -113,13 +119,26 @@ pub fn stone_orientation_row(
             reason: choice.reason.clone(),
         },
         (_, None) => RuleStatus::NoRule,
-        (_, Some(rule)) => match rule.is_followed(material, &orientation) {
-            None => RuleStatus::NoRule,
-            Some(true) => RuleStatus::Followed,
-            Some(false) => RuleStatus::Off {
-                degrees: rule.deviation_deg(material, &orientation).unwrap_or(0.0),
+        // The search's own rule decides: it folds the tilt into 0..=90 and clamps the tolerance,
+        // so the row agrees with what the planner aimed at. A rule the search does not resolve
+        // (no weight, no such color preset) falls back to the rule's own test.
+        (_, Some(rule)) => ResolvedRule::from_rule(rule, *rough, material).map_or_else(
+            || match rule.is_followed(material, &orientation) {
+                None => RuleStatus::NoRule,
+                Some(true) => RuleStatus::Followed,
+                Some(false) => RuleStatus::Off {
+                    degrees: rule.deviation_deg(material, &orientation).unwrap_or(0.0),
+                },
             },
-        },
+            |resolved| {
+                let deviation = resolved.deviation_for_orientation(&orientation);
+                if deviation <= resolved.tolerance_deg + RESOLVED_SLACK_DEG {
+                    RuleStatus::Followed
+                } else {
+                    RuleStatus::Off { degrees: deviation }
+                }
+            },
+        ),
     };
     let color_direction_deg = material.biaxial_delta_beta_alpha.is_some().then(|| {
         let direction = match rule.map(|rule| rule.kind) {

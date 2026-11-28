@@ -89,6 +89,14 @@ fn read_hello_then<S: Read>(
                 request_id: None,
             }));
         }
+        // `HelloReadError` is `#[non_exhaustive]`: a reason this build does not know by name.
+        Err(other) => {
+            return Ok(HelloCheck::Refused(ErrorMsg {
+                code: error_codes::VALIDATION_FAILED,
+                message: format!("refusing to pair: the HELLO could not be read ({other})"),
+                request_id: None,
+            }));
+        }
     };
     Ok(decide(hello))
 }

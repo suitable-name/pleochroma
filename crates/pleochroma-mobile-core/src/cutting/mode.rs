@@ -20,7 +20,7 @@ pub mod diagram;
 #[cfg(test)]
 mod tests;
 
-use pleochroma_cut_core::{SheetOrientation, design::TierRef, format_sheet_indices};
+use pleochroma_cut_core::{SheetOrientation, design::TierRef, format_sheet_indices_on_gear};
 use pleochroma_editor::cutting_mode::{CuttingStep, StepSide, axis_picture::AxisPicture};
 
 use self::diagram::DiagramScene;
@@ -280,12 +280,13 @@ fn listed_indices(design: &pleochroma_cut_core::Design, step: &CuttingStep) -> S
             .get(index)
             .map(|tier| tier.indices.as_slice()),
     };
+    let gear_teeth = design.meta.gear_teeth_abs();
     listed.map_or_else(
         || {
             let values: Vec<f64> = step.indices.iter().map(|index| index.value).collect();
-            format_sheet_indices(&values)
+            format_sheet_indices_on_gear(&values, gear_teeth)
         },
-        format_sheet_indices,
+        |indices| format_sheet_indices_on_gear(indices, gear_teeth),
     )
 }
 

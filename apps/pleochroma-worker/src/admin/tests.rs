@@ -375,7 +375,7 @@ fn an_admin_session_answers_status_pushes_after_subscribe_and_denies_never_remot
     ] {
         let error = ask(&mut client, &request, &mut seen).unwrap_err();
         assert!(!error.is_denied(), "{error:?}");
-        assert!(!error.message.is_empty());
+        assert_ne!(error.message, "");
     }
 }
 

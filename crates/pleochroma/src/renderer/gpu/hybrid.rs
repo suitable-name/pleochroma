@@ -34,13 +34,16 @@
 //! [`HybridSplit::calibrated`] is NOT required to be reproducible, since it measures noisy
 //! wall-clock throughput. Only a render given an already-chosen split is.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
 
 use glam::Vec3;
 
 use crate::{
     optics::raytracer::build_plane_soa,
-    renderer::cpu_frame::{scatter_interleaved, trace_pixels_interleaved},
+    renderer::cpu_frame::{scatter_interleaved, trace_pixels_interleaved_until},
 };
 
 use super::frame::{GpuFrameError, GpuFrameRenderer, GpuFrameScene};
@@ -59,10 +62,11 @@ pub struct HybridSplit {
 }
 
 impl HybridSplit {
-    /// Total samples per pixel this split covers.
+    /// Total samples per pixel this split covers, saturating at `u32::MAX` for a hand-built split
+    /// whose two parts overflow `u32`.
     #[must_use]
     pub const fn total_spp(&self) -> u32 {
-        self.gpu_samples + self.cpu_samples
+        self.gpu_samples.saturating_add(self.cpu_samples)
     }
 
     /// A split that sends every sample to the CPU -- what [`render_hybrid`] falls back
@@ -120,7 +124,14 @@ impl HybridSplit {
         let gpu_rate = samples_per_sec(num_pixels, warmup_spp, gpu_start.elapsed());
 
         let cpu_start = Instant::now();
-        let _cpu_warmup = cpu_trace_range(scene, 0, warmup_spp);
+        let mut cpu_warmup = vec![Vec3::ZERO; num_pixels];
+        cpu_trace_range(
+            scene,
+            0,
+            warmup_spp,
+            &AtomicBool::new(false),
+            &mut cpu_warmup,
+        );
         let cpu_rate = samples_per_sec(num_pixels, warmup_spp, cpu_start.elapsed());
 
         Ok(Self::from_rates(total_spp, gpu_rate, cpu_rate))
@@ -183,9 +194,12 @@ pub struct HybridStats {
 /// across every available core).
 ///
 /// Concurrency: the GPU dispatch runs on its own thread (`accumulate` needs `&mut
-/// renderer` exclusively) while the calling thread and its workers trace the CPU's
-/// range -- see [`cpu_trace_range`]. Outputs land in separate buffers, combined only
-/// after both finish.
+/// renderer` exclusively) while one worker thread per core traces the CPU's range -- see
+/// `cpu_trace_range`; the calling thread spawns the workers and waits for them. Outputs land
+/// in separate buffers, combined only after both finish. If the GPU half fails, the CPU workers
+/// stop at their next pixel and the error is returned. A split with no CPU samples runs the GPU
+/// dispatch on the calling thread, a split with no GPU samples runs the CPU workers without a
+/// GPU thread.
 ///
 /// A `scene.material` with `gpu_supported() == false` routes EVERY sample to the CPU
 /// regardless of `requested_split` -- see "Unsupported materials" and
@@ -208,6 +222,47 @@ pub fn render_hybrid(
     requested_split: HybridSplit,
     accum: &mut [Vec3],
 ) -> Result<HybridStats, GpuFrameError> {
+    render_hybrid_in(
+        renderer,
+        scene,
+        requested_split,
+        accum,
+        &mut HybridScratch::default(),
+    )
+}
+
+/// The two frame-sized sum buffers of a hybrid frame, kept by a caller that renders many frames.
+///
+/// [`render_hybrid_in`] resizes and zeroes both at the start of every call, so a scratch reused
+/// across frames never reallocates once it has held a frame of the same size.
+#[derive(Debug, Default)]
+pub struct HybridScratch {
+    /// The GPU half's per-pixel sums.
+    gpu: Vec<Vec3>,
+    /// The CPU half's per-pixel sums.
+    cpu: Vec<Vec3>,
+}
+
+/// [`render_hybrid`] with the two sum buffers taken from `scratch` instead of allocated.
+///
+/// Everything else is as for [`render_hybrid`]: the result in `accum` is bit for bit the same.
+///
+/// # Errors
+///
+/// Whatever [`GpuFrameRenderer::accumulate`] returns for the GPU dispatch. Never
+/// reached when `scene.material` is unsupported. On an error `accum` is untouched.
+///
+/// # Panics
+///
+/// Panics if `accum.len()` is not `scene.width * scene.height`, or if the internal GPU
+/// dispatch thread itself panics.
+pub fn render_hybrid_in(
+    renderer: &mut GpuFrameRenderer,
+    scene: &GpuFrameScene<'_>,
+    requested_split: HybridSplit,
+    accum: &mut [Vec3],
+    scratch: &mut HybridScratch,
+) -> Result<HybridStats, GpuFrameError> {
     let num_pixels = scene.width as usize * scene.height as usize;
     assert_eq!(
         accum.len(),
@@ -222,40 +277,18 @@ pub fn render_hybrid(
         requested_split
     };
 
+    let HybridScratch { gpu, cpu } = scratch;
+    gpu.clear();
+    gpu.resize(num_pixels, Vec3::ZERO);
+    cpu.clear();
+    cpu.resize(num_pixels, Vec3::ZERO);
+
     let wall_start = Instant::now();
+    let (gpu_result, cpu_elapsed) = run_halves(renderer, scene, split, gpu, cpu);
+    let gpu_elapsed = gpu_result?;
 
-    // GPU dispatch runs on its own thread for the whole CPU-tracing duration below --
-    // renderer.accumulate blocks on GPU readback, so overlapping it with CPU work is the
-    // point of "hybrid".
-    let (gpu_result, cpu_buf, cpu_elapsed) = std::thread::scope(|s| {
-        // Proving this closure Send needs the raised `recursion_limit` of the crate root.
-        let gpu_handle = s.spawn(move || -> Result<(Vec<Vec3>, Duration), GpuFrameError> {
-            let mut buf = vec![Vec3::ZERO; num_pixels];
-            if split.gpu_samples == 0 {
-                return Ok((buf, Duration::ZERO));
-            }
-            let start = Instant::now();
-            renderer.accumulate(scene, 0, split.gpu_samples, &mut buf)?;
-            Ok((buf, start.elapsed()))
-        });
-
-        let cpu_start = Instant::now();
-        let cpu_buf = if split.cpu_samples == 0 {
-            vec![Vec3::ZERO; num_pixels]
-        } else {
-            cpu_trace_range(scene, split.gpu_samples, split.cpu_samples)
-        };
-        let cpu_elapsed = cpu_start.elapsed();
-
-        let gpu_result = gpu_handle
-            .join()
-            .expect("hybrid GPU dispatch thread panicked");
-        (gpu_result, cpu_buf, cpu_elapsed)
-    });
-
-    let (gpu_buf, gpu_elapsed) = gpu_result?;
-
-    for ((dst, gpu_sample), cpu_sample) in accum.iter_mut().zip(gpu_buf).zip(cpu_buf) {
+    // A half that did not run is zero-filled, so the merge is the same sum in every case.
+    for (dst, (&gpu_sample, &cpu_sample)) in accum.iter_mut().zip(gpu.iter().zip(cpu.iter())) {
         *dst += gpu_sample + cpu_sample;
     }
 
@@ -266,6 +299,61 @@ pub fn render_hybrid(
         gpu_samples_per_sec: samples_per_sec(num_pixels, split.gpu_samples, gpu_elapsed),
         cpu_samples_per_sec: samples_per_sec(num_pixels, split.cpu_samples, cpu_elapsed),
         forced_cpu_only,
+    })
+}
+
+/// Runs the halves of `split` into the zeroed buffers `gpu` and `cpu`, and returns the GPU
+/// half's result (its duration, `Duration::ZERO` when it did not run) and the CPU half's duration
+/// (`Duration::ZERO` when it did not run).
+///
+/// A half with no samples runs no thread; when only one half has samples it runs on the calling
+/// thread. When both run, the GPU dispatch runs on its own thread, and a failing dispatch sets the
+/// stop flag the CPU workers poll, so they end at their next pixel.
+fn run_halves(
+    renderer: &mut GpuFrameRenderer,
+    scene: &GpuFrameScene<'_>,
+    split: HybridSplit,
+    gpu: &mut [Vec3],
+    cpu: &mut [Vec3],
+) -> (Result<Duration, GpuFrameError>, Duration) {
+    let stop = AtomicBool::new(false);
+    if split.cpu_samples == 0 {
+        if split.gpu_samples == 0 {
+            return (Ok(Duration::ZERO), Duration::ZERO);
+        }
+        let start = Instant::now();
+        let result = renderer.accumulate(scene, 0, split.gpu_samples, gpu);
+        return (result.map(|()| start.elapsed()), Duration::ZERO);
+    }
+    if split.gpu_samples == 0 {
+        let start = Instant::now();
+        cpu_trace_range(scene, split.gpu_samples, split.cpu_samples, &stop, cpu);
+        return (Ok(Duration::ZERO), start.elapsed());
+    }
+
+    // GPU dispatch runs on its own thread for the whole CPU-tracing duration below --
+    // renderer.accumulate blocks on GPU readback, so overlapping it with CPU work is the
+    // point of "hybrid".
+    let stop = &stop;
+    std::thread::scope(|s| {
+        // Proving this closure Send needs the raised `recursion_limit` of the crate root.
+        let gpu_handle = s.spawn(move || -> Result<Duration, GpuFrameError> {
+            let start = Instant::now();
+            let result = renderer.accumulate(scene, 0, split.gpu_samples, gpu);
+            if result.is_err() {
+                stop.store(true, Ordering::Relaxed);
+            }
+            result.map(|()| start.elapsed())
+        });
+
+        let cpu_start = Instant::now();
+        cpu_trace_range(scene, split.gpu_samples, split.cpu_samples, stop, cpu);
+        let cpu_elapsed = cpu_start.elapsed();
+
+        let gpu_result = gpu_handle
+            .join()
+            .expect("hybrid GPU dispatch thread panicked");
+        (gpu_result, cpu_elapsed)
     })
 }
 
@@ -288,7 +376,7 @@ fn samples_per_sec(num_pixels: usize, samples: u32, elapsed: Duration) -> f64 {
 /// counterpart.
 ///
 /// [`render_hybrid`]'s own CPU tracing, and its unsupported-material "all CPU" case,
-/// both go through this exact function (via [`cpu_trace_range`]), so an isolated
+/// both go through this exact function (via `cpu_trace_range`), so an isolated
 /// CPU-only measurement built to check against a hybrid render exercises the same code
 /// path, not a lookalike that could drift from it.
 ///
@@ -302,7 +390,14 @@ pub fn cpu_accumulate(scene: &GpuFrameScene<'_>, sample_offset: u32, spp: u32, a
         num_pixels,
         "accumulation buffer must have one entry per pixel"
     );
-    let sums = cpu_trace_range(scene, sample_offset, spp);
+    let mut sums = vec![Vec3::ZERO; num_pixels];
+    cpu_trace_range(
+        scene,
+        sample_offset,
+        spp,
+        &AtomicBool::new(false),
+        &mut sums,
+    );
     for (dst, src) in accum.iter_mut().zip(sums) {
         *dst += src;
     }
@@ -314,22 +409,31 @@ pub fn cpu_accumulate(scene: &GpuFrameScene<'_>, sample_offset: u32, spp: u32, a
 // `trace_pixels_interleaved`, and the results are summed back with `scatter_interleaved`.
 
 /// Traces `spp` samples per pixel on the CPU, sample indices `[sample_offset,
-/// sample_offset + spp)`, across every available core, and returns one SUMMED `Vec3` per
-/// pixel (never an average -- see the module doc's "Merge convention" section). A
+/// sample_offset + spp)`, across every available core, and ADDS one SUMMED `Vec3` per
+/// pixel into `out` (never an average -- see the module doc's "Merge convention" section). A
 /// non-finite sample is dropped but still counted, like the GPU reduction it merges with.
+///
+/// `out` holds one zeroed entry per pixel. Once `stop` is set, the workers end at their next
+/// pixel and `out` stays untouched, because the partial sums are short.
 ///
 /// Pixels are partitioned across threads INTERLEAVED (thread `t` owns pixels `t`, `t +
 /// num_threads`, ...) rather than in contiguous blocks, so a spatially clustered cost
 /// difference doesn't pile all its extra work onto one thread. Each thread's partition
-/// is traced by [`trace_pixels_interleaved`] and merged back with [`scatter_interleaved`]
-/// -- the same wasm-safe, thread-free core a browser's Web Worker pool calls -- so this
-/// function is bit-identical to summing one [`trace_pixels_interleaved`] call per thread
-/// by hand.
-fn cpu_trace_range(scene: &GpuFrameScene<'_>, sample_offset: u32, spp: u32) -> Vec<Vec3> {
+/// is traced by [`trace_pixels_interleaved_until`] and merged back with
+/// [`scatter_interleaved`] -- the same wasm-safe, thread-free core a browser's Web Worker pool
+/// calls -- so with `stop` never set this function is bit-identical to summing one
+/// `trace_pixels_interleaved` call per thread by hand.
+fn cpu_trace_range(
+    scene: &GpuFrameScene<'_>,
+    sample_offset: u32,
+    spp: u32,
+    stop: &AtomicBool,
+    out: &mut [Vec3],
+) {
     let num_pixels = scene.width as usize * scene.height as usize;
-    let mut out = vec![Vec3::ZERO; num_pixels];
+    debug_assert_eq!(out.len(), num_pixels, "one output entry per pixel");
     if spp == 0 || num_pixels == 0 {
-        return out;
+        return;
     }
 
     let num_threads = std::thread::available_parallelism()
@@ -348,13 +452,12 @@ fn cpu_trace_range(scene: &GpuFrameScene<'_>, sample_offset: u32, spp: u32) -> V
             .map(|thread_idx| {
                 let plane_soa = &plane_soa;
                 s.spawn(move || {
-                    trace_pixels_interleaved(
+                    trace_pixels_interleaved_until(
                         scene,
                         plane_soa,
-                        thread_idx,
-                        num_threads_u32,
-                        sample_offset,
-                        spp,
+                        (thread_idx, num_threads_u32),
+                        (sample_offset, spp),
+                        stop,
                     )
                 })
             })
@@ -371,13 +474,30 @@ fn cpu_trace_range(scene: &GpuFrameScene<'_>, sample_offset: u32, spp: u32) -> V
         partials
     });
 
+    if stop.load(Ordering::Relaxed) {
+        return;
+    }
     for (thread_idx, sums) in partials.into_iter().enumerate() {
         scatter_interleaved(
-            &mut out,
+            out,
             u32::try_from(thread_idx).expect("a thread index fits u32"),
             num_threads_u32,
             &sums,
         );
     }
-    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HybridSplit;
+
+    #[test]
+    fn a_split_whose_parts_overflow_saturates_its_total() {
+        let split = HybridSplit {
+            gpu_samples: u32::MAX,
+            cpu_samples: 5,
+        };
+        assert_eq!(split.total_spp(), u32::MAX);
+        assert_eq!(HybridSplit::cpu_only(7).total_spp(), 7);
+    }
 }

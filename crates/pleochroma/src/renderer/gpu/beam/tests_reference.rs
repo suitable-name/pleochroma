@@ -114,6 +114,37 @@ fn the_anchor_sets_have_the_planned_sizes() {
     }
 }
 
+/// The signature update of the megakernel variant patches the one `bounce_run_arm` call of
+/// `transport_bounce_step`; the gated loop's `transport_bounce_front` and `_back` call the arm
+/// without it. The reference pipeline is correct only while it keeps the ungated loop, which is
+/// the default of `GATED_LOOP` and what `pipeline_constants` gives.
+#[test]
+fn the_reference_pipeline_is_built_with_the_ungated_loop() {
+    const LIVE: &str = include_str!("../frame/live.rs");
+    let start = LIVE
+        .find("fn ensure_reference_pipeline(")
+        .expect("the reference pipeline builder exists");
+    let from_start = &LIVE[start..];
+    let end = from_start.find("\n    }\n").expect("the builder ends");
+    let body = &from_start[..end];
+    assert!(
+        body.contains("material_class::pipeline_constants("),
+        "the reference pipeline takes the plain pipeline constants"
+    );
+    assert!(
+        !body.contains("production_pipeline_constants") && !body.contains("_gated"),
+        "the reference pipeline must not take the gated loop"
+    );
+    for class in 0..4 {
+        assert!(
+            frame::material_class::pipeline_constants(class)
+                .iter()
+                .all(|&(name, _)| name != "GATED_LOOP"),
+            "class {class}"
+        );
+    }
+}
+
 #[test]
 fn the_cosine_match_sites_are_exactly_the_ones_the_variant_replaces() {
     // `directions_match` is called at 08e (two sites), 08d (one), in `narrow_compat` (one) and,

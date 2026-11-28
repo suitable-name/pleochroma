@@ -19,9 +19,39 @@ use super::{
     },
     NeeContext, frosted_orthonormal_basis,
     hg_nee::{ShadowAlphas, nee_contribution_hg_scatter},
+    oriented_zoned::zoned_hero_free_flight,
 };
 use crate::optics::{materials::GemMaterial, polarization::StokesVector};
 use glam::Vec3;
+
+/// The largest `|g|` the scattering code uses: at `|g| == 1` the phase function is a delta and
+/// its sampler divides by zero.
+const MAX_ASYMMETRY: f32 = 0.999;
+/// The largest haze `sigma_s` the scattering code uses, per model unit.
+const MAX_SIGMA_S: f32 = 1.0e6;
+
+/// A material's `scattering_g` as the scattering code reads it: NaN becomes 0 and `|g|` is
+/// limited to [`MAX_ASYMMETRY`]. Values in range pass through unchanged.
+#[must_use]
+pub(crate) fn clamped_asymmetry(g: f32) -> f32 {
+    if g.is_nan() {
+        0.0
+    } else {
+        g.clamp(-MAX_ASYMMETRY, MAX_ASYMMETRY)
+    }
+}
+
+/// A material's `scattering_sigma_s` as the scattering code reads it: NaN becomes 0 and the
+/// value is limited to `[0, MAX_SIGMA_S]`, so an infinite coefficient cannot make the free flight
+/// zero and the transmittance NaN. Values in range pass through unchanged.
+#[must_use]
+pub(crate) const fn clamped_sigma_s(sigma_s: f32) -> f32 {
+    if sigma_s.is_nan() {
+        0.0
+    } else {
+        sigma_s.clamp(0.0, MAX_SIGMA_S)
+    }
+}
 
 /// Homogeneous Henyey-Greenstein volumetric scattering, decided/sampled once for the
 /// shared hero-driven geometric path and reweighted per channel -- the same structural
@@ -238,25 +268,13 @@ pub(in super::super) fn maybe_scatter_or_extinguish_zoned(
     let target = -(one_minus_u.ln());
 
     let depth_full = depth_to(hit_t);
-    if target < depth_full[hero_idx] {
-        // Invert the hero's piecewise-linear optical depth.
-        let (mut lo, mut hi) = (0.0f32, hit_t);
-        for _ in 0..48 {
-            let mid = f32::midpoint(lo, hi);
-            if depth_to(mid)[hero_idx] < target {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-            if hi - lo <= f32::EPSILON * hi {
-                break;
-            }
-        }
-        let t_free = f32::midpoint(lo, hi);
-
+    // Invert the hero's piecewise-linear optical depth.
+    if let Some(t_free) =
+        zoned_hero_free_flight(&depth_to, hero_idx, hit_t, target, depth_full[hero_idx])
+    {
         let sigma_t_local =
             local_extinction(zoned, zone_alphas, ray, t_free, hit_t, path_scale, sigma_s);
-        let pdf_hero = sigma_t_local[hero_idx] * one_minus_u;
+        let pdf_hero = (sigma_t_local[hero_idx] * one_minus_u).max(1e-12);
         let depth_free = depth_to(t_free);
         let mut tr_args = [0f32; NUM_CHANNELS];
         for (a, d) in tr_args.iter_mut().zip(&depth_free) {
@@ -320,8 +338,8 @@ fn scatter_or_survive(
     let Some((zoned_cache, zone_alphas)) = zoned else {
         return maybe_scatter_or_extinguish(
             alphas,
-            material.scattering_sigma_s,
-            material.scattering_g,
+            clamped_sigma_s(material.scattering_sigma_s),
+            clamped_asymmetry(material.scattering_g),
             hero_idx,
             ray.dir,
             hit_t,
@@ -336,8 +354,8 @@ fn scatter_or_survive(
         zoned_cache,
         zone_alphas,
         &ZonedScatterParams {
-            sigma_s_model: material.scattering_sigma_s,
-            g: material.scattering_g,
+            sigma_s_model: clamped_sigma_s(material.scattering_sigma_s),
+            g: clamped_asymmetry(material.scattering_g),
             hero_idx,
             ray,
             hit_t,
@@ -559,13 +577,13 @@ pub(in super::super) fn try_scatter_step(
         cache.n_o_ch[mat_ctx.hero_idx],
         scatter_point,
         old_dir,
-        material.scattering_g,
+        clamped_asymmetry(material.scattering_g),
         rng_seed,
         bounce,
         stokes,
         &mut nee_deposit,
         shadow_alphas,
-        material.scattering_sigma_s,
+        clamped_sigma_s(material.scattering_sigma_s),
         material.absorption_path_scale,
         facet_finishes,
     );
@@ -588,12 +606,17 @@ pub(in super::super) fn try_scatter_step(
     // drew -- see `ScatterStepOutcome::ScatteredAndSurvived`'s doc comment for how the
     // caller uses this. `None` (not merely `0.0`) whenever NEE is off, so the caller can
     // tell "no competing technique" apart from "competing technique has zero density
-    // here" (the latter would legitimately give the escape branch full weight too, but
-    // via `balance_heuristic`'s own degenerate-input handling, not by skipping it).
+    // here" (a zero density would give the escape branch the weight 0 through
+    // `balance_heuristic`, so a density of 0 must be carried as `None`, as
+    // `oriented::mis_phase_carry` does). The Henyey-Greenstein density is positive for
+    // every `|g| < 1`.
     let phase_pdf_for_mis =
         (nee.enabled && matches!(nee.environment, EnvironmentSource::HdrMap { .. })).then(|| {
             (
-                henyey_greenstein_phase(new_dir.dot(old_dir), material.scattering_g),
+                henyey_greenstein_phase(
+                    new_dir.dot(old_dir),
+                    clamped_asymmetry(material.scattering_g),
+                ),
                 new_dir,
             )
         });

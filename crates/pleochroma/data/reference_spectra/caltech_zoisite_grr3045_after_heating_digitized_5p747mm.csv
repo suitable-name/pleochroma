@@ -5,7 +5,7 @@
 # path_cm: 0.5747
 # source: Caltech Mineral Spectroscopy Server (G. R. Rossman), http://minerals.gps.caltech.edu/FILES/Visible/zoisite/Zoisite%203045%20spectrum%20after%20heating.jpg (no numeric file is linked); digitised 2026-10-19 by color segmentation of the black and green curves inside the 400-1100 nm / 0-2.3 A frame, median pixel per column (the digitising script is not part of this repository)
 # license: Caltech Mineral Spectroscopy Server, CC BY-NC 4.0 (home page https://minerals.gps.caltech.edu/, DOI 10.7907/jywr-qq57); attribution: G. R. Rossman, Caltech
-# note: resolution 1.84 nm and 0.012 A per pixel; estimated error +-0.02 A (+-0.08 cm-1), +-3 nm; NaN where the curve is hidden by a label. Cross-check only: the Tanzanite built-in is fitted to GRR 2292 (numeric)
+# note: resolution 1.84 nm and 0.012 A per pixel; estimated error +-0.02 A (+-0.08 cm-1), +-3 nm; empty cells where the curve is hidden by a label. Cross-check only: the Tanzanite built-in is fitted to GRR 2292 (numeric)
 lambda_nm,A_gamma_fig_Eb,A_alpha_fig_Ec
 403.7,1.103,0.479
 405.5,1.022,0.444
@@ -119,7 +119,7 @@ lambda_nm,A_gamma_fig_Eb,A_alpha_fig_Ec
 604.5,0.525,0.566
 606.3,0.525,0.555
 608.2,0.525,0.543
-610.0,nan,0.525
+610.0,,0.525
 611.8,0.525,0.514
 613.7,0.525,0.496
 615.5,0.520,0.485
@@ -333,7 +333,7 @@ lambda_nm,A_gamma_fig_Eb,A_alpha_fig_Ec
 998.7,0.198,0.187
 1000.5,0.198,0.187
 1002.4,0.198,0.187
-1004.2,nan,0.193
+1004.2,,0.193
 1006.1,0.198,0.187
 1007.9,0.210,0.193
 1009.7,0.210,0.198
@@ -355,8 +355,8 @@ lambda_nm,A_gamma_fig_Eb,A_alpha_fig_Ec
 1039.2,0.210,0.198
 1041.1,0.210,0.198
 1042.9,0.210,0.198
-1044.7,nan,0.204
-1046.6,nan,0.204
+1044.7,,0.204
+1046.6,,0.204
 1048.4,0.210,0.198
 1050.3,0.210,0.198
 1052.1,0.222,0.204

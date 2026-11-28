@@ -4,7 +4,7 @@
 //! Every other public entry point in `renderer::gpu` is a *check*: it renders one
 //! hardcoded scene and reports a verdict. This module is the callable counterpart --
 //! hand it a scene, camera and resolution and get pixels back -- and introduces no
-//! physics of its own. [`encode_and_dispatch`] is the single buffer-binding/dispatch
+//! physics of its own. `encode_and_dispatch` is the single buffer-binding/dispatch
 //! routine, shared with `estimator_check::dispatch_transport`, so the Tier 2/Tier 3
 //! equivalence checks exercise exactly the code this module ships.
 //!
@@ -57,7 +57,7 @@
 //! chunk i-1's map. Reusing a slot two chunks later is safe because a chunk's own
 //! result is always drained before its slot is reused -- the pending queue is exactly
 //! one chunk deep. This changes only WHEN a result is read back, never WHAT is
-//! computed, so results stay bit-identical ([`run_chunk_equivalence`] checks this).
+//! computed, so results stay bit-identical (`run_chunk_equivalence` checks this).
 //!
 //! The batch stepper (`batch.rs`, driven by `GpuBackend::try_accumulate_batch_cancellable`)
 //! extends the same one-deep overlap ACROSS pictures: the slot index comes from a
@@ -83,7 +83,7 @@
 //! for `outputs`. [`GpuFrameRenderer::dispatch_chunk`] therefore uploads nothing at all
 //! via [`bind_groups::build_chunk_bind_group`]: only `queue.write_buffer`s into
 //! already-allocated buffers. The wasm32 [`GpuFrameRenderer::accumulate_async`] path has no
-//! such overlap and keeps uploading through [`bind_groups::build_bind_group`].
+//! such overlap and keeps uploading through `bind_groups::build_bind_group`.
 //!
 //! # Material-class kernel specialisation
 //!
@@ -104,7 +104,7 @@
 //! `is_anisotropic`/`has_biaxial_delta` derivation: biaxial takes priority, then
 //! uniaxial (non-cubic with birefringence magnitude above the same 1e-4 threshold
 //! `encode` uses), else isotropic. `accumulate_via_pipeline` lets
-//! [`run_chunk_equivalence`]/[`run_specialisation_equivalence`] force a specific
+//! `run_chunk_equivalence`/`run_specialisation_equivalence` force a specific
 //! pipeline for the same material, which is what proves the two agree.
 //!
 //! **The GENERIC and specialised pipelines are NOT guaranteed byte-identical on the
@@ -116,7 +116,7 @@
 //! the signature of a flipped branch rather than a bug. Tolerated the same way the
 //! CPU/GPU estimators already are (every stochastic decision divides by its own
 //! locally recomputed probability, so either branch stays unbiased): verified via
-//! [`run_specialisation_equivalence`] gating on GPU dispatch DETERMINISM (the same
+//! `run_specialisation_equivalence` gating on GPU dispatch DETERMINISM (the same
 //! specialised pipeline, dispatched twice, must be byte-identical) plus a diagnostic
 //! diff count, while `estimator_check::run_specialisation_image_comparison` (the pipeline
 //! kind) and `estimator_check::run_specialisation_feature_image_comparison` (the feature
@@ -255,7 +255,7 @@
 //! [`accumulate`]/[`dispatch`] hold the per-frame accumulate loop and the per-chunk GPU
 //! dispatch, [`readback`] is the GPU-side reduce and CPU readback, [`async_impl`] is the
 //! wasm32-only async counterpart, [`live`]/[`resident`] are the adaptive passes,
-//! [`sorted`]/[`staged`] are the alternative megakernel engines, and [`equivalence`] holds
+//! [`sorted`]/[`staged`] are the alternative megakernel engines, and `equivalence` holds
 //! the equivalence self-tests that other doc comments reference (bit-exact where one kernel
 //! runs twice, the twin rule of `event_wavefront::compare` where two kernels run the same
 //! expressions).
@@ -276,6 +276,8 @@ mod bind_groups;
 #[path = "../path_cache/pass.rs"]
 mod cached_pass;
 mod dispatch;
+// The equivalence self-tests: with the feature `gpu-self-test` and in this crate's unit tests.
+#[cfg(any(test, feature = "gpu-self-test"))]
 mod equivalence;
 mod failure;
 #[cfg(test)]
@@ -287,6 +289,7 @@ mod renderer;
 mod resident;
 mod scene_buffers;
 mod sorted;
+mod sorted_plan;
 mod specialisation;
 mod staged;
 mod tables_buffer;
@@ -330,9 +333,13 @@ pub use crate::renderer::gpu_backend::GpuPipelineKind;
 pub(crate) use renderer::{collect_applies, resolve_estimator};
 
 pub(crate) use batch::{BatchEvent, BatchState};
+#[cfg(any(test, feature = "gpu-self-test"))]
 pub(crate) use bind_groups::TransportDispatchArgs;
 pub(crate) use cached_pass::{CachedSlabJob, CachedSlabProgress, SlabGeometry};
-pub(crate) use dispatch::{encode_and_dispatch, environment_params};
+#[cfg(any(test, feature = "gpu-self-test"))]
+pub(crate) use dispatch::encode_and_dispatch;
+pub(crate) use dispatch::environment_params;
+#[cfg(any(test, feature = "gpu-self-test"))]
 pub use equivalence::{
     ChunkEquivalenceResult, PipelineEquivalenceResult, SceneTwinReport, SpecialisationCaseResult,
     SpecialisationEquivalenceResult, diagnose_event_wavefront, run_chunk_equivalence,
@@ -344,8 +351,9 @@ pub(crate) use live_source::{LIVE_PIXELS_BINDING, LIVE_REDUCE_ENTRY, LIVE_REDUCE
 pub(crate) use readback::GpuReduceParams;
 pub use renderer::GpuFrameRenderer;
 pub(crate) use resident::ResidentCheck;
+#[cfg(any(test, feature = "gpu-self-test"))]
 pub(crate) use scene_buffers::TransportOutputs;
-pub use sorted::{SortedSettings, SortedSwitch, sorted_requested};
+pub use sorted_plan::{SortedSettings, SortedSwitch, sorted_requested};
 pub use specialisation::{classify_material, classify_material_with_tables, material_class};
 pub use staged::stage_ends_requested;
 pub(crate) use tables_buffer::{OpticsTablesGpu, tables_supported_by};
@@ -413,8 +421,10 @@ const MIN_CHUNK_BYTES: usize = 64 * 1024;
 /// Tuples the very first dispatch(es) of a freshly constructed [`GpuFrameRenderer`] use,
 /// regardless of `chunk_budget_bytes` -- with no measured per-tuple cost yet, a
 /// byte-budget-only guess can exceed a driver watchdog on an expensive material.
-/// Start with 32k paths, then grow at most twofold per completed chunk toward the time
-/// budget. This bounds cold calibration work independently of frame resolution/spp.
+/// Start with 32k paths, then size each chunk at most twice the tuple count of the last chunk
+/// drained, toward the time budget. The next chunk is sized before the previous one drains, so
+/// the size doubles about every two chunks. This bounds cold calibration work independently of
+/// frame resolution/spp.
 const FIRST_DISPATCH_MAX_TUPLES: usize = 32_768;
 
 /// Smoothing factor for [`GpuFrameRenderer::ns_per_tuple_ema`]'s exponential moving
@@ -470,6 +480,16 @@ pub enum GpuFrameError {
     /// this one call back to the CPU. The backend replaces it with a freshly acquired
     /// renderer once its recovery cool-down has passed; this renderer never recovers.
     DeviceLost(String),
+    /// The device rejected this request with a validation or out-of-memory error. Like a
+    /// routing decline, the caller traces the request elsewhere; unlike
+    /// [`Self::DeviceLost`], the device and this renderer stay in use and the next request is
+    /// served normally. Carries the device's message for a log line.
+    Declined(String),
+    /// The request itself cannot be traced on the GPU: an accumulation buffer of the wrong
+    /// length, an empty plane list, more tools or samples per pixel than one dispatch holds.
+    /// Declined before any GPU work or renderer state is touched, so the renderer is exactly
+    /// as it was; the caller traces the request elsewhere or fixes it.
+    InvalidRequest(String),
     /// An adaptive (live-tile) pass cannot run on this renderer or device.
     ///
     /// The legacy wavefront kernels have no live variant, a device may not fit the live pixel
@@ -493,7 +513,10 @@ impl std::fmt::Display for GpuFrameError {
                 "the GPU device allows {available} storage buffers per compute stage; the transport megakernel needs {needed}"
             ),
             Self::UnsupportedEnvironment => {
-                write!(f, "the GPU megakernel has no env_mode for this environment")
+                write!(
+                    f,
+                    "the environment map is too large for one GPU storage binding"
+                )
             }
             Self::TrayVariant => write!(
                 f,
@@ -508,6 +531,15 @@ impl std::fmt::Display for GpuFrameError {
                 f,
                 "GPU device lost or unresponsive, GPU rendering is suspended until the backend recovers: {why}"
             ),
+            Self::Declined(why) => {
+                write!(
+                    f,
+                    "the GPU rejected this request, rendering elsewhere: {why}"
+                )
+            }
+            Self::InvalidRequest(why) => {
+                write!(f, "the GPU cannot trace this request: {why}")
+            }
             Self::LivePassUnavailable(why) => {
                 write!(f, "an adaptive pass cannot run on this GPU path: {why}")
             }
@@ -597,7 +629,7 @@ pub(crate) enum ChunkTurnOutcome {
 /// stay fixed across however many turns it takes to resume one request, as opposed to
 /// `accum`/`cursor`, which a caller mutates turn by turn. Exists purely to bring
 /// `accumulate_turn`'s argument count within clippy's `too_many_arguments` limit, the
-/// same reason [`ChunkFrameState`]/[`bind_groups::TransportDispatchArgs`] exist.
+/// same reason [`ChunkFrameState`]/`bind_groups::TransportDispatchArgs` exist.
 ///
 /// `renderer::gpu_backend::GpuBackend::try_accumulate_cancellable` builds one of these
 /// once per request (outside its turn-taking loop) and reuses it, unchanged, for every

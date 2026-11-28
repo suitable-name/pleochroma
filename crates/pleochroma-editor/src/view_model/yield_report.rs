@@ -11,7 +11,9 @@ use super::{
 };
 use crate::material_lookup::EditorMaterialLookup;
 use pleochroma::geometry::meet_solver::{Block, SolvedTier, classify_blocks};
-use pleochroma_cut_core::{Design, DesignSolveError, design::TierRef, format_sheet_indices};
+use pleochroma_cut_core::{
+    Design, DesignSolveError, design::TierRef, format_sheet_indices_on_gear,
+};
 
 /// `design`'s current yield and weight figures, formatted for `EditorView`'s read-only
 /// display fields.
@@ -73,12 +75,10 @@ pub fn yield_report_texts_from_solved(
 
     let volumetric_yield_text = report
         .volumetric_yield
-        .map(|y| format!("{:.2}%", y * 100.0))
-        .unwrap_or_default();
+        .map_or_default(|y| format!("{:.2}%", y * 100.0));
     let carat_weight_text = report
         .carat_weight
-        .map(|c| format!("{c:.4} ct (est.)"))
-        .unwrap_or_default();
+        .map_or_default(|c| format!("{c:.4} ct (est.)"));
     // "(override)" whenever the figure came from the user's typed number rather than
     // the selected preset's table figure.
     let specific_gravity_used_text = report.specific_gravity_used.map_or_else(String::new, |sg| {
@@ -88,10 +88,14 @@ pub fn yield_report_texts_from_solved(
             format!("{sg:.3}")
         }
     });
-    let preform_fit_warning_text = report
-        .preform_fit
-        .map(|fit| fit.to_string())
-        .unwrap_or_default();
+    // The rough's fit is shown in millimetres when a girdle diameter anchors the scale, and
+    // in model units otherwise, so the unit always matches the figures.
+    let preform_fit_warning_text = report.preform_fit.map_or_default(|fit| {
+        report.mm_per_unit.map_or_else(
+            || fit.describe("model units"),
+            |scale| fit.to_mm(scale).describe("mm"),
+        )
+    });
 
     (
         volumetric_yield_text,
@@ -104,7 +108,7 @@ pub fn yield_report_texts_from_solved(
 /// `design`'s proportion readouts for the Preform tab's "Proportions" section: table %,
 /// crown height, pavilion depth, total depth and length-to-width.
 ///
-/// Lengths are converted to millimetres with [`Design::yield_report`]'s scale factor when one
+/// Lengths are converted to millimetres with [`Design::mm_per_unit_from_solved`]'s scale when one
 /// exists (a girdle diameter is set and the design measures). Otherwise they stay in mast units
 /// with no suffix, rather than guessing a scale.
 ///
@@ -198,20 +202,21 @@ const fn verdict_none() -> ProportionVerdict {
     }
 }
 
-/// Looks `value` up in the reference window for `shape`, `material` and `metric`
-/// (via [`pleochroma_cut_core::proportions_windows::verdict_for`]). Gives [`verdict_none`]
-/// when `value` is `None` or no window matches, which does not happen for a real metric.
+/// Looks `value` up in the reference window for `shape`, the material class of `n_d` and
+/// `metric` (via [`pleochroma_cut_core::proportions_windows::verdict_for_index`], which raises
+/// a pavilion window above the stone's own critical angle). Gives [`verdict_none`] when `value`
+/// is `None` or no window matches, which does not happen for a real metric.
 fn verdict_from(
     value: Option<f64>,
     shape: pleochroma_cut_core::ShapeClass,
-    material: pleochroma_cut_core::MaterialClass,
+    n_d: f64,
     metric: pleochroma_cut_core::ProportionMetric,
 ) -> ProportionVerdict {
     let Some(v) = value else {
         return verdict_none();
     };
     let Some((verdict, window)) =
-        pleochroma_cut_core::proportions_windows::verdict_for(shape, material, metric, v)
+        pleochroma_cut_core::proportions_windows::verdict_for_index(shape, n_d, metric, v)
     else {
         return verdict_none();
     };
@@ -278,7 +283,6 @@ pub fn proportion_verdicts_with_girdle(
     n_d: f64,
 ) -> ProportionVerdicts {
     let shape = shape_class_for(&design.meta);
-    let material = pleochroma_cut_core::MaterialClass::from_ri(n_d);
     let (crown_angle_deg, pavilion_angle_deg) =
         representative_crown_and_pavilion_angles_deg(design);
     let total_depth_pct = match (
@@ -293,38 +297,38 @@ pub fn proportion_verdicts_with_girdle(
         table_pct: verdict_from(
             proportions.table_percent,
             shape,
-            material,
+            n_d,
             pleochroma_cut_core::ProportionMetric::TablePercent,
         ),
         crown_angle: verdict_from(
             crown_angle_deg,
             shape,
-            material,
+            n_d,
             pleochroma_cut_core::ProportionMetric::CrownAngle,
         ),
         pavilion_angle: verdict_from(
             pavilion_angle_deg,
             shape,
-            material,
+            n_d,
             pleochroma_cut_core::ProportionMetric::PavilionAngle,
         ),
         total_depth_pct: verdict_from(
             total_depth_pct,
             shape,
-            material,
+            n_d,
             pleochroma_cut_core::ProportionMetric::TotalDepthPercent,
         ),
         girdle_pct: verdict_from(
             girdle.map(GirdleReading::judged_percent),
             shape,
-            material,
+            n_d,
             pleochroma_cut_core::ProportionMetric::GirdleThicknessPercent,
         ),
     }
 }
 
 /// Millimetre text for the Preform tab's Half-Width and Depth fields, using the same
-/// [`Design::yield_report`] scale factor as [`proportions_texts`].
+/// [`Design::mm_per_unit_from_solved`] scale as [`proportions_texts`].
 ///
 /// Those fields are stored in mast units (girdle half-width = 1), and `PreformSpec` has no mm
 /// concept. The mm text is shown ALONGSIDE the editable model-unit value, never in place of it.
@@ -334,7 +338,7 @@ pub fn preform_mm_texts(design: &Design) -> (String, String) {
     let Ok(solved) = design.solve() else {
         return (String::new(), String::new());
     };
-    let Some(mm_per_unit) = design.yield_report(&solved).mm_per_unit else {
+    let Some(mm_per_unit) = design.mm_per_unit_from_solved(&solved) else {
         return (String::new(), String::new());
     };
     let preform = &design.preform;
@@ -379,6 +383,7 @@ pub fn cutting_instructions_rows(design: &Design, solved: &[SolvedTier]) -> Vec<
     // The label is the tier code (`P1`, `G1`, `C1`, `T`), numbered in cutting order as the
     // printed sheet writes it. The index list uses the sheet's dashed, zero-padded form.
     let tier_codes = design.tier_codes();
+    let gear_teeth = design.meta.gear_teeth_abs();
     let schedule = match design.try_to_asc_schedule_from_solved(solved) {
         Ok(schedule) => schedule,
         Err(mismatch) => {
@@ -403,7 +408,7 @@ pub fn cutting_instructions_rows(design: &Design, solved: &[SolvedTier]) -> Vec<
                 _ => tier.name,
             },
             angle: format_angle_cell(tier.angle_deg.abs()),
-            index_val: format_sheet_indices(&tier.indices),
+            index_val: format_sheet_indices_on_gear(&tier.indices, gear_teeth),
             notes: tier.notes,
             second_line: None,
         };
@@ -433,7 +438,7 @@ pub fn cutting_instructions_rows(design: &Design, solved: &[SolvedTier]) -> Vec<
                         _ => tier.name.clone(),
                     },
                     angle: format_angle_cell(tier.angle_deg.abs()),
-                    index_val: format_sheet_indices(&tier.indices),
+                    index_val: format_sheet_indices_on_gear(&tier.indices, gear_teeth),
                     notes: tier.instructions.clone(),
                     second_line: Some(tier.second_line_fields()),
                 })
@@ -459,7 +464,7 @@ pub fn proportions_texts_from_solved(
     let Some(proportions) = design.stone_proportions(solved) else {
         return (dash(), dash(), dash(), dash(), dash());
     };
-    let mm_per_unit = design.yield_report(solved).mm_per_unit;
+    let mm_per_unit = design.mm_per_unit_from_solved(solved);
     let proportions = mm_per_unit.map_or(proportions, |mm| proportions.to_mm(mm));
     let unit = if mm_per_unit.is_some() { " mm" } else { "" };
     let table_percent_text = proportions
@@ -530,7 +535,7 @@ pub fn girdle_and_ratio_texts_from_solved(
     // Read in the design's own units; only the length is scaled to millimetres (the
     // percentages are the same in either).
     let girdle = GirdleReading::of(design, solved, &proportions);
-    let mm_per_unit = design.yield_report(solved).mm_per_unit;
+    let mm_per_unit = design.mm_per_unit_from_solved(solved);
     let girdle_thickness_text =
         girdle.map_or_else(dash, |reading| reading.thickness_text(mm_per_unit));
     let crown_to_width_percent_text = proportions
@@ -551,7 +556,7 @@ pub fn girdle_and_ratio_texts_from_solved(
 /// [`preform_mm_texts`] for a caller that already holds an up-to-date `solved` mast list.
 #[must_use]
 pub fn preform_mm_texts_from_solved(design: &Design, solved: &[SolvedTier]) -> (String, String) {
-    let Some(mm_per_unit) = design.yield_report(solved).mm_per_unit else {
+    let Some(mm_per_unit) = design.mm_per_unit_from_solved(solved) else {
         return (String::new(), String::new());
     };
     let preform = &design.preform;

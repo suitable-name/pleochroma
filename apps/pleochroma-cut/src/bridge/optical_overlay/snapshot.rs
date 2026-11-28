@@ -18,7 +18,7 @@ use pleochroma::{
     renderer::env_map::{EnvRotation, EnvironmentMap},
 };
 use std::sync::Arc;
-/// The reason shown while the Live Render tab shows the stone posed on the tray.
+/// The reason shown while the stone is posed on the tray.
 pub const STONE_POSE_REASON: &str = "Not with a Stone Pose";
 #[derive(Clone)]
 pub struct OpticalSnapshot {
@@ -56,7 +56,7 @@ impl OpticalSnapshot {
             return Some("No solved geometry".into());
         }
         // The analytic map is pixel-aligned to the traced picture and describes the stone as
-        // designed, so it is off while the Live Render tab shows the stone posed.
+        // designed, so it is off while the stone is posed, on either tab.
         if !ctx.effective_stone_pose().is_identity() {
             return Some(STONE_POSE_REASON.into());
         }
@@ -338,9 +338,10 @@ mod tests {
         );
         assert!(first.same_input(&second));
     }
-    /// A posed stone has no overlay: the reason is the chip text, on the Live Render tab only.
+    /// A posed stone has no overlay on either tab: the reason is the chip text, and standing the
+    /// stone as designed again brings the overlay back.
     #[test]
-    fn a_stone_pose_refuses_the_overlay_on_the_live_tab_only() {
+    fn a_stone_pose_refuses_the_overlay_on_both_tabs() {
         let mut ctx = RenderContext::default();
         assert_eq!(OpticalSnapshot::refusal(&ctx), None);
         ctx.stone_pose.tilt_deg = 40.0;
@@ -348,12 +349,12 @@ mod tests {
             OpticalSnapshot::refusal(&ctx).as_deref(),
             Some("Not with a Stone Pose")
         );
-        ctx.live_tab_shown = false;
-        assert_eq!(
-            OpticalSnapshot::refusal(&ctx),
-            None,
-            "the Edit tab shows the stone as designed"
+        assert!(
+            OpticalSnapshot::capture(&mut ctx, &mut StoneWidthCache::new()).is_err(),
+            "the capture is refused as well, whichever tab asks"
         );
+        ctx.stone_pose = pleochroma::render_setup::StonePose::IDENTITY;
+        assert_eq!(OpticalSnapshot::refusal(&ctx), None);
     }
     #[test]
     fn the_limitations_text_uses_american_spelling() {

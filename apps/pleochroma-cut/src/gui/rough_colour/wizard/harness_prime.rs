@@ -112,7 +112,8 @@ fn prime_host(host: &Rc<Host>, photos: &[(PathBuf, PathBuf)]) -> Result<(), Stri
         }
         state.camera = CameraChoice::Fallback;
         let light = BacklightChoice::Led(state.led);
-        let calibration = work::build_calibration(&state.camera, &light, WHITE_RGB)?;
+        // No photo is decoded here, so no RAW matrix: the sRGB fallback the harness pins.
+        let calibration = work::build_calibration(&state.camera, &light, WHITE_RGB, None)?;
         state.backlight = light;
         state.calibration = Some(calibration);
     }

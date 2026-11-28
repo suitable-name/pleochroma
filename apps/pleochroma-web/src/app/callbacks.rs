@@ -11,7 +11,7 @@ use super::{
     push::{MessageKind, push_all, push_design, show_message},
     settings::material_options,
     solve::auto_solve,
-    state::{DesignSource, DesignState},
+    state::{DesignSource, DesignState, StepKind},
 };
 use crate::{AppModel, AppWindow, RenderModel, editor::guide, io, render::viewport};
 use pleochroma::optics::raytracer::LightingPreset;
@@ -107,6 +107,13 @@ fn undo_redo(ctx: &Ctx, redo: bool) {
     };
     match outcome {
         Ok(Some(_change)) => {
+            // A finish-only step (material, effects, frosting, surface) moves no mast: a
+            // solved design stays solved, in either direction.
+            ctx.state.borrow_mut().keep_solve_after_step(if redo {
+                StepKind::Redone
+            } else {
+                StepKind::Undone
+            });
             if let Some(ui) = ctx.ui.upgrade() {
                 push_design(&ui, &ctx.state.borrow());
             }

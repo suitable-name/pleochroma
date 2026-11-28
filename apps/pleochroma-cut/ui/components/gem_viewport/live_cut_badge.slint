@@ -2,17 +2,17 @@ import { Theme } from "../../theme.slint";
 import { SolidPreviewModel } from "../../models/solid_preview.slint";
 import { PillButton } from "../pill_button.slint";
 
-// The Live Render viewport's note that the picture is cut back. Live Render follows the Edit
-// tab's Cut slider, so while the slider is not on Finished the stone on screen is a part-cut
-// stone -- said plainly here ("Cut: After P2 (3 of 12)") instead of being left to be
-// noticed, with a "Show finished" button that puts the slider back, exactly as dragging it to
-// the far right does. Exports and tilt videos ignore the slider and always show the finished
-// stone; the tooltip says so.
+// The design viewport's note that the picture is cut back, for a clean traced picture, which has
+// no Cut To slider. While the slider is not on Finished the stone on screen is a part-cut stone
+// -- said plainly here ("Cut: After P2 (3 of 12)") instead of being left to be noticed, with a
+// "Show finished" button that puts the slider back, exactly as dragging it to the far right does.
+// Exports and tilt videos ignore the slider and always show the finished stone; the tooltip says
+// so.
 //
-// The host (`gem_viewport.slint`) mounts it only while the viewport shows the Edit tab's
-// design and the slider is cut (`ViewportModel.shows_editor_design`), so it needs no gate of
-// its own. The words come from Rust (`SolidPreviewModel.cut_label`), written together with
-// the cut, so they always describe what the picture shows.
+// The host (`solid_viewport/toolbar.slint`) mounts it only while the viewport shows the editor's
+// design and the slider is cut, so it needs no gate of its own. The words come from Rust
+// (`SolidPreviewModel.cut_label`), written together with the cut, so they always describe what
+// the picture shows.
 export component LiveCutBadge inherits Rectangle {
     height: 28px;
     // As wide as its content; the words elide past 200 px.
@@ -25,7 +25,7 @@ export component LiveCutBadge inherits Rectangle {
     accessible-role: AccessibleRole.text;
     accessible-label: "The picture shows the stone cut back. Cut: " + SolidPreviewModel.cut_label;
 
-    Tooltip { text: @markdown("The Cut slider in the Edit tab has this design cut back to **\{SolidPreviewModel.cut_label}**, and this picture follows it. Exports and tilt videos always show the finished stone. Press Show Finished to put the slider back."); }
+    Tooltip { text: @markdown("The Cut To slider has this design cut back to**\{SolidPreviewModel.cut_label}**, and this picture follows it. Exports and tilt videos always show the finished stone. Press Show Finished to put the slider back."); }
 
     cut_row := HorizontalLayout {
         padding-left: 10px;

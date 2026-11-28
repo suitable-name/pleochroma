@@ -109,8 +109,10 @@ OPTIONS:
     --objective-sweep            Evaluate fixed held-out designs under all seven named presets (default: off)
     --classical-baseline <N>     Also run public coordinate optimization per design; budget is nominal and one candidate pair may exceed it (1-4096; default: off)
     --fixture                     Train on the built-in concave fixture instead of the library
-    --no-update-check             Do not ask GitHub for a newer release before starting (also
-                                  off when PLEOCHROMA_NO_UPDATE_CHECK is set)
+    --no-update-check             Do not ask GitHub for a newer release. Without it, a newer
+                                  release is named in one info line on standard error when the
+                                  run ends (never on standard output); the variable
+                                  PLEOCHROMA_NO_UPDATE_CHECK (any value) does the same
     --resume <RUN>                Continue the latest complete recovery snapshot of RUN; restores
                                   configuration and state. Only --device, --save-every,
                                   --imitation-lr, --max-grad-norm and --relabel may be added; each

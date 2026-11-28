@@ -510,3 +510,15 @@ fn fibonacci_sphere_600_planes_is_ok_and_deterministic() {
     let sphere = 4.0 / 3.0 * std::f32::consts::PI;
     assert!(first.volume() > sphere && first.volume() < 1.01 * sphere);
 }
+
+#[test]
+fn a_plane_list_above_the_limit_is_refused_before_any_cubic_work() {
+    let planes = fibonacci_sphere(MAX_PLANES + 1);
+    assert_eq!(
+        GemPolyhedron::from_planes(planes).expect_err("too many planes"),
+        BrepError::TooManyPlanes {
+            count: MAX_PLANES + 1,
+            limit: MAX_PLANES,
+        }
+    );
+}

@@ -5,7 +5,10 @@
 
 use super::{super::*, fixtures::temp_db_path};
 use crate::{
-    local::{LOCAL_SOURCE_ID, apply_imported_extras, import_native_design, surface_design_text},
+    local::{
+        LOCAL_SOURCE_ID, apply_imported_extras, import_native_design, inclusion_effects_of_bytes,
+        surface_design_text,
+    },
     model::surface_finish::{
         StoredEdgeAbrasion, StoredSurfaceFinish, StoredSurfaceGrade, StoredTierSurface,
     },
@@ -304,6 +307,145 @@ fn a_read_only_connection_to_a_database_without_the_tables_reads_as_ideal() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
     let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+}
+
+/// The three tables filled from the stored design files (axis, finish, inclusion effects) are
+/// created and filled in one pass. A design whose rows the database refuses (its entry is gone)
+/// is skipped and the designs after it still get theirs.
+#[test]
+fn a_refused_row_does_not_stop_the_backfill_of_the_other_designs() {
+    let db = in_memory_db();
+    let text = format!(
+        "{}\n[render_effects.inclusions]\npreset = \"Fine Silk\"\ndensity = 0.35\n",
+        surface_design_text(true)
+    );
+    assert!(
+        inclusion_effects_of_bytes(text.as_bytes()).is_some(),
+        "the fixture states an inclusion choice"
+    );
+    let save = |file_name: &str| {
+        let imported = import_native_design(file_name, text.as_bytes()).expect("imports");
+        db.save_design(&imported.entry, &imported.detail, LOCAL_SOURCE_ID)
+            .expect("saves")
+    };
+    let first = save("first.psdd");
+    let second = save("second.psdd");
+    db.conn
+        .execute_batch(
+            "DROP TABLE diagram_surface_finish; DROP TABLE diagram_edge_abrasion;
+             DROP TABLE diagram_preview_axes; DROP TABLE diagram_inclusion_effects;",
+        )
+        .expect("drops");
+    // The first design's entry goes while the foreign keys are off: its stored design file
+    // stays, and every row written for it breaks the foreign key.
+    db.conn
+        .execute_batch("PRAGMA foreign_keys = OFF")
+        .expect("foreign keys off");
+    db.conn
+        .execute("DELETE FROM diagram_entries WHERE id = ?1", params![first])
+        .expect("deletes");
+    db.conn
+        .execute_batch("PRAGMA foreign_keys = ON")
+        .expect("foreign keys on");
+
+    db.migrate_preview_axis_table()
+        .expect("a refused row does not fail the migration");
+    assert!(!db.diagram_surface_finish(second).unwrap().is_empty());
+    assert!(db.diagram_inclusion_effects(second).unwrap().is_some());
+    assert!(db.diagram_surface_finish(first).unwrap().is_empty());
+    assert_eq!(db.diagram_inclusion_effects(first).unwrap(), None);
+
+    // The later migrations find their tables in place and change nothing.
+    db.set_diagram_surface_finish(second, &StoredSurfaceFinish::default())
+        .unwrap();
+    db.migrate_surface_finish_tables().expect("migrates again");
+    db.migrate_inclusion_effects_table()
+        .expect("migrates again");
+    assert!(db.diagram_surface_finish(second).unwrap().is_empty());
+}
+
+/// A number of a finish that is not finite never fails the whole write: a grade number becomes
+/// "not set", and an edge abrasion with such a number is left out.
+#[test]
+fn a_finish_with_a_number_that_is_not_finite_is_still_stored() {
+    let db = in_memory_db();
+    let id = save_entry(&db, "Not A Number");
+    let finish = StoredSurfaceFinish {
+        tiers: vec![StoredTierSurface {
+            tier: 1,
+            grade: StoredSurfaceGrade {
+                surface: Some("Custom".to_string()),
+                rq_nm: Some(f64::NAN),
+                lap_deg: Some(90.0),
+                ..StoredSurfaceGrade::default()
+            },
+            facets: Vec::new(),
+        }],
+        edge: Some(StoredEdgeAbrasion {
+            width: f64::NAN,
+            alpha: 0.3,
+            halo_rq_nm: 4.0,
+        }),
+    };
+    db.set_diagram_surface_finish(id, &finish)
+        .expect("the finish is stored");
+    let read = db.diagram_surface_finish(id).unwrap();
+    assert_eq!(read.edge, None);
+    assert_eq!(read.tiers.len(), 1);
+    assert_eq!(read.tiers[0].grade.surface.as_deref(), Some("Custom"));
+    assert_eq!(read.tiers[0].grade.rq_nm, None);
+    assert_eq!(read.tiers[0].grade.lap_deg, Some(90.0));
+}
+
+/// A write that fails after the old rows were removed puts them back: the design keeps the
+/// finish it had.
+#[test]
+fn a_failing_write_keeps_the_finish_the_design_had() {
+    let db = in_memory_db();
+    let id = save_entry(&db, "Failing");
+    db.set_diagram_surface_finish(id, &sample()).unwrap();
+    db.conn
+        .execute_batch(
+            "CREATE TRIGGER refuse_tier_nine BEFORE INSERT ON diagram_surface_finish
+             WHEN NEW.tier = 9 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+
+    let refused = StoredSurfaceFinish {
+        tiers: vec![
+            StoredTierSurface {
+                tier: 2,
+                grade: grade("Fine"),
+                facets: Vec::new(),
+            },
+            StoredTierSurface {
+                tier: 9,
+                grade: grade("Mirror"),
+                facets: Vec::new(),
+            },
+        ],
+        edge: None,
+    };
+    assert!(db.set_diagram_surface_finish(id, &refused).is_err());
+    assert_eq!(db.diagram_surface_finish(id).unwrap(), sample());
+    assert_eq!(row_counts(&db), (5, 1));
+}
+
+/// A damaged row (a tier or slot outside the stored ranges) is skipped, and the rows around it
+/// are read.
+#[test]
+fn a_surface_row_outside_the_stored_ranges_is_skipped() {
+    let db = in_memory_db();
+    let id = save_entry(&db, "Damaged");
+    db.set_diagram_surface_finish(id, &sample()).unwrap();
+    db.conn
+        .execute_batch(&format!(
+            "INSERT INTO diagram_surface_finish (entry_id, tier, slot, surface)
+             VALUES ({id}, -4, -1, 'Fine'), ({id}, 2, -7, 'Fine'), ({id}, 2, 4294967296, 'Fine')"
+        ))
+        .expect("raw rows");
+    assert_eq!(db.diagram_surface_finish(id).unwrap(), sample());
+    assert_eq!(db.all_diagram_surface_finish().unwrap()[&id], sample());
 }
 
 /// A design file's tier finish and edge abrasion are stored with the row on import, a re-import

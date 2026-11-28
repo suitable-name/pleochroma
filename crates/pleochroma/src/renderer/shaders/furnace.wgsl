@@ -37,8 +37,10 @@ const SPECTRUM_MIN: f32 = 380.0;
 const SPECTRUM_SPAN: f32 = 400.0;
 const NUM_CHANNELS: u32 = 8u;
 // `norm_factor` of `optics::raytracer::integrate_channels_to_xyz`. Written as the same division
-// rather than a decimal literal, so the f32 value is exactly the one the CPU computes.
-const NORM_FACTOR: f32 = (400.0 / 8.0) / 106.856;
+// rather than a decimal literal, so the f32 value is exactly the one the CPU computes. 106.85547
+// is `color::cie1931::CIE_1931_Y_INTEGRAL_5NM`; a test in `shader_validation_tests` pins the
+// literal to the constant bit for bit.
+const NORM_FACTOR: f32 = (400.0 / 8.0) / 106.85547;
 
 fn hash_u32(x_in: u32) -> u32 {
     var x = x_in;

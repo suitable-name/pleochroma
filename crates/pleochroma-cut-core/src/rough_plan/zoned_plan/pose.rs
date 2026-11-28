@@ -25,11 +25,11 @@
 //! a straight cone (`CROWN_FRACTION` of the height above the girdle, the rest below), not the
 //! design's real pavilion; that is what keeps the predictor cheap.
 
-use super::frame::{POSE_COUNT, candidate_poses};
-use crate::rough_plan::{PlacedStone, RoughLayout, fit::StonePose};
+use super::frame::POSE_COUNT;
+use crate::rough_plan::{PlacedStone, RoughLayout, fit::StonePose, placement::candidate_poses};
 use glam::DVec3;
 use pleochroma::{
-    optics::zoning::{MAX_ZONES, ZonedAbsorption, zone_lengths},
+    optics::zoning::{MAX_ZONES, ZoneKernel, ZonedAbsorption},
     render_setup::MODEL_UNIT_FACE_UP_PATH,
 };
 
@@ -98,19 +98,32 @@ fn extent_along(axis: [f64; 3], size_mm: [f64; 3]) -> f64 {
 
 /// The predicted face-up make-up of `stone` placed with `pose` inside the zoned rough.
 ///
-/// `pose` is one of the stone's poses (see `pose_variant`); the table normal is its `axes[1]`
-/// and the stone is as high as its bounding box is along `stone.table_axis`.
+/// `pose` is one of the stone's poses (see `pose_variant`); the table normal is its `axes[1]`.
+/// The stone is `height_mm` high along the table normal: the height of the design itself, which
+/// for a freely tilted stone is smaller than its bounding box along the nearest rough axis
+/// (`stone.stone_size_mm[stone.table_axis.index()]`, the height of a box pose).
 #[must_use]
-pub fn face_up_prediction(
+pub fn face_up_prediction_with_height(
     rough_zoned: &ZonedAbsorption,
     stone: &PlacedStone,
     pose: &StonePose,
+    height_mm: f64,
+) -> FaceUp {
+    face_up_with_kernel(&ZoneKernel::new(rough_zoned), stone, pose, height_mm)
+}
+
+/// [`face_up_prediction_with_height`] with the zone kernel built by the caller, so that one
+/// kernel serves every pose and stone of a choice.
+fn face_up_with_kernel(
+    kernel: &ZoneKernel,
+    stone: &PlacedStone,
+    pose: &StonePose,
+    height: f64,
 ) -> FaceUp {
     let centre = DVec3::from_array(pose.center_mm);
     let normal = DVec3::from_array(pose.axes[1]).normalize_or_zero();
     let across_u = DVec3::from_array(pose.axes[0]).normalize_or_zero();
     let across_v = DVec3::from_array(pose.axes[2]).normalize_or_zero();
-    let height = stone.stone_size_mm[stone.table_axis.index()];
     let radius_u = RING_RADIUS_FRACTION * extent_along(pose.axes[0], stone.stone_size_mm);
     let radius_v = RING_RADIUS_FRACTION * extent_along(pose.axes[2], stone.stone_size_mm);
 
@@ -129,7 +142,7 @@ pub fn face_up_prediction(
         };
         let top = origin + normal * (0.5 * height);
         let bottom = top - normal * (height * line_depth_fraction(rho));
-        let lengths = zone_lengths(rough_zoned, top, bottom);
+        let lengths = kernel.lengths(top, bottom);
         let total: f64 = lengths.iter().sum();
         if total > 0.0 {
             // Weighting each line's fractions by its length makes the result the share of the
@@ -166,18 +179,28 @@ pub fn choose_pose(
     if goal == PoseGoal::KeepCanonical {
         return 0;
     }
+    choose_with_kernel(&ZoneKernel::new(rough_zoned), stone, exact_fit, goal)
+}
+
+/// [`choose_pose`] with the zone kernel built by the caller.
+fn choose_with_kernel(
+    kernel: &ZoneKernel,
+    stone: &PlacedStone,
+    exact_fit: bool,
+    goal: PoseGoal,
+) -> u8 {
+    let height = stone.stone_size_mm[stone.table_axis.index()];
     let mut best_index = 0_u8;
     let mut best_score = f64::NEG_INFINITY;
-    let mut canonical_score = f64::NEG_INFINITY;
     for (index, pose) in candidate_poses(&stone.pose, exact_fit) {
-        let face_up = face_up_prediction(rough_zoned, stone, &pose);
+        let face_up = face_up_with_kernel(kernel, stone, &pose, height);
         let Some(score) = goal.score(&face_up) else {
             continue;
         };
+        // The canonical pose (index 0) comes first and sets the score the others must beat.
         if index == 0 {
-            canonical_score = score;
             best_score = score;
-        } else if score > best_score + SCORE_MARGIN && score > canonical_score + SCORE_MARGIN {
+        } else if score > best_score + SCORE_MARGIN {
             best_index = index;
             best_score = score;
         }
@@ -186,16 +209,21 @@ pub fn choose_pose(
     best_index
 }
 
-/// [`choose_pose`] for every stone of `layout`, in stone order.
+/// [`choose_pose`] for every stone of `layout`, in stone order. One zone kernel serves all
+/// stones.
 #[must_use]
 pub fn choose_poses(
     rough_zoned: &ZonedAbsorption,
     layout: &RoughLayout,
     goal: PoseGoal,
 ) -> Vec<u8> {
+    if goal == PoseGoal::KeepCanonical {
+        return vec![0; layout.stones.len()];
+    }
+    let kernel = ZoneKernel::new(rough_zoned);
     layout
         .stones
         .iter()
-        .map(|stone| choose_pose(rough_zoned, stone, layout.exact_fit, goal))
+        .map(|stone| choose_with_kernel(&kernel, stone, layout.exact_fit, goal))
         .collect()
 }

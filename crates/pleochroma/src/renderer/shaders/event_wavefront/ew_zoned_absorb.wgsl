@@ -33,5 +33,5 @@ fn ew_zoned_absorb(@builtin(global_invocation_id) gid: vec3<u32>) {
     s.stokes = local_stokes;
     ew_store(i, s);
 
-    ray_core[i].ray_meta.z = TAG_ARM_BASE + ray_hit[i].misc.w;
+    ew_set_tag(i, TAG_ARM_BASE + ray_hit[i].misc.w);
 }

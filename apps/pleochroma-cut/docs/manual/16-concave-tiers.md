@@ -34,7 +34,7 @@ The **stone width** in these ratios is the finished stone's width W, the same W 
 sheet's L/W, C/W and P/W (Chapter 11, Size Data): the girdle width of the flat design before
 any tool has cut. It is one number for the whole design, whatever stage the stone is at when
 a concave tier is cut, so a `D/W` of 0.250 on a stone cut to a width of 10 mm is a 2.5 mm
-tool. The width in millimetres is the design's Stone Width (Chapter 2).
+tool. The width in millimeters is the design's Stone Width (Chapter 2).
 
 The two lines are one tier: they share one shaded band in every table. Concave
 tiers are cut after the flat faceting of their section — at the end of the pavilion
@@ -101,9 +101,9 @@ you keep or discard it.
 ## The Cutting Sheet and the Cutting Order
 
 The text, HTML and PDF cutting sheets, the **Cutting Instructions** page and the
-catalogue's cutting table all print a concave tier as its two lines in one band,
+catalog's cutting table all print a concave tier as its two lines in one band,
 with the zebra striping alternating per tier. Flat tiers print in the usual way.
-The catalogue's **Copy Instructions** puts each tool line under its facet line.
+The catalog's **Copy Instructions** puts each tool line under its facet line.
 
 ## The Solid View, the Render and the Numbers
 
@@ -141,7 +141,7 @@ In the library, exporting a design whose `.asc` is rebuilt from its stored table
 asks the same question, and writes its concave rows as footnotes rather than as flat
 tiers.
 
-**Save** writes the `.psdd` file (the catalogue's `.asc` carries the
+**Save** writes the `.psdd` file (the catalog's `.asc` carries the
 footnotes) and needs no question: nothing is lost.
 
 ## Limitations
@@ -156,7 +156,7 @@ footnotes) and needs no question: nothing is lost.
   groove or dimple inside the outline changes nothing, and a design without concave
   tiers is measured from its flat stone. A design measured under another rule is
   measured again on the next plan, and a plan that used such a measurement shows a
-  note saying so. Concave tiers do not enter the catalogue's vault
+  note saying so. Concave tiers do not enter the catalog's vault
   search as geometry, only as a count.
 - **The Compare window** (Chapter 14) draws, traces and measures a concave stone
   with its tools. Tracing is on the CPU, so a slow concave side may be traced at a

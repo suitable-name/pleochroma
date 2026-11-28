@@ -1,56 +1,7 @@
 import { Theme } from "../../theme.slint";
 import { KitIcon } from "../kit/kit.slint";
 
-// Small parts of the Live Render viewport's glass controls.
-
-// One choice of the mode segment. `text` is what shows (it may be short on a narrow view);
-// `name` is the accessible name, which stays the full one ("Path-Traced").
-export component ViewSegment inherits Rectangle {
-    in property <string> text;
-    in property <string> name;
-    in property <string> hint;
-    in property <bool> on: false;
-    callback picked();
-
-    height: 28px;
-    width: seg_text.preferred-width + 24px;
-    border-radius: 7px;
-    background: root.on ? Theme.bg-elevated : (seg_touch.has-hover ? Theme.bg-card-hover : transparent);
-    border-width: seg_focus.has-focus ? 2px : 0px;
-    border-color: Theme.accent-cyan-hover;
-    accessible-role: AccessibleRole.radio-button;
-    accessible-enabled: true;
-    accessible-label: root.name != "" ? root.name : root.text;
-    accessible-description: root.hint;
-    accessible-checkable: true;
-    accessible-checked: root.on;
-    accessible-action-default => { root.picked(); }
-
-    if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
-    seg_focus := FocusScope {
-        key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
-                root.picked();
-                return accept;
-            }
-            return reject;
-        }
-    }
-    seg_text := Text {
-        x: (parent.width - self.preferred-width) / 2;
-        y: 0px;
-        height: parent.height;
-        text: root.text;
-        font-size: 12px;
-        font-weight: root.on ? 600 : 500;
-        color: root.on ? Theme.text-primary : Theme.text-secondary;
-        vertical-alignment: center;
-    }
-    seg_touch := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.picked(); }
-    }
-}
+// Small parts of the design viewport's glass controls.
 
 // A thin divider between the groups of a glass toolbar.
 export component ToolDivider inherits Rectangle {

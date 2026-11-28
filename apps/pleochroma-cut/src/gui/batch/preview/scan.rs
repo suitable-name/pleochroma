@@ -12,7 +12,7 @@ use std::{
 /// Every entry id whose cached preview is missing. A design counts as missing when either
 /// view (front or top) is absent, or when its picture was rendered with other parameters
 /// than the current ones (`preview_size` and `preview_spp` feed the fingerprint). The check
-/// is one blob-free `LEFT JOIN` query (`Database::entry_ids_missing_previews`); reading the
+/// is one blob-free `LEFT JOIN` query (`Database::entry_ids_missing_previews_with`); reading the
 /// cached PNGs per row instead took seconds and hundreds of MB over the catalogue. Intended to
 /// run off the UI thread (see [`spawn_missing_preview_scan`]); this function spawns no thread.
 ///
@@ -77,7 +77,7 @@ fn scan_missing_preview_ids_for_engine(
                     .with_effects(effects),
             )
         },
-        |db, fingerprint| db.entry_ids_missing_previews(fingerprint),
+        |db, fingerprint| db.entry_ids_missing_previews_with(fingerprint),
     );
     drop(guard);
     outdated

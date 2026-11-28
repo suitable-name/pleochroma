@@ -189,19 +189,31 @@ pub(super) fn press(app: &HarnessApp, label: &str, kind: Option<&str>) -> bool {
     true
 }
 
-/// Top tab 3D, Edit view.
+/// Top tab 3D, the Design place, with the side panel as it is.
+pub(super) fn design_tab(app: &HarnessApp) {
+    main_window::select_top_tab_model(app, 0);
+}
+
+/// The Design place with the side panel on its Tiers tab (the editor's design and its dock).
 pub(super) fn edit_tab(app: &HarnessApp) {
-    main_window::select_top_tab_model(app, 0);
-    main_window::select_render_view(app, 1);
+    design_tab(app);
+    show_panel(app, 0);
 }
 
-/// Top tab 3D, Live Render view.
-pub(super) fn live_tab(app: &HarnessApp) {
-    main_window::select_top_tab_model(app, 0);
-    main_window::select_render_view(app, 0);
+/// Shows side panel tab `tab` (0 Tiers, 1 Stone, 2 Lighting, 3 Render) the way the segment bar and
+/// the rail buttons do (`ParametersModel.show_panel`, which also unfolds the panel).
+pub(super) fn show_panel(app: &HarnessApp, tab: i32) {
+    app.ui().global::<ParametersModel>().invoke_show_panel(tab);
+    pump(150);
 }
 
-/// The Edit view with the inspector on `tab` and tier 0 selected.
+/// Folds the side panel to its rail (`ParametersModel.collapse`, the fold button's call).
+pub(super) fn fold_panel(app: &HarnessApp) {
+    app.ui().global::<ParametersModel>().invoke_collapse();
+    pump(150);
+}
+
+/// The Tiers tab with the inspector on `tab` and tier 0 selected.
 pub(super) fn inspector(app: &HarnessApp, tab: i32) {
     edit_tab(app);
     let editor = app.ui().global::<EditorModel>();
@@ -218,18 +230,16 @@ pub(super) fn inspector(app: &HarnessApp, tab: i32) {
     pump(250);
 }
 
-/// The Live Render view with the Parameters dock open on `tab`.
+/// The Design place with the side panel open on look tab `tab` (0 Stone, 1 Lighting, 2 Render).
 pub(super) fn parameters(app: &HarnessApp, tab: i32) {
-    live_tab(app);
-    let dock = app.ui().global::<ParametersModel>();
-    dock.set_open(true);
-    dock.invoke_show_tab(tab);
-    pump(250);
+    design_tab(app);
+    show_panel(app, tab + 1);
+    pump(100);
 }
 
-/// The Live Render view with the Stone tab showing and every folding card of it open (Crystal
-/// Axis, Girdle & Edges, Clarity, Play-of-Color, Gem Data). The tab reads `ParametersModel.stone_folds` when
-/// it mounts, so the bits are set first and the tab is mounted again through another tab.
+/// The Design place with the Stone tab showing and every folding card of it open (Crystal Axis,
+/// Girdle & Edges, Clarity, Play-of-Color, Gem Data). The tab reads `ParametersModel.stone_folds`
+/// when it mounts, so the bits are set first and the tab is mounted again through another tab.
 pub(super) fn parameters_stone_open(app: &HarnessApp) {
     app.ui().global::<ParametersModel>().set_stone_folds(31);
     parameters(app, 2);
@@ -319,7 +329,7 @@ fn keep_two_tier_group(a: &HarnessApp) {
     GROUP_KEEPER.with(|keeper| *keeper.borrow_mut() = Some(timer));
 }
 
-/// The Edit view with tiers 0 and 1 in the multi-select group and the toolbar's collapsed parts
+/// The Tiers tab with tiers 0 and 1 in the multi-select group and the toolbar's collapsed parts
 /// open.
 fn two_tiers_selected(a: &HarnessApp) {
     edit_tab(a);
@@ -646,7 +656,7 @@ fn design_dialog_states_rest() -> Vec<State> {
             }
         ),
         state!("Export dialog", Design, Some("ExportDialog"), NONE, |a| {
-            live_tab(a);
+            design_tab(a);
             a.ui().global::<ExportModel>().set_is_open(true);
         }),
         state!(
@@ -655,7 +665,7 @@ fn design_dialog_states_rest() -> Vec<State> {
             Some("ExportDialog"),
             NONE,
             |a| {
-                live_tab(a);
+                design_tab(a);
                 a.ui().global::<ExportModel>().set_is_open(true);
                 a.ui().global::<ExportModel>().set_is_exporting(true);
             }
@@ -687,10 +697,11 @@ fn design_dialog_states_rest() -> Vec<State> {
     ]
 }
 
-/// Panels of the editor and the Live Render view over a design.
+/// Panels of the editor and the Design place's side panel over a design.
 pub fn design_panel_states() -> Vec<State> {
     let mut states = design_panel_states_first();
     states.extend(design_panel_states_rest());
+    states.extend(design_panel_states_window());
     states
 }
 
@@ -728,6 +739,20 @@ fn design_panel_states_first() -> Vec<State> {
             Some("EditorInspector"),
             NONE,
             super::states_reach::optimize_ranges_custom
+        ),
+        state!(
+            "Inspector: Optimize, Keep the Design's Look on",
+            Design,
+            Some("EditorInspector"),
+            NONE,
+            super::states_reach::optimize_look_kept
+        ),
+        state!(
+            "Inspector: Optimize, Look changed badge",
+            Design,
+            Some("EditorInspector"),
+            NONE,
+            super::states_reach::optimize_look_changed_badge
         ),
         state!(
             "Inspector: History steps",
@@ -781,7 +806,7 @@ fn design_panel_states_rest() -> Vec<State> {
                 pump(200);
             }
         ),
-        state!("Edit view, work running", Design, None, NONE, |a| {
+        state!("Design place, work running", Design, None, NONE, |a| {
             edit_tab(a);
             // The Abandon Solve, Cancel Deep Solve, optimize Cancel and Redo controls show or
             // enable only while their work or history exists, so the flags are set directly.
@@ -830,15 +855,64 @@ fn design_panel_states_rest() -> Vec<State> {
                 parameters(a, 2);
             }
         ),
-        state!("Edit view, edited design", Edited, None, NONE, |a| {
+        state!("Design place, edited design", Edited, None, NONE, |a| {
             edit_tab(a);
             // Selects tier 1, so the inspector shows its tier form.
             a.ui().global::<EditorModel>().set_selected_tier_index(1);
             pump(200);
         }),
-        state!("Live Render view", Design, None, NONE, live_tab),
+    ]
+}
+
+/// The whole-window states of [`design_panel_states`]: the side panel on each of its four tabs,
+/// folded, and with two tiers selected.
+fn design_panel_states_window() -> Vec<State> {
+    vec![
+        // The whole window with the side panel on each of its four tabs: the segment bar's cells,
+        // the manual's "?" of a look tab, the fold button and the picture's toolbar.
+        state!("Design place", Design, None, NONE, design_tab),
         state!(
-            "Edit view, two tiers selected",
+            "Design place, side panel on Stone",
+            Design,
+            None,
+            NONE,
+            |a| {
+                parameters(a, 0);
+            }
+        ),
+        state!(
+            "Design place, side panel on Lighting",
+            Design,
+            None,
+            NONE,
+            |a| {
+                parameters(a, 1);
+            }
+        ),
+        state!(
+            "Design place, side panel on Render",
+            Design,
+            None,
+            NONE,
+            |a| {
+                parameters(a, 2);
+            }
+        ),
+        // The folded panel: the rail's four buttons ("Show the tiers", "Show the stone
+        // properties", "Show the lighting and environment", "Show the render and output
+        // settings") each unfold it on their tab.
+        state!(
+            "Design place, side panel folded to its rail",
+            Design,
+            None,
+            NONE,
+            |a| {
+                edit_tab(a);
+                fold_panel(a);
+            }
+        ),
+        state!(
+            "Design place, two tiers selected",
             Edited,
             Some("EditorTierTable"),
             NONE,

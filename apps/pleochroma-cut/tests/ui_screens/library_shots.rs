@@ -1,21 +1,25 @@
-//! The shots of the library side: the main screen, Live Render in Solid shading, the cutting
-//! instructions, the three Parameters tabs, the Tilt Performance and Export dialogs, and the
-//! "Build This Design" lesson.
+//! The shots of the library side: the main screen, the Design place in Solid shading, the cutting
+//! instructions, the three look tabs of the side panel, the Tilt Performance and Export dialogs,
+//! and the "Build This Design" lesson.
+//!
+//! A click on a library row opens the design for editing, so the Design place shows the selected
+//! design as the editor's design.
 
 use crate::{
-    kit::{Rect, Sc, card_rect, find_inherits, hover_over, rect_of},
+    kit::{Rect, Sc, card_rect, find_inherits, hover_over, panel_rect, rect_of},
     nav::{FVS, STUDIO},
     support::app::pump,
 };
 use pleochroma_cut::{
-    BuildDesignModel, ExportModel, GuideModel, LibraryModel, ParametersModel, RemoteWorkerModel,
-    SolidPreviewModel, TiltModel, ViewportModel,
+    BuildDesignModel, ExportModel, GuideModel, LibraryModel, RemoteWorkerModel, SolidPreviewModel,
+    TiltModel,
 };
 use slint::{ComponentHandle, Model};
 use uiprobe::{AccessibleRole, screenshot::Shot};
 
-/// What the Export dialog's Output Location shows instead of the real folder.
-const NEUTRAL_FOLDER: &str = "D:\\Renders";
+/// What the Export dialog's Output Location shows instead of the real folder (the Edit Render Job
+/// dialog's shots use it too).
+pub const NEUTRAL_FOLDER: &str = "D:\\Renders";
 /// Library list row labels of the card menu, top to bottom.
 const CARD_MENU_ITEMS: [&str; 7] = [
     "Generate Previews",
@@ -27,31 +31,32 @@ const CARD_MENU_ITEMS: [&str; 7] = [
     "Delete",
 ];
 
-/// `main.png`: the library with the design selected, Live Render, Path-Traced, settled.
+/// `main.png`: the Design place with the library's design selected and opened, Path-Traced,
+/// settled.
 ///
 /// # Errors
 ///
 /// The design is missing or the capture fails.
 pub fn main_window(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     sc.select_design(STUDIO)?;
+    sc.show_design();
     sc.studio_look();
-    sc.show_live_view();
+    sc.set_view_mode(1);
     sc.wait_live();
     sc.snap_main()
 }
 
-/// `solid_rendering.png`: the Live Render panel in Solid shading.
+/// `solid_rendering.png`: the Design place's picture in Solid shading.
 ///
 /// # Errors
 ///
 /// The design is missing or the capture fails.
 pub fn solid_rendering(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     sc.select_design(STUDIO)?;
+    sc.show_design();
     sc.studio_look();
-    sc.show_live_view();
+    sc.set_view_mode(0);
     let ui = sc.ui();
-    ui.global::<ViewportModel>().set_live_view_mode(0);
-    pump(500);
     let solid = ui.global::<SolidPreviewModel>();
     let _ = Sc::wait(60, || solid.get_has_solid());
     // Framed again for the Solid picture, which has its own shape, then wait for the
@@ -60,7 +65,7 @@ pub fn solid_rendering(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     sc.fit_camera();
     let scale = ui.window().scale_factor();
     let drawn = Sc::wait(30, || {
-        let wanted = (solid.get_live_viewport_width() * scale).round();
+        let wanted = (solid.get_viewport_width() * scale).round();
         let size = solid.get_image().size();
         size.width > 0 && (f64::from(size.width) - f64::from(wanted)).abs() <= 2.0
     });
@@ -69,7 +74,7 @@ pub fn solid_rendering(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     }
     pump(1500);
     let shot = sc.snap_main()?;
-    let panel = rect_of(&sc.view(), "GemViewportView")?;
+    let panel = rect_of(&sc.view(), "SolidViewportView")?;
     Ok(panel.crop(&shot))
 }
 
@@ -122,8 +127,8 @@ pub fn open_tilt(sc: &Sc<'_, '_>) -> Result<(), String> {
 /// The design or the material is missing, or the curve is not computed.
 pub fn tilt_performance(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     sc.select_design(STUDIO)?;
+    sc.show_design();
     sc.choose_material("Spinel")?;
-    sc.show_live_view();
     open_tilt(sc)?;
     let shot = sc.snap_main()?;
     Ok(card_rect(&sc.view(), "PerformanceGraphDialog")?.crop(&shot))
@@ -136,8 +141,8 @@ pub fn tilt_performance(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
 /// As [`tilt_performance`], or the section is not found.
 pub fn tilt_performance_export(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     sc.select_design(STUDIO)?;
+    sc.show_design();
     sc.choose_material("Spinel")?;
-    sc.show_live_view();
     open_tilt(sc)?;
     let section = sc
         .view()
@@ -149,7 +154,7 @@ pub fn tilt_performance_export(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     Ok(card_rect(&sc.view(), "PerformanceGraphDialog")?.crop(&shot))
 }
 
-/// `tilt_performance_cad.png`: the dialog opened from the Edit view's Diagram view. The dialog
+/// `tilt_performance_cad.png`: the dialog opened from the Design place's Diagram view. The dialog
 /// is an overlay of the main window, so the window is captured whole.
 ///
 /// # Errors
@@ -171,8 +176,9 @@ pub fn tilt_performance_cad(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
 /// The design or the material is missing, or the dialog does not open.
 pub fn emerald_export_settings_4k(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     sc.select_design(FVS)?;
+    sc.show_design();
     sc.choose_material("Emerald")?;
-    sc.show_live_view();
+    sc.set_view_mode(1);
     sc.wait_live();
     let ui = sc.ui();
     let export = ui.global::<ExportModel>();
@@ -201,26 +207,24 @@ pub fn emerald_export_settings_4k(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     Ok(card_rect(&sc.view(), "ExportDialog")?.crop(&shot))
 }
 
-/// One Parameters dock tab, cropped to the dock.
+/// One look tab of the side panel (1 Stone, 2 Lighting, 3 Render), cropped to the panel with its
+/// tab row.
 fn parameters(sc: &Sc<'_, '_>, tab: i32) -> Result<Shot, String> {
     sc.select_design(STUDIO)?;
-    sc.show_live_view();
-    let ui = sc.ui();
-    ui.global::<ParametersModel>().invoke_show_tab(tab);
+    sc.show_design();
+    sc.show_panel(tab);
     pump(1500);
     let shot = sc.snap_main()?;
-    let view = sc.view();
-    let dock = rect_of(&view, "ParametersDock").or_else(|_| rect_of(&view, "ParametersPanel"))?;
-    Ok(dock.crop(&shot))
+    Ok(panel_rect(&sc.view())?.crop(&shot))
 }
 
 /// `parameters_stone.png`: the Stone tab.
 ///
 /// # Errors
 ///
-/// The design is missing, the dock is not on screen, or the capture fails.
+/// The design is missing, the panel is not on screen, or the capture fails.
 pub fn parameters_stone(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
-    parameters(sc, 0)
+    parameters(sc, 1)
 }
 
 /// `parameters_lighting.png`: the Lighting & Environment tab.
@@ -229,7 +233,7 @@ pub fn parameters_stone(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
 ///
 /// As [`parameters_stone`].
 pub fn parameters_lighting(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
-    parameters(sc, 1)
+    parameters(sc, 2)
 }
 
 /// `parameters_render.png`: the Render & Output tab.
@@ -238,7 +242,7 @@ pub fn parameters_lighting(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
 ///
 /// As [`parameters_stone`].
 pub fn parameters_render(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
-    parameters(sc, 2)
+    parameters(sc, 3)
 }
 
 /// `tutorial_from_design.png`: the card menu of the design with Build This Design hovered.
@@ -248,9 +252,9 @@ pub fn parameters_render(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
 /// The design or its card is missing, or the menu does not open.
 pub fn tutorial_from_design(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     let design = sc.select_design(FVS)?;
-    sc.show_live_view();
-    // Live Render at this window width is in the band where the library folds onto its rail for
-    // the Parameters dock; the card menu needs the list open, as a user opens it from the rail.
+    sc.show_design();
+    // The library can be folded onto its rail where the window is narrow; the card menu needs the
+    // list open, as a user opens it from the rail.
     let library = sc.ctx.app.ui().global::<LibraryModel>();
     library.set_panel_collapsed(false);
     pump(300);
@@ -349,7 +353,7 @@ pub fn tutorial_from_design(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
 /// Starts the lesson for the design and waits for the guide to open.
 fn start_lesson(sc: &Sc<'_, '_>) -> Result<(), String> {
     let design = sc.select_design(FVS)?;
-    sc.show_live_view();
+    sc.show_design();
     let ui = sc.ui();
     ui.global::<BuildDesignModel>().invoke_start(design.id);
     let guide = ui.global::<GuideModel>();

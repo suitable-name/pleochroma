@@ -15,7 +15,7 @@
 //!
 //! Both layers work with any subscriber, so they go on the registry beside the usual output:
 //!
-//! ```ignore
+//! ```text
 //! use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 //! tracing_subscriber::registry()
 //!     .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))

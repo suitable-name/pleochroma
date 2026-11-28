@@ -30,7 +30,8 @@ use crate::{
             GpuContext,
             layout_check::{ZoneEchoSegment, run_zone_kernel_echo},
             zoned_cases::{
-                ZONED_PATH_SCALE, ZonedImageCase, mirrored_bicolour_material, zoned_opal_material,
+                ZONED_PATH_SCALE, ZonedImageCase, kernel_branch_fixtures,
+                mirrored_bicolour_material, zoned_opal_material,
             },
         },
     },
@@ -202,9 +203,99 @@ fn kernel_segments(seed: u32) -> Vec<ZoneEchoSegment> {
     out
 }
 
+/// Reads `const NAME: u32 = Nu;` out of WGSL source.
+fn wgsl_u32(source: &str, name: &str) -> u32 {
+    let needle = format!("const {name}: u32 = ");
+    let start = source
+        .find(&needle)
+        .unwrap_or_else(|| panic!("{name} missing from the WGSL"))
+        + needle.len();
+    let end = source[start..].find("u;").expect("a u32 literal") + start;
+    source[start..end]
+        .trim()
+        .parse()
+        .expect("a decimal literal")
+}
+
+/// Reads the f32 literals of `var<private> NAME: array<f32, 8> = array<f32, 8>(...);`.
+fn wgsl_f32_table(source: &str, name: &str) -> Vec<f64> {
+    let needle = format!("var<private> {name}: array<f32, 8> = array<f32, 8>(");
+    let start = source
+        .find(&needle)
+        .unwrap_or_else(|| panic!("{name} missing from the WGSL"))
+        + needle.len();
+    let end = source[start..].find(");").expect("the table ends") + start;
+    source[start..end]
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(|item| item.parse().expect("a decimal literal"))
+        .collect()
+}
+
+/// The 8-point Gauss-Legendre nodes (ascending) and weights, by Newton's method on `P8`.
+fn gauss_legendre_8() -> ([f64; 8], [f64; 8]) {
+    let mut nodes = [0.0_f64; 8];
+    let mut weights = [0.0_f64; 8];
+    for i in 0..8_u8 {
+        let mut x = (std::f64::consts::PI * (f64::from(i) + 0.75) / 8.5).cos();
+        let mut derivative = 1.0;
+        for _ in 0..100 {
+            let (mut previous, mut current) = (1.0, x);
+            for k in 2..=8_u8 {
+                let k = f64::from(k);
+                let next =
+                    (2.0_f64.mul_add(k, -1.0) * x).mul_add(current, -((k - 1.0) * previous)) / k;
+                previous = current;
+                current = next;
+            }
+            derivative = 8.0 * x.mul_add(current, -previous) / x.mul_add(x, -1.0);
+            let step = current / derivative;
+            x -= step;
+            if step.abs() < 1e-15 {
+                break;
+            }
+        }
+        let at = 7 - usize::from(i);
+        nodes[at] = x;
+        weights[at] = 2.0 / (x.mul_add(-x, 1.0) * derivative * derivative);
+    }
+    (nodes, weights)
+}
+
+/// The zone limits and the quadrature of the WGSL kernel equal the host's, with no device: the
+/// kernel twin test below runs only where an adapter exists.
+#[test]
+fn the_wgsl_zone_limits_and_quadrature_equal_the_host_ones() {
+    const TABLE: &str = include_str!("../shaders/zoning/01_zone_table.wgsl");
+    const KERNEL: &str = include_str!("../shaders/zoning/02_zone_kernel.wgsl");
+    // The host's `SPAN_CAP`: spans an interval routine returns.
+    const SPAN_CAP: usize = 2;
+    assert_eq!(wgsl_u32(TABLE, "ZONE_MAX") as usize, MAX_ZONES);
+    // The breakpoint capacity of a soft boundary: both ends of the segment, and per zone two
+    // spans, each cut twice, plus the mid-plane.
+    assert_eq!(
+        wgsl_u32(KERNEL, "ZONE_BP_CAP") as usize,
+        2 + MAX_ZONES * (2 * SPAN_CAP * 2 + 1)
+    );
+    let (nodes, weights) = gauss_legendre_8();
+    let nodes_wgsl = wgsl_f32_table(KERNEL, "ZONE_GL_X");
+    let weights_wgsl = wgsl_f32_table(KERNEL, "ZONE_GL_W");
+    assert_eq!((nodes_wgsl.len(), weights_wgsl.len()), (8, 8));
+    for (kind, wgsl, host) in [
+        ("node", &nodes_wgsl[..], &nodes[..]),
+        ("weight", &weights_wgsl[..], &weights[..]),
+    ] {
+        for (k, (got, want)) in wgsl.iter().zip(host).enumerate() {
+            assert!((got - want).abs() < 1e-6, "{kind} {k}: {got} vs {want}");
+        }
+    }
+}
+
 /// The GPU zone kernel (`02_zone_kernel.wgsl`) against `ZoneKernelF32::lengths` (`k32`),
-/// segment by segment, for the six fixtures of `zoned_cases` (sharp and soft): the twin claim
-/// as a measured fact rather than an image-total statistic.
+/// segment by segment, for the fixtures of `zoned_cases` (sharp and soft) and the extra
+/// fixtures of the kernel's remaining branches (`kernel_branch_fixtures`): the twin claim as a
+/// measured fact rather than an image-total statistic.
 #[test]
 fn the_gpu_zone_kernel_matches_the_f32_kernel_per_segment() {
     let test = "the_gpu_zone_kernel_matches_the_f32_kernel_per_segment";
@@ -219,16 +310,7 @@ fn the_gpu_zone_kernel_matches_the_f32_kernel_per_segment() {
             return;
         }
     };
-    for (index, case) in ZonedImageCase::ALL.into_iter().enumerate() {
-        let zoning = case.zoning();
-        let table = GpuZoneTable::encode(&zoning).expect("fixtures are GPU-renderable");
-        let kernel = ZoneKernelF32::new(&zoning).expect("fixtures have no mesh shell");
-        let segments = kernel_segments(
-            0x9E37_79B9 ^ (u32::try_from(index).expect("few cases") + 1).wrapping_mul(0x85EB_CA6B),
-        );
-        let gpu = run_zone_kernel_echo(&ctx, &table, &segments);
-        assert_eq!(gpu.len(), segments.len(), "{}", case.label());
-
+    let image_fixtures = ZonedImageCase::ALL.into_iter().map(|case| {
         let ulps = if matches!(
             case,
             ZonedImageCase::Watermelon
@@ -239,6 +321,25 @@ fn the_gpu_zone_kernel_matches_the_f32_kernel_per_segment() {
         } else {
             KERNEL_TWIN_ULPS
         };
+        (case.label(), case.zoning(), ulps)
+    });
+    let branch_fixtures = kernel_branch_fixtures().into_iter().map(|fixture| {
+        let ulps = if fixture.trigonometry {
+            KERNEL_TWIN_ULPS_TRIG
+        } else {
+            KERNEL_TWIN_ULPS
+        };
+        (fixture.label, fixture.zoning, ulps)
+    });
+    for (index, (label, zoning, ulps)) in image_fixtures.chain(branch_fixtures).enumerate() {
+        let table = GpuZoneTable::encode(&zoning).expect("fixtures are GPU-renderable");
+        let kernel = ZoneKernelF32::new(&zoning).expect("fixtures have no mesh shell");
+        let segments = kernel_segments(
+            0x9E37_79B9 ^ (u32::try_from(index).expect("few cases") + 1).wrapping_mul(0x85EB_CA6B),
+        );
+        let gpu = run_zone_kernel_echo(&ctx, &table, &segments);
+        assert_eq!(gpu.len(), segments.len(), "{label}");
+
         let mut worst = 0.0f32;
         // |m_d| proxy of the worst segment: the smallest absolute component of its unit
         // direction (the edge planes of the fixtures are not visible from here, so this is the
@@ -268,7 +369,7 @@ fn the_gpu_zone_kernel_matches_the_f32_kernel_per_segment() {
                      the segment (limit {ulps}); segment |m_d| proxy {md:.4}: a twin bug shows \
                      large ulp at large |m_d|, a grazing segment only at small |m_d| (about \
                      14 ulp at 1, 280 at 0.05)",
-                    case.label(),
+                    label,
                     got[z],
                     want[z],
                     diff / unit.max(f32::MIN_POSITIVE)
@@ -278,7 +379,7 @@ fn the_gpu_zone_kernel_matches_the_f32_kernel_per_segment() {
         println!(
             "{}: {} segments, worst GPU-vs-k32 difference {worst:.2} ulp of the segment \
              (that segment's |m_d| proxy {worst_md:.4})",
-            case.label(),
+            label,
             segments.len()
         );
     }

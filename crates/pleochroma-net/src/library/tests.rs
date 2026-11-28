@@ -4,6 +4,16 @@
 use super::*;
 use crate::messages::{read_message, write_message};
 
+/// Writes `value` as a message and reads it back.
+fn round_trip<T>(value: &T) -> T
+where
+    T: serde::Serialize + serde::de::DeserializeOwned,
+{
+    let mut buf = Vec::new();
+    write_message(&mut buf, value).unwrap();
+    read_message(&mut std::io::Cursor::new(buf)).unwrap()
+}
+
 fn sample_summary() -> DesignSummary {
     DesignSummary {
         entry_id: 42,
@@ -17,11 +27,11 @@ fn sample_summary() -> DesignSummary {
         lw_ratio: Some("1.00".to_string()),
         refractive_index: Some("2.417".to_string()),
         volume: Some("0.65".to_string()),
-        competition_diagram: None,
+        competition_diagram: Some("SSC 2002".to_string()),
         ignored: false,
         version: [7u8; 32],
         design_version: [8u8; 32],
-        concave_tiers: 0,
+        concave_tiers: 2,
     }
 }
 
@@ -53,6 +63,7 @@ fn library_request_variants_round_trip() {
             gear_filter: "All".to_string(),
             range: RangeFilterWire::default(),
             cursor: None,
+            tag_filter: None,
         },
         LibraryRequest::SearchPage {
             query: String::new(),
@@ -60,15 +71,12 @@ fn library_request_variants_round_trip() {
             gear_filter: "96".to_string(),
             range: RangeFilterWire::default(),
             cursor: Some(1000),
+            tag_filter: Some("Favorites".to_string()),
         },
         LibraryRequest::FetchDesignSource { entry_id: 42 },
         LibraryRequest::FetchDesignNative { entry_id: 42 },
     ] {
-        let mut buf = Vec::new();
-        write_message(&mut buf, &req).unwrap();
-        let mut cursor = std::io::Cursor::new(buf);
-        let decoded: LibraryRequest = read_message(&mut cursor).unwrap();
-        assert_eq!(decoded, req);
+        assert_eq!(round_trip(&req), req);
     }
 }
 
@@ -83,7 +91,7 @@ fn sample_design() -> DesignRecord {
         page_url: "https://example.test/diagram/42".to_string(),
         diagram_image_name: Some("rb.svg".to_string()),
         diagram_image_data: Some(vec![1, 2, 3]),
-        competition_diagram: None,
+        competition_diagram: Some("SSC 2002".to_string()),
         lw_ratio: Some("1.00".to_string()),
         refractive_index: Some("2.417".to_string()),
         index_gear: Some("96".to_string()),
@@ -110,8 +118,9 @@ fn sample_design() -> DesignRecord {
             facet: "P1".to_string(),
             angle: "41.0".to_string(),
             index: "96".to_string(),
-            notes: String::new(),
-            tool_line: None,
+            notes: "Cut to the sharp meet".to_string(),
+            tool_line: Some("Ball 6 mm, 2 mm stroke".to_string()),
+            tool: Some("Ball 6 mm".to_string()),
         }],
         attachments: vec![AttachedFileMeta {
             id: 1,
@@ -130,6 +139,8 @@ fn sample_design() -> DesignRecord {
                 facets: vec![1, 3],
             },
         ],
+        concave_tiers: 2,
+        concave_facets: 8,
     }
 }
 
@@ -194,11 +205,178 @@ fn library_response_variants_round_trip() {
         },
         LibraryResponse::DesignNativeNotAvailable,
     ] {
-        let mut buf = Vec::new();
-        write_message(&mut buf, &resp).unwrap();
-        let mut cursor = std::io::Cursor::new(buf);
-        let decoded: LibraryResponse = read_message(&mut cursor).unwrap();
-        assert_eq!(decoded, resp);
+        assert_eq!(round_trip(&resp), resp);
+    }
+}
+
+/// The new tail fields of the records survive the wire and are the last field of each type,
+/// so an older layout does not decode as the current one.
+#[test]
+fn the_concave_fields_are_the_tail_of_the_design_record_and_the_angle_row() {
+    let design = sample_design();
+    let decoded = round_trip(&design);
+    assert_eq!((decoded.concave_tiers, decoded.concave_facets), (2, 8));
+    assert_eq!(decoded.angle_settings[0].tool.as_deref(), Some("Ball 6 mm"));
+
+    let bytes = postcard::to_allocvec(&design).unwrap();
+    assert_eq!(
+        &bytes[bytes.len() - 2..],
+        &[2, 8],
+        "two varint bytes at the end"
+    );
+
+    let row = AngleSettingWire {
+        order_index: 0,
+        facet: String::new(),
+        angle: String::new(),
+        index: String::new(),
+        notes: String::new(),
+        tool_line: None,
+        tool: Some("Ball".to_string()),
+    };
+    let row_bytes = postcard::to_allocvec(&row).unwrap();
+    assert_eq!(
+        &row_bytes[row_bytes.len() - 6..],
+        &[1, 4, b'B', b'a', b'l', b'l']
+    );
+}
+
+/// A [`LibraryRequest::SearchPage`] carries its tag chip, which is the last field.
+#[test]
+fn a_search_page_request_carries_its_tag_filter_last() {
+    let page = |tag_filter: Option<String>| LibraryRequest::SearchPage {
+        query: String::new(),
+        shape_filter: String::new(),
+        gear_filter: String::new(),
+        range: RangeFilterWire::default(),
+        cursor: Some(5),
+        tag_filter,
+    };
+    let tagged = page(Some("Heirloom".to_string()));
+    assert_eq!(round_trip(&tagged), tagged);
+    let plain_bytes = postcard::to_allocvec(&page(None)).unwrap();
+    let tagged_bytes = postcard::to_allocvec(&tagged).unwrap();
+    assert_eq!(plain_bytes.last(), Some(&0), "`None` is the final byte");
+    assert_eq!(
+        &tagged_bytes[tagged_bytes.len() - 10..],
+        &[1, 8, b'H', b'e', b'i', b'r', b'l', b'o', b'o', b'm']
+    );
+}
+
+/// The first postcard byte of `value`: the index of its variant.
+fn first_byte<T: serde::Serialize>(value: &T) -> u8 {
+    postcard::to_allocvec(value).unwrap()[0]
+}
+
+/// `LibraryRequest` keeps the postcard index of every variant: the module doc rests on
+/// "appended at the tail", so a reordered or inserted variant that still round-trips against
+/// itself fails here.
+#[test]
+fn library_request_variants_keep_their_postcard_indices() {
+    let requests: [(LibraryRequest, u8); 7] = [
+        (
+            LibraryRequest::Search {
+                query: String::new(),
+                shape_filter: String::new(),
+                gear_filter: String::new(),
+                range: RangeFilterWire::default(),
+                order: SortOrderWire::default(),
+                tag_filter: None,
+            },
+            0,
+        ),
+        (LibraryRequest::FilterOptions, 1),
+        (LibraryRequest::FetchDesign { entry_id: 1 }, 2),
+        (LibraryRequest::FetchAttachment { attachment_id: 1 }, 3),
+        (
+            LibraryRequest::SearchPage {
+                query: String::new(),
+                shape_filter: String::new(),
+                gear_filter: String::new(),
+                range: RangeFilterWire::default(),
+                cursor: None,
+                tag_filter: None,
+            },
+            4,
+        ),
+        (LibraryRequest::FetchDesignSource { entry_id: 1 }, 5),
+        (LibraryRequest::FetchDesignNative { entry_id: 1 }, 6),
+    ];
+    for (request, index) in &requests {
+        assert_eq!(first_byte(request), *index, "{request:?}");
+    }
+}
+
+/// `LibraryResponse` keeps the postcard index of every variant, for the same reason as
+/// [`library_request_variants_keep_their_postcard_indices`].
+#[test]
+fn library_response_variants_keep_their_postcard_indices() {
+    let error = || ErrorMsg {
+        code: 1,
+        message: String::new(),
+        request_id: None,
+    };
+    let responses: [(LibraryResponse, u8); 11] = [
+        (
+            LibraryResponse::SearchResults {
+                items: Vec::new(),
+                excluded_for_missing_curves: 0,
+            },
+            0,
+        ),
+        (
+            LibraryResponse::FilterOptions {
+                shapes: Vec::new(),
+                gears: Vec::new(),
+                ranges: AttributeRangesWire {
+                    ri: (1.0, 2.0),
+                    lw_ratio: (1.0, 2.0),
+                    volume: (1.0, 2.0),
+                    facets: (1, 2),
+                },
+            },
+            1,
+        ),
+        (LibraryResponse::Design(Box::new(sample_design())), 2),
+        (
+            LibraryResponse::Attachment {
+                name: String::new(),
+                content: Vec::new(),
+            },
+            3,
+        ),
+        (LibraryResponse::NotFound, 4),
+        (LibraryResponse::Error(error()), 5),
+        (
+            LibraryResponse::SearchResultsPage {
+                results: Vec::new(),
+                next_cursor: None,
+                excluded_for_missing_curves: 0,
+            },
+            6,
+        ),
+        (
+            LibraryResponse::DesignSource {
+                entry_id: 1,
+                file_name: String::new(),
+                asc_text: String::new(),
+                frosting: Vec::new(),
+            },
+            7,
+        ),
+        (LibraryResponse::DesignSourceNotAvailable, 8),
+        (
+            LibraryResponse::DesignNative {
+                entry_id: 1,
+                file_name: String::new(),
+                content: Vec::new(),
+            },
+            9,
+        ),
+        (LibraryResponse::DesignNativeNotAvailable, 10),
+    ];
+    for (response, index) in &responses {
+        assert_eq!(first_byte(response), *index, "{response:?}");
     }
 }
 
@@ -206,11 +384,7 @@ fn library_response_variants_round_trip() {
 fn client_message_library_round_trips() {
     use crate::messages::ClientMessage;
     let msg = ClientMessage::Library(Box::new(LibraryRequest::FilterOptions));
-    let mut buf = Vec::new();
-    write_message(&mut buf, &msg).unwrap();
-    let mut cursor = std::io::Cursor::new(buf);
-    let decoded: ClientMessage = read_message(&mut cursor).unwrap();
-    assert_eq!(decoded, msg);
+    assert_eq!(round_trip(&msg), msg);
 }
 
 /// A filter with `ri_tolerance`/`include_ignored`/`performance` all set round-trips
@@ -252,11 +426,7 @@ fn range_filter_wire_with_every_new_field_set_round_trips() {
         order: SortOrderWire::Newest,
         tag_filter: Some("Heirloom".to_string()),
     };
-    let mut buf = Vec::new();
-    write_message(&mut buf, &req).unwrap();
-    let mut cursor = std::io::Cursor::new(buf);
-    let decoded: LibraryRequest = read_message(&mut cursor).unwrap();
-    assert_eq!(decoded, req);
+    assert_eq!(round_trip(&req), req);
 }
 
 /// Every [`SortOrderWire`] variant round-trips, and the type's default matches
@@ -271,11 +441,7 @@ fn sort_order_wire_every_variant_round_trips_and_defaults_to_catalogue_order() {
         SortOrderWire::Newest,
         SortOrderWire::RecentlyEdited,
     ] {
-        let mut buf = Vec::new();
-        write_message(&mut buf, &order).unwrap();
-        let mut cursor = std::io::Cursor::new(buf);
-        let decoded: SortOrderWire = read_message(&mut cursor).unwrap();
-        assert_eq!(decoded, order);
+        assert_eq!(round_trip(&order), order);
     }
 }
 
@@ -291,10 +457,7 @@ fn search_request_order_and_tag_filter_round_trip() {
         order: SortOrderWire::RecentlyEdited,
         tag_filter: Some("Competition".to_string()),
     };
-    let mut buf = Vec::new();
-    write_message(&mut buf, &req).unwrap();
-    let mut cursor = std::io::Cursor::new(buf);
-    let decoded: LibraryRequest = read_message(&mut cursor).unwrap();
+    let decoded = round_trip(&req);
     assert_eq!(decoded, req);
     let LibraryRequest::Search {
         order, tag_filter, ..
@@ -315,10 +478,7 @@ fn design_summary_ignored_flag_round_trips_both_settings() {
             ignored,
             ..sample_summary()
         };
-        let mut buf = Vec::new();
-        write_message(&mut buf, &summary).unwrap();
-        let mut cursor = std::io::Cursor::new(buf);
-        let decoded: DesignSummary = read_message(&mut cursor).unwrap();
+        let decoded = round_trip(&summary);
         assert_eq!(decoded, summary);
         assert_eq!(decoded.ignored, ignored);
     }
@@ -333,10 +493,7 @@ fn design_summary_design_version_round_trips_independently_of_version() {
         design_version: [4u8; 32],
         ..sample_summary()
     };
-    let mut buf = Vec::new();
-    write_message(&mut buf, &summary).unwrap();
-    let mut cursor = std::io::Cursor::new(buf);
-    let decoded: DesignSummary = read_message(&mut cursor).unwrap();
+    let decoded = round_trip(&summary);
     assert_eq!(decoded, summary);
     assert_eq!(decoded.version, [3u8; 32]);
     assert_eq!(decoded.design_version, [4u8; 32]);
@@ -351,10 +508,7 @@ fn search_results_exclusion_count_survives_the_wire() {
         items: vec![sample_summary()],
         excluded_for_missing_curves: 17,
     };
-    let mut buf = Vec::new();
-    write_message(&mut buf, &resp).unwrap();
-    let mut cursor = std::io::Cursor::new(buf);
-    let decoded: LibraryResponse = read_message(&mut cursor).unwrap();
+    let decoded = round_trip(&resp);
     assert_eq!(decoded, resp);
     let LibraryResponse::SearchResults {
         excluded_for_missing_curves,
@@ -371,11 +525,7 @@ fn search_results_exclusion_count_survives_the_wire() {
 #[test]
 fn fetch_design_source_request_round_trips() {
     let req = LibraryRequest::FetchDesignSource { entry_id: 7 };
-    let mut buf = Vec::new();
-    write_message(&mut buf, &req).unwrap();
-    let mut cursor = std::io::Cursor::new(buf);
-    let decoded: LibraryRequest = read_message(&mut cursor).unwrap();
-    assert_eq!(decoded, req);
+    assert_eq!(round_trip(&req), req);
 }
 
 /// [`LibraryResponse::DesignSource`] round-trips every field, including `asc_text` with
@@ -392,11 +542,7 @@ fn design_source_response_round_trips() {
             facets: Vec::new(),
         }],
     };
-    let mut buf = Vec::new();
-    write_message(&mut buf, &resp).unwrap();
-    let mut cursor = std::io::Cursor::new(buf);
-    let decoded: LibraryResponse = read_message(&mut cursor).unwrap();
-    assert_eq!(decoded, resp);
+    assert_eq!(round_trip(&resp), resp);
 }
 
 /// The frosting list is the last field of [`LibraryResponse::DesignSource`] (as it is of
@@ -452,10 +598,7 @@ fn the_frosting_list_is_the_last_field_of_a_design_source_reply() {
 /// comment).
 #[test]
 fn design_source_not_available_round_trips_and_differs_from_not_found() {
-    let mut buf = Vec::new();
-    write_message(&mut buf, &LibraryResponse::DesignSourceNotAvailable).unwrap();
-    let mut cursor = std::io::Cursor::new(buf);
-    let decoded: LibraryResponse = read_message(&mut cursor).unwrap();
+    let decoded = round_trip(&LibraryResponse::DesignSourceNotAvailable);
     assert_eq!(decoded, LibraryResponse::DesignSourceNotAvailable);
     assert_ne!(decoded, LibraryResponse::NotFound);
 }
@@ -470,10 +613,7 @@ fn search_results_page_exclusion_count_survives_the_wire() {
         next_cursor: Some(42),
         excluded_for_missing_curves: 3,
     };
-    let mut buf = Vec::new();
-    write_message(&mut buf, &resp).unwrap();
-    let mut cursor = std::io::Cursor::new(buf);
-    let decoded: LibraryResponse = read_message(&mut cursor).unwrap();
+    let decoded = round_trip(&resp);
     assert_eq!(decoded, resp);
     let LibraryResponse::SearchResultsPage {
         excluded_for_missing_curves,
@@ -508,11 +648,11 @@ fn search_request_every_sort_order_and_tag_filter_combination_round_trips() {
                 order,
                 tag_filter: tag_filter.clone(),
             };
-            let mut buf = Vec::new();
-            write_message(&mut buf, &req).unwrap();
-            let mut cursor = std::io::Cursor::new(buf);
-            let decoded: LibraryRequest = read_message(&mut cursor).unwrap();
-            assert_eq!(decoded, req, "order={order:?}, tag_filter={tag_filter:?}");
+            assert_eq!(
+                round_trip(&req),
+                req,
+                "order={order:?}, tag_filter={tag_filter:?}"
+            );
         }
     }
 }

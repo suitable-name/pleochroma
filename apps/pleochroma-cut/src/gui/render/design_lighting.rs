@@ -2,7 +2,7 @@
 //!
 //! The design file holds the design and nothing else, so a lighting set-up the cutter
 //! likes for one design lives in the local library, keyed by the design's UUID
-//! (`pleochroma_vault`'s `design_lighting` table). Two buttons in the Parameters panel
+//! (`pleochroma_vault`'s `design_lighting` table). Two buttons in the Lighting tab
 //! write it ("Use this lighting for this design") and clear it ("Forget for this
 //! design"); opening a design that has some shows it in the live view.
 //!
@@ -171,7 +171,7 @@ struct Handles {
     settings_store: Arc<SettingsPersister>,
 }
 
-/// The HDR controls' state: what the Parameters panel shows about the environment map.
+/// The HDR controls' state: what the Lighting tab shows about the environment map.
 #[derive(Clone)]
 struct EnvUi {
     loaded: bool,
@@ -205,7 +205,7 @@ struct Session {
     /// or an HDR decode started for an earlier number is stale when it lands and is dropped.
     open_generation: u64,
     /// The HDR map the lighting now showing names while a thread is still decoding it. The
-    /// Parameters panel keeps showing the earlier map until the decode lands, so "Use this
+    /// Lighting tab keeps showing the earlier map until the decode lands, so "Use this
     /// lighting for this design" reads the map from here first ([`env_path_to_store`]).
     /// Cleared when the decode answers, fails to start, or any newer opening or reset begins,
     /// or when the cutter loads or clears a map by hand ([`env_map_chosen`]).
@@ -227,7 +227,7 @@ thread_local! {
 }
 
 thread_local! {
-    /// The open design's usable saved lighting, as last published to the Parameters panel.
+    /// The open design's usable saved lighting, as last published to the Lighting tab.
     static DESIGN_VALUES: RefCell<Option<LightingValues>> = const { RefCell::new(None) };
 }
 
@@ -333,7 +333,7 @@ fn generation_is_current(asked: u64) -> bool {
     SESSION.with(|session| answer_is_current(asked, session.borrow().open_generation))
 }
 
-/// Wires the Parameters panel's two buttons and remembers the handles the open hook
+/// Wires the Lighting tab's two buttons and remembers the handles the open hook
 /// ([`design_opened`]) needs. Called once, when the window is built.
 pub(in crate::gui) fn setup_design_lighting_callbacks(
     ui: &MainWindow,
@@ -560,7 +560,7 @@ fn apply_values(ui: &MainWindow, handles: &Handles, values: &LightingValues, gen
     }
 }
 
-/// The path of the HDR map in use: the one in the Parameters panel's field, but only while a
+/// The path of the HDR map in use: the one in the Lighting tab's field, but only while a
 /// map is actually loaded (see [`env_path_for_capture`]).
 fn loaded_env_path(ui: &MainWindow, handles: &Handles) -> Option<String> {
     let has_map = RenderContext::lock(&handles.render_ctx).env_map.is_some();
@@ -710,7 +710,7 @@ fn push_values_to_controls(ui: &MainWindow, values: &LightingValues, rig: Lighti
         .set_selected_lighting_index(rig.index());
 }
 
-/// Tells the Parameters panel what it may offer for the open design.
+/// Tells the Lighting tab what it may offer for the open design.
 fn publish_model(ui: &MainWindow, design_open: bool, lookup: &Lookup) {
     let model = ui.global::<DesignLightingModel>();
     model.set_available(design_open);
@@ -871,7 +871,8 @@ impl ViewPins {
         app.girdle_frosted = held.girdle_frosted;
         app.edge_rounding_radius = held.edge_rounding_radius;
         app.stone_width_mm = held.stone_width_mm;
-        app.live_view_mode = held.live_view_mode;
+        // A job view sets the picture's view mode to the job's engine.
+        app.solid_view_mode = held.solid_view_mode;
         app.render_body_color_override = held.render_body_color_override;
         app.render_body_color_bands
             .clone_from(&held.render_body_color_bands);
@@ -956,17 +957,17 @@ pub(in crate::gui) fn show_job_lighting(ui: &MainWindow, values: &LightingValues
 }
 
 /// Shows the decoded HDR map of the job view, in the render context and the HDR controls.
-pub(in crate::gui) fn show_job_env_map(ui: &MainWindow, map: Arc<EnvironmentMap>, path: &str) {
+pub(in crate::gui) fn show_job_env_map(ui: &MainWindow, map: &Arc<EnvironmentMap>, path: &str) {
     let Some(handles) = handles() else {
         return;
     };
     {
         let mut ctx = RenderContext::lock(&handles.render_ctx);
-        ctx.env_map = Some(Arc::clone(&map));
+        ctx.env_map = Some(Arc::clone(map));
         ctx.dirty = true;
     }
     let settings = ui.global::<SettingsModel>();
-    settings.set_env_map_status(env_map_status_text(&map, path).into());
+    settings.set_env_map_status(env_map_status_text(map, path).into());
     settings.set_env_map_loaded(true);
     settings.set_env_map_path(path.into());
 }

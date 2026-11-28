@@ -2,10 +2,10 @@
 //! mean, the gain head and the parameter counts.
 
 use super::*;
-use crate::env::{
-    GLOBAL_DIM, MAX_SAFE_CANDIDATE_ANGLE_DEG, MEAN_BOUND, MIN_SAFE_CANDIDATE_ANGLE_DEG,
+use crate::{
+    env::{GLOBAL_DIM, MAX_SAFE_CANDIDATE_ANGLE_DEG, MEAN_BOUND, MIN_SAFE_CANDIDATE_ANGLE_DEG},
+    model::compose_mean,
 };
-use crate::model::compose_mean;
 
 /// Balanced objective: equal windowing, extinction and tilt brilliance, no yield.
 const BALANCED: [f32; N_COMPONENTS] = [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 0.0, 0.0, 0.0, 0.0];

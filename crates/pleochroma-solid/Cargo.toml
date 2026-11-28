@@ -25,6 +25,8 @@ pleochroma-cut-core = { workspace = true }
 glam = { workspace = true }
 
 [dev-dependencies]
+# `Design::concave_fixture` for this crate's tests.
+pleochroma-cut-core = { workspace = true, features = ["test-fixtures"] }
 # `.asc` fixture parsing for this crate's own tests only (the "CrackOtto-Step"
 # 103-tier probe design `live_update`/`mesh_cache`/`raster` tests build from) --
 # never pulled into the library itself.

@@ -34,9 +34,12 @@
 //!
 //! # Cancellation is a real mid-search checkpoint
 //!
-//! `optimize_design` polls `cancel` once per tier decision, so cancelling takes effect
-//! within one `evaluate_candidate_pair` call. Unlike `deep_solve`, a cancelled run keeps
-//! its partial [`OptimizeRunOutcome::Cancelled`] result rather than discarding it.
+//! `optimize_design` polls `cancel` once per tier decision, so the search stops within one
+//! `evaluate_candidate_pair` call. The accepted end point of a run that changed something is
+//! then still scored in full (a validating solve and one tilt sweep), and that scoring cannot be
+//! interrupted, so the result arrives after that scoring and not at once. Unlike `deep_solve`, a
+//! cancelled run keeps its partial [`OptimizeRunOutcome::Cancelled`] result rather than
+//! discarding it.
 
 // Started by the `setup_optimize_*` callbacks in `callbacks::solve_actions`. A kept result
 // goes through `pleochroma_editor::optimize_view::apply_candidate` (one undoable
@@ -381,6 +384,7 @@ mod tests {
             lighting: pleochroma_cut_core::CANONICAL_LIGHTING_PRESET,
             starts_run: 1,
             best_start: 0,
+            keep_look: false,
         }
     }
 

@@ -6,6 +6,7 @@ use super::{
     uniaxial::BirefringenceParams,
 };
 use glam::{Mat3, Vec3};
+use std::cell::Cell;
 
 /// A biaxial crystal's optical indicatrix.
 ///
@@ -80,24 +81,32 @@ impl BiaxialIndicatrix {
     /// cosines of `wave_normal` in the principal frame and `b_i = 1/n_i^2`, the
     /// equation
     ///   a^2 (x-b_beta)(x-b_gamma) + b^2 (x-b_alpha)(x-b_gamma) + g^2 (x-b_alpha)(x-b_beta) = 0
-    /// (x = 1/n^2) expands to a plain quadratic `x^2 - B*x + C = 0` (the `x^2`
-    /// coefficient is `a^2+b^2+g^2 = 1`), solved directly via the quadratic formula --
-    /// no iteration. Returns `(n_slow, n_fast)` with `n_slow >= n_fast`.
+    /// (x = 1/n^2) is a quadratic in `x`, solved directly -- no iteration. Returns
+    /// `(n_slow, n_fast)` with `n_slow >= n_fast`.
+    ///
+    /// The unknown is shifted to the middle coefficient, `y = x - b_beta`, with
+    /// `p = b_alpha - b_beta`, `q = b_beta - b_gamma` and `a^2 + b^2 + g^2 = 1`. The
+    /// equation becomes `y^2 + M*y - b^2*p*q = 0` with `M = q*(a^2+b^2) - p*(b^2+g^2)`, whose
+    /// discriminant `M^2 + 4*b^2*p*q` is a sum of two non-negative terms at the scale of the
+    /// birefringence itself: nothing cancels. (The expanded form `x^2 - B*x + C = 0` has a
+    /// discriminant `B^2 - 4*C` that subtracts two numbers near 0.4 to leave one near 1e-6,
+    /// which keeps two digits in `f32`.) `p` and `q` come from the differences of the
+    /// indices, `(n_beta - n_alpha) * (n_beta + n_alpha) / (n_alpha^2 * n_beta^2)`, because the
+    /// difference of two nearly equal indices is exact in `f32` and the difference of their
+    /// inverse squares is not. The root of larger magnitude comes from the sum of the roots
+    /// and the other from their product `-b^2*p*q`, so neither is a difference of nearly equal
+    /// numbers.
     ///
     /// Reduces exactly to the uniaxial formula when `n_alpha == n_beta`: substituting
     /// `b_alpha = b_beta = b_o` collapses the equation to `x = b_o` for every direction
-    /// and, via the roots' product `x_a * x_b = C`, the other root to
-    /// `sin^2(theta)*b_e + cos^2(theta)*b_o` -- algebraically identical to
-    /// `BirefringenceParams::effective_extraordinary_index`.
+    /// and the other root to `sin^2(theta)*b_e + cos^2(theta)*b_o` -- algebraically
+    /// identical to `BirefringenceParams::effective_extraordinary_index`.
     ///
     /// Near/exact degeneracy between two (or three) principal indices is detected up
-    /// front via `indices_are_degenerate` and short-circuited to the exact closed forms
-    /// below rather than run through the general quadratic: as the discriminant
-    /// `big_b^2 - 4*big_c` approaches zero, evaluating it becomes a subtraction of two
-    /// nearly-equal `f32` values, and the resulting catastrophic cancellation (amplified
-    /// by the subsequent `sqrt`) is what `indices_are_degenerate`'s ~3.5e-4 relative
-    /// tolerance guards against. Isotropic materials skip the solve entirely; uniaxial
-    /// ones (most gems in this crate's catalogue) reuse
+    /// front via `indices_are_degenerate` and short-circuited to the closed forms below.
+    /// They are exact and cheaper than the general solve; the threshold is the one that
+    /// keeps every uniaxial and isotropic result unchanged. Isotropic materials skip the
+    /// solve entirely; uniaxial ones (most gems in this crate's catalogue) reuse
     /// `BirefringenceParams::effective_extraordinary_index` rather than duplicating its
     /// algebra.
     #[must_use]
@@ -135,18 +144,35 @@ impl BiaxialIndicatrix {
         }
 
         // Genuinely biaxial (no two principal indices numerically degenerate): the
-        // general quadratic solve is safe here since the discriminant stays well
-        // clear of zero.
+        // general solve in `y = x - b_beta` (see the doc comment).
         let local = self.axes.transpose() * k;
         let (a2, b2, g2) = (local.x * local.x, local.y * local.y, local.z * local.z);
-        let [b1, b2c, b3] = self.b_coeffs();
+        let (n_alpha, n_beta, n_gamma) = (self.n_alpha, self.n_beta, self.n_gamma);
 
-        let big_b = a2.mul_add(b2c + b3, b2.mul_add(b1 + b3, g2 * (b1 + b2c)));
-        let big_c = a2.mul_add(b2c * b3, b2.mul_add(b1 * b3, g2 * b1 * b2c));
-        let disc = big_b.mul_add(big_b, -4.0 * big_c).max(0.0).sqrt();
+        let nb2 = n_beta * n_beta;
+        let b_mid = 1.0 / nb2;
+        // The differences of the coefficients from the differences of the indices: the
+        // subtraction of two nearly equal indices is exact, the subtraction of their inverse
+        // squares would not be.
+        let p = (n_beta - n_alpha) * (n_beta + n_alpha) / ((n_alpha * n_alpha) * nb2);
+        let q = (n_gamma - n_beta) * (n_gamma + n_beta) / (nb2 * (n_gamma * n_gamma));
+        // `lin` is the doc comment's `M`, `prod` its `b^2*p*q`.
+        let lin = q.mul_add(a2 + b2, -(p * (b2 + g2)));
+        let prod = b2 * p * q;
+        let disc = lin.mul_add(lin, 4.0 * prod).max(0.0).sqrt();
 
-        let x_lo = 0.5 * (big_b - disc); // smaller x -> larger n (slow ray)
-        let x_hi = f32::midpoint(big_b, disc); // larger x -> smaller n (fast ray)
+        // The root of larger magnitude from the sum, the other from the product of the roots
+        // (-prod), so neither is a difference of nearly equal numbers.
+        let (y_lo, y_hi) = if lin >= 0.0 {
+            let y_lo = -0.5 * (lin + disc);
+            (y_lo, if y_lo == 0.0 { 0.0 } else { -prod / y_lo })
+        } else {
+            let y_hi = 0.5 * (disc - lin);
+            (if y_hi == 0.0 { 0.0 } else { -prod / y_hi }, y_hi)
+        };
+
+        let x_lo = b_mid + y_lo; // smaller x -> larger n (slow ray)
+        let x_hi = b_mid + y_hi; // larger x -> smaller n (fast ray)
 
         let n_slow = 1.0 / x_lo.max(1e-12).sqrt();
         let n_fast = 1.0 / x_hi.max(1e-12).sqrt();
@@ -165,18 +191,13 @@ impl BiaxialIndicatrix {
         (n_o.max(n_eff), n_o.min(n_eff))
     }
 
-    /// True when two principal refractive indices are close enough that the general
-    /// biaxial quadratic in `wave_indices` would lose numerical precision solving for
-    /// them, and its exact closed-form short-circuit should be used instead.
+    /// True when two principal refractive indices are closer than `sqrt(f32::EPSILON)` ~=
+    /// 3.45e-4 (scaled by their own magnitude), so `wave_indices` uses its exact closed
+    /// forms instead of the general solve.
     ///
-    /// As the discriminant `big_b^2 - 4*big_c` approaches zero (exactly when two
-    /// principal indices coincide), evaluating it becomes a subtraction of two
-    /// nearly-equal `f32` values -- catastrophic cancellation, whose relative error
-    /// scales as `f32::EPSILON` divided by how small the discriminant is, then halved
-    /// in exponent by the subsequent `sqrt`. So the smallest relative discriminant
-    /// error the general solve can resolve is on the order of `sqrt(f32::EPSILON)` ~=
-    /// 3.45e-4; indices closer than that (scaled by their own magnitude) are treated as
-    /// degenerate and routed to the closed forms instead.
+    /// The general solve does not cancel near a degeneracy; the closed forms are exact and
+    /// cheaper, and the threshold stays where it is so that no uniaxial or isotropic
+    /// result moves.
     fn indices_are_degenerate(a: f32, b: f32) -> bool {
         let scale = a.abs().max(b.abs()).max(1.0);
         (a - b).abs() <= f32::EPSILON.sqrt() * scale
@@ -282,15 +303,16 @@ impl BiaxialIndicatrix {
     /// Recomputes the biaxial Fresnel discriminant without the `B^2-4C` cancellation and
     /// returns the root (`x_lo` or `x_hi`) nearest the input `x`.
     ///
-    /// The input `x` from `wave_indices` is accurate enough to identify which root is meant
-    /// (its error is a few percent of the root gap at worst), though not for the eigenvector.
+    /// The input `x` is `1 / n^2` of an index from `wave_indices`. That round trip costs a few
+    /// `f32` steps of `x`: nothing for telling the two roots apart, but next to an optic axis,
+    /// where the roots are close, enough to turn the eigenvector.
     ///
     /// With `a = local.x^2`, `bb = local.y^2`, `cc = local.z^2` (`a+bb+cc = 1`) and
     /// `p, q, r = b`, the discriminant satisfies, after eliminating `cc = 1-a-bb`:
     ///   `disc^2 = (a+cc)^2 * X^2  +  2*(a - bb*cc) * X*Y  +  (a+bb)^2 * Y^2`
     /// with `X = p-q` and `Y = r-p`. These are direct differences of the `1/n^2` values, each
     /// exact by Sterbenz's lemma for realistic indices, so no precision is lost to
-    /// cancellation. Pinned against the naive form by
+    /// cancellation. Pinned against the expanded form `B^2 - 4C` by
     /// `discriminant_reformulation_matches_naive_b2_minus_4c`.
     fn precise_root_near(local: Vec3, b: [f32; 3], x: f32) -> f32 {
         let a = local.x * local.x;
@@ -387,10 +409,32 @@ impl BiaxialIndicatrix {
     /// passes both to [`poynting_direction`].
     #[must_use]
     pub fn mode_poynting_dir(&self, wave_normal: Vec3, want_slow: bool) -> Vec3 {
-        let (d_slow, d_fast) = self.eigen_polarizations(wave_normal);
-        let d_hat = if want_slow { d_slow } else { d_fast };
+        self.mode_state(wave_normal, want_slow).poynting
+    }
+
+    /// One eigenmode at `wave_normal` in a single solve: its index, D and E directions and
+    /// Poynting direction. `want_slow` selects the `n_slow` root, otherwise the `n_fast` one.
+    ///
+    /// Solves the wave-index quadratic once and builds the one D eigenvector the mode needs;
+    /// [`Self::eigen_polarizations`] builds both. Every value is the one the separate helpers
+    /// ([`Self::wave_indices`], [`Self::assigned_mode_e_field`], [`Self::mode_poynting_dir`])
+    /// return.
+    #[must_use]
+    pub fn mode_state(&self, wave_normal: Vec3, want_slow: bool) -> BiaxialModeState {
+        let k = wave_normal.normalize_or_zero();
+        let local = self.axes.transpose() * k;
+        let [b1, b2, b3] = self.b_coeffs();
+        let (n_slow, n_fast) = self.wave_indices(wave_normal);
+        let index = if want_slow { n_slow } else { n_fast };
+        let x = 1.0 / (index * index);
+        let d_hat = self.eigenvector_world(local, [b1, b2, b3], x, k);
         let e_hat = self.d_to_e_direction(d_hat);
-        poynting_direction(wave_normal, e_hat)
+        BiaxialModeState {
+            index,
+            d_hat,
+            e_hat,
+            poynting: poynting_direction(wave_normal, e_hat),
+        }
     }
 
     /// The assigned biaxial eigenmode's world-space electric-field direction at
@@ -399,13 +443,66 @@ impl BiaxialIndicatrix {
     /// converted D -> E via [`Self::d_to_e_direction`].
     ///
     /// Evaluated from the current wave normal, not from a Stokes vector; see
-    /// [`assigned_mode_e_field_uniaxial`].
+    /// `assigned_mode_e_field_uniaxial` in `absorption_tensor.rs`.
     #[must_use]
     pub fn assigned_mode_e_field(&self, wave_normal: Vec3, is_extraordinary: bool) -> Vec3 {
-        let (d_slow, d_fast) = self.eigen_polarizations(wave_normal);
-        let d_hat = if is_extraordinary { d_slow } else { d_fast };
-        self.d_to_e_direction(d_hat)
+        self.mode_state(wave_normal, is_extraordinary).e_hat
     }
+
+    /// [`Self::mode_state`], remembered per thread for the last input. For the two callers that
+    /// ask for the hero channel's mode at the same wave normal one after the other (the energy
+    /// direction after a bounce, the field direction of the next segment); a caller that walks
+    /// several indicatrices or directions gains nothing and should call `mode_state`.
+    #[must_use]
+    pub fn mode_state_memo(&self, wave_normal: Vec3, want_slow: bool) -> BiaxialModeState {
+        let key = ModeKey {
+            indices: [self.n_alpha, self.n_beta, self.n_gamma].map(f32::to_bits),
+            axes: self.axes.to_cols_array().map(f32::to_bits),
+            wave_normal: wave_normal.to_array().map(f32::to_bits),
+            want_slow,
+        };
+        if let Some((_, stored_state)) = LAST_MODE
+            .with(Cell::get)
+            .filter(|(stored_key, _)| *stored_key == key)
+        {
+            return stored_state;
+        }
+        let state = self.mode_state(wave_normal, want_slow);
+        LAST_MODE.with(|last| last.set(Some((key, state))));
+        state
+    }
+}
+
+/// The input of one mode solve, as bit patterns: the three indices, the nine axis components,
+/// the wave normal and the mode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ModeKey {
+    /// The principal indices `n_alpha`, `n_beta`, `n_gamma`.
+    indices: [u32; 3],
+    /// The nine components of the axis frame, column by column.
+    axes: [u32; 9],
+    /// The wave normal as passed in.
+    wave_normal: [u32; 3],
+    /// Whether the slow mode was asked for.
+    want_slow: bool,
+}
+
+thread_local! {
+    /// The last mode this thread solved through [`BiaxialIndicatrix::mode_state_memo`].
+    static LAST_MODE: Cell<Option<(ModeKey, BiaxialModeState)>> = const { Cell::new(None) };
+}
+
+/// One biaxial eigenmode at a wave normal, from [`BiaxialIndicatrix::mode_state`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BiaxialModeState {
+    /// The mode's refractive index at the wave normal.
+    pub index: f32,
+    /// The D-field (electric displacement) direction, unit.
+    pub d_hat: Vec3,
+    /// The E-field direction, unit.
+    pub e_hat: Vec3,
+    /// The Poynting (energy travel) direction, unit.
+    pub poynting: Vec3,
 }
 
 /// The Poynting (ray/walk-off) energy-propagation direction for an eigenmode.

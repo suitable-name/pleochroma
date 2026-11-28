@@ -171,7 +171,7 @@ fn a_ghost_preview_request_produces_a_plain_solve_outcome() {
 /// tests measure a 5.9s full solve against. Read from the crate's own fixture
 /// file rather than re-embedding it, so the two copies can never drift.
 const CRACKOTTO_STEP_ASC: &str = include_str!(
-    "../../../../../../crates/pleochroma-cut-core/src/optimize_cost_probe_crackotto_step.asc"
+    "../../../../../../crates/pleochroma-cut-core/tests/data/optimize_cost_probe_crackotto_step.asc"
 );
 
 /// Rebuilds the SAME "mostly implicit `MeetExisting`, one `ScaleReference`

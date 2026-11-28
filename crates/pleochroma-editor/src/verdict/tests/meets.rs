@@ -451,7 +451,7 @@ fn pentalume_gets_both_checks_with_the_right_tiers() {
     let inputs = gathered(&design, PENTALUME_N_D);
     assert!(
         inputs.mm_per_unit.is_some(),
-        "10 mm across gives millimetres"
+        "10 mm across gives millimeters"
     );
 
     // P1 (cut to the centerpoint), G1 (the stone size) and C1 (the girdle width) are anchors and
@@ -514,10 +514,14 @@ fn pentalume_gets_both_checks_with_the_right_tiers() {
 
     let level = reason_of(&verdict.reasons, ReasonKind::GirdleNotLevel).expect("a girdle reason");
     assert_eq!(level.level, Level::Check);
-    // 0.054 to 0.085 units at 10 mm across the 2.13 units the proportions read as the width.
+    // The girdle is read at its line corners ([`GirdleLevel::thickness`]): where G1 meets G2, P3
+    // raises the bottom line and C3 lowers the top line, and both stand over the same place, so
+    // every corner that has a top and a bottom reads 0.054 units, at 10 mm across the 2.13 units
+    // the proportions read as the width. The 0.085 of the bound (highest top over lowest bottom)
+    // pairs corners that are not one place.
     assert_eq!(
         level.text,
-        "The girdle is not level: it is 0.25 to 0.40 mm thick. P3 and C3 cut into it."
+        "The girdle is not level: it is 0.25 mm thick. P3 and C3 cut into it."
     );
     assert_eq!(level.fix, None);
 }

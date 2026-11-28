@@ -1,5 +1,4 @@
 import { Theme } from "../../theme.slint";
-import { EditorModel } from "../../models/editor.slint";
 import { GuideModel } from "../../models/guide.slint";
 import { GuideLockTip } from "../guide_lock.slint";
 
@@ -66,21 +65,16 @@ component PlaceSeg inherits Rectangle {
     GuideLockTip { locked: !root.enabled; }
 }
 
-// The four places of the design as one segment: Live Render, Edit, Cutting Instructions and Files.
-// It replaces the two rows of pills the window had (the three catalogue tabs and the Live
-// Render / Edit view pills).
+// The three places of the design as one segment: Design, Cutting Instructions and Files.
 //
-// `active_tab` (0 the 3D tab, 1 Cutting Instructions, 2 Files) and `render_view_tab` (0 Live Render,
-// 1 Edit, which only the 3D tab has) are two-way bound to `MainWindow`'s own properties of the same
-// name (see `app.slint`), so a click here updates `MainWindow`'s copy immediately; the matching
-// `*_changed` callbacks are forwarded up separately since Rust hooks those directly on
-// `MainWindow`. Picking Live Render or Edit sets both properties and raises both callbacks, as the
-// export indicator's own jump to Live Render does.
+// `active_tab` (0 the Design place, 1 Cutting Instructions, 2 Files) is two-way bound to
+// `MainWindow`'s own property of the same name (see `app.slint`), so a click here updates
+// `MainWindow`'s copy immediately; the matching `active_tab_changed` callback is forwarded up
+// separately since Rust hooks it directly on `MainWindow`.
 //
-// While the worked-example guide runs, Cutting Instructions, Files and Live Render follow
-// `GuideModel.allows_view_tabs()`. The Edit segment never locks, so the guide can never strand the
-// user away from the Edit view its steps happen in. Edit shows only while a design is open for
-// editing (`EditorModel.enabled`).
+// While the worked-example guide runs, Cutting Instructions and Files follow
+// `GuideModel.allows_view_tabs()`. The Design segment never locks, so the guide can never strand
+// the user away from the place its steps happen in.
 //
 // It sits at the right end of the design header (`detail_header.slint`), so it has a fixed size and
 // never shrinks: the header's title elides instead.
@@ -96,8 +90,6 @@ export component PlacesSegment inherits Rectangle {
 
     in-out property <int> active_tab: 0;
     callback active_tab_changed(int);
-    in-out property <int> render_view_tab: 0;
-    callback render_view_tab_changed(int);
     // Set by `app.slint` below 1200px: Cutting Instructions and Files & Downloads drop to
     // "Cutting" and "Files", and the segments' side padding shrinks.
     in property <bool> compact: false;
@@ -105,18 +97,10 @@ export component PlacesSegment inherits Rectangle {
     // wider than Segoe UI and the segment must stay beside the 340px library.
     in property <bool> tight: false;
 
-    // Which place is on: 0 Live Render, 1 Edit, 2 Cutting Instructions, 3 Files & Downloads.
-    property <int> place: root.active_tab == 0 ? (root.render_view_tab == 1 && EditorModel.enabled ? 1 : 0) : root.active_tab + 1;
+    // Which place is on: 0 Design, 1 Cutting Instructions, 2 Files & Downloads.
+    property <int> place: root.active_tab;
     property <length> pad: root.tight ? 8px : (root.compact ? 10px : 14px);
 
-    function go_view(view: int) {
-        if root.active_tab != 0 {
-            root.active_tab = 0;
-            root.active_tab_changed(0);
-        }
-        root.render_view_tab = view;
-        root.render_view_tab_changed(view);
-    }
     function go_tab(tab: int) {
         root.active_tab = tab;
         root.active_tab_changed(tab);
@@ -126,26 +110,18 @@ export component PlacesSegment inherits Rectangle {
         padding: 2px;
         spacing: 2px;
         PlaceSeg {
-            text: "Live Render";
-            hint: "Look at the finished stone, lit and rendered.";
+            text: "Design";
+            hint: "The stone and its design: look at it, light it and change its tiers.";
             selected: root.place == 0;
-            enabled: GuideModel.allows_view_tabs();
-            highlighted: GuideModel.highlight_target == "live_render_tab";
+            highlighted: GuideModel.highlight_target == "design_tab";
             pad: root.pad;
-            picked => { root.go_view(0); }
-        }
-        if EditorModel.enabled: PlaceSeg {
-            text: "Edit";
-            hint: "Change the design: the tiers, the solid and the cutting order.";
-            selected: root.place == 1;
-            pad: root.pad;
-            picked => { root.go_view(1); }
+            picked => { root.go_tab(0); }
         }
         PlaceSeg {
             text: root.compact ? "Cutting" : "Cutting Instructions";
             label: "Cutting Instructions";
             hint: "The step-by-step cutting instructions for this design.";
-            selected: root.place == 2;
+            selected: root.place == 1;
             enabled: GuideModel.allows_view_tabs();
             pad: root.pad;
             picked => { root.go_tab(1); }
@@ -154,7 +130,7 @@ export component PlacesSegment inherits Rectangle {
             text: root.compact ? "Files" : "Files & Downloads";
             label: "Files & Downloads";
             hint: "The files attached to this design, and the files you can make from it.";
-            selected: root.place == 3;
+            selected: root.place == 2;
             enabled: GuideModel.allows_view_tabs();
             pad: root.pad;
             picked => { root.go_tab(2); }

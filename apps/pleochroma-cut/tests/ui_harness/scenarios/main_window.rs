@@ -15,7 +15,9 @@ use crate::support::{
     app::{pump, wait_until},
     query::is_clickable_role,
 };
-use pleochroma_cut::{ParametersModel, PreferencesModel, RawTextModel, SolidPreviewModel};
+use pleochroma_cut::{
+    ParametersModel, PreferencesModel, RawTextModel, SolidPreviewModel, ViewportModel,
+};
 use slint::{
     ComponentHandle, LogicalPosition,
     platform::{PointerEventButton, WindowEvent},
@@ -23,13 +25,12 @@ use slint::{
 use std::time::Duration;
 use uiprobe::AccessibleRole;
 
-/// The three catalogue tabs: the place segment's accessible label, and a name for findings. The
-/// first place of the segment is "Live Render" (it selects the 3D tab; "Edit" is the same tab's
-/// second view).
+/// The three places: the place segment's accessible label, and a name for findings. The first
+/// place of the segment is "Design" (the stone, its side panel and its picture).
 pub(super) const TOP_TABS: [(&str, &str); 3] = [
     // The segments' accessible labels (`tab_pill_row.slint`, `PlaceSeg`); the "(1)".."(3)"
     // shortcut hints are only drawn text, not part of the label.
-    ("Live Render", "Live Render"),
+    ("Design", "Design"),
     ("Cutting Instructions", "Cutting Instructions"),
     ("Files & Downloads", "Files and Downloads"),
 ];
@@ -59,10 +60,9 @@ pub(super) fn click_in(view: &WindowView, label: &str) -> bool {
     })
 }
 
-/// Activates the first radio button labelled `label` (a `ModePill`). For a label another control
-/// shares: the Parameters panel's "Lighting" pill and the viewport toolbar's "Lighting" combo box
-/// both carry it, and the combo box comes first in document order (its action opens a list, it
-/// selects no tab). Returns whether a radio button was found.
+/// Activates the first radio button labelled `label` (a segment of the side panel's tab bar).
+/// For a label another control shares: a button and a segment can carry the same name, and only
+/// the radio button selects a tab. Returns whether a radio button was found.
 fn click_radio(app: &HarnessApp, label: &str) -> bool {
     let target = app
         .main_view()
@@ -140,11 +140,20 @@ pub(super) fn select_top_tab(app: &HarnessApp, tab: i32) -> Reach {
     }
 }
 
-/// Shows the 3D tab's sub-view `view` (0 Live Render, 1 Edit) through the model, as the pills do.
+/// Shows the Design place through the model, as the place segment does, and settles. `view` 0
+/// leaves the picture's owner alone; `view` 1 hands the picture back to the editor's design
+/// (`MainWindow.edit_view_entered`, as "Back to My Design" does) and shows the side panel's Tiers
+/// tab, the editor's own dock.
 pub(super) fn select_render_view(app: &HarnessApp, view: i32) {
     let ui = app.ui();
-    ui.set_render_view_tab(view);
-    ui.invoke_render_view_tab_changed(view);
+    if ui.get_active_tab() != 0 {
+        ui.set_active_tab(0);
+        ui.invoke_active_tab_changed(0);
+    }
+    if view == 1 {
+        ui.invoke_edit_view_entered();
+        ui.global::<ParametersModel>().invoke_show_panel(0);
+    }
     pump(150);
 }
 
@@ -182,12 +191,12 @@ pub fn pieces() -> Vec<Piece> {
     all
 }
 
-/// Walks every top tab, every Parameters dock tab and the Solid view modes 1-5 on the Edit tab.
+/// Walks every place, every tab of the Design place's side panel and the picture's view modes 1-5.
 /// Proves each selection is followed by the matching model property and that every screen
 /// reached sweeps clean.
 fn tabs_and_views(ctx: &mut Ctx<'_>) {
     top_tabs(ctx);
-    parameters_dock_tabs(ctx);
+    side_panel_tabs(ctx);
     solid_view_modes(ctx);
 }
 
@@ -220,20 +229,21 @@ fn top_tabs(ctx: &mut Ctx<'_>) {
     select_top_tab(ctx.app, 0);
 }
 
-/// The parameters dock's `(open, active_tab)`, read in a short scope so no borrow of the
-/// context outlives the read.
-fn dock_state(ctx: &Ctx<'_>) -> (bool, i32) {
-    let dock = ctx.app.ui().global::<ParametersModel>();
-    (dock.get_open(), dock.get_active_tab())
+/// The side panel's `(open, panel_tab)` (0 Tiers, 1 Stone, 2 Lighting, 3 Render), read in a short
+/// scope so no borrow of the context outlives the read.
+fn panel_state(ctx: &Ctx<'_>) -> (bool, i32) {
+    let panel = ctx.app.ui().global::<ParametersModel>();
+    (panel.get_open(), panel.get_panel_tab())
 }
 
-/// The sidebar rail opens the settings panel on each of its tabs; closing folds the panel back
-/// to the rail.
-fn parameters_dock_tabs(ctx: &mut Ctx<'_>) {
-    const BUTTONS: [(&str, &str, i32); 3] = [
-        ("Show the stone properties", "Stone", 0),
-        ("Show the lighting and environment", "Lighting", 1),
-        ("Show the render and output settings", "Render", 2),
+/// The folded panel's rail opens the panel on each of its four tabs; the tab bar then reaches
+/// every tab; the fold button folds the panel back to its rail.
+fn side_panel_tabs(ctx: &mut Ctx<'_>) {
+    const BUTTONS: [(&str, &str, i32); 4] = [
+        ("Show the tiers", "Tiers", 0),
+        ("Show the stone properties", "Stone", 1),
+        ("Show the lighting and environment", "Lighting", 2),
+        ("Show the render and output settings", "Render", 3),
     ];
     select_top_tab(ctx.app, 0);
     select_render_view(ctx.app, 0);
@@ -241,36 +251,47 @@ fn parameters_dock_tabs(ctx: &mut Ctx<'_>) {
     pump(100);
     for (label, _, tab) in BUTTONS {
         let found = click(ctx.app, label);
-        let (open, active) = dock_state(ctx);
+        let (open, shown) = panel_state(ctx);
         ctx.expect(
-            found && open && active == tab,
-            "parameters-dock-tab",
-            format!("{label}: found={found}, open={open}, active_tab={active}, expected open and tab {tab}"),
+            found && open && shown == tab,
+            "side-panel-rail",
+            format!("{label}: found={found}, open={open}, panel_tab={shown}, expected open and tab {tab}"),
         );
         for (_, tab_label, selected) in BUTTONS {
             let found = click_radio(ctx.app, tab_label);
-            let (open, active) = dock_state(ctx);
+            let (open, shown) = panel_state(ctx);
             ctx.expect(
-                found && open && active == selected,
-                "parameters-panel-tab",
+                found && open && shown == selected,
+                "side-panel-tab",
                 format!("{tab_label}: the visible panel tab could not be selected"),
             );
         }
-        ctx.check_health(&format!("Parameters dock {label}"));
-        ctx.sweep_main_at_sizes(&format!("Parameters dock: {label}"));
-        let closed = click(ctx.app, "Fold the parameters panel away to its rail")
-            || click(ctx.app, "Close the parameters panel");
-        let (open, _) = dock_state(ctx);
+        ctx.check_health(&format!("Side panel {label}"));
+        ctx.sweep_main_at_sizes(&format!("Side panel: {label}"));
+        let closed = click(
+            ctx.app,
+            "Fold the panel away to its rail: the picture takes the room",
+        );
+        let (open, _) = panel_state(ctx);
         ctx.expect(
             closed && !open,
-            "parameters-dock-fold",
-            "the panel close button did not restore the accessible settings rail",
+            "side-panel-fold",
+            "the panel's fold button did not restore the rail",
         );
     }
 }
 
-/// Solid view modes 1-5 on the Edit tab, by the digit keys (the global shortcut); the view mode
-/// property must follow. Needs keyboard focus on the shortcut scope.
+/// Waits until the picture belongs to the editor's design (`ViewportModel.view_owner == 1`):
+/// the Diagram view is offered only then. Returns whether it did.
+pub(super) fn wait_for_editor_picture(app: &HarnessApp) -> bool {
+    let ui = app.ui().clone_strong();
+    wait_until(Duration::from_secs(10), || {
+        ui.global::<ViewportModel>().get_view_owner() == 1
+    })
+}
+
+/// The picture's view modes 1-5 by the digit keys (the global shortcut); the view mode property
+/// must follow. Needs keyboard focus on the shortcut scope.
 fn solid_view_modes(ctx: &mut Ctx<'_>) {
     select_top_tab(ctx.app, 0);
     show_edit_tab(ctx.app);
@@ -278,7 +299,14 @@ fn solid_view_modes(ctx: &mut Ctx<'_>) {
     if !ctx.expect(
         created,
         "template-design",
-        "no design could be created from a template for the Solid view modes",
+        "no design could be created from a template for the view modes",
+    ) {
+        return;
+    }
+    if !ctx.expect(
+        wait_for_editor_picture(ctx.app),
+        "editor-picture",
+        "the picture did not become the editor's design within 10 s (key 4, the Diagram, needs it)",
     ) {
         return;
     }
@@ -306,7 +334,7 @@ fn solid_view_modes(ctx: &mut Ctx<'_>) {
             pump(100);
         }
         ctx.check_health(&format!("Solid view mode {key}"));
-        ctx.sweep_main_at_sizes(&format!("Edit tab, Solid view mode {key}"));
+        ctx.sweep_main_at_sizes(&format!("Design place, view mode {key}"));
     }
     solid_view_mode_toggles(ctx);
 }
@@ -422,10 +450,10 @@ fn check_mode(ctx: &mut Ctx<'_>, simple: bool, advanced_only: &[&str]) {
         );
     }
     ctx.check_health(&format!("{name} mode"));
-    ctx.sweep_main_at_sizes(&format!("Edit tab, {name} mode"));
+    ctx.sweep_main_at_sizes(&format!("Design place, {name} mode"));
 }
 
-/// The click-everything pass over top tab `index` (Live Render view for the 3D tab).
+/// The click-everything pass over top tab `index` (the Design place for tab 0).
 fn click_everything_on_tab(ctx: &mut Ctx<'_>, index: usize) {
     let name = TOP_TABS[index].1;
     let tab = i32::try_from(index).unwrap_or(0);

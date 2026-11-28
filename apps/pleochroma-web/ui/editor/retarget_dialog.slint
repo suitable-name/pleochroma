@@ -18,7 +18,8 @@ export struct RetargetRow {
 // Pushed by `src/editor/retarget`.
 export global RetargetModel {
     in-out property <bool> is-open: false;
-    // 0 Shift (the deterministic critical-angle shift), 1 Optimize (shift, then search).
+    // 0 Shift (the formula: the pavilion moves only as far as safety asks), 1 Optimize (a search
+    // from the design as it is).
     in-out property <int> mode-index: 0;
     // How far crown tiers follow the pavilion critical-angle delta, 0..1. Precedence: scale
     // by ratio > follow the pavilion > fraction. `crown-follows-pavilion` (the default)
@@ -117,7 +118,7 @@ export component RetargetDialog inherits Rectangle {
                 color: Theme.text-primary;
             }
             Text {
-                text: "Proposes new facet angles for another material. Shift moves every pavilion tier so its margin over the critical angle stays fixed; Optimize then searches the free tiers for the target. Apply changes the angles and the design's material in one undo step.";
+                text: "Proposes new facet angles for another material. Shift makes the pavilion just steep enough to stay safe in it, and the crown follows; a material with a higher index needs no angle to move. Optimize searches the free tiers for the target. Apply changes the angles and the design's material in one undo step.";
                 font-size: 10px;
                 color: Theme.text-muted;
                 wrap: word-wrap;

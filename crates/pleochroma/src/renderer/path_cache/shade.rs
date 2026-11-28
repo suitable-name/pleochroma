@@ -27,8 +27,8 @@
 //! back without bias: with probability `p = min(1, RESIDUAL_FIRE_GAIN * residual)` it traces one
 //! ordinary path-tracer sample through the position's camera ray and keeps `sample / p` only if
 //! that path is **not covered** by a record, that is, if no record of the position has the path's
-//! branch signature (its facets, reflect or transmit at each, and the eigenmode after each) and
-//! energy at the hero wavelength. A path a
+//! branch signature (its facets, reflect or transmit at each, and the eigenmode after each) and,
+//! for a record of one wavelength bin, the hero wavelength in its bin. A path a
 //! record covers is already in the kept part; every other path belongs to the dropped energy.
 //! Positions with a residual under [`RESIDUAL_FLOOR`] skip this. The GPU twin of the completion and
 //! of [`is_covered`] is `shaders/path_cache/complete.wgsl`.
@@ -38,7 +38,7 @@ use glam::Vec3;
 use super::{
     build::principal_alphas,
     layout::TileCache,
-    record::{COMB_LEN, DEPTH_LEN, ExitRecord, FLAG_GLARE},
+    record::{COMB_LEN, DEPTH_LEN, DispersionShift, ExitRecord, FLAG_GLARE},
     signature::fold_sig,
 };
 use crate::{
@@ -76,13 +76,13 @@ pub const RESIDUAL_FLOOR: f32 = 1.0e-4;
 pub const RESIDUAL_FIRE_GAIN: f32 = 8.0;
 
 /// Radical-inverse base of the position choice (the jitter uses 2 and 3, the hero 5).
-const POSITION_BASE: u32 = 7;
+pub const POSITION_BASE: u32 = 7;
 
 /// Salt of the per-pixel rotation of the position choice.
-const POSITION_ROTATION_STREAM: u32 = 0x2C1B_3C6D;
+pub const POSITION_ROTATION_STREAM: u32 = 0x2C1B_3C6D;
 
 /// Stream of the draw that decides whether a sample traces its residual.
-const RESIDUAL_FIRE_STREAM: u32 = 0x297A_2D39;
+pub const RESIDUAL_FIRE_STREAM: u32 = 0x297A_2D39;
 
 /// The records and residual of one cached position.
 #[derive(Clone, Copy, Debug)]
@@ -118,6 +118,7 @@ pub struct Shader<'s, 'a> {
     scene: &'s FrameScene<'a>,
     plane_soa: &'s PlanesSoA32,
     prepared: PreparedMaterial<'a>,
+    shift: DispersionShift,
     rig: Option<StudioRig>,
     white_balance: Option<Vec3>,
     glare_scale: f32,
@@ -167,14 +168,14 @@ impl<'s, 'a> Shader<'s, 'a> {
             ),
             EnvironmentSource::HdrMap { .. } => (None, None),
         };
-        let glare = environment.surface_glare().clamp(0.0, 1.0);
         Self {
             scene,
             plane_soa,
+            shift: DispersionShift::new(prepared.material),
             prepared,
             rig,
             white_balance,
-            glare_scale: if glare < 1.0 { glare } else { 1.0 },
+            glare_scale: environment.surface_glare().clamp(0.0, 1.0),
         }
     }
 
@@ -245,9 +246,15 @@ impl<'s, 'a> Shader<'s, 'a> {
         } else {
             [[0.0; DEPTH_LEN]; COMB_LEN]
         };
+        let shifts = lambdas.map(|lambda| self.shift.at(lambda));
         let mut radiance = [0.0_f32; COMB_LEN];
         for record in records {
-            self.add_record(record, (ray, observer), (lambdas, &alphas), &mut radiance);
+            self.add_record(
+                record,
+                (ray, observer),
+                (lambdas, &alphas, &shifts),
+                &mut radiance,
+            );
         }
         let xyz = integrate_channels_to_xyz(&radiance, lambdas, &[1.0; COMB_LEN], 0);
         let xyz = self
@@ -260,12 +267,21 @@ impl<'s, 'a> Shader<'s, 'a> {
     ///
     /// A channel's radiance is the record's absorption-free weight times the Beer-Lambert
     /// transmittance at the channel's wavelength (`alphas` are the material's principal absorption
-    /// coefficients there) times the environment along its exit direction at that wavelength.
+    /// coefficients there) times the environment along its exit direction at that wavelength
+    /// (`shifts` are the channels' [`DispersionShift`] values).
+    #[expect(
+        clippy::suboptimal_flops,
+        reason = "plain multiply and add: no bit pin against the GPU, so no fused form"
+    )]
     fn add_record(
         &self,
         record: &ExitRecord,
         (ray, observer): (Ray, Vec3),
-        (lambdas, alphas): (&[f32; COMB_LEN], &[[f32; DEPTH_LEN]; COMB_LEN]),
+        (lambdas, alphas, shifts): (
+            &[f32; COMB_LEN],
+            &[[f32; DEPTH_LEN]; COMB_LEN],
+            &[f32; COMB_LEN],
+        ),
         radiance: &mut [f32; COMB_LEN],
     ) {
         let scale = if record.flags & FLAG_GLARE == 0 {
@@ -301,17 +317,19 @@ impl<'s, 'a> Shader<'s, 'a> {
                 sample_environment_channels(environment, dir, lambdas, self.rig.as_ref(), observer);
             for ((out, &weight), &light) in radiance.iter_mut().zip(&weights).zip(&env) {
                 if weight > 0.0 {
-                    *out = weight.mul_add(light, *out);
+                    *out += weight * light;
                 }
             }
             return;
         }
-        for ((out, &weight), &lambda) in radiance.iter_mut().zip(&weights).zip(lambdas) {
+        for (((out, &weight), &lambda), &shift) in
+            radiance.iter_mut().zip(&weights).zip(lambdas).zip(shifts)
+        {
             if weight > 0.0 {
                 let dir = if direct {
                     ray.dir
                 } else {
-                    record.direction_at(lambda)
+                    record.direction_at_shift(shift)
                 };
                 let light = sample_environment_channel(
                     environment,
@@ -320,7 +338,7 @@ impl<'s, 'a> Shader<'s, 'a> {
                     self.rig.as_ref(),
                     observer,
                 );
-                *out = weight.mul_add(light, *out);
+                *out += weight * light;
             }
         }
     }
@@ -429,10 +447,10 @@ impl<'s, 'a> Shader<'s, 'a> {
 
 /// `true` when a record of the position stands for the path `events` describe.
 ///
-/// Such a record has the path's branch signature and an absorption-free weight above zero at the
-/// hero wavelength (the transmittance never decides the cover; a branch absorbed to nearly nothing
-/// is still covered). A path with no escape direction returned no light, so it is reported
-/// covered.
+/// Such a record has the path's branch signature and, if it holds one wavelength bin only, the
+/// hero wavelength in its bin ([`ExitRecord::covers`]; the transmittance never decides the cover,
+/// a branch absorbed to nearly nothing is still covered). A path with no escape direction returned
+/// no light, so it is reported covered.
 #[must_use]
 pub fn is_covered(records: &[ExitRecord], lambda_hero: f32, events: &PathEvents) -> bool {
     if events.escaped_dir.is_none() {
@@ -441,5 +459,5 @@ pub fn is_covered(records: &[ExitRecord], lambda_hero: f32, events: &PathEvents)
     let signature = fold_sig(events.signature);
     records
         .iter()
-        .any(|record| record.signature == signature && record.weight_at(lambda_hero) > 0.0)
+        .any(|record| record.covers(signature, lambda_hero))
 }

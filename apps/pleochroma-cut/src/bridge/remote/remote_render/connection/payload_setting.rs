@@ -7,7 +7,7 @@
 
 use pleochroma_net::messages::{
     PayloadEncoding,
-    adaptive::{PayloadChoice, PeerLink},
+    adaptive::{PayloadChoice, PeerLink, encodings_after_welcome},
 };
 use std::{
     net::IpAddr,
@@ -38,14 +38,14 @@ fn is_loopback_address(address: &str) -> bool {
 
 /// The link for one connection to the coordinator at `address`: keyed by that address (so
 /// the next connection starts from this one's measured speed), following the current
-/// setting. This build runs on both ends of a connection (the handshake checked the build
-/// hash), so the coordinator decodes every encoding this one can encode.
+/// setting. The encodings it may pick are the ones the coordinator's `WELCOME` allows
+/// (`negotiated` is its `payload_encoding`): that encoding and `Raw`.
 #[must_use]
-pub fn open_link(address: &str) -> PeerLink {
+pub fn open_link(address: &str, negotiated: PayloadEncoding) -> PeerLink {
     PeerLink::new(
         address,
         payload_choice().policy(
-            &PayloadEncoding::default_accept_list(),
+            &encodings_after_welcome(negotiated),
             is_loopback_address(address),
         ),
     )

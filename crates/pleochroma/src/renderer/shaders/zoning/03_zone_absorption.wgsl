@@ -28,10 +28,7 @@
 fn zone_lengths_mm(origin: vec3<f32>, dir: vec3<f32>, hit_t: f32, path_scale: f32) -> array<f32, 5> {
     // Explicit zeros, as in `zone_fractions_sharp`: both early returns hand back a partly
     // written array.
-    var out: array<f32, 5>;
-    for (var i: u32 = 0u; i < 5u; i = i + 1u) {
-        out[i] = 0.0;
-    }
+    var out = array<f32, 5>();
     let scaled = hit_t * path_scale;
     if (!(scaled > 0.0)) {
         return out;
@@ -60,12 +57,13 @@ fn zone_lengths_mm(origin: vec3<f32>, dir: vec3<f32>, hit_t: f32, path_scale: f3
 
 // One zone's absorption coefficient for one channel: the same three-way branch the
 // homogeneous absorption block uses (`transport_bounce_step`), parameterised by the zone's
-// own principal-direction coefficients.
+// own principal-direction coefficients. A biaxial stone takes the biaxial mode field whatever
+// the absorption: a zone without a beta band set passes its ordinary coefficient as
+// `alpha_beta`, which is the two-coefficient tensor.
 fn zone_channel_alpha(
     alpha_o: f32,
     alpha_e: f32,
     alpha_beta: f32,
-    has_beta: bool,
     is_anisotropic: bool,
     is_biaxial: bool,
     c_axis: vec3<f32>,
@@ -83,7 +81,7 @@ fn zone_channel_alpha(
     eigen_b: vec3<f32>,
 ) -> f32 {
     if (is_anisotropic) {
-        if (is_biaxial && has_beta) {
+        if (is_biaxial) {
             return assigned_mode_alpha_biaxial(
                 alpha_o, alpha_beta, alpha_e,
                 n_alpha, n_beta, n_gamma, biax_ax0, biax_ax1, biax_ax2,
@@ -122,7 +120,9 @@ fn zoned_interior_absorption(
     stokes: ptr<function, array<vec4<f32>, 8>>,
 ) {
     let lens = zone_lengths_mm(seg_origin, seg_dir, hit_t, material.absorption_path_scale);
-    let count = material.zones.header.zone_count;
+    // The same clamp as `zone_lengths_local`: a corrupt count cannot index `lens` or the table
+    // out of range.
+    let count = min(material.zones.header.zone_count, ZONE_MAX);
 
     // The isotropic-by-symmetry branch's eigen directions depend on the ray only.
     var eigen_a = vec3<f32>(0.0, 0.0, 0.0);
@@ -134,15 +134,11 @@ fn zoned_interior_absorption(
 
     // sum_z alpha_z * len_z per channel, accumulated with fma in zone order like the CPU's
     // `optical_depths`. A zone with no path contributes alpha * 0 = 0 exactly, so it is skipped.
-    var depth: array<f32, 8>;
-    for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-        depth[k] = 0.0;
-    }
+    var depth = array<f32, 8>();
     if (lens[0] > 0.0) {
         for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
             let alpha = zone_channel_alpha(
                 alpha_o_hoisted[k], alpha_e_hoisted[k], alpha_beta_hoisted[k],
-                material.has_beta_ray != 0u,
                 is_anisotropic, is_biaxial, c_axis, k_hat, is_extraordinary,
                 n_alpha, n_beta, n_gamma, biax_ax0, biax_ax1, biax_ax2,
                 n_o_hero_seed, n_e_hero_seed, eigen_a, eigen_b,
@@ -168,7 +164,7 @@ fn zoned_interior_absorption(
                 material.zones.absorption[zi].e_ray_band_count,
                 lambda,
             );
-            var a_beta: f32 = 0.0;
+            var a_beta: f32 = a_o;
             if (has_beta) {
                 a_beta = spectral_absorption(
                     material.zones.absorption[zi].beta_ray_bands,
@@ -177,7 +173,7 @@ fn zoned_interior_absorption(
                 );
             }
             let alpha = zone_channel_alpha(
-                a_o, a_e, a_beta, has_beta,
+                a_o, a_e, a_beta,
                 is_anisotropic, is_biaxial, c_axis, k_hat, is_extraordinary,
                 n_alpha, n_beta, n_gamma, biax_ax0, biax_ax1, biax_ax2,
                 n_o_hero_seed, n_e_hero_seed, eigen_a, eigen_b,

@@ -22,6 +22,14 @@
 //! template can take that safely. Deterministic: every stage folds a checksum from solved
 //! masts, exported text lengths and search outcomes, so two runs print identical checksums.
 //! The whole run keeps under roughly 30 s.
+//!
+//! Every design also runs what the editor asks of a solved design on each refresh
+//! (`check_manufacturability`, `Design::yield_report`, `Design::stone_proportions`), the concave
+//! fixture runs `check_concave_tools`, and the templates run in their own rough
+//! ([`templates::TemplateSpec::preform`]). Not trained here: the rough planner, the cutting
+//! sheet, the edit history, and the projection repair of a meet-preserving Optimize (these
+//! templates carry no preservation baseline). Code they reach has no profile counts and is
+//! optimised as cold code (`scripts/pgo-build.ps1` says so for the planner).
 
 use pleochroma::{
     geometry::meet_solver::{self, Block, MeetConstraint},
@@ -29,6 +37,7 @@ use pleochroma::{
 };
 use pleochroma_cut_core::{
     Design, Edit, OptimizeConfig, PreformSpec, SearchHooks, catalogue_asc, free_tier_indices,
+    manufacturability,
     native::{DesignExtras, design_from_str, design_to_string},
     optimize_design, resolve_after_edit, templates,
 };
@@ -36,7 +45,7 @@ use std::time::Instant;
 
 /// The CrackOtto-Step cost-probe fixture, included directly (not copied) from the file the
 /// `optimize` cost probe measures.
-const CRACKOTTO_ASC: &str = include_str!("../src/optimize_cost_probe_crackotto_step.asc");
+const CRACKOTTO_ASC: &str = include_str!("../tests/data/optimize_cost_probe_crackotto_step.asc");
 
 /// Picks one tier `train_one_design` can safely adopt away from
 /// `MeetConstraint::ScaleReference` so `optimize_design`'s free-tier coordinate-search
@@ -156,10 +165,27 @@ fn train_one_design(
     if force_free_tier && let Some(index) = pick_adoptable_free_tier(&reloaded) {
         reloaded.tiers[index].constraint = MeetConstraint::MeetExisting;
     }
+    // What the editor asks of a solved design on every refresh: the manufacturability checks,
+    // the yield report and the proportions.
+    let warnings = manufacturability::check_manufacturability(
+        design,
+        &solved,
+        manufacturability::DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2,
+    );
+    *checksum += warnings.len() as f64;
+    *checksum += design.yield_report(&solved).volumetric_yield.unwrap_or(0.0);
+    if let Some(proportions) = design.stone_proportions(&solved) {
+        *checksum += proportions.table_percent.unwrap_or(0.0);
+    }
+
     let material = GemMaterial::diamond();
+    // Enough evaluations for the coordinate search and the polish stage to run, so the
+    // candidate evaluation and the projection repair the applications run by the thousand get
+    // counts.
     let config = OptimizeConfig {
-        max_evaluations: 4,
-        polish_start_step_deg: None,
+        max_evaluations: 40,
+        polish_start_step_deg: Some(0.5),
+        polish_max_evaluations: Some(24),
         ..OptimizeConfig::default()
     };
     let outcome = optimize_design(&reloaded, &material, &config, &SearchHooks::default())
@@ -180,13 +206,23 @@ fn main() {
     let mut checksum = 0.0f64;
 
     for spec in templates::TEMPLATES {
-        let design = Design::new(
-            PreformSpec::cylinder(spec.gear_teeth.unsigned_abs() as usize, 1.5, 1.0, 1.5),
-            spec.schedule_meta(),
-            spec.tiers(),
-        );
+        let design = Design::new(spec.preform.clone(), spec.schedule_meta(), spec.tiers());
         train_one_design(spec.name, &design, None, true, &mut checksum);
     }
+
+    // A design with concave tools, for the concave-tool check the editor runs on it.
+    let concave = Design::concave_fixture();
+    let concave_solved = concave.solve().expect("the concave fixture solves");
+    checksum += manufacturability::check_concave_tools(
+        &concave,
+        &concave_solved,
+        manufacturability::DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2,
+    )
+    .len() as f64;
+    checksum += concave
+        .yield_report(&concave_solved)
+        .volumetric_yield
+        .unwrap_or(0.0);
 
     let crackotto_schedule =
         pleochroma_formats::asc::parse_asc(CRACKOTTO_ASC).expect("CrackOtto-Step fixture parses");

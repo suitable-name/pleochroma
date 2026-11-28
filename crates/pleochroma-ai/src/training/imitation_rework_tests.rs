@@ -1,7 +1,6 @@
 //! Regressions for robust component loss and unsupported direction targets.
 
-use super::super::burn_model::host_scalar;
-use super::*;
+use super::{super::burn_model::host_scalar, *};
 
 #[test]
 fn component_regression_uses_huber_while_raw_mse_remains_available() {

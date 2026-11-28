@@ -11,7 +11,7 @@ use pleochroma::{
     color::HighlightRule,
     optics::{LightingPreset, tables::OpticsTables},
 };
-use pleochroma_cut_core::{CANONICAL_LIGHTING_PRESET, ObjectivePreset};
+use pleochroma_cut_core::{CANONICAL_LIGHTING_PRESET, ObjectivePreset, ShareView};
 use pleochroma_editor::{
     optimize_view::{DEFAULT_BUDGET, DEFAULT_CANDIDATES, DEFAULT_STARTS},
     retarget::CrownShift,
@@ -286,6 +286,78 @@ fn optimize_flags() {
     assert!(args.vary_anchored);
     assert_eq!(args.candidates, 2);
     assert_eq!(args.out, Some(PathBuf::from("best.psdd")));
+}
+
+#[test]
+fn optimize_keeps_the_look_only_when_asked() {
+    let Command::Optimize(free) = parsed("optimize a.psdd") else {
+        panic!("expected optimize");
+    };
+    assert!(!free.keep_look);
+    assert_eq!(free.share_tolerance, None);
+    assert_eq!(free.share_floor, None);
+    assert_eq!(free.share_view, None);
+    assert!(!free.row_search);
+    assert_eq!(free.row_share, None);
+
+    let Command::Optimize(kept) = parsed("optimize a.psdd --keep-look") else {
+        panic!("expected optimize");
+    };
+    assert!(kept.keep_look);
+    assert_eq!(kept.share_tolerance, None);
+    assert!(!kept.row_search, "the row search is asked for");
+    assert_eq!(kept.row_share, None);
+
+    let Command::Optimize(tuned) = parsed(
+        "optimize a.psdd --keep-look --share-tolerance 0.3 --share-floor 0.01 \
+         --share-view true --row-share 0.25",
+    ) else {
+        panic!("expected optimize");
+    };
+    assert_eq!(tuned.share_tolerance, Some(0.3));
+    assert_eq!(tuned.share_floor, Some(0.01));
+    assert_eq!(tuned.share_view, Some(ShareView::TrueArea));
+    assert_eq!(tuned.row_share, Some(0.25));
+    assert!(!tuned.row_search, "a share is not the flag");
+    let Command::Optimize(top) =
+        parsed("optimize a.psdd --keep-look --share-view top --row-search")
+    else {
+        panic!("expected optimize");
+    };
+    assert_eq!(top.share_view, Some(ShareView::TopView));
+    assert!(top.row_search);
+    assert_eq!(top.row_share, None);
+    let Command::Optimize(both) =
+        parsed("optimize a.psdd --keep-look --row-search --row-share 0.2")
+    else {
+        panic!("expected optimize");
+    };
+    assert!(both.row_search);
+    assert_eq!(both.row_share, Some(0.2));
+}
+
+#[test]
+fn optimize_tuning_flags_need_keep_look_and_are_checked() {
+    for flag in [
+        "--share-tolerance 0.3",
+        "--share-floor 0.01",
+        "--share-view top",
+        "--row-search",
+        "--row-share 0.2",
+    ] {
+        let message = error(&format!("optimize a.psdd {flag}"));
+        let name = flag.split(' ').next().expect("a flag");
+        assert_eq!(message, format!("{name} needs --keep-look."));
+    }
+    assert!(error("optimize a.asc --keep-look --share-tolerance 0").contains("above 0"));
+    assert!(error("optimize a.asc --keep-look --share-tolerance 1.5").contains("at most 1"));
+    assert!(error("optimize a.asc --keep-look --share-floor 0.2").contains("0 to 0.1"));
+    assert!(error("optimize a.asc --keep-look --row-share 0.6").contains("0 to 0.5"));
+    assert!(error("optimize a.asc --keep-look --share-view side").contains("unknown share view"));
+    assert!(
+        error("optimize a.asc --keep-look --no-row-search").contains("unknown flag"),
+        "the row search is off unless asked for, so there is no flag to turn it off"
+    );
 }
 
 #[test]
@@ -853,7 +925,47 @@ fn census_defaults_are_the_five_materials_in_shift_mode() {
     assert_eq!(args.modes, vec![Mode::Shift]);
     assert_eq!(args.crown, CrownShift::default());
     assert_eq!(args.budget, 100);
+    assert_eq!(args.identify_ppm, None);
+    assert_eq!(args.shift_part, None);
     assert_eq!(parsed("census --help"), Command::Help(Topic::Census));
+}
+
+#[test]
+fn census_takes_a_part_of_the_shift_change_for_both_modes() {
+    let Command::Census(args) =
+        parsed("census --templates --shift-part 0.5 --modes shift,optimize")
+    else {
+        panic!("expected census");
+    };
+    assert_eq!(args.shift_part, Some(0.5));
+    assert_eq!(args.modes, vec![Mode::Shift, Mode::Optimize]);
+    // 1 is the whole change of the critical angle.
+    let Command::Census(whole) = parsed("census --templates --shift-part 1") else {
+        panic!("expected census");
+    };
+    assert_eq!(whole.shift_part, Some(1.0));
+    for refused in ["0", "1.5", "-0.25"] {
+        assert!(
+            error(&format!("census --templates --shift-part {refused}"))
+                .contains("more than 0 and at most 1"),
+            "{refused}"
+        );
+    }
+    assert!(error("census --templates --shift-part half").contains("needs a number"));
+}
+
+#[test]
+fn census_takes_an_identification_radius_for_the_shift_mode_only() {
+    let Command::Census(args) = parsed("census --templates --identify-ppm 1000") else {
+        panic!("expected census");
+    };
+    assert_eq!(args.identify_ppm, Some(1000.0));
+    assert!(error("census --templates --identify-ppm 5").contains("between 10 and 5000"));
+    assert!(error("census --templates --identify-ppm wide").contains("needs a number"));
+    assert!(
+        error("census --templates --identify-ppm 300 --modes shift,optimize")
+            .contains("shift mode")
+    );
 }
 
 #[test]

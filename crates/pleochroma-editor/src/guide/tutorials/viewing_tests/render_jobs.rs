@@ -3,12 +3,11 @@
 use super::{Sim, event, guide_named, read, viewing_events as events, walk};
 
 #[test]
-fn queueing_a_picture_walks_from_live_render_to_the_jobs_window() {
+fn queueing_a_picture_walks_from_the_export_menu_to_the_jobs_window() {
     walk(
         "output-render-jobs",
         vec![
             read(),
-            event(events::LIVE_RENDER_OPENED),
             event(events::RENDER_EXPORT_OPENED),
             event(events::RENDER_JOB_ADDED),
             event(events::RENDER_JOBS_OPENED),

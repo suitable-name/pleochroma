@@ -1,4 +1,6 @@
-use crate::model::{angle::AngleSetting, file::AttachedFile, frosting::StoredTierFrosting};
+use crate::model::{
+    angle::AngleSetting, field_set::FieldSet, file::AttachedFile, frosting::StoredTierFrosting,
+};
 use serde::{Deserialize, Serialize};
 
 /// A catalogue row's identity fields -- what
@@ -23,6 +25,10 @@ pub struct FacetingDiagramEntry {
 /// The display-facing projection of a `diagram_entries`/`diagram_details` join (see
 /// `crate::db::sqlite::search::build_search_predicate`'s fixed column list, which this
 /// struct's field order matches).
+///
+/// The serde form of this type is the browser library's storage format
+/// (`pleochroma-web-core`'s record store). A field added later carries `#[serde(default)]`, so
+/// a record stored before it existed still loads.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagramListItem {
     /// `diagram_entries.id`.
@@ -54,6 +60,7 @@ pub struct DiagramListItem {
     /// Carried on the row, so a caller need not run the search twice (with
     /// `RangeFilter::include_ignored` on and off) and diff the ids, which would double
     /// the query cost.
+    #[serde(default)]
     pub ignored: bool,
 }
 
@@ -224,4 +231,14 @@ pub struct FullDiagramRecord {
     /// attachment applies this beside it.
     #[serde(default)]
     pub frosting: Vec<StoredTierFrosting>,
+    /// The fields of this design that were edited by hand (the rename and the metadata
+    /// editor set them); a re-import keeps their stored values. Empty for a row stored before
+    /// the library tracked it.
+    #[serde(default)]
+    pub hand_edits: FieldSet,
+    /// The fields the file imported last for this design supplied a value for; a re-import
+    /// whose file no longer supplies one clears it, unless it is in [`Self::hand_edits`].
+    /// Empty for a row stored before the library tracked it.
+    #[serde(default)]
+    pub file_fields: FieldSet,
 }

@@ -3,7 +3,7 @@
 use super::fixtures::simple_design;
 use crate::native::{
     AttachmentBlob, AttachmentRole, DesignExtras, DesignFileError, DesignLoadError, DesignMetadata,
-    SaveExtras, design_from_file, design_from_str, design_to_file, design_to_string,
+    design_from_file, design_from_str, design_to_file, design_to_string,
 };
 
 fn metadata() -> DesignMetadata {
@@ -84,6 +84,28 @@ fn damaged_attachments_surface_as_a_load_error_from_a_hand_built_file() {
 }
 
 #[test]
+fn opening_text_reads_the_attachments_of_the_one_verified_pass() {
+    let attachments = blobs();
+    let extras = DesignExtras {
+        attachments: &attachments,
+        ..DesignExtras::default()
+    };
+    let mut file = design_to_file(&simple_design(), None, &extras);
+    let intact = pleochroma_formats::native::design::to_string(&file).expect("serializes");
+    let from_text = design_from_str(&intact).expect("opens");
+    let from_file = design_from_file(file.clone()).expect("opens");
+    assert_eq!(from_text.attachments, attachments);
+    assert_eq!(from_text.attachments, from_file.attachments);
+
+    file.attachments[0].sha256 = "0".repeat(64);
+    let damaged = pleochroma_formats::native::design::to_string(&file).expect("serializes");
+    assert!(matches!(
+        design_from_str(&damaged),
+        Err(DesignLoadError::File(DesignFileError::Attachments(_)))
+    ));
+}
+
+#[test]
 fn duplicate_attachment_names_fail_when_the_text_is_written() {
     let attachments = vec![
         AttachmentBlob::new("a.bin", AttachmentRole::Other, vec![1]),
@@ -97,16 +119,4 @@ fn duplicate_attachment_names_fail_when_the_text_is_written() {
         design_to_string(&simple_design(), None, &extras),
         Err(DesignFileError::Attachments(_))
     ));
-}
-
-#[test]
-fn save_extras_convert_without_meta() {
-    let history = vec!["Set angle".to_string()];
-    let save = SaveExtras {
-        history_entries: &history,
-        ..SaveExtras::default()
-    };
-    let extras = DesignExtras::from(&save);
-    assert_eq!(extras.history_entries, history.as_slice());
-    assert!(extras.metadata.is_none() && extras.attachments.is_empty());
 }

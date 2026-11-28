@@ -38,8 +38,6 @@ const VIOLET: [f64; 3] = [45.0, 45.0, 300.0];
 pub(super) const WATERMELON_CORE_APOTHEM: f64 = 0.2;
 /// The radius of a round core, as a fraction of the stone width.
 const ROUND_CORE_RADIUS: f64 = 0.3;
-/// Layers reach this far from the center, in stone widths (beyond any stone).
-const LAYER_REACH: f64 = 1.0;
 
 /// An unsolved one-color zone color of the picked `[L*, C*, h]`.
 pub(super) const fn single(lch: [f64; 3]) -> PatternColor {
@@ -106,7 +104,7 @@ fn watermelon(rim: [f64; 3], core: [f64; 3]) -> (PatternZone, Vec<PatternZone>) 
 /// |---|---|
 /// | Uniform | the base only (no zones) |
 /// | Bicolor | base + a half space (normal = the pattern axis, offset 0) |
-/// | Tricolor | base (the middle) + 2 layers across the axis |
+/// | Tricolor | base (the middle) + 2 half spaces that start 1/6 of the width from the center |
 /// | Banded | base + 4 equally spaced layers |
 /// | Watermelon | base (rim) + a solid 3-sided prism, apothem 0.2 of the width (core) |
 /// | Reverse Watermelon | the same with the colors swapped |
@@ -141,8 +139,22 @@ pub fn template(id: TemplateId, axis: PatternAxis) -> ColorPattern {
         TemplateId::Tricolor => (
             base("Middle", PALE),
             vec![
-                zone("Top", layer(1.0 / 6.0, LAYER_REACH), PINK),
-                zone("Bottom", layer(-LAYER_REACH, -1.0 / 6.0), GREEN),
+                zone(
+                    "Top",
+                    ZoneShape::HalfSpace {
+                        normal: DVec3::Y,
+                        offset: 1.0 / 6.0,
+                    },
+                    PINK,
+                ),
+                zone(
+                    "Bottom",
+                    ZoneShape::HalfSpace {
+                        normal: DVec3::NEG_Y,
+                        offset: 1.0 / 6.0,
+                    },
+                    GREEN,
+                ),
             ],
         ),
         TemplateId::Banded => (

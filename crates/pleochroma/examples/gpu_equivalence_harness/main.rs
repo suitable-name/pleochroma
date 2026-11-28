@@ -1,7 +1,7 @@
 //! GPU/CPU equivalence harness covering: struct-layout echoes, RNG/integer
 //! bit-exactness, geometry/environment (camera ray generation,
-//! `intersect_polyhedron`, studio environment sampling, CIE 1931 CMF integration, von
-//! Kries white balance, and the furnace anchor tying all of those together against
+//! `intersect_polyhedron`, studio environment sampling, CIE 1931 CMF integration, the HDR
+//! environment lookup, and the furnace anchor tying all of those together against
 //! analytically computable truth), the full isotropic spectral estimator (Fresnel/TIR
 //! with PDF-division throughput, Stokes-Mueller polarized transport, pleochroic
 //! Beer-Lambert absorption, Russian roulette, spectral MIS -- cubic materials), and
@@ -13,33 +13,40 @@
 //!
 //! Not a `cargo test` target: it needs a real GPU adapter, which isn't guaranteed on
 //! every machine that builds this workspace, so this is a `gpu`-feature-gated example
-//! instead (see this crate's `Cargo.toml`, `required-features = ["gpu"]`), run
-//! explicitly:
+//! instead (see this crate's `Cargo.toml`, `required-features = ["gpu", "gpu-self-test"]`;
+//! `gpu-self-test` builds the `renderer::gpu` check modules it runs), run explicitly. The
+//! qualification command also enables `stone-shadow`, without which the three tray-shadow
+//! checks (the shadow lookup, "Diamond, Stone Shadow" and "Tray Reflection + Stone Shadow")
+//! are left out:
 //!
 //! ```text
-//! cargo run --profile probe -p pleochroma --features gpu --example gpu_equivalence_harness
+//! cargo run --profile probe -p pleochroma --features gpu,gpu-self-test,stone-shadow --example gpu_equivalence_harness
 //! ```
 //!
 //! Exits nonzero (via [`std::process::exit`]) if any check fails, after printing
-//! diagnostic detail for every failing check -- never a bare assert. Prints
-//! [`pleochroma::BUILD_ID`] at the top so a failure report is traceable to the exact
-//! source snapshot (Rust *and* WGSL) that produced it.
+//! diagnostic detail for every failing check -- never a bare assert. A group that panics
+//! (a library check that cannot read a rejected dispatch back) is recorded as failed with the
+//! panic text, and the later groups still run. Prints [`pleochroma::BUILD_ID`] at the top so a
+//! failure report is traceable to the exact source snapshot (Rust *and* WGSL) that produced it.
 //!
 //! If no GPU adapter is available at all, this reports that plainly and exits nonzero
-//! -- it does not panic, and it does not report untested checks as passing.
+//! -- it does not panic, and it does not report untested checks as passing. A check the
+//! build leaves out is a skipped check: it is listed on the verdict line and in the JSON's
+//! `skipped_checks`, never counted as passed. A check that compares nothing fails.
 //!
 //! # Recording a run
 //!
 //! ```text
-//! cargo run --profile probe -p pleochroma --features gpu --example gpu_equivalence_harness \
+//! cargo run --profile probe -p pleochroma --features gpu,gpu-self-test,stone-shadow --example gpu_equivalence_harness \
 //!     -- --json crates/pleochroma/docs/gpu_harness_last_run.json --date 2026-09-30
 //! ```
 //!
 //! `--json <path>` writes a machine-readable summary (see `summary.rs`): the `--date` passed
-//! on the command line, the adapter, `BUILD_ID`, the maximum genuine ULP per tier, every
-//! ULP check's statistics, every image comparison's z-score statistics and the verdict. It
-//! is written even when a check failed (with `"passed": false`), and never when no
-//! adapter was found -- a run that tested nothing leaves no artefact. Exit codes: 0 all
+//! on the command line, the adapter, `BUILD_ID`, the skipped checks, every group's verdict, the
+//! maximum genuine ULP per tier, every ULP check's statistics, every image comparison's z-score
+//! statistics and the verdict. The verdict line is built from what the run recorded, not from a
+//! fixed list. The JSON is written even when a check failed (with `"passed": false`), and never
+//! when no adapter was found -- a run that tested nothing leaves no artefact. Exit codes: 0 all
 //! passed, 1 a check failed, 2 no adapter or bad command line, 3 the summary could not be
 //! written.
 //!
@@ -58,11 +65,11 @@
 //!   (`GpuGemMaterial`, `GpuFacetPlane`, `GpuCameraParams`, `GpuRay`, `GpuHitRecord`).
 //! - **Tier 2** (per-function ULP budgets against `optics::*`): `lambdas`, camera ray
 //!   generation, `cie_1931_cmf`, `blackbody_spectrum`, `sample_studio_environment`, and
-//!   `compute_illuminant_white_balance` -- and `intersect_polyhedron`'s case-bank check
+//!   `hdr_env_radiance_at` -- and `intersect_polyhedron`'s case-bank check
 //!   (a discrete facet-index comparison, not a bare ULP sweep). Also the Mueller-matrix
 //!   constructors + application, `signed_frame_rotation_psi`, `tir_phase_delta`,
 //!   `DispersionModel::evaluate`, `spectral_absorption`,
-//!   `ordinary`/`extraordinary_eigen_polarization`, and `pleochroic_channel_alpha` --
+//!   `ordinary`/`extraordinary_eigen_polarization`, and `isotropic_channel_alpha` --
 //!   see [`pleochroma::renderer::gpu::transport_check`]'s own doc comment for what is
 //!   deliberately NOT covered as a standalone check (a bare Fresnel
 //!   `r_s`/`r_p`/`t_s`/`t_p`-from-physics sweep) and why.
@@ -81,7 +88,13 @@
 //!   (see `rng_check`'s module doc comment) is exactly why this comparison is
 //!   variance-scaled statistical rather than exact. Also two instances on real
 //!   uniaxial-birefringent built-ins: Zircon (`birefringence_delta = +0.0590`) and
-//!   Tourmaline (strongly negative, `-0.0210`).
+//!   Tourmaline (strongly negative, `-0.0210`). The pass rule also bounds the image-aggregate
+//!   mean z (five standard errors) of whichever of X, Y and Z is farthest from zero, so a
+//!   uniform factor error or a color shift that keeps Y passes neither.
+//! - **Exit collection** (`exit_collection_checks.rs`): the estimator the applications run
+//!   by default, which no other group dispatches (the library default is `Branching`).
+//!   Diamond and Zircon on the production frame renderer, collected against branching, and
+//!   against the CPU tracer's frames of the same samples.
 //!
 //! The isotropic estimator dispatch handles cubic materials only. Uniaxial
 //! birefringence uses the SAME megakernel and dispatch path (not a separate kernel) --
@@ -100,6 +113,7 @@ use pleochroma::renderer::gpu::GpuContext;
 
 mod common;
 mod event_wavefront_checks;
+mod exit_collection_checks;
 mod frosted_girdle_and_edge_rounding;
 mod lighting_and_pipeline_checks;
 mod nee_and_g7_checks;
@@ -112,6 +126,7 @@ mod summary;
 mod transport_regressions;
 
 use event_wavefront_checks::run_event_wavefront_pipeline_checks;
+use exit_collection_checks::run_exit_collection_checks;
 use frosted_girdle_and_edge_rounding::{
     run_task2_edge_rounding_checks, run_task2_frosted_girdle_checks,
 };
@@ -128,37 +143,43 @@ use scattering_and_absorption::{
     run_p1_absorption_path_scale_checks, run_task1_scattering_checks, run_zoning_checks,
 };
 
-/// Runs every check group in order -- a failing group never stops the later ones -- records
-/// each group's verdict for the run summary, and returns whether all of them passed.
+/// Runs every check group in order -- a failing or panicking group never stops the later ones --
+/// records each group's verdict for the run summary, and returns whether all of them passed.
 fn run_all_groups(ctx: &GpuContext) -> bool {
-    let results = [
-        ("phase0_and_phase1", run_phase0_and_phase1_checks(ctx)),
-        ("phase2_isotropic_estimator", run_phase2_checks(ctx)),
-        ("phase3_uniaxial", run_phase3_checks(ctx)),
-        ("phase4_biaxial", run_phase4_checks(ctx)),
-        ("inclusion_scattering", run_task1_scattering_checks(ctx)),
-        ("frosted_girdle", run_task2_frosted_girdle_checks(ctx)),
-        ("edge_rounding", run_task2_edge_rounding_checks(ctx)),
-        (
-            "absorption_path_scale",
-            run_p1_absorption_path_scale_checks(ctx),
-        ),
-        ("lighting_models", run_lighting_model_checks(ctx)),
-        ("chunked_dispatch", run_chunk_check()),
-        ("wavefront_pipeline", run_wavefront_pipeline_checks()),
-        ("kernel_specialisation", run_all_specialisation_checks(ctx)),
-        ("hdr_nee", run_finding_g7_nee_checks(ctx)),
-        ("zoned_absorption", run_zoning_checks(ctx)),
-        ("event_wavefront", run_event_wavefront_pipeline_checks(ctx)),
-        (
-            "event_wavefront_cpu_reference",
-            event_wavefront_checks::run_event_wavefront_cpu_checks(ctx),
-        ),
-    ];
-    for (name, passed) in results {
-        summary::record_group(name, passed);
-    }
-    results.iter().all(|&(_, passed)| passed)
+    use summary::group;
+    summary::run_groups(vec![
+        group("phase0_and_phase1", move || {
+            run_phase0_and_phase1_checks(ctx)
+        }),
+        group("phase2_isotropic_estimator", move || run_phase2_checks(ctx)),
+        group("phase3_uniaxial", move || run_phase3_checks(ctx)),
+        group("phase4_biaxial", move || run_phase4_checks(ctx)),
+        group("inclusion_scattering", move || {
+            run_task1_scattering_checks(ctx)
+        }),
+        group("frosted_girdle", move || {
+            run_task2_frosted_girdle_checks(ctx)
+        }),
+        group("edge_rounding", move || run_task2_edge_rounding_checks(ctx)),
+        group("absorption_path_scale", move || {
+            run_p1_absorption_path_scale_checks(ctx)
+        }),
+        group("lighting_models", move || run_lighting_model_checks(ctx)),
+        group("chunked_dispatch", run_chunk_check),
+        group("wavefront_pipeline", run_wavefront_pipeline_checks),
+        group("kernel_specialisation", move || {
+            run_all_specialisation_checks(ctx)
+        }),
+        group("hdr_nee", move || run_finding_g7_nee_checks(ctx)),
+        group("zoned_absorption", move || run_zoning_checks(ctx)),
+        group("event_wavefront", move || {
+            run_event_wavefront_pipeline_checks(ctx)
+        }),
+        group("event_wavefront_cpu_reference", move || {
+            event_wavefront_checks::run_event_wavefront_cpu_checks(ctx)
+        }),
+        group("exit_collection", run_exit_collection_checks),
+    ])
 }
 
 fn main() {
@@ -239,47 +260,11 @@ fn main() {
 /// Prints the final suite verdict and exits with failure when any check failed.
 fn report_run_verdict(all_passed: bool, transport_regressions: bool) {
     println!();
-    if all_passed && transport_regressions {
-        println!("gpu_equivalence_harness: TRANSPORT REGRESSION CHECKS PASSED (focused suite)");
-    } else if all_passed {
-        println!(
-            "gpu_equivalence_harness: ALL CHECKS PASSED (Phase 0 Tier 0-1 complete; Phase 1 \
-             geometry/environment complete; Phase 2 isotropic spectral estimator complete: \
-             struct-layout echo, Tier 2 per-function ULP budgets (Mueller/Fresnel/TIR/frame- \
-             rotation/dispersion/absorption/pleochroic), determinism, energy-conservation \
-             furnace anchor, Tier 3 statistical image comparison with clustering, spectral- \
-             space debug self-consistency. Phase 3 uniaxial birefringence complete: theta_c \
-             fixed-point iteration, extraordinary_poynting_dir walk-off, per-mode index Tier 2 \
-             ULP budgets, Tier 3 statistical image comparison on Zircon (delta=+0.0590) and \
-             Tourmaline (delta=-0.0210). Phase 4 biaxial birefringence verification complete: \
-             BiaxialIndicatrix::{{wave_indices, eigen_polarizations, mode_poynting_dir, \
-             resolve_entry_mode}} Tier 2 ULP budgets, biaxial pleochroic_channel_alpha Tier 2 ULP \
-             budget, Tier 3 statistical image comparison on Alexandrite, Topaz and Tanzanite -- \
-             see optics::materials::GemMaterial::gpu_supported's own doc comment for whether this \
-             verified port is actually enabled for a real render. \
-             Inclusion/subsurface scattering: HG phase/sampling \
-             Tier 2 ULP budgets, maybe_scatter_or_extinguish Tier 2 ULP budget, lossless-scattering \
-             energy-conservation furnace anchor, Tier 3 statistical image comparison on Ruby with \
-             scattering enabled. Frosted girdle finish: GPU port verified. Facet edge \
-             rounding: shading_normal_near_edge Tier 2 case-bank \
-             self-test, energy-conservation furnace anchor with rounded edges, Tier 3 statistical \
-             image comparison on Diamond with edge rounding enabled. Absorption path scale: \
-             maybe_scatter_or_extinguish Tier 2 ULP budget covers non-1.0 \
-             path_scale cases, Tier 1 struct-layout echo covers the GpuGemMaterial field, \
-             Tier 3 statistical image comparison on Ruby at absorption_path_scale=3.0. \
-             Production frame renderer wired up: chunked \
-             dispatch (GpuTransportParams::pixel_offset) is bit-identical to a \
-             single whole-frame dispatch. Kernel specialisation: \
-             each material-class-specialised pipeline GpuFrameRenderer::accumulate \
-             dispatches through is self-deterministic (byte-identical across two runs), \
-             and a Tier 3 statistical image comparison (the same z-score/clustering \
-             criteria as CPU-vs-GPU) confirms it against the GENERIC pipeline for \
-             representative isotropic/uniaxial/biaxial materials -- see \
-             renderer::gpu::frame's \"Material-class kernel specialisation\" doc section \
-             for why GENERIC-vs-specialised is a statistical check, not bit-exact.)"
-        );
-    } else {
-        println!("gpu_equivalence_harness: FAILED -- see diagnostics above");
+    println!(
+        "gpu_equivalence_harness: {}",
+        summary::verdict_line(all_passed, transport_regressions)
+    );
+    if !all_passed {
         std::process::exit(1);
     }
 }

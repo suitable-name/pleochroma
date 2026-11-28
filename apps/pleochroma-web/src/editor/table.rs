@@ -482,14 +482,8 @@ fn status_push(app: &WebApp, solving: bool) -> StatusPush {
             let history = &design.session.history;
             let d = &design.session.design;
             (
-                history
-                    .peek_undo()
-                    .map(|e| e.describe(d))
-                    .unwrap_or_default(),
-                history
-                    .peek_redo()
-                    .map(|e| e.describe(d))
-                    .unwrap_or_default(),
+                history.peek_undo().map_or_default(|e| e.describe(d)),
+                history.peek_redo().map_or_default(|e| e.describe(d)),
             )
         },
     );

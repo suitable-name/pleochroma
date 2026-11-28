@@ -40,6 +40,56 @@ use crate::rough_plan::{
     uniform::{PER_DESIGN, UNIFORM_MAX_STONES, cell_size, enumerate_grids},
 };
 
+/// Grids whose geometry is classified between two progress reports.
+const GEOMETRY_POLL_GRIDS: usize = 16;
+
+/// The relative margin added to a dual scale before it rules an assignment out: ten times the
+/// tolerance within which the tests hold the dual and the tableau scales equal.
+const DUAL_SLACK: f64 = 1e-6;
+
+#[cfg(test)]
+thread_local! {
+    /// Whether the dual screen is switched off on this thread (the timing tool of the uniform
+    /// pass sets it).
+    pub(super) static SCREEN_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What the screen did on this thread: dual solves, assignments it ruled out, tableau solves.
+    pub(super) static SCREEN_COUNTS: std::cell::Cell<[u64; 3]> =
+        const { std::cell::Cell::new([0; 3]) };
+}
+
+/// Whether a test has switched the dual screen off.
+#[cfg(test)]
+fn screen_is_off() -> bool {
+    SCREEN_OFF.get()
+}
+
+/// Whether a test has switched the dual screen off: never, outside the tests.
+#[cfg(not(test))]
+const fn screen_is_off() -> bool {
+    false
+}
+
+/// `ruled_out`, counted for the tests.
+#[cfg(test)]
+fn screen_verdict(ruled_out: bool) -> bool {
+    let [duals, hits, tableaus] = SCREEN_COUNTS.get();
+    SCREEN_COUNTS.set([duals + 1, hits + u64::from(ruled_out), tableaus]);
+    ruled_out
+}
+
+/// `ruled_out`, as it is: only the tests count it.
+#[cfg(not(test))]
+const fn screen_verdict(ruled_out: bool) -> bool {
+    ruled_out
+}
+
+/// Counts one tableau solve of a clipped cell for the tests.
+#[cfg(test)]
+fn note_tableau_solve() {
+    let [duals, hits, tableaus] = SCREEN_COUNTS.get();
+    SCREEN_COUNTS.set([duals, hits, tableaus + 1]);
+}
+
 /// The unclipped box value and assignment of each of the six orientations,
 /// best first (ties by assignment index).
 type BoxBounds = [(f64, usize); ASSIGNMENTS.len()];
@@ -148,6 +198,32 @@ impl DesignEval<'_> {
         }
     }
 
+    /// Whether the dual solver proves that assignment `orient` cannot give `region` a stone that
+    /// is wide enough, or one that beats `best` (the value held so far).
+    ///
+    /// The dual gives the scale of the tableau up to rounding, for a region with many planes at a
+    /// fraction of the cost. It only ever rules an assignment out, and only when its scale plus
+    /// [`DUAL_SLACK`] (far above the rounding between the two solvers) is still below what the
+    /// tableau's scale would have to reach; every other assignment goes to the tableau as before,
+    /// so every value the pass keeps is the tableau's, bit for bit. A rough with a mesh solves in
+    /// rounds against the mesh and is not screened; neither is a region the dual finds empty.
+    fn screened_out(&mut self, region: &ClipRegion<'_>, orient: usize, best: Option<f64>) -> bool {
+        if self.mesh.is_some() || screen_is_off() {
+            return false;
+        }
+        let Some(k) = self
+            .solver
+            .max_k(region, caliper_extents(&self.norm, orient))
+        else {
+            return false;
+        };
+        let upper = DUAL_SLACK.mul_add(1.0 + k, k);
+        screen_verdict(
+            upper < min_width_floor(self.min_width)
+                || best.is_some_and(|held| self.norm.value_at(upper, orient) < held),
+        )
+    }
+
     /// The best value of a clipped cell: assignments are tried best bound
     /// first, and the search stops once no remaining bound can beat the best.
     fn clipped_value(&mut self, bounds: &BoxBounds, cell: &Cell) -> Option<(f64, usize)> {
@@ -162,6 +238,11 @@ impl DesignEval<'_> {
                 planes: self.non_box,
                 violated: &cell.violated,
             };
+            if self.screened_out(&region, orient, best.map(|(value, _)| value)) {
+                continue;
+            }
+            #[cfg(test)]
+            note_tableau_solve();
             let Some((k, _)) =
                 self.solver
                     .solve_with(&region, caliper_extents(&self.norm, orient), self.mesh)
@@ -215,7 +296,10 @@ impl DesignEval<'_> {
                 total += value;
                 orients.push(orient);
             } else {
-                orients.push(0);
+                // A cell without a stone carries the grid's best assignment: one the rule
+                // allows and the scoring already tried, so the fitter finds no stone there
+                // either, and a merged group of such cells is fitted in an allowed assignment.
+                orients.push(bounds[0].1);
             }
             if (open_left as f64).mul_add(ceiling, total) <= floor {
                 return None;
@@ -299,8 +383,9 @@ fn best_grids(
     Some(found)
 }
 
-/// The tree of an equal-cell grid of design `d_idx`, one leaf per cell.
-fn grid_tree(geom: &GridGeom, d_idx: usize, orients: &[usize]) -> Tree {
+/// The tree of an equal-cell grid of design `d_idx`, one leaf per cell. A cell that `orients`
+/// does not cover takes the assignment `fallback`, which must be one the design's rule allows.
+fn grid_tree(geom: &GridGeom, d_idx: usize, orients: &[usize], fallback: usize) -> Tree {
     let [cx, cy, cz] = geom.counts;
     let mut cell_orients = orients.iter().copied();
     let mut slabs = Vec::with_capacity(cx);
@@ -311,7 +396,7 @@ fn grid_tree(geom: &GridGeom, d_idx: usize, orients: &[usize]) -> Tree {
                 .map(|_| Leaf {
                     len: geom.size[2],
                     design: d_idx,
-                    orient: cell_orients.next().unwrap_or(0),
+                    orient: cell_orients.next().unwrap_or(fallback),
                 })
                 .collect();
             bars.push(Bar {
@@ -360,7 +445,9 @@ impl UniformPass<'_> {
                 return None;
             }
             for (score, index) in best_grids(&mut eval, self.geoms, k, cap, &mut poll)? {
-                let tree = grid_tree(&self.geoms[index], d_idx, &score.orients);
+                let geom = &self.geoms[index];
+                let fallback = eval.box_bounds(geom.usable)[0].1;
+                let tree = grid_tree(geom, d_idx, &score.orients, fallback);
                 let layout = layout_from_tree_shaped(
                     self.ctx,
                     CutOrder::Xyz,
@@ -368,8 +455,9 @@ impl UniformPass<'_> {
                     self.pool,
                     self.settings,
                 );
-                // The compaction can only lower the count of a grid within the cap; the guard
-                // keeps a fitter that disagrees with the scoring from breaking the cap.
+                // Leading empty cells merge into one piece that can hold a stone, so the built
+                // count can differ from the scored one and even pass the cap; the guard drops
+                // such a layout (its slot is not refilled).
                 if (1..=cap).contains(&layout.stone_count()) {
                     layouts.push(layout);
                 }
@@ -406,11 +494,6 @@ pub fn shaped_uniform_layouts(
         z_mm: ctx.bbox_extents[2],
     };
     let usable_box = usable_rough(&block, settings.skin_mm);
-    let geoms: Vec<GridGeom> = enumerate_grids(UNIFORM_MAX_STONES)
-        .into_iter()
-        .filter_map(|counts| grid_geometry(ctx, settings, &usable_box, counts))
-        .collect();
-
     let mut shortlisted: Vec<CandidateDesign> = Vec::new();
     for d in designs {
         if !shortlisted.iter().any(|s| s.entry_id == d.entry_id) {
@@ -419,6 +502,22 @@ pub fn shaped_uniform_layouts(
                 break;
             }
         }
+    }
+
+    // Classifying the cells of every grid runs on this thread before any lane starts, so it
+    // reports now and then and a cancel ends it.
+    let grids = enumerate_grids(UNIFORM_MAX_STONES);
+    let mut geoms: Vec<GridGeom> = Vec::with_capacity(grids.len());
+    for (index, counts) in grids.into_iter().enumerate() {
+        if index.is_multiple_of(GEOMETRY_POLL_GRIDS)
+            && !on_progress(PlanProgress::Uniform {
+                done: 0,
+                total: shortlisted.len(),
+            })
+        {
+            return None;
+        }
+        geoms.extend(grid_geometry(ctx, settings, &usable_box, counts));
     }
 
     let pass = UniformPass {

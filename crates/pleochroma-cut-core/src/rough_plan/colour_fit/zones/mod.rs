@@ -28,7 +28,6 @@
     clippy::needless_range_loop,
     clippy::many_single_char_names,
     clippy::suboptimal_flops,
-    clippy::too_many_lines,
     clippy::type_complexity,
     reason = "small dense numerics and index-parallel arrays read better as written"
 )]
@@ -38,11 +37,16 @@ mod fit;
 mod geometry;
 mod overlay;
 mod refine;
+mod segment;
 mod suggest;
+#[cfg(test)]
+mod test_support;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_pipeline;
+#[cfg(test)]
+mod tests_timing_refine;
 
 pub use edit::{
     ZoneEdit, ZoneEditError, ZoneLocks, ZoneParameter, apply, apply_with_locks, parameter_value,
@@ -51,15 +55,12 @@ pub use fit::{
     BoundaryPoints, FittedZoneShape, LeftOutView, RadialRole, ZoneFitError, fit_cylinder,
     fit_half_space, fit_prism, fit_sector, fit_slab,
 };
-pub use overlay::{
-    OverlayOptions, OverlayPolyline, SurfaceTrace, ViewOverlay, project_overlay, surface_traces,
-};
+pub use overlay::{MAX_SUBDIVISION, OverlayOptions, OverlayPolyline, ViewOverlay, project_overlay};
 pub use refine::{
-    DEFAULT_REFINE_ITERATIONS, Evaluation, MAX_REFINE_ITERATIONS, ParameterMove, RefineError,
-    RefineOptions, RefineProgress, RefineResult, free_parameters, refine_with,
-    refine_zone_geometry,
+    DEFAULT_REFINE_ITERATIONS, MAX_REFINE_ITERATIONS, ParameterMove, RefineError, RefineOptions,
+    RefineProgress, RefineResult, refine_zone_geometry,
 };
 pub use suggest::{
     BackProjection, NO_LABEL, Segmentation, SuggestError, SuggestKind, SuggestOptions,
-    SuggestReport, SuggestView, ViewLabels, ZoneSuggestion, segment_views, suggest_zones,
+    SuggestReport, SuggestView, ViewLabels, ZoneSuggestion, suggest_zones,
 };

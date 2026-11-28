@@ -67,10 +67,6 @@ impl Feed {
             *self = Self::new(Arc::clone(backend));
         }
         while let Ok(event) = self.events.try_recv() {
-            // Log lines belong to the Log page.
-            if matches!(event, CoordinatorEvent::Log(_)) {
-                continue;
-            }
             self.entries
                 .push_front((now, event.kind(), event.summary()));
             self.entries.truncate(FEED_KEPT);
@@ -236,17 +232,13 @@ fn hero(status: &CoordinatorStatus, now: u64) -> Hero {
     let address = if !running {
         String::new()
     } else if local_only(status) {
-        addresses
-            .viewer
-            .map(|a| a.ip().to_string())
-            .unwrap_or_default()
+        addresses.viewer.map_or_default(|a| a.ip().to_string())
     } else {
         addresses.lan.first().cloned().unwrap_or_else(|| {
             addresses
                 .viewer
                 .filter(|a| !a.ip().is_unspecified())
-                .map(|a| a.ip().to_string())
-                .unwrap_or_default()
+                .map_or_default(|a| a.ip().to_string())
         })
     };
     let uptime = if let (true, Some(started)) = (running, status.started) {
@@ -577,6 +569,7 @@ mod tests {
             connected_since: None,
             activity: String::new(),
             address: None,
+            source_differs: false,
         }
     }
 
@@ -604,7 +597,7 @@ mod tests {
         assert_eq!(hero.address, "192.168.178.20");
         assert_eq!(hero.ports, "Ports 7878 \u{b7} 7879");
         assert_eq!(hero.uptime, "3 h");
-        assert!(warning_texts(&running).is_empty());
+        assert_eq!(warning_texts(&running), [] as [String; 0]);
 
         running.addresses.viewer = Some("127.0.0.1:7878".parse().unwrap());
         let hero = super::hero(&running, 1_000);
@@ -761,7 +754,7 @@ mod tests {
     fn renders_come_before_jobs() {
         use pleochroma_net::admin::status::JobStatus;
         let mut status = status(CoordinatorState::Running);
-        assert!(live_rows(&status, 1_100).is_empty());
+        assert_eq!(live_rows(&status, 1_100), [] as [OvLiveRow; 0]);
         status.jobs.push(JobStatus {
             id: JobId([1; 16]),
             owner: "Laptop".to_string(),

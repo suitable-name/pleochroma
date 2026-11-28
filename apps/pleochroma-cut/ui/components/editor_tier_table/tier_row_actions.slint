@@ -75,7 +75,7 @@ export component TierRowActions inherits Rectangle {
                 if menu.adopt_shown: TierMenuItem {
                     text: "Adopt";
                     label: "Adopt";
-                    hint: menu.unlocked ? "File says this tier " + menu.tier.imported_meet_text + ".\nClick Adopt to switch to it so the solver and Optimize can move this facet." : GuideModel.locked_hint;
+                    hint: menu.unlocked ? "File says this tier " + menu.tier.imported_meet_text + ".\nClick Adopt to switch to it so the solver and Optimize can move this facet.\nA message then says how far the meet lands from the pinned depth." : GuideModel.locked_hint;
                     enabled: menu.unlocked;
                     activated => { EditorModel.adopt_meet(menu.tier.index); menu.close(); }
                 }

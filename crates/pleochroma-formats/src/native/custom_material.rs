@@ -16,7 +16,13 @@
 /// `biaxial_delta_beta_alpha` makes the reader pick the biaxial character itself (positive
 /// when `2 * delta < |birefringence_delta|`, negative otherwise). `specific_gravity` is
 /// `None` when the material carried no SG.
+///
+/// Reading is tolerant for the dispersion curves and the gem data: a value there that this
+/// build cannot read (a model kind from a newer build, or a malformed table) loads as
+/// `None`, and the raw value stays in [`Self::unknown`] under its own key, so the next save
+/// writes it back unchanged.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(from = "CustomMaterialSnapshotWire")]
 pub struct CustomMaterialSnapshot {
     /// Mean refractive index.
     pub mean_ri: f64,
@@ -72,12 +78,9 @@ pub struct CustomMaterialSnapshot {
     /// it is `None`. With a model present, `mean_ri` and `dispersion_delta` still hold the
     /// model's `n_d` and `n_F - n_C`, so an older build that keeps the table (see
     /// [`Self::unknown`]) restores a close Cauchy stand-in. A table this build cannot read (a
-    /// model kind from a newer build, or a malformed one) loads as `None`.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "lenient_dispersion_model"
-    )]
+    /// model kind from a newer build, or a malformed one) loads as `None` and stays in
+    /// [`Self::unknown`] under `dispersion_model`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dispersion_model: Option<DispersionModelDto>,
     /// The material's color pattern as JSON text, written by
     /// `pleochroma_cut_core::material::encode_pattern`. Stored as the plain key
@@ -102,29 +105,18 @@ pub struct CustomMaterialSnapshot {
     /// (`[material.custom.dispersion_model_e]`), in the same form as
     /// [`Self::dispersion_model`] (the ordinary ray). `None` when the e-ray follows the
     /// ordinary curve plus `birefringence_delta`. Nothing is written while it is `None`. A
-    /// table this build cannot read loads as `None`, like [`Self::dispersion_model`].
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "lenient_dispersion_model"
-    )]
+    /// table this build cannot read loads as `None` and stays in [`Self::unknown`], like
+    /// [`Self::dispersion_model`].
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dispersion_model_e: Option<DispersionModelDto>,
     /// The `n_alpha` curve of a biaxial material (`[material.custom.dispersion_model_alpha]`),
     /// with [`Self::dispersion_model_gamma`]; [`Self::dispersion_model`] is `n_beta`. Same rules
     /// as [`Self::dispersion_model_e`]. Both tables are needed to mean anything; one alone is
     /// ignored by the reader.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "lenient_dispersion_model"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dispersion_model_alpha: Option<DispersionModelDto>,
     /// The `n_gamma` curve of a biaxial material; see [`Self::dispersion_model_alpha`].
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "lenient_dispersion_model"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dispersion_model_gamma: Option<DispersionModelDto>,
     /// The material's inclusion families as JSON text (the vault's `inclusion_families_json`
     /// column), stored as `inclusions = "<json>"`. A string, so this crate needs no inclusion
@@ -137,17 +129,162 @@ pub struct CustomMaterialSnapshot {
     pub structure: Option<String>,
     /// The gem data the author entered for the material
     /// (`[material.custom.gem_data]`, see [`CustomGemDataTable`]). `None` for a material
-    /// without any; nothing is written while it is `None`. A table this build cannot read
-    /// loads as `None`. Missing keys read as `None`, so the schema version does not change.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "lenient_gem_data"
-    )]
+    /// without any; nothing is written while it is `None`. A value that is not a table loads
+    /// as `None` and stays in [`Self::unknown`] under `gem_data`. Missing keys read as `None`,
+    /// so the schema version does not change.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub gem_data: Option<CustomGemDataTable>,
-    /// See [`PreformTable::unknown`]'s doc comment.
+    /// See [`PreformTable::unknown`]'s doc comment. Also holds a dispersion curve or the gem
+    /// data this build could not read, under the key it had. A caller that sets one of those
+    /// fields itself through a `with_*` method replaces the parked value; one that sets the
+    /// public field directly must remove the matching key here, or the file would carry it
+    /// twice.
     #[serde(flatten, default)]
     pub unknown: toml::Table,
+}
+
+/// The keys of the tolerant fields of [`CustomMaterialSnapshot`], under which an unreadable
+/// value is parked in its `unknown` table.
+const KEY_DISPERSION_MODEL: &str = "dispersion_model";
+const KEY_DISPERSION_MODEL_E: &str = "dispersion_model_e";
+const KEY_DISPERSION_MODEL_ALPHA: &str = "dispersion_model_alpha";
+const KEY_DISPERSION_MODEL_GAMMA: &str = "dispersion_model_gamma";
+const KEY_GEM_DATA: &str = "gem_data";
+
+/// What [`CustomMaterialSnapshot`] is parsed through: the same keys, with the tolerant
+/// fields held as loose values so one this build cannot read can be parked in `unknown`
+/// instead of being dropped.
+#[derive(serde::Deserialize)]
+struct CustomMaterialSnapshotWire {
+    mean_ri: f64,
+    dispersion_delta: f64,
+    birefringence_delta: f64,
+    #[serde(default)]
+    specific_gravity: Option<f64>,
+    crystal_system: String,
+    optical_character: String,
+    #[serde(default)]
+    biaxial_delta_beta_alpha: Option<f64>,
+    #[serde(default)]
+    absorption_rgb: Option<[f64; 3]>,
+    #[serde(default)]
+    absorption_bands_per_mm: Option<Vec<[f64; 3]>>,
+    #[serde(default)]
+    absorption_ray_bands_per_mm: Option<RayBandsTable>,
+    #[serde(default)]
+    color_recipe: Option<ColorRecipeDto>,
+    #[serde(default)]
+    dispersion_model: Option<toml::Value>,
+    #[serde(default)]
+    pattern: Option<String>,
+    #[serde(default)]
+    c_axis_tilt_deg: Option<f64>,
+    #[serde(default)]
+    c_axis_azimuth_deg: Option<f64>,
+    #[serde(default)]
+    c_axis_second_azimuth_deg: Option<f64>,
+    #[serde(default)]
+    dispersion_model_e: Option<toml::Value>,
+    #[serde(default)]
+    dispersion_model_alpha: Option<toml::Value>,
+    #[serde(default)]
+    dispersion_model_gamma: Option<toml::Value>,
+    #[serde(default)]
+    inclusions: Option<String>,
+    #[serde(default)]
+    structure: Option<String>,
+    #[serde(default)]
+    gem_data: Option<toml::Value>,
+    #[serde(flatten, default)]
+    unknown: toml::Table,
+}
+
+/// Converts a value held loose into its type. A value that does not convert is parked in
+/// `unknown` under `key` and reads as `None`.
+///
+/// The tolerance covers the buffered value only: an error of the deserializer itself
+/// (malformed input in a streaming format) still fails the read, because the loose value is
+/// taken from it before this function runs.
+fn typed_or_park<T: serde::de::DeserializeOwned>(
+    raw: Option<toml::Value>,
+    key: &str,
+    unknown: &mut toml::Table,
+) -> Option<T> {
+    let raw = raw?;
+    let Ok(value) = raw.clone().try_into::<T>() else {
+        unknown.insert(key.to_owned(), raw);
+        return None;
+    };
+    Some(value)
+}
+
+impl From<CustomMaterialSnapshotWire> for CustomMaterialSnapshot {
+    fn from(wire: CustomMaterialSnapshotWire) -> Self {
+        let CustomMaterialSnapshotWire {
+            mean_ri,
+            dispersion_delta,
+            birefringence_delta,
+            specific_gravity,
+            crystal_system,
+            optical_character,
+            biaxial_delta_beta_alpha,
+            absorption_rgb,
+            absorption_bands_per_mm,
+            absorption_ray_bands_per_mm,
+            color_recipe,
+            dispersion_model,
+            pattern,
+            c_axis_tilt_deg,
+            c_axis_azimuth_deg,
+            c_axis_second_azimuth_deg,
+            dispersion_model_e,
+            dispersion_model_alpha,
+            dispersion_model_gamma,
+            inclusions,
+            structure,
+            gem_data,
+            mut unknown,
+        } = wire;
+        let dispersion_model = typed_or_park(dispersion_model, KEY_DISPERSION_MODEL, &mut unknown);
+        let dispersion_model_e =
+            typed_or_park(dispersion_model_e, KEY_DISPERSION_MODEL_E, &mut unknown);
+        let dispersion_model_alpha = typed_or_park(
+            dispersion_model_alpha,
+            KEY_DISPERSION_MODEL_ALPHA,
+            &mut unknown,
+        );
+        let dispersion_model_gamma = typed_or_park(
+            dispersion_model_gamma,
+            KEY_DISPERSION_MODEL_GAMMA,
+            &mut unknown,
+        );
+        let gem_data = typed_or_park(gem_data, KEY_GEM_DATA, &mut unknown);
+        Self {
+            mean_ri,
+            dispersion_delta,
+            birefringence_delta,
+            specific_gravity,
+            crystal_system,
+            optical_character,
+            biaxial_delta_beta_alpha,
+            absorption_rgb,
+            absorption_bands_per_mm,
+            absorption_ray_bands_per_mm,
+            color_recipe,
+            dispersion_model,
+            pattern,
+            c_axis_tilt_deg,
+            c_axis_azimuth_deg,
+            c_axis_second_azimuth_deg,
+            dispersion_model_e,
+            dispersion_model_alpha,
+            dispersion_model_gamma,
+            inclusions,
+            structure,
+            gem_data,
+            unknown,
+        }
+    }
 }
 
 /// The toughness words of the file, weakest first. The position of a word is its rank on the
@@ -182,51 +319,77 @@ const MOHS_MAX: f64 = 10.0;
 /// Every key is optional. The table keeps what the file says; the checked views
 /// ([`Self::mohs_range`], [`Self::toughness_ranks`]) return `None` for a value that is not on
 /// its scale, and [`Self::load_notes`] names each such value. A file therefore never fails
-/// to load over a gem figure.
+/// to load over a gem figure. A value of the wrong type loads as `None` and stays in
+/// [`Self::unknown`] under its key, so the next save writes it back unchanged.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(from = "CustomGemDataTableWire")]
 pub struct CustomGemDataTable {
     /// Mohs hardness as `[from, to]`, either order.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "lenient_value"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mohs: Option<[f64; 2]>,
     /// Toughness as `[from, to]` words of [`GEM_TOUGHNESS_WORDS`], either order.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "lenient_value"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub toughness: Option<[String; 2]>,
     /// Cleavage as the author wrote it.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "lenient_value"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cleavage: Option<String>,
     /// Fracture as the author wrote it.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "lenient_value"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fracture: Option<String>,
     /// Care notes as the author wrote them.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "lenient_value"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub care: Option<String>,
     /// Where the author's figures come from.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "lenient_value"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// Keys this build does not claim, and the values of the keys above it could not read,
+    /// written back as read. A caller that sets one of the fields above must remove the
+    /// matching key here.
+    #[serde(flatten, default)]
+    pub unknown: toml::Table,
+}
+
+/// What [`CustomGemDataTable`] is parsed through: every figure held as a loose value, so a
+/// wrong type can be parked in `unknown` (see [`typed_or_park`]).
+#[derive(serde::Deserialize)]
+struct CustomGemDataTableWire {
+    #[serde(default)]
+    mohs: Option<toml::Value>,
+    #[serde(default)]
+    toughness: Option<toml::Value>,
+    #[serde(default)]
+    cleavage: Option<toml::Value>,
+    #[serde(default)]
+    fracture: Option<toml::Value>,
+    #[serde(default)]
+    care: Option<toml::Value>,
+    #[serde(default)]
+    source: Option<toml::Value>,
+    #[serde(flatten, default)]
+    unknown: toml::Table,
+}
+
+impl From<CustomGemDataTableWire> for CustomGemDataTable {
+    fn from(wire: CustomGemDataTableWire) -> Self {
+        let CustomGemDataTableWire {
+            mohs,
+            toughness,
+            cleavage,
+            fracture,
+            care,
+            source,
+            mut unknown,
+        } = wire;
+        Self {
+            mohs: typed_or_park(mohs, "mohs", &mut unknown),
+            toughness: typed_or_park(toughness, "toughness", &mut unknown),
+            cleavage: typed_or_park(cleavage, "cleavage", &mut unknown),
+            fracture: typed_or_park(fracture, "fracture", &mut unknown),
+            care: typed_or_park(care, "care", &mut unknown),
+            source: typed_or_park(source, "source", &mut unknown),
+            unknown,
+        }
+    }
 }
 
 /// The position of `word` in [`GEM_TOUGHNESS_WORDS`], compared without case and with spaces
@@ -241,15 +404,17 @@ pub fn gem_toughness_rank(word: &str) -> Option<u8> {
 }
 
 impl CustomGemDataTable {
-    /// `true` when no field holds anything; such a table is not worth writing.
+    /// `true` when no field holds anything, not even a value kept in [`Self::unknown`]; such
+    /// a table is not worth writing.
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.mohs.is_none()
             && self.toughness.is_none()
             && self.cleavage.is_none()
             && self.fracture.is_none()
             && self.care.is_none()
             && self.source.is_none()
+            && self.unknown.is_empty()
     }
 
     /// The Mohs figures as `f32`, `None` when absent or when either end is not finite or lies
@@ -294,37 +459,6 @@ impl CustomGemDataTable {
     }
 }
 
-/// Reads one optional field, turning a value of the wrong type into `None` instead of failing
-/// the whole file.
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "serde's `deserialize_with` requires this exact `Result` signature"
-)]
-fn lenient_value<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: serde::Deserialize<'de>,
-{
-    use serde::Deserialize as _;
-    Ok(Option::<T>::deserialize(deserializer).ok().flatten())
-}
-
-/// Reads [`CustomMaterialSnapshot::gem_data`], turning a table this build cannot parse into
-/// `None` instead of failing the whole file.
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "serde's `deserialize_with` requires this exact `Result` signature"
-)]
-fn lenient_gem_data<'de, D>(deserializer: D) -> Result<Option<CustomGemDataTable>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    use serde::Deserialize as _;
-    Ok(Option::<CustomGemDataTable>::deserialize(deserializer)
-        .ok()
-        .flatten())
-}
-
 /// The per-ray body-color rows of a custom material, as plain numbers.
 ///
 /// One list of `[centre_nm, width_nm, amplitude_per_mm]` rows per ray, in the form of
@@ -346,18 +480,28 @@ pub struct RayBandsTable {
     pub beta: Option<Vec<[f64; 3]>>,
 }
 
-/// `f32` rows as the `f64` rows the file stores, each number through its shortest round-trip
-/// decimal (see [`CustomMaterialSnapshot::with_body_color`]).
+/// The `f64` the file stores for `v`: its shortest round-trip decimal read as `f64`, so the
+/// file shows `0.2` and not `0.20000000298023224`.
+///
+/// Reading that decimal as `f64` and narrowing it again rounds twice. When the result is not
+/// `v`, the exact widening `f64::from(v)` is stored instead, so narrowing a stored value
+/// always returns the identical `f32` bits.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the narrowing is the check that the stored value returns `v`"
+)]
+#[must_use]
+pub fn stored_f64(v: f32) -> f64 {
+    v.to_string()
+        .parse::<f64>()
+        .ok()
+        .filter(|&decimal| decimal as f32 == v)
+        .unwrap_or_else(|| f64::from(v))
+}
+
+/// `f32` rows as the `f64` rows the file stores, each number through [`stored_f64`].
 fn stored_rows(rows: &[[f32; 3]]) -> Vec<[f64; 3]> {
-    rows.iter()
-        .map(|r| {
-            r.map(|v| {
-                v.to_string()
-                    .parse::<f64>()
-                    .unwrap_or_else(|_| f64::from(v))
-            })
-        })
-        .collect()
+    rows.iter().map(|r| r.map(stored_f64)).collect()
 }
 
 /// Stored `f64` rows at the `f32` precision the editor uses (the inverse of [`stored_rows`]).
@@ -443,22 +587,6 @@ pub enum DispersionModelDto {
     },
 }
 
-/// Reads [`CustomMaterialSnapshot::dispersion_model`], turning a table this build cannot
-/// parse into `None` instead of failing the whole file.
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "serde's `deserialize_with` requires this exact `Result` signature"
-)]
-fn lenient_dispersion_model<'de, D>(deserializer: D) -> Result<Option<DispersionModelDto>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    use serde::Deserialize as _;
-    Ok(Option::<DispersionModelDto>::deserialize(deserializer)
-        .ok()
-        .flatten())
-}
-
 /// Serialized DTO for a physically based color recipe in the native format.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ColorRecipeDto {
@@ -509,22 +637,36 @@ impl CustomMaterialSnapshot {
         }
     }
 
-    /// Attaches [`Self::gem_data`]. A table with no field set stores `None`.
+    /// Attaches [`Self::gem_data`]. A table with no field set stores `None`. A table that is
+    /// set replaces a `gem_data` value parked in [`Self::unknown`].
     #[must_use]
     pub fn with_gem_data(mut self, gem_data: Option<CustomGemDataTable>) -> Self {
         self.gem_data = gem_data.filter(|table| !table.is_empty());
+        if self.gem_data.is_some() {
+            self.unknown.remove(KEY_GEM_DATA);
+        }
         self
     }
 
     /// Attaches the per-axis curves ([`Self::dispersion_model_e`], and the pair
-    /// [`Self::dispersion_model_alpha`] / [`Self::dispersion_model_gamma`]).
+    /// [`Self::dispersion_model_alpha`] / [`Self::dispersion_model_gamma`]). A curve that is
+    /// set replaces the one parked under its key in [`Self::unknown`].
     #[must_use]
-    pub const fn with_axis_dispersion(
+    pub fn with_axis_dispersion(
         mut self,
         e: Option<DispersionModelDto>,
         alpha: Option<DispersionModelDto>,
         gamma: Option<DispersionModelDto>,
     ) -> Self {
+        for (key, set) in [
+            (KEY_DISPERSION_MODEL_E, e.is_some()),
+            (KEY_DISPERSION_MODEL_ALPHA, alpha.is_some()),
+            (KEY_DISPERSION_MODEL_GAMMA, gamma.is_some()),
+        ] {
+            if set {
+                self.unknown.remove(key);
+            }
+        }
         self.dispersion_model_e = e;
         self.dispersion_model_alpha = alpha;
         self.dispersion_model_gamma = gamma;
@@ -556,14 +698,9 @@ impl CustomMaterialSnapshot {
         azimuth_deg: Option<f32>,
         second_azimuth_deg: Option<f32>,
     ) -> Self {
-        let stored = |v: f32| {
-            v.to_string()
-                .parse::<f64>()
-                .unwrap_or_else(|_| f64::from(v))
-        };
-        self.c_axis_tilt_deg = tilt_deg.map(stored);
-        self.c_axis_azimuth_deg = azimuth_deg.map(stored);
-        self.c_axis_second_azimuth_deg = second_azimuth_deg.map(stored);
+        self.c_axis_tilt_deg = tilt_deg.map(stored_f64);
+        self.c_axis_azimuth_deg = azimuth_deg.map(stored_f64);
+        self.c_axis_second_azimuth_deg = second_azimuth_deg.map(stored_f64);
         self
     }
 
@@ -596,9 +733,13 @@ impl CustomMaterialSnapshot {
         self
     }
 
-    /// Attaches [`Self::dispersion_model`].
+    /// Attaches [`Self::dispersion_model`]. A model that is set replaces a `dispersion_model`
+    /// value parked in [`Self::unknown`].
     #[must_use]
-    pub const fn with_dispersion_model(mut self, model: Option<DispersionModelDto>) -> Self {
+    pub fn with_dispersion_model(mut self, model: Option<DispersionModelDto>) -> Self {
+        if model.is_some() {
+            self.unknown.remove(KEY_DISPERSION_MODEL);
+        }
         self.dispersion_model = model;
         self
     }
@@ -651,14 +792,7 @@ impl CustomMaterialSnapshot {
     /// [`Self::body_color`] returns the identical bits.
     #[must_use]
     pub fn with_body_color(self, rgb: Option<[f32; 3]>) -> Self {
-        let stored = rgb.map(|rgb| {
-            rgb.map(|v| {
-                v.to_string()
-                    .parse::<f64>()
-                    .unwrap_or_else(|_| f64::from(v))
-            })
-        });
-        self.with_absorption_rgb(stored)
+        self.with_absorption_rgb(rgb.map(|rgb| rgb.map(stored_f64)))
     }
 
     /// The body color as the editor's `f32` absorption triple (`None` = colorless).

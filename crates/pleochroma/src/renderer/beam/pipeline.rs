@@ -61,6 +61,13 @@
 //! difference, guide §12.4). With a fixed sample count the image does not depend on the cut,
 //! except for a residual-only tile.
 //!
+//! The estimate covers the leaves and the kept index only. Outside it, and so outside
+//! `memory_cap_bytes`, are the packed GPU forms of the batch an engine that needs them builds (about
+//! the size of the leaves again, plus the packed kept table, which is checked against the cap on
+//! its own, [`PACKED_KEPT_OVER_CAP`]), up to `threads` tiles traced ahead of the batch being filled
+//! (each at most one share), and the four frame-sized accumulation buffers (40 bytes per frame
+//! pixel, 1.3 GB at 8K). A render holds up to about twice the cap plus those.
+//!
 //! # Threads
 //!
 //! The producer and the consumer run at the same time, so a quota of `threads` is shared: the
@@ -99,10 +106,10 @@
 
 use std::{
     borrow::Cow,
-    collections::VecDeque,
     num::NonZeroUsize,
     ops::Range,
     sync::{
+        Condvar, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender},
     },
@@ -117,10 +124,10 @@ use super::{
     engines::{Batch, BatchResidual, BeamEngine, CpuBeamEngine, EngineOutcome, EngineSet, assign},
     frame::BeamFrame,
     leaf::pack_leaves_counted,
-    leaf_cache::{LeafCache, Refinements, RetainedBatch},
+    leaf_cache::{LeafCache, Refinements, RetainedBatch, fits_nodes},
     primary::TileRect,
     residual::{KeptIndex, kept_footprint, kept_memberships, tile_kept_index, try_pack_kept},
-    stats::{BeamStats, TILE_ALLOWANCE},
+    stats::{BeamStats, DropReason, TILE_ALLOWANCE},
     tile_residual::{ResidualScene, residual_share},
 };
 use crate::{
@@ -179,8 +186,9 @@ pub fn default_threads() -> usize {
 
 /// Runs `work` with [`default_threads`] capped at `threads` (at least 1) on the calling thread.
 ///
-/// Every beam entry and leaf-cache operation started from it stays within one CPU quota. The
-/// previous cap is restored afterwards, also when `work` panics.
+/// Every beam entry and leaf-cache operation started from it stays within one CPU quota. Inside
+/// another call the smaller of the two caps holds. The previous cap is restored afterwards, also
+/// when `work` panics.
 pub fn with_thread_limit<R>(threads: usize, work: impl FnOnce() -> R) -> R {
     /// Restores the previous cap when dropped.
     struct Restore(Option<NonZeroUsize>);
@@ -189,13 +197,33 @@ pub fn with_thread_limit<R>(threads: usize, work: impl FnOnce() -> R) -> R {
             THREAD_LIMIT.with(|limit| limit.set(self.0));
         }
     }
-    let limit = NonZeroUsize::new(threads.max(1));
+    let requested = NonZeroUsize::new(threads.max(1));
+    let outer = THREAD_LIMIT.with(std::cell::Cell::get);
+    // A nested call never raises the cap of the call around it.
+    let limit = match (outer, requested) {
+        (Some(outer), Some(requested)) => Some(outer.min(requested)),
+        (_, requested) => requested,
+    };
     let _restore = Restore(THREAD_LIMIT.with(|cell| cell.replace(limit)));
     work()
 }
 
+/// Sets its flag when the worker that holds it unwinds, so the other workers stop at once.
+struct AbortOnPanic<'a>(&'a AtomicBool);
+
+impl Drop for AbortOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Runs `work` for the indices `0..count` on `threads` workers taking indices from one counter and
 /// returns the results in index order; `None` when `cancel` was set or a job gave nothing.
+///
+/// A panic in `work` stops the other workers before they take another job and is then raised
+/// again on the calling thread.
 ///
 /// The jobs must not depend on which worker ran them, so the result is the same for any `threads`.
 pub fn run_jobs<T: Send>(
@@ -216,6 +244,8 @@ pub fn run_jobs<T: Send>(
         }
     } else {
         let next = AtomicUsize::new(0);
+        // Set by a worker that panics, so the others stop taking jobs.
+        let abort = AtomicBool::new(false);
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         let done: Vec<Vec<(usize, Option<T>)>> = std::thread::scope(|scope| {
             let workers: Vec<_> = (0..threads)
@@ -223,10 +253,14 @@ pub fn run_jobs<T: Send>(
                     scope.spawn(|| {
                         // A worker logs to the subscriber of the thread that started the jobs.
                         let _logging = tracing::dispatcher::set_default(&dispatch);
+                        let _abort_on_panic = AbortOnPanic(&abort);
                         let mut mine = Vec::new();
                         loop {
                             let index = next.fetch_add(1, Ordering::Relaxed);
-                            if index >= count || cancel.load(Ordering::Relaxed) {
+                            if index >= count
+                                || cancel.load(Ordering::Relaxed)
+                                || abort.load(Ordering::Relaxed)
+                            {
                                 break;
                             }
                             mine.push((index, work(index)));
@@ -253,6 +287,150 @@ pub fn run_jobs<T: Send>(
         return None;
     }
     results.into_iter().collect()
+}
+
+/// How many results of [`ordered_jobs`] may be traced ahead of the one being taken, and the
+/// wake-up of the workers that wait for room.
+struct Window {
+    /// The number of results taken so far (the first job not yet taken).
+    taken: Mutex<usize>,
+    /// Signalled when `taken` grows or the jobs stop.
+    wake: Condvar,
+}
+
+impl Window {
+    /// Records that `count` results have been taken and wakes the waiting workers.
+    fn advance(&self, count: usize) {
+        *self.taken.lock().unwrap_or_else(PoisonError::into_inner) = count;
+        self.wake.notify_all();
+    }
+
+    /// Waits until job `position` lies within `size` jobs of the first one not yet taken; `false`
+    /// when `stop` or `cancel` is set first.
+    fn admit(
+        &self,
+        position: usize,
+        size: usize,
+        (stop, cancel): (&AtomicBool, &AtomicBool),
+    ) -> bool {
+        let mut taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+                return false;
+            }
+            if position < taken.saturating_add(size) {
+                return true;
+            }
+            taken = self
+                .wake
+                .wait_timeout(taken, POLL_INTERVAL)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+/// Stops the jobs of [`ordered_jobs`] when the worker that holds it unwinds.
+struct StopOnPanic<'a> {
+    /// The stop flag of the jobs.
+    stop: &'a AtomicBool,
+    /// The window the other workers wait on.
+    window: &'a Window,
+}
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.stop.store(true, Ordering::Relaxed);
+            self.window.wake.notify_all();
+        }
+    }
+}
+
+/// Runs `work` for the indices `0..count` on one scope of `workers` threads and hands the results
+/// to `take` on the calling thread, in index order, as they complete.
+///
+/// A worker takes the next index from one counter, but starts it only while it lies within
+/// `window` indices of the first result `take` has not finished with, so at most `window` results
+/// exist ahead of the one being taken. `take` returns `false` to stop. Returns `false` when
+/// `cancel` was set, a job gave nothing or `take` stopped; `true` when every result was taken.
+/// A panic in `work` stops the other workers and is raised again here.
+///
+/// `take` sees the results in index order whatever the number of workers, so what it builds does
+/// not depend on timing.
+pub fn ordered_jobs<T: Send>(
+    count: usize,
+    (workers, window): (usize, usize),
+    cancel: &AtomicBool,
+    work: impl Fn(usize) -> Option<T> + Sync,
+    mut take: impl FnMut(usize, T) -> bool,
+) -> bool {
+    if count == 0 {
+        return true;
+    }
+    let workers = workers.clamp(1, count);
+    let window = window.max(1);
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let gate = Window {
+        taken: Mutex::new(0),
+        wake: Condvar::new(),
+    };
+    let (sender, receiver) = mpsc::channel::<(usize, Option<T>)>();
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let sender = sender.clone();
+            let (next, stop, gate, work, dispatch) = (&next, &stop, &gate, &work, &dispatch);
+            scope.spawn(move || {
+                // A worker logs to the subscriber of the thread that started the jobs.
+                let _logging = tracing::dispatcher::set_default(dispatch);
+                let _stop_on_panic = StopOnPanic { stop, window: gate };
+                loop {
+                    let position = next.fetch_add(1, Ordering::Relaxed);
+                    if position >= count || !gate.admit(position, window, (stop, cancel)) {
+                        break;
+                    }
+                    let result = work(position);
+                    let failed = result.is_none();
+                    if sender.send((position, result)).is_err() || failed {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(sender);
+        let mut waiting: Vec<Option<T>> = Vec::new();
+        waiting.resize_with(count, || None);
+        let mut at = 0_usize;
+        let done = loop {
+            if at == count {
+                break true;
+            }
+            let ready = loop {
+                if let Some(result) = waiting.get_mut(at).and_then(Option::take) {
+                    break Some(result);
+                }
+                match receiver.recv() {
+                    Ok((position, Some(result))) => {
+                        if let Some(slot) = waiting.get_mut(position) {
+                            *slot = Some(result);
+                        }
+                    }
+                    Ok((_, None)) | Err(_) => break None,
+                }
+            };
+            let Some(result) = ready else { break false };
+            if !take(at, result) {
+                break false;
+            }
+            at += 1;
+            gate.advance(at);
+        };
+        stop.store(true, Ordering::Relaxed);
+        gate.wake.notify_all();
+        done && !cancel.load(Ordering::Relaxed)
+    })
 }
 
 /// A sample count as `f32` (counts are far below 2^24, where `f32` is exact).
@@ -600,12 +778,19 @@ impl<'p> Loaded<'p> {
     /// the render's lighting needs finer (`refined`). A group whose rectangle is not the grid's
     /// rectangle of its index (another tile edge, another frame size) is left out, so a foreign
     /// cache simply loads nothing.
-    fn new(cache: &'p LeafCache, refined: Refinements, size: (u32, u32), tile: u32) -> Self {
+    fn new(
+        cache: &'p LeafCache,
+        refined: Refinements,
+        (size, tile): ((u32, u32), u32),
+        n_lambda: u32,
+    ) -> Self {
         let (columns, rows) = TileRect::grid(size, tile);
         let count = columns.saturating_mul(rows) as usize;
         let mut slots: Vec<Option<(usize, usize)>> = vec![None; count];
         for (b, batch) in cache.retained_batches().iter().enumerate() {
-            if batch.leaves.len() != batch.tiles.len() {
+            // A batch that is not one group per tile, or whose leaves name nodes past this
+            // render's spectral grid, is not this render's: its tiles are traced.
+            if !batch.is_well_formed() || !fits_nodes(std::slice::from_ref(batch), n_lambda) {
                 continue;
             }
             for (g, ((index, _), rect)) in batch.leaves.iter().zip(&batch.tiles).enumerate() {
@@ -692,7 +877,8 @@ struct Producer<'a, 'f, 'g, 'l> {
     frame: &'a BeamFrame<'f, 'g>,
     /// The beam tile edge.
     tile: u32,
-    /// The tree workers (a wave traces this many tiles at a time).
+    /// The tree workers of a chunk ([`ordered_jobs`]; at most this many tiles are traced ahead of
+    /// the one being added to the batch).
     threads: usize,
     /// The memory a batch may use ([`batch_share`] of the cap).
     share: u64,
@@ -949,37 +1135,6 @@ pub fn tile_budget(tile: u32, max_spp: u32) -> u64 {
 }
 
 impl<'l> Producer<'_, '_, '_, 'l> {
-    /// Traces the tiles `wave` (frame tile indices), in parallel and one thread each, and returns
-    /// them in the order of `wave` with the seconds the wave took; `None` when cancelled.
-    ///
-    /// Each tile is priced and admitted on the thread that traced it, the moment its tree is built
-    /// ([`admit_tile`]), so a tile over the share never waits unpriced with the rest of its wave.
-    fn trace_wave(&self, wave: &[u32]) -> Option<(Vec<TracedTile>, f64)> {
-        let (frame, tile, cancel, counter) =
-            (self.frame, self.tile, self.cancel, self.traced_tiles);
-        let share = self.share;
-        let started = Instant::now();
-        let tiles = run_jobs(wave.len(), self.threads, cancel, |job| {
-            let index = *wave.get(job)?;
-            let (leaves, stats, rect) =
-                frame.tile_leaves(usize::try_from(index).ok()?, tile, cancel)?;
-            counter.fetch_add(1, Ordering::Relaxed);
-            let cost = tile_cost(rect, &leaves);
-            Some(admit_tile(
-                TracedTile {
-                    index,
-                    rect,
-                    leaves,
-                    stats,
-                    cost,
-                    residual_only: false,
-                },
-                share,
-            ))
-        })?;
-        Some((tiles, started.elapsed().as_secs_f64()))
-    }
-
     /// Hands the preloaded `chunk` of batch `ordinal` over in parts that each fit the share,
     /// copying the leaves of one part at a time (the cache lends them until then). `false` when
     /// the receiver is gone.
@@ -1022,7 +1177,8 @@ impl<'l> Producer<'_, '_, '_, 'l> {
     }
 
     /// Hands over the chunk `chunk` of batch `ordinal`: from the preloaded cache when it holds
-    /// every tile, else traced wave by wave. A batch is closed early, before a tile that would
+    /// every tile, else traced on one scope of workers whose results are taken in tile order. A
+    /// batch is closed early, before a tile that would
     /// pass the share joins it, and a residual-only tile is a batch of its own; the cut depends
     /// on the estimates in tile order alone. `false` when cancelled or the receiver is gone.
     fn produce_chunk(&self, ordinal: u32, chunk: &[u32]) -> bool {
@@ -1037,42 +1193,71 @@ impl<'l> Producer<'_, '_, '_, 'l> {
             ordinal,
             ..OpenBatch::default()
         };
-        let mut carry: VecDeque<TracedTile> = VecDeque::new();
-        let mut waves = chunk.chunks(self.threads.max(1));
-        loop {
-            let Some(tile) = carry.pop_front() else {
-                let Some(wave) = waves.next() else { break };
-                let Some((tiles, seconds)) = self.trace_wave(wave) else {
-                    return false;
-                };
-                open.seconds += seconds;
-                carry.extend(tiles);
-                continue;
-            };
-            let joins = !open.residual_only
-                && !tile.residual_only
-                && fits_share(open.cost, tile.cost, self.share);
-            if !open.tiles.is_empty() && !joins {
-                tracing::debug!(
-                    target: LOG_TARGET,
-                    batch = ordinal,
-                    bytes = open.cost,
-                    share = self.share,
-                    "beam batch handed over early for the memory cap"
-                );
-                if !self.hand_over(open.close(false)) {
-                    return false;
+        // Each tile is priced and admitted on the thread that traced it, the moment its tree is
+        // built ([`admit_tile`]), so a tile over the share never waits unpriced.
+        let (frame, tile_edge, cancel, counter, share) = (
+            self.frame,
+            self.tile,
+            self.cancel,
+            self.traced_tiles,
+            self.share,
+        );
+        let trace = |position: usize| -> Option<(TracedTile, f64)> {
+            let index = *chunk.get(position)?;
+            let began = Instant::now();
+            let (leaves, stats, rect) =
+                frame.tile_leaves(usize::try_from(index).ok()?, tile_edge, cancel)?;
+            counter.fetch_add(1, Ordering::Relaxed);
+            let cost = tile_cost(rect, &leaves);
+            let traced = admit_tile(
+                TracedTile {
+                    index,
+                    rect,
+                    leaves,
+                    stats,
+                    cost,
+                    residual_only: false,
+                },
+                share,
+            );
+            Some((traced, began.elapsed().as_secs_f64()))
+        };
+        let workers = self.threads.max(1);
+        // The tree seconds are the workers' tracing time spread over the workers that shared it.
+        let spread = ratio_count(workers.min(chunk.len()).max(1));
+        let finished = ordered_jobs(
+            chunk.len(),
+            (workers, workers),
+            cancel,
+            trace,
+            |_, (tile, seconds)| {
+                open.seconds += seconds / spread;
+                let joins = !open.residual_only
+                    && !tile.residual_only
+                    && fits_share(open.cost, tile.cost, share);
+                if !open.tiles.is_empty() && !joins {
+                    tracing::debug!(
+                        target: LOG_TARGET,
+                        batch = ordinal,
+                        bytes = open.cost,
+                        share,
+                        "beam batch handed over early for the memory cap"
+                    );
+                    if !self.hand_over(open.close(false)) {
+                        return false;
+                    }
                 }
-            }
-            open.push(tile);
-        }
-        self.hand_over(open.close(true))
+                open.push(tile);
+                true
+            },
+        );
+        finished && self.hand_over(open.close(true))
     }
 }
 
 /// Makes `tile` residual-only when its estimate alone passes `share`: its beams are dropped,
 /// and the residual covers its pixels. Called as each tree is built, so the leaves of an
-/// over-share tile are freed before the rest of the wave finishes.
+/// over-share tile are freed before the tiles traced beside it finish.
 fn admit_tile(mut tile: TracedTile, share: u64) -> TracedTile {
     if tile.cost > share {
         tracing::debug!(
@@ -1083,6 +1268,10 @@ fn admit_tile(mut tile: TracedTile, share: u64) -> TracedTile {
             "beam tile over the memory cap, its beams go to the residual"
         );
         tile.leaves = Vec::new();
+        // The leaves are gone: the counter holds the leaves the batch keeps.
+        tile.stats.leaves = 0;
+        // One drop per tile; the energy of the dropped leaves is not summed.
+        tile.stats.record_drop(DropReason::MemoryCap, 0.0);
         tile.cost = tile_cost(tile.rect, &[]);
         tile.residual_only = true;
     }
@@ -1186,7 +1375,8 @@ impl<'h> Tracker<'h> {
         Duration::try_from_secs_f64(left.max(0.0)).ok()
     }
 
-    /// Reports the state: never below the last report, never 1 before [`Tracker::finish`].
+    /// Reports the state: never below the last report. It reaches 1 once every batch is finished;
+    /// [`Tracker::finish`] then makes 1 the last report.
     ///
     /// The phase is [`BeamPhase::Tracing`] until every tile's tree is traced and
     /// [`BeamPhase::Finishing`] from then on (beam guide §12.4: two phases, in that order). The
@@ -1385,16 +1575,15 @@ struct EngineRun {
     offset: Vec<Vec3>,
     /// The residual.
     residual: BatchResidual,
-    /// The counters of the fragment stage (fragments shaded, pieces, fragment-cap drops).
+    /// The counters of the fragment stage (the fragments shaded; the piece and fragment-cap
+    /// counters are reserved and stay zero).
     fragments: BeamStats,
     /// The engine's name, for the log.
     engine: String,
 }
 
 impl EngineRun {
-    /// A piece of `pixels` pixels with nothing in it: what a piece gets when even the CPU engine
-    /// refused it (a batch tile off the adaptive grid; the pipeline cuts on the grid, so this is a
-    /// guard, not a path).
+    /// A piece of `pixels` pixels with nothing in it: the residual of a render without one.
     fn empty(pixels: usize) -> Self {
         Self {
             offset: vec![Vec3::ZERO; pixels],
@@ -1423,10 +1612,13 @@ enum Attempt {
 /// Why the engine side stopped before the last batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stop {
-    /// The cancel token was observed set (or the producer failed).
+    /// The cancel token was observed set.
     Cancelled,
     /// The residual-share rule abandoned the beam render ([`BeamOff::ResidualTooLarge`]).
     Declined,
+    /// No engine, the CPU fallback included, could finish a batch, or the producer ended before
+    /// the last batch without the cancel token ([`BeamOff::Unavailable`]).
+    Failed,
 }
 
 /// A piece of a batch: tiles and their leaves, small enough for the memory cap.
@@ -1577,12 +1769,12 @@ fn run_on_engines(
         if cancel.load(Ordering::Relaxed) {
             return Err(Stop::Cancelled);
         }
-        let usable: Vec<bool> = failed
+        let unusable: Vec<bool> = failed
             .iter()
             .zip(&skipped)
             .map(|(&down, &skip)| down || skip)
             .collect();
-        let slot = assign(index, &usable);
+        let slot = assign(index, &unusable);
         let engine: &dyn BeamEngine = slot
             .and_then(|e| ctx.engines.get(e))
             .map_or(ctx.fallback, |boxed| &**boxed);
@@ -1600,8 +1792,7 @@ fn run_on_engines(
                     "packed kept index over the memory cap, the batch goes to the next engine"
                 );
                 let Some(mark) = slot.and_then(|e| skipped.get_mut(e)) else {
-                    let pixels = piece.tiles.iter().map(|rect| rect.pixel_count()).sum();
-                    return Ok(EngineRun::empty(pixels));
+                    return Err(Stop::Failed);
                 };
                 *mark = true;
                 continue;
@@ -1640,7 +1831,7 @@ fn run_on_engines(
                 };
                 match slot.and_then(|e| marks.get_mut(e)) {
                     Some(mark) => *mark = true,
-                    None => return Ok(EngineRun::empty(batch.pixel_count())),
+                    None => return Err(Stop::Failed),
                 }
             }
         }
@@ -1882,15 +2073,16 @@ fn consume(
             Err(RecvTimeoutError::Disconnected) => {
                 // The producer ends without the token only when it failed; the caller must not
                 // take that for a cancel.
-                if !cancel.load(Ordering::Relaxed) {
-                    tracing::warn!(
-                        target: LOG_TARGET,
-                        finished,
-                        batches,
-                        "the beam producer stopped before the last batch"
-                    );
+                if cancel.load(Ordering::Relaxed) {
+                    return stopped(Stop::Cancelled);
                 }
-                return stopped(Stop::Cancelled);
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    finished,
+                    batches,
+                    "the beam producer stopped before the last batch"
+                );
+                return stopped(Stop::Failed);
             }
         };
         let started = Instant::now();
@@ -2165,6 +2357,14 @@ fn render_accum(
         .preloaded
         .and_then(|cache| cache.refinements(scene, input.beam, (&frame, tile), cancel))
         .unwrap_or_default();
+    if refined.unrefined_leaves() > 0 {
+        tracing::debug!(
+            target: LOG_TARGET,
+            unrefined_leaves = refined.unrefined_leaves(),
+            refinement_beams = refined.stats().beams,
+            "preloaded leaves that cannot be retraced stay at their coarse tolerance"
+        );
+    }
     let accum = if tile_ordered {
         Accum::tiled(size, tile, &tiles)
     } else {
@@ -2204,8 +2404,12 @@ fn render_accum(
         (run, refined, accum),
         cancel,
     );
-    if stop == Some(Stop::Declined) {
-        return Err(BeamOff::ResidualTooLarge);
+    match stop {
+        Some(Stop::Declined) => return Err(BeamOff::ResidualTooLarge),
+        // No engine could finish a batch, or the producer ended without the token: the image would
+        // be partial, so the caller renders without beams instead.
+        Some(Stop::Failed) => return Err(BeamOff::Unavailable),
+        Some(Stop::Cancelled) | None => {}
     }
     Ok((accum, tiles))
 }
@@ -2226,7 +2430,8 @@ fn run_pipeline(
         preloaded,
         ..
     } = run;
-    let loaded = preloaded.map(|cache| Loaded::new(cache, refined, ctx.size, ctx.tile));
+    let loaded = preloaded
+        .map(|cache| Loaded::new(cache, refined, (ctx.size, ctx.tile), ctx.frame.n_lambda()));
     let chunk = ctx.settings.batch_tiles.max(1) as usize;
     let chunks: Vec<&[u32]> = tiles.chunks(chunk).collect();
     tracing::debug!(
@@ -2302,6 +2507,11 @@ fn run_pipeline(
     match stop {
         Some(Stop::Cancelled) => log_cancel(cancel, consumer_stopped),
         Some(Stop::Declined) => {}
+        Some(Stop::Failed) => tracing::error!(
+            target: LOG_TARGET,
+            "the beam render ended before its last batch: no engine could finish a batch or the \
+             producer stopped; the beam render is abandoned"
+        ),
         None => tracker.finish(),
     }
     (state.accum, stop)
@@ -2324,5 +2534,122 @@ fn log_cancel(cancel: &AtomicBool, consumer_stopped: Instant) {
             target: LOG_TARGET,
             "the beam render ended before its last batch without the cancel token; the image is incomplete"
         );
+    }
+}
+
+#[cfg(test)]
+#[cfg(all(feature = "beam", beam_tests))]
+mod ordered_jobs_tests {
+    //! The tree workers of a chunk: one scope, results taken in order, a bounded look-ahead.
+
+    use std::{
+        collections::HashSet,
+        sync::{
+            Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+    };
+
+    use super::{AbortOnPanic, ordered_jobs};
+
+    #[test]
+    fn results_are_taken_in_order_within_the_window_on_a_fixed_set_of_threads() {
+        let count = 64;
+        let (workers, window) = (4, 4);
+        let started = AtomicUsize::new(0);
+        let taken = AtomicUsize::new(0);
+        let widest = AtomicUsize::new(0);
+        let threads = Mutex::new(HashSet::new());
+        let mut order = Vec::new();
+        let done = ordered_jobs(
+            count,
+            (workers, window),
+            &AtomicBool::new(false),
+            |index| {
+                threads
+                    .lock()
+                    .expect("no panic")
+                    .insert(std::thread::current().id());
+                // Jobs started and not yet taken: never more than the window.
+                let ahead =
+                    started.fetch_add(1, Ordering::SeqCst) + 1 - taken.load(Ordering::SeqCst);
+                widest.fetch_max(ahead, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_micros(
+                    200 * (1 + (index % 3) as u64),
+                ));
+                Some(index)
+            },
+            |position, result| {
+                assert_eq!(position, result);
+                order.push(result);
+                taken.fetch_add(1, Ordering::SeqCst);
+                true
+            },
+        );
+        assert!(done);
+        assert_eq!(order, (0..count).collect::<Vec<_>>());
+        assert!(widest.load(Ordering::SeqCst) <= window);
+        // One scope: at most `workers` threads ran jobs, not one thread per job or per wave.
+        assert!(threads.lock().expect("no panic").len() <= workers);
+    }
+
+    #[test]
+    fn a_stop_from_the_taker_and_a_missing_result_end_the_jobs() {
+        let cancel = AtomicBool::new(false);
+        let mut seen = 0;
+        assert!(!ordered_jobs(32, (3, 3), &cancel, Some, |_, _| {
+            seen += 1;
+            seen < 5
+        },));
+        assert_eq!(seen, 5);
+        let none = ordered_jobs(
+            8,
+            (2, 2),
+            &cancel,
+            |index| (index != 3).then_some(index),
+            |_, _| true,
+        );
+        assert!(!none);
+    }
+
+    #[test]
+    fn a_panicking_worker_stops_the_others_and_is_raised_again() {
+        let ran = AtomicUsize::new(0);
+        let outcome = std::panic::catch_unwind(|| {
+            ordered_jobs(
+                1000,
+                (4, 4),
+                &AtomicBool::new(false),
+                |index| {
+                    assert!(index != 0, "the first job fails");
+                    ran.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    Some(index)
+                },
+                |_, _| true,
+            )
+        });
+        assert!(outcome.is_err());
+        // The other workers stopped long before the 1000 jobs were done.
+        assert!(ran.load(Ordering::SeqCst) < 100);
+    }
+
+    #[test]
+    fn run_jobs_stops_the_other_workers_after_a_panic() {
+        let ran = AtomicUsize::new(0);
+        let outcome = std::panic::catch_unwind(|| {
+            super::run_jobs(1000, 4, &AtomicBool::new(false), |index| {
+                assert!(index != 0, "the first job fails");
+                ran.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                Some(index)
+            })
+        });
+        assert!(outcome.is_err());
+        assert!(ran.load(Ordering::SeqCst) < 100);
+        // The guard sets its flag only while unwinding.
+        let flag = AtomicBool::new(false);
+        drop(AbortOnPanic(&flag));
+        assert!(!flag.load(Ordering::SeqCst));
     }
 }

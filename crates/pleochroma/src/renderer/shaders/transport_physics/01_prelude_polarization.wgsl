@@ -37,7 +37,7 @@ const PI: f32 = 3.14159265358979323846;
 // MODE_COUPLING_STREAM/FROSTED_DIR_U_STREAM/FROSTED_DIR_V_STREAM) and the frosted
 // r_unpol clamp bounds (R_UNPOL_MIN/R_UNPOL_MAX).
 //
-// Defined here because `apply_frosted_bounce` below needs them in every unit that
+// Defined here because the bounce code and the Tier 2 kernels need them in every unit that
 // concatenates this file. WGSL rejects a duplicate top-level identifier, so each constant
 // has exactly one definition.
 const FRESNEL_BRANCH_STREAM: u32 = 0x9e3779b1u;
@@ -196,12 +196,13 @@ fn polarization_azimuth(s: vec4<f32>) -> f32 {
     return 0.5 * atan2(s.z, s.y);
 }
 
+// A unit vector perpendicular to `n`: `n` with its component along x (y when x dominates)
+// removed. The one perpendicular-basis construction of the shader (CPU `perpendicular_basis`,
+// `stable_orthonormal_basis`, `frosted_orthonormal_basis`).
 fn arbitrary_perpendicular(n: vec3<f32>) -> vec3<f32> {
-    var a: vec3<f32>;
+    var a = vec3<f32>(1.0, 0.0, 0.0);
     if (abs(n.x) > 0.9) {
         a = vec3<f32>(0.0, 1.0, 0.0);
-    } else {
-        a = vec3<f32>(1.0, 0.0, 0.0);
     }
     return normalize_or_zero(a - n * dot(n, a));
 }
@@ -210,7 +211,7 @@ fn arbitrary_perpendicular(n: vec3<f32>) -> vec3<f32> {
 fn electric_field_direction(s: vec4<f32>, s_axis: vec3<f32>, propagation_dir: vec3<f32>) -> vec3<f32> {
     let k_hat = normalize_or_zero(propagation_dir);
     let s_raw = s_axis - k_hat * dot(k_hat, s_axis);
-    var s_hat: vec3<f32>;
+    var s_hat = vec3<f32>(0.0, 0.0, 0.0);
     if (dot(s_raw, s_raw) > 1e-8) {
         s_hat = normalize(s_raw);
     } else {
@@ -230,16 +231,10 @@ fn electric_field_direction(s: vec4<f32>, s_axis: vec3<f32>, propagation_dir: ve
 // for an isotropic material -- see `spectral_transport.wgsl`'s header comment).
 // ---------------------------------------------------------------------------------
 
-// The same construction as `arbitrary_perpendicular` (CPU `stable_orthonormal_basis`). Kept as
-// its own function to mirror the CPU name at each call site.
+// `arbitrary_perpendicular` under the CPU name `stable_orthonormal_basis`, kept to mirror it at
+// each call site.
 fn stable_orthonormal_basis_t(n: vec3<f32>) -> vec3<f32> {
-    var a: vec3<f32>;
-    if (abs(n.x) > 0.9) {
-        a = vec3<f32>(0.0, 1.0, 0.0);
-    } else {
-        a = vec3<f32>(1.0, 0.0, 0.0);
-    }
-    return normalize_or_zero(a - n * dot(n, a));
+    return arbitrary_perpendicular(n);
 }
 
 fn ordinary_eigen_polarization(wave_normal: vec3<f32>, c_axis: vec3<f32>) -> vec3<f32> {
@@ -262,29 +257,9 @@ fn quadratic_form(alpha_o: f32, alpha_e: f32, a1: vec3<f32>, a2: vec3<f32>, c: v
     return alpha_o * (l0 * l0) + alpha_o * (l1 * l1) + alpha_e * (l2 * l2);
 }
 
-fn pleochroic_channel_alpha(
-    alpha_o: f32,
-    alpha_e: f32,
-    c_axis: vec3<f32>,
-    s_axis: vec3<f32>,
-    propagation_dir: vec3<f32>,
-    eigen_a: vec3<f32>,
-    eigen_b: vec3<f32>,
-    s: vec4<f32>,
-) -> f32 {
-    let c = normalize_or_zero(c_axis);
-    let a1 = stable_orthonormal_basis_t(c);
-    let a2 = cross(c, a1);
-    let e_hat = electric_field_direction(s, s_axis, propagation_dir);
-    let alpha_polarized = quadratic_form(alpha_o, alpha_e, a1, a2, c, e_hat);
-    let alpha_unpolarized = 0.5 * (quadratic_form(alpha_o, alpha_e, a1, a2, c, eigen_a) + quadratic_form(alpha_o, alpha_e, a1, a2, c, eigen_b));
-    let p = clamp(degree_of_polarization(s), 0.0, 1.0);
-    return fma(p, alpha_polarized - alpha_unpolarized, alpha_unpolarized);
-}
-
 // optics::raytracer::absorption::channel_absorption_alphas_assigned's isotropic branch:
 // the plain midpoint of the two eigenmode quadratic forms, with no dependence on the
-// Stokes state (the unpolarized limit of `pleochroic_channel_alpha`).
+// Stokes state.
 fn isotropic_channel_alpha(
     alpha_o: f32,
     alpha_e: f32,
@@ -300,15 +275,13 @@ fn isotropic_channel_alpha(
 
 // ---------------------------------------------------------------------------------
 // optics::birefringence::{effective_extraordinary_index, walk_off_angle,
-// extraordinary_poynting_dir} and optics::raytracer::{theta_c_for_bounce,
-// per_channel_uniaxial_indices}. `per_channel_uniaxial_index` is one channel of the CPU's
-// per-channel loop; WGSL callers loop over the channels themselves.
+// extraordinary_poynting_dir} and optics::raytracer::theta_c_for_bounce. WGSL callers loop
+// over the channels themselves.
 //
 // `theta_c_for_bounce` omits the CPU's `is_biaxial` parameter and always takes the
-// `!inside_gem && is_anisotropic` branch. For a biaxial material its result, and that of
-// `per_channel_uniaxial_index`, is never read: `transport_main` takes the medium index from
-// the biaxial mode arrays instead. The value stays finite, so the unused result cannot carry
-// a NaN.
+// `!inside_gem && is_anisotropic` branch. For a biaxial material its result is never read:
+// `transport_main` takes the medium index from the biaxial mode arrays instead. The value stays
+// finite, so the unused result cannot carry a NaN.
 // ---------------------------------------------------------------------------------
 
 fn effective_extraordinary_index(n_o: f32, n_e: f32, theta: f32) -> f32 {
@@ -334,9 +307,9 @@ fn effective_extraordinary_index_sc(n_o: f32, n_e: f32, sin_t: f32, cos_t: f32) 
     return (n_o * n_e) / sqrt(denom_sq);
 }
 
-// `BirefringenceParams::walk_off_from_sin_cos`: the walk-off from sin/cos of theta
+// `BirefringenceParams::walk_off_tan`: the tangent of the walk-off angle from sin/cos of theta
 // directly, so callers that already hold cos(theta) skip the lossy acos -> sin/cos trip.
-fn walk_off_from_sin_cos(n_o: f32, n_e: f32, sin_t: f32, cos_t: f32) -> f32 {
+fn walk_off_tan(n_o: f32, n_e: f32, sin_t: f32, cos_t: f32) -> f32 {
     if (abs(n_o - n_e) < 1e-5) {
         return 0.0;
     }
@@ -344,8 +317,12 @@ fn walk_off_from_sin_cos(n_o: f32, n_e: f32, sin_t: f32, cos_t: f32) -> f32 {
     let n_e2 = n_e * n_e;
     let numer = (n_o2 - n_e2) * sin_t * cos_t;
     let denom = max(fma(n_e2 * cos_t, cos_t, n_o2 * sin_t * sin_t), 1e-6);
-    let tan_rho = numer / denom;
-    return atan(tan_rho);
+    return numer / denom;
+}
+
+// `BirefringenceParams::walk_off_from_sin_cos`: the walk-off angle, `atan` of the tangent above.
+fn walk_off_from_sin_cos(n_o: f32, n_e: f32, sin_t: f32, cos_t: f32) -> f32 {
+    return atan(walk_off_tan(n_o, n_e, sin_t, cos_t));
 }
 
 fn walk_off_angle(n_o: f32, n_e: f32, theta: f32) -> f32 {
@@ -353,18 +330,18 @@ fn walk_off_angle(n_o: f32, n_e: f32, theta: f32) -> f32 {
 }
 
 // The optic axis is a director (S(c) == S(-c)), so `c_axis` is folded onto the wave normal's
-// hemisphere via `sign` and the tilt is negated on that branch. `theta`/`delta` use the
+// hemisphere via `sign` and the tilt is negated on that branch. `theta`/`tan_rho` use the
 // unsigned `|cos_theta|` and do not depend on the branch; `c_proj` is built from the signed
-// `cos_theta`.
+// `cos_theta`. The walk-off angle enters only through its tangent (`inv` is its cosine).
 fn extraordinary_poynting_dir(wave_normal: vec3<f32>, c_axis: vec3<f32>, n_o: f32, n_e: f32) -> vec3<f32> {
     let cos_theta = clamp(dot(wave_normal, c_axis), -1.0, 1.0);
     let abs_cos = abs(cos_theta);
     // sin(theta) from the cosine directly (no acos round trip), factored to avoid
     // cancellation near 1.
     let sin_t = sqrt(max((1.0 - abs_cos) * (1.0 + abs_cos), 0.0));
-    let delta = walk_off_from_sin_cos(n_o, n_e, sin_t, abs_cos);
+    let tan_rho = walk_off_tan(n_o, n_e, sin_t, abs_cos);
 
-    if (abs(delta) < 1e-5) {
+    if (abs(tan_rho) < 1e-5) {
         return wave_normal;
     }
 
@@ -377,10 +354,12 @@ fn extraordinary_poynting_dir(wave_normal: vec3<f32>, c_axis: vec3<f32>, n_o: f3
         sign = -1.0;
     }
 
-    return normalize(wave_normal * cos(delta) - sign * c_proj * sin(delta));
+    let inv = 1.0 / sqrt(fma(tan_rho, tan_rho, 1.0));
+    return normalize(wave_normal * inv - sign * c_proj * (tan_rho * inv));
 }
 
 // optics::raytracer::theta_c_for_bounce. `is_biaxial` is omitted; see the section header above.
+// Returns (sin, cos) of the angle between the wave normal and the optic axis.
 //
 // Takes the hero e-index `n_e_hero_seed`, computed once per ray by the caller: via
 // `extraordinary_dispersion_evaluate` when the material has an independent e-ray curve, else
@@ -394,10 +373,10 @@ fn theta_c_for_bounce(
     c_axis: vec3<f32>,
     n_o_hero_seed: f32,
     n_e_hero_seed: f32,
-) -> f32 {
+) -> vec2<f32> {
     if (!inside_gem && is_anisotropic) {
         var n_guess = n_o_hero_seed;
-        var theta: f32 = 0.0;
+        var sin_cos_theta = vec2<f32>(0.0, 1.0);
         for (var i: u32 = 0u; i < 2u; i = i + 1u) {
             let eta_guess = 1.0 / n_guess;
             let sin2_t_guess = eta_guess * eta_guess * fma(-cos_i, cos_i, 1.0);
@@ -407,12 +386,12 @@ fn theta_c_for_bounce(
             let cos_t_guess = sqrt(max(1.0 - sin2_t_guess, 0.0));
             let wave_dir_guess = normalize(eta_guess * ray_dir + fma(eta_guess, cos_i, -cos_t_guess) * normal);
             let cos_theta_wave = abs(clamp(dot(wave_dir_guess, c_axis), -1.0, 1.0));
-            theta = atan2(sqrt(max((1.0 - cos_theta_wave) * (1.0 + cos_theta_wave), 0.0)), cos_theta_wave);
-            n_guess = effective_extraordinary_index(n_o_hero_seed, n_e_hero_seed, theta);
+            sin_cos_theta = vec2<f32>(sqrt(max((1.0 - cos_theta_wave) * (1.0 + cos_theta_wave), 0.0)), cos_theta_wave);
+            n_guess = effective_extraordinary_index_sc(n_o_hero_seed, n_e_hero_seed, sin_cos_theta.x, sin_cos_theta.y);
         }
-        return theta;
+        return sin_cos_theta;
     } else {
         let cos_ray = abs(clamp(dot(ray_dir, c_axis), -1.0, 1.0));
-        return atan2(sqrt(max((1.0 - cos_ray) * (1.0 + cos_ray), 0.0)), cos_ray);
+        return vec2<f32>(sqrt(max((1.0 - cos_ray) * (1.0 + cos_ray), 0.0)), cos_ray);
     }
 }

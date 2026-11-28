@@ -1,8 +1,9 @@
-//! The percentile tables and the branch summary at the end of a census.
+//! The percentile tables, the look tables and the branch summary at the end of a census.
 //!
 //! A percentile is the nearest-rank one: the value at rank `ceil(p n / 100)` of the sorted
 //! figures, so the 100th is the maximum and no value is interpolated. Only rows whose
-//! `census_status` is `valid` count: the others have no measured shape.
+//! `census_status` is `valid` count: the others have no measured shape. A look table counts
+//! the rows whose `status` is `valid`: only those have a result a cutter could apply.
 
 use super::rows::Row;
 use pleochroma_cut_core::meet_preservation::PreservationPolicy;
@@ -92,6 +93,34 @@ pub(super) struct BranchSummary {
     pub library_mismatch: usize,
 }
 
+/// How the results of one mode keep the look of the designs they started from.
+///
+/// Counted over the rows whose `status` is `valid` and whose look was measured.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct LookTable {
+    /// `shift` or `optimize`.
+    pub mode: &'static str,
+    /// Rows counted.
+    pub n: usize,
+    /// Rows with every share within its allowance and every row in order.
+    pub kept: usize,
+    /// Rows with a share past its allowance.
+    pub share_over: usize,
+    /// Rows with at least one pair of rows out of order.
+    pub order_swapped: usize,
+    /// The 50th percentile of the largest share change, in units of its allowance.
+    pub p50: Option<f64>,
+    /// The 90th percentile.
+    pub p90: Option<f64>,
+    /// The 95th percentile.
+    pub p95: Option<f64>,
+    /// The 100th percentile (the maximum).
+    pub p100: Option<f64>,
+    /// Rows with a proportion past the keep-look bounds of Optimize, by the proportion
+    /// furthest past.
+    pub shape_over: BTreeMap<String, usize>,
+}
+
 /// Everything the end of a census prints.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct Summary {
@@ -103,6 +132,8 @@ pub(super) struct Summary {
     pub statuses: BTreeMap<String, usize>,
     /// The percentile tables.
     pub tables: Vec<Table>,
+    /// The look tables, one for each mode with a measured row.
+    pub look: Vec<LookTable>,
     /// The branch summary.
     pub branch: BranchSummary,
 }
@@ -138,6 +169,54 @@ fn tables(rows: &[Row]) -> Vec<Table> {
                 over_limit: values.iter().filter(|value| **value > limit).count(),
             });
         }
+    }
+    tables
+}
+
+fn look_tables(rows: &[Row]) -> Vec<LookTable> {
+    let mut tables = Vec::new();
+    for (mode, _) in MODES {
+        let measured: Vec<&Row> = rows
+            .iter()
+            .filter(|row| {
+                row.text("mode") == mode
+                    && row.text("status") == "valid"
+                    && matches!(row.text("look_status"), "kept" | "changed")
+            })
+            .collect();
+        if measured.is_empty() {
+            continue;
+        }
+        let mut ratios: Vec<f64> = measured
+            .iter()
+            .filter_map(|row| row.num("look_share_ratio"))
+            .collect();
+        ratios.sort_by(f64::total_cmp);
+        let mut shape_over: BTreeMap<String, usize> = BTreeMap::new();
+        for row in &measured {
+            let shape = row.text("look_shape");
+            if !shape.is_empty() {
+                *shape_over.entry(shape.to_string()).or_default() += 1;
+            }
+        }
+        tables.push(LookTable {
+            mode,
+            n: measured.len(),
+            kept: measured
+                .iter()
+                .filter(|row| row.text("look_status") == "kept")
+                .count(),
+            share_over: ratios.iter().filter(|ratio| **ratio > 1.0).count(),
+            order_swapped: measured
+                .iter()
+                .filter(|row| row.num("look_order_swaps").is_some_and(|swaps| swaps > 0.0))
+                .count(),
+            p50: percentile(&ratios, 50),
+            p90: percentile(&ratios, 90),
+            p95: percentile(&ratios, 95),
+            p100: percentile(&ratios, 100),
+            shape_over,
+        });
     }
     tables
 }
@@ -189,6 +268,7 @@ pub(super) fn summarize(rows: &[Row]) -> Summary {
         designs: rows.iter().map(design_id).collect::<BTreeSet<_>>().len(),
         statuses,
         tables: tables(rows),
+        look: look_tables(rows),
         branch: branch_summary(rows),
     }
 }
@@ -238,6 +318,54 @@ mod tests {
             summary.tables.len(),
             5,
             "no optimize rows, no optimize tables"
+        );
+    }
+
+    fn look_row(mode: &str, status: &str, look: &str, ratio: f64, swaps: usize) -> Row {
+        let mut row = Row::new();
+        row.set("source", Cell::text("file"));
+        row.set("key", Cell::text("a"));
+        row.set("mode", Cell::text(mode));
+        row.set("status", Cell::text(status));
+        row.set("look_status", Cell::text(look));
+        row.set("look_share_ratio", Cell::num(ratio));
+        row.set("look_order_swaps", Cell::int(swaps));
+        row
+    }
+
+    #[test]
+    fn the_look_table_counts_the_valid_rows_of_each_mode() {
+        let mut deep = look_row("shift", "valid", "kept", 0.5, 0);
+        deep.set("look_shape", Cell::text("pavilion"));
+        let rows = vec![
+            look_row("shift", "valid", "kept", 0.25, 0),
+            deep,
+            look_row("shift", "valid", "changed", 1.5, 0),
+            look_row("shift", "valid", "changed", 0.75, 2),
+            // Not counted: no result to apply, and a look that could not be read.
+            look_row("shift", "invalid", "changed", 9.0, 4),
+            look_row("shift", "valid", "not_measured", 0.0, 0),
+            look_row("optimize", "valid", "changed", 2.0, 1),
+        ];
+        let look = summarize(&rows).look;
+        assert_eq!(look.len(), 2, "one table for each mode with a measured row");
+        let shift = &look[0];
+        assert_eq!((shift.mode, shift.n, shift.kept), ("shift", 4, 2));
+        assert_eq!((shift.share_over, shift.order_swapped), (1, 1));
+        assert_eq!((shift.p50, shift.p100), (Some(0.5), Some(1.5)));
+        assert_eq!(shift.shape_over.get("pavilion"), Some(&1));
+        let optimize = &look[1];
+        assert_eq!(
+            (optimize.mode, optimize.n, optimize.kept),
+            ("optimize", 1, 0)
+        );
+        assert!(optimize.shape_over.is_empty());
+
+        assert!(
+            summarize(&[shift_row("1", 0.0, "none", 0.0)])
+                .look
+                .is_empty(),
+            "no measured look, no table"
         );
     }
 

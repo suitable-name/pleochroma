@@ -34,9 +34,23 @@ pub const TRAY_ALBEDO_BLACK: f32 = 0.02;
 /// 0.012 sr), so the tray does not wobble while the light is dragged.
 pub(super) const IRRADIANCE_SAMPLES: u32 = 32_768;
 
-/// The last `(preset, yaw bits, pitch bits, value)` computed; one entry is enough because the
-/// light pose changes rarely relative to frames.
-static CACHE: Mutex<Option<(LightingPreset, u32, u32, f32)>> = Mutex::new(None);
+/// One computed `(preset, yaw bits, pitch bits, value)`.
+type CacheEntry = (LightingPreset, u32, u32, f32);
+
+/// How many recent values the cache keeps: a render that alternates between a few presets or
+/// poses (a comparison, a preview beside a final) recomputes nothing.
+const CACHE_ENTRIES: usize = 4;
+
+/// The most recent values, filled round-robin.
+struct Cache {
+    entries: [Option<CacheEntry>; CACHE_ENTRIES],
+    next: usize,
+}
+
+static CACHE: Mutex<Cache> = Mutex::new(Cache {
+    entries: [None; CACHE_ENTRIES],
+    next: 0,
+});
 
 /// Direction `index` of the upper-hemisphere spiral, `y = (index + 0.5) / N`, `phi = index *
 /// golden angle` (equal-area: every direction carries `2 pi / N` sr).
@@ -91,18 +105,28 @@ fn irradiance_over_pi_uncached(preset: LightingPreset, light_yaw: f32, light_pit
 ///
 /// The rig's irradiance on an upward plane at exposure 1, observer off, divided by pi.
 ///
-/// Cached (one entry, keyed by the preset and the pose's bits); a pure function of its inputs.
+/// Cached (the last few values, keyed by the preset and the pose's bits); a pure function of its
+/// inputs, so two threads that miss together store the same value.
 #[must_use]
 pub fn rig_irradiance_over_pi(preset: LightingPreset, light_yaw: f32, light_pitch: f32) -> f32 {
     let (yaw_bits, pitch_bits) = (light_yaw.to_bits(), light_pitch.to_bits());
-    let hit = (*CACHE.lock().unwrap_or_else(PoisonError::into_inner))
-        .filter(|entry| entry.0 == preset && entry.1 == yaw_bits && entry.2 == pitch_bits);
-    if let Some((_, _, _, value)) = hit {
+    let hit = {
+        let cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        cache
+            .entries
+            .iter()
+            .flatten()
+            .find(|entry| entry.0 == preset && entry.1 == yaw_bits && entry.2 == pitch_bits)
+            .map(|entry| entry.3)
+    };
+    if let Some(value) = hit {
         return value;
     }
     let value = irradiance_over_pi_uncached(preset, light_yaw, light_pitch);
-    *CACHE.lock().unwrap_or_else(PoisonError::into_inner) =
-        Some((preset, yaw_bits, pitch_bits, value));
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    let slot = cache.next;
+    cache.entries[slot] = Some((preset, yaw_bits, pitch_bits, value));
+    cache.next = (slot + 1) % CACHE_ENTRIES;
     value
 }
 

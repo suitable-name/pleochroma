@@ -98,32 +98,35 @@ fn the_meet_point_brilliants_girdle_line_is_within_its_window_where_its_band_is_
 }
 
 #[test]
-fn pentalumes_unlevel_line_reads_as_a_range_everywhere() {
+fn pentalumes_unlevel_line_reads_as_one_figure_marked_not_level() {
     let mut design = opened(PENTALUME);
     let (reading, _) = reading_of(&design);
     assert!(!reading.is_level());
-    // 0.054 to 0.085 units across a width of 2.13.
+    // The girdle at the line corners that have a top and a bottom over one place: where G1 meets
+    // G2, P3 raises the bottom line and C3 lowers the top line, and every such corner reads 0.054
+    // units across a width of 2.13. The 0.085 of the bound (highest top over lowest bottom) pairs
+    // corners that are not one place, so it is no thickness the girdle has.
     let (thinnest, thickest) = reading.percents();
     assert!((thinnest - 2.535).abs() < 0.01, "{reading:?}");
-    assert!((thickest - 3.991).abs() < 0.01, "{reading:?}");
+    assert!((thickest - 2.535).abs() < 0.01, "{reading:?}");
     assert!((reading.judged_percent() - thinnest).abs() < 1e-12);
-    assert_eq!(reading.percent_text(), "2.5\u{2013}4.0%");
-    assert_eq!(reading.width_text(), "2.5\u{2013}4.0% of width (not level)");
+    assert_eq!(reading.percent_text(), "2.5%");
+    assert_eq!(reading.width_text(), "2.5% of width (not level)");
     assert_eq!(
         reading.thickness_text(Some(10.0 / 2.13)),
-        "0.254\u{2013}0.399 mm (not level)"
+        "0.254 mm (not level)"
     );
     assert_eq!(
         summary_girdle_row(&design).as_deref(),
-        Some("2.5\u{2013}4.0% of width (not level)")
+        Some("2.5% of width (not level)")
     );
 
     // The panel's readouts say the same, at 10 mm across.
     design.girdle_diameter_mm = Some(10.0);
     let solved = design.solve().expect("every tier is pinned");
     let (thickness, _, _, of_width) = girdle_and_ratio_texts_from_solved(&design, &solved);
-    assert_eq!(thickness, "0.254\u{2013}0.399 mm (not level)");
-    assert_eq!(of_width, "2.5\u{2013}4.0%");
+    assert_eq!(thickness, "0.254 mm (not level)");
+    assert_eq!(of_width, "2.5%");
 }
 
 #[test]

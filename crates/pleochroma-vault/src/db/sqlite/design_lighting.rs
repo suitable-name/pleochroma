@@ -5,7 +5,7 @@
 //!
 //! None of this touches `diagram_entries`.
 
-use super::Database;
+use super::{Database, preview_axis::tolerate_missing_table};
 use crate::model::{design_key::require_design_uuid, design_lighting::DesignLighting};
 use anyhow::{Context, Result, bail};
 use rusqlite::{OptionalExtension, params};
@@ -51,22 +51,26 @@ impl Database {
     /// Returns an error if `design_uuid` is not a UUID or the query fails.
     pub fn design_lighting(&self, design_uuid: &str) -> Result<Option<DesignLighting>> {
         let key = require_design_uuid(design_uuid)?;
-        self.conn
-            .query_row(
-                "SELECT preset_name, settings_json, updated_at
-                 FROM design_lighting
-                 WHERE design_uuid = ?1",
-                params![key],
-                |row| {
-                    Ok(DesignLighting {
-                        preset_name: row.get(0)?,
-                        settings_json: row.get(1)?,
-                        updated_at: row.get(2)?,
+        tolerate_missing_table(
+            self.conn
+                .prepare_cached(
+                    "SELECT preset_name, settings_json, updated_at
+                     FROM design_lighting
+                     WHERE design_uuid = ?1",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_row(params![key], |row| {
+                        Ok(DesignLighting {
+                            preset_name: row.get(0)?,
+                            settings_json: row.get(1)?,
+                            updated_at: row.get(2)?,
+                        })
                     })
-                },
-            )
-            .optional()
-            .with_context(|| format!("Failed to read the lighting of design {key}"))
+                    .optional()
+                }),
+            None,
+        )
+        .with_context(|| format!("Failed to read the lighting of design {key}"))
     }
 
     /// Removes the lighting choice of the design with UUID `design_uuid`. Returns how many

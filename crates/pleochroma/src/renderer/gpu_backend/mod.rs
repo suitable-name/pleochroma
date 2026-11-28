@@ -158,7 +158,9 @@ pub use cache::{
     CacheTier, GpuPathCache, HostSlab, MemoryHints, RAM_SLAB_BYTES, SlabSpan, VRAM_SLAB_BYTES,
     memory_budget, plan_span,
 };
-pub use limits::GpuWorkLimits;
+pub use limits::{
+    DECLINE_BRAGG_TOO_DENSE, GpuWorkLimits, bragg_density_decline, bragg_exceeds_gpu_cap,
+};
 pub use tool_routing::{
     GpuRouteDecline, scene_decline_with_tools, scene_decline_with_tray_mirror,
     scene_decline_with_tray_shadow, scene_routes_to_gpu_with_tools,
@@ -310,10 +312,7 @@ pub fn scene_routes_to_gpu(
     fluorescence: &Fluorescence,
     lighting: LightingPreset,
 ) -> bool {
-    material.gpu_supported()
-        && geom.is_convex()
-        && fluorescence.is_empty()
-        && !lighting.is_uv_lamp()
+    scene_decline_with_tools(material, geom, fluorescence, lighting).is_none() && geom.is_convex()
 }
 
 /// Outcome of [`GpuBackend::try_accumulate_cancellable`].
@@ -426,7 +425,8 @@ mod lost_hook_tests {
             None,
             "a lost backend claims no adapter"
         );
-        // The cool-down has only just started, so no recovery is attempted yet.
+        // A backend without a renderer has nothing to re-acquire, so recovery declines. The
+        // cool-down and the attempt budget are tested on `RecoveryPolicy` itself.
         assert!(!backend.try_recover());
         assert!(backend.is_lost());
     }

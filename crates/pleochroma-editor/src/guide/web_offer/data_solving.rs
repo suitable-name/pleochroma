@@ -151,27 +151,27 @@ fn yield_and_carat() -> GuideOverlay {
 
 fn retarget_shift() -> GuideOverlay {
     GuideOverlay::new("optimizing-retarget-shift")
-        .edits(material_edits("Quartz"))
+        .edits(material_edits("Sapphire"))
         .step(
             StepOverlay::of("How Shift works")
                 .sub("Crown Handling (Advanced)", "Crown Handling"),
         )
         .step(
-            StepOverlay::of("Retarget to topaz")
+            StepOverlay::of("Retarget to quartz")
                 .line(
                     "Click Retarget... on the command bar.",
                     "Choose Design > Retarget for Material... in the menu bar.",
                 )
                 .line(
-                    "Set Target Material to Topaz. A card under it shows its n_D and critical angle. Stay on 1. Shift.",
-                    "Set Target Material to Topaz. Keep Mode on Shift.",
+                    "Set Target Material to Quartz. A card under it shows its n_D and critical angle. Stay on 1. Shift.",
+                    "Set Target Material to Quartz. Keep Mode on Shift.",
                 )
                 .sub(
                     "Block, Tier, Old, New, Margin and Risk",
                     "Block, Name, Old, New, Margin and Risk",
                 )
                 .sub(
-                    " Under it, Optical Comparison (Table Up) gives windowing, brilliance and extinction for the current stone, the current stone in Topaz, and the retargeted stone.",
+                    " Under it, Optical Comparison (Table Up) gives windowing, brilliance and extinction for the current stone, the current stone in Quartz, and the retargeted stone.",
                     "",
                 ),
         )
@@ -179,7 +179,7 @@ fn retarget_shift() -> GuideOverlay {
 
 fn retarget_optimize() -> GuideOverlay {
     GuideOverlay::new("optimizing-retarget-optimize")
-        .edits(material_edits("Quartz"))
+        .edits(material_edits("Sapphire"))
         .step(StepOverlay::of("Shift or Optimize").sub(
             " It runs only when you press Search, in the background.",
             " It runs in the background when you pick Optimize.",
@@ -191,8 +191,8 @@ fn retarget_optimize() -> GuideOverlay {
                     "Choose Design > Retarget for Material... in the menu bar.",
                 )
                 .line(
-                    "Set Target Material to Sapphire, inspect 1. Shift, then select 2. Optimize. The shifted stone stays on the left; the right waits for an option.",
-                    "Set Target Material to Sapphire, look at the Shift proposal, then set Mode to Optimize.",
+                    "Set Target Material to Quartz, inspect 1. Shift, then select 2. Optimize. The shifted stone stays on the left; the right waits for an option.",
+                    "Set Target Material to Quartz, look at the Shift proposal, then set Mode to Optimize.",
                 )
                 .drop_line("Leave Objective on Balanced and Range on 6 degrees either side, and set Effort to Quick (100 steps). These three show in the Advanced interface; the lesson shows them for now.")
                 .line(
@@ -200,7 +200,7 @@ fn retarget_optimize() -> GuideOverlay {
                     "Wait for the search to finish: a line names the stage and how far it has got, and Cancel Search stops it without closing the dialog.",
                 )
                 .line(
-                    "Under Options (click one to see it) up to three options are listed, best score first. Click one: the table, the verdict and the comparison switch to it. Only valid options are listed.",
+                    "Under Options (click one to see it) up to three options are listed, the ones that keep the design's look first, each group best score first; one that changes the look is marked Look changed. Click one: the table, the verdict and the comparison switch to it. Only valid options are listed.",
                     "Read the table: the search proposes one set of angles for the new material, with its verdict.",
                 )
                 .line(

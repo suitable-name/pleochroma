@@ -8,7 +8,7 @@ use super::{
         OptimizeOptions, candidate, free_tier_indices_with,
         space::{SearchSpace, measure_anchors},
     },
-    fixtures::{imported_rbc, rbc_445},
+    fixtures::{imported_rbc, pinned_mast, rbc_445},
 };
 use crate::design::{Design, mast_through, tier_hinges, tier_plane_ranges};
 use glam::DVec3;
@@ -61,13 +61,6 @@ pub(super) fn anchored_options(design: &Design) -> OptimizeOptions {
         anchor_hinges: hinge_points(design),
         ..OptimizeOptions::default()
     }
-}
-
-fn pinned_mast(design: &Design, index: usize) -> f64 {
-    let MeetConstraint::ScaleReference(mast) = design.tiers[index].constraint else {
-        panic!("tier {index} must be a ScaleReference tier");
-    };
-    mast
 }
 
 /// The first facet plane of tier `index` in the solid `design` bounds.
@@ -364,4 +357,36 @@ fn a_polish_point_outside_the_bounds_is_rejected_not_clamped() {
     let outside =
         candidate::build_free_angle_candidate(&design, &free, &reference, &[29.2, 28.4], &space);
     assert!(outside.is_none(), "28.4 is past tier 9's upper bound");
+}
+
+/// The solver reads a pinned depth by its magnitude, so a depth stored with a negative sign
+/// is the same depth and the projection of the unchanged design still succeeds.
+#[test]
+fn a_pinned_depth_stored_with_a_negative_sign_still_projects() {
+    let mut design = imported_rbc();
+    let options = anchored_options(&design);
+    let movable = *free_tier_indices_with(&design, &options)
+        .first()
+        .expect("the fixture has a movable tier");
+    let mast = pinned_mast(&design, movable);
+    design.tiers[movable].constraint = MeetConstraint::ScaleReference(-mast);
+
+    let projected = super::super::project_preserved_design(&design, &design, &options, None)
+        .expect("a negated pinned depth is the same depth");
+    assert_eq!(
+        projected.tiers[movable].constraint,
+        MeetConstraint::ScaleReference(-mast),
+        "an untouched depth keeps its stored value"
+    );
+}
+
+/// A tier is never stepped onto the angle that freezes it: the safe test and the variable
+/// test share the bound.
+#[test]
+fn the_safe_angle_and_the_variable_angle_share_the_vertical_bound() {
+    let bound = candidate::MAX_SAFE_CANDIDATE_ANGLE_DEG;
+    assert!(!candidate::angle_is_variable(bound));
+    assert!(!candidate::candidate_angle_is_safe(87.5, bound));
+    assert!(candidate::candidate_angle_is_safe(87.5, bound - 0.01));
+    assert!(candidate::angle_is_variable(bound - 0.01));
 }

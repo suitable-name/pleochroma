@@ -7,7 +7,10 @@
 //! every reader and writer runs on the Slint event-loop thread.
 
 use pleochroma_cut_core::{Design, OptimizeCandidate, OptimizeOutcome, OptimizeResult};
-use pleochroma_editor::optimize_view::{RangeInput, candidate_outcome, range_rows};
+use pleochroma_editor::{
+    optimize_view::{RangeInput, candidate_outcome, look_badge, range_rows},
+    retarget::plan::tier_display_names,
+};
 use std::cell::RefCell;
 
 /// One finished run, kept until the design moves on or a new run replaces it.
@@ -43,6 +46,15 @@ impl StoredRun {
         self.result.candidates.iter().find(|candidate| {
             candidate.changes == outcome.changes && candidate.provenance == outcome.provenance
         })
+    }
+
+    /// The look badge text ("Look kept" or "Look changed") of the candidate that `outcome`
+    /// was built from, or `None` when the run did not judge the look (a keep-look run, whose
+    /// candidates all passed its gates, or a candidate without a report).
+    pub fn look_label_for(&self, outcome: &OptimizeOutcome) -> Option<String> {
+        let report = self.candidate_for(outcome)?.look.as_ref()?;
+        let names = tier_display_names(&self.design);
+        Some(look_badge(report, &names).label)
     }
 }
 
@@ -209,6 +221,7 @@ mod tests {
             score,
             yield_loss_pct: 5.0,
             tone: None,
+            look: None,
         }
     }
 
@@ -238,6 +251,7 @@ mod tests {
                 lighting: pleochroma_cut_core::CANONICAL_LIGHTING_PRESET,
                 starts_run: 1,
                 best_start: 0,
+                keep_look: false,
             },
             design: design(),
             generation: 7,

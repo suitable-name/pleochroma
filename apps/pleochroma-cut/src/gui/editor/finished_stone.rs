@@ -49,14 +49,14 @@ use super::{
     native_io::{SolveFailure, resolve_solve_at},
 };
 use crate::{
-    MainWindow, ViewportModel,
+    MainWindow, SolidPreviewModel, ViewportModel,
     bridge::render_thread::{PlanesOwner, RenderContext},
     gui::solid_preview::{cut_slider, preview_state::SolidLastSolved},
 };
 use pleochroma::geometry::meet_solver::SolvedTier;
 use pleochroma_cut_core::Design;
 use pleochroma_solid::preview::StoneGeometryBuf;
-use slint::ComponentHandle;
+use slint::{ComponentHandle, SharedString};
 use std::sync::{
     Arc, Mutex, PoisonError,
     atomic::{AtomicU64, Ordering},
@@ -115,22 +115,64 @@ fn is_stale(job_generation: u64, live: Option<u64>) -> bool {
     live.is_some_and(|live| live != job_generation)
 }
 
-/// Whether the editor's live viewport (Live Render) shows the editor's own design when `owner`
-/// holds the render context's plane slot -- the only case in which the Cut slider's cut is what
-/// the picture shows. A Library row or a job view on the viewport, or the built-in placeholder
-/// cut, is drawn whole whatever the slider says.
+/// Whether the picture shows the editor's own design when `owner` holds the render context's
+/// plane slot -- the only case in which the Cut slider's cut is what the picture shows. A Library
+/// row or a job view on the viewport, or the built-in placeholder cut, is drawn whole whatever
+/// the slider says.
 #[must_use]
 pub(in crate::gui) const fn shows_editor_design(owner: PlanesOwner) -> bool {
     matches!(owner, PlanesOwner::Editor { .. })
 }
 
-/// Tells Live Render who owns the viewport now (`ViewportModel.shows_editor_design`), so its
-/// "Cut: ..." pill appears only while the picture really is the cut design. Called wherever
-/// the plane slot is claimed from the UI thread.
-pub(in crate::gui) fn push_viewport_owner(ui: &MainWindow, owner: PlanesOwner) {
-    ui.global::<ViewportModel>()
-        .set_shows_editor_design(shows_editor_design(owner));
+/// The number `ViewportModel.view_owner` holds for `owner`: 0 the built-in placeholder, 1 the
+/// editor's design, 2 a library design, 3 a render job's view.
+#[must_use]
+pub(in crate::gui) const fn view_owner_code(owner: PlanesOwner) -> i32 {
+    match owner {
+        PlanesOwner::Builtin => 0,
+        PlanesOwner::Editor { .. } => 1,
+        PlanesOwner::Catalogue { .. } => 2,
+        PlanesOwner::Job { .. } => 3,
+    }
 }
+
+/// Tells the picture who owns the viewport now (`ViewportModel.view_owner` and
+/// `shows_editor_design`), so its "Cut: ..." pill appears only while the picture really is the
+/// cut design and the side panel knows whether the picture is view-only. Called wherever the
+/// plane slot is claimed from the UI thread.
+///
+/// A picture that stops being the editor's design cannot stay on the Diagram, which is drawn from
+/// that design alone: the view mode goes back to Solid. A picture that is the editor's design, or
+/// the placeholder, is not held back from anything, so `view_only_reason` returns to 0 (a design
+/// that landed, a Save, a Discard and "Back to <name>" all end here).
+pub(in crate::gui) fn push_viewport_owner(ui: &MainWindow, owner: PlanesOwner) {
+    let code = view_owner_code(owner);
+    let viewport = ui.global::<ViewportModel>();
+    viewport.set_view_owner(code);
+    viewport.set_shows_editor_design(shows_editor_design(owner));
+    if clears_view_only_reason(code) {
+        viewport.set_view_only_reason(0);
+        viewport.set_view_only_text(SharedString::new());
+    }
+    let preview = ui.global::<SolidPreviewModel>();
+    if code != 1 && preview.get_view_mode() == DIAGRAM_VIEW_MODE {
+        preview.set_view_mode(SOLID_VIEW_MODE);
+    }
+}
+
+/// Whether the picture's owner `code` ([`view_owner_code`]) leaves nothing to hold back: the
+/// editor's design (1) and the placeholder (0). A library design (2) and a job's view (3) keep
+/// the reason the library click or the job view set.
+#[must_use]
+const fn clears_view_only_reason(code: i32) -> bool {
+    code == 0 || code == 1
+}
+
+/// `SolidPreviewModel.view_mode` of the Diagram.
+const DIAGRAM_VIEW_MODE: i32 = 3;
+
+/// `SolidPreviewModel.view_mode` of the Solid view.
+const SOLID_VIEW_MODE: i32 = 0;
 
 /// The whole `design` as a stone, from its mast list `solved`: no solve runs here.
 ///

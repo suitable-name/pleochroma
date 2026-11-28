@@ -5,7 +5,7 @@
 //! writes only while the row still has the state and `frames_done` it was read with. A
 //! Ray-Traced job stays on this computer, and the toast counts what was skipped.
 
-use super::super::rows::compute_words;
+use super::{super::rows::compute_words, unix_now};
 use pleochroma_render_jobs::{ComputeChoice, codec, edit::JobEdit, state::JobState};
 use pleochroma_vault::{
     db::sqlite::{Database, ExpectedRow, UpdatedJob},
@@ -89,22 +89,19 @@ fn store_compute(
     let edited = edit.apply(&job).map_err(|refusal| format!("{refusal:?}"))?;
     let snapshot = codec::to_text(&edited).map_err(|error| error.to_string())?;
     // The row read above carries the state and frames the guard compares.
-    let expected = ExpectedRow {
-        state: row.meta.state.clone(),
-        frames_done: i64::from(row.meta.frames_done),
-    };
+    let expected = ExpectedRow::from_meta(&row.meta);
     let updated = UpdatedJob {
         label: row.meta.label.clone(),
         summary: row.meta.summary.clone(),
         output_path: row.meta.output_path.clone(),
-        frames_total: i64::from(row.meta.frames_total),
-        snapshot_version: i64::from(edited.format),
+        frames_total: row.meta.frames_total,
+        snapshot_version: edited.format,
         snapshot,
         new_state: None,
         reset_progress: false,
     };
     let wrote = db
-        .update_render_job(meta.job_id, &expected, &updated)
+        .update_render_job_at(meta.job_id, &expected, &updated, unix_now())
         .map_err(|error| error.to_string())?;
     Ok(if wrote {
         Stored::Written

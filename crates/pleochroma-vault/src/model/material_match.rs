@@ -37,7 +37,7 @@ pub struct RiPresetCandidate {
 /// - Two or more -> picked uniformly at random via `random_unit` (see
 ///   [`pick_ri_preset_by`] to break the tie by merit instead). Stateless: the
 ///   "rolled once per design forever" guarantee is the caller's
-///   ([`crate::db::sqlite::Database::ensure_preview_material`]) persistence logic.
+///   ([`crate::db::sqlite::Database::ensure_preview_material_by`]) persistence logic.
 /// - No match -> the candidate with smallest `|refractive_index - target_ri|`. A tie in
 ///   this fallback uses the same random rule as multiple matches above.
 /// - `candidates` empty -> `None`.
@@ -79,6 +79,11 @@ pub fn pick_ri_preset_by<'a>(
 
 /// The candidates that fit `target_ri`: every one within `tolerance`, or, when none is,
 /// those with the smallest `|refractive_index - target_ri|`. Empty only for no candidates.
+///
+/// The nearest-match fallback has no distance limit: a `target_ri` far outside every preset
+/// (0, or 3.5) picks the lowest or the highest one. A `target_ri` that is not a number names no
+/// preset closer than another, so every candidate is shortlisted. The match is by number only;
+/// no name is compared here.
 #[must_use]
 #[expect(
     clippy::float_cmp,
@@ -89,6 +94,9 @@ pub fn ri_shortlist(
     candidates: &[RiPresetCandidate],
     tolerance: f64,
 ) -> Vec<&RiPresetCandidate> {
+    if target_ri.is_nan() {
+        return candidates.iter().collect();
+    }
     let within: Vec<&RiPresetCandidate> = candidates
         .iter()
         .filter(|c| (c.refractive_index - target_ri).abs() <= tolerance)
@@ -108,7 +116,8 @@ pub fn ri_shortlist(
         .collect()
 }
 
-/// An index in `0..len` from one `random_unit()` draw; `len` must be at least 1.
+/// An index in `0..len` from one `random_unit()` draw; `0` for a `len` of zero, which has no
+/// index to give.
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
@@ -124,7 +133,7 @@ pub fn uniform_index(len: usize, random_unit: &mut dyn FnMut() -> f64) -> usize 
     } else {
         0.0
     };
-    ((r * len as f64) as usize).min(len - 1)
+    ((r * len as f64) as usize).min(len.saturating_sub(1))
 }
 
 #[cfg(test)]
@@ -141,6 +150,17 @@ mod tests {
     /// Always returns the same value, to pin down which candidate a tie resolves to.
     fn fixed(value: f64) -> impl FnMut() -> f64 {
         move || value
+    }
+
+    #[test]
+    fn a_target_that_is_not_a_number_shortlists_every_candidate() {
+        let candidates = [candidate("A", 1.40), candidate("B", 1.60)];
+        assert_eq!(ri_shortlist(f64::NAN, &candidates, 0.01).len(), 2);
+        assert!(
+            ri_shortlist(f64::NAN, &[], 0.01).is_empty(),
+            "no candidate gives no shortlist"
+        );
+        assert_eq!(uniform_index(0, &mut fixed(0.5)), 0);
     }
 
     #[test]

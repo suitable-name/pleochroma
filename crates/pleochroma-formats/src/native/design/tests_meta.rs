@@ -154,7 +154,7 @@ fn the_three_keys_follow_the_choice() {
         Some("estimate")
     );
     meta.set_ri_range_choice(RiRangeChoice::Off);
-    assert!(range_keys(&meta).is_empty());
+    assert_eq!(range_keys(&meta), [] as [&str; 0]);
     assert!(meta.is_empty(), "Off leaves nothing behind");
 }
 
@@ -404,7 +404,218 @@ fn base64_matches_the_rfc_vectors_and_refuses_loose_input() {
         "Zg==Zg==",
         "Zm-v",
         "=m9v",
+        "AAAA====",
+        "Zg==AAAA",
     ] {
         assert_eq!(decode(loose), None, "{loose:?}");
     }
+    assert_eq!(decode(""), Some(Vec::new()));
+}
+
+#[test]
+fn base64_round_trips_every_length_and_byte_pattern() {
+    use super::base64::{decode, encode};
+    let bytes: Vec<u8> = (0..1000_u32)
+        .map(|i| u8::try_from((i * 37 + i / 7) % 256).expect("below 256"))
+        .collect();
+    for len in 0..bytes.len() {
+        let coded = encode(&bytes[..len]);
+        assert_eq!(coded.len(), len.div_ceil(3) * 4);
+        assert_eq!(decode(&coded).as_deref(), Some(&bytes[..len]), "{len}");
+    }
+}
+
+#[test]
+fn an_unknown_attachment_role_is_written_back_as_read() {
+    let file = sample().with_attachments(&[blob("a.bin", vec![1, 2, 3])]);
+    let text = to_string(&file).expect("serializes");
+    assert!(text.contains("role = \"other\""), "{text}");
+    let future = text.replacen("role = \"other\"", "role = \"hologram\"", 1);
+    let parsed = parse(&future).expect("a role of a newer build does not fail the file");
+    assert_eq!(parsed.attachments[0].role, AttachmentRole::Other);
+    assert_eq!(
+        parsed.attachments[0]
+            .unknown
+            .get("role")
+            .and_then(toml::Value::as_str),
+        Some("hologram")
+    );
+    let saved = to_string(&parsed).expect("serializes");
+    assert!(saved.contains("role = \"hologram\""), "{saved}");
+    assert!(!saved.contains("role = \"other\""), "{saved}");
+    assert_eq!(saved.matches("role =").count(), 1);
+    assert_eq!(parse(&saved).expect("parses"), parsed);
+    assert_eq!(
+        to_string(&parse(&saved).expect("parses")).expect("serializes"),
+        saved
+    );
+
+    // A known role is read as itself and keeps nothing in `unknown`.
+    let pdf = text.replacen("role = \"other\"", "role = \"pdf\"", 1);
+    let parsed = parse(&pdf).expect("parses");
+    assert_eq!(parsed.attachments[0].role, AttachmentRole::Pdf);
+    assert!(parsed.attachments[0].unknown.is_empty());
+    // An absent role reads as `other`.
+    let none = text.replacen("role = \"other\"\n", "", 1);
+    assert_eq!(
+        parse(&none).expect("parses").attachments[0].role,
+        AttachmentRole::Other
+    );
+}
+
+/// The text of a file with one attachment, named `name` by editing the written text: the writer
+/// refuses some names that the reader accepts.
+fn text_with_attachment_named(name: &str) -> String {
+    let text = to_string(&sample().with_attachments(&[blob("ok.pdf", vec![1])])).expect("writes");
+    assert!(text.contains("name = \"ok.pdf\""), "{text}");
+    text.replacen("name = \"ok.pdf\"", &format!("name = \"{name}\""), 1)
+}
+
+#[test]
+fn attachment_names_must_be_plain_file_names_unique_without_case() {
+    for name in [
+        "D:x.pdf",
+        "x.pdf:stream",
+        ".",
+        "..",
+        "name.",
+        "name ",
+        "NUL",
+        "nul.txt",
+        "CON.pdf",
+        "Aux",
+        "com1",
+        "LPT9.txt",
+    ] {
+        assert!(
+            matches!(
+                to_string(&sample().with_attachments(&[blob(name, vec![1])])),
+                Err(DesignFileError::Attachments(AttachmentsError::Entry {
+                    problem: AttachmentProblem::NameInvalid,
+                    ..
+                }))
+            ),
+            "{name:?}"
+        );
+        // The reader keeps its old rules: a file that carries such a name still opens.
+        let text = text_with_attachment_named(name);
+        let parsed = parse(&text).unwrap_or_else(|e| panic!("{name:?} reads: {e}"));
+        assert_eq!(parsed.attachments[0].name, name);
+        let (_, blobs) = parse_verified(&text).expect("reads with its bytes");
+        assert_eq!(blobs[0].name, name);
+        assert_eq!(blobs[0].data, vec![1]);
+    }
+    // A path separator or a control character is refused in both directions.
+    for name in ["a/b.pdf", "a\\\\b.pdf"] {
+        let text = text_with_attachment_named(name);
+        assert!(
+            matches!(
+                parse(&text),
+                Err(DesignFileError::Attachments(AttachmentsError::Entry {
+                    problem: AttachmentProblem::NameInvalid,
+                    ..
+                }))
+            ),
+            "{name:?}"
+        );
+    }
+    for name in [
+        "a.pdf",
+        "console.pdf",
+        "com10.txt",
+        "COM.pdf",
+        "lpt0",
+        "nul_x.pdf",
+    ] {
+        assert!(
+            to_string(&sample().with_attachments(&[blob(name, vec![1])])).is_ok(),
+            "{name:?}"
+        );
+    }
+    let same = [blob("A.pdf", vec![1]), blob("a.PDF", vec![2])];
+    assert!(matches!(
+        to_string(&sample().with_attachments(&same)),
+        Err(DesignFileError::Attachments(AttachmentsError::Entry {
+            problem: AttachmentProblem::DuplicateName,
+            ..
+        }))
+    ));
+    // Read: names that differ only in case are two names, so such a file still opens.
+    let two = [blob("A.pdf", vec![1]), blob("B.pdf", vec![2])];
+    let text = to_string(&sample().with_attachments(&two)).expect("writes");
+    let text = text.replacen("name = \"B.pdf\"", "name = \"a.PDF\"", 1);
+    let (_, blobs) = parse_verified(&text).expect("a file with A.pdf and a.PDF reads");
+    assert_eq!(blobs.len(), 2);
+    assert_eq!(blobs[1].name, "a.PDF");
+    // An exact duplicate is refused on read too.
+    let text = text.replacen("name = \"a.PDF\"", "name = \"A.pdf\"", 1);
+    assert!(matches!(
+        parse(&text),
+        Err(DesignFileError::Attachments(AttachmentsError::Entry {
+            problem: AttachmentProblem::DuplicateName,
+            ..
+        }))
+    ));
+}
+
+#[test]
+fn a_declared_size_is_compared_with_the_data_length_before_decoding() {
+    let mut table = AttachmentTable::from_blob(&blob("a.bin", vec![1, 2, 3, 4]));
+    // The data is far longer than one byte; the mismatch is found without decoding it.
+    table.size = 1;
+    assert!(matches!(
+        table.to_blob(),
+        Err(AttachmentProblem::SizeMismatch {
+            declared: 1,
+            actual: 4
+        })
+    ));
+    table.size = 4;
+    table.data.push('A');
+    assert_eq!(table.to_blob(), Err(AttachmentProblem::BadEncoding));
+}
+
+#[test]
+fn the_writer_checks_the_attachment_lengths_without_decoding() {
+    let mut file = sample().with_attachments(&[blob("a.bin", vec![1, 2, 3, 4])]);
+    file.attachments[0].size = 40;
+    assert!(matches!(
+        to_string(&file),
+        Err(DesignFileError::Attachments(AttachmentsError::Entry {
+            problem: AttachmentProblem::SizeMismatch { .. },
+            ..
+        }))
+    ));
+    let mut file = sample().with_attachments(&[blob("a.bin", vec![1, 2, 3, 4])]);
+    file.attachments[0].sha256 = "abc".to_string();
+    assert!(matches!(
+        to_string(&file),
+        Err(DesignFileError::Attachments(AttachmentsError::Entry {
+            problem: AttachmentProblem::BadHash,
+            ..
+        }))
+    ));
+}
+
+#[test]
+fn parse_verified_returns_the_blobs_of_one_pass() {
+    let blobs = vec![
+        AttachmentBlob {
+            role: AttachmentRole::Pdf,
+            ..blob("booklet.pdf", all_bytes())
+        },
+        blob("empty.bin", Vec::new()),
+    ];
+    let text = to_string(&sample().with_attachments(&blobs)).expect("serializes");
+    let (file, got) = parse_verified(&text).expect("parses");
+    assert_eq!(got, blobs);
+    assert_eq!(file, parse(&text).expect("parses"));
+    assert_eq!(attachment_blobs(&file.attachments).expect("decodes"), blobs);
+
+    // A damaged attachment is refused by both readers.
+    let damaged = to_string(&sample().with_attachments(&[blob("a.bin", vec![1, 2, 3, 4])]))
+        .expect("serializes")
+        .replace("AQIDBA==", "AQIDBQ==");
+    assert!(parse_verified(&damaged).is_err());
+    assert!(parse(&damaged).is_err());
 }

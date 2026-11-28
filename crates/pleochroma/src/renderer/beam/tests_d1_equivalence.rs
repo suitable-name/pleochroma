@@ -28,8 +28,8 @@ use super::{
     raster::rasterise_polygon,
     stone::BeamStone,
     tests_support::{
-        BeamRig, MAX_BOUNCES, d1_reflection_signatures, diamond, glass, pentalume_planes, sapphire,
-        sig_in,
+        BeamRig, MAX_BOUNCES, compare_streams_checked, d1_reflection_signatures, diamond, glass,
+        pentalume_planes, sapphire, sig_in,
     },
 };
 use crate::{
@@ -53,7 +53,7 @@ use crate::{
             bounce::EventKind,
             signature::{BRANCH_SIG_SEED, branch_step},
         },
-        test_stats::{assert_z_stats, compare_streams, draw},
+        test_stats::{assert_z_stats, draw},
     },
 };
 
@@ -84,7 +84,8 @@ const FULL: CaseSize = CaseSize {
 
 /// The smoke rows: a 16 pixel frame, 256 samples, 8 pixels. The z-statistics are normalised by
 /// the estimated spread, so `Z_LIMIT` holds unchanged at the smaller sample count; the rows only
-/// guard against gross breakage and a default run still exercises the comparison path.
+/// guard against gross breakage. The faceted-stone smoke tests are `#[ignore]`d and run in the steps
+/// of `scripts/run_beam_tests.sh`.
 const SMOKE: CaseSize = CaseSize {
     frame: 16,
     samples: 256,
@@ -264,7 +265,7 @@ fn check_equivalence(rig: &BeamRig, preset: LightingPreset, label: &str, size: C
         .iter()
         .map(|&pixel| {
             let mut sum = DVec3::ZERO;
-            let zs = compare_streams(
+            let zs = compare_streams_checked(
                 1,
                 (samples, 2),
                 |_, i| {
@@ -273,6 +274,7 @@ fn check_equivalence(rig: &BeamRig, preset: LightingPreset, label: &str, size: C
                     value
                 },
                 |_, _| beam_value(pixel),
+                label,
             );
             ((sum / f64::from(samples)).as_vec3(), zs)
         })

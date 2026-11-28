@@ -144,6 +144,10 @@ pub struct GpuFrameRenderer {
     pub(super) last_scene_key: Option<u64>,
     /// Tuple count of the most recently completed chunk, used to bound growth.
     pub(super) measured_chunk_tuples: Option<usize>,
+    /// The chunk timings of the scenes this renderer served just before the current one, most
+    /// recent last, so scenes that take turns keep their own estimates (see
+    /// [`Self::note_workload`]).
+    pub(super) timing_memory: Vec<super::workload::TimingMemory>,
     /// Which kernel `Self::dispatch_chunk` dispatches through --
     /// see [`GpuPipelineKind`]'s own doc comment. `Default::default()` (`Megakernel`)
     /// until [`Self::set_pipeline_kind`] is called.
@@ -198,6 +202,14 @@ pub struct GpuFrameRenderer {
     /// The sorted wavefront's switch, pipelines and buffers -- see `super::sorted`. Empty until a
     /// chunk runs sorted (`PLEOCHROMA_SORTED` or [`Self::set_sorted`]).
     pub(super) sorted: super::sorted::SortedState,
+    /// The engines that ran out of device memory while growing their buffers, which this renderer
+    /// no longer uses -- see `super::failure::EngineMemory`. A re-acquired device is a new
+    /// renderer and starts clean.
+    pub(super) engine_memory: super::failure::EngineMemory,
+    /// How many chunks `Self::dispatch_chunk` has dispatched on this renderer, for the
+    /// equivalence checks that must observe the chunking they force.
+    #[cfg(any(test, feature = "gpu-self-test"))]
+    pub(super) chunks_dispatched: std::sync::atomic::AtomicUsize,
     /// The device. Declared last on purpose: fields drop in declaration order, so every
     /// pipeline and buffer above is gone when the context's last clone tears the device down
     /// inside its lifecycle turn (`gpu::lifecycle`).
@@ -221,6 +233,17 @@ impl GpuFrameRenderer {
     /// an expected outcome, not a bug; the caller should fall back to the CPU tracer.
     pub fn new() -> Result<Self, GpuFrameError> {
         let ctx = GpuContext::acquire().map_err(GpuFrameError::Acquire)?;
+        Self::with_context(ctx)
+    }
+
+    /// Builds a renderer on the already acquired device `ctx` (a clone of it: the renderer and
+    /// its caller share the one device) and compiles `reduce_xyz_main`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuFrameError::DeviceLimits`] if the device binds too few storage buffers for the
+    /// megakernel.
+    pub fn with_context(ctx: GpuContext) -> Result<Self, GpuFrameError> {
         let available = ctx.device.limits().max_storage_buffers_per_shader_stage;
         if available < MEGAKERNEL_STORAGE_BUFFERS {
             return Err(GpuFrameError::DeviceLimits {
@@ -255,6 +278,7 @@ impl GpuFrameRenderer {
             ns_per_tuple_ema: None,
             last_scene_key: None,
             measured_chunk_tuples: None,
+            timing_memory: Vec::new(),
             pipeline_kind: GpuPipelineKind::default(),
             wavefront_pipelines: HashMap::new(),
             poisoned: false,
@@ -267,7 +291,20 @@ impl GpuFrameRenderer {
             estimator: None,
             staged: super::staged::StagedState::default(),
             sorted: super::sorted::SortedState::default(),
+            engine_memory: super::failure::EngineMemory::default(),
+            #[cfg(any(test, feature = "gpu-self-test"))]
+            chunks_dispatched: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    /// How many chunks the renderer has dispatched so far.
+    ///
+    /// A check reads it before and after a frame to learn how many chunks the frame really ran.
+    #[cfg(any(test, feature = "gpu-self-test"))]
+    #[must_use]
+    pub fn chunks_dispatched(&self) -> usize {
+        self.chunks_dispatched
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Sets the surface finish of every LATER frame: the per-facet surfaces (indexed like the
@@ -296,12 +333,18 @@ impl GpuFrameRenderer {
         self.estimator = estimator;
     }
 
-    /// The estimator the next frame asks for when the request names none: this renderer's own
-    /// choice, else the process default. Only the megakernel implements exit collection.
-    /// Native frames go through [`Self::frame_estimator_for`] with the request's own estimator.
+    /// The estimator the next frame of the browser path asks for: this renderer's own choice,
+    /// else the process default. That path always runs the megakernel, the only engine that
+    /// implements exit collection, whatever [`Self::pipeline_kind`] says. Native frames go
+    /// through [`Self::frame_estimator_for`] with the request's own estimator.
     #[cfg(target_arch = "wasm32")]
     pub(super) fn frame_estimator(&self) -> Estimator {
-        self.frame_estimator_for(None)
+        resolve_estimator(
+            None,
+            self.estimator,
+            crate::optics::raytracer::default_estimator(),
+            GpuPipelineKind::Megakernel,
+        )
     }
 
     /// The estimator a frame asks for: the request's own (`asked`) wins over this renderer's
@@ -319,7 +362,7 @@ impl GpuFrameRenderer {
     ///
     /// Exists so a check can force a frame through many small chunks and confirm the
     /// result is identical to the single-chunk one -- see
-    /// [`super::run_chunk_equivalence`]. Lowering it trades more dispatches for less
+    /// `run_chunk_equivalence`. Lowering it trades more dispatches for less
     /// peak VRAM; it never changes what a frame renders.
     pub const fn set_chunk_budget_bytes(&mut self, bytes: usize) {
         self.chunk_budget_bytes = bytes;
@@ -362,14 +405,14 @@ impl GpuFrameRenderer {
         self.pipeline_kind = kind;
     }
 
-    /// Builds the selected renderer's pipelines before immutable chunk dispatch begins.
+    /// Builds the legacy wavefront's pipelines before immutable chunk dispatch begins. The
+    /// megakernels are built per chunk by [`Self::ensure_chunk_engine`], which compiles only the
+    /// engine the chunk runs.
     pub(super) fn ensure_transport_pipeline(&mut self, class: u32) {
         if self.pipeline_kind == GpuPipelineKind::Wavefront {
             self.wavefront_pipelines
                 .entry(class)
                 .or_insert_with(|| WavefrontPipelines::new(&self.ctx.device, class));
-        } else {
-            self.ensure_specialized_pipeline(class);
         }
     }
 

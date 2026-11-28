@@ -3,10 +3,13 @@
 //! together against a design's current, already-solved state.
 
 use super::{
-    fit::{PreformFit, exceeds_preform, finished_metrics},
+    fit::{PreformFit, exceeds_preform_with, finished_metrics},
     scale::{carat_weight, mm_per_unit, volume_mm3, volumetric_yield},
 };
-use crate::{design::Design, material::MaterialLookup};
+use crate::{
+    design::Design,
+    material::{BuiltinMaterials, MaterialLookup},
+};
 use pleochroma::geometry::{meet_solver::SolvedTier, stone_metrics::measure_solid};
 
 /// Every figure for one already-[`Design::solve`]'d design, bundled for a
@@ -40,7 +43,7 @@ pub struct YieldReport {
     /// [`super::scale::carat_weight`] of `finished_volume_mm3` at
     /// `specific_gravity_used`. `None` whenever either input is `None`.
     pub carat_weight: Option<f64>,
-    /// [`exceeds_preform`]'s finding, when the design's own facet planes (preform
+    /// [`super::fit::exceeds_preform`]'s finding, when the design's own facet planes (preform
     /// aside) form a real solid that is bigger than the stated rough. `None` means
     /// "no fit problem detected" -- either it genuinely fits, or (the common case)
     /// the facets alone don't close into a solid at all, see that function's own doc
@@ -71,39 +74,22 @@ impl Design {
     /// one entry per tier `self` currently has, in the same order.
     #[must_use]
     pub fn yield_report(&self, solved: &[SolvedTier]) -> YieldReport {
-        let finished = finished_metrics(self, solved);
-        let preform = measure_solid(&self.preform.planes());
+        self.yield_report_with(solved, &BuiltinMaterials)
+    }
 
-        let vol_yield = match (&finished, &preform) {
-            (Some(f), Some(p)) => volumetric_yield(f.volume, p.volume),
-            _ => None,
-        };
-
-        let scale = match (self.girdle_diameter_mm, &finished) {
-            (Some(mm), Some(f)) => mm_per_unit(mm, f.width_axis),
-            _ => None,
-        };
-
-        let finished_volume_mm3 = match (&finished, scale) {
-            (Some(f), Some(scale)) => Some(volume_mm3(f.volume, scale)),
-            _ => None,
-        };
-
-        let specific_gravity_used = self.material.effective_specific_gravity();
-
-        let carat = match (finished_volume_mm3, specific_gravity_used) {
-            (Some(v), Some(sg)) => Some(carat_weight(v, sg)),
-            _ => None,
-        };
-
-        YieldReport {
-            volumetric_yield: vol_yield,
-            mm_per_unit: scale,
-            finished_volume_mm3,
-            specific_gravity_used,
-            carat_weight: carat,
-            preform_fit: exceeds_preform(self, solved),
-        }
+    /// The millimetres per design unit alone: [`Self::girdle_diameter_mm`] over the solved
+    /// stone's own measured width, the `mm_per_unit` of [`Self::yield_report`] without the
+    /// rest of the report (no rough measured, no fit check). `None` without a girdle
+    /// diameter, or when the stone does not measure or has no usable width.
+    ///
+    /// # Panics
+    ///
+    /// Same alignment contract as [`Self::yield_report`]/[`Self::planes_from_solved`].
+    #[must_use]
+    pub fn mm_per_unit_from_solved(&self, solved: &[SolvedTier]) -> Option<f64> {
+        let girdle_diameter_mm = self.girdle_diameter_mm?;
+        let finished = finished_metrics(self, solved)?;
+        mm_per_unit(girdle_diameter_mm, finished.width_axis)
     }
 
     /// Like [`Self::yield_report`], but resolves `self.material`'s specific gravity
@@ -125,6 +111,7 @@ impl Design {
         catalogue: &dyn MaterialLookup,
     ) -> YieldReport {
         let finished = finished_metrics(self, solved);
+        // The rough is measured once; the fit check reads the same figures.
         let preform = measure_solid(&self.preform.planes());
 
         let vol_yield = match (&finished, &preform) {
@@ -155,7 +142,7 @@ impl Design {
             finished_volume_mm3,
             specific_gravity_used,
             carat_weight: carat,
-            preform_fit: exceeds_preform(self, solved),
+            preform_fit: exceeds_preform_with(self, solved, preform.as_ref()),
         }
     }
 }

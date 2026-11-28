@@ -3,7 +3,7 @@
 
 use super::{GemDesign, GemFacet, GemParseError, gem_to_asc_schedule, parse_gem};
 use crate::{
-    asc::{AscSchedule, parse_asc, to_asc_string},
+    asc::{AscSchedule, AscTier, parse_asc, to_asc_string},
     encoding::windows_1252_byte,
 };
 
@@ -358,6 +358,193 @@ fn reports_every_framing_error() {
             remaining: 4
         })
     );
+}
+
+/// A plane vector whose components square to zero or infinity would give an infinite or
+/// a zero mast (`1/|p|` with `|p|` lost to underflow or overflow), so a length outside
+/// `1e-6..=1e6` is rejected; every length inside it keeps its exact mast.
+#[test]
+fn a_plane_vector_outside_the_normal_range_is_rejected() {
+    let one = GemDesign {
+        facets: vec![facet(30.0, 0.8, 12.0, 96, 0.0)],
+        gear: 96,
+        ..GemDesign::default()
+    };
+    let bytes = encode_gem(&one);
+    let with_plane = |plane: [f64; 3]| {
+        let mut changed = bytes.clone();
+        for (k, c) in plane.iter().enumerate() {
+            changed[k * 8..k * 8 + 8].copy_from_slice(&c.to_le_bytes());
+        }
+        changed
+    };
+    for plane in [
+        [1e-200, 0.0, 1e-200],
+        [1e200, 0.0, 0.0],
+        [1e-300, 1e-300, 1e-300],
+        [0.0, 2e6, 0.0],
+        [0.0, 0.0, 5e-7],
+        [f64::INFINITY, 0.0, 1.0],
+    ] {
+        assert_eq!(
+            parse_gem(&with_plane(plane)),
+            Err(GemParseError::InvalidPlane { offset: 0 }),
+            "{plane:?}"
+        );
+    }
+    let edge = parse_gem(&with_plane([1e6, 0.0, 0.0])).expect("the upper bound is accepted");
+    assert!((edge.facets[0].distance() - 1e-6).abs() < 1e-18);
+    let edge = parse_gem(&with_plane([0.0, 1e-6, 0.0])).expect("the lower bound is accepted");
+    assert!((edge.facets[0].distance() - 1e6).abs() < 1e-3);
+}
+
+/// A hand-built facet with such a vector still reports a finite, non-zero distance
+/// where it has one.
+#[test]
+fn the_plane_norm_does_not_overflow_or_underflow() {
+    let huge = GemFacet {
+        plane: [1e200, 0.0, 0.0],
+        ..GemFacet::default()
+    };
+    assert!((huge.distance().mul_add(1e200, -1.0)).abs() < 1e-12);
+    let tiny = GemFacet {
+        plane: [1e-200, 0.0, 1e-200],
+        ..GemFacet::default()
+    };
+    assert!(tiny.distance().is_finite());
+    assert!(tiny.normal().iter().all(|c| c.is_finite()));
+}
+
+/// A vertex coordinate that is not finite (or is absurdly large) is rejected, so
+/// `vertex_scale` cannot become `NaN`.
+#[test]
+fn a_non_finite_vertex_is_rejected() {
+    let one = GemDesign {
+        facets: vec![facet(30.0, 0.8, 12.0, 96, 0.0)],
+        gear: 96,
+        ..GemDesign::default()
+    };
+    let bytes = encode_gem(&one);
+    // Plane (24) + tier (4) + label length byte + "\t" (2) + vertex flag (4) = 34.
+    for bad in [f64::NAN, f64::INFINITY, 1e300] {
+        let mut changed = bytes.clone();
+        changed[34..42].copy_from_slice(&bad.to_le_bytes());
+        assert_eq!(
+            parse_gem(&changed),
+            Err(GemParseError::InvalidVertex { offset: 30 }),
+            "{bad}"
+        );
+    }
+    assert!(
+        parse_gem(&bytes)
+            .expect("the original parses")
+            .vertex_scale
+            .is_finite()
+    );
+}
+
+/// The format is ANSI: when some strings are not valid UTF-8, a string that happens to
+/// be valid UTF-8 (`C3 A9` is `é` in UTF-8 and `Ã©` in Windows-1252) is read as
+/// Windows-1252 as well, like its neighbors.
+#[test]
+fn a_file_with_mixed_string_encodings_reads_one_code_page() {
+    let mut design = sample_design();
+    design.headings[0] = "\u{c3}\u{a9}".to_string();
+    design.headings[1] = "caf\u{e9}".to_string();
+    assert_eq!(parse_gem(&encode_gem(&design)).expect("must parse"), design);
+    // Alone, the valid-UTF-8 string keeps its UTF-8 reading.
+    design.headings[1] = "cafe".to_string();
+    let parsed = parse_gem(&encode_gem(&design)).expect("must parse");
+    assert_eq!(parsed.headings[0], "\u{e9}");
+}
+
+/// Headings, footnotes and instructions with line breaks are collapsed onto one line,
+/// so the schedule writes and parses back.
+#[test]
+fn line_breaks_in_strings_do_not_break_the_converted_text() {
+    let mut design = design_with_trailer(96, 4, 1.54, 0.0);
+    design.headings[0] = "Title\r\nsecond".to_string();
+    design.footnotes[0] = "note\ntwo".to_string();
+    design.facets[0].instructions = "meet\r\nP1".to_string();
+    let schedule = gem_to_asc_schedule(&design);
+    assert_eq!(schedule.headers, ["Title second"]);
+    assert_eq!(schedule.footnotes, ["note two"]);
+    assert_eq!(schedule.tiers[0].notes, "meet P1");
+    assert_eq!(reparse(&schedule).tiers.len(), 1);
+}
+
+/// A symmetry order above the shared bound is replaced with a warning, so the text
+/// parses and no consumer walks billions of orbit steps.
+#[test]
+fn a_symmetry_order_above_the_bound_is_defaulted_with_a_warning() {
+    for symmetry in [721, i32::MAX] {
+        let schedule = gem_to_asc_schedule(&design_with_trailer(96, symmetry, 1.54, 0.0));
+        assert_eq!(schedule.symmetry_order, 1, "symmetry {symmetry}");
+        assert_eq!(schedule.warnings.len(), 1, "{:?}", schedule.warnings);
+        assert_eq!(reparse(&schedule).symmetry_order, 1);
+    }
+    let schedule = gem_to_asc_schedule(&design_with_trailer(96, 720, 1.54, 0.0));
+    assert_eq!(schedule.symmetry_order, 720);
+    assert_eq!(schedule.warnings, [] as [String; 0]);
+}
+
+/// A hand-built design whose facet has a non-finite plane converts to a schedule that
+/// writes and parses back, with the substitutions named.
+#[test]
+fn a_non_finite_facet_converts_to_a_writable_schedule() {
+    let mut design = design_with_trailer(96, 4, 1.54, 0.0);
+    design.facets[0].plane = [f64::NAN, f64::NAN, f64::NAN];
+    let schedule = gem_to_asc_schedule(&design);
+    assert!(schedule.tiers.iter().all(|t| t.mast.is_finite()
+        && t.angle_deg.is_finite()
+        && t.indices.iter().all(|i| i.is_finite())));
+    assert!(schedule.warnings.iter().any(|w| w.contains("not finite")));
+    assert_eq!(reparse(&schedule).tiers.len(), schedule.tiers.len());
+}
+
+/// A design with no facets converts to a schedule with no tiers, and says so.
+#[test]
+fn a_design_without_facets_warns_that_it_cannot_be_read_back() {
+    let design = GemDesign {
+        gear: 96,
+        refractive_index: 1.54,
+        symmetry: 1,
+        ..GemDesign::default()
+    };
+    let schedule = gem_to_asc_schedule(&design);
+    assert_eq!(schedule.tiers, [] as [AscTier; 0]);
+    assert!(schedule.warnings.iter().any(|w| w.contains("no facets")));
+}
+
+/// Facets of one tier number with different settings split into separate tiers in
+/// file order, however the tier numbers interleave.
+#[test]
+fn interleaved_tier_numbers_group_in_order_of_first_appearance() {
+    let mut facets = Vec::new();
+    for (number, angle, teeth) in [
+        (1, 40.0, 12.0),
+        (2, 30.0, 12.0),
+        (1, 40.0, 36.0),
+        (1, 45.0, 60.0),
+        (2, 30.0, 84.0),
+    ] {
+        facets.push(GemFacet {
+            tier: number,
+            ..facet(angle, 0.8, teeth, 96, 0.0)
+        });
+    }
+    let design = GemDesign {
+        facets,
+        gear: 96,
+        symmetry: 1,
+        refractive_index: 1.54,
+        ..GemDesign::default()
+    };
+    let schedule = gem_to_asc_schedule(&design);
+    assert_eq!(schedule.tiers.len(), 3);
+    assert_eq!(schedule.tiers[0].indices, [12.0, 36.0]);
+    assert_eq!(schedule.tiers[1].indices, [12.0, 84.0]);
+    assert_eq!(schedule.tiers[2].indices, [60.0]);
 }
 
 #[test]

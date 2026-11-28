@@ -37,14 +37,14 @@ fn angles_differ_from_template(ctx: &GoalContext<'_>) -> bool {
             .any(|(was, now)| (was.angle_deg - now.angle_deg).abs() > 0.01)
 }
 
-/// Whether the Rich Teaching Design is back as the retarget lessons found it: Quartz, and the
+/// Whether the Rich Teaching Design is back as the retarget lessons found it: Sapphire, and the
 /// pavilion mains where the template put them.
 fn retarget_is_undone(ctx: &GoalContext<'_>) -> bool {
     ctx.design
         .material
         .name
         .as_deref()
-        .is_some_and(|name| name.eq_ignore_ascii_case("Quartz"))
+        .is_some_and(|name| name.eq_ignore_ascii_case("Sapphire"))
         && tier_at(ctx.design, "Pavilion Main", RICH_PAVILION)
 }
 
@@ -70,8 +70,8 @@ fn deep_solve() -> Guide {
             "It compares the solved stone with the design's own printed Vol/W^3, L/W, C/W, P/W and H/W.",
             "It never changes the design. It reports, and suggests, and nothing is written back unless you Pin a tier it names.",
             "It needs a design with printed proportions: one loaded from the library. A new design or a template has none, and the button is dim. Hover the button to see why.",
-            "It also has nothing to repair while every tier is still pinned to its recorded mast: Adopt a tier first (Adopt in the row's \u{2026} menu, Actions for Tier N).",
-            "If adopting leaves a block without an anchor (the status strip says so), click Add Anchor in the \u{2026} menu of that block's row, save the tier with its exact scale value, and adopt a tier of a block that keeps its anchor.",
+            "It also has nothing to repair while every tier is still pinned to its recorded mast: Adopt a tier first (Adopt in the row's ... menu, Actions for Tier N).",
+            "A row offers Adopt only while another tier of its block is still pinned: every block keeps one fixed depth as its anchor, so adopting never leaves the design without a solve.",
         ])
         .why("If the button is dim, use Skip Step: this lesson only reads the result of a run. Load a catalog design from the Library, adopt a tier, and start the lesson again to run it.")
         .highlight("deep_solve_button")
@@ -138,7 +138,7 @@ fn optimize() -> Guide {
             "Optimize scores the stone in its own material, so name one first.",
         )
         .actions([
-            "Open the Stone tab of the Parameters dock (View > Stone Properties, or Ctrl+Alt+1).",
+            "Open the Stone tab of the side panel (View > Stone Properties, or Ctrl+Alt+1).",
             "Set Material to Quartz. It applies at once.",
         ])
         .check("the Stone tab shows Quartz, with its RI and critical angle (Critical) chips beside it.")
@@ -184,6 +184,7 @@ fn optimize() -> Guide {
         .actions([
             "Under What May Change, see that Vary Anchored Tiers is ticked. It starts ticked on a design where every tier is pinned, like this one: the search then turns each tier about the edge where it meets the girdle, so the girdle outline stays.",
             "Click Edit..., at the right of the line that says how many tiers can change. Each tier the search may move can change by 5 degrees either way, never past 0.5 or 89.5 degrees. Type your own MIN and MAX to narrow or widen a range, or press Reset Ranges.",
+            "Keep the Design's Look (Angles Only), the first tick, stays off here, so the search may reshape the stone; in Simple mode it is on.",
         ])
         .check("a table of the tiers with MIN and MAX boxes.")
         .why("The table, the culet and the girdle never move, and a tier whose angle follows a relation shows follows a relation instead of boxes: it goes along with the tier it reads. Keep the Girdle (at Least Half Its Thickness) drops a candidate whose girdle gets thinner than half of what it was.")
@@ -262,7 +263,7 @@ fn retarget_shift() -> Guide {
     Guide::new(
         "optimizing-retarget-shift",
         "Retarget for a New Material (Shift)",
-        "Move a design from quartz to topaz with Retarget's Shift mode: read the proposal and its verdict, apply, and undo.",
+        "Move a design from sapphire to quartz with Retarget's Shift mode: read the proposal and its verdict, apply, and undo.",
         GuideCategory::Optimizing,
     )
     .starting(StartingState::Template(RICH))
@@ -272,48 +273,51 @@ fn retarget_shift() -> Guide {
             "Retarget moves a design from the material it is in to another one, so start by naming one.",
         )
         .actions([
-            "Open the Stone tab of the Parameters dock (View > Stone Properties, or Ctrl+Alt+1).",
-            "Set Material to Quartz. It applies at once.",
+            "Open the Stone tab of the side panel (View > Stone Properties, or Ctrl+Alt+1).",
+            "Set Material to Sapphire. It applies at once.",
         ])
-        .check("the Stone tab shows Quartz, with its RI and critical angle (Critical) chips beside it.")
-        .goal(Goal::Material("Quartz".to_owned()), "the material set to Quartz")
+        .check("the Stone tab shows Sapphire, with its RI and critical angle (Critical) chips beside it.")
+        .goal(Goal::Material("Sapphire".to_owned()), "the material set to Sapphire")
         .highlight("stone_tab")
         .allow(SETTINGS),
     )
     .step(
         GuideStep::new(
             "How Shift works",
-            "Shift is a formula: it keeps each pavilion facet's margin over the critical angle where it was.",
+            "Shift is a formula: it makes the pavilion just steep enough to stay safe in the new material, and the crown follows.",
         )
         .actions([
-            "A material with a higher refractive index has a smaller critical angle. Moving from quartz to topaz lowers it by a couple of degrees, so each pavilion angle moves by that much and keeps its margin.",
+            "A pavilion facet is safe while it is steeper than the material's critical angle. What it has over that angle is its margin. Quartz has a lower refractive index than sapphire and so a larger critical angle: at 40 degrees the pavilion main is more than 5 degrees over sapphire's critical angle, and a little under quartz's.",
+            "Shift makes every pavilion angle steeper by the same amount, just enough that each facet has 2 degrees of margin again, or the margin it had before if that was less. It goes no further: more margin than that is a question of brilliance, and that is Optimize's work.",
             "The crown follows the pavilion's stretch: every crown angle is scaled so the stone keeps its silhouette and its table size. Crown Handling (Advanced) offers the older rules: a fraction of the shift, or scaling by the critical-angle ratio.",
+            "The other way round, into a material with a higher index, the critical angle gets smaller and every margin grows. Shift then moves no angle, and Apply changes the material only.",
             "The table and culet keep their angles, and the girdle is not touched at all.",
         ])
-        .why("Shift is instant and always gives the same answer. Its limit is that it moves one facet at a time and looks at no others, so for a large change of material the result can be Not valid. The next lesson covers Optimize.")
+        .why("Shift is instant and always gives the same answer. Its limit is that it looks after safety only: it does not look for the angles that suit the new material best, and for a large change of material its result can be Not valid. The next lesson covers Optimize.")
         .highlight("retarget_button")
         .allow(TOOLS),
     )
     .step(
         GuideStep::new(
-            "Retarget to topaz",
+            "Retarget to quartz",
             "Review the proposal, read its verdict, and apply it.",
         )
         .actions([
             "Click Retarget... on the command bar.",
-            "Set Target Material to Topaz. A card under it shows its n_D and critical angle. Stay on 1. Shift.",
-            "Read the table: Block, Tier, Old, New, Margin and Risk (Safe, Marginal or Windows) for each crown and pavilion tier. The table and culet are grayed out and read Not changed.",
-            "Wait until the line under the table no longer says Checking..., and read it: Valid, with the girdle and table figures and the stone's depth (for example depth 61 % (was 58 %)), or Not valid, with the reasons. Under it, Optical Comparison (Table Up) gives windowing, brilliance and extinction for the current stone, the current stone in Topaz, and the retargeted stone.",
+            "Set Target Material to Quartz. A card under it shows its n_D and critical angle. Stay on 1. Shift.",
+            "Read the table: Block, Tier, Old, New, Margin and Risk (Safe, Marginal or Windows) for each crown and pavilion tier. The pavilion main gets a little over 2 degrees steeper and ends 2 degrees over quartz's critical angle, which reads Safe. The crown main follows it. The table and culet are grayed out and read Not changed.",
+            "Wait until the line under the table no longer says Checking..., and read it: Valid, with the girdle and table figures and the stone's depth (for example depth 61 % (was 58 %)), or Not valid, with the reasons. Under it, Optical Comparison (Table Up) gives windowing, brilliance and extinction for the current stone, the current stone in Quartz, and the retargeted stone.",
+            "Read the notes at the end: one says how far the pavilion moves, and why no further.",
             "Click Apply. This lesson goes on when the design has changed, and the dialog closes itself.",
         ])
-        .check("the tier table shows new pavilion angles and the Stone tab shows Topaz.")
+        .check("the tier table shows new pavilion angles and the Stone tab shows Quartz.")
         .why("A change is judged before you can apply it. Apply stays disabled while it is Checking... or Not valid. Apply commits the new angles, the adjusted facet heights and the material as ONE undo step. Cancel closes the dialog and changes nothing.")
         .goal(
             Goal::All(vec![
-                Goal::Material("Topaz".to_owned()),
+                Goal::Material("Quartz".to_owned()),
                 check("pavilion mains moved", pavilion_has_moved),
             ]),
-            "the design retargeted to Topaz",
+            "the design retargeted to Quartz",
         )
         .highlight("retarget_button")
         .allow(TOOLS),
@@ -324,8 +328,8 @@ fn retarget_shift() -> Guide {
             "One undo takes everything back.",
         )
         .actions(["Press Ctrl+Z, or click Undo on the command bar."])
-        .check("the pavilion main is back at its angle and the material is Quartz again.")
-        .why("The history entry reads Retarget for Topaz. The angles, the heights and the material change together, so they are undone together.")
+        .check("the pavilion main is back at its angle and the material is Sapphire again.")
+        .why("The history entry reads Retarget for Quartz. The angles, the heights and the material change together, so they are undone together. A Shift that has no angle to move changes the material only, and its entry reads Set material.")
         .goal(
             check("the retarget undone", retarget_is_undone),
             "the retarget undone",
@@ -359,14 +363,14 @@ fn retarget_optimize() -> Guide {
     .step(
         GuideStep::new(
             "Choose the material",
-            "Start the design in quartz.",
+            "Start the design in sapphire.",
         )
         .actions([
-            "Open the Stone tab of the Parameters dock (View > Stone Properties, or Ctrl+Alt+1).",
-            "Set Material to Quartz. It applies at once.",
+            "Open the Stone tab of the side panel (View > Stone Properties, or Ctrl+Alt+1).",
+            "Set Material to Sapphire. It applies at once.",
         ])
-        .check("the Stone tab shows Quartz, with its RI and critical angle (Critical) chips beside it.")
-        .goal(Goal::Material("Quartz".to_owned()), "the material set to Quartz")
+        .check("the Stone tab shows Sapphire, with its RI and critical angle (Critical) chips beside it.")
+        .goal(Goal::Material("Sapphire".to_owned()), "the material set to Sapphire")
         .highlight("stone_tab")
         .allow(SETTINGS),
     )
@@ -376,9 +380,9 @@ fn retarget_optimize() -> Guide {
             "Shift is a formula. Optimize starts from it and then searches.",
         )
         .actions([
-            "Optimize starts from the Shift result and moves every crown and pavilion angle on its own, inside a range you choose, looking for the best score in the new material.",
-            "It can find a valid stone when the formula's result is not valid, and a better one than the formula gives, because the crown can move too.",
-            "It never tilts the table or culet, moves the girdle or a tier whose angle follows a relation; it keeps at least half the girdle thickness, refits the table and culet heights so they keep their size, and (Keep the Design's Look, on by default) favors options that keep the design's table size and crown-to-pavilion ratio.",
+            "Shift makes the pavilion just steep enough to stay safe in the new material. Optimize starts from the Shift result and moves every crown and pavilion angle on its own, inside a range you choose, looking for the best score in the new material.",
+            "It can find a valid stone when the formula's result is not valid, and a more brilliant one than the formula gives, because it looks at what the angles do to the light. No pavilion facet ends with less than the margin Shift guards: 2 degrees, or what the facet had before if that was less.",
+            "It never tilts the table or culet, moves the girdle or a tier whose angle follows a relation; it keeps at least half the girdle thickness, and refits the table and culet heights so they keep their size. With Keep the Design's Look (on by default) every facet row also keeps its share of the crown or pavilion within a fifth, and the rows keep their order.",
         ])
         .why("The search is seeded, not random: the same design, settings and target give the same options every time. It runs only when you press Search, in the background.")
         .highlight("retarget_button")
@@ -387,24 +391,24 @@ fn retarget_optimize() -> Guide {
     .step(
         GuideStep::new(
             "Search and apply",
-            "Search for options in sapphire, pick one and apply it.",
+            "Search for options in quartz, pick one and apply it.",
         )
         .actions([
             "Click Retarget... on the command bar.",
-            "Set Target Material to Sapphire, inspect 1. Shift, then select 2. Optimize. The shifted stone stays on the left; the right waits for an option.",
+            "Set Target Material to Quartz, inspect 1. Shift, then select 2. Optimize. The shifted stone stays on the left; the right waits for an option.",
             "Leave Objective on Balanced and Range on 6 degrees either side, and set Effort to Quick (100 steps). These three show in the Advanced interface; the lesson shows them for now.",
             "Click Search for Better Angles. A line names the stage and how far it has got; Cancel stops the search without closing the dialog.",
-            "Under Options (click one to see it) up to three options are listed, best score first. Click one: the table, the verdict and the comparison switch to it. Only valid options are listed.",
+            "Under Options (click one to see it) up to three options are listed, the ones that keep the design's look first, each group best score first; one that changes the look is marked Look changed. Click one: the table, the verdict and the comparison switch to it. Only valid options are listed.",
             "Click Apply. It stays dim until an option is picked. This lesson goes on when the design has changed, and the dialog closes itself.",
         ])
-        .check("the tier table shows the option's angles and the Stone tab shows Sapphire.")
+        .check("the tier table shows the option's angles and the Stone tab shows Quartz.")
         .why("Searching and picking change nothing. Apply commits the option's angles, heights and the material as one undo step.")
         .goal(
             Goal::All(vec![
-                Goal::Material("Sapphire".to_owned()),
+                Goal::Material("Quartz".to_owned()),
                 check("pavilion mains moved", pavilion_has_moved),
             ]),
-            "the design retargeted to Sapphire",
+            "the design retargeted to Quartz",
         )
         .highlight("retarget_button")
         .allow(TOOLS),
@@ -415,7 +419,7 @@ fn retarget_optimize() -> Guide {
             "One undo takes everything back, however the angles were found.",
         )
         .actions(["Press Ctrl+Z, or click Undo on the command bar."])
-        .check("the pavilion main is back at its angle and the material is Quartz again.")
+        .check("the pavilion main is back at its angle and the material is Sapphire again.")
         .goal(
             check("the retarget undone", retarget_is_undone),
             "the retarget undone",

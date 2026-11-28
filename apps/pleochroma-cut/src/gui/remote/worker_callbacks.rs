@@ -202,9 +202,10 @@ fn setup_test_worker_connection_callback(ui: &MainWindow) {
                                 .set_test_connection_is_error(false);
                             ui.global::<RemoteWorkerModel>().set_test_connection_result(
                                 format!(
-                                    "Compatible -- {} (protocol v{})",
+                                    "Compatible -- {} (protocol v{}){}",
                                     backend_label(info.render.as_ref()),
-                                    info.protocol_version
+                                    info.protocol_version,
+                                    source_note(info.source_hashes_differ)
                                 )
                                 .into(),
                             );
@@ -220,6 +221,16 @@ fn setup_test_worker_connection_callback(ui: &MainWindow) {
             });
         },
     );
+}
+
+/// What "Test connection" adds to its result when both sides run the same version built from
+/// different source trees: pairing works, but the two may behave differently.
+const fn source_note(source_hashes_differ: bool) -> &'static str {
+    if source_hashes_differ {
+        " -- same version, different source"
+    } else {
+        ""
+    }
 }
 
 /// Wires the native folder picker for `form_cert_dir` (the "Browse..." button beside the
@@ -265,7 +276,7 @@ fn setup_cert_dir_picker_callback(ui: &MainWindow) {
         });
 }
 
-/// Wires the "Live Compute" picker (the Parameters panel's Local/Remote/Local+Remote pills).
+/// Wires the "Live Compute" picker (the Render tab's Local/Remote/Local+Remote pills).
 ///
 /// Updates `RenderContext` and persists the choice, the same two steps as `on_denoise_toggled`.
 /// The orchestrator reads the target at its next settle (`RenderContext::live_compute_target`).
@@ -334,8 +345,7 @@ fn setup_claim_token_callback(ui: &MainWindow) {
 
             let settings_dir = crate::settings::store::default_settings_path()
                 .parent()
-                .map(std::path::Path::to_path_buf)
-                .unwrap_or_default();
+                .map_or_default(std::path::Path::to_path_buf);
             let worker_name = worker_name.to_string();
             let enroll_addr = enroll_addr.to_string();
             let token = token.to_string();

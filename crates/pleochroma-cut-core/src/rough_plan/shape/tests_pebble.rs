@@ -297,11 +297,11 @@ fn frequencies_without_a_pinned_table_have_no_pebble() {
     for frequency in [1, 3, 6] {
         assert_eq!(
             pebble_halfspaces(10.0, 10.0, 10.0, frequency),
-            Err(ShapeError::NothingLeft)
+            Err(ShapeError::OutlineUnavailable)
         );
         assert_eq!(
             pebble_vertices(10.0, 10.0, 10.0, frequency),
-            Err(ShapeError::NothingLeft)
+            Err(ShapeError::OutlineUnavailable)
         );
     }
 }

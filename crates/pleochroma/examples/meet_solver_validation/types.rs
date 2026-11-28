@@ -4,9 +4,11 @@
 
 use pleochroma::geometry::meet_solver::SolveStrategy;
 
-/// Worker count for the parallel solve. Fixed rather than read from
-/// `std::thread::available_parallelism`, so a run's shape is the same on every machine.
-pub const THREADS: usize = 16;
+/// Worker count for the parallel solve: the machine's parallelism. Results are re-slotted by
+/// row index, so the statistics do not depend on it.
+pub fn thread_count() -> usize {
+    std::thread::available_parallelism().map_or(16, std::num::NonZero::get)
+}
 
 /// One `.asc` schedule row loaded from the database.
 pub struct AscRow {
@@ -55,17 +57,17 @@ pub struct TierResult {
     /// `None` otherwise. Meet text is free prose and most names do not resolve, so the
     /// resolved and unresolved buckets are reported separately.
     pub named_resolved: Option<bool>,
-    /// Whether the solver settled this tier through its resolved named references, read
-    /// from the solver's `detail` string.
+    /// Whether the solver settled this tier through its resolved named references, from the
+    /// solver's `SolvedTierFacts`.
     pub used_named: bool,
-    /// For a rank-1 fallback on a tier with resolved refs, from the solver's `detail` string:
+    /// For a rank-1 fallback on a tier with resolved refs, from the solver's `SolvedTierFacts`:
     /// 'u' = refs not settled at release, 'n' = no incident feasible level, ' ' = not a
     /// named fallback.
     pub fallback_cause: char,
 }
 
 /// Everything one design's solve contributes to the aggregate report. Produced by
-/// [`solve_one`], which is the unit of work parallelized across `THREADS` workers.
+/// [`solve_one`], which is the unit of work parallelized across `thread_count()` workers.
 #[derive(Default)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -74,9 +76,9 @@ pub struct TierResult {
 pub struct DesignResult {
     /// The schedule parsed successfully.
     pub parse_ok: bool,
-    /// True iff the design had no stated scale-reference tier at all, so the harness
-    /// had to bootstrap one from the file's own tier-0 real mast (see `solve_one`).
-    /// Only meaningful when `parse_ok`.
+    /// True iff at least one block (crown, pavilion or girdle) had no stated scale-reference
+    /// tier, so the harness had to bootstrap one from that block's first tier's real mast (see
+    /// `solve_one`). Only meaningful when `parse_ok`.
     pub no_scale_reference: bool,
     /// Per-tier outcomes.
     pub tier_results: Vec<TierResult>,

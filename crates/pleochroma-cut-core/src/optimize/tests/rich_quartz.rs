@@ -17,10 +17,11 @@
 use super::{
     super::{
         FinishedScore, ObjectiveFidelity, ObjectivePreset, OptimizeConfig, OptimizeOptions,
-        ScoringSetup, SearchHooks, objective::CANONICAL_LIGHTING_PRESET, optimize_design_with,
-        score_finished_design,
+        OptimizeResult, ScoringSetup, SearchHooks, objective::CANONICAL_LIGHTING_PRESET,
+        optimize_design_with, score_finished_design,
     },
     anchored::space_for,
+    trace,
 };
 use crate::{
     design::{Design, tier_hinge_points},
@@ -204,8 +205,59 @@ fn the_quick_and_full_scores_disagree_on_the_quick_optimum() {
     );
 }
 
+/// What a run that ended without a candidate says about itself: its own figures, the
+/// diagnostics of its geometry gate decoded, and the record of the end of the search.
+fn report_empty_run(design: &Design, result: &OptimizeResult) {
+    let outcome = &result.outcome;
+    eprintln!("the run ended without a candidate; its own figures:");
+    eprintln!(
+        "  evaluations {}, starts run {}, best start {}, cancelled {}, polish evaluations {}, \
+         polish improvement {:.9}",
+        outcome.evaluations,
+        result.starts_run,
+        result.best_start,
+        outcome.cancelled,
+        outcome.polish_evaluations,
+        outcome.polish_improvement
+    );
+    eprintln!(
+        "  start Full score {:.9}, yield loss {:.6} %, components {:?}",
+        outcome.before_score, outcome.before_yield_loss_pct, outcome.before
+    );
+    eprintln!(
+        "  tone before {:?}, tone goal {:?}, keep look {}, best after score {:.9}",
+        result.tone_before, result.tone_goal, result.keep_look, outcome.after_score
+    );
+    let direct = measured(design, ObjectiveFidelity::Full);
+    eprintln!(
+        "  the test's own Full measurement of the start: score {:.9}, components {:?}",
+        direct.score, direct.after
+    );
+    match &outcome.provenance {
+        Some(provenance) => {
+            let diagnostics = &provenance.diagnostics;
+            eprintln!("  diagnostics in full: {diagnostics:#?}");
+            eprintln!(
+                "  {} projection(s) rejected before optics; {} trial stone(s) reached the quick \
+                 optics (phase 4 calls); {} projection call(s) (phase 1), {} iteration(s), {} \
+                 Full sweep(s) (phase 5), {} final check(s) (phase 6). The reason of each \
+                 refused projection or trial is not kept anywhere in the search.",
+                diagnostics.rejected,
+                diagnostics.phase_calls[4],
+                diagnostics.phase_calls[1],
+                diagnostics.iterations,
+                diagnostics.phase_calls[5],
+                diagnostics.phase_calls[6]
+            );
+        }
+        None => eprintln!("  the outcome carries no provenance, so no diagnostics"),
+    }
+    eprintln!("{}", trace::render());
+}
+
 /// 4. The search.
 fn lesson_run(keep_girdle: bool) -> usize {
+    trace::clear();
     let design = rich_in_quartz();
     let options = lesson_options(&design, keep_girdle);
     let config = OptimizeConfig {
@@ -232,6 +284,9 @@ fn lesson_run(keep_girdle: bool) -> usize {
     );
     if let Some(p) = &result.outcome.provenance {
         eprintln!("diagnostics: {:?}", p.diagnostics);
+    }
+    if result.candidates.is_empty() {
+        report_empty_run(&design, &result);
     }
     for candidate in &result.candidates {
         eprintln!(

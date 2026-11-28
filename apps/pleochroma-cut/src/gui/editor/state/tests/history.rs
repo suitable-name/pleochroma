@@ -480,6 +480,32 @@ fn replace_wholesale_carries_over_the_replacements_own_unset_deep_solve_result()
     assert_eq!(state.deep_solve_result_generation, None);
 }
 
+/// A finish-only edit re-stamps a current Deep Solve verdict (it checks geometry only) but leaves
+/// a pending Optimize result stale (it scores optics); a verdict that was already stale stays so.
+#[test]
+fn a_finish_edit_keeps_a_deep_solve_verdict_current_but_not_an_optimize_result() {
+    let mut state = EditorState::fresh();
+    let before = state.current_generation();
+    state.deep_solve_result_generation = Some(before);
+    state
+        .apply(Edit::SetRiRangeChoice {
+            choice: STATED_RANGE,
+        })
+        .expect("the range applies");
+    let now = state.current_generation();
+    assert_ne!(now, before, "the edit moved the generation");
+    state.keep_deep_solve_current(before);
+    assert_eq!(state.deep_solve_result_generation, Some(now));
+
+    // Already stale: stamped with an older generation than the one the edit started from.
+    state.deep_solve_result_generation = Some(before.wrapping_sub(1));
+    state.keep_deep_solve_current(before);
+    assert_eq!(
+        state.deep_solve_result_generation,
+        Some(before.wrapping_sub(1))
+    );
+}
+
 // --- the RI range choice ---
 
 const STATED_RANGE: RiRangeChoice = RiRangeChoice::Designer {

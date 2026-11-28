@@ -63,8 +63,11 @@ pub enum NativeTierTarget {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum NativePreformShape {
     Block,
+    /// A polygonal prism. `sides` has the same range on every target (a design file is
+    /// refused above `AscParseError::MAX_GEAR_TEETH` sides, the tooth count of the largest
+    /// index gear).
     Cylinder {
-        sides: usize,
+        sides: u32,
     },
     /// A convex plane set in model units: `planes` holds `[nx, ny, nz, m]` rows of
     /// `n . x <= m` in the design's own frame. `source` says where it came from (the Rough

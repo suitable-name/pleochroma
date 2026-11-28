@@ -24,7 +24,7 @@
 //!   already judged, so Apply and the comparison treat it like a Shift result.
 
 use super::{
-    proposal_view::{CheckView, push_check_view},
+    proposal_view::{CheckView, plan_view, push_check_view, push_retarget_view},
     sync_embedded_comparison,
 };
 use crate::{MainWindow, RetargetModel};
@@ -442,23 +442,43 @@ fn spawn_worker(job: CheckJob) {
             prevalidate(&check, &design)
         };
         let _ = ui_weak.upgrade_in_event_loop(move |ui| {
-            finish_check(&ui, serial, generation, analysis, check, edit, &design);
+            finish_check(
+                &ui,
+                (serial, generation),
+                analysis,
+                check,
+                edit,
+                (&design, &plan),
+            );
         });
     });
 }
 
-/// A worker's result, back on the UI thread. Dropped when `serial` is stale.
+/// A worker's result, back on the UI thread. Dropped when `serial` (of `request`, with the
+/// design generation) is stale. `checked` is the design the plan was built against, and the plan.
+///
+/// In Shift mode a valid check also repaints the table with the checked stone's angles
+/// ([`RetargetPlan::with_checked`]): the check may turn a facet a little away from the plan, and
+/// the table is to read what Apply commits. Optimize mode keeps its table, which lists the Shift
+/// angles a search starts from or the option picked.
 fn finish_check(
     ui: &MainWindow,
-    serial: u64,
-    generation: u64,
+    request: (u64, u64),
     analysis: Option<Arc<AnalysisResult>>,
     check: RetargetCheck,
     edit: Option<PrevalidatedEdit>,
-    source: &Design,
+    checked: (&Design, &RetargetPlan),
 ) {
+    let (serial, generation) = request;
+    let (source, plan) = checked;
     // Both stages check Shift first; an invalid Shift can still be repaired by Optimize.
     let view = CheckView::from_check(&check).with_optimize_hint();
+    let shift_mode = ui.global::<RetargetModel>().get_mode_index() == 0;
+    let table = check
+        .candidate
+        .as_ref()
+        .filter(|_| shift_mode && check.allows_apply())
+        .map(|candidate| plan_view(&plan.with_checked(source, candidate)).with_tier_names(source));
     let current = CHECK.with(|cell| {
         let mut slot = cell.borrow_mut();
         if slot.serial != serial {
@@ -481,6 +501,9 @@ fn finish_check(
         }
     });
     push_check_view(ui, &view);
+    if let Some(table) = table {
+        push_retarget_view(ui, table);
+    }
     // The pane opened on the plan while it was still being checked and shows only that it
     // is waiting; now that the masts are known it can build the real candidate. No editor
     // state is borrowed here.

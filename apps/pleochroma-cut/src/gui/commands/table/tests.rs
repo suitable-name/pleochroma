@@ -154,9 +154,46 @@ fn the_guide_locks_match_the_buttons_they_mirror() {
     assert_eq!(group_of("solve.retarget"), Some(G::Advanced));
     assert_eq!(group_of("view.tab_cutting"), Some(G::ViewTabs));
     assert_eq!(group_of("view.inspector_preform"), Some(G::PreformTab));
-    // The Edit pill and the 3D tab never lock, so the guide cannot strand anyone.
-    assert_eq!(group_of("view.edit"), None);
+    // Show Design and the Design tab never lock, so the guide cannot strand anyone.
+    assert_eq!(group_of("view.design"), None);
     assert_eq!(group_of("view.tab_3d"), None);
+}
+
+#[test]
+fn the_places_have_one_design_command_and_no_live_render_command() {
+    let ids: Vec<&str> = COMMANDS.iter().map(|c| c.id).collect();
+    for gone in [
+        "view.live_render",
+        "view.edit",
+        "view.live_solid",
+        "view.live_traced",
+        "view.live_ray_traced",
+    ] {
+        assert!(!ids.contains(&gone), "{gone} is still in the table");
+    }
+    let find = |id: &str| COMMANDS.iter().find(|c| c.id == id).unwrap();
+    assert_eq!(find("view.tab_3d").title, "Go to Design");
+    assert_eq!(find("view.design").title, "Show Design");
+    assert_eq!(find("view.fold_panel").shortcut, Some("Ctrl+E"));
+    assert_eq!(find("tiers.filter").shortcut, Some("Ctrl+Shift+F"));
+}
+
+#[test]
+fn a_library_design_on_the_picture_leaves_the_picture_commands_available() {
+    let library = CommandState::ready().with(Fact::EditorDesignShown, false);
+    let find = |id: &str| COMMANDS.iter().find(|c| c.id == id).unwrap();
+    for id in [
+        "view.solid",
+        "view.both",
+        "view.design",
+        "tools.render_output",
+    ] {
+        assert_eq!(find(id).availability(&library), Ok(()), "{id}");
+    }
+    assert_eq!(
+        find("tiers.add").availability(&library),
+        Err("Go back to your own design first")
+    );
 }
 
 #[test]

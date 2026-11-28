@@ -636,3 +636,19 @@ pub const fn job_compute_for_engine(
     }
     compute
 }
+
+/// The word the vault stores for a job state of the render queue.
+pub const fn vault_state(
+    state: pleochroma_render_jobs::state::JobState,
+) -> pleochroma_vault::db::sqlite::RenderJobState {
+    use pleochroma_render_jobs::state::JobState as J;
+    use pleochroma_vault::db::sqlite::RenderJobState as S;
+    match state {
+        J::Queued => S::Queued,
+        J::Running => S::Running,
+        J::Paused => S::Paused,
+        J::Done => S::Done,
+        J::Failed => S::Failed,
+        J::Cancelled => S::Cancelled,
+    }
+}

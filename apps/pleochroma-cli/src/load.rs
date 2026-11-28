@@ -20,7 +20,7 @@ use pleochroma_cut_core::{
     Design,
     native::{
         AttachmentBlob, CustomMaterialSnapshot, DesignExtras, DesignMetadata, design_from_str,
-        design_to_string, gem_material_from_custom_snapshot,
+        design_to_string, try_gem_material_from_custom_snapshot,
     },
 };
 use pleochroma_editor::{
@@ -135,11 +135,25 @@ impl Loaded {
 
     /// The custom material the file carried, as a `GemMaterial` under the design's own
     /// material name; `None` when the file carried none.
-    #[must_use]
-    pub fn file_material(&self) -> Option<GemMaterial> {
-        let name = self.design.material.name.as_deref()?;
-        let snapshot = self.kept.custom_material.as_ref()?;
-        Some(gem_material_from_custom_snapshot(name, snapshot))
+    ///
+    /// # Errors
+    ///
+    /// [`CliError::design`] when the file's snapshot holds a number a material cannot be built
+    /// from.
+    pub fn file_material(&self) -> Result<Option<GemMaterial>, CliError> {
+        let (Some(name), Some(snapshot)) = (
+            self.design.material.name.as_deref(),
+            self.kept.custom_material.as_ref(),
+        ) else {
+            return Ok(None);
+        };
+        try_gem_material_from_custom_snapshot(name, snapshot)
+            .map(Some)
+            .map_err(|error| {
+                CliError::design(format!(
+                    "the file's custom material \"{name}\" cannot be used: {error}"
+                ))
+            })
     }
 
     /// The header words of a printed cutting sheet for this file: the `.psdd` file's own
@@ -155,9 +169,10 @@ impl Loaded {
     ///
     /// # Errors
     ///
-    /// [`CliError::io`] when the library cannot be opened.
+    /// [`CliError::io`] when the library cannot be opened; [`CliError::design`] when the file's
+    /// custom material cannot be used.
     pub fn catalogue(&self, db: Option<&Path>) -> Result<Catalogue, CliError> {
-        Catalogue::open(db, self.file_material())
+        Catalogue::open(db, self.file_material()?)
     }
 
     /// The text of a `.psdd` file holding `design` and everything this file held.
@@ -421,7 +436,11 @@ mod tests {
     #[test]
     fn the_file_material_is_only_there_when_the_file_had_a_snapshot() {
         let loaded = Loaded::in_memory(testing::template(), "s.psdd");
-        assert!(loaded.file_material().is_none());
+        assert!(
+            loaded
+                .file_material()
+                .is_ok_and(|material| material.is_none())
+        );
         assert_eq!(
             loaded.catalogue(None).expect("no library").custom().len(),
             0

@@ -25,6 +25,10 @@ use glam::Vec3;
 /// reflected direction, so the restarted ray cannot re-hit the plane it just left.
 const RESTART_LIFT: f32 = 1e-4;
 
+/// The smallest `-dir.y` of a ray that meets the plane: a smaller downward component would give
+/// an infinite or NaN landing point.
+const MIN_DOWNWARD_Y: f32 = 1e-12;
+
 /// The glossy tray under the stone: a horizontal plane at the culet with Schlick reflectance.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TrayMirror {
@@ -75,9 +79,10 @@ impl TrayMirror {
 
     /// The floor hit of the ray `(origin, dir)`, `dir` of unit length.
     ///
-    /// `None` unless `dir.y < 0` and `origin.y > plane_y` (an upward ray, a horizontal one, or
-    /// one that starts on or below the plane never meets it; a NaN `dir.y` or `origin.y` gives
-    /// `None` too).
+    /// `None` unless `dir.y < -MIN_DOWNWARD_Y` and `origin.y > plane_y` (an upward ray, a
+    /// horizontal or grazing one, or one that starts on or below the plane never meets it; a NaN
+    /// `dir.y` or `origin.y` gives `None` too). The floor on `-dir.y` keeps the distance to the
+    /// plane finite for a subnormal downward component.
     /// The arithmetic is plain multiplies and adds, repeated operation for operation by the
     /// WGSL twins.
     #[must_use]
@@ -86,7 +91,7 @@ impl TrayMirror {
         reason = "the WGSL twins state the same plain operations"
     )]
     pub fn hit(&self, origin: Vec3, dir: Vec3) -> Option<FloorHit> {
-        let downward = dir.y < 0.0;
+        let downward = dir.y < -MIN_DOWNWARD_Y;
         let above = origin.y > self.plane_y;
         if !downward || !above {
             return None;
@@ -149,6 +154,17 @@ mod tests {
         assert!(m.hit(Vec3::new(0.0, -2.0, 0.0), down).is_none());
         assert!(m.hit(Vec3::new(0.0, -1.0, 0.0), down).is_none());
         assert!(m.hit(Vec3::new(f32::NAN, 2.0, 0.0), Vec3::NAN).is_none());
+    }
+
+    #[test]
+    fn a_subnormal_downward_component_misses_instead_of_giving_a_non_finite_point() {
+        let m = mirror(0.5);
+        let origin = Vec3::new(0.0, 2.0, 0.0);
+        assert!(m.hit(origin, Vec3::new(1.0, -1e-40, 0.0)).is_none());
+        let grazing = m
+            .hit(origin, Vec3::new(1.0, -1e-6, 0.0))
+            .expect("a grazing ray still hits");
+        assert!(grazing.point.is_finite());
     }
 
     #[test]

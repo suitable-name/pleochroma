@@ -49,7 +49,7 @@ pub(in crate::bridge) fn apply_frame(
     let (w, h) = acc.dimensions();
     let buf = vec![Vec3::splat(value); (w * h) as usize];
     let bytes = radiance::encode(&buf);
-    let header = FrameHeader::for_payload(request_id, first, samples, &bytes);
+    let header = FrameHeader::for_payload_sized(request_id, first, samples, (w, h), &bytes);
     acc.apply(&StreamEvent::Frame(header), Some(&bytes))
         .expect("well-formed frame");
 }

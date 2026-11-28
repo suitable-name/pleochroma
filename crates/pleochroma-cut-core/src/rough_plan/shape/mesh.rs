@@ -11,8 +11,11 @@
 //! vectors only, the IEEE total order, fixed ray directions, triangles in file order.
 //!
 //! The module is split by job: `build` turns raw points and triangles into a checked
-//! solid, `geometry` holds the BVH and the ray, box and triangle predicates, `volume` the
-//! material inside cut planes, and `triangulate` the display of a cut face.
+//! solid, `repair` mends its small defects, `geometry` holds the BVH and the ray, box and
+//! triangle predicates, `intersect` finds a surface that crosses itself, `inclusion` adds
+//! shells inside the rough, `blockers` chooses the rows the cutting-plane fit takes, `ray`
+//! answers a ray's first hit, `volume` gives the material inside cut planes, and
+//! `triangulate` the display of a cut face.
 //!
 //! # The predicate
 //!
@@ -63,6 +66,7 @@ use std::fmt;
 
 use glam::DVec3;
 
+mod blockers;
 mod build;
 mod geometry;
 mod inclusion;
@@ -71,14 +75,21 @@ mod ray;
 mod repair;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_defects;
+#[cfg(test)]
+mod tests_timing_bytes;
 mod triangulate;
 mod volume;
 
-use build::{check_closed, compact, drop_degenerate, orient_shells, signed_volume, weld};
+use build::{
+    check_closed, compact, drop_degenerate, orient_shells, signed_volume, split_flat_triangles,
+    weld,
+};
 use geometry::{
     bounds_of, build_bvh, clip_halfspace, ray_meets_box, ray_meets_triangle, triangle_meets_box,
 };
-use intersect::first_self_intersections;
+use intersect::first_self_intersections_in;
 pub use ray::RayHit;
 use repair::repair;
 
@@ -106,18 +117,8 @@ const CUT_SHIFT_FRACTION: f64 = 1e-10;
 const INTERSECTION_LIMIT: usize = 16;
 /// Triangles per BVH leaf.
 const LEAF_SIZE: usize = 4;
-/// Blocker planes whose normals are within this angle (5 degrees, as a cosine) of the chosen
-/// one are one wall of a scanned surface; see [`RoughMesh::blocker_rows`].
-const SAME_WALL_COS: f64 = 0.996_194_698_091_745_5;
-
-/// Centre-satisfied blocker planes within this angle of each other (about 32 degrees) are
-/// one contact direction for [`RoughMesh::blocker_rows`], which adds only the least-violated
-/// plane of each. A noisy wall's tilted planes stay one direction; the corner contacts of a
-/// cube (70 degrees apart and more) stay separate.
-const CONTACT_DIRECTION_COS: f64 = 0.85;
-/// The most rows [`RoughMesh::blocker_rows`] returns in one round.
-const MAX_ROWS_PER_ROUND: usize = 64;
 /// Capacity of the traversal stack: the tree is balanced, so 128 is far beyond its depth.
+/// (`geometry::walk` is the one traversal.)
 const STACK: usize = 128;
 
 /// The fixed ray directions of the inside test. Irrational ratios keep a ray from running
@@ -187,9 +188,10 @@ impl fmt::Display for MeshError {
                 } else {
                     ""
                 };
+                let places = if count == 1 { "place" } else { "places" };
                 write!(
                     f,
-                    "the mesh crosses itself in {more}{count} places, the first near \
+                    "the mesh crosses itself in {more}{count} {places}, the first near \
                      x {x:.2}, y {y:.2}, z {z:.2} mm"
                 )
             }
@@ -363,6 +365,9 @@ impl RoughMesh {
         }
 
         let (verts, mut welded) = weld(points, tris, scale);
+        // A flat stitching triangle is removed by splitting its neighbour, so a watertight
+        // mesh stays watertight; what cannot be split is dropped.
+        split_flat_triangles(&verts, &mut welded, scale);
         drop_degenerate(&verts, &mut welded, scale);
         if welded.is_empty() {
             return Err(MeshError::Degenerate);
@@ -377,14 +382,18 @@ impl RoughMesh {
             }
         };
         phase("weld + closed check");
-        let crossings = first_self_intersections(&verts, &tris, scale, INTERSECTION_LIMIT);
+        // One BVH serves the crossing check, the shell orientation and the finished mesh: it
+        // depends on the triangles' boxes only, not on their winding.
+        let (bvh, order) = build_bvh(&verts, &tris);
+        let crossings =
+            first_self_intersections_in(&verts, &tris, (&bvh, &order), scale, INTERSECTION_LIMIT);
         phase("self-intersection check");
         if let Some(&(first, _)) = crossings.first() {
             let [a, b, c] = tris[first as usize].map(|v| verts[v as usize]);
             let at = (a + b + c) / 3.0;
             #[expect(
                 clippy::cast_possible_truncation,
-                reason = "centimetre coordinates of a mesh vertex centroid, far inside the i64 range"
+                reason = "hundredths of a millimetre of a mesh vertex centroid, far inside the i64 range"
             )]
             let first_at = at.to_array().map(|x| (x * 100.0).round() as i64);
             return Err(MeshError::SelfIntersecting {
@@ -392,8 +401,9 @@ impl RoughMesh {
                 first_at,
             });
         }
-        orient_shells(&verts, &mut tris, lo);
-        let mut mesh = Self::from_parts(verts, tris).ok_or(MeshError::Degenerate)?;
+        orient_shells(&verts, &mut tris, lo, (&bvh, &order));
+        let mut mesh =
+            Self::from_parts_with(verts, tris, bvh, order).ok_or(MeshError::Degenerate)?;
         mesh.repair_note = repair_note;
         phase("orientation + BVH");
         Ok(mesh)
@@ -410,6 +420,30 @@ impl RoughMesh {
     /// The mesh of already checked vertices and triangles; `None` when it encloses no
     /// volume.
     fn from_parts(verts: Vec<DVec3>, tris: Vec<[u32; 3]>) -> Option<Self> {
+        let (bvh, order) = build_bvh(&verts, &tris);
+        Self::from_parts_with(verts, tris, bvh, order)
+    }
+
+    /// The rough's own mesh without its inclusions, built from its outer vertices and
+    /// triangles as they are, with this mesh's repair note: the first step of
+    /// [`without_inclusion`](Self::without_inclusion). `None` when it encloses no volume.
+    pub(in crate::rough_plan) fn outer_only(&self) -> Option<Self> {
+        let mut outer = Self::from_parts(
+            self.outer_vertices().to_vec(),
+            self.outer_triangles().to_vec(),
+        )?;
+        outer.repair_note.clone_from(&self.repair_note);
+        Some(outer)
+    }
+
+    /// [`from_parts`](Self::from_parts) with the BVH of the triangles already built (`bvh` and
+    /// `order`, as `build_bvh` returns them).
+    fn from_parts_with(
+        verts: Vec<DVec3>,
+        tris: Vec<[u32; 3]>,
+        bvh: Vec<BvhNode>,
+        order: Vec<u32>,
+    ) -> Option<Self> {
         let (lo, hi) = bounds_of(verts.iter().copied());
         let scale = (hi - lo).max_element();
         let volume = signed_volume(&verts, &tris, lo);
@@ -424,7 +458,6 @@ impl RoughMesh {
                 (n, n.dot(a))
             })
             .collect();
-        let (bvh, order) = build_bvh(&verts, &tris);
         Some(Self {
             verts,
             tris,
@@ -447,7 +480,17 @@ impl RoughMesh {
     #[must_use]
     pub fn translated(&self, by: DVec3) -> Option<Self> {
         let verts = self.verts.iter().map(|&v| v + by).collect();
-        let mut moved = Self::from_parts(verts, self.tris.clone())?;
+        // A shift moves every box of the BVH by the same amount and changes no structure.
+        let bvh = self
+            .bvh
+            .iter()
+            .map(|node| BvhNode {
+                min: node.min + by,
+                max: node.max + by,
+                ..*node
+            })
+            .collect();
+        let mut moved = Self::from_parts_with(verts, self.tris.clone(), bvh, self.order.clone())?;
         moved.repair_note.clone_from(&self.repair_note);
         self.carry_inclusions(moved, |body| body.translated(by))
     }
@@ -462,6 +505,34 @@ impl RoughMesh {
         let verts = self.verts.iter().map(|&v| v * factor).collect();
         let scaled = Self::from_parts(verts, self.tris.clone())?;
         self.carry_inclusions(scaled, |body| body.scaled(factor))
+    }
+
+    /// The mesh with every length multiplied by `factor` and then moved by `by`; `None` when
+    /// `factor` is not a usable scale (finite and positive) or the result would enclose no
+    /// volume.
+    ///
+    /// The result is bit for bit that of [`scaled`](Self::scaled) followed by
+    /// [`translated`](Self::translated), with one tree build and one set of planes instead of
+    /// two. The repair note does not come along (a scaled mesh has none), the inclusions do.
+    #[must_use]
+    pub fn scaled_and_translated(&self, factor: f64, by: DVec3) -> Option<Self> {
+        if !(factor.is_finite() && factor > 0.0) {
+            return None;
+        }
+        let scaled: Vec<DVec3> = self.verts.iter().map(|&v| v * factor).collect();
+        let (bvh, order) = build_bvh(&scaled, &self.tris);
+        // A shift moves every box of the tree by the same amount and changes no structure.
+        let bvh = bvh
+            .into_iter()
+            .map(|node| BvhNode {
+                min: node.min + by,
+                max: node.max + by,
+                ..node
+            })
+            .collect();
+        let verts = scaled.into_iter().map(|v| v + by).collect();
+        let moved = Self::from_parts_with(verts, self.tris.clone(), bvh, order)?;
+        self.carry_inclusions(moved, |body| body.scaled_and_translated(factor, by))
     }
 
     /// The welded vertices, in the rough frame in mm. With [`triangles`](Self::triangles)
@@ -513,29 +584,8 @@ impl RoughMesh {
     }
 
     /// Visits the leaves under every node `enter` accepts; `visit` returns `false` to stop.
-    fn walk(&self, mut enter: impl FnMut(&BvhNode) -> bool, mut visit: impl FnMut(u32) -> bool) {
-        let mut stack = [0_u32; STACK];
-        let mut top = 1;
-        while top > 0 {
-            top -= 1;
-            let node = &self.bvh[stack[top] as usize];
-            if !enter(node) {
-                continue;
-            }
-            if node.count > 0 {
-                let leaf = &self.order[node.first as usize..(node.first + node.count) as usize];
-                for &t in leaf {
-                    if !visit(t) {
-                        return;
-                    }
-                }
-            } else if top + 2 <= STACK {
-                // The left child is popped first.
-                stack[top] = node.first + 1;
-                stack[top + 1] = node.first;
-                top += 2;
-            }
-        }
+    fn walk(&self, enter: impl FnMut(&BvhNode) -> bool, visit: impl FnMut(u32) -> bool) {
+        geometry::walk(&self.bvh, &self.order, enter, visit);
     }
 
     /// Whether `p` is inside the material: the majority of three ray parities.
@@ -546,11 +596,11 @@ impl RoughMesh {
         if p.cmplt(self.lo).any() || p.cmpgt(self.hi).any() {
             return false;
         }
-        let odd = RAY_DIRECTIONS
-            .iter()
-            .filter(|&&dir| self.crossings(p, dir) % 2 == 1)
-            .count();
-        odd >= 2
+        let odd = |dir: DVec3| self.crossings(p, dir) % 2 == 1;
+        let [first, second, third] = RAY_DIRECTIONS;
+        // The third ray votes only when the first two disagree.
+        let (a, b) = (odd(first), odd(second));
+        if a == b { a } else { odd(third) }
     }
 
     /// The number of triangles the ray `origin + t dir`, `t > 0`, meets.
@@ -658,119 +708,5 @@ impl RoughMesh {
             },
         );
         out.sort_unstable();
-    }
-
-    /// Removes from `blockers` the triangles whose plane the stone already clears by the
-    /// inset (`violation(n, d) <= eps`).
-    ///
-    /// The blocker query grows the stone by the inset on every axis, which reaches up to
-    /// `sqrt(3)` times the inset along an oblique normal, while a row keeps only the inset
-    /// clear of the plane. Without this a stone resting on its rows at the corner of a smooth
-    /// cap stays blocked by a triangle whose row it already satisfies.
-    pub(crate) fn drop_cleared(
-        &self,
-        blockers: &mut Vec<u32>,
-        violation: impl Fn(DVec3, f64) -> f64,
-    ) {
-        let eps = self.eps();
-        blockers.retain(|&t| {
-            let (n, d) = self.planes[t as usize];
-            violation(n, d) > eps
-        });
-    }
-
-    /// The plane of the blocking triangle (of `blockers`) that a stone reaches least far
-    /// past, among those no plane of `known` already equals; `violation(n, d)` is how far
-    /// the stone passes `n . p <= d`. `None` when every blocker's plane is known.
-    ///
-    /// This is the row the cutting-plane fit adds next: the stone is kept on the material
-    /// side of the triangle's plane. One row per round, the cheapest to satisfy, because
-    /// the planes of the walls of a notch face each other: all of them together leave no
-    /// stone at all, while the cheapest first moves the stone out of the notch the short
-    /// way. Ties go to the lower triangle index.
-    pub(crate) fn least_violated_blocker(
-        &self,
-        blockers: &[u32],
-        known: &[(DVec3, f64)],
-        violation: impl Fn(DVec3, f64) -> f64,
-    ) -> Option<(DVec3, f64)> {
-        let tolerance = 1e-9 * (self.hi - self.lo).max_element();
-        let mut best: Option<(f64, (DVec3, f64))> = None;
-        for &t in blockers {
-            let (n, d) = self.planes[t as usize];
-            let seen = known
-                .iter()
-                .any(|&(kn, kd)| kn.dot(n) > 1.0 - 1e-12 && (kd - d).abs() <= tolerance);
-            if seen {
-                continue;
-            }
-            let cost = violation(n, d);
-            if best.is_none_or(|(least, _)| cost < least) {
-                best = Some((cost, (n, d)));
-            }
-        }
-        best.map(|(_, plane)| plane)
-    }
-
-    /// The rows the cutting-plane fit adds next, at most [`MAX_ROWS_PER_ROUND`]: the plane
-    /// [`least_violated_blocker`](Self::least_violated_blocker) chooses, then the unknown
-    /// blocker planes of the same wall (within 5 degrees of it), then one least-violated plane
-    /// for each other contact direction (within about 32 degrees) that the stone's centre
-    /// satisfies (`centre_inside`).
-    ///
-    /// A plane the centre satisfies cannot make the LP infeasible with the others it
-    /// satisfies, so a smooth cap's contact directions are added in one round. Only one plane
-    /// per direction: a noisy wall gives dozens of tilted planes, and taking all of them
-    /// carves the block far inside the wall. A facing wall of a notch has the centre on its
-    /// air side, so it is added only as the least-violated choice, one wall per round, which
-    /// keeps notches feasible. Empty when every blocker's plane is known.
-    pub(crate) fn blocker_rows(
-        &self,
-        blockers: &[u32],
-        known: &[(DVec3, f64)],
-        centre_inside: impl Fn(DVec3, f64) -> bool,
-        violation: impl Fn(DVec3, f64) -> f64,
-    ) -> Vec<(DVec3, f64)> {
-        let Some((n0, d0)) = self.least_violated_blocker(blockers, known, &violation) else {
-            return Vec::new();
-        };
-        let tolerance = 1e-9 * (self.hi - self.lo).max_element();
-        let same = |(an, ad): (DVec3, f64), (bn, bd): (DVec3, f64)| {
-            an.dot(bn) > 1.0 - 1e-12 && (ad - bd).abs() <= tolerance
-        };
-        let mut rows = vec![(n0, d0)];
-        // One (plane, violation) per further wall direction, least violated wins.
-        let mut directions: Vec<((DVec3, f64), f64)> = Vec::new();
-        for &t in blockers {
-            let plane = self.planes[t as usize];
-            if known.iter().any(|&k| same(k, plane)) || rows.iter().any(|&r| same(r, plane)) {
-                continue;
-            }
-            if plane.0.dot(n0) >= SAME_WALL_COS {
-                if rows.len() < MAX_ROWS_PER_ROUND {
-                    rows.push(plane);
-                }
-                continue;
-            }
-            if !centre_inside(plane.0, plane.1) {
-                continue;
-            }
-            let cost = violation(plane.0, plane.1);
-            match directions
-                .iter_mut()
-                .find(|(p, _)| p.0.dot(plane.0) >= CONTACT_DIRECTION_COS)
-            {
-                Some(slot) if cost < slot.1 => *slot = (plane, cost),
-                Some(_) => {}
-                None => directions.push((plane, cost)),
-            }
-        }
-        for (plane, _) in directions {
-            if rows.len() >= MAX_ROWS_PER_ROUND {
-                break;
-            }
-            rows.push(plane);
-        }
-        rows
     }
 }

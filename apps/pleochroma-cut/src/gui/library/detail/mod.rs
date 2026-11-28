@@ -21,10 +21,14 @@ pub use attachments::{export_diagram_file, export_diagram_file_via_source};
 pub use metadata::setup_save_metadata_callback;
 pub use planes::reconstruct_planes;
 pub use shared::{clear_current_detail_display, setup_filtered_row_count_callback};
+// Whether a view mode draws the solid layer; the selection handler asks it too.
+pub(in crate::gui::library) use local_load::shows_solid_layer;
 
 // Makes every local detail load that is running or waiting stale; see
 // `local_load::invalidate_detail_loads`.
 pub(in crate::gui::library) use local_load::invalidate_detail_loads;
+// The editor turns down the picture of a row whose planes are still on their way.
+pub(in crate::gui) use planes::decline_picture_of;
 
 use crate::{
     MainWindow,
@@ -43,7 +47,7 @@ use std::sync::{Arc, Mutex};
 /// keeps a remote id from being looked up in the local database.
 ///
 /// `preview_state` is only used by the remote branch. The local branch hands its load to
-/// the `load_worker` thread and redraws the Live Render solid once its planes land.
+/// the `load_worker` thread and redraws the picture's solid layer once its planes land.
 pub fn load_diagram_detail_via_source(
     ui: &MainWindow,
     db_mutex: &Arc<Mutex<Database>>,

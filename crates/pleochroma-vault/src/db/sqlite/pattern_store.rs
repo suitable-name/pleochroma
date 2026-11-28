@@ -15,7 +15,10 @@
 //! keeps its `material_zoning` row (the resolved zones the renderer reads) and its base color in
 //! the material row's band column, so an older build shows the base color and ignores the rest.
 
-use super::{CustomMaterialParams, Database};
+use super::{
+    CustomMaterialParams, Database,
+    preview_axis::{tolerate_missing_table, u32_col},
+};
 use crate::model::zoning::{ColorPatternPresetRow, MaterialPatternRow, MaterialZoningRow};
 use anyhow::{Context, Result};
 use rusqlite::{OptionalExtension, params};
@@ -38,22 +41,18 @@ const PATTERN_TABLES_SQL: &str = "
 
 /// Reads `material_name, version, pattern_json`.
 fn material_pattern_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<MaterialPatternRow> {
-    let version: i64 = row.get(1)?;
     Ok(MaterialPatternRow {
         material_name: row.get(0)?,
-        version: u32::try_from(version)
-            .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(1, version))?,
+        version: u32_col(row, 1)?,
         pattern_json: row.get(2)?,
     })
 }
 
 /// Reads `name, version, pattern_json`.
 fn preset_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<ColorPatternPresetRow> {
-    let version: i64 = row.get(1)?;
     Ok(ColorPatternPresetRow {
         name: row.get(0)?,
-        version: u32::try_from(version)
-            .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(1, version))?,
+        version: u32_col(row, 1)?,
         pattern_json: row.get(2)?,
     })
 }
@@ -89,21 +88,6 @@ impl Database {
         self.conn
             .execute_batch(PATTERN_TABLES_SQL)
             .context("Failed to create the color pattern side tables")
-    }
-
-    /// Whether table `name` exists (a read-only database of an older file may lack the pattern
-    /// tables).
-    fn pattern_table_exists(&self, name: &str) -> Result<bool> {
-        let found: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
-                params![name],
-                |row| row.get(0),
-            )
-            .optional()
-            .with_context(|| format!("Failed to look for table {name}"))?;
-        Ok(found.is_some())
     }
 
     // ---- material_pattern ---------------------------------------------------------------
@@ -174,36 +158,19 @@ impl Database {
     ///
     /// Returns an error if the query fails or a stored version is out of range.
     pub fn load_material_pattern(&self, material_name: &str) -> Result<Option<MaterialPatternRow>> {
-        if !self.pattern_table_exists("material_pattern")? {
-            return Ok(None);
-        }
-        self.conn
-            .query_row(
-                "SELECT material_name, version, pattern_json
-                 FROM material_pattern WHERE material_name = ?1 COLLATE NOCASE",
-                params![material_name],
-                material_pattern_of,
-            )
-            .optional()
-            .with_context(|| format!("Failed to read the color pattern of '{material_name}'"))
-    }
-
-    /// Removes the pattern of `material_name` (ASCII case-insensitive); the zones stay.
-    /// Returns how many rows were removed.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the `DELETE` fails.
-    pub fn delete_material_pattern(&self, material_name: &str) -> Result<usize> {
-        if !self.pattern_table_exists("material_pattern")? {
-            return Ok(0);
-        }
-        self.conn
-            .execute(
-                "DELETE FROM material_pattern WHERE material_name = ?1 COLLATE NOCASE",
-                params![material_name],
-            )
-            .with_context(|| format!("Failed to delete the color pattern of '{material_name}'"))
+        tolerate_missing_table(
+            self.conn
+                .prepare_cached(
+                    "SELECT material_name, version, pattern_json
+                     FROM material_pattern WHERE material_name = ?1 COLLATE NOCASE",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_row(params![material_name], material_pattern_of)
+                        .optional()
+                }),
+            None,
+        )
+        .with_context(|| format!("Failed to read the color pattern of '{material_name}'"))
     }
 
     /// Removes the pattern AND the zones of `material_name` in one transaction; the material row
@@ -227,11 +194,7 @@ impl Database {
                 "DELETE FROM material_zoning WHERE material_name = ?1 COLLATE NOCASE",
             ),
         ] {
-            if !self.pattern_table_exists(table)? {
-                continue;
-            }
-            transaction
-                .execute(statement, params![material_name])
+            tolerate_missing_table(transaction.execute(statement, params![material_name]), 0)
                 .with_context(|| format!("Failed to delete '{material_name}' from {table}"))?;
         }
         transaction
@@ -266,21 +229,19 @@ impl Database {
     ///
     /// Returns an error if the query fails or a stored version is out of range.
     pub fn load_color_pattern_presets(&self) -> Result<Vec<ColorPatternPresetRow>> {
-        if !self.pattern_table_exists("color_pattern_presets")? {
-            return Ok(Vec::new());
-        }
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT name, version, pattern_json FROM color_pattern_presets
-                 ORDER BY name COLLATE NOCASE",
-            )
-            .context("Failed to prepare the color pattern preset listing")?;
-        let rows = stmt
-            .query_map([], preset_of)
-            .context("Failed to run the color pattern preset listing")?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .context("Failed to read the color pattern preset listing")
+        tolerate_missing_table(
+            self.conn
+                .prepare_cached(
+                    "SELECT name, version, pattern_json FROM color_pattern_presets
+                     ORDER BY name COLLATE NOCASE",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_map([], preset_of)?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                }),
+            Vec::new(),
+        )
+        .context("Failed to read the color pattern preset listing")
     }
 
     /// Removes preset `name` (ASCII case-insensitive). Returns how many rows were removed.
@@ -289,34 +250,14 @@ impl Database {
     ///
     /// Returns an error if the `DELETE` fails.
     pub fn delete_color_pattern_preset(&self, name: &str) -> Result<usize> {
-        if !self.pattern_table_exists("color_pattern_presets")? {
-            return Ok(0);
-        }
-        self.conn
-            .execute(
+        tolerate_missing_table(
+            self.conn.execute(
                 "DELETE FROM color_pattern_presets WHERE name = ?1 COLLATE NOCASE",
                 params![name],
-            )
-            .with_context(|| format!("Failed to delete the color pattern preset '{name}'"))
-    }
-
-    /// Renames preset `from` to `to`. Returns how many rows were renamed (`0` when `from` does
-    /// not exist).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the update fails, which includes `to` being the name of another
-    /// preset.
-    pub fn rename_color_pattern_preset(&self, from: &str, to: &str) -> Result<usize> {
-        if !self.pattern_table_exists("color_pattern_presets")? {
-            return Ok(0);
-        }
-        self.conn
-            .execute(
-                "UPDATE color_pattern_presets SET name = ?2 WHERE name = ?1 COLLATE NOCASE",
-                params![from, to],
-            )
-            .with_context(|| format!("Failed to rename the color pattern preset '{from}'"))
+            ),
+            0,
+        )
+        .with_context(|| format!("Failed to delete the color pattern preset '{name}'"))
     }
 
     // ---- housekeeping -------------------------------------------------------------------
@@ -330,10 +271,9 @@ impl Database {
     ///
     /// Returns an error if the orphan count or the `DELETE` fails.
     pub(in crate::db::sqlite) fn prune_pattern_orphans(
-        &self,
         conn: &rusqlite::Connection,
     ) -> Result<usize> {
-        if !self.pattern_table_exists("material_pattern")? {
+        if !Self::table_exists(conn, "material_pattern")? {
             return Ok(0);
         }
         let orphans: i64 = conn

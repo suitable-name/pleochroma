@@ -10,7 +10,7 @@ use pleochroma::{
     optics::{LightingPreset, tables::OpticsTables},
     renderer::accel::{CacheCompression, PathCacheSettings},
 };
-use pleochroma_cut_core::ObjectivePreset;
+use pleochroma_cut_core::{ObjectivePreset, ShareView};
 use pleochroma_editor::retarget::CrownShift;
 use pleochroma_formats::native::design::DESIGN_EXTENSION;
 use pleochroma_render_jobs::{ComputeChoice, LocalEngines, TransferChoice};
@@ -121,6 +121,8 @@ pub enum Topic {
     TiltVideo,
     /// `image-compare`.
     ImageCompare,
+    /// `sapphire`.
+    Sapphire,
 }
 
 impl Topic {
@@ -142,6 +144,7 @@ impl Topic {
             "render" => Self::Render,
             "tilt-video" => Self::TiltVideo,
             "image-compare" => Self::ImageCompare,
+            "sapphire" => Self::Sapphire,
             _ => Self::Root,
         }
     }
@@ -170,7 +173,7 @@ pub enum ReportFormat {
 /// Which algorithm `retarget` runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// The critical-angle shift (the dialog's default).
+    /// The Shift (the dialog's default): the pavilion moves only as far as safety asks.
     Shift,
     /// The shift, then a search around it.
     Optimize,
@@ -337,6 +340,60 @@ pub struct MaterialsArgs {
     pub db: Option<PathBuf>,
 }
 
+/// An anneal that sets the conditions of a grown sapphire again (`--anneal`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Anneal {
+    /// The reducing anneal.
+    Reducing,
+    /// The oxidizing anneal.
+    Oxidizing,
+    /// Beryllium diffusion.
+    Beryllium,
+}
+
+impl Anneal {
+    /// The id of the corundum treatment this anneal stands for.
+    #[must_use]
+    pub const fn treatment_id(self) -> &'static str {
+        match self {
+            Self::Reducing => "reducing_anneal",
+            Self::Oxidizing => "oxidizing_anneal",
+            Self::Beryllium => "beryllium_diffusion",
+        }
+    }
+
+    /// The word `--anneal` takes for it.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Reducing => "reducing",
+            Self::Oxidizing => "oxidizing",
+            Self::Beryllium => "beryllium",
+        }
+    }
+}
+
+/// `sapphire`: the growth chemistry of a lab-grown sapphire.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SapphireArgs {
+    /// The dopants and co-dopants: element symbol and amount in ppma of all atoms, in the order
+    /// given, each element once.
+    pub dopants: Vec<(String, f64)>,
+    /// The growth atmosphere.
+    pub atmosphere: pleochroma::optics::chromophore::Atmosphere,
+    /// The growth method.
+    pub growth: pleochroma::optics::chromophore::Growth,
+    /// A Fermi level fixed by the user, in eV above the valence band; the dopants set it when
+    /// absent.
+    pub fermi_ev: Option<f64>,
+    /// The anneals after growth, each once, in the order given.
+    pub anneals: Vec<Anneal>,
+    /// The reference path through the stone, in millimeters.
+    pub path_mm: f32,
+    /// Print JSON instead of text.
+    pub json: bool,
+}
+
 /// `solve`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SolveArgs {
@@ -397,7 +454,11 @@ pub struct ValidateArgs {
 }
 
 /// `optimize`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the flags are independent command-line switches of a public argument type"
+)]
 pub struct OptimizeArgs {
     /// The design file.
     pub design: PathBuf,
@@ -413,6 +474,22 @@ pub struct OptimizeArgs {
     pub vary_anchored: bool,
     /// How many ranked candidates to keep.
     pub candidates: usize,
+    /// Keep the design's look: fine-tune angles only (`--keep-look`).
+    pub keep_look: bool,
+    /// How much of itself a facet's share may change (`--share-tolerance`); the default when
+    /// absent. Needs `keep_look`.
+    pub share_tolerance: Option<f64>,
+    /// The absolute allowance on a share, as a fraction of its zone (`--share-floor`); the
+    /// default when absent. Needs `keep_look`.
+    pub share_floor: Option<f64>,
+    /// The view the shares are measured in (`--share-view`); the default when absent. Needs
+    /// `keep_look`.
+    pub share_view: Option<ShareView>,
+    /// Search over coordinated row moves first (`--row-search`). Needs `keep_look`.
+    pub row_search: bool,
+    /// The part of the budget the row search may spend (`--row-share`), which also turns the
+    /// row search on; the default share when absent. Needs `keep_look`.
+    pub row_share: Option<f64>,
     /// The light the search scores under.
     pub lighting: LightingPreset,
     /// Print JSON instead of text.
@@ -442,8 +519,9 @@ pub struct RetargetArgs {
     pub budget: Option<usize>,
     /// The search seed.
     pub seed: u64,
-    /// Penalise options that drift from the design's table size and crown-to-pavilion ratio
-    /// (`--mode optimize`; `--no-keep-look` turns it off).
+    /// Keep the design's look: search only stones that keep it, and penalise options that
+    /// drift from the design's table size and crown-to-pavilion ratio (`--mode optimize`;
+    /// `--no-keep-look` turns both off).
     pub keep_look: bool,
     /// Let the girdle band grow up to 5 % and then 10 % thicker, never thinner, when the new
     /// angles would pinch it at its corners (`--girdle-allowance`). Off unless asked for, unlike
@@ -572,6 +650,13 @@ pub struct CensusArgs {
     pub crown: CrownShift,
     /// Evaluations of the search of the optimize mode.
     pub budget: usize,
+    /// An experiment of the shift mode: identify meets at this many millionths of the stone
+    /// instead of the product's 300.
+    pub identify_ppm: Option<f64>,
+    /// An experiment: move the pavilion by this part of the whole change of the critical angle
+    /// (more than 0, at most 1) instead of the part the Shift's rule gives. A search then
+    /// starts from that stone.
+    pub shift_part: Option<f64>,
     /// The report format and its optional timing columns.
     pub output: CensusOutput,
     /// Write the report here instead of printing it.
@@ -942,6 +1027,8 @@ pub enum Command {
     TiltVideo(RenderJobArgs),
     /// `image-compare`.
     ImageCompare(ImageCompareArgs),
+    /// `sapphire`.
+    Sapphire(SapphireArgs),
 }
 
 impl Command {
@@ -966,7 +1053,8 @@ impl Command {
             | Self::Version
             | Self::Render(_)
             | Self::TiltVideo(_)
-            | Self::ImageCompare(_) => None,
+            | Self::ImageCompare(_)
+            | Self::Sapphire(_) => None,
         }
     }
 }

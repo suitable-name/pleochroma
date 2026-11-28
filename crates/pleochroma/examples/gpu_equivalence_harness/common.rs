@@ -4,9 +4,25 @@
 //! reused across phases and materials, and the `LayoutCheckFn` shape shared by the
 //! Phase 1 and Phase 2 struct-layout echo tests.
 
-use pleochroma::renderer::gpu::{GpuContext, estimator_check, layout_check, transport_check};
+use pleochroma::renderer::gpu::{
+    GpuContext, GpuFrameError, GpuFrameRenderer, estimator_check, layout_check, transport_check,
+};
 
-use crate::summary::{UlpComparison, UlpTier, record_image, record_ulp};
+use crate::summary::{
+    UlpComparison, UlpTier, record_frame_renderer_adapter, record_image, record_ulp,
+};
+
+/// A production frame renderer on its own device. The adapter it picked is recorded for the run
+/// summary: on a multi-GPU machine it need not be the one the harness's `GpuContext` uses.
+///
+/// # Errors
+///
+/// [`GpuFrameError::Acquire`] when no adapter or device is usable.
+pub fn new_frame_renderer() -> Result<GpuFrameRenderer, GpuFrameError> {
+    let renderer = GpuFrameRenderer::new()?;
+    record_frame_renderer_adapter(renderer.adapter_label());
+    Ok(renderer)
+}
 
 /// Common shape of a single struct-layout GPU echo check, used to build the
 /// `[(&str, LayoutCheckFn); N]` tables in [`crate::phase0_1_geometry_environment`]'s
@@ -21,6 +37,8 @@ pub fn report_transport_ulp_check<Case: Clone + std::fmt::Debug>(
     result: &transport_check::UlpCheckResult<Case>,
 ) -> bool {
     print!("[Tier 2] {label} ... ");
+    // A check that compared nothing (an empty readback) proves nothing.
+    let passed = result.passed() && result.total_comparisons > 0;
     record_ulp(&UlpComparison {
         tier: UlpTier::Tier2,
         label,
@@ -29,8 +47,12 @@ pub fn report_transport_ulp_check<Case: Clone + std::fmt::Debug>(
         max_raw_ulp: result.max_raw_ulp,
         exempted: result.exempted_count,
         budget: Some(result.budget),
-        passed: result.passed(),
+        passed,
     });
+    if result.total_comparisons == 0 {
+        println!("FAIL (0 comparisons)");
+        return false;
+    }
     if result.passed() {
         println!(
             "PASS ({} comparisons, max genuine ULP = {}, max raw ULP = {}, {} exempted near-zero)",
@@ -79,14 +101,19 @@ pub fn report_image_comparison_material(
         "[Tier 3] statistical image comparison ({label}, studio rig, {}x{} pixels) ... ",
         result.width, result.height
     );
-    let passed = result.passed();
+    let passed = result.passed() && result.total_pixels > 0;
     record_image(label, result, passed);
     println!("{}", if passed { "PASS" } else { "FAIL" });
     println!(
         "  {} pixels, {} CPU observations/pixel, {} GPU observations/pixel (disjoint ranges)",
         result.total_pixels, result.cpu_samples_per_pixel, result.gpu_samples_per_pixel
     );
-    println!("  image-aggregate mean z = {:.4}", result.mean_z);
+    println!(
+        "  image-aggregate mean z = {:.4} (gate: |mean z| <= {:.4})",
+        result.mean_z,
+        pleochroma::renderer::gpu::z_stats::MEAN_Z_SIGMA
+            / (result.total_pixels.max(1) as f64).sqrt()
+    );
     println!(
         "  |z|>3 pixels: {} observed / {} total ({:.4}% vs {:.4}% binomial expectation)",
         result.over_3_sigma_count,
@@ -109,6 +136,12 @@ pub fn report_image_comparison_material(
         );
     }
     passed
+}
+
+/// Whether a furnace run took samples on both the CPU and the GPU side. A furnace that sampled
+/// nothing proves nothing, so its gate also requires this.
+pub const fn furnace_has_samples(result: &estimator_check::FurnaceResult) -> bool {
+    result.total_cpu_samples > 0 && result.total_gpu_samples > 0
 }
 
 /// Record an HDR furnace and print the host-only decomposition of its existing

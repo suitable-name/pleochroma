@@ -6,7 +6,9 @@ use super::{
     PATTERN_FORMAT_VERSION, PatternAxis, PatternCodecError, PatternColor, PatternError,
     PatternTensorRows, TemplateId, ZoneColor, ZoneProblem, ZoneRankFit, allowed_rank,
     apply_color_pattern, bands_from_rows, decode_pattern, encode_pattern, per_mm_factor,
-    per_mm_rows, template, zone_rank_fit,
+    per_mm_rows, template,
+    test_support::{OTHER_ROWS, ROWS, filled},
+    zone_rank_fit,
 };
 use crate::material::built_in_material_by_exact_name;
 use glam::DVec3;
@@ -24,20 +26,11 @@ use pleochroma::{
     render_setup::absorption_path_scale_for,
 };
 
-const ROWS: [[f32; 3]; 2] = [[480.0, 2100.0, 0.22], [560.0, 1500.0, 0.11]];
-const OTHER_ROWS: [[f32; 3]; 2] = [[430.0, 2600.0, 0.4], [520.0, 1800.0, 0.07]];
 const THIRD_ROWS: [[f32; 3]; 1] = [[640.0, 44.0, 0.31]];
 
 /// A version 1 pattern file: a one-color base and a two-color zone, no variant or trichroic
 /// color.
 const STORED_V1: &str = r#"{"version":1,"template":null,"base":{"name":"Body","shape":{"HalfSpace":{"normal":[0.0,1.0,0.0],"offset":0.0}},"color":{"Single":{"lch":[50.0,40.0,310.0],"bands":[[480.0,2100.0,0.22]],"solved":true}}},"zones":[{"name":"Core","shape":{"HalfSpace":{"normal":[1.0,0.0,0.0],"offset":0.0}},"color":{"Dichroic":{"along":{"lch":[50.0,40.0,310.0],"bands":[[480.0,2100.0,0.22]],"solved":true},"across":{"lch":[60.0,30.0,90.0],"bands":[[430.0,2600.0,0.4]],"solved":true}}}}],"softness":0.0,"axis":{"Fixed":{"tilt_rad":0.0,"turn_rad":0.0}},"relative_to_stone":true}"#;
-
-fn filled(mut pattern: ColorPattern) -> ColorPattern {
-    for at in pattern.unsolved_colors() {
-        assert!(pattern.set_color_bands(at, ROWS.to_vec()));
-    }
-    pattern
-}
 
 fn solved(rows: &[[f32; 3]]) -> ZoneColor {
     ZoneColor::solved([50.0, 30.0, 100.0], rows.to_vec())

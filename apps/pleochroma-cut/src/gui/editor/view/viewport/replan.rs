@@ -13,20 +13,21 @@ use crate::{
             auto_solve,
             manipulate::{frame_updates_mast_cache, note_committed_replan_submitted},
             state::{
-                EditorState, apply_multi_selection, manufacturability_warnings_tagged_with,
-                push_multi_selected_count, push_tiers, status_text_and_is_problem_from_solved,
-                tier_items_from_solved_with_warnings, yield_report_texts_from_solved,
+                EditorState, apply_multi_selection, push_multi_selected_count, push_tiers,
+                status_text_and_is_problem_from_solved, tier_items_from_solved_with_warnings,
+                yield_report_texts_from_solved,
             },
         },
-        render::camera_lighting::view_mode_index,
+        render::{camera_lighting::view_mode_index, pose_camera::solid_camera},
         solid_preview::{
             cut_slider,
-            preview_state::{CameraPose, ReplanRequest, SolidLastSolved, SolidPreviewState},
+            preview_state::{ReplanRequest, SolidLastSolved, SolidPreviewState},
         },
     },
 };
 use pleochroma::geometry::meet_solver::SolvedTier;
 use pleochroma_cut_core::{Design, ManufacturabilityWarning};
+use pleochroma_editor::view_model::rows::manufacturability_warnings_counted_with;
 use slint::{ComponentHandle, SharedString};
 use std::{
     collections::BTreeSet,
@@ -135,13 +136,8 @@ pub(in crate::gui::editor) fn submit_preview_replan_chained(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         (
-            CameraPose {
-                roll: ctx.camera_roll,
-                yaw: ctx.yaw,
-                pitch: ctx.pitch,
-                distance: ctx.distance,
-                pan: ctx.camera_pan,
-            },
+            // The camera the Solid raster draws with: a Stone Pose turns it (`pose_camera`).
+            solid_camera(&ctx),
             (ctx.width, ctx.height),
             // `_with` resolves a CUSTOM
             // catalogue material by name too, not only a built-in preset -- the
@@ -348,11 +344,12 @@ fn push_warning_list(
 ) {
     // Tagged pairs rather than plain text, so the tier index survives to
     // `manufacturability_warning_tiers`, which `editor_tier_table.slint` reads to flag the row.
-    let tagged_warnings =
-        manufacturability_warnings_tagged_with(design, solved, precomputed_warnings);
+    let (tagged_warnings, counts) =
+        manufacturability_warnings_counted_with(design, solved, precomputed_warnings);
+    super::super::panel_stale::push_warning_counts(ui, counts);
     let warning_tiers: Vec<i32> = tagged_warnings
         .iter()
-        .map(|(index, _)| i32::try_from(*index).unwrap_or(i32::MAX))
+        .map(|(index, _)| pleochroma_editor::view_model::rows::log_row_index(*index))
         .collect();
     let warnings: Vec<SharedString> = tagged_warnings
         .into_iter()

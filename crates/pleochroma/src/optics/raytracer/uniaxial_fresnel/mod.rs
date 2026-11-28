@@ -1,7 +1,7 @@
 //! Exact anisotropic-interface Fresnel solution for uniaxial crystals.
 //!
-//! Replaces the scalar "effective index" Fresnel approximation at every
-//! `is_anisotropic && !is_biaxial` interface in [`super::refraction`].
+//! Used at every `is_anisotropic && !is_biaxial` interface in [`super::refraction`], where a
+//! scalar "effective index" Fresnel formula would be an approximation.
 //!
 //! # Physics and derivation
 //!
@@ -15,10 +15,11 @@
 //! cross-checked against Yeh, J. Opt. Soc. Am. 69 (1979) 742 and Yeh, "Optical Waves in
 //! Layered Media" (1988) ch. 9 -- both derive the same boundary-matched amplitudes for
 //! a uniaxial half-space; this module solves the identical 4-equation boundary system
-//! Lekner's `r_ss, r_sp, r_ps, r_pp, t_so, t_se, t_po, t_pe` name, via the SAME
+//! Lekner's `r_ss, r_sp, r_ps, r_pp, t_so, t_se, t_po, t_pe` name (reduced to a complex 2x2 by
+//! eliminating the isotropic side's two amplitudes), via the SAME
 //! closed-form uniaxial dispersion relation (not a general numerical Berreman 4x4
 //! eigenvalue solve -- the ordinary root is a plain square root, the extraordinary root
-//! solves an explicit quadratic, both closed-form; see [`uniaxial_q_roots`]).
+//! solves an explicit quadratic, both closed-form; see `frame::uniaxial_q_roots`).
 //!
 //! ## Units and frame convention
 //!
@@ -54,8 +55,9 @@
 //!
 //! ## Wiring
 //!
-//! - **Entry** (`entry_solve_pair`, `entry_incidence_frame`,
-//!   `entry_solve_pair_with_incidence`): used by `refraction::apply_uniaxial_entry_bounce`.
+//! - **Entry** (`entry_incidence_frame`, `entry_solve_pair_with_incidence`): used by
+//!   `refraction::apply_uniaxial_entry_bounce`. `entry_solve_pair` is the form the tests and
+//!   the GPU check call.
 //! - **Internal reflection and exit transmission** (`internal_solve`): used by
 //!   `refraction::apply_tir_bounce` (hero-forced TIR) and by
 //!   `refraction::apply_uniaxial_internal_bounce` (sub-critical path). The scalar Fresnel
@@ -66,16 +68,17 @@
 //!   polarization projection remains the fallback for biaxial materials.
 //! - **Performance**: `EntryIncidenceFrame` shares the incidence-side data, which does not
 //!   depend on `n_o(lambda)`/`n_e(lambda)`, across the hero channels of one bounce.
-//!   [`uniaxial_q_roots`] returns early when `n_o == n_e`, and
+//!   `frame::uniaxial_q_roots` returns early when `n_o == n_e`, and
 //!   `apply_uniaxial_internal_bounce` reuses the hero channel's `internal_solve` result.
 //! - **WGSL mirror**: `renderer/shaders/transport_physics/06_uniaxial_fullwave_complex.wgsl`
 //!   and `07_uniaxial_fullwave_solve.wgsl` port this module op for op. GPU parity is checked
 //!   by `renderer::gpu::transport_check::p2_uniaxial_fresnel`.
 //!
-//! The module is split by seam: [`complex`] holds the `Cplx`/`CVec3` arithmetic, [`frame`]
-//! the incidence frame, the closed-form mode fields and the Poynting flux, [`linalg`] the
-//! shared 4x4 boundary solve, [`entry`] and [`internal`] the two interfaces, and [`mueller`]
-//! the Stokes/Mueller integration. Items used outside the module are re-exported below.
+//! The module is split by seam: [`complex`] holds the `Cplx` arithmetic, [`frame`] the
+//! incidence frame, the closed-form mode fields in interface-frame coordinates and the Poynting
+//! flux, `linalg` the 2x2 boundary solves, [`entry`] and [`internal`] the two interfaces, and
+//! [`mueller`] the Stokes/Mueller integration. The tests keep the world-space mode fields and
+//! the pivoted 4x4 solves as a reference. Items used outside the module are re-exported below.
 
 // `pub` for the submodules that hold `pub(crate)` items: a `pub(crate)` item in a private
 // module trips clippy's `redundant_pub_crate`. `linalg` holds only `pub(super)` items, so
@@ -87,20 +90,22 @@ pub mod internal;
 mod linalg;
 pub mod mueller;
 #[cfg(test)]
+mod reference;
+#[cfg(test)]
 mod tests;
 
 // complex.rs
 // Used only by the GPU twin checks (`renderer::gpu::transport_check`) and tests.
-#[cfg(feature = "gpu")]
+#[cfg(all(feature = "gpu", any(test, feature = "gpu-self-test")))]
 pub(crate) use complex::Cplx;
 
 // frame.rs
 pub(crate) use frame::UniaxialFrame;
 
 // entry.rs
-#[cfg(feature = "gpu")]
+#[cfg(all(feature = "gpu", any(test, feature = "gpu-self-test")))]
 pub(crate) use entry::EntryPolarizationSolution;
-#[cfg(any(test, feature = "gpu"))]
+#[cfg(any(test, feature = "gpu-self-test"))]
 pub(crate) use entry::entry_solve_pair;
 pub(crate) use entry::{
     EntryIncidenceFrame, entry_incidence_frame, entry_solve_pair_with_incidence,

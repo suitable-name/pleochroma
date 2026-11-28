@@ -22,8 +22,9 @@
 //!   feeding `pleochroma::geometry::stone_metrics::build_solid_mesh`.
 //! - [`edit`]: [`edit::Edit`], a reversible change to a [`Design`] (tiers, schedule,
 //!   preform, annotations), and [`edit::History`], the undo/redo stack over them.
-//! - [`resolve`]: [`resolve::resolve_after_edit`] re-solves only the tiers an edit
-//!   could actually change, instead of [`Design::solve`]'s whole-design re-solve.
+//! - [`resolve`]: [`resolve::resolve_after_edit`] keeps the masts of an edit that cannot move
+//!   one and solves the whole design ([`Design::solve`]) after any other; there is no
+//!   subgraph solve.
 //! - [`orbit`]: [`orbit::orbit_units`] derives a tier's symmetry-generated facet
 //!   groups from schedule metadata (never stored, always recomputed), and the
 //!   `Design::*_orbit_member` helpers keep membership changes orbit-consistent by
@@ -50,10 +51,18 @@
 //!   [`optimize::optimize_design`], a deterministic coordinate search over a
 //!   design's free facet angles that never moves a pinned tier, never proposes
 //!   geometry that fails to close, and never regresses a manufacturability warning.
-//! - [`cutting_sheet`]: [`design::Design::cutting_sheet`] builds a
+//! - [`cutting_sheet`]: [`design::Design::try_cutting_sheet`] builds a
 //!   [`cutting_sheet::CuttingSheet`] from a design and its already-solved masts;
 //!   [`design::Design::facet_meets`] gives the per-facet meets and
 //!   [`cutting_sheet::diff_tiers`] the before/after diff.
+//! - [`crystal_axis`]: the Crystal Axis and Second Axis of a stone, and the orientation rule a
+//!   stone is planned under.
+//! - [`meet_preservation`]: the gate that keeps a design's meets through an optimization or a
+//!   material retarget.
+//! - [`proportions_windows`]: the windows a solved design's proportions are judged against, by
+//!   shape and material class.
+//! - [`rough_plan`]: plans how many stones of which designs fit one rough block.
+//! - [`templates`]: the built-in "New Design" template gallery.
 //!
 //! # Determinism
 //!
@@ -128,10 +137,10 @@ pub mod preform;
 ///
 /// The windows a solved design's measurements are judged against.
 pub mod proportions_windows;
-/// Re-solves only the tiers an edit could actually change.
+/// Re-solves a design after an edit, as cheaply as the edit allows.
 ///
-/// [`resolve::resolve_after_edit`], instead of
-/// [`design::Design::solve`]'s whole-design re-solve.
+/// [`resolve::resolve_after_edit`] keeps the masts of an edit that cannot move one and
+/// otherwise solves the whole design ([`design::Design::solve`]).
 pub mod resolve;
 /// Plans how many stones of which designs fit one rough block.
 ///
@@ -163,21 +172,23 @@ pub use cutting_sheet::{
     format_sheet_indices_on_gear,
 };
 pub use design::{
-    ConstraintTier, CutMeet, CutMeetAnchor, CutMeets, DEFAULT_SNAP_MAX_MOVE_FRACTION, Design,
-    DesignSolveError, DesignTierCodes, EdgeAbrasionEffects, FreshDesignSpec, InclusionEffects,
-    MEET_TOLERANCE_FRACTION, MeetPickBlock, MeetPickLoss, MeetPickState, MeetPlace, MeetTarget,
-    MissingAnchor, PickCorner, PickedFacet, ScheduleMeta, SnapMove, SnapReport, SolveMismatch,
-    StoneRenderEffects, StructureEffects, SurfaceFinish, SurfaceGrade, TargetResolveError,
-    TierFrosting, TierId, TierLabelInfo, TierMeetPick, TierMeetPickMap, TierSurface, TierTarget,
-    compute_tier_labels, convert_legacy_facet_name,
+    ConcaveFrame, ConstraintTier, CutMeet, CutMeetAnchor, CutMeets, DEFAULT_SNAP_MAX_MOVE_FRACTION,
+    Design, DesignSolveError, DesignTierCodes, EdgeAbrasionEffects, FreshDesignError,
+    FreshDesignSpec, InclusionEffects, MEET_TOLERANCE_FRACTION, MeetPickBlock, MeetPickLoss,
+    MeetPickState, MeetPlace, MeetTarget, MissingAnchor, PickCorner, PickedFacet, RenderValues,
+    ScheduleMeta, SnapMove, SnapReport, SolveMismatch, StoneRenderEffects, StructureEffects,
+    SurfaceFinish, SurfaceGrade, TargetResolveError, TierFrosting, TierId, TierLabelInfo,
+    TierMeetPick, TierMeetPickMap, TierSurface, TierTarget, compute_tier_labels,
     girdle_level::{GIRDLE_LEVEL_TOLERANCE_FRACTION, GirdleLevel},
-    is_legacy_123_abc, name_indicates_pavilion,
+    is_girdle_angle, is_horizontal_angle, is_legacy_123_abc, name_indicates_pavilion,
 };
 pub use edit::{
-    Edit, EditError, History, HistoryEntry, JumpError, RemapRounding, ScheduleState, remap_ratio,
+    Edit, EditError, EditRefusal, History, HistoryEntry, JumpError, RemapRounding, ScheduleState,
+    remap_ratio,
 };
 pub use manufacturability::{
     DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2, ManufacturabilityWarning, check_manufacturability,
+    check_manufacturability_flat_with_geometry, check_manufacturability_with_geometry,
     degenerate_suspects,
 };
 pub use material::{
@@ -185,27 +196,24 @@ pub use material::{
     MaterialSelection, ResolvedMaterial, SgBasis, SpecificGravity, built_in_gem_data,
     built_in_refractive_index, built_in_specific_gravity,
 };
-pub use native::{CatalogueAsc, SaveError, catalogue_asc};
+pub use native::{CatalogueAsc, SaveError, catalogue_asc, try_color_recipe_dto};
 pub use optics_hints::{
     Risk, critical_angle_deg, crown_window_margin_deg, crown_windowing_risk, retarget_angle_deg,
     tier_margin_deg, windowing_risk,
 };
 pub use optimize::{
-    AngleChange, CANONICAL_LIGHTING_PRESET, FaceUpTone, MastChange, ObjectiveComponents,
-    ObjectiveFidelity, ObjectivePreset, ObjectiveWeights, OptimizeCandidate, OptimizeConfig,
-    OptimizeOptions, OptimizeOutcome, OptimizeResult, SearchHooks, ShapeTarget, ToneGoal,
-    apply_optimize_candidate, apply_optimize_outcome, apply_optimize_result, display_score,
-    evaluate_objective, evaluate_objective_finished_under,
-    evaluate_objective_finished_under_threaded, evaluate_objective_geom_under,
-    evaluate_objective_geom_under_threaded, evaluate_objective_threaded, evaluate_objective_under,
-    evaluate_objective_under_threaded, evaluate_objective_with_tone,
-    evaluate_objective_with_tone_finished_under_threaded,
-    evaluate_objective_with_tone_geom_under_threaded, evaluate_objective_with_tone_under,
-    evaluate_objective_with_tone_under_threaded, free_tier_indices, free_tier_indices_with,
-    optimize_design, optimize_design_with,
+    AngleChange, CANONICAL_LIGHTING_PRESET, FaceUpTone, LookBaseline, LookGuard, LookReport,
+    MastChange, ObjectiveComponents, ObjectiveFidelity, ObjectivePreset, ObjectiveWeights,
+    OptimizeCandidate, OptimizeConfig, OptimizeOptions, OptimizeOutcome, OptimizeResult, OrderSwap,
+    RowSearch, SearchHooks, ShapeLimitHit, ShapeLimitKind, ShapeTarget, ShareChange, ShareView,
+    ToneGoal, Zone, apply_optimize_candidate, apply_optimize_outcome, apply_optimize_result,
+    display_score, evaluate_objective, evaluate_objective_finished_under,
+    evaluate_objective_finished_under_threaded, evaluate_objective_under,
+    evaluate_objective_with_tone_finished_under_threaded, free_tier_indices,
+    free_tier_indices_with, optimize_design, optimize_design_with,
 };
 pub use orbit::{OrbitUnit, expected_orbit, mirror_indices, orbit_units, rotate_indices};
-pub use preform::{PlaneSet, PreformShape, PreformSpec};
+pub use preform::{MAX_CYLINDER_SIDES, MIN_CYLINDER_SIDES, PlaneSet, PreformShape, PreformSpec};
 pub use proportions_windows::{MaterialClass, Metric as ProportionMetric, ShapeClass, Verdict};
 pub use resolve::resolve_after_edit;
 pub use yield_metrics::{

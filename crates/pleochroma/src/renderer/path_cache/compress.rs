@@ -49,6 +49,11 @@ pub const ZSTD_LEVEL: i32 = 2;
 /// Largest uncompressed tile a chunk may claim (guards the decoder's allocation).
 pub const MAX_TILE_BYTES: u64 = 1 << 31;
 
+/// Most bytes one payload byte may expand to; a header that claims more is refused before the
+/// decoder allocates.
+#[cfg(feature = "path-cache-disk")]
+const MAX_COMPRESSION_RATIO: usize = 1 << 16;
+
 /// Bytes of one record.
 const RECORD_BYTES: usize = RECORD_WORDS * size_of::<u32>();
 
@@ -337,6 +342,17 @@ impl ChunkHeader {
         let to_usize = |value: u64| usize::try_from(value).map_err(|_| ChunkError::BadLength);
         let uncompressed_len = to_usize(uncompressed_len)?;
         let payload_len = to_usize(payload_len)?;
+        // The codecs allocate the claimed size before the CRC is seen: a compressed payload cannot
+        // claim more than the codecs' best ratio, and a stored one claims exactly its own length.
+        let claim_fits = match compression {
+            CacheCompression::None => uncompressed_len == payload_len,
+            CacheCompression::Zstd | CacheCompression::Lz4 => {
+                uncompressed_len <= payload_len.saturating_mul(MAX_COMPRESSION_RATIO)
+            }
+        };
+        if !claim_fits {
+            return Err(ChunkError::BadLength);
+        }
         let prefix_words = u32_at(36) as usize;
         if prefix_words.saturating_mul(4) > uncompressed_len
             || !(uncompressed_len - prefix_words * 4).is_multiple_of(RECORD_BYTES)
@@ -357,10 +373,14 @@ impl ChunkHeader {
 ///
 /// # Errors
 ///
-/// Returns [`ChunkError::Codec`] when the compression library fails.
+/// Returns [`ChunkError::Codec`] when the compression library fails and [`ChunkError::BadLength`]
+/// when the tile is larger than [`MAX_TILE_BYTES`], which no reader would accept.
 #[cfg(feature = "path-cache-disk")]
 pub fn encode_tile(tile: &TileCache, compression: CacheCompression) -> Result<Vec<u8>, ChunkError> {
     let words = tile.as_words();
+    if size_of_val(words) as u64 > MAX_TILE_BYTES {
+        return Err(ChunkError::BadLength);
+    }
     let records = tile.records();
     let prefix_words = words.len().saturating_sub(records.len() * RECORD_WORDS);
     let crc = crc32fast::hash(&words_le_bytes(words));

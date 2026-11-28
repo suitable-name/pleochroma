@@ -294,7 +294,7 @@ fn an_hdr_job_asks_the_viewer_once_and_forwards_the_map_to_each_worker() {
     assert_eq!(picture.need_assets, 0);
     let (header, png) = picture.final_image.expect("one FINAL_IMAGE");
     assert_eq!((header.request_id, header.samples_done), (3, 2));
-    let pixels = display::decode_rgba8(DisplayEncoding::Png, 8, 6, &png).unwrap();
+    let pixels = display::decode_rgba8_cow(DisplayEncoding::Png, 8, 6, &png).unwrap();
     let sum = local_reference(&image, &bytes, (5, 2));
     let expected = tonemap_accumulation(8, 6, 2, &sum, WireColorSpace::Srgb.into());
     assert_eq!(pixels, expected, "the GUI tone-map of the same HDR-lit sum");

@@ -1,41 +1,14 @@
-//! [`Edit::SetTierMeetPick`]'s apply/inverse half, the undo step a removed tier's own pick
-//! needs, and the gear-remap step that moves the facet positions of every picked corner. Split
-//! from `apply` to keep that file readable.
+//! The undo step a removed tier's own pick needs, and the gear-remap step that moves the facet
+//! positions of every picked corner. Split from `apply` to keep that file readable.
 
 use super::{
     apply::remap_index,
-    edit_type::{Edit, EditError, RemapRounding},
+    apply_frosting::remap_entries,
+    edit_type::{Edit, RemapRounding},
 };
-use crate::design::{Design, TierId, TierMeetPick};
+use crate::design::{Design, TierId};
 
 impl Design {
-    /// [`Edit::SetTierMeetPick`]'s own apply/inverse half. Keyed by the current occupant's
-    /// [`TierId`] (via [`Design::tier_id_at`]), so -- like [`Design::tier_targets`] -- it never
-    /// needs renumbering on `AddTier`/`RemoveTier`/`MoveTier`. Changes only the pick map.
-    pub(super) fn apply_set_tier_meet_pick(
-        &mut self,
-        index: usize,
-        pick: Option<TierMeetPick>,
-        tier_count: usize,
-    ) -> Result<Edit, EditError> {
-        if index >= tier_count {
-            return Err(EditError { index, tier_count });
-        }
-        // Self-heals `tier_ids`, only after the bounds check -- see `sync_tier_ids`.
-        self.sync_tier_ids();
-        let Some(id) = self.tier_id_at(index) else {
-            return Err(EditError { index, tier_count });
-        };
-        let previous = match pick {
-            Some(pick) => self.tier_meet_picks.insert(id, pick),
-            None => self.tier_meet_picks.remove(&id),
-        };
-        Ok(Edit::SetTierMeetPick {
-            index,
-            pick: previous,
-        })
-    }
-
     /// Takes the pick of the removed tier `id` out of the map and returns the step that puts it
     /// back on the tier restored at `index` (part of `RemoveTier`'s inverse). `None` for a tier
     /// without a pick, which is every tier of a design that does not use them. Picks of other
@@ -62,25 +35,22 @@ impl Design {
         to_gear: i32,
         rounding: RemapRounding,
     ) -> Vec<Edit> {
-        let mut inverse = Vec::new();
-        let ids: Vec<TierId> = self.tier_meet_picks.keys().copied().collect();
-        for id in ids {
-            let Some(old) = self.tier_meet_picks.get(&id).copied() else {
-                continue;
-            };
-            let Some(index) = self.index_of_tier_id(id) else {
-                continue;
-            };
-            let mut moved = old;
-            for facet in &mut moved.facets {
-                facet.index = remap_index(facet.index, from_gear, to_gear, rounding);
-            }
-            self.tier_meet_picks.insert(id, moved);
-            inverse.push(Edit::SetTierMeetPick {
-                index,
-                pick: Some(old),
-            });
-        }
-        inverse
+        let tier_ids = self.tier_ids.clone();
+        let changed = remap_entries(
+            &mut self.tier_meet_picks,
+            &tier_ids,
+            |_| true,
+            |pick| {
+                let mut moved = *pick;
+                for facet in &mut moved.facets {
+                    facet.index = remap_index(facet.index, from_gear, to_gear, rounding);
+                }
+                Some(moved)
+            },
+        );
+        self.remap_steps(changed, |index, old| Edit::SetTierMeetPick {
+            index,
+            pick: Some(old),
+        })
     }
 }

@@ -74,7 +74,7 @@ pub fn write_cutting_sheet_html(
     dest: &Path,
     custom: &[GemMaterial],
 ) -> Result<(), String> {
-    let html = cutting_sheet_document(design, solved, custom);
+    let html = cutting_sheet_document(design, solved, custom).map_err(|e| e.to_string())?;
     write_bytes(dest, html.as_bytes())
 }
 
@@ -117,7 +117,8 @@ pub fn sheet_details(
 /// # Errors
 ///
 /// The write failure, or for a PDF a design that does not close to a solid (the template's
-/// views would be empty), ready to show as a toast.
+/// views would be empty), or `solved` that does not have one entry per tier of `design` (the
+/// sentence of `SolveMismatch`), ready to show as a toast.
 pub fn write_cutting_sheet_with(
     design: &Design,
     solved: &[SolvedTier],
@@ -134,7 +135,8 @@ pub fn write_cutting_sheet_with(
                 custom,
                 stored_default,
                 details,
-            );
+            )
+            .map_err(|mismatch| mismatch.to_string())?;
             write_bytes(dest, html.as_bytes())
         }
         SheetFormat::Pdf => {

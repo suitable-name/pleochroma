@@ -12,12 +12,29 @@ use crate::{
     optics::raytracer::EnvironmentSource,
     renderer::{
         buffers::{GpuCameraParams, GpuGemMaterial},
+        env_map::EnvironmentMap,
         env_map_gpu::HdrEnvGpuData,
         gpu::{GpuContext, compute},
     },
 };
 
 use super::{DEBUG_BUFFER_FLOATS, GpuFrameError};
+
+/// A zero-filled buffer of `count` `T`s. `create_buffer` zero-initialises the allocation, so
+/// no host-side vector of zeros is built and copied.
+fn zeroed_gpu_buffer<T: bytemuck::Pod>(
+    device: &wgpu::Device,
+    label: &str,
+    count: usize,
+    usage: BufferUsages,
+) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: (count * size_of::<T>()) as wgpu::BufferAddress,
+        usage,
+        mapped_at_creation: false,
+    })
+}
 
 /// The four `transport_main` output buffers, sized for `capacity` (pixel, sample)
 /// tuples.
@@ -43,7 +60,9 @@ pub struct TransportOutputs {
 
 impl TransportOutputs {
     /// Allocates all five output buffers at `capacity` tuples (the self-test layout, where
-    /// `write_debug_buffers` is on and the shader fills the debug buffers too).
+    /// `write_debug_buffers` is on and the shader fills the debug buffers too). Present in the
+    /// unit tests and with the `gpu-self-test` feature.
+    #[cfg(any(test, feature = "gpu-self-test"))]
     pub(crate) fn new(device: &wgpu::Device, capacity: usize) -> Self {
         let usage = BufferUsages::STORAGE | BufferUsages::COPY_SRC;
         Self {
@@ -76,7 +95,7 @@ impl TransportOutputs {
         }
     }
 
-    /// Like [`Self::new`], but for `renderer::gpu::frame`'s production dispatch only --
+    /// Like the self-test layout of `Self::new`, but for `renderer::gpu::frame`'s production dispatch only --
     /// `xyz` is sized for `capacity` tuples, while the three debug buffers are fixed at
     /// [`DEBUG_BUFFER_FLOATS`] regardless of `capacity`, since a production dispatch's
     /// debug-write bit (bit 0 of `write_debug_buffers`) is always clear and the shader never
@@ -84,7 +103,7 @@ impl TransportOutputs {
     pub(crate) fn new_production(device: &wgpu::Device, capacity: usize) -> Self {
         let usage = BufferUsages::STORAGE | BufferUsages::COPY_SRC;
         Self {
-            xyz: compute::zeroed_buffer::<f32>(
+            xyz: zeroed_gpu_buffer::<f32>(
                 device,
                 "transport out xyz (production)",
                 capacity * 3,
@@ -176,13 +195,22 @@ pub struct FrameSceneBuffers {
     /// shrink" policy to apply here, just "rebuild on identity change" (see
     /// [`Self::update`]).
     pub(super) hdr_env: HdrEnvGpuData,
-    /// The `EnvironmentMap` [`Self::hdr_env`] was built from, identified by its `&self`
-    /// pointer address (a scene's loaded HDR map is not `Clone`/`PartialEq`, and a caller
-    /// that keeps rendering the same loaded map passes the same `&EnvironmentMap` every
-    /// call -- see `EnvironmentSource::HdrMap`'s doc comment). `None` means "currently
-    /// bound to [`HdrEnvGpuData::dummy`]", distinct from any real map's address, which
+    /// The `EnvironmentMap` [`Self::hdr_env`] was built from, identified by
+    /// [`hdr_env_key`] (its process-unique id plus its dimensions). `None` means "currently
+    /// bound to [`HdrEnvGpuData::dummy`]", distinct from any real map's key, which
     /// [`Self::update`] uses to detect "no longer HDR" and rebuild back to the dummy.
-    hdr_env_identity: Option<usize>,
+    hdr_env_identity: Option<HdrEnvKey>,
+    /// The upload [`Self::hdr_env`] replaced last, with its key: two scenes lit by different maps
+    /// that take turns upload each panorama once.
+    hdr_spare: Option<(HdrEnvKey, HdrEnvGpuData)>,
+}
+
+/// What identifies an uploaded HDR map: [`EnvironmentMap::id`], width and height.
+pub type HdrEnvKey = (u64, usize, usize);
+
+/// The [`HdrEnvKey`] of `map`.
+pub const fn hdr_env_key(map: &EnvironmentMap) -> HdrEnvKey {
+    (map.id(), map.width(), map.height())
 }
 
 /// Builds a fresh [`HdrEnvGpuData`] for `environment`.
@@ -205,14 +233,13 @@ pub struct FrameSceneBuffers {
 pub fn build_hdr_env(
     device: &wgpu::Device,
     environment: EnvironmentSource<'_>,
-) -> Result<(HdrEnvGpuData, Option<usize>), GpuFrameError> {
+) -> Result<(HdrEnvGpuData, Option<HdrEnvKey>), GpuFrameError> {
     match environment {
         EnvironmentSource::HdrMap { map, .. } => {
             if !HdrEnvGpuData::fits_storage_binding(device, map) {
                 return Err(GpuFrameError::UnsupportedEnvironment);
             }
-            let identity = std::ptr::from_ref(map) as usize;
-            Ok((HdrEnvGpuData::upload(device, map), Some(identity)))
+            Ok((HdrEnvGpuData::upload(device, map), Some(hdr_env_key(map))))
         }
         EnvironmentSource::Studio { .. } => Ok((HdrEnvGpuData::dummy(device), None)),
     }
@@ -221,7 +248,7 @@ pub fn build_hdr_env(
 /// Bundles the per-call scene inputs [`FrameSceneBuffers::new`]/[`FrameSceneBuffers::update`]/
 /// [`FrameSceneBuffers::ensure`] need, keeping their argument counts within clippy's
 /// `too_many_arguments` limit -- the same reason [`super::ChunkFrameState`]/
-/// [`super::bind_groups::TransportDispatchArgs`]/[`super::TurnSetup`] exist elsewhere in
+/// `TransportDispatchArgs`/[`super::TurnSetup`] exist elsewhere in
 /// this module tree.
 #[derive(Clone, Copy)]
 pub struct SceneBufferInputs<'a> {
@@ -235,7 +262,7 @@ pub struct SceneBufferInputs<'a> {
 impl FrameSceneBuffers {
     /// Creates all four persistent scene buffers plus the HDR environment buffers for the
     /// very first time, sized exactly to the live data. `COPY_DST` is added to every
-    /// scene-buffer usage (unlike the self-test-only [`super::bind_groups::build_bind_group`]'s
+    /// scene-buffer usage (unlike the self-test-only `build_bind_group`'s
     /// one-shot uploads) since [`Self::update`] writes into these same buffers on every
     /// later call -- `hdr_env` has no such in-place-write path (see its own field doc
     /// comment).
@@ -275,6 +302,7 @@ impl FrameSceneBuffers {
             facet_finishes_capacity: inputs.facet_finishes.len(),
             hdr_env,
             hdr_env_identity,
+            hdr_spare: None,
         })
     }
 
@@ -338,13 +366,22 @@ impl FrameSceneBuffers {
         }
 
         let new_identity = match environment {
-            EnvironmentSource::HdrMap { map, .. } => Some(std::ptr::from_ref(map) as usize),
+            EnvironmentSource::HdrMap { map, .. } => Some(hdr_env_key(map)),
             EnvironmentSource::Studio { .. } => None,
         };
         if new_identity != self.hdr_env_identity {
-            let (hdr_env, hdr_env_identity) = build_hdr_env(device, environment)?;
-            self.hdr_env = hdr_env;
-            self.hdr_env_identity = hdr_env_identity;
+            // A map the renderer held just before is switched back to without an upload.
+            let (hdr_env, hdr_env_identity) = match self.hdr_spare.take() {
+                Some((key, data)) if Some(key) == new_identity => (data, Some(key)),
+                other => {
+                    self.hdr_spare = other;
+                    build_hdr_env(device, environment)?
+                }
+            };
+            let replaced = std::mem::replace(&mut self.hdr_env, hdr_env);
+            if let Some(key) = std::mem::replace(&mut self.hdr_env_identity, hdr_env_identity) {
+                self.hdr_spare = Some((key, replaced));
+            }
         }
         Ok(())
     }
@@ -436,7 +473,7 @@ impl WavefrontRayBuffers {
     /// Allocates (zeroed) every per-ray wavefront buffer for `tuples` rays, plus the
     /// per-workgroup compaction buffers sized to `tuples.div_ceil(WORKGROUP_SIZE)`.
     pub(crate) fn new(device: &wgpu::Device, tuples: usize) -> Self {
-        use compute::zeroed_buffer as zeroed;
+        use self::zeroed_gpu_buffer as zeroed;
 
         let storage_rw = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
         // `block_alive_count` additionally needs `COPY_SRC`: the host reads it back

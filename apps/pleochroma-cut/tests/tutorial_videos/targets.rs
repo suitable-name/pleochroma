@@ -37,8 +37,9 @@ pub enum Query {
     InComponent(&'static str, &'static str),
     /// The rectangle that holds the first visible match of every member (a group of controls).
     Group(&'static [Self]),
-    /// A Parameters dock tab control (`"stone"`, `"lighting"`, `"render_output"`): the rail button
-    /// while the panel is folded, the tab pill while it is open (`dock_tab_button`).
+    /// A side panel tab control (`"tiers"`, `"stone"`, `"lighting"`, `"render_output"`): the rail
+    /// button while the panel is folded, the tab cell of its segment bar while it is open
+    /// (`dock_tab_button`).
     DockTab(&'static str),
 }
 
@@ -92,7 +93,7 @@ pub const TABLE: &[Entry] = &[
             Query::Inherits("EditorDesignSettings"),
             Query::DockTab("stone"),
         ],
-        source: "components/editor_design_settings.slint:45; parameters_panel/parameters_dock.slint:36",
+        source: "components/editor_design_settings.slint:45; design_panel.slint (tab bar)",
     },
     Entry {
         name: "tier_table",
@@ -130,12 +131,12 @@ pub const TABLE: &[Entry] = &[
     Entry {
         name: "snapshot_button",
         queries: &[Query::Label("Set Baseline"), Query::Label("Baseline")],
-        source: "components/editor_command_bar/analysis_groups.slint:168",
+        source: "components/editor_command_bar/analysis_groups.slint:145",
     },
     Entry {
         name: "compare_button",
         queries: &[Query::Label("Compare"), Query::Label("Baseline")],
-        source: "components/editor_command_bar/analysis_groups.slint:179",
+        source: "components/editor_command_bar/analysis_groups.slint:153",
     },
     Entry {
         name: "verdict_badge",
@@ -172,31 +173,32 @@ pub const TABLE: &[Entry] = &[
         queries: &[Query::Label("Slice")],
         source: "components/solid_viewport/toolbar.slint:317",
     },
+    // The first place of the places segment: the Design place.
     Entry {
-        name: "live_render_tab",
-        queries: &[Query::Tab("Live Render"), Query::Label("Live Render")],
-        source: "components/app/tab_pill_row.slint:131",
+        name: "design_tab",
+        queries: &[Query::Tab("Design"), Query::Label("Design")],
+        source: "components/app/tab_pill_row.slint:113",
     },
-    // The Lighting chip of the Live Render toolbar; it opens the rig menu ("Lighting Menu").
+    // The four tab cells of the side panel's segment bar (the rail's buttons while it is folded).
     Entry {
-        name: "lighting_combo",
-        queries: &[Query::Label("Lighting")],
-        source: "components/gem_viewport/toolbar_actions.slint:33",
+        name: "tiers_tab",
+        queries: &[Query::DockTab("tiers")],
+        source: "components/design_panel.slint:222",
     },
     Entry {
         name: "stone_tab",
         queries: &[Query::DockTab("stone")],
-        source: "components/parameters_panel/parameters_dock.slint:36; parameters_panel.slint:139",
+        source: "components/design_panel.slint:222",
     },
     Entry {
         name: "lighting_tab",
         queries: &[Query::DockTab("lighting")],
-        source: "components/parameters_panel/parameters_dock.slint:48; parameters_panel.slint:145",
+        source: "components/design_panel.slint:222",
     },
     Entry {
         name: "render_output_tab",
         queries: &[Query::DockTab("render_output")],
-        source: "components/parameters_panel/parameters_dock.slint:60; parameters_panel.slint:153",
+        source: "components/design_panel.slint:222",
     },
     // The Color Pattern section sits in the Material Editor window, which the recording does not
     // film; a step that points at it falls back to the Stone tab the editor is opened from.
@@ -761,16 +763,10 @@ pub fn file_button(view: &WindowView) -> Option<Spot> {
         })
 }
 
-/// The Edit view pill in the tab bar.
+/// The Design place's pill in the tab bar.
 #[must_use]
-pub fn edit_pill(view: &WindowView) -> Option<Spot> {
-    run(view, &Query::Tab("Edit")).or_else(|| run(view, &Query::Label("Edit")))
-}
-
-/// The Live Render view pill in the tab bar.
-#[must_use]
-pub fn live_render_pill(view: &WindowView) -> Option<Spot> {
-    run(view, &Query::Tab("Live Render")).or_else(|| run(view, &Query::Label("Live Render")))
+pub fn design_pill(view: &WindowView) -> Option<Spot> {
+    run(view, &Query::Tab("Design")).or_else(|| run(view, &Query::Label("Design")))
 }
 
 /// The button that collapses the library panel.
@@ -802,28 +798,22 @@ pub fn inspector_tab_pill(view: &WindowView, tab: i32) -> Option<Spot> {
     run(view, &Query::Tab(name)).or_else(|| run(view, &Query::Label(name)))
 }
 
-/// The Parameters dock tab pill/button (`"stone"`, `"lighting"`, `"render_output"`).
+/// The side panel's tab control (`"tiers"`, `"stone"`, `"lighting"`, `"render_output"`).
 ///
-/// A closed panel shows the rail, whose buttons carry the "Show the ..." hint as their label; an
-/// open one shows the tab pills (radio buttons inside `ParametersPanel`). The role and scope keep
-/// the "Lighting" pill apart from the Live Render toolbar's Lighting combo box, which has the
-/// same accessible label.
+/// A folded panel shows the rail, whose buttons carry the "Show the ..." hint as their label; an
+/// open one shows the tab cells of its segment bar (radio buttons inside `DesignPanel`). The role
+/// and scope keep a cell apart from controls elsewhere that are labelled alike.
 #[must_use]
 pub fn dock_tab_button(view: &WindowView, tab: &str) -> Option<Spot> {
     let (rail, pill) = match tab {
+        "tiers" => ("Show the tiers", "Tiers"),
         "stone" => ("Show the stone properties", "Stone"),
         "lighting" => ("Show the lighting and environment", "Lighting"),
         "render_output" => ("Show the render and output settings", "Render"),
         _ => return None,
     };
-    role_label(view, rail, AccessibleRole::Button, None).or_else(|| {
-        role_label(
-            view,
-            pill,
-            AccessibleRole::RadioButton,
-            Some("ParametersPanel"),
-        )
-    })
+    role_label(view, rail, AccessibleRole::Button, None)
+        .or_else(|| role_label(view, pill, AccessibleRole::RadioButton, Some("DesignPanel")))
 }
 
 /// A viewport mode toggle; combined views require two toggles in `film_view_mode`.

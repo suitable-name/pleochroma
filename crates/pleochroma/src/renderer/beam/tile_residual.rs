@@ -16,12 +16,13 @@
 //! function of `(pixel, sample number)` and are summed in ascending sample order, so the image is
 //! bit-identical for any thread count.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use glam::{DVec2, Vec3};
 
 use super::{
     engines::{Batch, BatchResidual},
+    pipeline::run_jobs,
     primary::TileRect,
     residual::KeptIndex,
 };
@@ -78,12 +79,14 @@ pub const DEFAULT_METRIC_SCALE: f32 = 1.0;
 ///
 /// The batch's tiles must be tiles of the adaptive grid (`adaptive.tile` pixels, row-major over
 /// the frame), as the pipeline cuts them, and `adaptive` must be valid
-/// ([`AdaptiveSettings::validate`], checked by the caller); otherwise the result is `None` too. An
-/// empty `offset` means no beam part. The minimum samples are
+/// ([`AdaptiveSettings::validate`], checked by the caller), and a tile holding leaves must have a
+/// kept entry; otherwise the result is `None` too. An empty `offset` means no beam part, any other
+/// `offset` must have one entry per batch pixel (else the result is `None`). The minimum samples are
 /// [`ResidualScene::residual_min_spp`] (at most `adaptive.max_spp`) and also the pass size
 /// ([`residual_settings`]), the other settings are `adaptive`'s. It runs on all available cores and
 /// judges the noise at the display multiplier [`DEFAULT_METRIC_SCALE`]; see
 /// [`run_batch_residual_with`].
+#[cfg(any(test, beam_tests))]
 #[must_use]
 pub fn run_batch_residual(
     scene: &ResidualScene<'_>,
@@ -104,7 +107,7 @@ pub fn run_batch_residual(
     )
 }
 
-/// [`run_batch_residual`] on `threads` worker threads and with the noise check at the display
+/// `run_batch_residual` on `threads` worker threads and with the noise check at the display
 /// multiplier `scale` (as in [`AdaptiveRun::finish_pass`]).
 ///
 /// The result is bit-identical for any `threads`: the tiles of a pass are traced independently and
@@ -136,6 +139,9 @@ pub fn run_batch_residual_with(
     let (_, _, surface) = scene.extras;
     let finishes = merged_facet_finishes(frame.facet_finishes, surface.facet_surfaces);
     let pixels: usize = slots.iter().map(|slot| slot.rect.pixel_count()).sum();
+    if !offset.is_empty() && offset.len() != pixels {
+        return None;
+    }
     let mut buffers = Buffers {
         sum: vec![Vec3::ZERO; pixels],
         half_b: vec![Vec3::ZERO; pixels],
@@ -226,7 +232,8 @@ impl Slot<'_> {
     }
 }
 
-/// The batch's tiles in batch order, or `None` when one is not a tile of the adaptive grid.
+/// The batch's tiles in batch order, or `None` when one is not a tile of the adaptive grid or a
+/// tile with leaves has no kept entry.
 fn batch_slots<'b>(batch: &Batch<'b>, size: (u32, u32), tile: u32) -> Option<Vec<Slot<'b>>> {
     let tile = tile.max(1);
     let columns = size.0.div_ceil(tile);
@@ -237,13 +244,24 @@ fn batch_slots<'b>(batch: &Batch<'b>, size: (u32, u32), tile: u32) -> Option<Vec
         if TileRect::of_index(size, tile, frame_index) != Some(rect) {
             return None;
         }
-        let kept = batch
+        let entry = batch
             .kept
             .get(position)
             .filter(|(kept_rect, _)| *kept_rect == rect)
             .or_else(|| batch.kept.iter().find(|(kept_rect, _)| *kept_rect == rect))
-            .map(|(_, index)| index)
-            .filter(|index| !index.is_empty());
+            .map(|(_, index)| index);
+        // A tile that holds leaves needs its kept index: without it the reference tracer would
+        // run unrestricted and add the complete radiance on top of the beam part.
+        let has_leaves = batch
+            .leaves
+            .get(position)
+            .filter(|(tile, _)| *tile == frame_index)
+            .or_else(|| batch.leaves.iter().find(|(tile, _)| *tile == frame_index))
+            .is_some_and(|(_, leaves)| !leaves.is_empty());
+        if entry.is_none() && has_leaves {
+            return None;
+        }
+        let kept = entry.filter(|index| !index.is_empty());
         slots.push(Slot {
             rect,
             frame_index,
@@ -287,7 +305,10 @@ struct TileSums {
 
 /// One residual sample of pixel `(x, y)`: the camera ray with the pixel's jitter and the hero
 /// wavelength of `sample_num` (the draws `cpu_frame` uses), traced by the reference tracer with
-/// the tile's kept index bound to the image point `(x + jx, y + jy)`.
+/// the tile's kept index bound to the image point `(x + jx, y + jy)` (the f32 sum the camera
+/// reads). The region polygons are f64, so a sample within about one f32 ulp of the pixel
+/// coordinate of an edge between leaves of different signatures can still fall on the other side
+/// of the edge than its ray.
 fn residual_sample(
     ctx: &PassContext<'_, '_>,
     kept: Option<&KeptIndex>,
@@ -331,9 +352,11 @@ fn residual_sample(
     kept.map_or_else(
         || trace(None),
         |index| {
+            // The camera builds its ray from the f32 sum `x + jitter`; the test point is that
+            // same sum, so the ray and the region test read one position.
             let point = DVec2::new(
-                f64::from(x) + f64::from(draws.jitter_x),
-                f64::from(y) + f64::from(draws.jitter_y),
+                f64::from(x as f32 + draws.jitter_x),
+                f64::from(y as f32 + draws.jitter_y),
             );
             let n_lambda = scene.n_lambda;
             let test = move |sig: u64, lambda: f32| index.kept(point, sig, lambda, n_lambda);
@@ -376,62 +399,6 @@ fn trace_tile(ctx: &PassContext<'_, '_>, slot: &Slot<'_>) -> Option<TileSums> {
         }
     }
     Some(tile)
-}
-
-/// Runs `work` for the indices `0..count` on `threads` workers taking indices from one counter and
-/// returns the results in index order; `None` when `cancel` was set or a job gave nothing.
-fn run_jobs<T: Send>(
-    count: usize,
-    threads: usize,
-    cancel: &AtomicBool,
-    work: impl Fn(usize) -> Option<T> + Sync,
-) -> Option<Vec<T>> {
-    let threads = threads.clamp(1, count.max(1));
-    let mut results: Vec<Option<T>> = Vec::new();
-    results.resize_with(count, || None);
-    if threads == 1 {
-        for (index, slot) in results.iter_mut().enumerate() {
-            if cancel.load(Ordering::Relaxed) {
-                break;
-            }
-            *slot = work(index);
-        }
-    } else {
-        let next = AtomicUsize::new(0);
-        let done: Vec<Vec<(usize, Option<T>)>> = std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..threads)
-                .map(|_| {
-                    scope.spawn(|| {
-                        let mut mine = Vec::new();
-                        loop {
-                            let index = next.fetch_add(1, Ordering::Relaxed);
-                            if index >= count || cancel.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            mine.push((index, work(index)));
-                        }
-                        mine
-                    })
-                })
-                .collect();
-            workers
-                .into_iter()
-                .map(|worker| match worker.join() {
-                    Ok(mine) => mine,
-                    Err(payload) => std::panic::resume_unwind(payload),
-                })
-                .collect()
-        });
-        for (index, result) in done.into_iter().flatten() {
-            if let Some(slot) = results.get_mut(index) {
-                *slot = result;
-            }
-        }
-    }
-    if cancel.load(Ordering::Relaxed) {
-        return None;
-    }
-    results.into_iter().collect()
 }
 
 /// Traces `pass` for the batch's live tiles and adds the totals to `buffers` in batch order;
@@ -525,5 +492,83 @@ fn finish(run: &AdaptiveRun, slots: &[Slot<'_>], buffers: Buffers) -> BatchResid
         half_b: buffers.half_b,
         counts,
         samples_traced: run.samples_traced(),
+    }
+}
+
+#[cfg(test)]
+#[cfg(all(feature = "beam", beam_tests))]
+mod slot_tests {
+    //! A tile that holds leaves needs its kept index.
+
+    use std::borrow::Cow;
+
+    use glam::{DVec2, Vec3};
+
+    use super::batch_slots;
+    use crate::renderer::beam::{
+        beam::{BranchPrefix, Leaf, PackedKept, PackedLeaves, SpectralInterval},
+        engines::Batch,
+        geom::polygon::ConvexPolygon,
+        primary::TileRect,
+        residual::KeptIndex,
+    };
+
+    /// A one-leaf tile group: a 2 px square in tile 0.
+    fn leaf() -> Leaf {
+        let image = ConvexPolygon::from_image_points(&[
+            DVec2::new(0.0, 0.0),
+            DVec2::new(2.0, 0.0),
+            DVec2::new(2.0, 2.0),
+            DVec2::new(0.0, 2.0),
+        ])
+        .expect("a square");
+        Leaf {
+            tile: 0,
+            image,
+            dirs: vec![Vec3::Z; image.len()],
+            weights: vec![1.0; image.len()],
+            spectrum: SpectralInterval { first: 0, last: 0 },
+            sig: [1, 2],
+            prefix: BranchPrefix::EMPTY,
+            glare: false,
+            reflection: false,
+            tau_omega: 1.0e-4,
+            pre_clip: None,
+        }
+    }
+
+    #[test]
+    fn a_tile_with_leaves_and_no_kept_entry_is_refused() {
+        let rect = TileRect {
+            x0: 0,
+            y0: 0,
+            x1: 8,
+            y1: 8,
+        };
+        let tiles = [rect];
+        let leaves = [(0_u32, Cow::Owned(vec![leaf()]))];
+        let (packed_leaves, packed_kept) = (PackedLeaves::default(), PackedKept::default());
+        let without = Batch {
+            index: 0,
+            tiles: &tiles,
+            leaves: &leaves,
+            kept: &[],
+            packed_leaves: &packed_leaves,
+            packed_kept: &packed_kept,
+        };
+        assert!(batch_slots(&without, (8, 8), 8).is_none());
+        let kept = [(rect, KeptIndex::from_leaves(rect, &leaves[0].1))];
+        let with = Batch {
+            kept: &kept,
+            ..without
+        };
+        assert!(batch_slots(&with, (8, 8), 8).is_some());
+        // A tile without leaves needs none: the plain reference tracer is right for it.
+        let bare = [(0_u32, Cow::Owned(Vec::<Leaf>::new()))];
+        let empty = Batch {
+            leaves: &bare,
+            ..without
+        };
+        assert!(batch_slots(&empty, (8, 8), 8).is_some());
     }
 }

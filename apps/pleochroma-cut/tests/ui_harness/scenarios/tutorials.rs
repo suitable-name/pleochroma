@@ -401,7 +401,7 @@ fn run_builtin(ctx: &mut Ctx<'_>, id: &str) {
         ctx.report.add_simple(
             "MainWindow",
             "tutorial-unknown",
-            format!("{scope}: the catalogue has no guide with this id"),
+            format!("{scope}: the catalog has no guide with this id"),
         );
         return;
     };

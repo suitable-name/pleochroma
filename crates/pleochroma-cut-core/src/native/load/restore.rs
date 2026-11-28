@@ -9,8 +9,9 @@ use crate::{
         ConstraintTier, Design, PickedFacet, RelationError, TierFrosting, TierId, TierMeetPick,
         TierRelation,
     },
-    native::convert::{
-        concave_tier_from_table, meet_constraint_from_native, tier_target_from_native,
+    native::{
+        convert::{concave_tier_from_table, meet_constraint_from_native, tier_target_from_native},
+        design_load::ConcaveTierLoadError,
     },
 };
 use pleochroma_formats::native::{
@@ -73,14 +74,39 @@ pub(in crate::native) fn raw_tier_targets_from_native(
     native_tiers.iter().map(|t| t.target).collect()
 }
 
+/// The highest id a file may name for a tier. A larger one is treated as missing and the tier
+/// gets a fresh id: ids are written as TOML integers, which stop at `i64::MAX`, and a counter
+/// that starts above that would hand out ids no file can hold.
+const MAX_RESTORED_TIER_ID: u64 = 4_294_967_295;
+
+/// Moves [`Design::next_tier_id`] past the highest id in `ids` that [`MAX_RESTORED_TIER_ID`]
+/// allows, so no fresh id equals a restored one.
+fn reserve_ids_past(design: &mut Design, ids: impl Iterator<Item = u64>) {
+    if let Some(max_restored) = ids.filter(|id| *id <= MAX_RESTORED_TIER_ID).max() {
+        design.next_tier_id = design.next_tier_id.max(max_restored.saturating_add(1));
+    }
+}
+
+/// Moves [`Design::next_tier_id`] past the ids the concave tiers of the file name. It runs
+/// before [`apply_tier_ids_and_targets`], so a flat tier without an id cannot be given the
+/// number a concave tier recorded (the concave tier would then lose its id, and the cutting
+/// marks that hang on it).
+pub(in crate::native) fn reserve_concave_ids(design: &mut Design, tables: &[ConcaveTierTable]) {
+    reserve_ids_past(
+        design,
+        tables.iter().filter_map(|table| table.concave_tier_id),
+    );
+}
+
 /// Restores `design.tier_ids` and `design.tier_targets` from `raw_ids` and `raw_targets`,
 /// captured before the file's `tiers` array was consumed. Constructors such as
 /// `Design::new` assign fresh ids, so without this the ids and targets would be lost.
 ///
-/// Each `Some(id)` is restored verbatim, except a duplicate. Only the first holder of an id
-/// keeps it. Later holders get fresh ids, since two tiers sharing a [`TierId`] would make
-/// the id-keyed maps pick the wrong tier. [`Design::next_tier_id`] is first bumped past the
-/// highest restored id, so [`Design::allocate_tier_id`] cannot hand out a claimed id.
+/// Each `Some(id)` is restored verbatim, except a duplicate and an id above
+/// [`MAX_RESTORED_TIER_ID`]. Only the first holder of an id keeps it. Later holders get fresh
+/// ids, since two tiers sharing a [`TierId`] would make the id-keyed maps pick the wrong tier.
+/// [`Design::next_tier_id`] is first bumped past the highest restored id, so
+/// [`Design::allocate_tier_id`] cannot hand out a claimed id.
 ///
 /// `design.tier_ids` is replaced wholesale, because the tiers were rebuilt from this same
 /// list. `design.tier_targets` is keyed by the id each tier ended up with.
@@ -94,16 +120,14 @@ pub(in crate::native) fn apply_tier_ids_and_targets(
     debug_assert_eq!(design.tiers.len(), raw_ids.len());
     debug_assert_eq!(raw_ids.len(), raw_targets.len());
 
-    if let Some(max_restored) = raw_ids.iter().filter_map(|id| *id).max() {
-        design.next_tier_id = design.next_tier_id.max(max_restored + 1);
-    }
+    reserve_ids_past(design, raw_ids.iter().filter_map(|id| *id));
 
     let mut seen = BTreeSet::new();
     let ids: Vec<TierId> = raw_ids
         .into_iter()
         .map(|maybe_id| {
             maybe_id
-                .filter(|id| seen.insert(*id))
+                .filter(|id| *id <= MAX_RESTORED_TIER_ID && seen.insert(*id))
                 .map_or_else(|| design.allocate_tier_id(), TierId)
         })
         .collect();
@@ -224,7 +248,7 @@ pub(in crate::native) fn raw_tier_relations_from_native(
 pub(in crate::native) fn apply_tier_relations(
     design: &mut Design,
     raw: &[Option<String>],
-) -> Result<(), (usize, String)> {
+) -> Result<(), (usize, RelationError)> {
     design.tier_relations.clear();
     let mut first_driven = None;
     for (index, text) in raw.iter().enumerate() {
@@ -238,7 +262,7 @@ pub(in crate::native) fn apply_tier_relations(
             }
             Err(error) => {
                 design.tier_relations.clear();
-                return Err((index, error.to_string()));
+                return Err((index, error));
             }
         }
     }
@@ -257,7 +281,7 @@ pub(in crate::native) fn apply_tier_relations(
             // among the driven tiers.
             let position = failing_tier_position(design, &error, first);
             design.tier_relations.clear();
-            Err((position, error.to_string()))
+            Err((position, error))
         }
     }
 }
@@ -310,7 +334,7 @@ fn failing_tier_position(design: &Design, error: &RelationError, fallback: usize
 pub(in crate::native) fn restore_concave_tiers(
     design: &mut Design,
     tables: Vec<ConcaveTierTable>,
-) -> Result<(), (usize, String)> {
+) -> Result<(), (usize, ConcaveTierLoadError)> {
     if tables.is_empty() {
         return Ok(());
     }
@@ -318,21 +342,19 @@ pub(in crate::native) fn restore_concave_tiers(
     design.concave_tiers = tables
         .into_iter()
         .enumerate()
-        .map(|(index, table)| concave_tier_from_table(table).map_err(|reason| (index, reason)))
+        .map(|(index, table)| concave_tier_from_table(table).map_err(|error| (index, error)))
         .collect::<Result<_, _>>()?;
     if let Err((index, error)) = design.validate_concave_tiers() {
         design.concave_tiers.clear();
-        return Err((index, error.to_string()));
+        return Err((index, ConcaveTierLoadError::Invalid(error)));
     }
-    if let Some(max_restored) = raw_ids.iter().filter_map(|id| *id).max() {
-        design.next_tier_id = design.next_tier_id.max(max_restored.saturating_add(1));
-    }
+    reserve_ids_past(design, raw_ids.iter().filter_map(|id| *id));
     let mut taken: BTreeSet<u64> = design.tier_ids.iter().map(|id| id.value()).collect();
     let ids: Vec<TierId> = raw_ids
         .into_iter()
         .map(|maybe_id| {
             maybe_id
-                .filter(|id| taken.insert(*id))
+                .filter(|id| *id <= MAX_RESTORED_TIER_ID && taken.insert(*id))
                 .map_or_else(|| design.allocate_tier_id(), TierId)
         })
         .collect();

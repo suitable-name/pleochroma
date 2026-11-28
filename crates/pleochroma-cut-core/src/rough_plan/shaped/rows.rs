@@ -4,7 +4,7 @@
 //! table, the layout builder, the refinement and the uniform pass) builds the
 //! same rows: the piece's six box faces plus one row per violated cut plane.
 //! [`PartialSolver`] builds them into a reusable buffer, so a solve allocates
-//! nothing after the first call.
+//! nothing after the first call (the mesh solve's wall list, built by the mesh, aside).
 //!
 //! A rough with a non-convex mesh adds one more kind of row, per blocking triangle, in
 //! [`PartialSolver::solve_in_mesh`]: the cutting-plane loop described there.
@@ -13,7 +13,7 @@ use glam::DVec3;
 
 use crate::rough_plan::{
     fit::FitMesh,
-    lp::{LpScratch, ScaleRow, max_scale_with_scratch},
+    lp::{LpScratch, ScaleRow, max_scale_dual_with_scratch, max_scale_with_scratch},
     piece::{ASSIGNMENTS, Norm},
 };
 
@@ -62,6 +62,15 @@ pub struct PartialSolver {
     /// `rows` with the offsets shifted to the frame of the current centre.
     shifted: Vec<ScaleRow>,
     scratch: LpScratch,
+    /// The mesh triangles that block the current stone, reused by every mesh solve.
+    blockers: Vec<u32>,
+    /// How far the current stone passes the plane of each triangle of `blockers`, in the same
+    /// order, measured once per round.
+    violations: Vec<f64>,
+    /// The wall planes the mesh solve has added so far.
+    known: Vec<(DVec3, f64)>,
+    /// The planes the current round adds, reused by every round.
+    added: Vec<(DVec3, f64)>,
 }
 
 impl PartialSolver {
@@ -75,6 +84,24 @@ impl PartialSolver {
     /// `extents` (at unit scale) inside `region`; `None` when the region is
     /// empty.
     pub fn solve(&mut self, region: &ClipRegion<'_>, extents: [f64; 3]) -> Option<(f64, [f64; 3])> {
+        self.fill_rows(region, extents);
+        max_scale_with_scratch(&self.rows, &mut self.scratch)
+    }
+
+    /// The largest scale `k` alone for a stone of caliper `extents` (at unit scale) inside
+    /// `region`; `None` when the region is empty.
+    ///
+    /// For callers that need the scale and not the position: the rows of
+    /// [`solve`](Self::solve) are solved through the dual, which is much cheaper for a
+    /// region with many planes. The scale equals `solve`'s up to rounding.
+    pub fn max_k(&mut self, region: &ClipRegion<'_>, extents: [f64; 3]) -> Option<f64> {
+        self.fill_rows(region, extents);
+        max_scale_dual_with_scratch(&self.rows, &mut self.scratch).map(|(k, _)| k)
+    }
+
+    /// Replaces `self.rows` with the rows of `region`: the six box rows, then one row per
+    /// violated plane.
+    fn fill_rows(&mut self, region: &ClipRegion<'_>, extents: [f64; 3]) {
         self.rows.clear();
         for i in 0..3 {
             let mut n_pos = [0.0; 3];
@@ -105,7 +132,6 @@ impl PartialSolver {
                 offset: m,
             });
         }
-        max_scale_with_scratch(&self.rows, &mut self.scratch)
     }
 
     /// [`solve`](Self::solve) when `mesh` is `None`, else
@@ -142,8 +168,7 @@ impl PartialSolver {
         mesh: FitMesh<'_>,
     ) -> Option<(f64, [f64; 3])> {
         let mut solution = self.solve(region, extents)?;
-        let mut blockers = Vec::new();
-        let mut known: Vec<(DVec3, f64)> = Vec::new();
+        self.known.clear();
         for round in 0..=MESH_ROUNDS {
             let (k, t) = solution;
             if k <= 0.0 {
@@ -158,25 +183,27 @@ impl PartialSolver {
             );
             let violation = |n: DVec3, d: f64| n.dot(centre) + reach(n) - (d - mesh.inset_mm);
             mesh.mesh
-                .box_blockers(min, max, mesh.inset_mm, &mut blockers);
-            mesh.mesh.drop_cleared(&mut blockers, violation);
-            if blockers.is_empty() {
+                .box_blockers(min, max, mesh.inset_mm, &mut self.blockers);
+            mesh.mesh
+                .drop_cleared_scored(&mut self.blockers, &mut self.violations, violation);
+            if self.blockers.is_empty() {
                 return mesh.mesh.contains_point(DVec3::from(t)).then_some(solution);
             }
             if round == MESH_ROUNDS {
-                return None;
+                break;
             }
-            let added = mesh.mesh.blocker_rows(
-                &blockers,
-                &known,
+            mesh.mesh.blocker_rows_scored(
+                &self.blockers,
+                &self.violations,
+                &self.known,
                 |n, d| n.dot(centre) <= d - mesh.inset_mm,
-                violation,
+                &mut self.added,
             );
-            if added.is_empty() {
+            if self.added.is_empty() {
                 return None;
             }
-            for (n, d) in added {
-                known.push((n, d));
+            for &(n, d) in &self.added {
+                self.known.push((n, d));
                 self.rows.push(ScaleRow {
                     normal: [n.x, n.y, n.z],
                     support: n.abs().dot(DVec3::from(extents) * 0.5),
@@ -185,6 +212,7 @@ impl PartialSolver {
             }
             solution = self.solve_about(centre)?;
         }
+        // The last round still met blocking triangles: the safety cap is reached.
         None
     }
 

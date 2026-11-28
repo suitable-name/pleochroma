@@ -43,7 +43,7 @@ fn biaxial_axes(gamma_axis: vec3<f32>, a_axis: vec3<f32>, flag: f32) -> BiaxialA
         }
     }
     let a2 = cross(g, a1);
-    var result: BiaxialAxes;
+    var result = BiaxialAxes();
     result.ax0 = a1;
     result.ax1 = a2;
     result.ax2 = g;
@@ -93,14 +93,31 @@ fn biaxial_wave_indices(
     let a2 = local.x * local.x;
     let b2 = local.y * local.y;
     let g2 = local.z * local.z;
-    let bc = biaxial_b_coeffs(n_alpha, n_beta, n_gamma);
 
-    let big_b = fma(a2, bc.y + bc.z, fma(b2, bc.x + bc.z, g2 * (bc.x + bc.y)));
-    let big_c = fma(a2, bc.y * bc.z, fma(b2, bc.x * bc.z, g2 * bc.x * bc.y));
-    let disc = sqrt(max(fma(big_b, big_b, -4.0 * big_c), 0.0));
+    let nb2 = n_beta * n_beta;
+    let b_mid = 1.0 / nb2;
+    let p = (n_beta - n_alpha) * (n_beta + n_alpha) / ((n_alpha * n_alpha) * nb2);
+    let q = (n_gamma - n_beta) * (n_gamma + n_beta) / (nb2 * (n_gamma * n_gamma));
+    let lin = fma(q, a2 + b2, -(p * (b2 + g2)));
+    let prod = b2 * p * q;
+    let disc = sqrt(max(fma(lin, lin, 4.0 * prod), 0.0));
 
-    let x_lo = 0.5 * (big_b - disc);
-    let x_hi = 0.5 * (big_b + disc);
+    var y_lo: f32 = 0.0;
+    var y_hi: f32 = 0.0;
+    if (lin >= 0.0) {
+        y_lo = -0.5 * (lin + disc);
+        if (y_lo != 0.0) {
+            y_hi = -prod / y_lo;
+        }
+    } else {
+        y_hi = 0.5 * (disc - lin);
+        if (y_hi != 0.0) {
+            y_lo = -prod / y_hi;
+        }
+    }
+
+    let x_lo = b_mid + y_lo;
+    let x_hi = b_mid + y_hi;
 
     let n_slow = 1.0 / sqrt(max(x_lo, 1e-12));
     let n_fast = 1.0 / sqrt(max(x_hi, 1e-12));
@@ -128,7 +145,7 @@ fn canonicalize_eigenvector_sign(v: vec3<f32>) -> vec3<f32> {
     let ax = abs(v.x);
     let ay = abs(v.y);
     let az = abs(v.z);
-    var largest: f32;
+    var largest: f32 = 0.0;
     if (ax >= ay && ax >= az) {
         largest = v.x;
     } else if (ay >= az) {
@@ -236,7 +253,7 @@ fn biaxial_eigen_polarizations(
     let x_slow = 1.0 / (ni.x * ni.x);
     let x_fast = 1.0 / (ni.y * ni.y);
 
-    var result: BiaxialEigenResult;
+    var result = BiaxialEigenResult();
     result.d_slow = biaxial_eigenvector_world(ax0, ax1, ax2, local, bc, x_slow, k);
     result.d_fast = biaxial_eigenvector_world(ax0, ax1, ax2, local, bc, x_fast, k);
     return result;
@@ -282,7 +299,7 @@ fn biaxial_mode_poynting_dir(
     wave_normal: vec3<f32>, want_slow: bool,
 ) -> vec3<f32> {
     let eig = biaxial_eigen_polarizations(n_alpha, n_beta, n_gamma, ax0, ax1, ax2, wave_normal);
-    var d_hat: vec3<f32>;
+    var d_hat = vec3<f32>(0.0, 0.0, 0.0);
     if (want_slow) {
         d_hat = eig.d_slow;
     } else {
@@ -358,7 +375,7 @@ fn biaxial_resolve_entry_mode(
             n_guess = ni.y;
         }
     }
-    var result: BiaxialResolveResult;
+    var result = BiaxialResolveResult();
     result.n = n_guess;
     result.wave_dir = wave_dir;
     return result;
@@ -378,40 +395,15 @@ fn quadratic_form3(alpha: f32, beta: f32, gamma: f32, a1: vec3<f32>, a2: vec3<f3
     return alpha * (l0 * l0) + beta * (l1 * l1) + gamma * (l2 * l2);
 }
 
-// optics::birefringence::pleochroic_channel_alpha with `alpha_beta = Some(alpha_beta)`
-// -- the genuinely biaxial (trichroic) three-coefficient absorption path.
-fn pleochroic_channel_alpha_biaxial(
-    alpha_o: f32,
-    alpha_beta: f32,
-    alpha_e: f32,
-    c_axis: vec3<f32>,
-    s_axis: vec3<f32>,
-    propagation_dir: vec3<f32>,
-    eigen_a: vec3<f32>,
-    eigen_b: vec3<f32>,
-    s: vec4<f32>,
-    a_axis_and_flag: vec4<f32>,
-) -> f32 {
-    let frame = biaxial_axes(c_axis, a_axis_and_flag.xyz, a_axis_and_flag.w);
-    let c = frame.ax2;
-    let a1 = frame.ax0;
-    let a2 = frame.ax1;
-    let e_hat = electric_field_direction(s, s_axis, propagation_dir);
-    let alpha_polarized = quadratic_form3(alpha_o, alpha_beta, alpha_e, a1, a2, c, e_hat);
-    let alpha_unpolarized = 0.5 * (quadratic_form3(alpha_o, alpha_beta, alpha_e, a1, a2, c, eigen_a) + quadratic_form3(alpha_o, alpha_beta, alpha_e, a1, a2, c, eigen_b));
-    let p = clamp(degree_of_polarization(s), 0.0, 1.0);
-    return fma(p, alpha_polarized - alpha_unpolarized, alpha_unpolarized);
-}
-
 // ---------------------------------------------------------------------------------
 // Assigned-mode absorption: optics::birefringence::{assigned_mode_alpha,
 // assigned_mode_e_field_uniaxial, BiaxialIndicatrix::assigned_mode_e_field}. On the
-// anisotropic branch of the interior transport path these replace
-// `pleochroic_channel_alpha(_biaxial)`. A traced path's Stokes vector is importance, not the
-// light's true state, and its azimuth drifts from the assigned mode's axis after internal
-// reflections. The assigned mode's E-field is exact geometry, so these functions read no Stokes
-// vector. See `optics::raytracer::absorption::channel_absorption_alphas_assigned`. The isotropic
-// branch keeps `pleochroic_channel_alpha(_biaxial)`.
+// anisotropic branch of the interior transport path these give the absorption coefficient. A
+// traced path's Stokes vector is importance, not the light's true state, and its azimuth drifts
+// from the assigned mode's axis after internal reflections. The assigned mode's E-field is exact
+// geometry, so these functions read no Stokes vector. See
+// `optics::raytracer::absorption::channel_absorption_alphas_assigned`. The isotropic branch takes
+// `isotropic_channel_alpha`.
 // ---------------------------------------------------------------------------------
 
 // optics::birefringence::assigned_mode_e_field_uniaxial
@@ -436,8 +428,7 @@ fn assigned_mode_e_field_uniaxial(
 // optics::birefringence::assigned_mode_alpha, specialised to the uniaxial tensor
 // (mirrors optics::raytracer::absorption::channel_absorption_alphas_assigned's uniaxial
 // branch: AbsorptionTensor3::uniaxial(alpha_o, alpha_e, c_axis).quadratic_form(e_mode_hat),
-// with the tensor's (a1, a2, c) axis frame rebuilt the same way pleochroic_channel_alpha
-// above does).
+// with the tensor's (a1, a2, c) axis frame built from `stable_orthonormal_basis_t`).
 fn assigned_mode_alpha_uniaxial(
     alpha_o: f32,
     alpha_e: f32,
@@ -461,7 +452,7 @@ fn biaxial_assigned_mode_e_field(
     wave_normal: vec3<f32>, is_extraordinary: bool,
 ) -> vec3<f32> {
     let eig = biaxial_eigen_polarizations(n_alpha, n_beta, n_gamma, ax0, ax1, ax2, wave_normal);
-    var d_hat: vec3<f32>;
+    var d_hat = vec3<f32>(0.0, 0.0, 0.0);
     if (is_extraordinary) {
         d_hat = eig.d_slow;
     } else {
@@ -471,8 +462,7 @@ fn biaxial_assigned_mode_e_field(
 }
 
 // optics::birefringence::assigned_mode_alpha, specialised to the biaxial
-// (three-independent-principal-coefficient) tensor -- the assigned-mode counterpart of
-// pleochroic_channel_alpha_biaxial above.
+// (three-independent-principal-coefficient) tensor.
 fn assigned_mode_alpha_biaxial(
     alpha_o: f32,
     alpha_beta: f32,

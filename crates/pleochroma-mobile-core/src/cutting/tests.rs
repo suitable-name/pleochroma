@@ -104,6 +104,20 @@ fn rows_of_a_solved_template_follow_the_cutting_order() {
 }
 
 #[test]
+fn index_position_zero_is_written_as_the_tooth_count() {
+    let state = solved_template();
+    let plan = plan(&state).expect("plan");
+    let mut step = plan.steps[0].clone();
+    step.indices.truncate(1);
+    step.indices[0].value = 0.0;
+    assert_eq!(
+        index_text(&step, plan.gear_teeth),
+        plan.gear_teeth.to_string()
+    );
+    assert_ne!(plan.gear_teeth, 0);
+}
+
+#[test]
 fn a_stale_solve_gives_no_rows() {
     let mut state = solved_template();
     set_angle_from_text(&mut state, CROWN, "33").expect("edit");
@@ -249,14 +263,12 @@ fn marks_made_before_the_design_got_an_id_are_adopted() {
 /// The names of the files in the progress folder of `state`, sorted.
 fn progress_file_names(state: &AppState) -> Vec<String> {
     let dir = progress_dir(&state.platform().app_dirs().files);
-    let mut names = std::fs::read_dir(dir)
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .collect::<Vec<String>>()
-        })
-        .unwrap_or_default();
+    let mut names = std::fs::read_dir(dir).map_or_default(|entries| {
+        entries
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect::<Vec<String>>()
+    });
     names.sort();
     names
 }

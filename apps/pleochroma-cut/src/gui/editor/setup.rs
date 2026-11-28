@@ -64,8 +64,8 @@ pub(super) fn setup_solve_cancel_callback(ui: &MainWindow) {
 /// A design named on the command line (`pleochroma-cut <file>`) outranks both and opens at
 /// once. A leftover autosave stays on disk and is offered at the next start.
 ///
-/// Accepting the offer shows the Edit view once the design has landed. A design from the
-/// command line leaves the window on Live Render, the page the app starts on.
+/// Accepting the offer shows the Design place once the design has landed. A design from the
+/// command line leaves the window as it is: the app starts on the Design place.
 pub(super) fn setup_startup_restore(
     ui: &MainWindow,
     state: &Rc<RefCell<EditorState>>,
@@ -121,8 +121,8 @@ pub(super) fn setup_startup_restore(
                 &preview_accept,
                 &solved_accept,
                 std::path::PathBuf::from(path.as_str()),
-                // The cutter chose to go on with this design, so it shows the Edit view when
-                // it lands, although the app starts on Live Render.
+                // The cutter chose to go on with this design, so it shows the Design place on
+                // its Tiers tab when it lands.
                 Landing::ShowEditView,
             );
         });
@@ -201,8 +201,8 @@ fn open_requested_design(
             &preview_state,
             &solid_last_solved,
             path,
-            // Start-up stays on Live Render: the design shows there, and nobody asked for
-            // the editor.
+            // Start-up stays where it is: the design shows in the Design place, and nobody
+            // asked for the Tiers tab.
             Landing::StayOnPage,
         );
     });

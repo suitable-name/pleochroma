@@ -16,7 +16,8 @@ use glam::{DMat3, DVec2, DVec3};
 use super::{
     frame::Frame2,
     polyline::{
-        RingPoint, decompose_convex, dedupe_ring, nearest_edge, orient2, ring_area, split_rings,
+        EdgeHit, RingPoint, decompose_convex, dedupe_ring_keeping, nearest_edge, orient2,
+        ring_area, split_rings,
     },
     side::{Side, classify},
 };
@@ -214,7 +215,7 @@ impl ConvexPolygon {
     /// The area of the polygon (in the plane's units, positive).
     #[must_use]
     pub fn area(&self) -> f64 {
-        self.signed_area()
+        self.signed_area().abs()
     }
 
     /// The area centroid, on the plane.
@@ -274,6 +275,11 @@ impl ConvexPolygon {
         for i in 0..count {
             dist[i] = n.dot(self.pts[i]) - m;
             class[i] = classify(dist[i], eps);
+            // A vertex exactly on the plane is `On` also at `eps == 0`: no cut point is made next
+            // to it, so neither piece gets a duplicate of it.
+            if dist[i] == 0.0 {
+                class[i] = Side::On;
+            }
             any_inside |= class[i] == Side::Inside;
             any_outside |= class[i] == Side::Outside;
         }
@@ -373,6 +379,21 @@ impl ConvexPolygon {
     /// for bit. Returns `None` for a degenerate polygon or when the cut does not give two pieces.
     #[must_use]
     pub fn split_longest_edge(&self) -> Option<(Self, Self)> {
+        let (inside, outside) = self.bisect()?;
+        match (inside.as_slice(), outside.as_slice()) {
+            ([inner], [outer]) => Some((*inner, *outer)),
+            _ => None,
+        }
+    }
+
+    /// [`ConvexPolygon::split_longest_edge`] with every piece of each side: the pieces on the
+    /// near side of the seam and the pieces on the far side.
+    ///
+    /// A side is more than one polygon when the cut would give it more than [`MAX_VERTICES`]
+    /// vertices (see [`ConvexPolygon::clip_capped`]). `None` for a degenerate polygon or when one
+    /// side is empty.
+    #[must_use]
+    pub fn bisect(&self) -> Option<(Vec<Self>, Vec<Self>)> {
         let n = self.count();
         let mut best: Option<(f64, usize)> = None;
         for i in 0..n {
@@ -391,20 +412,20 @@ impl ConvexPolygon {
         let dir = (end - start) / len;
         let offset = dir.dot((start + end) * 0.5);
         let (inside, outside) = self.clip_capped(dir, offset, len * 1e-9);
-        match (inside.as_slice(), outside.as_slice()) {
-            ([inner], [outer]) => Some((*inner, *outer)),
-            _ => None,
-        }
+        (!inside.is_empty() && !outside.is_empty()).then_some((inside, outside))
     }
 
     /// Splits into up to four pieces by bisecting along the longest edge, then each half again.
+    ///
+    /// A polygon whose bisection needs more than one piece on a side (a 12-gon) gives more than
+    /// four pieces; the pieces always tile the polygon.
     #[must_use]
     pub fn quadrisect(&self) -> Vec<Self> {
-        let Some(halves) = self.split_longest_edge() else {
+        let Some((inside, outside)) = self.bisect() else {
             return vec![*self];
         };
         let mut out = Vec::with_capacity(4);
-        for half in <[Self; 2]>::from(halves) {
+        for half in inside.into_iter().chain(outside) {
             match half.split_longest_edge() {
                 Some((a, b)) => {
                     out.push(a);
@@ -511,6 +532,10 @@ impl ConvexPolygon {
             hi = hi.max(*corner_pt);
         }
         let size = (hi - lo).max_element();
+        // The coordinates are absolute (pixels in image space), so a point computed on an edge
+        // is off the line by rounding that scales with the coordinates, not with the polygon.
+        let reach = lo.abs().max(hi.abs()).max(point.abs()).max_element();
+        let on_edge = 1.0e-12_f64.mul_add(size, 4.0 * f64::EPSILON * reach);
         for i in 0..count {
             let succ = (i + 1) % count;
             let edge = verts[succ] - verts[i];
@@ -521,27 +546,47 @@ impl ConvexPolygon {
             let rel = point - verts[i];
             let height = edge.perp_dot(rel).abs() / len;
             let along = rel.dot(edge) / (len * len);
-            if height <= 1e-12 * size && (-1e-12..=1.0 + 1e-12).contains(&along) {
+            if height <= on_edge && (-1e-12..=1.0 + 1e-12).contains(&along) {
                 let along = along.clamp(0.0, 1.0);
                 out[i] = 1.0 - along;
                 out[succ] = along;
                 return out;
             }
         }
-        let mut cap = [0.0; MAX_VERTICES];
+        // A vertex equal to the one before it adds a zero-length edge, whose cap and corner
+        // products are zero: it takes weight 0 and the others are computed without it.
+        let mut live = [0_usize; MAX_VERTICES];
+        let mut kept = 0;
         for i in 0..count {
-            cap[i] = 0.5 * (verts[i] - point).perp_dot(verts[(i + 1) % count] - point);
+            if kept == 0 || verts[i] != verts[live[kept - 1]] {
+                live[kept] = i;
+                kept += 1;
+            }
+        }
+        if kept > 1 && verts[live[kept - 1]] == verts[live[0]] {
+            kept -= 1;
+        }
+        if kept < 3 {
+            for weight in &mut out[..count] {
+                *weight = 1.0 / count as f64;
+            }
+            return out;
+        }
+        let mut cap = [0.0; MAX_VERTICES];
+        for k in 0..kept {
+            let (here, there) = (verts[live[k]], verts[live[(k + 1) % kept]]);
+            cap[k] = 0.5 * (here - point).perp_dot(there - point);
         }
         let mut sum = 0.0;
-        for i in 0..count {
-            let prev = (i + count - 1) % count;
-            let next = (i + 1) % count;
-            let corner = 0.5 * orient2(verts[prev], verts[i], verts[next]);
-            out[i] = corner / (cap[prev] * cap[i]);
-            sum += out[i];
+        for k in 0..kept {
+            let prev = (k + kept - 1) % kept;
+            let next = (k + 1) % kept;
+            let corner = 0.5 * orient2(verts[live[prev]], verts[live[k]], verts[live[next]]);
+            out[live[k]] = corner / (cap[prev] * cap[k]);
+            sum += out[live[k]];
         }
-        for weight in &mut out[..count] {
-            *weight /= sum;
+        for &i in &live[..kept] {
+            out[i] /= sum;
         }
         out
     }
@@ -590,17 +635,25 @@ impl ConvexPolygon {
     /// sides use the polyline's vertices and the parent's vertices unchanged, so they tile the
     /// parent. A side that is not convex is decomposed by diagonals between existing vertices,
     /// starting at the reflex (inflection) vertices; a convex side is a single piece unless it
-    /// exceeds [`MAX_VERTICES`]. `None` for fewer than two points, a negative `eps`, or end points
-    /// away from the boundary.
+    /// exceeds [`MAX_VERTICES`]. `None` for fewer than two points, a point that is not finite, a
+    /// negative `eps`, end points away from the boundary, or end points on the same boundary
+    /// point (a closed loop).
     #[must_use]
     pub fn split_by_polyline(&self, chords: &[DVec2], eps: f64) -> Option<(Vec<Self>, Vec<Self>)> {
-        if chords.len() < 2 || eps.is_nan() || eps < 0.0 {
+        if chords.len() < 2 || eps.is_nan() || eps < 0.0 || !chords.iter().all(|q| q.is_finite()) {
             return None;
         }
         let (uv, n) = self.points_2d();
         let entry = nearest_edge(&uv[..n], chords[0])?;
         let exit = nearest_edge(&uv[..n], chords[chords.len() - 1])?;
-        if entry.dist > eps || exit.dist > eps {
+        if !(entry.dist <= eps && exit.dist <= eps) {
+            return None;
+        }
+        let foot = |hit: EdgeHit| {
+            let (start, end) = (uv[hit.edge], uv[(hit.edge + 1) % n]);
+            (end - start).mul_add(DVec2::splat(hit.t), start)
+        };
+        if foot(entry).distance(foot(exit)) <= eps {
             return None;
         }
         let boundary: Vec<RingPoint> = (0..n)
@@ -621,13 +674,18 @@ impl ConvexPolygon {
     }
 
     /// Convex polygons of one ring on this polygon's frame.
+    ///
+    /// Of two ring vertices within `eps` the parent's vertex stays, so both sides keep the same
+    /// vertex and no crack opens between them. A piece of non-positive area is dropped.
     fn pieces_of(&self, mut ring: Vec<RingPoint>, eps: f64) -> Vec<Self> {
-        dedupe_ring(&mut ring, eps);
+        let parent = &self.pts[..self.count()];
+        dedupe_ring_keeping(&mut ring, eps, |rp| parent.contains(&rp.p));
         if ring.len() < 3 || ring_area(&ring) <= 0.0 {
             return Vec::new();
         }
         decompose_convex(ring, MAX_VERTICES)
             .into_iter()
+            .filter(|r| ring_area(r) > 0.0)
             .filter_map(|r| {
                 let pts: Vec<DVec3> = r.iter().map(|rp| rp.p).collect();
                 Self::make(&pts, self.frame)

@@ -4,7 +4,7 @@
 
 use super::number_expr::eval_number;
 use crate::material::material_name_from_index;
-use pleochroma_cut_core::{FreshDesignSpec, MaterialSelection, PreformShape, PreformSpec};
+use pleochroma_cut_core::{Design, FreshDesignSpec, MaterialSelection, PreformShape, PreformSpec};
 
 /// The note the Preform tab shows under the shape choice when the design's rough is a
 /// planned piece from the Rough Planner (a plane set), and `""` for a block or cylinder.
@@ -72,8 +72,10 @@ pub fn parse_preform_form(
 
 /// Builds a [`FreshDesignSpec`] from the New Design dialog's fields.
 ///
-/// The spec is for `pleochroma_cut_core::Design::fresh_from_spec`. It takes an already-resolved
-/// gear tooth count and [`PreformSpec`], with the symmetry-order, mirror and material fields.
+/// The spec is for `pleochroma_cut_core::Design::fresh_from_spec`, and it has passed
+/// `Design::try_fresh_from_spec`, so building the design from it cannot give one that cannot be
+/// solved or saved. It takes an already-resolved gear tooth count and [`PreformSpec`], with the
+/// symmetry-order, mirror and material fields.
 ///
 /// The caller resolves the gear and the preform first (`gear_choice_to_teeth`, then
 /// [`parse_preform_form`]), since a cylinder preform's fold count needs the gear. They stay
@@ -85,7 +87,9 @@ pub fn parse_preform_form(
 ///
 /// # Errors
 ///
-/// A message when `symmetry_order_text` is not a positive whole number.
+/// A message when `symmetry_order_text` is not a positive whole number, or when the gear, the
+/// symmetry order or a size of the rough is one a design cannot be built on
+/// ([`pleochroma_cut_core::FreshDesignError`]).
 pub fn parse_new_design_form(
     gear_teeth: i32,
     preform: PreformSpec,
@@ -102,7 +106,7 @@ pub fn parse_new_design_form(
     if symmetry_order < 1 {
         return Err("Symmetry order must be a positive whole number.".to_string());
     }
-    Ok(FreshDesignSpec {
+    let spec = FreshDesignSpec {
         gear_teeth,
         symmetry_order,
         mirror,
@@ -117,7 +121,10 @@ pub fn parse_new_design_form(
             color_variant_override: None,
         },
         preform,
-    })
+    };
+    Design::try_fresh_from_spec(spec.clone())
+        .map_err(|error| error.to_string())
+        .map(|_| spec)
 }
 
 #[cfg(test)]
@@ -224,5 +231,12 @@ mod tests {
         let preform = PreformSpec::cylinder(96, 1.0, 1.0, 1.0);
         assert!(parse_new_design_form(96, preform.clone(), "0", true, 0).is_err());
         assert!(parse_new_design_form(96, preform, "wide", true, 0).is_err());
+    }
+
+    #[test]
+    fn parse_new_design_form_rejects_a_gear_with_no_teeth() {
+        let preform = PreformSpec::cylinder(96, 1.0, 1.0, 1.0);
+        let error = parse_new_design_form(0, preform, "8", true, 0).unwrap_err();
+        assert_eq!(error, "The index gear needs at least one tooth.");
     }
 }

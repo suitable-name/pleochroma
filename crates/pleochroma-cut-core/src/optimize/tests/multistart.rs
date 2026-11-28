@@ -4,8 +4,8 @@
 
 use super::{
     super::{
-        ObjectiveWeights, OptimizeConfig, OptimizeOptions, OptimizeResult, SearchHooks,
-        SearchStage, effective_starts, free_tier_indices_with, inclusive_max_evaluations_for,
+        OptimizeConfig, OptimizeOptions, OptimizeResult, SearchHooks, SearchStage,
+        effective_starts, free_tier_indices_with, inclusive_max_evaluations_for,
         multistart::{
             DescentRun, DriverHooks, MultiOutcome, MultiSpec, StartEngine, StartPoint, StartState,
             halton_points, map_point, run_multistart, screening_draws,
@@ -15,7 +15,7 @@ use super::{
         space::SearchSpace,
     },
     anchored::anchored_options,
-    fixtures::imported_rbc,
+    fixtures::{imported_rbc, yield_only_weights},
 };
 use crate::design::Design;
 use pleochroma::optics::materials::GemMaterial;
@@ -223,6 +223,7 @@ fn several_starts_find_the_deeper_basin_the_single_descent_misses() {
             score: TwoBasins::value(&incumbent),
             max_evaluations: 400,
             seed: 11,
+            threads: 2,
         },
         &|_, _| {},
     );
@@ -249,15 +250,26 @@ fn the_driver_gives_the_same_outcome_for_any_lane_count() {
     assert_eq!(one.best_start, four.best_start);
     assert_eq!(one.polish_evaluations, four.polish_evaluations);
 
-    // The screening reports come first, one per draw, then the counter never goes back.
+    // The screening reports come first and the counter never goes back. One lane reports every
+    // draw; with several lanes the calling thread reports after each draw it ran itself, with
+    // the total of every draw finished so far.
+    let draws = screening_draws(4);
+    assert!(
+        one_reports[..draws]
+            .iter()
+            .enumerate()
+            .all(|(i, &(count, stage))| count == i + 1 && stage == SearchStage::Screening),
+        "one lane reports every draw in turn"
+    );
+    let four_screening = four_reports
+        .iter()
+        .take_while(|&&(_, stage)| stage == SearchStage::Screening)
+        .count();
+    assert!(
+        (1..=draws).contains(&four_screening),
+        "the calling thread's lane reports its own draws: {four_screening} of {draws}"
+    );
     for reports in [&one_reports, &four_reports] {
-        let draws = screening_draws(4);
-        assert!(
-            reports[..draws]
-                .iter()
-                .enumerate()
-                .all(|(i, &(count, stage))| count == i + 1 && stage == SearchStage::Screening)
-        );
         assert!(reports.windows(2).all(|pair| pair[0].0 <= pair[1].0));
     }
 }
@@ -329,16 +341,6 @@ fn no_more_starts_are_polished_than_the_run_has_effective_starts() {
 
 const BOUND_DEG: f64 = 1.0;
 
-fn yield_only() -> ObjectiveWeights {
-    ObjectiveWeights {
-        windowing: 0.0,
-        extinction: 0.0,
-        tilt_brilliance: 0.0,
-        yield_weight: 1.0,
-        ..ObjectiveWeights::default()
-    }
-}
-
 fn bounded_options(design: &Design) -> OptimizeOptions {
     let mut options = anchored_options(design);
     options.keep_candidates = 3;
@@ -354,7 +356,7 @@ fn bounded_options(design: &Design) -> OptimizeOptions {
 
 fn config(max_evaluations: usize, starts: usize, max_lanes: usize) -> OptimizeConfig {
     OptimizeConfig {
-        weights: yield_only(),
+        weights: yield_only_weights(),
         seed: 7,
         max_evaluations,
         polish_start_step_deg: Some(0.5),
@@ -483,5 +485,16 @@ fn cancelling_from_the_first_screening_report_still_returns_a_result_no_worse_th
     )
     .expect("the imported design must solve");
     assert!(result.outcome.cancelled);
-    assert!(result.outcome.after_score <= result.outcome.before_score);
+    // The flag rises inside the first screening report, so the calling thread's lane skips its
+    // next draw: the screening is cancelled, no descent starts and the run ends on the design
+    // itself with nothing to propose.
+    assert_eq!(result.starts_run, 1, "no descent ran");
+    assert_eq!(result.best_start, 0);
+    assert!(result.candidates.is_empty(), "nothing was found");
+    assert!(result.outcome.changes.is_empty(), "no change was proposed");
+    assert_eq!(
+        result.outcome.after_score.to_bits(),
+        result.outcome.before_score.to_bits(),
+        "the design is reported as it is"
+    );
 }

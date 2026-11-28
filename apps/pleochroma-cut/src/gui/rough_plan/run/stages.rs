@@ -14,9 +14,9 @@ use glam::DVec3;
 use pleochroma_cut_core::rough_plan::{
     CandidateDesign, CutOrder, DesignHull, FitMesh, FitStage, PieceTable, PlanProgress,
     PlanSettings, RoughLayout, RoughMesh, SingleFit, fit_shortlisted_in_cone, fit_shortlisted_with,
-    merge_fits, merge_fits_scored, merge_rule_passes,
+    merge_fits, merge_fits_scored, merge_pass_fits, merge_rule_passes,
     orientation::ResolvedRule,
-    rule_passes, screen_designs_in_cone, screen_designs_with,
+    rule_passes, screen_designs_in_cone, screen_designs_in_mesh,
     shaped::{BuildClipParams, ClippedTable, ShapedGrid, a_range_jobs, build_clipped_a_range},
     shortlist,
 };
@@ -260,10 +260,9 @@ fn screen_in_chunks(
 ) -> Option<Vec<(i64, f64)>> {
     let chunks = design_chunks(job.hulls.len(), lanes);
     let parts = run_dynamic(chunks.len(), lanes, &|| progress.abort(), |index| {
-        screen_designs_with(
+        screen_designs_in_mesh(
             job.coarse_region,
             &job.hulls[chunks[index].clone()],
-            job.settings,
             job.mesh,
             &mut |event| progress.event(event),
         )
@@ -324,10 +323,13 @@ pub(super) fn fit_single_stones_parallel(
 /// One pass of the fit over `hulls` inside the cone `cone` (`None`: unrestricted): screening
 /// per chunk, one shortlist, the exact search and polish per chunk, one merge. The same
 /// stages as [`fit_single_stones_parallel`], over the rule-restricted orientation tables.
-/// `None` when cancelled.
+/// The merge is [`merge_pass_fits`] under the group's `rule`: a Preferred rule's pass stays
+/// whole, because only the join of its passes can cut it by the rule's value. `None` when
+/// cancelled.
 fn fit_pass_parallel(
     job: &FitJob<'_>,
     hulls: &[DesignHull],
+    rule: Option<&ResolvedRule>,
     cone: Option<&ResolvedRule>,
     lanes: usize,
     progress: &dyn Progress,
@@ -364,7 +366,11 @@ fn fit_pass_parallel(
             &mut |event| progress.event(event),
         )
     })?;
-    Some(merge_fits(parts.into_iter().flatten().collect(), job.keep))
+    Some(merge_pass_fits(
+        rule,
+        parts.into_iter().flatten().collect(),
+        job.keep,
+    ))
 }
 
 /// The designs `hulls` fitted under the one `rule`: every pass of `rule_passes` in turn,
@@ -381,6 +387,7 @@ fn fit_group_parallel(
         passes.push(fit_pass_parallel(
             job,
             hulls,
+            rule,
             cone.as_ref(),
             lanes,
             progress,

@@ -26,9 +26,10 @@
 //! as one row. A species without a matching variant keeps the `[L*, C*, h]` seed, so a stone
 //! with no variants gets the seed colors.
 //!
-//! Species are matched by the exact name of the built-in material, ignoring ASCII case and
-//! surrounding space. A custom
-//! material carries no species, so it has no typical zoning of its own; it can still be zoned by
+//! Species are matched by the exact name, ignoring ASCII case and surrounding space. The names
+//! are those of built-in materials and a few that are not built in (Fluorite, Heliodor,
+//! Goshenite, Beryl, Padparadscha); a custom material of such a name gets the list of that
+//! species. Any other custom material has no typical zoning of its own; it can still be zoned by
 //! hand with the Color Pattern editor.
 //!
 //! # Pleochroic stones
@@ -179,8 +180,8 @@ impl OwnColor {
 
     /// How many directions the stone's own color has: 1, 2 or 3.
     #[must_use]
-    pub fn directions(&self) -> usize {
-        self.axes.len().min(3)
+    pub const fn directions(&self) -> usize {
+        self.axes.len()
     }
 
     /// The variant that is the stone's own color, if it has one.
@@ -316,7 +317,8 @@ static AMETHYST_PATTERNS: [TypicalPattern; 2] = [
     TypicalPattern::new(TemplateId::Sectors, amethyst_sectors),
     TypicalPattern::new(TemplateId::Split, amethyst_split),
 ];
-static CITRINE_PATTERNS: [TypicalPattern; 2] = [
+/// Ametrine is purple and yellow in one crystal: a straight split and the three sectors.
+static AMETRINE_PATTERNS: [TypicalPattern; 2] = [
     TypicalPattern::new(TemplateId::Split, ametrine_split),
     TypicalPattern::new(TemplateId::Sectors, ametrine_sectors),
 ];
@@ -327,7 +329,7 @@ static FLUORITE: [TypicalPattern; 2] = [
 static TOPAZ: [TypicalPattern; 1] = [TypicalPattern::new(TemplateId::Bicolor, topaz_bicolor)];
 
 /// The typical patterns of the species named `material_name`, in menu order; empty for a species
-/// that has none (and for every custom material).
+/// that has none (and for every name that is not listed below).
 ///
 /// | Species | Patterns |
 /// |---|---|
@@ -337,22 +339,36 @@ static TOPAZ: [TypicalPattern; 1] = [TypicalPattern::new(TemplateId::Bicolor, to
 /// | Other beryls (Aquamarine, Morganite, Heliodor, ...) | Core and Rim |
 /// | Tourmaline | Watermelon, Reverse Watermelon, Bicolor, Tricolor |
 /// | Amethyst | Sectors, Split |
-/// | Citrine, Ametrine | Split, Sectors |
+/// | Ametrine | Split, Sectors |
 /// | Fluorite | Banded, Tricolor |
 /// | Topaz | Bicolor |
 #[must_use]
 pub fn typical_patterns(material_name: &str) -> &'static [TypicalPattern] {
-    match material_name.trim().to_ascii_lowercase().as_str() {
-        "sapphire" | "padparadscha" => &CORUNDUM,
-        "ruby" => &RUBY,
-        "emerald" => &EMERALD,
-        "aquamarine" | "morganite" | "heliodor" | "goshenite" | "beryl" => &BERYL,
-        "tourmaline" => &TOURMALINE,
-        "amethyst" => &AMETHYST_PATTERNS,
-        "citrine" | "ametrine" => &CITRINE_PATTERNS,
-        "fluorite" => &FLUORITE,
-        "topaz" => &TOPAZ,
-        _ => &[],
+    let name = material_name.trim();
+    let is = |species: &str| name.eq_ignore_ascii_case(species);
+    if is("sapphire") || is("padparadscha") {
+        &CORUNDUM
+    } else if is("ruby") {
+        &RUBY
+    } else if is("emerald") {
+        &EMERALD
+    } else if ["aquamarine", "morganite", "heliodor", "goshenite", "beryl"]
+        .into_iter()
+        .any(is)
+    {
+        &BERYL
+    } else if is("tourmaline") {
+        &TOURMALINE
+    } else if is("amethyst") {
+        &AMETHYST_PATTERNS
+    } else if is("ametrine") {
+        &AMETRINE_PATTERNS
+    } else if is("fluorite") {
+        &FLUORITE
+    } else if is("topaz") {
+        &TOPAZ
+    } else {
+        &[]
     }
 }
 
@@ -398,9 +414,10 @@ fn nearly_clear(own: [f64; 3]) -> [f64; 3] {
     [94.0, (own[1] * 0.1).min(4.0), own[2]]
 }
 
-/// Whether `own` is a visible color of a hue between `from` and `to` degrees.
+/// Whether `own` is a visible color of a hue between `from` and `to` degrees. The hue may be
+/// given in any turn (-180 to 180 as well as 0 to 360).
 fn has_hue(own: [f64; 3], from: f64, to: f64) -> bool {
-    own[1] >= 10.0 && (from..=to).contains(&own[2])
+    own[1] >= 10.0 && (from..=to).contains(&own[2].rem_euclid(360.0))
 }
 
 /// The pink and the green of a tourmaline. The stone's own color replaces the one it already

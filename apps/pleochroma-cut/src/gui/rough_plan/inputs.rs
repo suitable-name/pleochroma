@@ -8,7 +8,7 @@ use crate::{
 use pleochroma::optics::materials::GemMaterial;
 use pleochroma_cut_core::{material::built_in_specific_gravity, rough_plan::PlanSettings};
 use pleochroma_vault::{
-    db::sqlite::{Database, DisplayFilters, SortOrder},
+    db::sqlite::{Database, DisplayFilters, SortOrder, filter_text},
     model::filter::RangeFilter,
 };
 use slint::{ComponentHandle, Model, SharedString};
@@ -95,9 +95,15 @@ impl FilterSnapshot {
             tag_filter,
             id_filter: self.id_filter.as_deref(),
         };
-        db.matching_entry_ids(&self.search, &self.shape, &self.gear, &self.range, filters)
-            .map(sorted_unique)
-            .map_err(|e| e.to_string())
+        db.matching_entry_ids(
+            &self.search,
+            filter_text(&self.shape),
+            filter_text(&self.gear),
+            &self.range,
+            filters,
+        )
+        .map(sorted_unique)
+        .map_err(|e| e.to_string())
     }
 }
 
@@ -393,7 +399,7 @@ pub fn append_custom_materials<S: Into<f64>>(
         }
         let taken = choices.iter().any(|c| c.name.eq_ignore_ascii_case(&name));
         let name = if taken {
-            format!("{name} (catalogue)")
+            format!("{name} (catalog)")
         } else {
             name
         };
@@ -419,7 +425,7 @@ pub fn material_choices(db: &Mutex<Database>) -> Vec<MaterialChoice> {
             &mut choices,
             rows.into_iter().map(|row| (row.name, row.specific_gravity)),
         ),
-        Err(e) => warn!("Rough planner: could not read the catalogue materials: {e}"),
+        Err(e) => warn!("Rough planner: could not read the catalog materials: {e}"),
     }
     sort_choices(&mut choices);
     choices
@@ -635,15 +641,15 @@ mod tests {
             [
                 ("zz last".to_string(), Some(4.0_f64)),
                 ("Aaa first".to_string(), Some(3.0)),
-                ("mid catalogue".to_string(), Some(2.7)),
+                ("mid catalog".to_string(), Some(2.7)),
             ],
         );
         sort_choices(&mut choices);
-        assert!(sorted(&choices), "with catalogue materials");
+        assert!(sorted(&choices), "with catalog materials");
         assert_eq!(choices[0].name, "Aaa first");
         let at = choices
             .iter()
-            .position(|c| c.name == "mid catalogue")
+            .position(|c| c.name == "mid catalog")
             .expect("listed");
         assert!(at > 0 && at + 1 < choices.len());
     }
@@ -665,7 +671,7 @@ mod tests {
         let names: Vec<&str> = choices.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(
             names,
-            ["Corundum", "Quartz", "Ruby glass", "quartz (catalogue)"]
+            ["Corundum", "Quartz", "Ruby glass", "quartz (catalog)"]
         );
         assert!((choices[2].specific_gravity - 3.9).abs() < 1e-6);
     }

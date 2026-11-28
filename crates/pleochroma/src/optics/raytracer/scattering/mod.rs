@@ -43,17 +43,16 @@ mod tests;
 pub(super) use hg::{ScatterStepOutcome, try_scatter_step};
 pub(crate) use hg::{maybe_scatter_or_extinguish, sample_henyey_greenstein_direction};
 // Used only by the GPU twin checks (`renderer::gpu::transport_check`) and tests.
-#[cfg(any(test, feature = "gpu"))]
+#[cfg(any(test, feature = "gpu-self-test"))]
 pub(crate) use hg::henyey_greenstein_phase;
 
 // hg_nee.rs: the GPU Tier 2 harness drives the real estimator with its per-case fixed
-// alphas (`ShadowAlphas::Fixed`, the standalone kernel's explicit `alphas` input).
-#[cfg(feature = "gpu")]
+// alphas (`ShadowAlphas::Fixed`, the standalone kernel's explicit `alphas` input). The
+// self-tests and the image comparisons are its only users outside this module tree.
+#[cfg(all(feature = "gpu", any(test, feature = "gpu-self-test")))]
 pub(crate) use hg_nee::{ShadowAlphas, nee_contribution_hg_scatter};
 
 // frosted.rs
-#[cfg(feature = "gpu")]
-pub(crate) use frosted::nee_contribution_frosted_exterior;
 pub(crate) use frosted::{apply_frosted_bounce, cosine_weighted_hemisphere};
 
 /// Most boundary crossings the Henyey-Greenstein NEE shadow probe follows on a concave

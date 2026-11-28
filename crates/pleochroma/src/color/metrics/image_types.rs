@@ -125,7 +125,7 @@ impl OpticalImage {
             return None;
         }
         let fraction = f32::from(p.scint_returned) / f32::from(p.scint_poses);
-        Some(fraction.mul_add(-fraction, fraction))
+        Some(fraction - fraction * fraction)
     }
 
     /// The map-domain scintillation of the whole image, 0 to 100: the module's own spatial

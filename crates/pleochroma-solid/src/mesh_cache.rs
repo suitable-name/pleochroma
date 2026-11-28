@@ -633,7 +633,7 @@ mod tests {
         assert_eq!(rasterizer_render.pick, rasterizer_prepared.pick);
     }
 
-    /// `pleochroma-cut-core`'s `optimize_cost_probe_crackotto_step.asc` fixture; mirrors
+    /// `pleochroma-cut-core`'s `tests/data/optimize_cost_probe_crackotto_step.asc` fixture; mirrors
     /// `raster/tests.rs`'s `crackotto_step_planes` helper (one `ScaleReference` bootstrap per
     /// block, since every tier in this design is meet-derived).
     ///
@@ -642,8 +642,9 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     fn crackotto_step_planes() -> Vec<(DVec3, f64)> {
         use pleochroma::geometry::meet_solver;
-        const TEXT: &str =
-            include_str!("../../pleochroma-cut-core/src/optimize_cost_probe_crackotto_step.asc");
+        const TEXT: &str = include_str!(
+            "../../pleochroma-cut-core/tests/data/optimize_cost_probe_crackotto_step.asc"
+        );
         let schedule = pleochroma_formats::asc::parse_asc(TEXT).expect("fixture must parse");
         let mut inputs = meet_solver::meet_tier_inputs_from_asc(&schedule);
         let blocks = meet_solver::classify_blocks(&inputs);

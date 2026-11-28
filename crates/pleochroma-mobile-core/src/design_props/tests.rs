@@ -128,7 +128,7 @@ fn picking_a_material_is_one_undoable_edit() {
 #[test]
 fn an_unknown_material_is_refused() {
     let mut state = state();
-    let error = select_material(&mut state, "Unobtainium").expect_err("not in the catalogue");
+    let error = select_material(&mut state, "Unobtainium").expect_err("not in the catalog");
     assert!(error.contains("Unobtainium"), "{error}");
 }
 
@@ -1260,7 +1260,7 @@ fn the_material_details_page_reads_the_shared_details_model() {
     state.session = template_session(0);
     let details = material_details(&state).expect("Diamond has details");
     assert_eq!(details.title, "Diamond");
-    assert!(!details.subtitle.is_empty());
+    assert_ne!(details.subtitle, "");
     assert!(!details.rays.is_empty(), "one absorption curve per ray");
     assert!(details.colors.iter().any(|row| row.face_up));
     let labels: Vec<&str> = details
@@ -1291,7 +1291,7 @@ fn the_material_details_page_reads_the_shared_details_model() {
         details.chips.iter().all(|chip| !chip.starts_with("SG ")),
         "the gravity is a row, not a chip: {chips}"
     );
-    assert!(!details.ri_curves.is_empty());
+    assert_ne!(details.ri_curves, [] as [DetailCurve; 0]);
     assert!(!details.source_groups.is_empty(), "the citations");
 }
 

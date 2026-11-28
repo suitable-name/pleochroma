@@ -22,7 +22,8 @@
 //!
 //! This narrowing is an optimization, never the source of truth: it may pass through a
 //! candidate that fails the exact check, but must never exclude one that would have
-//! passed -- see [`crate::db::sqlite::tests`]'s pruning-soundness test, which compares
+//! passed -- see the pruning-soundness test in the SQLite store's `tests::performance`
+//! module, which compares
 //! the pruned result set against a brute-force scan. `crate::db::sqlite::search` always
 //! re-checks exactly in Rust, so a narrowing bug can only cost performance, never
 //! correctness; the soundness test exists to catch the wrongly-excludes direction.
@@ -355,7 +356,7 @@ mod tests {
             6,
             "every generated column name must be unique"
         );
-        assert!(names.contains(&"perf_windowing_global_max".to_string()));
+        assert!(names.iter().any(|name| name == "perf_windowing_global_max"));
     }
 
     #[test]

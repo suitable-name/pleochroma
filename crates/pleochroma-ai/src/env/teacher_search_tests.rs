@@ -1,8 +1,10 @@
 //! Regression contracts for verified behavior targets, independent of derivative labels.
 
 use super::*;
-use crate::env::test_fixtures::{fixture_env, fixture_env_with};
-use crate::model::GemstoneSetAttentionNetwork;
+use crate::{
+    env::test_fixtures::{fixture_env, fixture_env_with},
+    model::GemstoneSetAttentionNetwork,
+};
 
 #[test]
 fn a_symmetric_improvement_is_not_erased_by_its_zero_central_derivative() {

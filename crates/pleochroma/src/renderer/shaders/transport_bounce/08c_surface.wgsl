@@ -71,9 +71,7 @@ fn surface_begin(
     rng_seed: u32,
     bounce: u32,
 ) -> SurfaceBegin {
-    var result: SurfaceBegin;
-    result.finish = word;
-    result.normal = n_out;
+    var result = SurfaceBegin(word, n_out);
     if (surf_is_ground(word)) {
         return result;
     }
@@ -103,11 +101,16 @@ fn surface_begin(
     }
     let cos_i = clamp(dot(to_eye, n_side), 0.0, 1.0);
     var n1 = 1.0;
+    var n2 = n0;
     if (inside_gem) {
         n1 = n0;
+        n2 = 1.0;
     }
-    let tis_hero = surf_tis_reflection(surf_rq_nm(w), n1, cos_i, lambda0);
-    let p_hero = clamp(tis_hero, SURF_PDF_MIN, SURF_PDF_MAX);
+    // `halo_probability`: the larger of the hero's reflection and transmission scatter fractions.
+    let rq = surf_rq_nm(w);
+    let tis_hero_r = surf_tis_reflection(rq, n1, cos_i, lambda0);
+    let tis_hero_t = surf_tis_transmission(rq, n1, n2, cos_i, lambda0);
+    let p_hero = clamp(max(tis_hero_r, tis_hero_t), SURF_PDF_MIN, SURF_PDF_MAX);
     if (surface_unit_draw(rng_seed, bounce, SURFACE_HALO_STREAM) >= p_hero) {
         return result;
     }
@@ -146,10 +149,7 @@ fn surface_ground_params(
     rng_seed: u32,
     bounce: u32,
 ) -> SurfGroundParams {
-    var gp: SurfGroundParams;
-    gp.lobe = ggx_lobe_isotropic(SURF_DEFAULT_GROUND_ALPHA);
-    gp.across = vec3<f32>(0.0, 0.0, 0.0);
-    gp.has_across = false;
+    var gp = SurfGroundParams(ggx_lobe_isotropic(SURF_DEFAULT_GROUND_ALPHA), vec3<f32>(0.0, 0.0, 0.0), false);
     if (word == SURF_EDGE_GROUND_WORD) {
         gp.lobe = ggx_lobe_isotropic(material.inclusions.edge.y);
         return gp;
@@ -195,10 +195,14 @@ fn surface_finish_event(
     let reflected = inside_before == (*s).inside_gem;
 
     var n1_hero = 1.0;
+    var n2_hero = rc.n_o_hoisted[0];
     if (inside_before) {
         n1_hero = rc.n_o_hoisted[0];
+        n2_hero = 1.0;
     }
-    let p_hero = clamp(surf_tis_reflection(rq, n1_hero, cos_i, (*s).lambdas[0]), SURF_PDF_MIN, SURF_PDF_MAX);
+    let tis_hero_r = surf_tis_reflection(rq, n1_hero, cos_i, (*s).lambdas[0]);
+    let tis_hero_t = surf_tis_transmission(rq, n1_hero, n2_hero, cos_i, (*s).lambdas[0]);
+    let p_hero = clamp(max(tis_hero_r, tis_hero_t), SURF_PDF_MIN, SURF_PDF_MAX);
     let halo = surface_unit_draw(seed0, bounce, SURFACE_HALO_STREAM) < p_hero;
     // The outgoing masking of a halo direction; 1 for the specular branch.
     var masking: f32 = 1.0;
@@ -225,18 +229,21 @@ fn surface_finish_event(
         }
         let lambda = (*s).lambdas[k];
         let tis_r = surf_tis_reflection(rq, n1, cos_i, lambda);
-        var tis = tis_r;
-        if (!reflected) {
-            tis = surf_tis_transmission(rq, n1, n2, cos_i, lambda);
+        let tis_t = surf_tis_transmission(rq, n1, n2, cos_i, lambda);
+        var tis = tis_t;
+        if (reflected) {
+            tis = tis_r;
         }
+        // `halo_probability` of this channel's own technique.
+        let p_channel = clamp(max(tis_r, tis_t), SURF_PDF_MIN, SURF_PDF_MAX);
         var scale: f32 = 1.0;
         var technique: f32 = 1.0;
         if (halo) {
             scale = tis / p_hero * masking;
-            technique = clamp(tis_r, SURF_PDF_MIN, SURF_PDF_MAX);
+            technique = p_channel;
         } else {
             scale = (1.0 - tis) / (1.0 - p_hero);
-            technique = clamp(1.0 - tis_r, SURF_PDF_MIN, SURF_PDF_MAX);
+            technique = clamp(1.0 - p_channel, SURF_PDF_MIN, SURF_PDF_MAX);
         }
         (*s).stokes[k] = (*s).stokes[k] * scale;
         (*s).path_pdf[k] = (*s).path_pdf[k] * technique;
@@ -310,11 +317,9 @@ fn bounce_surface(
     // Plane-of-incidence frame rotation (signed psi via atan2).
     let cpn_raw = cross(wave_dir_at_bounce, normal);
     let cpn_len2 = dot(cpn_raw, cpn_raw);
-    var current_plane_normal: vec3<f32>;
+    var current_plane_normal = vec3<f32>(0.0, 0.0, 0.0);
     if (cpn_len2 > 0.0) {
         current_plane_normal = cpn_raw / sqrt(cpn_len2);
-    } else {
-        current_plane_normal = vec3<f32>(0.0, 0.0, 0.0);
     }
     if ((*s).have_prev_plane_normal && cpn_len2 > 1e-6 && dot((*s).prev_plane_normal, (*s).prev_plane_normal) > 1e-6) {
         let psi = signed_frame_rotation_psi((*s).prev_plane_normal, current_plane_normal, wave_dir_at_bounce);
@@ -339,13 +344,12 @@ fn bounce_surface(
             // chosen at the most recent air-to-crystal entry. It is computed from the current
             // wave normal each bounce, not from the Stokes state, which can drift in azimuth.
             // The isotropic branch uses the eigenmode midpoint, which does not depend on Stokes.
-            var alphas_interior: array<f32, 8>;
-            for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-                alphas_interior[k] = 0.0;
-            }
+            var alphas_interior: array<f32, 8> = array<f32, 8>();
             if (is_anisotropic) {
                 for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-                    if (is_biaxial && material.has_beta_ray != 0u) {
+                    // A biaxial stone takes the biaxial mode field; without a beta band set
+                    // `alpha_beta_hoisted` holds the ordinary coefficient.
+                    if (is_biaxial) {
                         alphas_interior[k] = assigned_mode_alpha_biaxial(
                             alpha_o_hoisted[k], alpha_beta_hoisted[k], alpha_e_hoisted[k],
                             n_alpha_hero, n_beta_hero, n_gamma_hero, biax_ax0, biax_ax1, biax_ax2,

@@ -21,14 +21,15 @@ There are four ways to open the **tutorial browser**, and they all show the same
   until a design is created, loaded or opened.
 - Click **Start from a Library Design** in the same empty state if you would rather
   begin from a design that already exists. It shows the library and puts the cursor in
-  its search box. Pick a design there and use **Load Selected** (Chapter 3).
+  its search box. Click a design there to open it (Chapter 3).
 
-When a tutorial starts, the window shows what its first step is about: the Edit view
-or the Live Render, the panel and the tab the step points at. This happens once, at
+When a tutorial starts, the window shows what its first step is about: the Design place,
+the side panel and the tab the step points at (Tiers, Stone, Lighting or Render). This
+happens once, at
 the start, also when the tutorial first makes or loads its own design. From the
 second step on the page is left alone, and **Show Me Where** takes you to a step's
-controls when they are not on screen. A step that keeps the view tabs locked is never
-moved to the Live Render.
+controls when they are not on screen. A step that keeps the places locked is never
+moved to another place.
 
 The browser is a small window over the main window. It shows:
 
@@ -164,7 +165,7 @@ it again.
 
 ## The Tutorials, Area by Area
 
-The viewing lessons recognize all six Edit modes: Solid, Path-Traced, Solid + Path-Traced,
+The viewing lessons recognize all six views of the picture: Solid, Path-Traced, Solid + Path-Traced,
 Diagram, Ray-Traced and Solid + Ray-Traced. Keys 1–4 keep their meanings; 5 selects
 Ray-Traced, and Solid + Ray-Traced has no key (keep Solid selected and click Ray-Traced).
 Ray-Traced is an image approximation with fixed AA taps; switching to it changes
@@ -241,7 +242,7 @@ Section **Meets, Relations and Concave Tiers**:
   Standard Round Brilliant, whose crown and pavilion each keep other tiers with an exact
   scale value, so the stone still solves when one tier leaves its depth to the solver.
 - **Meets in Millimeters** states a depth, a table width and a girdle thickness in
-  millimetres, after giving the stone a girdle diameter.
+  millimeters, after giving the stone a girdle diameter.
 - **Pin to Mast** freezes the depth the solver found as an exact scale value. It also
   starts from the Standard Round Brilliant.
 - **Adopt Imported Meets** switches the tiers of an imported design from pinned depths to
@@ -274,12 +275,12 @@ Section **Solving and Checking**:
 
 Section **Improving a Design**:
 
-- **Deep Solve** checks a catalogue design's solved stone against the proportions printed
+- **Deep Solve** checks a catalog design's solved stone against the proportions printed
   for it. It needs a design from the library, so its steps mostly read.
 - **Optimize** chooses an objective, opens the angle ranges, runs a short search, picks a
   candidate and applies it.
-- **Retarget for a New Material (Shift)** moves a design from quartz to topaz in Shift
-  mode and undoes it.
+- **Retarget for a New Material (Shift)** moves a design from sapphire to quartz in Shift
+  mode, where the pavilion has to get steeper to stay safe, and undoes it.
 - **Retarget: Optimize Mode** lets Retarget search for the best crown and pavilion angles
   in a new material, picks an option and applies it.
 - **Angle Sweep** tries one tier's angle over a range, reads the table and uses one of the
@@ -353,8 +354,8 @@ Section **Working in the Viewport**:
 
 Section **Rendering and Lighting**:
 
-- **Live Render and Lighting** opens the traced picture, turns the stone, and chooses a
-  lighting rig.
+- **The Traced Picture and Lighting** opens the path-traced view of the picture, turns the
+  stone, and chooses a lighting rig on the Lighting tab.
 - **Lighting for This Design** saves the lighting a design should open with, and forgets it.
 - **Optical Diagnostics at a Viewing Angle** inspects leakage, extinction, light return and
   dispersion potential without changing the picture.
@@ -381,7 +382,11 @@ Section **The Library**:
 - **Search the Library** types in the search box, clears it and selects a design.
 - **Filter and Sort the Library** changes the Shape drop-down, a range filter and the sort
   order, then puts everything back.
-- **Load a Design into the Editor** selects a design and loads it with Load Selected.
+- **Load a Design into the Editor** opens a design with a click on its card in the Catalog list,
+  which opens it when nothing would be lost. When the design on screen has unsaved changes the
+  card is shown view-only, with Back to the open design and Edit This Design on the line above
+  the tier list. The next step says which file of the entry the design is built from, and
+  the last one what loading does not do.
 
 Section **Planning from the Rough**:
 
@@ -411,8 +416,8 @@ Section **The App and Preferences**:
   the Preferences dialog.
 - **The Command Palette** runs Diagram View from Ctrl+K and shows how a dim row explains
   itself.
-- **Keyboard Shortcuts** switches the view with the number keys, Live Render and Edit with
-  Ctrl+E, and opens the list of every key.
+- **Keyboard Shortcuts** switches the view with the number keys, folds and unfolds the side
+  panel with Ctrl+E, and opens the list of every key.
 
 Tutorials about a dialog (Preferences, the Material Editor, the Rough Planner, the
 glossary, cutting mode) cannot show their panel while the dialog is open, because the
@@ -433,7 +438,7 @@ a search finishing or a compare window opening, finishes when the program notice
 ## The Guide Panel
 
 The panel is the same for every tutorial and works as Chapter 7 describes: it sits in
-its own column beside the tier table on a wide Edit tab and floats near the
+its own column beside the tier table on a wide Design place with the Tiers tab open and floats near the
 bottom-right corner everywhere else. Each step shows:
 
 - a **title** and one sentence of context;
@@ -497,20 +502,20 @@ design. Each step has a few lines and **Next**; some outline the part of the win
 they are about.
 
 1. **Welcome to Pleochroma Cut.** What the program is for.
-2. **The library.** The list on the left, its search box and Load Selected.
+2. **The library.** The list on the left, its search box and how a click opens a design.
 3. **The command bar.** Undo and Redo, Solve, and the File menu with New Design...,
    Open, Load Selected, Save and the exports. The Solve button is outlined.
 4. **The tier table.** A design is a list of tiers; each row is one. The table is
    outlined.
 5. **The inspector.** The panel that edits the selected tier. Its Tier tab is outlined.
-6. **The viewport.** Turning the stone, the Solid, Path-Traced, Solid + Path-Traced and Diagram
+6. **The picture.** Turning the stone, the Solid, Path-Traced, Solid + Path-Traced and Diagram
    buttons, and the 1, 2, 3 and 4 keys.
 7. **Simple and Advanced.** The one switch in the top bar that sets how many controls
    the whole program shows (Chapter 17).
 8. **Help and the command palette.** Help → Tutorials..., Help → User Manual and
    Ctrl+K.
 
-The library, the viewport and the Simple/Advanced switch are described in words, not
+The library, the picture and the Simple/Advanced switch are described in words, not
 outlined. Finishing the tour marks it Done in the browser.
 
 ### Showing the Welcome Again
@@ -536,10 +541,10 @@ browser) and **Reset Tutorial Progress** (in Preferences) clear the Done marks.
 ## Limitations
 
 - **Outlines.** A step can outline the New Design dialog, the inspector's Tier and
-  Preform tabs, the Design Settings panel, the Solve button, the tier table, the Solid
-  viewport and its view-mode, Snap, Slice and Cut controls, the Live Render tab and
-  Lighting drop-down, the Cut Mode button, the File menu (Export .asc, the other exports, Save, Open and
-  Load Selected), the library's search box, filters and Import button, and the Simple | Advanced
+  Preform tabs, the Solve button, the tier table, the picture
+  and its view switch, Snap, Slice and Cut controls, the Design place's tab, the side
+  panel's four tabs (the walkthrough's material step outlines the Stone tab), the Cut Mode button,
+  the File menu (Export .asc, the other exports, Save and Open), the library's search box, filters and Import button, and the Simple | Advanced
   switch. The solving lessons also outline the Auto-solve list, the verdict badge, the
   Deep Solve, Retarget, Set Baseline and Compare buttons, and the Optimize and History tabs.
   A step about anything else, such as a menu or a dialog, names the control in its text

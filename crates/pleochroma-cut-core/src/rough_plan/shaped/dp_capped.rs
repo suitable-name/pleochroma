@@ -63,7 +63,7 @@ impl ShapedCappedDp {
             .into_iter()
             .map(|(start, end, stones)| {
                 let slab_rng = grid.range_index(ax, start, end);
-                self.build_slab(grid, table, slab_rng, (end - start, stones))
+                self.build_slab(grid, table, slab_rng, end - start, stones)
             })
             .collect();
         Tree { slabs }
@@ -76,7 +76,8 @@ impl ShapedCappedDp {
         grid: &ShapedGrid,
         table: &ClippedTable,
         slab_rng: usize,
-        (size, stones): (usize, usize),
+        size: usize,
+        stones: usize,
     ) -> Slab {
         let [ax, bx, _] = self.order.axes();
         let bars = self
@@ -85,7 +86,7 @@ impl ShapedCappedDp {
             .into_iter()
             .map(|(start, end, stones)| {
                 let bar_rng = grid.range_index(bx, start, end);
-                self.build_bar(grid, table, [slab_rng, bar_rng], (end - start, stones))
+                self.build_bar(grid, table, [slab_rng, bar_rng], end - start, stones)
             })
             .collect();
         Slab {
@@ -101,7 +102,8 @@ impl ShapedCappedDp {
         grid: &ShapedGrid,
         table: &ClippedTable,
         ranges: [usize; 2],
-        (size, stones): (usize, usize),
+        size: usize,
+        stones: usize,
     ) -> Bar {
         let [ax, bx, cx] = self.order.axes();
         let pair = self.tables.pair(ranges[0], ranges[1]);

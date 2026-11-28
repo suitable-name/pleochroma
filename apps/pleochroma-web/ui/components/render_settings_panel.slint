@@ -236,7 +236,7 @@ export component RenderSettingsPanel inherits Rectangle {
                 // The surface the stone lies on, lit by the lighting and seen around the
                 // stone and through its windows. An HDR map is its own world.
                 enabled: !(AppModel.hdr-name != "" && RenderModel.use-hdr);
-                labels: ["As lit", "Black", "Grey", "White"];
+                labels: ["As lit", "Black", "Gray", "White"];
                 values: [0, 3, 1, 2];
                 selected <=> RenderModel.backdrop-index;
                 chosen => { RenderModel.settings-edited(); }

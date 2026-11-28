@@ -540,6 +540,7 @@ fn toned_result(goal: Option<ToneGoal>) -> (OptimizeResult, OptimizeCandidate) {
         score: 15.0,
         yield_loss_pct: 25.0,
         tone: Some(tone_of(60.0, 10.0)),
+        look: None,
     };
     let result = OptimizeResult {
         outcome: sample_outcome(false, false),
@@ -550,6 +551,7 @@ fn toned_result(goal: Option<ToneGoal>) -> (OptimizeResult, OptimizeCandidate) {
         lighting: pleochroma_cut_core::CANONICAL_LIGHTING_PRESET,
         starts_run: 1,
         best_start: 0,
+        keep_look: false,
     };
     (result, candidate)
 }

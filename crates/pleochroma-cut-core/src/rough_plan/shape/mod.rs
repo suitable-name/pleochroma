@@ -23,13 +23,19 @@ mod tests_hull;
 #[cfg(test)]
 mod tests_inclusion;
 #[cfg(test)]
+mod tests_inclusion_recipes;
+#[cfg(test)]
 mod tests_inclusions_analytic;
 #[cfg(test)]
 mod tests_inclusions_lock;
 #[cfg(test)]
 mod tests_inclusions_primitives;
 #[cfg(test)]
+mod tests_inclusions_refusal;
+#[cfg(test)]
 mod tests_pebble;
+#[cfg(test)]
+mod tests_timing_inclusion;
 #[cfg(test)]
 mod tests_validation;
 
@@ -48,7 +54,7 @@ pub use mesh::{
     BoxState, ClippedSurface, MAX_MESH_TRIANGLES, MeshError, RayHit, RoughMesh, SurfaceCap,
 };
 pub use primitives::{PrimitivePose, PrimitiveShape, primitive_mesh};
-pub use sampling::{half_step_cos, pebble_directions, sphere_directions, unit_circle};
+pub use sampling::{sphere_directions, unit_circle};
 
 /// The modelled rough: a starting base shape plus an ordered sequence of planar cuts.
 #[derive(Debug, Clone, PartialEq)]
@@ -132,6 +138,10 @@ pub enum ShapeError {
     /// The cuts leave no remaining material, or only a sliver (less than a
     /// billionth of the base bounding box).
     NothingLeft,
+    /// The rough's outline is not available: an imported mesh whose hull is not registered, a
+    /// pebble resolution without pinned offsets, or a face cut that was given no corners to
+    /// measure from.
+    OutlineUnavailable,
     /// The inset asked of the usable region is negative or not finite.
     BadInset {
         /// The offending inset in mm as given.
@@ -145,6 +155,17 @@ pub enum ShapeError {
         /// What is wrong with it.
         reason: InclusionFault,
     },
+}
+
+/// The lengths `a` and `b` as text, with the fewest decimals (one to six) that tell them apart.
+fn lengths_apart(a: f64, b: f64) -> (String, String) {
+    for decimals in 1..=6 {
+        let (first, second) = (format!("{a:.decimals$}"), format!("{b:.decimals$}"));
+        if first != second {
+            return (first, second);
+        }
+    }
+    (format!("{a}"), format!("{b}"))
 }
 
 impl fmt::Display for ShapeError {
@@ -168,9 +189,10 @@ impl fmt::Display for ShapeError {
                 face_mm,
             } => {
                 if setback_mm.is_finite() && setback_mm > 0.0 {
+                    let (setback, face) = lengths_apart(setback_mm, face_mm);
                     write!(
                         f,
-                        "Cut {}: the setback {setback_mm:.1} mm is longer than the face ({face_mm:.1} mm).",
+                        "Cut {}: the setback {setback} mm is longer than the face ({face} mm).",
                         index + 1
                     )
                 } else {
@@ -204,7 +226,12 @@ impl fmt::Display for ShapeError {
                     index + 1
                 ),
             },
-            Self::NothingLeft => write!(f, "The cuts remove all material; nothing is left."),
+            Self::NothingLeft => write!(
+                f,
+                "Nothing is left of the rough: the cuts remove all material, or leave only a \
+                 sliver."
+            ),
+            Self::OutlineUnavailable => write!(f, "The outline of the rough is not available."),
             Self::BadInset { inset_mm } => write!(
                 f,
                 "The inset ({inset_mm}) must be a non-negative, finite length."
@@ -359,15 +386,19 @@ impl RoughModel {
     /// corner setbacks and the face depths; face normals stay. Fitting a rough to its
     /// carat weight scales by the cube root of the carat ratio, a factor close to 1. The
     /// inclusions scale with it (their margins included).
+    ///
+    /// `None` when the model cannot be scaled as a whole: `factor` is not finite and positive,
+    /// the base is an imported hull that is not registered or cannot be rebuilt, or an
+    /// inclusion cannot be scaled. Nothing is then scaled in part.
     #[must_use]
-    pub fn scaled(&self, factor: f64) -> Self {
-        Self {
-            base: self.base.scaled(factor),
+    pub fn try_scaled(&self, factor: f64) -> Option<Self> {
+        Some(Self {
+            base: self.base.try_scaled(factor)?,
             cuts: self.cuts.iter().map(|cut| cut.scaled(factor)).collect(),
-            inclusions: self.inclusions.scaled(factor),
+            inclusions: self.inclusions.try_scaled(factor)?,
             // A direction does not scale.
             orientation: self.orientation,
-        }
+        })
     }
 
     /// Computes all bounding halfspaces `(n, m)` (`n · p <= m`) of the rough model in cut order.
@@ -519,7 +550,10 @@ impl RoughModel {
         // fail here: nothing is dropped.
         let (volume_mm3, inclusion_count, inclusion_mm3) = match self.mesh_checked()? {
             Some(mesh) => {
-                let cuts = self.cut_planes()?;
+                // The clipping adds its caps in the order of the planes it is given: the
+                // canonical order makes the volumes independent of the order of the cuts.
+                let mut cuts = self.cut_planes()?;
+                cuts.sort_by(plane_order);
                 let usable = mesh.volume_within(&cuts);
                 let inclusions = if mesh.inclusion_count() == 0 {
                     0.0
@@ -599,18 +633,30 @@ impl RoughModel {
         Ok(planes)
     }
 
-    /// One plane per cut, in cut order, positioned against the fine base's vertices.
+    /// One plane per cut, in cut order.
+    ///
+    /// A face cut's depth is measured from the rough's own surface: the fine base's vertices,
+    /// or, for a scan whose base is a simplified outer outline, the scan's own outer vertices.
+    /// That outline's corners lie outside the rough, and a depth measured from them would
+    /// leave the cut shallower than the depth entered.
     fn cut_planes(&self) -> Result<Vec<(DVec3, f64)>, ShapeError> {
         let has_face_cut = self.cuts.iter().any(|c| matches!(c, RoughCut::Face { .. }));
-        let base_verts = if has_face_cut {
+        let scan = match self.base {
+            RoughBase::Hull { id, .. } if has_face_cut => hull::scan_surface(id),
+            _ => None,
+        };
+        let corners = if has_face_cut && scan.is_none() {
             self.base.vertices(false)?
         } else {
             Vec::new()
         };
+        let surface = scan
+            .as_deref()
+            .map_or(corners.as_slice(), RoughMesh::outer_vertices);
         self.cuts
             .iter()
             .enumerate()
-            .map(|(index, cut)| cut.to_halfspace(index, &self.base, &base_verts))
+            .map(|(index, cut)| cut.to_halfspace(index, &self.base, surface))
             .collect()
     }
 }

@@ -14,28 +14,14 @@ use super::{VIEWPORT_TABS, event};
 use crate::guide::{
     Guide, GuideCategory, GuideStep, StartingState,
     tutorials::viewing_events::{
-        LIVE_RENDER_OPENED, RENDER_EXPORT_OPENED, RENDER_JOB_ADDED, RENDER_JOB_RESUMED,
-        RENDER_JOBS_OPENED, RENDER_QUEUE_PAUSED, RENDER_QUEUE_STARTED, RENDER_SCRIPT_EXPORTED,
+        RENDER_EXPORT_OPENED, RENDER_JOB_ADDED, RENDER_JOB_RESUMED, RENDER_JOBS_OPENED,
+        RENDER_QUEUE_PAUSED, RENDER_QUEUE_STARTED, RENDER_SCRIPT_EXPORTED,
     },
 };
 
 /// The lessons of this file, in browser order.
 pub fn guides() -> Vec<Guide> {
     vec![render_jobs(), render_jobs_queue()]
-}
-
-/// The "open Live Render" step: the export dialog belongs to Live Render.
-fn open_live_render() -> GuideStep {
-    GuideStep::new(
-        "Open Live Render",
-        "The export dialog sits in the Live Render toolbar, so the picture you queue is the one you see there.",
-    )
-    .actions(["Click the Live Render tab in the design header."])
-    .check("The Live Render view opens with its toolbar and the Export button at the right. It starts on the flat Solid picture; Path-Traced above the picture shows the traced one.")
-    .why("A job renders the finished stone under the lighting and material you see in Live Render.")
-    .goal(event(LIVE_RENDER_OPENED), "The Live Render view")
-    .highlight("live_render_tab")
-    .allow(VIEWPORT_TABS)
 }
 
 /// The "open the Render Jobs window" step both lessons share: the header's Jobs chip.
@@ -46,7 +32,7 @@ fn open_jobs_window() -> GuideStep {
     )
     .actions([
         "Close the export dialog with its Close button if it is still open.",
-        "Click the Jobs button at the top of the window. It reads Jobs: 1 waiting. File, Render Jobs... opens the same window.",
+        "Click the Jobs button at the top of the window. It reads Jobs: 1 waiting. File, Render Jobs... and Render Jobs\u{2026} in the Export menu of the picture open the same window.",
     ])
     .check("A window titled Render Jobs lists your picture with the state Queued.")
     .why("The Jobs button shows only while a job is waiting or running. The list is kept in your library, so the jobs are still there the next time you start the program.")
@@ -76,13 +62,12 @@ fn render_jobs() -> Guide {
         .why("One job renders at a time. The queue never starts by itself, not even when the program starts.")
         .allow(VIEWPORT_TABS),
     )
-    .step(open_live_render())
     .step(
         GuideStep::new(
             "Open the export dialog",
-            "The export dialog holds every setting of a picture: the folder and name, the size and the samples.",
+            "The export dialog holds every setting of a picture: the folder and name, the size and the samples. A job renders the finished stone under the lighting and material you see in the picture.",
         )
-        .actions(["Click Export in the toolbar above the picture."])
+        .actions(["Click Export at the top right of the picture, then choose Picture\u{2026} in its menu."])
         .check("The Export High-Resolution Render dialog opens, with Close, Add to Queue and Start Export at the bottom.")
         .why("Set it up as you would for an export: the size, the sample count and, in the Advanced interface, the color space and where to render. A job freezes them.")
         .goal(event(RENDER_EXPORT_OPENED), "The export dialog")
@@ -136,14 +121,14 @@ fn render_jobs_queue() -> Guide {
             "The queue needs a job. The lesson before this one explains each setting; here only the way there matters.",
         )
         .actions([
-            "Click Live Render, then Export in its toolbar.",
+            "Click Export at the top right of the picture, then choose Picture\u{2026} in its menu.",
             "Click Add to Queue.",
             "Close the export dialog.",
         ])
         .check("A message says Added 1 render job to the queue.")
         .why("A picture is rendered as a whole, so a small size and a low sample count in the export dialog make a job that starts and stops quickly while you try the buttons.")
         .goal(event(RENDER_JOB_ADDED), "A render job added")
-        .highlight("live_render_tab")
+        .highlight("render_export_button")
         .allow(VIEWPORT_TABS),
     )
     .step(open_jobs_window())

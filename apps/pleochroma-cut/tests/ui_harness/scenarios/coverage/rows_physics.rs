@@ -113,7 +113,7 @@ fn machine_reset(ui: &MainWindow) -> Result<(), String> {
     pump(300);
     let mast = machine.get_mast_distance_mm();
     if mast.abs() > 0.01 {
-        return Err(format!("the mast is still {mast} mm from the lap centre"));
+        return Err(format!("the mast is still {mast} mm from the lap center"));
     }
     Ok(())
 }

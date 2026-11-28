@@ -1,6 +1,6 @@
 //! "Render on <computer>?" -- the question after a pairing succeeds.
 //!
-//! A newly paired computer only helps when the render settings let it: Live Render on "This
+//! A newly paired computer only helps when the render settings let it: Live Compute on "This
 //! computer only" or an export Compute pill on "This computer only" keep it out. The default
 //! (`Both`) already uses it, so then nothing is asked. [`excluded_targets`] decides, pure and
 //! tested. Confirming sets every excluded target to `Both` (this computer keeps rendering, never
@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 /// Which render targets keep a paired computer unused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Excluded {
-    /// Live Render runs on this computer only.
+    /// The live render runs on this computer only.
     pub live: bool,
     /// The still export or the tilt-video export runs on this computer only.
     pub final_pictures: bool,

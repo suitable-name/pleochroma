@@ -1,14 +1,13 @@
 //! Camera orbit/pan/zoom, light move/position/reset, and HDR environment-map load/clear
 //! callback wiring.
 
-use super::pose_camera::inverse_pose_camera;
+use super::pose_camera::{solid_camera, world_camera};
 use crate::{
     MainWindow, SettingsModel, SolidPreviewModel, ViewportModel,
     bridge::render_thread::{RenderContext, load_env_map},
     gui::{
-        env_map_status_text, show_toast,
-        solid_preview::preview_state::{CameraPose, SolidPreviewState},
-        view_modes::{EditViewMode, LiveViewMode},
+        env_map_status_text, show_toast, solid_preview::preview_state::SolidPreviewState,
+        view_modes::EditViewMode,
     },
     settings::{SettingsPersister, model::LightingValues},
 };
@@ -48,28 +47,23 @@ pub const fn device_pixels(extent: f32) -> u32 {
 /// never a re-solve. Does nothing while no planes are solved yet (`active_planes` empty), as
 /// `gui::editor::view::viewport::refresh_viewport` does.
 ///
-/// Picks the viewport and its view mode:
-/// - Live Render tab (`ui.get_render_view_tab() == 0`): always Solid (`view_mode` 0). See
-///   [`resubmit_live_solid`] for why the Edit tab's mode must not leak in. Only when the
-///   tab's `ViewportModel.live_view_mode` is Solid (`0`): a traced image has no solid on
-///   screen to redraw.
-/// - Edit tab (`render_view_tab != 0`): the Edit tab's `SolidPreviewModel.view_mode`,
-///   unconditionally.
+/// The view mode is `SolidPreviewModel.view_mode`, whoever owns the picture.
 ///
 /// Also forwards `ctx.design_gear` (the loaded design's gear tooth count and reference
 /// angle), so a Diagram-mode (`view_mode` 3) drag shows this design's gear wheel, via
 /// [`SolidPreviewState::request_redraw_with_gear`]. See `RenderContext::design_gear` for
 /// the writers that keep it in sync with `active_planes`.
 ///
-/// Sizes to the Live tab's `SolidPreviewModel.live_viewport_width`/`live_viewport_height`
-/// while on that tab, never the Edit tab's size: `gem_viewport.slint` and
-/// `solid_viewport.slint` each drive their own pair of properties, so one viewport's resize
-/// must not overwrite the other's pending redraw size.
+/// Sizes to `SolidPreviewModel.viewport_width`/`viewport_height`, the one picture's size.
 ///
 /// Both dimensions are scaled by `ui.window().scale_factor()`, so the rasterizer produces a
 /// physical-pixel image instead of one that Slint would upscale blurrily. Pointer picking
 /// applies the same factor to the logical position (see `solid_preview::diagram_wiring` and
 /// `gui::editor::callbacks::tier_actions`).
+///
+/// While the picture is not the editor's design (`ViewportModel.view_owner != 1`) the raster is
+/// requested with [`SolidPreviewState::request_redraw_committed_geometry`]: a Slice tier that is
+/// not kept yet is an editor preview and never shows on a library stone.
 pub fn resubmit_at_current_pose(
     ui: &MainWindow,
     ctx: &RenderContext,
@@ -84,54 +78,29 @@ pub fn resubmit_at_current_pose(
     if ctx.active_planes.is_empty() {
         return;
     }
-    let on_live_tab = ui.get_render_view_tab() == 0;
-    if on_live_tab
-        && LiveViewMode::from_raw(ui.global::<ViewportModel>().get_live_view_mode()).is_traced()
-    {
-        return;
-    }
-    let view_mode = if on_live_tab {
-        0
-    } else {
-        view_mode_index(ui.global::<SolidPreviewModel>().get_view_mode())
-    };
+    let view_mode = view_mode_index(ui.global::<SolidPreviewModel>().get_view_mode());
     let stone = active_stone(ctx);
     let scale = ui.window().scale_factor();
-    let size = if on_live_tab {
-        (
-            device_pixels(ui.global::<SolidPreviewModel>().get_live_viewport_width() * scale),
-            device_pixels(ui.global::<SolidPreviewModel>().get_live_viewport_height() * scale),
-        )
+    let viewport_size = (
+        device_pixels(ui.global::<SolidPreviewModel>().get_viewport_width() * scale),
+        device_pixels(ui.global::<SolidPreviewModel>().get_viewport_height() * scale),
+    );
+    // Traced modes letterbox the image to the render size's aspect ratio; see
+    // `contained_request_size`.
+    let size = contained_request_size(view_mode, viewport_size, (ctx.width, ctx.height));
+    // The Solid raster draws the stone as designed, so a Stone Pose reaches it as the camera turned
+    // by the inverse pose (`pose_camera::solid_camera`); the context keeps the world camera.
+    let camera = solid_camera(ctx);
+    if ui.global::<ViewportModel>().get_view_owner() == 1 {
+        preview_state.request_redraw_geometry(stone, camera, size, view_mode, ctx.design_gear);
     } else {
-        let viewport_size = (
-            device_pixels(ui.global::<SolidPreviewModel>().get_viewport_width() * scale),
-            device_pixels(ui.global::<SolidPreviewModel>().get_viewport_height() * scale),
-        );
-        // Traced modes letterbox the image to the render size's aspect ratio; see
-        // `contained_request_size`.
-        contained_request_size(view_mode, viewport_size, (ctx.width, ctx.height))
-    };
-    let pose = CameraPose {
-        roll: ctx.camera_roll,
-        yaw: ctx.yaw,
-        pitch: ctx.pitch,
-        distance: ctx.distance,
-        pan: ctx.camera_pan,
-    };
-    if on_live_tab {
-        // The Live Render tab shows the committed design only: a Slice tier that is not
-        // kept yet is an Edit-tab preview (see `request_redraw_committed_geometry`). The Solid
-        // raster draws the stone as designed, so a Stone Pose reaches it as the camera turned by
-        // the inverse pose (`pose_camera`); the Edit tab's camera below never gets it.
         preview_state.request_redraw_committed_geometry(
             stone,
-            inverse_pose_camera(ctx.stone_pose, pose),
+            camera,
             size,
             view_mode,
             ctx.design_gear,
         );
-    } else {
-        preview_state.request_redraw_geometry(stone, pose, size, view_mode, ctx.design_gear);
     }
 }
 
@@ -217,25 +186,13 @@ pub(super) const fn pan_picture_size(
     (render_width * scale, render_height * scale)
 }
 
-/// The logical size of the 3D viewport on screen and whether it shows a traced picture: the
-/// Live Render viewport on the Live Render tab, the Edit tab's Solid viewport otherwise (the
-/// two are never mounted together).
+/// The logical size of the 3D viewport on screen and whether it shows a traced picture.
 pub(super) fn shown_viewport(ui: &MainWindow) -> ((f32, f32), bool) {
     let preview = ui.global::<SolidPreviewModel>();
-    if ui.get_render_view_tab() == 0 {
-        (
-            (
-                preview.get_live_viewport_width(),
-                preview.get_live_viewport_height(),
-            ),
-            LiveViewMode::from_raw(ui.global::<ViewportModel>().get_live_view_mode()).is_traced(),
-        )
-    } else {
-        (
-            (preview.get_viewport_width(), preview.get_viewport_height()),
-            EditViewMode::from_raw(preview.get_view_mode()).is_traced(),
-        )
-    }
+    (
+        (preview.get_viewport_width(), preview.get_viewport_height()),
+        EditViewMode::from_raw(preview.get_view_mode()).is_traced(),
+    )
 }
 
 // The camera math (orbit bounds, Fit distance, pitch wrap) is shared with the web app's
@@ -243,54 +200,6 @@ pub(super) fn shown_viewport(ui: &MainWindow) -> ((f32, f32), bool) {
 pub use pleochroma_solid::preview::camera::{
     fit_distance_for_radius, orbit_distance_bounds, wrap_pitch,
 };
-
-/// The Live Render tab's own solid-raster redraw.
-///
-/// It is [`resubmit_at_current_pose`]'s Live-tab branch without the `ViewportModel.live_view_mode`
-/// check, because every caller already knows the solid image is (or is about to be) visible.
-/// Always forces `view_mode` `0`: the Live tab shows only the flat-shaded raster, never the Edit
-/// tab's own mode (`SolidPreviewModel.view_mode`), since the two viewports each keep their own.
-///
-/// Called when a library selection lands while the Live tab is already in Solid mode
-/// (`apply_reconstructed_planes` and `apply_design_record_to_ui` need an immediate redraw),
-/// and when `on_live_view_mode_changed` in `gui::main_window::callbacks` switches into Solid.
-///
-/// Sizes to the Live tab's own `SolidPreviewModel.live_viewport_width`/
-/// `live_viewport_height`, scaled by `ui.window().scale_factor()` as in
-/// [`resubmit_at_current_pose`].
-pub(in crate::gui) fn resubmit_live_solid(
-    ui: &MainWindow,
-    ctx: &RenderContext,
-    preview_state: &SolidPreviewState,
-) {
-    if ctx.active_planes.is_empty() {
-        return;
-    }
-    let stone = active_stone(ctx);
-    let scale = ui.window().scale_factor();
-    let size = (
-        device_pixels(ui.global::<SolidPreviewModel>().get_live_viewport_width() * scale),
-        device_pixels(ui.global::<SolidPreviewModel>().get_live_viewport_height() * scale),
-    );
-    // Committed planes only: the Slice tool's provisional tier is an Edit-tab preview. A Stone
-    // Pose reaches the raster as the camera turned by the inverse pose (`pose_camera`).
-    preview_state.request_redraw_committed_geometry(
-        stone,
-        inverse_pose_camera(
-            ctx.stone_pose,
-            CameraPose {
-                roll: ctx.camera_roll,
-                yaw: ctx.yaw,
-                pitch: ctx.pitch,
-                distance: ctx.distance,
-                pan: ctx.camera_pan,
-            },
-        ),
-        size,
-        0,
-        ctx.design_gear,
-    );
-}
 
 /// What a right-drag in the viewport turned: the key light (studio lighting) or the HDR map.
 enum LightMoved {
@@ -535,17 +444,8 @@ fn setup_orbit_callback(
             };
             let (yaw, pitch) = {
                 let mut ctx = RenderContext::lock(&render_ctx);
-                let pose = orbit_step(
-                    CameraPose {
-                        yaw: ctx.yaw,
-                        pitch: ctx.pitch,
-                        roll: ctx.camera_roll,
-                        distance: ctx.distance,
-                        pan: ctx.camera_pan,
-                    },
-                    dx,
-                    dy,
-                );
+                // The WORLD camera moves, never the turned Solid camera.
+                let pose = orbit_step(world_camera(&ctx), dx, dy);
                 ctx.yaw = pose.yaw;
                 ctx.pitch = pose.pitch;
                 ctx.dirty = true;
@@ -585,19 +485,7 @@ fn setup_pan_callback(
             let pan = {
                 let mut ctx = RenderContext::lock(&render_ctx);
                 let (width, height) = pan_picture_size(traced, viewport, (ctx.width, ctx.height));
-                let pose = pan_pose(
-                    CameraPose {
-                        yaw: ctx.yaw,
-                        pitch: ctx.pitch,
-                        roll: ctx.camera_roll,
-                        distance: ctx.distance,
-                        pan: ctx.camera_pan,
-                    },
-                    dx,
-                    dy,
-                    width,
-                    height,
-                );
+                let pose = pan_pose(world_camera(&ctx), dx, dy, width, height);
                 if pose.pan == ctx.camera_pan {
                     return;
                 }
@@ -614,8 +502,7 @@ fn setup_pan_callback(
 /// feeds the debounced `settings_store` so camera pose and light position survive a restart.
 ///
 /// `preview_state` is the solid-inspection preview controller -- dragging or
-/// zooming the Live Render viewport also moves the Solid viewport's shared
-/// camera (yaw/pitch/distance/pan), so `on_camera_orbit`/`on_camera_pan`/`on_camera_zoom`
+/// zooming the design viewport moves the shared camera (yaw/pitch/distance/pan), so `on_camera_orbit`/`on_camera_pan`/`on_camera_zoom`
 /// re-issue the last solved plane set at the new pose (see
 /// `resubmit_at_current_pose`) while still holding `render_ctx`'s lock.
 pub(in crate::gui) fn setup_camera_and_lighting_callbacks(
@@ -841,7 +728,7 @@ fn wire_clear_env_map(
 }
 
 /// Wires up the HDR environment-map load and clear callbacks. The path is a typed text field
-/// in the Parameters panel's "Environment Map (HDR)" section; its Browse button only fills
+/// in the Lighting tab's "Environment Map (HDR)" section; its Browse button only fills
 /// that field (`on_pick_hdr_file`).
 pub(in crate::gui) fn setup_environment_map_callbacks(
     ui: &MainWindow,
@@ -899,14 +786,14 @@ pub(in crate::gui) fn setup_environment_map_callbacks(
     wire_clear_env_map(ui, render_ctx, settings_store);
 
     // Native file-open picker for `env_map_path` ("Browse..." in
-    // the Parameters panel) -- fills the field, doesn't load anything itself;
+    // the Lighting tab) -- fills the field, doesn't load anything itself;
     // `on_load_env_map` above still does that, unchanged, whichever way the path got
     // typed in. Filtered to exactly `.hdr`: the only format `EnvironmentMap::from_hdr_file`
     // (crates/pleochroma/src/renderer/env_map.rs) decodes, via `image::ImageFormat::Hdr`.
     // `env_map_path` is simply left unchanged when the user cancels.
     //
     // `pick_hdr_file` is void (`ui/models/settings.slint`): Slint has no way to
-    // await a value-returning callback, so the Parameters panel's click handler
+    // await a value-returning callback, so the Lighting tab's click handler
     // just fires it, the dialog itself runs off the UI thread through
     // `gui::pickers::pick`, and this closure pushes the chosen path into
     // `env_map_path` from the completion continuation once the picker returns.

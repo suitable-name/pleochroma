@@ -308,8 +308,7 @@ pub(super) fn gem_data_json(block: &GemBlock) -> Value {
     let facts = &block.facts;
     let data = built_in_gem_data(&block.name);
     let sources: Vec<Value> = data
-        .map(gem_sources)
-        .unwrap_or_default()
+        .map_or_default(gem_sources)
         .iter()
         .map(source_json)
         .collect();

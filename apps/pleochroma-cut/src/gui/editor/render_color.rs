@@ -1,11 +1,11 @@
-//! The editor's side of the Live Render toolbar's "Color" control.
+//! The editor's side of the picture toolbar's "Color" control.
 //!
 //! The control is `gui::render::render_body_color`. This module reads and edits the open
 //! design's body-color override while the view shows that design with the render material
 //! linked to it.
 //!
-//! A pick is the same edit the Edit tab's color box makes ([`Edit::SetMaterial`] with the
-//! design's material and a new `body_color_override`): one undo step, and the Edit tab
+//! A pick is the same edit the Stone tab's color box makes ([`Edit::SetMaterial`] with the
+//! design's material and a new `body_color_override`): one undo step, and the side panel
 //! follows through the usual panel refresh. Unlike the color box, it applies only the color,
 //! never a half-typed material or refractive index.
 //!
@@ -45,7 +45,7 @@ mod color_variants;
 use super::{
     body_color_combo::host_material,
     state::EditorState,
-    view::{refresh_editor_panel_stale, submit_preview_replan},
+    view::{refresh_editor_panel_finish_only, submit_preview_replan},
 };
 use crate::{
     BodyColorEditorModel, MainWindow, PhysicscolorModel,
@@ -127,8 +127,8 @@ pub(super) fn setup_render_color_callbacks(
         };
         st.apply(Edit::SetMaterial { material: Box::new(material) })
             .map_err(|error| error.to_string())?;
-        // A material change never moves a tier's own mast.
-        refresh_editor_panel_stale(&ui, &render_ctx_edit, &st, &BTreeSet::new());
+        // A material change never moves a mast: a solved design stays solved.
+        refresh_editor_panel_finish_only(&ui, &render_ctx_edit, &mut st);
         submit_preview_replan(
             &ui,
             &render_ctx_edit,
@@ -233,11 +233,11 @@ impl StoneSize {
 type SizeOf = dyn Fn(i32) -> StoneSize;
 
 // `BodyColorEditorModel.target` 0 (anything not below) is the open design's material: Design
-// settings, and the Live Render popup while it targets the design.
+// settings, and the picture's color popup while it targets the design.
 
 /// `BodyColorEditorModel.target`: "Apply colour" sets the material editor dialog's colour.
 const TARGET_DIALOG: i32 = 1;
-/// `BodyColorEditorModel.target`: "Apply colour" sets the Live Render popup's view-only color
+/// `BodyColorEditorModel.target`: "Apply colour" sets the picture's color popup's view-only color
 /// (the legacy triple plus the seven-band rows, see [`ViewColor`]).
 const TARGET_VIEW: i32 = 2;
 
@@ -248,7 +248,7 @@ const fn is_design_target(target: i32) -> bool {
 }
 
 /// Whether the editor shows one row per direction of the stone for `target`: the open design's
-/// color and the Live Render popup's view-only color (which edits the viewed material's colors).
+/// color and the picture's color popup's view-only color (which edits the viewed material's colors).
 const fn has_axis_rows(target: i32) -> bool {
     is_design_target(target) || target == TARGET_VIEW
 }
@@ -769,7 +769,7 @@ fn applied_selection(
     (next != *material).then_some(next)
 }
 
-/// "Apply Color" of the Live Render popup's view-only color: every row's last finished solve as
+/// "Apply Color" of the picture's color popup's view-only color: every row's last finished solve as
 /// one Custom Color of the viewed material (`apply_view_choice`, which routes to the design when
 /// the view changed under the popup). A material that cannot be resolved keeps a single legacy
 /// color. An untouched open keeps the stored color ([`apply_keeps_stored`]).
@@ -866,7 +866,7 @@ struct LchOpenPorts {
 /// `[L*, C*, h]` per direction of the host (`lch_color::seed_axis_lch`: the stored color, a
 /// legacy color on every row, or the material's own tensor direction by direction), then shows
 /// the rows and solves them. The design's host is the design's material. The view's host is the
-/// material the Live Render shows with the view-only color it holds.
+/// material the Design picture shows with the view-only color it holds.
 fn open_design_rows(ui: &MainWindow, ports: &LchOpenPorts, target: i32, size: StoneSize) {
     let model = ui.global::<BodyColorEditorModel>();
     let (material, host) = if target == TARGET_VIEW {
@@ -1003,8 +1003,7 @@ fn dialog_seed(held: &DialogColor, rank: TensorRank, size: StoneSize) -> Vec<[f6
         );
     }
     lch_color::lch_from_material(&dialog_color::as_selection(held), size.path_mm)
-        .map(|lch| vec![lch; rows])
-        .unwrap_or_default()
+        .map_or_default(|lch| vec![lch; rows])
 }
 
 /// Opens the dialog target's rows for the optical character at `character_idx`: one row per

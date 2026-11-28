@@ -1,4 +1,4 @@
-//! Golden face-up figures: today's metrics, pinned bit for bit.
+//! Golden face-up figures, pinned bit for bit.
 //!
 //! Five stones (a round brilliant, an emerald cut, a grooved round brilliant, a frosted-girdle
 //! round brilliant and a sapphire with a tilted optic axis) are evaluated under four lightings
@@ -11,13 +11,15 @@
 //! The recorded file is `tests/data/metrics_golden_0_11_1.txt` under the crate root. Each line
 //! holds `stone`, `lighting`, `pose` and then the twelve bit patterns, separated by tabs.
 //!
-//! To record the file, run the writer once on a tree whose face-up pass is the one to pin:
+//! To record the file, run the writer once on a tree whose face-up pass is the one to pin. The
+//! writer refuses to run unless `PLEOCHROMA_WRITE_METRICS_GOLDEN=1` is set, so a re-pin is
+//! always an explicit act:
 //!
 //! ```text
-//! cargo test -p pleochroma --lib -- --ignored write_metrics_golden
+//! PLEOCHROMA_WRITE_METRICS_GOLDEN=1 cargo test -p pleochroma --lib -- --ignored write_metrics_golden
 //! ```
 //!
-//! The reader test skips with a message while the file does not exist.
+//! The reader test fails while the file does not exist.
 
 use super::{
     FaceUpTone, FinishedStone, GemOpticalMetrics, evaluate_gem_optical_metrics_with_tone_finished,
@@ -135,12 +137,24 @@ fn metric_bits(m: GemOpticalMetrics) -> [u32; 6] {
     ]
 }
 
+/// Chroma below this is the rounding noise of a colorless stone (about 1e-13), which differs
+/// between the math libraries of Linux and Windows; the golden records it as zero.
+const NEUTRAL_CHROMA: f32 = 1e-6;
+
 /// The six fields of `tone` as bit patterns, in declaration order (the swatch packed as one word).
+///
+/// A chroma below [`NEUTRAL_CHROMA`] is recorded as zero, so the file is the same on every
+/// platform.
 fn tone_bits(tone: FaceUpTone) -> [u32; 6] {
     let [r, g, b] = tone.srgb;
+    let chroma = if tone.chroma < NEUTRAL_CHROMA {
+        0.0
+    } else {
+        tone.chroma
+    };
     [
         tone.l_star.to_bits(),
-        tone.chroma.to_bits(),
+        chroma.to_bits(),
         tone.hue_deg.to_bits(),
         u32::from_be_bytes([0, r, g, b]),
         tone.mean_path_units.to_bits(),
@@ -179,10 +193,15 @@ fn golden_text() -> String {
 }
 
 /// Writes the golden file from the current face-up pass. Run it once on the tree whose figures
-/// are to be pinned; the reader test then guards every later change.
+/// are to be pinned, with `PLEOCHROMA_WRITE_METRICS_GOLDEN=1`; the reader test then guards every
+/// later change.
 #[test]
-#[ignore = "writes tests/data/metrics_golden_0_11_1.txt; run it once on the unchanged metrics"]
+#[ignore = "writes tests/data/metrics_golden_0_11_1.txt; needs PLEOCHROMA_WRITE_METRICS_GOLDEN=1"]
 fn write_metrics_golden() {
+    assert!(
+        std::env::var("PLEOCHROMA_WRITE_METRICS_GOLDEN").is_ok_and(|value| value == "1"),
+        "re-pinning the golden is explicit: set PLEOCHROMA_WRITE_METRICS_GOLDEN=1"
+    );
     let path = golden_path();
     let dir = path.parent().expect("the golden path has a directory");
     fs::create_dir_all(dir).expect("the data directory can be created");
@@ -195,14 +214,13 @@ fn write_metrics_golden() {
 #[test]
 fn face_up_figures_match_the_golden_bit_for_bit() {
     let path = golden_path();
-    let Ok(recorded) = fs::read_to_string(&path) else {
-        eprintln!(
-            "skipped: {} does not exist yet; run the ignored test `write_metrics_golden` once \
-             on the unchanged metrics to record it",
+    let recorded = fs::read_to_string(&path).unwrap_or_else(|error| {
+        panic!(
+            "cannot read {}: {error}; run the ignored test `write_metrics_golden` with \
+             PLEOCHROMA_WRITE_METRICS_GOLDEN=1 once on the unchanged metrics to record it",
             path.display()
-        );
-        return;
-    };
+        )
+    });
     let current = golden_text();
     let recorded_lines: Vec<&str> = recorded.lines().collect();
     let current_lines: Vec<&str> = current.lines().collect();

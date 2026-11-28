@@ -63,7 +63,12 @@ fn prepared_uploads_are_frozen_reusable_and_transactional() {
     };
     let renderer =
         pollster::block_on(WhittedGpuRenderer::from_context_async(context)).expect("Ray pipeline");
-    let backend = WhittedGpuBackend::with_renderer(Some(renderer));
+    let label = renderer.adapter_label().to_owned();
+    let backend = WhittedGpuBackend::with_renderer(Some(renderer), Some(label));
+    assert!(
+        backend.try_recover(),
+        "a healthy backend is usable, nothing to recover"
+    );
     let camera = Camera::new(0.0, 0.0, 3.0, 42.0);
     let material = GemMaterial::diamond();
     let env = EnvironmentMap::uniform(4, 2, [0.7, 0.5, 0.3]);

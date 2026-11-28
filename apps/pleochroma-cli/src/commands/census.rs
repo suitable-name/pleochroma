@@ -4,9 +4,10 @@
 //! Optimize constants. For every design (the built-in templates and fixtures, design files,
 //! the designs of a library opened read-only), every target material and every mode it writes
 //! one row: the verdict under the Retarget bounds, the raw shape changes under bounds no stone
-//! reaches, the turn travel the gate grants, and for a refused shift whether the refusal is a
-//! branch mismatch or a real infeasibility. The report ends with the percentile tables and the
-//! branch summary.
+//! reaches, the turn travel the gate grants, for a refused shift whether the refusal is a
+//! branch mismatch or a real infeasibility, and for a Valid row how its result keeps the look
+//! of the design it started from. The report ends with the percentile tables, the look table
+//! and the branch summary.
 //!
 //! # Read-only and deterministic
 //!

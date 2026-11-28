@@ -12,16 +12,19 @@
 //!
 //! # Module layout
 //!
-//! [`edit_type`] is [`Edit`]/[`EditError`] themselves; [`apply`] is
-//! [`crate::design::Design::apply_edit`], the one command/inverse primitive;
-//! [`history`] is [`History`], the undo/redo stack built on top of it.
+//! [`edit_type`] is [`Edit`]/[`EditError`] themselves; [`check`] holds the rules an edit passes
+//! before it is applied; [`apply`] is [`crate::design::Design::apply_edit`], the one
+//! command/inverse primitive; [`history`] is [`History`], the undo/redo stack built on top of it,
+//! which replays inverses through a restore path that skips the rules of a new edit.
 
 mod apply;
 mod apply_concave;
 mod apply_frosting;
 mod apply_meet_pick;
+mod apply_settings;
 mod apply_shift;
 mod apply_surface;
+mod check;
 mod edit_type;
 mod history;
 mod schedule_state;
@@ -29,6 +32,6 @@ mod schedule_state;
 mod tests;
 
 pub use apply::remap_ratio;
-pub use edit_type::{Edit, EditError, RemapRounding};
+pub use edit_type::{Edit, EditError, EditRefusal, RemapRounding};
 pub use history::{History, HistoryEntry, JumpError};
 pub use schedule_state::ScheduleState;

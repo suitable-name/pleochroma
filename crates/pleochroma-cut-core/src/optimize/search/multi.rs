@@ -34,6 +34,9 @@ pub(super) struct MultiRun<'a> {
     pub(super) baseline: &'a Baseline,
     /// The effective number of starts (at least two).
     pub(super) starts: usize,
+    /// The `Fast` score of [`Self::design`], the point the descents start from: the
+    /// baseline's own, or the row stage's best for a keep-look run with a row search.
+    pub(super) start_score: f32,
 }
 
 /// The [`StartEngine`] over one design and its search context.
@@ -141,13 +144,16 @@ impl StartEngine for DesignEngine<'_> {
             &StartRun {
                 max_evaluations: descent.max_evaluations,
                 seed: descent.seed,
+                threads: descent.threads,
                 initial_score: descent.score,
             },
         );
+        #[cfg(test)]
+        let angles = self.free_angles(&coord.design);
         StartState {
-            design: Some(coord.design.clone()),
+            design: Some(coord.design),
             #[cfg(test)]
-            angles: self.free_angles(&coord.design),
+            angles,
             score: coord.score,
             evaluations: coord.evaluations,
             polish_evaluations: 0,
@@ -170,17 +176,18 @@ impl StartEngine for DesignEngine<'_> {
             pool: state.pool.clone(),
         };
         let polished = run_polish_stage(
-            run.design,
             run.baseline,
             run.config,
             run.ctx,
             &self.hooks(progress),
             coord,
         );
+        #[cfg(test)]
+        let angles = self.free_angles(&polished.current);
         StartState {
-            design: Some(polished.current.clone()),
+            design: Some(polished.current),
             #[cfg(test)]
-            angles: self.free_angles(&polished.current),
+            angles,
             score: state.score - polished.improvement,
             evaluations: state.evaluations,
             polish_evaluations: polished.evaluations,
@@ -195,8 +202,7 @@ impl StartEngine for DesignEngine<'_> {
             self.run.options.pool_capacity(),
             self.run
                 .options
-                .candidate_separation_deg
-                .unwrap_or(self.run.config.min_step_deg),
+                .separation_deg(self.run.config.min_step_deg),
         )
     }
 }
@@ -233,10 +239,7 @@ pub(super) fn run_multi_start(
         budget: run.config.max_evaluations,
         polish_keep: run.options.candidate_capacity(),
         seed: run.config.seed,
-        separation_deg: run
-            .options
-            .candidate_separation_deg
-            .unwrap_or(run.config.min_step_deg),
+        separation_deg: run.options.separation_deg(run.config.min_step_deg),
         cancel: hooks.cancel,
     };
     let outcome = run_multistart(
@@ -244,7 +247,7 @@ pub(super) fn run_multi_start(
         &spec,
         &StartPoint {
             angles: incumbent_angles.clone(),
-            score: run.baseline.before_score_fast,
+            score: run.start_score,
         },
         &boxes,
         &DriverHooks {
@@ -260,6 +263,7 @@ pub(super) fn run_multi_start(
         polish_improvement: outcome.polish_improvement,
         starts_run: outcome.starts_run,
         best_start: outcome.best_start,
+        end_score: outcome.best_score,
     };
     (best, outcome.pool, summary)
 }

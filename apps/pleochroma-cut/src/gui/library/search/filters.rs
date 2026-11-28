@@ -5,7 +5,7 @@
 use crate::{LibraryModel, MainWindow};
 use anyhow::Result;
 use pleochroma_vault::{
-    db::sqlite::{Database, DisplayFilters, SortOrder},
+    db::sqlite::{Database, DisplayFilters, SortOrder, filter_text},
     model::{
         filter::RangeFilter,
         performance::{
@@ -282,8 +282,8 @@ pub fn resolve_filtered_entry_ids(db: &Database, snapshot: &FilterSnapshot) -> R
     };
     db.matching_entry_ids(
         &snapshot.search,
-        &snapshot.clean_shape,
-        &snapshot.clean_gear,
+        filter_text(&snapshot.clean_shape),
+        filter_text(&snapshot.clean_gear),
         &snapshot.range,
         filters,
     )
@@ -359,8 +359,8 @@ mod tests {
         let direct = db
             .matching_entry_ids(
                 "round",
-                "All",
-                "All",
+                None,
+                None,
                 &RangeFilter::default(),
                 DisplayFilters {
                     order: SortOrder::CatalogueOrder,

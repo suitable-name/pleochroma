@@ -149,7 +149,7 @@ fn to_i32(value: u32) -> i32 {
 /// The slider exponent nearest to `samples`, inside the export range.
 fn exponent_for(samples: u32) -> u32 {
     let samples = samples.max(1);
-    let low = 31 - samples.leading_zeros();
+    let low = samples.ilog2();
     let low_value = 1_u64 << low;
     let nearest = if u64::from(samples) - low_value <= low_value * 2 - u64::from(samples) {
         low
@@ -159,14 +159,14 @@ fn exponent_for(samples: u32) -> u32 {
     clamp_exponent(nearest, EXPORT_SAMPLES_EXPONENT_RANGE)
 }
 
-fn samples_of(job: &RenderJobFile) -> u32 {
+const fn samples_of(job: &RenderJobFile) -> u32 {
     match &job.kind {
         JobKind::Still(still) => still.samples_per_pixel,
         JobKind::TiltVideo(video) => video.samples_per_pixel,
     }
 }
 
-fn space_of(job: &RenderJobFile) -> JobColorSpace {
+const fn space_of(job: &RenderJobFile) -> JobColorSpace {
     match &job.kind {
         JobKind::Still(still) => still.color_space,
         JobKind::TiltVideo(video) => video.color_space,
@@ -195,12 +195,10 @@ pub(super) fn controls_of(job: &RenderJobFile, materials: &[String]) -> Controls
     let output = Path::new(&job.output);
     let folder = output
         .parent()
-        .map(|parent| parent.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|parent| parent.to_string_lossy().into_owned());
     let own_name = output
         .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|name| name.to_string_lossy().into_owned());
     let mut controls = Controls {
         compute_index: match job.compute.target {
             ComputeChoice::Local => 0,
@@ -225,7 +223,7 @@ pub(super) fn controls_of(job: &RenderJobFile, materials: &[String]) -> Controls
             .unwrap_or(0),
         ray_fire: job.engine.ray.fire,
         output_folder: folder,
-        file_name: own_name.clone(),
+        file_name: own_name,
         label: job.label.clone(),
         material_index: materials
             .iter()
@@ -441,8 +439,7 @@ pub(super) fn publish_notes(
     });
     let base = Path::new(&seed.job.output)
         .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_default();
+        .map_or_default(Path::to_path_buf);
     let missing =
         seed.hdr_path.is_none() && seed.job.hdr_path(&base).is_some_and(|path| !path.exists());
     m.set_hdr_missing(missing);
@@ -451,8 +448,7 @@ pub(super) fn publish_notes(
         (Some(_), false, Some(path)) => format!(
             "HDR map: {}",
             path.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default()
+                .map_or_default(|n| n.to_string_lossy().into_owned())
         )
         .into(),
         (Some(name), false, None) => format!("HDR map: {name}").into(),

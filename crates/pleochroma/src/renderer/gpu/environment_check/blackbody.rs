@@ -16,8 +16,8 @@ pub struct BlackbodyCase {
 /// ULP budget for `blackbody_spectrum`.
 ///
 /// The function chains two `exp()`s and a `powi_u(_, 5)` (exponentiation by squaring, not WGSL's
-/// `pow()`; see `environment.wgsl`), so it needs a larger budget than the polynomial
-/// `cie_1931_cmf`.
+/// `pow()`; see `environment.wgsl`), so it needs a larger budget than the table lookup and
+/// linear interpolation of `cie_1931_cmf`.
 pub const BLACKBODY_ULP_BUDGET: u32 = 48;
 
 /// Absolute-difference floor for `blackbody_spectrum` comparisons.

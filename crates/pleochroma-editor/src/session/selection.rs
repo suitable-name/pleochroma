@@ -142,13 +142,17 @@ impl TierIndexMap {
 /// Appends `edit`'s row shifts to `map`, sub-edits of a batch in application order.
 fn collect_shifts(edit: &Edit, map: &mut TierIndexMap) {
     match edit {
-        Edit::AddTier { index, .. } => map.shifts.push(Shift::Insert(*index)),
+        Edit::AddTier { index, .. } | Edit::InsertTier { index, .. } => {
+            map.shifts.push(Shift::Insert(*index));
+        }
         Edit::RemoveTier { index } => map.shifts.push(Shift::Remove(*index)),
         Edit::MoveTier { from, to } => map.shifts.push(Shift::Move {
             from: *from,
             to: *to,
         }),
-        Edit::AddConcaveTier { index, .. } => map.concave_shifts.push(Shift::Insert(*index)),
+        Edit::AddConcaveTier { index, .. } | Edit::InsertConcaveTier { index, .. } => {
+            map.concave_shifts.push(Shift::Insert(*index));
+        }
         Edit::RemoveConcaveTier { index } => map.concave_shifts.push(Shift::Remove(*index)),
         Edit::MoveConcaveTier { from, to } => map.concave_shifts.push(Shift::Move {
             from: *from,
@@ -234,6 +238,19 @@ mod tests {
             },
         ]);
         let map = TierIndexMap::of(&undo_of_removal);
+        assert_eq!(
+            [0, 1, 2].map(|index| map.map(index)),
+            [Some(0), Some(2), Some(3)]
+        );
+    }
+
+    #[test]
+    fn the_undo_of_a_removal_pushes_rows_down_like_an_insertion() {
+        let map = TierIndexMap::of(&Edit::InsertTier {
+            index: 1,
+            tier: tier(),
+            id: pleochroma_cut_core::TierId(9),
+        });
         assert_eq!(
             [0, 1, 2].map(|index| map.map(index)),
             [Some(0), Some(2), Some(3)]
@@ -377,10 +394,19 @@ mod tests {
             .remove(0);
         let insert = TierIndexMap::of(&Edit::AddConcaveTier {
             index: 1,
-            tier: concave,
+            tier: concave.clone(),
         });
         assert_eq!(
             [0, 1, 2].map(|index| insert.map_concave(index)),
+            [Some(0), Some(2), Some(3)]
+        );
+        let restored = TierIndexMap::of(&Edit::InsertConcaveTier {
+            index: 1,
+            tier: concave,
+            id: pleochroma_cut_core::TierId(9),
+        });
+        assert_eq!(
+            [0, 1, 2].map(|index| restored.map_concave(index)),
             [Some(0), Some(2), Some(3)]
         );
         let remove = TierIndexMap::of(&Edit::RemoveConcaveTier { index: 0 });

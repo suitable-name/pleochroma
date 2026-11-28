@@ -147,9 +147,10 @@ fn start(
 /// The design of local library entry `entry_id`, read the way Load Selected reads it. Blocking
 /// (database read plus parse): call it off the UI thread.
 fn local_target(db: &Arc<Mutex<Database>>, entry_id: i32) -> Result<Target, String> {
-    let full = Database::with_read_connection(&crate::gui::db_path(), db, |database| {
-        database.get_diagram_full(i64::from(entry_id))
-    });
+    let full =
+        Database::with_read_connection_for(crate::gui::db_path().as_deref(), db, |database| {
+            database.get_diagram_full(i64::from(entry_id))
+        });
     let Ok(Some(full)) = full else {
         return Err("Diagram detail not found.".to_owned());
     };

@@ -59,15 +59,32 @@ pub fn apply_measured_metadata(detail: &mut FacetingDiagramDetail, source: &mut 
         return;
     };
     let w = m.width_axis;
-    if w < 1e-9 {
+    if !w.is_finite() || w < 1e-9 {
         return;
     }
 
-    detail.lw_ratio = Some((m.length_axis / w).to_string());
-    detail.hw_ratio = Some((m.total_height / w).to_string());
-    detail.cw_ratio = m.crown_height.map(|c| (c / w).to_string());
-    detail.pw_ratio = m.pavilion_depth.map(|p| (p / w).to_string());
-    detail.volume = Some((m.volume / (w * w * w)).to_string());
+    // A ratio that is not a finite number is left as it was: its text ("NaN", "inf") would
+    // sit in a numeric column and sort after every number.
+    let ratio = |value: f64, divisor: f64| {
+        let ratio = value / divisor;
+        ratio.is_finite().then(|| ratio.to_string())
+    };
+    if let Some(text) = ratio(m.length_axis, w) {
+        detail.lw_ratio = Some(text);
+    }
+    if let Some(text) = ratio(m.total_height, w) {
+        detail.hw_ratio = Some(text);
+    }
+    // No live girdle states no crown or pavilion figure at all.
+    detail.cw_ratio = m
+        .crown_height
+        .and_then(|c| ratio(c, w).or_else(|| detail.cw_ratio.take()));
+    detail.pw_ratio = m
+        .pavilion_depth
+        .and_then(|p| ratio(p, w).or_else(|| detail.pw_ratio.take()));
+    if let Some(text) = ratio(m.volume, w * w * w) {
+        detail.volume = Some(text);
+    }
 
     detail.shape = detail
         .shape
@@ -119,19 +136,11 @@ pub fn fill_designer_info(detail: &mut FacetingDiagramDetail) {
     if detail.designer_info.is_some() {
         return;
     }
-    let designer = detail
-        .designer
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or_default();
+    let designer = detail.designer.as_deref().map_or_default(str::trim);
     if designer.is_empty() {
         return;
     }
-    let citation = detail
-        .source_citation
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or_default();
+    let citation = detail.source_citation.as_deref().map_or_default(str::trim);
     detail.designer_info = Some(if citation.is_empty() {
         designer.to_owned()
     } else {
@@ -222,6 +231,31 @@ mod tests {
         };
         apply_measured_metadata(&mut flat, &mut fixed(Some(zero_width), 16));
         assert_eq!(format!("{flat:?}"), format!("{:?}", detail_with_rows()));
+    }
+
+    #[test]
+    fn a_figure_that_is_not_a_finite_number_is_never_stored_as_text() {
+        let mut nan_width = detail_with_rows();
+        let measure = SolidMeasure {
+            width_axis: f64::NAN,
+            ..ROUND
+        };
+        apply_measured_metadata(&mut nan_width, &mut fixed(Some(measure), 16));
+        assert_eq!(
+            format!("{nan_width:?}"),
+            format!("{:?}", detail_with_rows())
+        );
+
+        let mut nan_length = detail_with_rows();
+        let measure = SolidMeasure {
+            length_axis: f64::NAN,
+            volume: f64::INFINITY,
+            ..ROUND
+        };
+        apply_measured_metadata(&mut nan_length, &mut fixed(Some(measure), 16));
+        assert_eq!(nan_length.lw_ratio, None);
+        assert_eq!(nan_length.volume, None);
+        assert_eq!(nan_length.hw_ratio.as_deref(), Some("0.6"));
     }
 
     #[test]

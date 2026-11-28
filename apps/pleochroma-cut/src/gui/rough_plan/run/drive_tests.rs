@@ -14,9 +14,10 @@ use pleochroma::optics::materials::GemMaterial;
 use pleochroma_cut_core::{
     crystal_axis::{CrystalOrientation, OrientationRule, OrientationRuleKind, RuleStrength},
     rough_plan::{
-        Axis, BoxFace, CandidateDesign, CutOrder, CutPlan, DesignHull, PlacedStone, PlanInput,
-        PlanProgress, PlanSettings, RoughBase, RoughCut, RoughLayout, RoughModel, StonePose,
-        fit_single_stones, fit_single_stones_by_rule, import_mesh, orientation::ResolvedRule, plan,
+        Axis, BoxFace, CandidateDesign, CutOrder, CutPlan, DesignHull, FitInput, PlacedStone,
+        PlanInput, PlanProgress, PlanSettings, RoughBase, RoughCut, RoughLayout, RoughModel,
+        StonePose, fit_single_stones, fit_single_stones_by_rule, import_mesh,
+        orientation::ResolvedRule, plan,
     },
 };
 use std::{
@@ -249,6 +250,32 @@ fn plain_block() -> Fixture {
     )
 }
 
+/// The plain block planning with one design per layout, the first design under a Preferred
+/// table-across rule: the layouts are ranked by weight times the rule's factor, and the
+/// single-design groups of a cap of one run.
+fn ruled_plain_block() -> Fixture {
+    let material = GemMaterial::by_name("Sapphire").expect("a built-in material");
+    let rule = ResolvedRule::from_rule(
+        &OrientationRule {
+            kind: OrientationRuleKind::TableAcross,
+            tolerance_deg: 15.0,
+            strength: RuleStrength::Preferred {
+                weight_per_deg: 0.5,
+            },
+        },
+        CrystalOrientation::from_angles(0.0, 0.0, None),
+        &material,
+    )
+    .expect("a rule that applies");
+    let mut fixture = Fixture::new(
+        RoughModel::new(block(9.0, 7.0, 5.0), Vec::new()),
+        1,
+        catalogue(),
+    );
+    fixture.designs[0].orientation = Some(rule);
+    fixture
+}
+
 fn cut_edge() -> RoughCut {
     RoughCut::Edge {
         faces: [BoxFace::Top, BoxFace::Front],
@@ -389,6 +416,11 @@ fn assert_stone_cap_lanes_match_the_core<const N: usize>(
 #[test]
 fn a_plain_block_plans_like_the_core_for_every_lane_count() {
     assert_lanes_match_the_core(&plain_block());
+}
+
+#[test]
+fn a_ruled_plain_block_of_one_design_plans_like_the_core_for_every_lane_count() {
+    assert_lanes_match_the_core(&ruled_plain_block());
 }
 
 #[test]
@@ -566,12 +598,14 @@ fn the_rule_aware_chunked_fit_equals_the_core_fit_for_any_lane_count() {
             BTreeMap::from([(fixture.hulls[0].entry_id, rule_for(strength))]);
         for keep in [1, 3] {
             let expected = fit_single_stones_by_rule(
-                &region,
-                &coarse,
-                &fixture.hulls,
-                settings,
-                keep,
-                None,
+                &FitInput {
+                    region: &region,
+                    coarse_region: &coarse,
+                    hulls: &fixture.hulls,
+                    settings,
+                    keep,
+                    mesh: None,
+                },
                 &|entry_id| rules.get(&entry_id).copied(),
                 &mut |_| true,
             )

@@ -37,10 +37,12 @@ mod recovery;
 mod work;
 
 use pleochroma::{geometry::stone_metrics::measure_solid, optics::materials::GemMaterial};
-use pleochroma_ai::env::material_features::material_for_design;
-use pleochroma_ai::inference::{InferenceConfig, score_design_at_fidelity};
 use pleochroma_ai::{
-    env::{ContinuousTierAction, EnvExecution, GemstoneObservation, action_from_direction},
+    env::{
+        ContinuousTierAction, EnvExecution, GemstoneObservation, action_from_direction,
+        material_features::material_for_design,
+    },
+    inference::{InferenceConfig, score_design_at_fidelity},
     model::{GaussianPolicy, GemstoneSetAttentionNetwork, InferenceScratch, Prng, TrainingMode},
 };
 use pleochroma_cut_core::{

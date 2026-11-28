@@ -38,7 +38,6 @@ impl Default for RenderContext {
             stone_shadow: false,
             tray_reflection: 0.0,
             stone_pose: StonePose::IDENTITY,
-            live_tab_shown: true,
             pose_drag_held: false,
             target_samples: 256,
             max_bounces: DEFAULT_MAX_BOUNCES,

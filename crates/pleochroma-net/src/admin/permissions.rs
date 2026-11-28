@@ -2,8 +2,10 @@
 //!
 //! The coordinator calls [`allowed`] before it acts on any request from an administration
 //! connection, and answers a refusal with `PERMISSION_DENIED` and the reason text. The GUI
-//! greys out actions from [`super::status::Capabilities`]; the tests here pin the two to
-//! each other, so a stale flag is harmless but never wrong.
+//! greys out actions from [`Capabilities`]; the tests here pin the two to each other, so a
+//! stale flag is harmless but never wrong. [`AccessRole`] and [`Capabilities`] live here
+//! beside the table they mirror; they are also reachable as `admin::status::AccessRole` and
+//! `admin::status::Capabilities`.
 //!
 //! | Request | Monitor | Admin | Local |
 //! |---|---|---|---|
@@ -20,11 +22,193 @@
 //! resetting pairings, rotating the issuing secret, exporting a backup, stopping the
 //! coordinator, and making monitor or administrator codes.
 
-use super::{
-    protocol::{AdminError, AdminRequest},
-    status::AccessRole,
-};
+use super::protocol::{AdminError, AdminRequest};
 use crate::messages::PeerRole;
+use serde::{Deserialize, Serialize};
+
+/// How the caller reaches the coordinator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AccessRole {
+    /// The GUI in the coordinator's own process: everything is allowed.
+    Local,
+    /// A remote full administrator.
+    Admin,
+    /// A remote read-only monitor.
+    Monitor,
+}
+
+/// What the caller may do. The GUI greys out an action whose flag is false; the coordinator
+/// enforces the same table (`PERMISSION_DENIED`), so a stale flag is harmless.
+///
+/// Never remote (false for `Admin` and `Monitor`, true only for `Local`): `change_network`,
+/// `change_remote_admin`, `reset_pairings`, `rotate_secret`, `export_backup`, `stop`,
+/// `issue_privileged_tokens`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct Capabilities {
+    /// How the caller is connected.
+    pub role: AccessRole,
+    /// May read status, devices, jobs, the log.
+    pub view: bool,
+    /// May fetch a finished job's picture.
+    pub fetch_results: bool,
+    /// May make device and render computer pairing codes.
+    pub issue_tokens: bool,
+    /// May cancel a code.
+    pub cancel_tokens: bool,
+    /// May remove a device's access.
+    pub revoke: bool,
+    /// May rename devices.
+    pub rename: bool,
+    /// May cancel jobs.
+    pub cancel_jobs: bool,
+    /// May delete jobs.
+    pub delete_jobs: bool,
+    /// May disconnect a render computer.
+    pub disconnect_workers: bool,
+    /// May change the safe settings ([`super::status::SettingsPatch`]).
+    pub apply_settings: bool,
+    /// May restart the coordinator.
+    pub restart: bool,
+    /// May stop the coordinator (Local only).
+    pub stop: bool,
+    /// May change ports, bind address or who can connect (Local only).
+    pub change_network: bool,
+    /// May switch remote administration on or off (Local only).
+    pub change_remote_admin: bool,
+    /// May make monitor and administrator codes (Local only).
+    pub issue_privileged_tokens: bool,
+    /// May reset all pairings, rotate the issuing secret or export a backup (Local only).
+    pub manage_secrets: bool,
+}
+
+impl Capabilities {
+    /// The in-process GUI: everything.
+    #[must_use]
+    pub const fn local() -> Self {
+        Self {
+            role: AccessRole::Local,
+            view: true,
+            fetch_results: true,
+            issue_tokens: true,
+            cancel_tokens: true,
+            revoke: true,
+            rename: true,
+            cancel_jobs: true,
+            delete_jobs: true,
+            disconnect_workers: true,
+            apply_settings: true,
+            restart: true,
+            stop: true,
+            change_network: true,
+            change_remote_admin: true,
+            issue_privileged_tokens: true,
+            manage_secrets: true,
+        }
+    }
+
+    /// A remote full administrator: everything except the never-remote actions.
+    #[must_use]
+    pub const fn admin() -> Self {
+        Self {
+            role: AccessRole::Admin,
+            stop: false,
+            change_network: false,
+            change_remote_admin: false,
+            issue_privileged_tokens: false,
+            manage_secrets: false,
+            ..Self::local()
+        }
+    }
+
+    /// A remote monitor: it may look and fetch pictures, nothing else.
+    #[must_use]
+    pub const fn monitor() -> Self {
+        Self {
+            role: AccessRole::Monitor,
+            view: true,
+            fetch_results: true,
+            issue_tokens: false,
+            cancel_tokens: false,
+            revoke: false,
+            rename: false,
+            cancel_jobs: false,
+            delete_jobs: false,
+            disconnect_workers: false,
+            apply_settings: false,
+            restart: false,
+            stop: false,
+            change_network: false,
+            change_remote_admin: false,
+            issue_privileged_tokens: false,
+            manage_secrets: false,
+        }
+    }
+
+    /// No permission at all (a backend that is not connected yet).
+    #[must_use]
+    pub const fn none(role: AccessRole) -> Self {
+        Self {
+            role,
+            view: false,
+            fetch_results: false,
+            ..Self::monitor()
+        }
+    }
+
+    /// True if the caller is the in-process GUI.
+    #[must_use]
+    pub const fn is_local(&self) -> bool {
+        matches!(self.role, AccessRole::Local)
+    }
+
+    /// True if the caller is remote.
+    #[must_use]
+    pub const fn is_remote(&self) -> bool {
+        !self.is_local()
+    }
+
+    /// True if the caller can change nothing (a monitor, or not connected).
+    #[must_use]
+    pub const fn is_read_only(&self) -> bool {
+        !(self.issue_tokens
+            || self.cancel_tokens
+            || self.revoke
+            || self.rename
+            || self.cancel_jobs
+            || self.delete_jobs
+            || self.disconnect_workers
+            || self.apply_settings
+            || self.restart
+            || self.stop
+            || self.change_network
+            || self.change_remote_admin
+            || self.issue_privileged_tokens
+            || self.manage_secrets)
+    }
+
+    /// May the caller make a pairing code for `role`? Viewer and Worker codes need
+    /// `issue_tokens`; Monitor and Admin codes need `issue_privileged_tokens`.
+    #[must_use]
+    pub const fn can_issue(&self, role: PeerRole) -> bool {
+        match role {
+            PeerRole::Viewer | PeerRole::Worker => self.issue_tokens,
+            PeerRole::Monitor | PeerRole::Admin => self.issue_privileged_tokens,
+        }
+    }
+
+    /// The reason text the GUI shows beside a greyed-out action.
+    #[must_use]
+    pub const fn denied_reason(&self) -> &'static str {
+        match self.role {
+            AccessRole::Local => "",
+            AccessRole::Admin => "This can only be done on the coordinator's own computer.",
+            AccessRole::Monitor => {
+                "You have monitor access. Ask for full administration to change this."
+            }
+        }
+    }
+}
 
 /// An action that can only be done on the coordinator's own computer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,7 +341,7 @@ pub const fn access_role_for(role: PeerRole) -> Option<AccessRole> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::admin::status::{Capabilities, JobId, SettingsPatch, TokenId, WorkerId};
+    use crate::admin::status::{JobId, SettingsPatch, TokenId, WorkerId};
 
     fn job() -> JobId {
         JobId([1; 16])
@@ -341,6 +525,46 @@ mod tests {
                 assert!(allowed(who, &req).is_err(), "{who:?} {role:?}");
             }
             assert!(allowed(AccessRole::Local, &req).is_ok());
+        }
+    }
+
+    #[test]
+    fn capabilities_local_admin_monitor() {
+        let local = Capabilities::local();
+        assert!(local.is_local() && !local.is_remote() && !local.is_read_only());
+        assert!(local.stop && local.change_network && local.can_issue(PeerRole::Admin));
+
+        let admin = Capabilities::admin();
+        assert_eq!(admin.role, AccessRole::Admin);
+        assert!(admin.is_remote() && !admin.is_read_only());
+        assert!(admin.revoke && admin.apply_settings && admin.restart);
+        assert!(admin.can_issue(PeerRole::Viewer) && admin.can_issue(PeerRole::Worker));
+        assert!(!admin.can_issue(PeerRole::Admin) && !admin.can_issue(PeerRole::Monitor));
+        assert!(!admin.stop && !admin.change_network && !admin.change_remote_admin);
+        assert!(!admin.manage_secrets);
+
+        let monitor = Capabilities::monitor();
+        assert!(monitor.view && monitor.fetch_results);
+        assert!(monitor.is_read_only());
+        assert!(!monitor.can_issue(PeerRole::Viewer));
+        assert!(!monitor.revoke && !monitor.restart && !monitor.apply_settings);
+
+        let none = Capabilities::none(AccessRole::Monitor);
+        assert!(!none.view && none.is_read_only());
+        assert_eq!(Capabilities::local().denied_reason(), "");
+        assert_ne!(monitor.denied_reason(), "");
+        assert_ne!(admin.denied_reason(), "");
+    }
+
+    #[test]
+    fn capabilities_round_trip() {
+        for caps in [
+            Capabilities::local(),
+            Capabilities::admin(),
+            Capabilities::monitor(),
+        ] {
+            let text = serde_json::to_string(&caps).unwrap();
+            assert_eq!(serde_json::from_str::<Capabilities>(&text).unwrap(), caps);
         }
     }
 

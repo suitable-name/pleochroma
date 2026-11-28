@@ -1,11 +1,11 @@
 fn wt_studio_g(dir: vec3<f32>, observer: vec3<f32>) -> f32 {
     return wt_studio_dispatch(u32(wt.studio.w), normalize(dir), 1.0, wt.studio.x,
-        wt.values.w, wt.key_dir.xyz, wt.fill_dir.xyz, wt.studio.z, wt.studio.y,
+        wt.values.w, wt.key_dir.xyz, wt.fill_dir.xyz,
         observer, wt.shadow.xy, wt.tent, wt.extra.x, wt.values.z);
 }
 fn wt_studio_g_tray(dir: vec3<f32>, observer: vec3<f32>, tray: f32) -> f32 {
     return wt_studio_dispatch(u32(wt.studio.w), normalize(dir), 1.0, wt.studio.x,
-        wt.values.w, wt.key_dir.xyz, wt.fill_dir.xyz, wt.studio.z, wt.studio.y,
+        wt.values.w, wt.key_dir.xyz, wt.fill_dir.xyz,
         observer, wt.shadow.xy, wt.tent, wt.extra.x, tray);
 }
 // `w` is 1 where the tray-shadow map applies and 0 where the unchanged path is used.
@@ -37,14 +37,16 @@ fn wt_tray_shadow_rgb(origin: vec3<f32>, dir: vec3<f32>) -> vec4<f32> {
 }
 // Where a downward ray meets the glossy tray: `TrayMirror::hit` twin, plain multiplies and
 // adds in the same order. `wt.tray_mirror` is (on 0/1, plane y, head-on reflectance R0, 0);
-// a ray that does not meet the plane is `valid == false`. The on flag is tested by the caller
-// (`wt_floor_escape`), which never calls this with the mirror off.
+// a ray that does not meet the plane is `valid == false`: one with `dir.y` not below
+// `-WT_MIN_DOWNWARD_Y` (the CPU `MIN_DOWNWARD_Y`) or an origin not above the plane. The on flag is
+// tested by the caller (`wt_floor_escape`), which never calls this with the mirror off.
+const WT_MIN_DOWNWARD_Y: f32 = 1.0e-12;
 struct WtFloor { point: vec3<f32>, reflected: vec3<f32>, fresnel: f32, valid: bool }
 fn wt_floor(origin: vec3<f32>, dir: vec3<f32>) -> WtFloor {
     let none = WtFloor(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, false);
     let plane_y = wt.tray_mirror.y;
     let reflectance = wt.tray_mirror.z;
-    if (!(dir.y < 0.0) || !(origin.y > plane_y)) { return none; }
+    if (!(dir.y < -WT_MIN_DOWNWARD_Y) || !(origin.y > plane_y)) { return none; }
     let t = (plane_y - origin.y) / dir.y;
     let point = vec3<f32>(origin.x + dir.x * t, plane_y, origin.z + dir.z * t);
     let c = clamp(-dir.y, 0.0, 1.0);

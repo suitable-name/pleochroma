@@ -9,6 +9,17 @@
 //! preferred is not reproduced, so the diagnosis is of the refusal of the seed. An optimize row
 //! runs the dialog's search and measures its best option. Nothing here writes to the design or
 //! to the library.
+//!
+//! The result of a Valid row is also compared with the look of the design it started from
+//! (`set_look`): each facet row's share of its zone and the order of the rows, by the guard of
+//! Optimize's "Keep the Design's Look". Retarget has no such gate; the columns say what one
+//! would see.
+//!
+//! Every row runs the Shift's own plan: the pavilion moves only as far as safety asks. With
+//! `--shift-part` it runs the plan that moves the pavilion by that part of the whole change of
+//! the critical angle instead ([`shift_plan`]; 1 is the whole change, the Shift before it
+//! stopped at the floor): an experiment on how the verdicts and the brilliance move with the
+//! size of the Shift. The product's plan is not changed by it.
 
 use super::{
     load::{Subject, design_text},
@@ -20,27 +31,27 @@ use crate::{
     stone::analyze as analyze_stone,
 };
 use pleochroma::{
-    geometry::meet_solver::{MeetConstraint, SolveControl},
+    geometry::meet_solver::{Block, MeetConstraint, SolveControl},
     optics::materials::GemMaterial,
 };
 use pleochroma_cut_core::{
-    CANONICAL_LIGHTING_PRESET, Design, Edit, History, MaterialSelection, ObjectivePreset,
-    OptimizeOptions,
+    CANONICAL_LIGHTING_PRESET, Design, Edit, History, LookBaseline, LookGuard, LookReport,
+    MaterialSelection, ObjectivePreset, OptimizeOptions, ResolvedMaterial, ShapeLimitKind,
     meet_preservation::{
-        BranchDiagnosis, MeetPreservationBaseline, PreservationFacts, PreservationPolicy,
-        SearchDiagnostics,
+        BranchDiagnosis, GateObjection, MeetMisses, MeetPreservationBaseline, PreservationFacts,
+        PreservationPolicy, SearchDiagnostics,
     },
     optimize::project_preserved_design_report,
 };
 use pleochroma_editor::{
     EditorSession,
     retarget::{
-        RetargetPlan,
+        PlanRow, RetargetPlan,
         anchors::anchored_candidate_for,
-        apply_with_anchors, build_plan,
+        apply_with_anchors, build_shift_plan,
         check::{AnalysisResult, CheckInputs, run_check},
         metrics::{MetricColumn, RetargetMetrics},
-        plan::tier_display_names,
+        plan::{build_plan_at, tier_display_names},
         search::{SearchInputs, SearchSettings, run_search},
         validity::{
             InvalidReason, RetargetStrategy, RetargetValidity, StoneAnalysis, ValidityStatus,
@@ -55,6 +66,9 @@ use std::{
 
 /// A target whose index is this close to the design's own gets no row.
 const RI_EPS: f64 = 0.005;
+
+/// The guard the look of a result is read by: the one of Optimize's "Keep the Design's Look".
+const LOOK_GUARD: LookGuard = LookGuard::DEFAULT;
 
 /// What the census was asked for.
 pub(super) struct Context<'a> {
@@ -78,6 +92,8 @@ struct Job<'a> {
     stone: &'a StoneAnalysis,
     analysis: &'a Arc<AnalysisResult>,
     baseline: &'a Arc<MeetPreservationBaseline>,
+    /// The look of `design`; `None` when it has no measurable one.
+    look: Option<&'a LookBaseline>,
     plan: &'a RetargetPlan,
     scoring: &'a Scoring,
     current: Option<&'a GemMaterial>,
@@ -168,7 +184,8 @@ fn fill_counts(row: &mut Row, design: &Design) {
 }
 
 /// The captured network's shape: faces, mean valence `2E/V`, the split ratio `V/(F-2)` and
-/// the largest slack in millionths of the stone (see [`super::rows::COLUMNS`]).
+/// the largest slack and the shortest edge in millionths of the stone (see
+/// [`super::rows::COLUMNS`]).
 fn set_network_shape(row: &mut Row, baseline: &MeetPreservationBaseline) {
     let structure = baseline.structure();
     let count = |n: usize| f64::from(u32::try_from(n).unwrap_or(u32::MAX));
@@ -185,6 +202,8 @@ fn set_network_shape(row: &mut Row, baseline: &MeetPreservationBaseline) {
         row.set("split_ratio", Cell::num(vertices / (faces - 2.0)));
     }
     row.set("max_slack_ppm", Cell::num(baseline.max_slack() * 1e6));
+    row.set("min_edge_ppm", Cell::num(baseline.shortest_edge() * 1e6));
+    row.set("identify_ppm", Cell::num(baseline.identify_radius() * 1e6));
 }
 
 fn crown_label(args: &CensusArgs) -> String {
@@ -200,9 +219,94 @@ fn crown_label(args: &CensusArgs) -> String {
     }
 }
 
+/// The plan the rows of one target run: the Shift's own (the pavilion moves only as far as
+/// safety asks, `build_shift_plan`), or with `--shift-part` the plan that moves the pavilion by
+/// that part of the whole change of the critical angle, whatever the Shift's rule asks for
+/// (`build_plan_at`; a part of 1 is the whole change).
+fn shift_plan(design: &Design, target: &ResolvedMaterial, ctx: &Context<'_>) -> RetargetPlan {
+    let custom = ctx.catalogue.custom();
+    ctx.args.shift_part.map_or_else(
+        || build_shift_plan(design, target, ctx.args.crown, custom),
+        |part| {
+            build_plan_at(
+                design,
+                design.effective_refractive_index_with(custom),
+                target,
+                ctx.args.crown,
+                part,
+            )
+        },
+    )
+}
+
+/// The shallowest of the pavilion angles `plan` moves, as a magnitude in degrees, each read by
+/// `angle_of`. `None` when the plan moves no pavilion tier.
+fn shallowest_pavilion(
+    plan: &RetargetPlan,
+    angle_of: impl Fn(&PlanRow) -> Option<f64>,
+) -> Option<f64> {
+    plan.rows
+        .iter()
+        .filter(|planned| planned.moves && planned.block == Block::Pavilion)
+        .filter_map(angle_of)
+        .map(f64::abs)
+        .min_by(f64::total_cmp)
+}
+
+/// A row with the cells every row of one target shares: the two indices, the target's name, the
+/// crown rule, the part of the Shift change the plan is, and the pavilion angle in the design
+/// and in the plan.
+fn target_row(base: &Row, job: &Job<'_>) -> Row {
+    let mut row = base.clone();
+    row.set("ri_from", Cell::num(job.plan.n_from));
+    row.set("target", Cell::text(job.scoring.label.as_str()));
+    row.set("ri_to", Cell::num(job.plan.n_to));
+    row.set("crown_mode", Cell::text(crown_label(job.ctx.args)));
+    row.set("shift_part", Cell::num(job.plan.part));
+    row.set(
+        "pavilion_deg",
+        Cell::opt(shallowest_pavilion(job.plan, |planned| {
+            Some(planned.old_angle)
+        })),
+    );
+    row.set(
+        "pavilion_plan_deg",
+        Cell::opt(shallowest_pavilion(job.plan, |planned| {
+            Some(planned.new_angle)
+        })),
+    );
+    row
+}
+
+/// Fills `pavilion_after_deg` from `result`, the design a Valid row's verdict is about.
+fn set_pavilion_after(row: &mut Row, job: &Job<'_>, result: Option<&Design>) {
+    let after = result.and_then(|design| {
+        shallowest_pavilion(job.plan, |planned| {
+            design
+                .tiers
+                .get(planned.tier_index)
+                .map(|tier| tier.angle_deg)
+        })
+    });
+    row.set("pavilion_after_deg", Cell::opt(after));
+}
+
 /// The rows of `subject`: one row when it cannot be measured at all, else one for each target
 /// that differs from the design's own index and each mode.
+///
+/// With `--identify-ppm` every capture made for the subject identifies its meets at that
+/// radius; the captures are made on this thread, and the radius ends with the call.
 pub(super) fn process(subject: &Subject, ctx: &Context<'_>) -> Output {
+    ctx.args.identify_ppm.map_or_else(
+        || process_at(subject, ctx),
+        |ppm| {
+            MeetPreservationBaseline::with_identify_radius(ppm * 1e-6, || process_at(subject, ctx))
+        },
+    )
+}
+
+/// [`process`] at the identification radius the thread has.
+fn process_at(subject: &Subject, ctx: &Context<'_>) -> Output {
     let mut out = Output::default();
     let mut base = subject_row(subject);
     let design = match &subject.design {
@@ -245,18 +349,14 @@ pub(super) fn process(subject: &Subject, ctx: &Context<'_>) -> Output {
         Cell::int(structure.reach_fallbacks_possible),
     );
     set_network_shape(&mut base, &baseline);
+    let look = LookBaseline::measure_design(design);
     let mut produced = false;
     for target in &ctx.args.targets {
         let Ok(scoring) = resolve_scoring(design, ctx.catalogue, Some(target)) else {
             continue;
         };
         let current = current_gem(design, ctx.catalogue);
-        let plan = build_plan(
-            design,
-            &scoring.resolved,
-            ctx.args.crown,
-            ctx.catalogue.custom(),
-        );
+        let plan = shift_plan(design, &scoring.resolved, ctx);
         if (plan.n_to - plan.n_from).abs() <= RI_EPS {
             continue;
         }
@@ -267,6 +367,7 @@ pub(super) fn process(subject: &Subject, ctx: &Context<'_>) -> Output {
             stone,
             analysis: &analysis,
             baseline: &baseline,
+            look: look.as_ref(),
             plan: &plan,
             scoring: &scoring,
             current: current.as_ref(),
@@ -274,11 +375,7 @@ pub(super) fn process(subject: &Subject, ctx: &Context<'_>) -> Output {
         };
         for mode in &ctx.args.modes {
             produced = true;
-            let mut row = base.clone();
-            row.set("ri_from", Cell::num(plan.n_from));
-            row.set("target", Cell::text(scoring.label.as_str()));
-            row.set("ri_to", Cell::num(plan.n_to));
-            row.set("crown_mode", Cell::text(crown_label(ctx.args)));
+            let mut row = target_row(&base, &job);
             let (word, file) = match mode {
                 Mode::Shift => ("shift", shift_row(&job, &mut row)),
                 Mode::Optimize => ("optimize", optimize_row(&job, &mut row)),
@@ -398,6 +495,58 @@ fn set_deltas(row: &mut Row, baseline: &MeetPreservationBaseline, candidate: Opt
     }
 }
 
+const fn shape_word(kind: ShapeLimitKind) -> &'static str {
+    match kind {
+        ShapeLimitKind::MeetMovement => "meets",
+        ShapeLimitKind::Aspect => "aspect",
+        ShapeLimitKind::Table => "table",
+        ShapeLimitKind::Crown => "crown",
+        ShapeLimitKind::Pavilion => "pavilion",
+        ShapeLimitKind::Girdle => "girdle",
+    }
+}
+
+/// How `result` compares with the look of the design the row started from. `None` when that
+/// design has no measurable look, or `result` has another number of tiers or does not close.
+fn look_report(job: &Job<'_>, result: &Design) -> Option<LookReport> {
+    let baseline = job.look?;
+    if result.tiers.len() != job.design.tiers.len() {
+        return None;
+    }
+    baseline.report_for(&LOOK_GUARD, result)
+}
+
+/// Fills the look columns from `result`, the design the row's Valid verdict is about.
+fn set_look(row: &mut Row, job: &Job<'_>, result: Option<&Design>) {
+    let Some(report) = result.and_then(|design| look_report(job, design)) else {
+        row.set("look_status", Cell::text("not_measured"));
+        return;
+    };
+    let status = if report.shares_and_order_kept() {
+        "kept"
+    } else {
+        "changed"
+    };
+    row.set("look_status", Cell::text(status));
+    if let Some(change) = report.largest_share_change {
+        row.set("look_share_ratio", Cell::num(change.ratio));
+        row.set("look_share_change", Cell::num(change.relative()));
+        let name = tier_display_names(job.design)
+            .get(change.tier)
+            .cloned()
+            .unwrap_or_else(|| change.tier.to_string());
+        row.set("look_share_tier", Cell::text(name));
+    }
+    row.set("look_order_swaps", Cell::int(report.order_swaps.len()));
+    if let Some(swap) = report.order_swaps.first() {
+        row.set("look_order_inversion_deg", Cell::num(swap.inversion_deg));
+    }
+    if let Some(hit) = report.shape_limit {
+        row.set("look_shape", Cell::text(shape_word(hit.kind)));
+        row.set("look_shape_ratio", Cell::num(hit.change.abs() / hit.limit));
+    }
+}
+
 fn set_branch(
     row: &mut Row,
     design: &Design,
@@ -480,26 +629,93 @@ fn projection_options(
     )
 }
 
+/// What the census reads of a refused shift.
+struct Refused {
+    /// The design to measure: the projected one, or the projection's last refused probe.
+    candidate: Option<Design>,
+    /// The diagnosis of that probe, when the projection was refused.
+    diagnosis: Option<BranchDiagnosis>,
+    /// How far the state the projection had reached is from keeping the design's meets.
+    misses: Option<MeetMisses>,
+    /// What the gate's topology checks object to in that state.
+    objection: Option<GateObjection>,
+}
+
 /// For a refused shift: the design to measure and, when the projection was refused, the
-/// diagnosis of its last probe.
-fn refused_candidate(job: &Job<'_>) -> (Option<Design>, Option<BranchDiagnosis>) {
+/// diagnosis of its last probe and the misses of the state it had reached.
+fn refused_candidate(job: &Job<'_>) -> Refused {
+    let nothing = |reason: &str| Refused {
+        candidate: None,
+        diagnosis: Some(unattempted(reason)),
+        misses: None,
+        objection: None,
+    };
     let moves = job.plan.moving_angles();
     let Ok((seed, _)) = anchored_candidate_for(job.design, &moves, job.stone) else {
-        return (None, Some(unattempted("no anchored seed")));
+        return nothing("no anchored seed");
     };
     let options = projection_options(job.design, job.stone, &seed, &moves);
     let control = SolveControl::default();
     let report = project_preserved_design_report(job.design, &seed, &options, &control);
-    match report.result {
-        Ok(design) => (Some(design), None),
-        Err(_) => report.last_probe.map_or_else(
-            || (None, Some(unattempted("no refused probe"))),
-            |probe| {
-                let diagnosis = job.baseline.diagnose_refusal(&probe, &control);
-                (Some(probe), Some(diagnosis))
-            },
-        ),
+    match (report.result, report.last_probe) {
+        (Ok(design), _) => Refused {
+            candidate: Some(design),
+            diagnosis: None,
+            misses: None,
+            objection: None,
+        },
+        (Err(_), None) => nothing("no refused probe"),
+        (Err(_), Some(probe)) => {
+            let reached = report.closest_probe.as_ref().unwrap_or(&probe);
+            let misses = job.baseline.meet_misses(reached);
+            let objection = job.baseline.gate_objection(reached);
+            let diagnosis = job.baseline.diagnose_refusal(&probe, &control);
+            Refused {
+                candidate: Some(probe),
+                diagnosis: Some(diagnosis),
+                misses,
+                objection,
+            }
+        }
     }
+}
+
+/// Fills the `probe_*` columns of a refused shift: the distances in millionths of the stone.
+pub(super) fn set_misses(row: &mut Row, misses: Option<MeetMisses>) {
+    let Some(misses) = misses else {
+        return;
+    };
+    row.set("probe_miss_ppm", Cell::num(misses.open * 1e6));
+    row.set("probe_cut_ppm", Cell::num(misses.cut_away * 1e6));
+    row.set("probe_meets_missed", Cell::int(misses.meets_missed));
+}
+
+/// Fills the `probe_gate*` columns of a refused shift: what the gate's topology checks object
+/// to in the state its projection had reached, the distances in millionths of the stone.
+pub(super) fn set_objection(row: &mut Row, objection: Option<GateObjection>) {
+    let Some(objection) = objection else {
+        return;
+    };
+    let ppm = |value: Option<f64>| Cell::opt(value.map(|fraction| fraction * 1e6));
+    row.set("probe_gate", Cell::text(objection.check.word()));
+    row.set("probe_gate_excess_ppm", ppm(objection.junction_excess));
+    row.set("probe_gate_cut_ppm", ppm(objection.junction_cut));
+    row.set("probe_gate_slack_ppm", ppm(objection.junction_slack));
+    if let Some(planes) = objection.junction_planes {
+        row.set("probe_gate_planes", Cell::int(planes));
+    }
+    if let Some(extra) = objection.junction_extra_planes {
+        row.set("probe_gate_extra_planes", Cell::int(extra));
+    }
+    row.set("probe_gate_gap_ppm", ppm(objection.junction_basis_gap));
+    row.set("probe_gate_row_ppm", ppm(objection.junction_row));
+    if let Some(corners) = objection.facet_corners {
+        row.set("probe_facet_corners", Cell::int(corners));
+    }
+    row.set(
+        "probe_min_edge_ppm",
+        Cell::num(objection.shortest_edge * 1e6),
+    );
 }
 
 /// The diagnosis of a refused row the census could not attempt, so the branch column never
@@ -535,8 +751,18 @@ fn shift_row(job: &Job<'_>, row: &mut Row) -> Option<Edit> {
     let valid = validity.status == ValidityStatus::Valid;
     set_verdict(row, validity, &check.metrics);
     let mut reasons = reason_texts(validity);
-    let (candidate, diagnosis) = if valid {
-        (check.candidate.clone(), None)
+    let Refused {
+        candidate,
+        diagnosis,
+        misses,
+        objection,
+    } = if valid {
+        Refused {
+            candidate: check.candidate.clone(),
+            diagnosis: None,
+            misses: None,
+            objection: None,
+        }
     } else {
         refused_candidate(job)
     };
@@ -547,9 +773,13 @@ fn shift_row(job: &Job<'_>, row: &mut Row) -> Option<Edit> {
         if let Some(facts) = facts {
             set_facts(row, &facts);
         }
+        set_look(row, job, candidate.as_ref());
+        set_pavilion_after(row, job, candidate.as_ref());
     }
     set_deltas(row, job.baseline, candidate.as_ref());
     set_branch(row, job.design, diagnosis.as_ref(), &mut reasons);
+    set_misses(row, misses);
+    set_objection(row, objection);
     row.set("reasons", Cell::text(reasons.join(";")));
     set_timings(row, job.capture_ms, &spent);
     if valid && job.ctx.args.out_dir.is_some() {
@@ -587,24 +817,69 @@ fn optimize_row(job: &Job<'_>, row: &mut Row) -> Option<Edit> {
         }
     };
     let best = report.best();
+    // A Shift that changes no angle and a search that found nothing better leave the design as
+    // it is. The row then reads the Shift's own check, so its optics are those of that stone and
+    // not empty: a search that keeps the design costs no brilliance, and the row says so.
+    let kept = if best.is_none() && report.shift_changes_nothing() {
+        let check_inputs = CheckInputs {
+            girdle: None,
+            design: job.design,
+            plan: job.plan,
+            current_gem: job.current,
+            lighting: CANONICAL_LIGHTING_PRESET,
+        };
+        run_check(&check_inputs, Some(job.analysis.clone()), &|| false)
+            .map(|(_, check)| check.metrics)
+    } else {
+        None
+    };
     let validity = best.map_or(&report.shift_validity, |option| &option.validity);
-    let metrics = best.map_or_else(RetargetMetrics::default, |option| option.metrics);
+    let metrics = best.map_or_else(|| kept.unwrap_or_default(), |option| option.metrics);
     set_verdict(row, validity, &metrics);
     if let Some(facts) = best.and_then(|option| option.preservation) {
         set_facts(row, &facts);
     }
+    if kept.is_some() {
+        set_pavilion_after(row, job, Some(job.design));
+    }
     set_deltas(row, job.baseline, best.map(|option| &option.design));
+    if let Some(option) = best {
+        set_look(row, job, Some(&option.design));
+        set_pavilion_after(row, job, Some(&option.design));
+        let kept = report
+            .candidates
+            .iter()
+            .filter(|listed| {
+                look_report(job, &listed.design)
+                    .as_ref()
+                    .is_some_and(LookReport::shares_and_order_kept)
+            })
+            .count();
+        row.set("look_options", Cell::int(report.candidates.len()));
+        row.set("look_options_kept", Cell::int(kept));
+        row.set(
+            "look_fallback",
+            Cell::int(usize::from(report.look_fallback)),
+        );
+        row.set("look_start", Cell::int(usize::from(report.look_start)));
+    }
     row.set("branch", Cell::text("none"));
     let mut reasons = reason_texts(validity);
     if best.is_none() {
-        reasons.push("search:no valid option".to_string());
+        reasons.push(
+            if kept.is_some() {
+                "search:nothing better than the design as it is"
+            } else {
+                "search:no valid option"
+            }
+            .to_string(),
+        );
     }
     row.set("reasons", Cell::text(reasons.join(";")));
     let spent = report
         .baseline
         .as_ref()
-        .map(|baseline| baseline.diagnostics())
-        .unwrap_or_default();
+        .map_or_default(|baseline| baseline.diagnostics());
     set_timings(row, job.capture_ms, &spent);
     let option = best?;
     if validity.status == ValidityStatus::Valid && job.ctx.args.out_dir.is_some() {
@@ -663,9 +938,13 @@ pub(super) fn stone_file_name(key: &str, target: &str, mode: &str) -> String {
 
 fn stone_file(job: &Job<'_>, edit: Edit, mode: &str) -> Option<(String, String)> {
     let after = apply_edit(job.design, edit, &job.scoring.selection).ok()?;
-    let text = design_text(job.subject, &after, job.ctx.catalogue).ok()?;
-    Some((
-        stone_file_name(&job.subject.key, &job.scoring.label, mode),
-        text,
-    ))
+    let name = stone_file_name(&job.subject.key, &job.scoring.label, mode);
+    let text = match design_text(job.subject, &after, job.ctx.catalogue) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("{name} was not written: {}", error.message);
+            return None;
+        }
+    };
+    Some((name, text))
 }

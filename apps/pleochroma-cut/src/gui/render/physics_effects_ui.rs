@@ -314,7 +314,7 @@ pub(in crate::gui) fn push_figures_note(ui: &MainWindow, design: &Design) {
     let note = figures_note_text(inclusions, surface, structure);
     model.set_figures_note(SharedString::from(note.as_deref().unwrap_or("")));
     model.set_figures_note_suffix(SharedString::from(
-        note.map(|text| format!(" {text}")).unwrap_or_default(),
+        note.map_or_default(|text| format!(" {text}")),
     ));
 }
 
@@ -350,17 +350,15 @@ pub(in crate::gui) fn silk_directions(
         return Vec::new();
     };
     let oriented = oriented_for_effects(material, &effects);
-    spec.resolve(&oriented, second)
-        .map(|resolved| {
-            resolved
-                .set
-                .families()
-                .iter()
-                .map(|family| family.dir)
-                .filter(|dir| dir.length_squared() > 0.0)
-                .collect()
-        })
-        .unwrap_or_default()
+    spec.resolve(&oriented, second).map_or_default(|resolved| {
+        resolved
+            .set
+            .families()
+            .iter()
+            .map(|family| family.dir)
+            .filter(|dir| dir.length_squared() > 0.0)
+            .collect()
+    })
 }
 
 #[cfg(test)]

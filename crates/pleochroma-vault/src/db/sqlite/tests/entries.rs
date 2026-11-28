@@ -25,6 +25,26 @@ fn rename_diagram_entry_updates_the_title() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// An edit of a design that does not exist fails with the typed [`EntryNotFound`], which a
+/// caller tells from a database failure with `downcast_ref`; its text is unchanged.
+#[test]
+fn an_edit_of_a_missing_design_fails_with_the_typed_not_found_error() {
+    let db = Database::new(Some(":memory:")).expect("create in-memory db");
+
+    let error = db.rename_diagram_entry(999, "Anything").unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<EntryNotFound>(),
+        Some(&EntryNotFound { entry_id: 999 })
+    );
+    assert_eq!(error.to_string(), "No diagram entry with id 999.");
+
+    let error = db.delete_diagram_entry(998).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<EntryNotFound>(),
+        Some(&EntryNotFound { entry_id: 998 })
+    );
+}
+
 #[test]
 fn rename_diagram_entry_rejects_blank_titles_and_unknown_ids() {
     let path = temp_db_path("rename_errors");
@@ -536,14 +556,14 @@ fn rename_and_update_metadata_is_all_or_nothing() {
 
     let bad = MetadataUpdate {
         refractive_index: Some("not a number".to_string()),
-        ..MetadataUpdate::default()
+        ..MetadataUpdate::clear_all()
     };
     assert!(db.rename_and_update_metadata(id, "After", &bad).is_err());
     assert_eq!(db.get_diagram_full(id).unwrap().unwrap().title, "Before");
 
     let good = MetadataUpdate {
         refractive_index: Some("1.76".to_string()),
-        ..MetadataUpdate::default()
+        ..MetadataUpdate::clear_all()
     };
     db.rename_and_update_metadata(id, "After", &good).unwrap();
     let full = db.get_diagram_full(id).unwrap().unwrap();

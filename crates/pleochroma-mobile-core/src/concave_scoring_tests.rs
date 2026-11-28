@@ -65,6 +65,7 @@ fn plan(state: &AppState) -> RunPlan {
             tone: 0.0,
             vary_anchored: false,
             keep_girdle: true,
+            keep_look: false,
             budget_text: "200",
             starts: 1,
             seed_text: "1",

@@ -2,7 +2,7 @@
 //! provenance `diagram_previews` persists for a design
 //! ([`crate::model::preview::PreviewMaterialState`]) and the two staleness scans that
 //! compare a stored fingerprint with the one a render made now would carry
-//! ([`Database::entry_ids_missing_previews`], [`Database::entry_ids_missing_tilt_curves`]).
+//! ([`Database::entry_ids_missing_previews`], [`Database::entry_ids_missing_tilt_curves_with`]).
 //!
 //! The image storage itself is in `super::previews`, the curve storage in
 //! `super::tilt_curves`; see `Database::migrate_diagram_previews_table`'s doc comment (in
@@ -174,7 +174,23 @@ impl Database {
         &self,
         current_fingerprint: impl Fn(&PreviewMaterialState) -> String,
     ) -> Result<Vec<i64>> {
-        self.outdated_entry_ids(
+        self.entry_ids_missing_previews_with(|_, state| current_fingerprint(state))
+    }
+
+    /// [`Self::entry_ids_missing_previews`] with the entry id handed to the fingerprint
+    /// function: `current_fingerprint(entry_id, material)`. A fingerprint that names parts of
+    /// the design kept in other side tables keyed by `entry_id` (frosting, own crystal axis,
+    /// surface finish, inclusion effects) looks them up by that id, so one pass over the
+    /// library finds every outdated design whatever its state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the underlying query fails.
+    pub fn entry_ids_missing_previews_with(
+        &self,
+        current_fingerprint: impl Fn(i64, &PreviewMaterialState) -> String,
+    ) -> Result<Vec<i64>> {
+        self.outdated_entry_ids_with(
             "SELECT de.id,
                     CASE WHEN p.preview_front IS NULL OR p.preview_top IS NULL
                          THEN NULL ELSE p.preview_generated_at END,
@@ -195,19 +211,20 @@ impl Database {
     /// caller may also null the stamp to mark an incomplete row, as
     /// [`Self::entry_ids_missing_previews`] does for a missing view) -- and returns, in row
     /// order, the ids whose cache entry is not current: no stamp, or a stored fingerprint
-    /// other than `current_fingerprint(state)`, `state` being the last three columns
+    /// other than `current_fingerprint(entry_id, state)`, `state` being the last three columns
     /// read as a [`PreviewMaterialState`]. Shared by
-    /// [`Self::entry_ids_missing_previews`] and
-    /// [`Self::entry_ids_missing_tilt_curves`](Database::entry_ids_missing_tilt_curves),
-    /// which differ only in the cache table they read.
+    /// [`Self::entry_ids_missing_previews_with`] and
+    /// [`Self::entry_ids_missing_tilt_curves_with`](Database::entry_ids_missing_tilt_curves_with),
+    /// which differ only in the cache table they read; a caller's fingerprint can read the
+    /// design's own side-table state in one pass.
     ///
     /// # Errors
     ///
     /// Returns an error if `sql` fails to prepare or run, or a row fails to decode.
-    pub(super) fn outdated_entry_ids(
+    pub(super) fn outdated_entry_ids_with(
         &self,
         sql: &str,
-        current_fingerprint: impl Fn(&PreviewMaterialState) -> String,
+        current_fingerprint: impl Fn(i64, &PreviewMaterialState) -> String,
     ) -> Result<Vec<i64>> {
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map([], |row| {
@@ -229,7 +246,7 @@ impl Database {
                 source: PreviewMaterialSource::from_column_text(source.as_deref()),
             };
             let current = generated_at.is_some()
-                && stored.as_deref() == Some(current_fingerprint(&state).as_str());
+                && stored.as_deref() == Some(current_fingerprint(entry_id, &state).as_str());
             if !current {
                 outdated.push(entry_id);
             }
@@ -382,6 +399,43 @@ mod tests {
         }
     }
 
+    /// The `_with` scan hands each design's own id to the fingerprint function, so one pass
+    /// finds the designs whose fingerprint depends on a side table keyed by that id.
+    #[test]
+    fn the_with_scan_hands_the_entry_id_to_the_fingerprint_function() {
+        let (db, first) = db_with_one_entry();
+        let second = db
+            .save_diagram_entry(
+                &FacetingDiagramEntry {
+                    title: "Second".to_string(),
+                    url: "local://second.asc".to_string(),
+                    design_id: String::new(),
+                },
+                "local-import",
+            )
+            .expect("the second entry saves");
+        save_render(&db, first, "fp-for-first");
+        save_render(&db, second, "fp-for-second");
+        let by_id = |id: i64, _: &PreviewMaterialState| {
+            if id == first {
+                "fp-for-first".to_string()
+            } else {
+                "fp-for-second".to_string()
+            }
+        };
+        assert_eq!(
+            db.entry_ids_missing_previews_with(by_id).unwrap(),
+            Vec::<i64>::new(),
+            "each design is compared with the fingerprint made for its own id"
+        );
+        let one_for_all = |_: i64, _: &PreviewMaterialState| "fp-for-second".to_string();
+        assert_eq!(
+            db.entry_ids_missing_previews_with(one_for_all).unwrap(),
+            vec![first],
+            "only the design whose own fingerprint changed is listed"
+        );
+    }
+
     /// Setting the material leaves a stored render and its fingerprint alone: only the
     /// next scan, comparing the new state against the old fingerprint, calls it outdated.
     #[test]
@@ -529,7 +583,8 @@ mod tests {
 
         // Both scans read the same persisted state.
         assert_eq!(
-            db.entry_ids_missing_tilt_curves(fingerprint_of).unwrap(),
+            db.entry_ids_missing_tilt_curves_with(|_, state| fingerprint_of(state))
+                .unwrap(),
             vec![entry_id],
             "a design with no curves is listed whatever its state"
         );

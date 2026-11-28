@@ -150,6 +150,10 @@ pub struct FilterOptions {
 pub struct ImportReport {
     /// Designs stored (new entries, and entries a changed file replaced).
     pub added: usize,
+    /// Of `added`, the files that were another design under a file name the library already
+    /// had: they were stored as new entries under the next free `name (2)` and the first
+    /// design is untouched.
+    pub renamed: usize,
     /// Files skipped because the library already holds the same file.
     pub duplicates: usize,
     /// Files that were not imported, each as `(file name, sentence saying why)`.

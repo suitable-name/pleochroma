@@ -55,24 +55,24 @@ impl Film<'_> {
             .ok_or("Library search produced no row to select")?;
         let title = selected.title.to_string();
         let id = selected.id;
-        self.click_library_row(0, &title, id)?;
-        self.ensure_edit_view()?;
-        let file = targets::file_button(&self.view()).ok_or("File menu is missing")?;
-        self.click_and_invoke(&file)?;
-        self.hold(pacing::MENU_HOLD)?;
-        let load = targets::menu_item(&self.view(), "Load Selected")
-            .ok_or("Load Selected menu item is missing")?;
-        self.click_and_invoke(&load)?;
         let editor = self.ui.global::<EditorModel>();
-        if editor.get_unsaved_dialog_open() {
-            return Err("Load Selected raised an unsaved-changes question".into());
+        if editor.get_has_design() && editor.get_is_dirty() {
+            return Err(
+                "the open design has unsaved changes, so a click on a library row would not open its design"
+                    .into(),
+            );
         }
+        self.click_library_row(0, &title, id)?;
+        // The click opens the design by itself once the selection has rested.
         if !pacing::wait_lapse(&mut self.rec, pacing::PREPARE_TIMEOUT, || {
             editor.get_has_design()
                 && editor.get_tiers().row_count() > 0
                 && !editor.get_solve_running()
         })? {
-            return Err("Load Selected did not show a design with tiers in Edit".into());
+            return Err("the click on the library row did not open a design with tiers".into());
+        }
+        if editor.get_unsaved_dialog_open() {
+            return Err("opening the selected design raised an unsaved-changes question".into());
         }
         self.hold(Duration::from_secs(1))
     }

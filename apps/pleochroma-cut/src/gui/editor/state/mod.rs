@@ -64,11 +64,12 @@ pub(super) use row_format::{
     TOOLTIP_LINE_CHARS, apply_multi_selection, concave_tier_index, index_chip_items,
     push_multi_selected_count, push_rows, push_tiers, wrap_tooltip_text,
 };
+// The identity pins (a test module) are the only user since the strip counts the worker's findings.
+#[cfg(test)]
+pub(super) use rows::manufacturability_warnings_tagged;
 pub(super) use rows::{
-    apply_proposed_angles, manufacturability_warnings_tagged,
-    manufacturability_warnings_tagged_with, tier_items, tier_items_from_result,
-    tier_items_from_solved, tier_items_from_solved_with_warnings,
-    tier_items_stale_with_last_solved,
+    apply_proposed_angles, tier_items, tier_items_from_result, tier_items_from_solved,
+    tier_items_from_solved_with_warnings, tier_items_stale_with_last_solved,
 };
 pub(super) use yield_report::{
     cutting_instructions_rows, design_label_text, girdle_and_ratio_texts, preform_mm_texts,

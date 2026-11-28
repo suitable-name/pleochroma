@@ -211,7 +211,7 @@ fn test_edge_chamfer_on_high_faces() {
         );
     }
     assert!(n.dot(DVec3::new(12.0, 9.0, 4.0)) > m, "edge point kept");
-    assert!(n.dot(DVec3::new(6.0, 4.5, 4.0)) < m, "centre point removed");
+    assert!(n.dot(DVec3::new(6.0, 4.5, 4.0)) < m, "center point removed");
 }
 
 #[test]

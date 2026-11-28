@@ -10,7 +10,7 @@
 use crate::{
     dialog_shots::{card_shot, wait_component},
     kit::{Rect, Sc, clickable, find_inherits, press_on, rect_of, sized_shots},
-    library_shots::open_tilt,
+    library_shots::{NEUTRAL_FOLDER, open_tilt},
     nav::FVS,
     support::app::pump,
 };
@@ -80,7 +80,7 @@ fn open_row_menu(sc: &Sc<'_, '_>, row: usize) -> Result<(), String> {
         .view()
         .by_label("More actions")
         .into_iter()
-        .filter(|element| clickable(element))
+        .filter(clickable)
         .collect();
     let button = buttons
         .get(row)
@@ -91,7 +91,7 @@ fn open_row_menu(sc: &Sc<'_, '_>, row: usize) -> Result<(), String> {
 }
 
 /// `render_jobs.png` and `render_jobs_640.png`: the Render Jobs window with two queued pictures.
-fn render_jobs_at(sc: &mut Sc<'_, '_>, small: bool) -> Result<Shot, String> {
+fn render_jobs_at(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, String> {
     sc.open_in_editor(FVS)?;
     queue_stills(sc, false)?;
     if small {
@@ -122,11 +122,29 @@ fn edit_dialog(sc: &Sc<'_, '_>, id: i32) -> Result<(), String> {
     if !Sc::wait(30, || edit.get_open()) {
         return Err("the Edit Render Job dialog did not open".to_owned());
     }
-    wait_component(sc, "JobEditDialog")
+    wait_component(sc, "JobEditDialog")?;
+    // The job's folder lies in the run's throw-away profile and the dialog shows it twice (the
+    // folder row and the "saves to" line). A neutral folder stands in for it, as in the Export
+    // dialog's shots; `edited` makes the dialog work the "saves to" line out again.
+    edit.set_output_folder(neutral_folder().into());
+    edit.invoke_edited();
+    pump(300);
+    Ok(())
+}
+
+/// What the Edit Render Job dialog shows instead of the queue's real folder: the Export dialog's
+/// neutral folder on Windows, a plain folder of the same name elsewhere (the dialog joins the
+/// file name onto it with the system's separator).
+const fn neutral_folder() -> &'static str {
+    if cfg!(windows) {
+        NEUTRAL_FOLDER
+    } else {
+        "/Renders"
+    }
 }
 
 /// `render_job_edit.png`: the Edit Render Job dialog of a queued Path-Traced picture.
-fn render_job_edit_at(sc: &mut Sc<'_, '_>, small: bool) -> Result<Shot, String> {
+fn render_job_edit_at(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, String> {
     sc.open_in_editor(FVS)?;
     queue_stills(sc, false)?;
     if small {
@@ -205,7 +223,7 @@ sized_shots!(
 );
 
 /// `render_job_copy_materials.png`: Copy to Materials with two other materials ticked.
-fn render_job_copy_at(sc: &mut Sc<'_, '_>, small: bool) -> Result<Shot, String> {
+fn render_job_copy_at(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, String> {
     sc.open_in_editor(FVS)?;
     queue_stills(sc, false)?;
     if small {
@@ -243,8 +261,9 @@ sized_shots!(
     render_job_copy_at
 );
 
-/// `render_job_view_banner.png`: the live view after Load Job View, with the banner.
-fn render_job_view_banner_at(sc: &mut Sc<'_, '_>, small: bool) -> Result<Shot, String> {
+/// `render_job_view_banner.png`: the picture after Load Job View, with the banner and the side
+/// panel's read-only tier list.
+fn render_job_view_banner_at(sc: &Sc<'_, '_>, small: bool) -> Result<Shot, String> {
     sc.open_in_editor(FVS)?;
     queue_stills(sc, false)?;
     if small {
@@ -259,14 +278,14 @@ fn render_job_view_banner_at(sc: &mut Sc<'_, '_>, small: bool) -> Result<Shot, S
     pump(2500);
     let shot = sc.snap_main()?;
     let view = sc.view();
-    let area = find_inherits(&view, "GemViewportView")
+    let area = find_inherits(&view, "SolidViewportView")
         .map(|element| Rect::of(&element))
-        .ok_or("the live view is not on screen")?;
+        .ok_or("the picture is not on screen")?;
     Ok(area.crop(&shot))
 }
 
 sized_shots!(
-    "The live view after Load Job View, with its banner.",
+    "The picture after Load Job View, with its banner.",
     render_job_view_banner,
     render_job_view_banner_640,
     render_job_view_banner_at
@@ -308,7 +327,7 @@ pub fn render_jobs_640_compute_menu(sc: &mut Sc<'_, '_>) -> Result<Shot, String>
     let button = view
         .by_label("Compute")
         .into_iter()
-        .find(|element| clickable(element))
+        .find(clickable)
         .ok_or("the Render Jobs header has no Compute button")?;
     press_on(sc.ui().window(), &button);
     pump(600);

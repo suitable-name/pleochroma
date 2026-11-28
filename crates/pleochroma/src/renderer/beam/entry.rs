@@ -14,12 +14,12 @@
 use glam::{DMat3, DVec3, Vec3};
 
 use super::{
-    beam::{Beam, GROUP, SampleState, SampleStates},
+    beam::{Beam, SampleState, SampleStates},
     birefringence::{beam_near_axis, is_anisotropic},
     geom::polygon::{ConvexPolygon, MAX_VERTICES},
-    interact::{InteractKit, KitHeroes},
+    interact::{InteractKit, KitHeroes, count_f64, dropped_intensity, geometry_group, group_nodes},
     leaf::{SPLIT_FLOOR_PX2, WEIGHT_ABS_TOLERANCE, peak_weight},
-    primary::{image_polygon, split_beam},
+    primary::{image_polygon, split_beam, vertex_state_area},
     propagate::retrace_state,
     stats::{BeamStats, DropReason},
 };
@@ -139,18 +139,13 @@ fn reproduction_subset(points: &[DVec3]) -> Vec<usize> {
     indices
 }
 
-/// A count as `f64` (counts here are tiny).
-fn count_f64(n: usize) -> f64 {
-    f64::from(u32::try_from(n).unwrap_or(u32::MAX))
-}
-
 /// The angle between two vectors, in radians.
 fn angle_between(a: DVec3, b: DVec3) -> f64 {
     a.cross(b).length().atan2(a.dot(b))
 }
 
 /// `max_p angle(dirs[p], normalize(hits[p] − apex))`; infinite when a hit coincides with the apex.
-fn direction_error(hits: &[DVec3], dirs: &[DVec3], apex: DVec3) -> f64 {
+pub(super) fn direction_error(hits: &[DVec3], dirs: &[DVec3], apex: DVec3) -> f64 {
     hits.iter()
         .zip(dirs)
         .map(|(&p, &d)| {
@@ -159,11 +154,6 @@ fn direction_error(hits: &[DVec3], dirs: &[DVec3], apex: DVec3) -> f64 {
                 .map_or(f64::INFINITY, |v| angle_between(d, v))
         })
         .fold(0.0, f64::max)
-}
-
-/// The group that supplies a beam's geometry: the one holding the interval's centre node.
-fn geometry_group(beam: &Beam) -> usize {
-    usize::from(beam.spectrum.centre() - beam.spectrum.first) / GROUP
 }
 
 /// The exact hit of one sample point and the expansion of every group there.
@@ -275,11 +265,6 @@ fn mode_fit(points: &[PointExpansion], g: usize, index: usize) -> Option<(DVec3,
     Some((apex, direction_error(&hits, &dirs, apex)))
 }
 
-/// The number of nodes of group `g` of an interval of `nodes` nodes.
-fn group_nodes(nodes: usize, g: usize) -> usize {
-    nodes.saturating_sub(g * GROUP).min(GROUP)
-}
-
 /// `true` when the exact Stokes intensity at the centroid and the edge midpoints matches the
 /// Wachspress interpolation from the vertices within `τ_w · max(I_vertices) + τ_abs`, for every
 /// node of mode `index` (§8.4).
@@ -320,7 +305,9 @@ fn interpolates(
                 for (w, v) in weights.iter().zip(&corner) {
                     interpolated = w.mul_add(*v, interpolated);
                 }
-                if (exact - interpolated).abs() > tolerance {
+                let error = (exact - interpolated).abs();
+                // A NaN value fails the check.
+                if error.is_nan() || error > tolerance {
                     return false;
                 }
             }
@@ -407,17 +394,6 @@ fn mode_beam(
     child_beam(beam, kit, points, mode, apex).ok_or(DropReason::DepthCap)
 }
 
-/// The largest per-point spectral-mean intensity `expand` dropped below `MIN_PROBABILITY`.
-fn dropped_intensity(points: &[PointExpansion]) -> f64 {
-    points
-        .iter()
-        .map(|p| {
-            let sum: f32 = p.groups.iter().map(|e| e.dropped).sum();
-            f64::from(sum) / count_f64(p.groups.len().max(1))
-        })
-        .fold(0.0, f64::max)
-}
-
 /// The largest transmitted Stokes intensity over points, groups and nodes.
 fn max_weight(beam: &Beam, points: &[PointExpansion]) -> f64 {
     let nodes = beam.spectrum.len();
@@ -464,7 +440,7 @@ fn assess(
     }
     Verdict::Accept {
         children,
-        dropped: dropped_intensity(points),
+        dropped: dropped_intensity(points.iter().map(|p| p.groups.as_slice())),
     }
 }
 
@@ -508,7 +484,10 @@ fn refract_into(
         return;
     }
     let Some(image) = image_polygon(beam) else {
-        stats.record_drop(DropReason::Sliver, 0.0);
+        stats.record_drop(
+            DropReason::Sliver,
+            vertex_state_area(beam) * peak_weight(beam),
+        );
         return;
     };
     stats.record_attempt();
@@ -554,10 +533,11 @@ fn refract_into(
                     )
                 })
                 .flatten();
-            if let Some((first, second)) = halves {
+            if let Some(pieces) = halves {
                 stats.apex_splits += 1;
-                refract_into(&first, kit, heroes, depth + 1, stats, out);
-                refract_into(&second, kit, heroes, depth + 1, stats, out);
+                for piece in &pieces {
+                    refract_into(piece, kit, heroes, depth + 1, stats, out);
+                }
             } else {
                 let weight = points.as_deref().map_or(0.0, |p| max_weight(beam, p));
                 stats.record_drop(reason, image.area() * weight);
@@ -571,8 +551,9 @@ fn refract_into(
 /// `beam` lies on a front facet (`inside == false`, no interaction yet). Per transmitted mode the
 /// result holds child beams on the same facet and polygon, inside, with the fitted apex, the same
 /// `image_to_plane`, `sig = branch_step(.., Transmit, is_ext)`, the prefix plus the step word
-/// `(facet << 8) | (3 << 1) | is_ext`, `bounces + 1`, and the exact sample states of the
-/// expansion (`prev_plane` is the expansion's plane of incidence). Beams are bisected while the
+/// `(facet << 8) | (3 << 1) | is_ext`, `bounces + 1`, and sample states retraced along the child's
+/// own branch (`retrace_state`; the entry segment is outside the stone, so it adds no absorption
+/// depth). Beams are bisected while the
 /// direction error exceeds `τ_dir`, while the sample points disagree on the child set (or a child
 /// diverged), or while the weight interpolation check fails; past `max_split_depth` the piece is
 /// dropped (`DepthCap`, or `Interpolation`) with energy `image area × max weight`. Outcomes below

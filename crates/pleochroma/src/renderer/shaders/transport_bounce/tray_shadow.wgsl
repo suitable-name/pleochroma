@@ -41,7 +41,8 @@ fn ts_bilinear(i0: u32, i1: u32, j0: u32, j1: u32, ax: f32, ay: f32, b: u32, n: 
 }
 
 fn ts_factor(uv: vec2<f32>, lambda_nm: f32) -> f32 {
-    let n = u32(tray_shadow[2]);
+    // A shadow map has at least one cell per side; the floor keeps `n - 1u` from wrapping.
+    let n = max(u32(tray_shadow[2]), 1u);
     let half = 0.5 * f32(n);
     let last = f32(n - 1u);
     let fx = clamp((uv.x + 1.0) * half - 0.5, 0.0, last);
@@ -65,7 +66,8 @@ fn ts_factor(uv: vec2<f32>, lambda_nm: f32) -> f32 {
 // 10..12 of the same buffer: word 10 = mirror on (1.0 / 0.0), word 11 = head-on reflectance R0,
 // word 12 = plane height. A mirror-only scene uploads the 16 header words with word 0 = 0.
 //
-// Twin of `TrayMirror::hit`, with the same operations in the same order. `fresnel` is Schlick,
+// Twin of `TrayMirror::hit`, with the same operations in the same order. A ray hits the mirror
+// only if it points down by more than `MIN_DOWNWARD_Y` (1e-12). `fresnel` is Schlick,
 // R0 + (1 - R0) (1 - cos)^5 with cos = -dir.y. The reflected direction is (dir.x, -dir.y, dir.z).
 struct TmFloor {
     hit: bool,
@@ -74,13 +76,10 @@ struct TmFloor {
 }
 
 fn tm_floor(origin: vec3<f32>, dir: vec3<f32>) -> TmFloor {
-    var f: TmFloor;
-    f.hit = false;
-    f.point = vec3<f32>(0.0, 0.0, 0.0);
-    f.fresnel = 0.0;
+    var f = TmFloor(false, vec3<f32>(0.0, 0.0, 0.0), 0.0);
     let r0 = tray_shadow[11];
     let plane_y = tray_shadow[12];
-    if (!(dir.y < 0.0) || !(origin.y > plane_y)) {
+    if (!(dir.y < -1e-12) || !(origin.y > plane_y)) {
         return f;
     }
     let t = (plane_y - origin.y) / dir.y;
@@ -175,6 +174,7 @@ fn tm_floor_bounce(
         (*s).stokes[k] = vec4<f32>(max((*s).stokes[k].x, 0.0) * fh.fresnel, 0.0, 0.0, 0.0);
     }
     (*s).have_prev_plane_normal = false;
+    (*s).inside_gem = false;
     let reflected = vec3<f32>((*s).dir.x, -(*s).dir.y, (*s).dir.z);
     (*s).origin = fh.point + reflected * 1e-4;
     (*s).dir = reflected;

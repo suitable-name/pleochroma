@@ -1,19 +1,21 @@
 import { Theme } from "../../theme.slint";
 import { ViewportModel } from "../../models/viewport.slint";
+import { SolidPreviewModel } from "../../models/solid_preview.slint";
 import { EditorModel } from "../../models/editor.slint";
 import { GuideModel } from "../../models/guide.slint";
 import { KitButton, KitGlass, KitIcon, KitIcons } from "../kit/kit.slint";
 import { WrappedNote } from "../export_dialog/wrapped_note.slint";
 
-// Which problems the Live Render picture has right now. `gem_viewport.slint` reads `present` to
-// place the banner and the diagnostics panel.
+// Which problems the traced picture has right now. `solid_viewport/banners.slint` reads `present`
+// to show the banner.
 export global ProblemState {
-    // The material is refused: the picture would trace the wrong stone (path- and ray-traced).
-    out property <bool> refused: (ViewportModel.live_view_mode == 1 || ViewportModel.live_view_mode == 2) && ViewportModel.trace_refusal != "";
-    // The graphics card renderer is not running normally (path-traced only).
-    out property <bool> gpu: ViewportModel.live_view_mode == 1 && ViewportModel.gpu_status_text != "";
-    // The picture is from before the last edit (path-traced only).
-    out property <bool> stale: ViewportModel.live_view_mode == 1 && ViewportModel.trace_stale;
+    // The material is refused: the picture would trace the wrong stone (Path-Traced; the
+    // Ray-Traced picture has its own card for it).
+    out property <bool> refused: SolidPreviewModel.path_selected && ViewportModel.trace_refusal != "";
+    // The graphics card renderer is not running normally (Path-Traced only).
+    out property <bool> gpu: SolidPreviewModel.path_selected && ViewportModel.gpu_status_text != "";
+    // The picture is from before the last edit (Path-Traced alone, the editor's design only).
+    out property <bool> stale: SolidPreviewModel.view_mode == 1 && ViewportModel.view_owner == 1 && ViewportModel.trace_stale;
     out property <bool> present: self.refused || self.gpu || self.stale;
 }
 

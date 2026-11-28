@@ -280,7 +280,7 @@ fn verify_every_imported_id_reads_back(db: &Arc<Mutex<Database>>, ids: &[i64]) {
         conn.get_preview_material(id)
             .unwrap_or_else(|e| panic!("get_preview_material({id}) failed: {e}"));
         let page = conn
-            .search_diagrams_page("", "All", "All", &RangeFilter::default(), Some(id - 1), 1)
+            .search_diagrams_page("", None, None, &RangeFilter::default(), Some(id - 1), 1)
             .unwrap_or_else(|e| panic!("search_diagrams_page around id {id} failed: {e}"));
         assert_eq!(
             page.first().map(|item| item.id),
@@ -289,6 +289,6 @@ fn verify_every_imported_id_reads_back(db: &Arc<Mutex<Database>>, ids: &[i64]) {
         );
     }
     // The unfiltered query that `refresh_after_library_change` runs after every import.
-    conn.search_diagrams("", "All", "All", &RangeFilter::default())
+    conn.search_diagrams("", None, None, &RangeFilter::default())
         .expect("the library's own unfiltered search_diagrams must still succeed");
 }

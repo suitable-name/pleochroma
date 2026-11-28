@@ -84,6 +84,8 @@ struct Runtime {
     /// `(generation, why)` once [`MAX_SOLVE_ATTEMPTS`] failed for that generation: its
     /// answer until the design changes or [`forget_failures`] (the Solve button).
     gave_up: Option<(u64, String)>,
+    /// The one [`when_solved`] callback waiting for the answer of that generation.
+    listener: Option<(u64, Waiter)>,
 }
 
 thread_local! {
@@ -205,6 +207,40 @@ pub fn with_solved(ctx: &Ctx, then: impl FnOnce(&Ctx, Result<Vec<SolvedTier>, St
     dispatch(ctx, Some(Box::new(then)));
 }
 
+/// Runs `then` with the current design's answer like [`with_solved`], but starts no solve: at
+/// once when the cached answer matches the current generation, otherwise when a solve of this
+/// generation finishes, whoever started it (the auto-solve, the Solve button, a view).
+///
+/// For a message that only adds to an edit and must not solve a design whose auto-solve is
+/// off. One callback waits at a time (a newer one replaces it), and a callback whose
+/// generation the design has left is dropped without being called.
+pub fn when_solved(ctx: &Ctx, then: impl FnOnce(&Ctx, Result<Vec<SolvedTier>, String>) + 'static) {
+    if let Some(result) = cached_result(ctx) {
+        then(ctx, result);
+        return;
+    }
+    let Some(generation) = ctx.state.borrow().generation() else {
+        return;
+    };
+    RUNTIME.with(|rt| rt.borrow_mut().listener = Some((generation, Box::new(then))));
+}
+
+/// Hands the [`when_solved`] callback the answer its generation now has. It keeps waiting
+/// while that generation is current and has none (the job that ended was cancelled, or its
+/// Worker failed), and is dropped once the design has moved on.
+fn notify_listener(ctx: &Ctx) {
+    let Some((wanted, then)) = RUNTIME.with(|rt| rt.borrow_mut().listener.take()) else {
+        return;
+    };
+    if ctx.state.borrow().generation() != Some(wanted) {
+        return;
+    }
+    match cached_result(ctx) {
+        Some(answer) => then(ctx, answer),
+        None => RUNTIME.with(|rt| rt.borrow_mut().listener = Some((wanted, then))),
+    }
+}
+
 /// Whether a solve for the current generation is already running.
 #[must_use]
 pub fn is_solving(ctx: &Ctx) -> bool {
@@ -256,11 +292,7 @@ fn dispatch(ctx: &Ctx, waiter: Option<Waiter>) {
             }
             return true;
         }
-        let mut waiters = rt
-            .in_flight
-            .take()
-            .map(|old| old.waiters)
-            .unwrap_or_default();
+        let mut waiters = rt.in_flight.take().map_or_default(|old| old.waiters);
         waiters.extend(waiter);
         rt.in_flight = Some(InFlight {
             generation: snap.generation,
@@ -397,7 +429,7 @@ fn take_in_flight(generation: u64) -> Vec<Waiter> {
             .is_some_and(|f| f.generation == generation)
         {
             rt.ticker.stop();
-            rt.in_flight.take().map(|f| f.waiters).unwrap_or_default()
+            rt.in_flight.take().map_or_default(|f| f.waiters)
         } else {
             Vec::new()
         }
@@ -463,6 +495,7 @@ fn finish(ctx: &Ctx, generation: u64, result: Result<SolveResponse, SolveError>,
         }
     };
     push_status(ctx);
+    notify_listener(ctx);
     let current = ctx.state.borrow().generation() == Some(generation);
     if current {
         for waiter in waiters {

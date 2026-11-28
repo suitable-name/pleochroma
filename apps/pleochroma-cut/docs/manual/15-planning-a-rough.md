@@ -51,7 +51,7 @@ a screen that cannot hold that) and cannot be made smaller than 1040 x 560.
 - **Left column** — the rough and the plan, as four steps (**Rough**, **Crystal
   Axis**, **Shape Cuts**, **Plan Settings**) with the **Plan** block pinned at
   the bottom. See "The Four Steps" and "The Plan Block" below.
-- **Centre** — the 3D view, with a **Rough | Layout** switch at the top left, the
+- **Center** — the 3D view, with a **Rough | Layout** switch at the top left, the
   view buttons at the top right and a bar along the bottom. See "The 3D View".
 - **Right column** — two tabs, **Layouts** and **Saved Plans**. The Layouts tab holds
   the ranked list of results and the footer with **Show in Library** and the save
@@ -108,7 +108,7 @@ shows the state of the plan:
   tried; until then it stays empty. Layouts appear in the list when the plan has
   finished, not one by one. On a scan with a time limit the stage line also shows
   the time left.
-- **Blocked** — the button is greyed out and the reason sits under it: a model
+- **Blocked** — the button is grayed out and the reason sits under it: a model
   with an error, no material with a specific gravity, a scan that is still being
   read ("waits for the scan"), a remote library ("Switch to the local library to
   plan a rough.").
@@ -154,7 +154,7 @@ A scanned or modelled rough that has a notch, a hollow or a re-entrant side can 
 imported with the **3D Scan** tile. Pick a Wavefront `.obj`, an `.stl` (ASCII or
 binary) or a `.ply` (ASCII or binary) file. The numbers in the file are read in
 the unit set in **File units** in the scan card (**mm** by default, or **cm**, **m**,
-**inch** or **µm**) and scaled to millimetres, and **Fit to Weight** rescales the
+**inch** or **µm**) and scaled to millimeters, and **Fit to Weight** rescales the
 whole mesh like any other rough. The unit can be changed after the import: the
 planner then reads the same file again in the new unit (see "The Scan Card"). The
 unit you chose is kept until you close the program. An STL file is a list of separate triangles, which the planner
@@ -187,12 +187,12 @@ stone limit) do not clear it.
 A mesh whose size is not believable in the chosen unit is refused as well: more
 than 2000 mm across, or less than 1 mm across. The message names the unit that
 would bring the file into range and how large the rough would then be: "The file's
-largest side is 0.034 units; read as metres that is 34 mm. Choose m in the unit box
+largest side is 0.034 units; read as meters that is 34 mm. Choose m in the unit box
 next to the mesh choice and import it again." (The unit box is **File units**.) The
 planner never applies the suggestion by itself: choose the unit and import the
 file again. One mistake cannot be caught:
-a file in centimetres whose rough still comes out between 1 mm and 2000 mm when read
-as millimetres (a 5 cm stone read as 5 mm) is accepted, ten times too small. Check
+a file in centimeters whose rough still comes out between 1 mm and 2000 mm when read
+as millimeters (a 5 cm stone read as 5 mm) is accepted, ten times too small. Check
 the size shown in the scan card, and let the weight check (below) be the backstop.
 
 If the file is a **closed mesh** (a solid surface with no holes), the planner uses
@@ -259,7 +259,7 @@ reads "its convex outline":
   winding** that cannot be repaired: the hull is used.
 - **A mesh that crosses itself**: the hull is used, and the note says where, for
   example "the mesh crosses itself in 4 places, the first near x 12.30, y 4.05, z
-  7.80 mm" (the finding's **Show** turns the view to that place). The position is in the file's own coordinates, in millimetres after
+  7.80 mm" (the finding's **Show** turns the view to that place). The position is in the file's own coordinates, in millimeters after
   the unit you chose. A search stops after 16 places, so a heavily tangled scan is
   reported as "at least 16 places". Surfaces that only touch (two bodies corner to
   corner, a point resting on a face) are not crossing; surfaces that overlap in
@@ -324,7 +324,7 @@ tiles:
 
 - the file name, with the triangles and cavities it holds ("48,212 triangles · 1
   cavity");
-- the scan's size, the bounding box in millimetres ("30.1 × 58.7 × 21.4 mm");
+- the scan's size, the bounding box in millimeters ("30.1 × 58.7 × 21.4 mm");
 - **File units**, the unit the file is read in (**mm**, **cm**, **m**, **inch**
   or **µm**);
 - a **⋯** menu with **Replace Scan...** and **Re-read**.
@@ -389,7 +389,7 @@ The legend in the bar names the three colors ("Repaired", "Crossing", "Outline
 used").
 
 **Cuts on a scan.** Only **Face** cuts apply to a scan. The **+ Edge**
-and **+ Corner** buttons are hidden, not greyed out, and the **Shape Cuts** summary reads "Face cuts only on a
+and **+ Corner** buttons are hidden, not grayed out, and the **Shape Cuts** summary reads "Face cuts only on a
 scan". **Align to Face** and **Align to Edge** in the Crystal Axis step pick the
 scan's own triangles.
 
@@ -409,9 +409,9 @@ inclusions there are and an **Add** button, which opens the inclusion form. Its
 - **On a block, a cylinder or a pebble** the form has a **Kind**: **Mesh File**, your own
   closed 3D model of the inclusion, or a **Sphere**, an **Ellipsoid** or a **Box** that
   you describe by its size (a diameter, axis or edge lengths in mm). The **Position X**,
-  **Y** and **Z** fields place the centre of the inclusion, in mm from the corner of the
+  **Y** and **Z** fields place the center of the inclusion, in mm from the corner of the
   rough; an empty field is the middle of the rough on that axis, and a mesh file is placed
-  by the centre of its bounding box. A shape is added with **Add Inclusion**; for a mesh
+  by the center of its bounding box. A shape is added with **Add Inclusion**; for a mesh
   file choose **Add Inclusion...** and pick the file (an `.obj`, `.stl` or `.ply`); the
   form's **File units** box sets the unit of its numbers, the same setting a 3D scan's card
   shows, kept for the session. The rough keeps its sizes and its cuts editable.
@@ -499,10 +499,10 @@ give a rig a name and set, for the whole rig:
   photographed in immersion. When it equals the stone's index, light does not bend at
   the surface at all.
 
-and for each view its name, the camera position and look direction in millimetres, the
+and for each view its name, the camera position and look direction in millimeters, the
 up direction, the **scale** (the focal length in pixels, or for an orthographic
-(telecentric or macro) lens its scale in pixels per millimetre), the principal point
-in pixels (the image centre unless you know better) and the image size in pixels.
+(telecentric or macro) lens its scale in pixels per millimeter), the principal point
+in pixels (the image center unless you know better) and the image size in pixels.
 **Fill the 8 Views** writes the default layout from the camera distance, the
 elevation, the focal length and the image size; every pose stays editable afterwards,
 so a rig that is not symmetric is entered by hand. Rigs are kept in the program's
@@ -513,7 +513,7 @@ because the focal length and the principal point are in pixels of that size.
 any calibration. To measure the rig, photograph a beam-splitter cube of known size
 instead of the stone, in every view, and use the **Calibrate** tab:
 
-1. Put the cube where the stone will stand, centred on the rig's origin with its faces
+1. Put the cube where the stone will stand, centered on the rig's origin with its faces
    along the rig's axes. Use a backlight or a dark field so that its outer edges show
    as sharp lines (a clear cube against a plain background gives weak outlines). A
    cube looks the same from 24 orientations, so stick a small opaque dot (paint or
@@ -595,7 +595,7 @@ copies, after one or two bounces, would appear. If your mark is nearer an amber 
 than the green one, you most likely clicked a copy.
 
 **Adding it.** The photos give a position, so you set the **radius** of the shell that
-stands for the inclusion, in millimetres, to the size of the blob you saw, and the
+stands for the inclusion, in millimeters, to the size of the blob you saw, and the
 **margin**, which starts at the suggested one. **Accept** adds the point as a small
 closed shell through the same route as **+ Mesh File**, so the same checks apply
 (an inclusion that reaches the surface is refused) and the addition is one undo step.
@@ -616,8 +616,8 @@ solution. For a birefringent stone only the ordinary ray is traced.
 
 - **Material** — the material the stones will be cut from, listed as its name
   and "(SG x.xx)". Only materials with a known specific gravity are listed: the
-  built-in ones that have one, plus any custom material from your catalogue that
-  records one (marked "(catalogue)" if it shares a name with a built-in). The
+  built-in ones that have one, plus any custom material from your catalog that
+  records one (marked "(catalog)" if it shares a name with a built-in). The
   default is Quartz. The specific gravity turns volume into carats (Chapter 6
   covers materials). If no material has a specific gravity, the planner says so
   and **Plan** is disabled.
@@ -711,7 +711,7 @@ says "Or click an edge or a corner in the view".
   direction. New face cuts start facing straight up. Face cuts work on every
   shape.
 
-Edge and corner cuts need a block: **+ Edge** and **+ Corner** are greyed out for
+Edge and corner cuts need a block: **+ Edge** and **+ Corner** are grayed out for
 a cylinder or a pebble, which show "Edge and corner cuts need a block", and on a 3D
 scan they are hidden (only face cuts apply there). If you
 switch a shape that already has edge or corner cuts to a cylinder or a pebble,
@@ -731,7 +731,7 @@ have just added scrolls into view with its first field ready to type over. The *
 the right of the row deletes the cut. While you type in a cut field, the
 picture and the readout follow the number at once. If a value is not allowed, for
 example a setback longer than its face, the row shows the reason in red under
-the fields and the model shows the same message; **Plan** is greyed out until the
+the fields and the model shows the same message; **Plan** is grayed out until the
 model is valid. Text that is not a number gets a message that names the unit the
 field is measured in: "Azimuth must be a number in degrees." for the two angles,
 "Depth must be a number in mm." for the lengths.
@@ -762,7 +762,7 @@ can only be made while the view shows the rough (the **Rough** side of the
 **Rough | Layout** switch, see "The 3D View") and no plan is running. The view
 shows the rough before the first plan and after you change the model. While a plan
 runs it still shows the rough, but the model is locked, so a click in it adds no
-cut. **Face from View** is greyed out while the view shows a result (an armed pick
+cut. **Face from View** is grayed out while the view shows a result (an armed pick
 can still be switched off with Esc).
 
 ### Undo, Redo and New
@@ -830,7 +830,7 @@ leave; the **Plan** block below the steps starts the plan.
     right-click menu of its card in the library (Chapter 2). To bring it back,
     press **Show** on the excluded line to unfold the list and press **Restore** next
     to the design, or **Restore All** for every one; **Include in Planner** in
-    the library menu restores one design too. The menu entries in the planner are greyed
+    the library menu restores one design too. The menu entries in the planner are grayed
     out while a plan runs. The mark is stored in your library, so, unlike the
     planner's inputs, it survives a restart. Excluding or restoring a design
     never changes the results on screen: a note tells you to plan again. The mark
@@ -878,7 +878,7 @@ it. The message names the three figures, for example: "The kerf (0.30 mm) and th
 allowance on both sides of a stone (0.40 mm) need 0.70 mm, more than the rough's
 smallest side (0.50 mm)." Lower the kerf or the allowance, or use a bigger rough.
 
-Press **Plan** (or Ctrl+Enter). **Plan** is greyed out while the model is invalid,
+Press **Plan** (or Ctrl+Enter). **Plan** is grayed out while the model is invalid,
 and the reason sits under it (see "The Plan Block"); the error that explains it shows
 in the summary of the step it belongs to, marked with a red dot.
 
@@ -919,7 +919,7 @@ A few things to know about the stored measurements:
 - If you cancel while measuring, the designs already measured stay stored, and
   the next run continues from there.
 - A design is measured again automatically when its geometry changes: when you
-  re-import a design over an existing one, save a design over its catalogue
+  re-import a design over an existing one, save a design over its catalog
   entry, or when a mirrored library updates it. If the app itself later changes
   how designs are measured, every stored measurement is treated as missing and
   re-measured once.
@@ -952,7 +952,7 @@ designs can be mixed in one layout.
 - On a **cut block, a cylinder or a pebble** the saw still runs across the
   rough's bounding box, so a piece can be partly air. The stone box must fit in
   the part of the piece that is really rough, less the allowance. A piece that
-  sticks out of the rough holds a smaller stone, placed off-centre where the
+  sticks out of the rough holds a smaller stone, placed off-center where the
   rough is; a piece entirely outside the rough holds none.
 
 **Exact single stones.** For one stone the planner does better than a box: it
@@ -1000,12 +1000,12 @@ than its stone; the rest is shaped away when you preform the stone.
 
 ## The 3D View
 
-The centre column shows the rough being modelled, or, once you select a layout, that
+The center column shows the rough being modelled, or, once you select a layout, that
 layout: the stones inside the rough. Controls float over the picture as glass
 overlays:
 
 - **Top left** — the **Rough | Layout** switch (the second segment reads "Layout #n"
-  with the number of the selected layout). **Layout** is greyed out until a layout is
+  with the number of the selected layout). **Layout** is grayed out until a layout is
   selected.
 - **Top right** — icon buttons **Front**, **Top**, **Side** and **Reset** (the camera
   presets). While the view is being drawn a small "Drawing the view..." chip also shows here.
@@ -1016,7 +1016,7 @@ overlays:
   and **Outline** toggles with their legend (see "Scans in the View").
 
 **Rough being modelled.** The rough is drawn as a solid. Its own faces are pale
-grey and the faces of your cuts are tinted amber while **Cut Faces** is on. The
+gray and the faces of your cuts are tinted amber while **Cut Faces** is on. The
 selected cut is outlined.
 
 **A selected layout.** The stones are drawn as their real designs, each design in
@@ -1157,9 +1157,9 @@ Each design card shows:
   the design out of every later plan (see "Candidate designs" in "Planning"); the card
   then carries an **Excluded** mark, and choosing the entry again brings the design
   back. The results on
-  screen stay as they are and a note tells you to plan again. The entry is greyed
+  screen stay as they are and a note tells you to plan again. The entry is grayed
   out while a plan runs, for a design that has been deleted from the library, and
-  while a remote library is selected, and **Open in Editor** is greyed out while a
+  while a remote library is selected, and **Open in Editor** is grayed out while a
   plan runs and while a remote library is selected;
 - the metrics. Clicking anywhere else on the card selects it, which outlines
   the design's stones in the view.
@@ -1241,7 +1241,7 @@ The planner talks to the library in four ways:
   **Load Selected** (Chapter 3): if the open design has unsaved changes, you are
   asked to save, discard or cancel first, and Cancel opens nothing. The main window
   comes to the front at once, on the page it was on, so you can answer that
-  question. It shows the Edit view when the design has landed; a Cancel leaves
+  question. It shows the Design place with the Tiers tab when the design has landed; a Cancel leaves
   its page as it was. Once the design
   is on the bench, one undo step makes the piece of rough that the first stone of
   that design comes from the design's preform and sets the design's **Girdle
@@ -1252,7 +1252,7 @@ The planner talks to the library in four ways:
 With a remote library selected, all of these, **Open in Editor** included, are
 disabled, and the Layouts tab shows "Switch to the local library to open designs from
 these results." They work again as soon as you switch back to the local library.
-**Open in Editor** is also greyed out while a plan runs.
+**Open in Editor** is also grayed out while a plan runs.
 
 ## From a Result to the Bench
 
@@ -1310,7 +1310,7 @@ the plan used the current filter or the whole library, and every starred layout
 with its cut plan and the exact place of every stone. It also records each used
 design's title and a fingerprint of its shape. It does not record which designs
 were excluded from planning: that belongs to the library, not to a plan. You
-cannot save while a plan is running: the save button is greyed out and
+cannot save while a plan is running: the save button is grayed out and
 Ctrl+S does nothing until it finishes or you cancel it.
 
 ### The Saved Plans Tab
@@ -1358,7 +1358,7 @@ plan's material is no longer in your material list, the planner says so and keep
 the material that is selected now.
 
 You cannot open or import a plan while a plan is running: the **Open** and
-**Import...** buttons are greyed out until it finishes or you cancel it, and a
+**Import...** buttons are grayed out until it finishes or you cancel it, and a
 request that still gets through is refused with "Wait for the running plan to
 finish, or cancel it, first."
 
@@ -1370,7 +1370,7 @@ checked against the library, and a chip on its design card says what was found; 
 chip is short and the full wording is on the line under the design's name:
 
 - **deleted** ("design deleted", red) — the design is no longer in the library. Its name is
-  no longer a link, and in the 3D view its stones are drawn as plain grey boxes.
+  no longer a link, and in the 3D view its stones are drawn as plain gray boxes.
 - **changed** ("design changed since saved", amber) — the design is still there but its shape
   no longer matches the fingerprint (to within a millionth). It is drawn with its
   current shape, which may no longer match the sawn box the plan was made for.
@@ -1501,7 +1501,7 @@ planner's own; they are not part of the main window's list in Appendix B.
 
 The planner can only use designs it can measure as a closed solid.
 
-- **Designs known only by their angle table.** Some catalogue entries carry a
+- **Designs known only by their angle table.** Some catalog entries carry a
   table of angles but no design file to build a solid from. The app can draw an
   approximate stone for them, but its size and volume are not real, so the
   planner does not use them.

@@ -236,6 +236,20 @@ pub fn build_solid_mesh_geom(planes: &[(DVec3, f64)], tools: &[ToolPrimitive]) -
     }
 }
 
+/// [`build_solid_mesh_geom`] for a caller that already built `flat = build_solid_mesh(planes)`, closed.
+#[must_use]
+pub fn build_solid_mesh_geom_from_flat(
+    planes: &[(DVec3, f64)],
+    tools: &[ToolPrimitive],
+    flat: &SolidMesh,
+) -> SolidStatus {
+    if tools.is_empty() {
+        SolidStatus::Closed(flat.clone())
+    } else {
+        concave::build(planes, tools, flat)
+    }
+}
+
 /// Convex polytope approximating one tool, as outward half-spaces
 /// `n . x <= m` with unit `n`.
 ///

@@ -122,7 +122,7 @@ export struct IndexChipItem {
     frosted: bool,
 }
 
-// One row of the Edit sub-tab's tier list: the Slint-facing mirror of a design tier, converted
+// One row of the Tiers tab's tier list: the Slint-facing mirror of a design tier, converted
 // at the `gui::editor` boundary so the core crates do not depend on Slint.
 // `index` is this tier's position in `Design::tiers`, round-tripped back to Rust by
 // `EditorView.save_tier`/`remove_tier`; the list index identifies the tier.
@@ -349,7 +349,7 @@ export struct OpticalMetricsData {
 // Named lighting presets: only what the row UI needs to display and reference a
 // preset -- the full numeric payload lives in Rust's `settings::LightingPreset` and is
 // applied/captured there. Slint just needs the name, whether it's a built-in (to hide
-// the rename/delete affordances), `export_usable` (the Parameters panel's checkbox
+// the rename/delete affordances), `export_usable` (the Lighting tab's checkbox
 // state, and the export dialog's fan-out filter), and `has_env_map` (an
 // export-dialog-only hint that the preset carries an HDR environment map; the GPU
 // renders it, and only a very large map falls back to the CPU).
@@ -359,7 +359,7 @@ export struct LightingPresetItem {
     export_usable: bool,
     has_env_map: bool,
     // Export-dialog-only, transient checkbox state -- unused/always `false` in the
-    // Parameters panel's own preset list. See `GemViewportView.export_fanout_presets`
+    // Lighting tab's own preset list. See `ExportModel.fanout_presets`
     // for the separate, dialog-scoped list this actually matters on.
     selected: bool,
 }

@@ -459,7 +459,7 @@ fn daylight_sun_radiance(
 }
 
 // `rig::sun_cone_direction`: a direction uniform over the sun disc about `key_dir`
-// (equal-area cone sampling) from two uniform [0, 1) randoms. Self-contained (no other
+// (equal-area cone sampling) from two uniform [0, 1] randoms. Self-contained (no other
 // piece's basis helper), so the copy in the megakernel is textually identical.
 fn daylight_sun_cone_direction(key_dir: vec3<f32>, u0: f32, u1: f32) -> vec3<f32> {
     let one_minus_cos = u0 * SUN_ONE_MINUS_COS;
@@ -645,7 +645,7 @@ fn sample_studio_environment(
     tray: f32,
 ) -> f32 {
     let d = normalize(dir_in);
-    var spec_power: f32;
+    var spec_power: f32 = 0.0;
     if (use_d65 != 0.0) {
         spec_power = d65_relative_spectral_power(lambda_nm);
     } else {
@@ -750,87 +750,6 @@ fn sun_nee_main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // ---------------------------------------------------------------------------------
-// compute_illuminant_white_balance: 401-point (380..=780nm, 1nm step) quadrature.
-//
-// Diagonalised in Bradford LMS space, not raw XYZ: see
-// `optics::raytracer::compute_illuminant_white_balance`'s doc comment for the rationale.
-// `BRADFORD_XYZ_TO_LMS`/`BRADFORD_LMS_TO_XYZ` and `D65_WHITE_X`/`D65_WHITE_Y` below are the
-// same constants as that Rust function's, so this kernel's output stays within
-// `environment_check::WHITE_BALANCE_ULP_BUDGET` of it.
-// ---------------------------------------------------------------------------------
-
-const D65_WHITE_X: f32 = 0.3127;
-const D65_WHITE_Y: f32 = 0.3290;
-
-const BRADFORD_XYZ_TO_LMS = mat3x3<f32>(
-    vec3<f32>(0.8951, -0.7502, 0.0389),
-    vec3<f32>(0.2664, 1.7135, -0.0685),
-    vec3<f32>(-0.1614, 0.0367, 1.0296),
-);
-
-const BRADFORD_LMS_TO_XYZ = mat3x3<f32>(
-    vec3<f32>(0.986993, 0.432305, -0.008529),
-    vec3<f32>(-0.147054, 0.518360, 0.040043),
-    vec3<f32>(0.159963, 0.049291, 0.968487),
-);
-
-struct WhiteBalanceCase {
-    temp_k: f32,
-    _pad0: f32,
-    _pad1: f32,
-    _pad2: f32,
-}
-
-@group(0) @binding(6) var<storage, read> wb_cases: array<WhiteBalanceCase>;
-@group(0) @binding(7) var<storage, read_write> wb_out: array<f32>;
-
-@compute @workgroup_size(64)
-fn white_balance_main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
-    if (idx >= arrayLength(&wb_cases)) {
-        return;
-    }
-    let temp_k = wb_cases[idx].temp_k;
-
-    var xyz_w = vec3<f32>(0.0, 0.0, 0.0);
-    for (var step: i32 = 0; step <= (780 - 380); step = step + 1) {
-        let lambda = 380.0 + f32(step);
-        xyz_w = xyz_w + cie_1931_cmf(lambda) * blackbody_spectrum(lambda, temp_k);
-    }
-
-    let target_y = max(xyz_w.y, 1e-6);
-    let xyz_target = vec3<f32>(
-        (D65_WHITE_X / D65_WHITE_Y) * target_y,
-        target_y,
-        ((1.0 - D65_WHITE_X - D65_WHITE_Y) / D65_WHITE_Y) * target_y,
-    );
-
-    let lms_source = BRADFORD_XYZ_TO_LMS * xyz_w;
-    let lms_target = BRADFORD_XYZ_TO_LMS * xyz_target;
-
-    var scale: vec3<f32>;
-    if (lms_source.x > 1e-6) {
-        scale.x = lms_target.x / lms_source.x;
-    } else {
-        scale.x = 1.0;
-    }
-    if (lms_source.y > 1e-6) {
-        scale.y = lms_target.y / lms_source.y;
-    } else {
-        scale.y = 1.0;
-    }
-    if (lms_source.z > 1e-6) {
-        scale.z = lms_target.z / lms_source.z;
-    } else {
-        scale.z = 1.0;
-    }
-
-    wb_out[idx * 3u + 0u] = scale.x;
-    wb_out[idx * 3u + 1u] = scale.y;
-    wb_out[idx * 3u + 2u] = scale.z;
-}
-
-// ---------------------------------------------------------------------------------
 // renderer::env_map::EnvironmentMap::{direction_to_uv, sample_bilinear,
 // radiance_at}, plus renderer::env_map_spectrum::rgb_to_spectral_radiance.
 //
@@ -839,14 +758,14 @@ fn white_balance_main(@builtin(global_invocation_id) gid: vec3<u32>) {
 // `rgb_to_spectral_radiance`. This module and the megakernel share no include mechanism, so
 // the copies are kept in sync by hand, like the other duplicated functions here
 // (`blackbody_spectrum`, the CMF table, `d65_relative_spectral_power`). Each copy keeps the
-// megakernel's function name: `renderer::gpu::shader_validation_tests::
+// megakernel's function name: `renderer::gpu::shader_validation_tests::copies::
 // same_named_functions_agree_everywhere_they_are_defined` compares same-named bodies, and an
 // `hdr_`-prefixed private name would opt the copy out of that check.
 // `renderer::gpu::environment_check::run_hdr_env_radiance` tests this copy against the CPU.
 // ---------------------------------------------------------------------------------
 
 fn asymmetric_gaussian(x: f32, mu: f32, sigma_lo: f32, sigma_hi: f32) -> f32 {
-    var sigma: f32;
+    var sigma: f32 = sigma_hi;
     if (x < mu) {
         sigma = sigma_lo;
     } else {
@@ -911,11 +830,12 @@ struct HdrEnvCase {
 @group(0) @binding(11) var<uniform> hdr_env_dims: HdrEnvDims;
 
 fn hdr_wrap_x(x: i32, width: i32) -> u32 {
-    return u32(((x % width) + width) % width);
+    let w = max(width, 1);
+    return u32(((x % w) + w) % w);
 }
 
 fn hdr_clamp_y(y: i32, height: i32) -> u32 {
-    return u32(clamp(y, 0, height - 1));
+    return u32(clamp(y, 0, max(height, 1) - 1));
 }
 
 fn hdr_texel(x: u32, y: u32, width: u32) -> vec3<f32> {
@@ -943,8 +863,9 @@ fn hdr_world_to_map(dir: vec3<f32>, rot: vec2<f32>) -> vec3<f32> {
 }
 
 fn hdr_env_sample_bilinear(u_in: f32, v_in: f32) -> vec3<f32> {
-    let width = hdr_env_dims.width;
-    let height = hdr_env_dims.height;
+    // A bound map is never empty; the floor keeps the wrap's `%` away from a zero width.
+    let width = max(hdr_env_dims.width, 1u);
+    let height = max(hdr_env_dims.height, 1u);
     let width_i = i32(width);
     let height_i = i32(height);
 

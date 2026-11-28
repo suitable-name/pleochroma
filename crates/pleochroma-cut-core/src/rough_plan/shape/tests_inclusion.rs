@@ -147,6 +147,57 @@ fn the_margin_pads_the_inclusion_and_is_refused_when_it_does_not_fit() {
 }
 
 #[test]
+fn an_inclusion_that_wraps_an_existing_one_is_refused_and_the_rough_stays_usable() {
+    let one = add(&cube_rough(), 8.0, 12.0, 0.0).expect("the first fits");
+    // The cube 6..14 wraps the cube 8..12: its surface crosses nothing, but the first
+    // inclusion would count as material inside it.
+    assert_eq!(
+        add(&one, 6.0, 14.0, 0.0),
+        Err(HullError::Inclusion(MeshError::InclusionsOverlap))
+    );
+    // With a margin the same wrap is still an overlap: the bodies as given are checked first.
+    assert_eq!(
+        add(&one, 6.0, 14.0, 0.3),
+        Err(HullError::Inclusion(MeshError::InclusionsOverlap))
+    );
+    // The refusal leaves the rough as it was: another inclusion goes in and comes out again,
+    // and the saved form reads back.
+    let two = add(&one, 2.0, 4.0, 0.0).expect("a third place is free");
+    let back = remove_inclusion(&two, 1).expect("the added one comes out");
+    assert_eq!(inclusion_list(id_of(&back)).len(), 1);
+    let mesh = model(two).mesh().expect("mesh");
+    let inclusions: Vec<_> = mesh
+        .inclusions()
+        .iter()
+        .map(|body| (body.vertices().to_vec(), body.triangles().to_vec()))
+        .collect();
+    assert!(
+        import_mesh_with_inclusions(
+            mesh.outer_vertices(),
+            mesh.outer_triangles(),
+            &inclusions,
+            source_frame(id_of(&two)),
+        )
+        .is_ok()
+    );
+    // A point inside the first inclusion is not material.
+    let one_mesh = model(one).mesh().expect("mesh");
+    assert!(!one_mesh.contains_point(DVec3::splat(10.0)));
+}
+
+#[test]
+fn a_margin_that_is_negative_or_not_a_number_is_refused() {
+    let base = cube_rough();
+    for margin in [-0.1, f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            add(&base, 8.0, 12.0, margin),
+            Err(HullError::BadMargin),
+            "{margin}"
+        );
+    }
+}
+
+#[test]
 fn inclusions_are_listed_in_order_and_removed_by_number() {
     let base = cube_rough();
     let one = add(&base, 2.0, 6.0, 0.0).expect("one");
@@ -293,13 +344,17 @@ fn a_saved_rough_whose_inclusion_does_not_fit_is_refused() {
 fn inclusions_scale_with_the_rough() {
     let base = c_rough();
     let with = add(&base, 2.0, 6.0, 0.0).expect("fits");
-    let scaled = model(with).scaled(1.5);
+    let scaled = model(with).try_scaled(1.5).expect("scales");
     let measure = scaled.measure().expect("measures");
     assert!((measure.volume_mm3 - 20_250.0).abs() < 1e-3, "{measure:?}");
     assert_eq!(measure.inclusion_count, 1);
     assert!((measure.inclusion_mm3 - 216.0).abs() < 1e-3);
     // Scaling back is exact enough to reach the same weight.
-    let again = scaled.scaled(1.0 / 1.5).measure().expect("measures");
+    let again = scaled
+        .try_scaled(1.0 / 1.5)
+        .expect("scales")
+        .measure()
+        .expect("measures");
     assert!((again.volume_mm3 - 6000.0).abs() < 1e-6);
 }
 
@@ -328,7 +383,7 @@ fn a_files_coordinates_map_into_the_rough_frame_and_scale_with_it() {
     assert!(frame.apply(shift).length() < 1e-9);
     assert!((frame.apply(shift + DVec3::splat(10.0)) - DVec3::splat(10.0)).length() < 1e-9);
     // Fit to weight scales the rough; the file's coordinates then land twice as far out.
-    let scaled = model(base).scaled(2.0).base;
+    let scaled = model(base).try_scaled(2.0).expect("scales").base;
     let frame = source_frame(id_of(&scaled)).expect("registered");
     assert!((frame.apply(shift + DVec3::splat(10.0)) - DVec3::splat(20.0)).length() < 1e-9);
     assert!((frame.scale - 2.0).abs() < 1e-12);

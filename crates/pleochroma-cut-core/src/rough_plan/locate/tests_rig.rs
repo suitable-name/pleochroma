@@ -10,16 +10,17 @@
 use glam::{DQuat, DVec2, DVec3};
 
 use super::{
-    AlignOptions, CalibrationOptions, CubeSpec, DiagonalLine, EdgeLine, OutlineView,
-    ViewObservations,
+    AlignOptions, CalibrationError, CalibrationOptions, CubeSpec, DiagonalLine, EdgeLine,
+    LocateError, LocateOptions, OutlineView, ViewObservations,
     align::convex_hull,
     align_mesh_to_rig,
     calibrate::{CUBE_EDGES, cube_corner, seen_through, visible_edges},
-    calibrate_rig, check_diagonal, reproject,
-    rig::{RigProfile, Rigid, ViewPose},
+    calibrate_rig, check_diagonal, locate_point, reproject,
+    rig::{RigError, RigProfile, Rigid, ViewPose},
     shapes::{box_mesh, box_points},
     test_support::{
-        DISTANCE, IMAGE, Lcg, N_BK7, noisy, noisy_on_same_face, octant_views, pinhole, rig_of,
+        DISTANCE, IMAGE, Lcg, N_BK7, cube_mesh, noisy, noisy_on_same_face, octant_views, pinhole,
+        rig_of,
     },
     trace::Scene,
 };
@@ -140,6 +141,65 @@ fn unusable_outlines_are_refused_before_any_fitting() {
         outline: vec![[0.0, 0.0], [10.0, 0.0], [0.0, 10.0]],
     }];
     assert!(align_mesh_to_rig(&mesh, &rig, &missing_view, Rigid::IDENTITY, &options).is_err());
+}
+
+#[test]
+fn outlines_from_one_line_of_sight_do_not_fix_the_position_along_it() {
+    let half = DVec3::new(12.0, 7.5, 4.5);
+    let mesh = box_mesh(half).expect("a box");
+    let rig = rig_of(octant_views(pinhole()), N_BK7, 1.0);
+    let truth = Rigid::IDENTITY;
+    let mut rng = Lcg::new(8);
+    let all = box_outlines(&rig, half, &truth, &mut rng, 0.3);
+    let options = AlignOptions::default();
+    let align = |outlines: &[OutlineView]| {
+        align_mesh_to_rig(&mesh, &rig, outlines, truth, &options).expect("valid outlines")
+    };
+    // Views 0 and 7 are opposite corners of the camera cube: they look along one line.
+    let opposite = align(&[all[0].clone(), all[7].clone()]);
+    assert!(opposite.worst_rms_px < 1.0, "{}", opposite.worst_rms_px);
+    assert!(!opposite.accepted, "the translation along the line is free");
+    assert!(opposite.note.is_some());
+    let single = align(&[all[0].clone()]);
+    assert!(!single.accepted);
+    // Two views 70 degrees apart fix it.
+    let crossed = align(&[all[0].clone(), all[1].clone()]);
+    assert!(crossed.accepted, "{:?}", crossed.note);
+}
+
+#[test]
+fn a_rig_that_cannot_make_rays_is_refused_everywhere() {
+    // A camera whose up vector is its viewing direction has no image roll.
+    let mut views = octant_views(pinhole());
+    views[0].up = views[0].forward;
+    let rig = rig_of(views, N_BK7, 1.0);
+    assert_eq!(rig.validate(), Err(RigError::BadView(0)));
+    let mut views = octant_views(pinhole());
+    views[2].principal_point = [f64::NAN, 768.0];
+    assert_eq!(
+        rig_of(views, N_BK7, 1.0).validate(),
+        Err(RigError::BadView(2))
+    );
+    let mesh = cube_mesh(10.0);
+    let scene = Scene::new(&mesh, &rig, Rigid::IDENTITY);
+    assert_eq!(
+        locate_point(&scene, &[], &LocateOptions::default()).expect_err("an unusable rig"),
+        LocateError::Rig(RigError::BadView(0))
+    );
+    let outline = OutlineView {
+        view: 1,
+        outline: vec![[0.0, 0.0], [10.0, 0.0], [0.0, 10.0]],
+    };
+    assert!(
+        align_mesh_to_rig(
+            &mesh,
+            &rig,
+            &[outline],
+            Rigid::IDENTITY,
+            &AlignOptions::default()
+        )
+        .is_err()
+    );
 }
 
 /// Eight cameras around the cube, 40 to 50 degrees of azimuth apart, alternately above and below
@@ -286,6 +346,33 @@ fn the_diagonal_is_a_rectangle_in_a_plane_of_the_cube() {
     }
 }
 
+/// The bounds of the calibration test are met by the start itself: the fit must also do better
+/// than its start, in mean pointing and mean focal error against `truth_rig`.
+fn assert_fit_beats_start(fit: &RigProfile, start: &RigProfile, truth_rig: &RigProfile) {
+    let mean_errors = |candidate: &RigProfile| -> (f64, f64) {
+        let count = candidate.views.len() as f64;
+        let (mut pointing, mut focal) = (0.0, 0.0);
+        for (view, truth) in candidate.views.iter().zip(&truth_rig.views) {
+            let unit = |v: [f64; 3]| DVec3::from_array(v).normalize();
+            pointing += unit(view.forward)
+                .angle_between(unit(truth.forward))
+                .to_degrees();
+            focal += (view.projection.scale_px() / truth.projection.scale_px() - 1.0).abs();
+        }
+        (pointing / count, focal / count)
+    };
+    let (start_pointing, start_focal) = mean_errors(start);
+    let (fit_pointing, fit_focal) = mean_errors(fit);
+    assert!(
+        fit_pointing < start_pointing,
+        "pointing {fit_pointing} degrees against {start_pointing} at the start"
+    );
+    assert!(
+        fit_focal < start_focal,
+        "focal {fit_focal} against {start_focal} at the start"
+    );
+}
+
 #[test]
 fn calibration_recovers_poses_and_focal_lengths_and_the_diagonal_lands_within_the_noise() {
     let cube = CubeSpec::default();
@@ -368,6 +455,7 @@ fn calibration_recovers_poses_and_focal_lengths_and_the_diagonal_lands_within_th
         // The perturbation was at most 0.35 mm; the data can only improve on the prior.
         assert!(shift < 0.45, "{}: position off by {shift} mm", fitted.name);
     }
+    assert_fit_beats_start(&outcome.rig, &start, &truth_rig);
 
     // Pass 2: the triangulated diagonal edges against the true ones. The rig's pose errors
     // (at most a few tenths of a millimetre, see above) bound the result; the noise alone gives
@@ -452,5 +540,102 @@ fn a_perfect_rig_stays_put_and_the_diagonal_through_the_glass_lands_on_the_true_
         noisy_check.plane_rms_mm < 0.15,
         "{} mm",
         noisy_check.plane_rms_mm
+    );
+}
+
+/// The exact edge lines of every calibration view.
+fn exact_observations(rig: &RigProfile, edge_mm: f64) -> Vec<ViewObservations> {
+    let mut rng = Lcg::new(1);
+    rig.views
+        .iter()
+        .enumerate()
+        .map(|(view, pose)| ViewObservations {
+            view,
+            lines: edge_lines(pose, edge_mm, &mut rng, 0.0),
+            mark: None,
+        })
+        .collect()
+}
+
+#[test]
+fn calibration_options_that_are_divided_by_must_be_positive() {
+    let cube = CubeSpec::default();
+    let rig = rig_of(calibration_views(), N_BK7, 1.0);
+    let observations = exact_observations(&rig, cube.edge_mm);
+    for bad in [0.0, f64::NAN, -1.0] {
+        for options in [
+            CalibrationOptions {
+                edge_sigma_px: bad,
+                ..CalibrationOptions::default()
+            },
+            CalibrationOptions {
+                position_sigma_mm: bad,
+                ..CalibrationOptions::default()
+            },
+            CalibrationOptions {
+                focal_sigma: bad,
+                ..CalibrationOptions::default()
+            },
+        ] {
+            let result = calibrate_rig(&rig, &cube, &observations, &[], &options);
+            assert_eq!(result.err(), Some(CalibrationError::BadOptions));
+        }
+    }
+}
+
+#[test]
+fn a_view_with_too_few_lines_is_reported_and_keeps_its_orientation() {
+    let cube = CubeSpec::default();
+    let rig = rig_of(calibration_views(), N_BK7, 1.0);
+    let mut observations = exact_observations(&rig, cube.edge_mm);
+    // View 3 gives one line only: two residuals for seven unknowns.
+    observations[3].lines.truncate(1);
+    let outcome = calibrate_rig(
+        &rig,
+        &cube,
+        &observations,
+        &[],
+        &CalibrationOptions::default(),
+    )
+    .expect("a calibration");
+    assert!(
+        outcome.warnings.iter().any(|text| text.contains("view 4")),
+        "{:?}",
+        outcome.warnings
+    );
+    // The weak prior holds its rotation where the line leaves it free.
+    let turned = DVec3::from_array(outcome.rig.views[3].forward)
+        .angle_between(DVec3::from_array(rig.views[3].forward))
+        .to_degrees();
+    assert!(turned < 1.0, "{turned} degrees");
+}
+
+#[test]
+fn a_finished_pass_one_survives_a_pass_two_without_diagonal_edges() {
+    let cube = CubeSpec::default();
+    let rig = rig_of(calibration_views(), N_BK7, 1.0);
+    let observations = exact_observations(&rig, cube.edge_mm);
+    // One click line in one view: no edge has two views through the glass.
+    let lonely = [DiagonalLine {
+        edge: 0,
+        view: 0,
+        pixels: vec![[1000.0, 700.0], [1010.0, 700.0], [1020.0, 700.0]],
+    }];
+    let outcome = calibrate_rig(
+        &rig,
+        &cube,
+        &observations,
+        &lonely,
+        &CalibrationOptions::default(),
+    )
+    .expect("pass 1 is kept");
+    assert!(outcome.diagonal.is_none());
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .any(|text| text.contains("coated diagonal")),
+        "{:?}",
+        outcome.warnings
     );
 }

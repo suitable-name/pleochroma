@@ -3,19 +3,19 @@ import { RenderJobsModel } from "../../models/render_jobs.slint";
 import { KitButton, KitGlass, KitIcon, KitIcons } from "../kit/kit.slint";
 import { WrappedNote } from "../export_dialog/wrapped_note.slint";
 
-// The Load Job View banner: top centre of the live view while `RenderJobsModel.job_view_id >= 0`,
-// mounted from `components/gem_viewport.slint`. It says whose view the live view shows ("Showing the
-// view of job 3", then the design and the material), holds the two actions (Back to my view,
+// The Load Job View banner: top centre of the viewport while `RenderJobsModel.job_view_id >= 0`,
+// mounted from `components/solid_viewport/banners.slint`. It says whose view the picture shows
+// ("Showing the view of job 3", then the design and the material), holds the two actions (Back to my view,
 // Update Job from This View), and lists what Rust noted about the view: a missing HDR map, a value
 // the controls could only show clamped, and while Update is off the reason it is off.
 //
-// Below 800 px of live-view width the banner is compact: the subtitle drops and Update moves to a
+// Below 800 px of viewport width the banner is compact: the subtitle drops and Update moves to a
 // second line. Notes beyond the first collapse into one line.
 export component JobViewBanner inherits KitGlass {
     // The most width the banner may take (the host's width less its margins).
     in property <length> avail: 720px;
 
-    // `avail` is the live view's width less its 24 px of margins.
+    // `avail` is the viewport's width less its 24 px of margins.
     property <bool> compact: root.avail < 776px;
     // On a window so narrow that the title and Back to my view cannot share a line, Back moves down
     // beside Update, stacked above it.

@@ -35,7 +35,8 @@ use std::{
 };
 
 use super::{
-    catalogue::{ChromophoreCatalogue, ChromophoreData, HostData, species_element},
+    catalogue::{ChromophoreCatalogue, ChromophoreData, HostData},
+    fermi::{self, FermiInput, FermiMode},
     recipe::{ColorRecipe, ResolvedBands},
     resolve::{Removal, apply_treatments, effective_concentration, resolve},
 };
@@ -120,7 +121,17 @@ pub struct SolveRequest<'a> {
     pub locked: &'a [(String, f64)],
     /// Treatment policy.
     pub treatments: TreatmentPolicy<'a>,
+    /// Growth chemistry of the solved recipe (a host with a Fermi model). With the Fermi level
+    /// following the dopants the solve alternates between amounts at a frozen Fermi level and the
+    /// Fermi level of those amounts ([`FERMI_ROUNDS`] rounds at most); a fixed Fermi level is
+    /// solved in one pass. `None`: the fixed valence split, as for every other host.
+    pub fermi: Option<FermiInput>,
 }
+
+/// Rounds of the alternating growth-chemistry solve (plan D9).
+pub const FERMI_ROUNDS: usize = 5;
+/// Fermi-level change (eV) below which the alternating solve has settled.
+const FERMI_SETTLED_EV: f64 = 0.01;
 
 impl<'a> SolveRequest<'a> {
     /// A natural-only, single-target request without locks.
@@ -134,6 +145,7 @@ impl<'a> SolveRequest<'a> {
             ref_path_mm,
             locked: &[],
             treatments: TreatmentPolicy::NaturalOnly,
+            fermi: None,
         }
     }
 }
@@ -191,7 +203,12 @@ pub fn solve_physics_with(
     req: &SolveRequest<'_>,
     cancel: &AtomicBool,
 ) -> Result<SolveResult, Cancelled> {
-    let Some(host) = catalogue.host(req.host_id) else {
+    // An unknown host, or a reference path that is not finite and positive (every residual would
+    // be NaN, or the stone colorless or brighter than white): nothing to search.
+    let host = catalogue
+        .host(req.host_id)
+        .filter(|_| req.ref_path_mm.is_finite() && req.ref_path_mm > 0.0);
+    let Some(host) = host else {
         return Ok(SolveResult {
             recipe: ColorRecipe::new(req.host_id, catalogue.data_version),
             achieved: BodyColor {
@@ -214,7 +231,74 @@ pub fn solve_physics_with(
         req.dual_weight,
         req.ref_path_mm,
     );
+    if let (Some(input), Some(_)) = (req.fermi, &host.fermi)
+        && matches!(input.mode, FermiMode::FromDopants)
+    {
+        return solve_following_the_fermi_level(catalogue, host, req, input, &ctx);
+    }
     Search::new(catalogue, host, req, &ctx).run()
+}
+
+/// The growth-chemistry solve with the Fermi level following the dopants: solve the amounts
+/// at a frozen Fermi level (a linear problem, as without growth chemistry), move the Fermi level
+/// to the one those amounts give, and repeat until it settles or [`FERMI_ROUNDS`] are spent. The
+/// result is re-scored with the Fermi level following its own amounts, so its color and
+/// `reachable` are what the stone renders.
+fn solve_following_the_fermi_level(
+    catalogue: &ChromophoreCatalogue,
+    host: &HostData,
+    req: &SolveRequest<'_>,
+    input: FermiInput,
+    ctx: &Ctx<'_>,
+) -> Result<SolveResult, Cancelled> {
+    let following = |mut recipe: ColorRecipe| {
+        recipe.fermi = Some(input);
+        recipe
+    };
+    let mut locked = ColorRecipe::new(&host.id, catalogue.data_version);
+    for (id, v) in req.locked {
+        locked.set_amount(id, *v);
+    }
+    let ef_of = |recipe: ColorRecipe| {
+        fermi::recipe_state(catalogue, &following(recipe)).map(|s| s.natural_ef_ev)
+    };
+    let mut ef =
+        ef_of(locked).unwrap_or_else(|| host.fermi.as_ref().map_or(0.0, |f| f.reference_ef_ev));
+    let mut last: Option<SolveResult> = None;
+    for _ in 0..FERMI_ROUNDS {
+        let frozen = SolveRequest {
+            fermi: Some(FermiInput {
+                mode: FermiMode::Fixed { ef_ev: ef },
+                ..input
+            }),
+            ..*req
+        };
+        let res = Search::new(catalogue, host, &frozen, ctx).run()?;
+        let next = ef_of(res.recipe.clone()).unwrap_or(ef);
+        let settled = (next - ef).abs() < FERMI_SETTLED_EV;
+        last = Some(res);
+        ef = next;
+        if settled {
+            break;
+        }
+    }
+    let Some(mut res) = last else {
+        return Search::new(catalogue, host, req, ctx).run();
+    };
+    res.recipe = following(res.recipe);
+    let search = Search::new(catalogue, host, req, ctx);
+    if let Ok((tensor, _)) = resolve(&res.recipe, catalogue) {
+        res.recipe.resolved_bands = ResolvedBands::from_tensor(&tensor);
+    }
+    if let Some((r, d65)) = search.exact_residual(&res.recipe) {
+        let (de, de_a, metric) = ctx.metrics(&r);
+        res.delta_e = de;
+        res.delta_e_a = de_a;
+        res.reachable = metric <= ACCEPT_DE;
+        res.achieved = d65;
+    }
+    res.evals = ctx.evals();
+    Ok(res)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -363,7 +447,8 @@ impl<'a> Ctx<'a> {
 /// An IVCT pair chromophore whose weight follows its pairing law (evaluated per call).
 struct PairTerm<'h> {
     chromo: &'h ChromophoreData,
-    elements: [String; 2],
+    /// The elements the pair needs in the recipe (`ChromophoreData::pair_elements`).
+    elements: Vec<String>,
     spectrum: Vec<f64>,
 }
 
@@ -451,16 +536,10 @@ impl Model<'_> {
         if let (Some(host), Some(treated)) = (self.host, &self.treated) {
             for pair in &self.pairs {
                 let present = |id: &str| self.amounts.get(id).is_some_and(|v| *v > 0.0);
-                if !(present(&pair.elements[0]) && present(&pair.elements[1])) {
+                if !pair.elements.iter().all(|e| present(e)) {
                     continue;
                 }
-                let w = effective_concentration(
-                    host,
-                    pair.chromo,
-                    &self.amounts,
-                    &treated.split,
-                    &treated.created,
-                );
+                let w = effective_concentration(host, pair.chromo, &self.amounts, treated);
                 if w.is_finite() && w > 0.0 {
                     for (a, s) in self.scratch.iter_mut().zip(&pair.spectrum) {
                         *a += w * s;
@@ -673,12 +752,30 @@ impl<'a> Search<'a> {
         }
     }
 
+    /// Whether the search may add `id`: on a host with a Fermi model, a recipe without growth
+    /// chemistry keeps to the elements of the fixed split and the compensators (the Fermi-only
+    /// elements are dark there), and one with growth chemistry leaves the co-dopants out (they act
+    /// through the Fermi level).
+    fn searched(&self, id: &str) -> bool {
+        let Some(fermi) = &self.host.fermi else {
+            return true;
+        };
+        let Some(e) = fermi.element(id) else {
+            return true;
+        };
+        if self.req.fermi.is_some() {
+            return !e.co_dopant;
+        }
+        self.host.colors_without_growth_chemistry(id)
+    }
+
     fn run(&self) -> Result<SolveResult, Cancelled> {
         let free: Vec<String> = self
             .cat
             .selectable_elements(&self.host.id)
             .into_iter()
             .filter(|id| !self.locked.contains_key(id) && self.host.element_conc_max(id) > 0.0)
+            .filter(|id| self.searched(id))
             .collect();
 
         let mut best = self.baseline()?;
@@ -799,6 +896,7 @@ impl<'a> Search<'a> {
         let key = combo.join("+");
         let mut stub = ColorRecipe::new(&host.id, self.cat.data_version);
         stub.treatments = combo.to_vec();
+        stub.fermi = self.req.fermi;
         let len = self.modes * N;
 
         // Elements present: free subset and non-zero locks.
@@ -830,10 +928,11 @@ impl<'a> Search<'a> {
                     add_scaled(&mut base, &u, 1.0);
                 }
                 "ivct_pair" if chromo.partners.len() == 2 => {
-                    let elements = [
-                        species_element(&chromo.partners[0]).to_string(),
-                        species_element(&chromo.partners[1]).to_string(),
-                    ];
+                    let elements: Vec<String> = chromo
+                        .pair_elements()
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect();
                     if elements.iter().all(|e| present.iter().any(|(p, _)| p == e)) {
                         let spectrum =
                             self.unit_spectrum(&key, idx, treated0.removals.get(&chromo.id));
@@ -863,8 +962,7 @@ impl<'a> Search<'a> {
                 {
                     continue;
                 }
-                let k =
-                    effective_concentration(host, chromo, &probe, &treated.split, &treated.created);
+                let k = effective_concentration(host, chromo, &probe, &treated);
                 if k.is_finite() && k > 1e-12 {
                     let u = self.unit_spectrum(&key, idx, treated.removals.get(&chromo.id));
                     add_scaled(&mut spectrum, &u, k);
@@ -1056,6 +1154,7 @@ impl<'a> Search<'a> {
         let mut recipe = ColorRecipe::new(&self.host.id, self.cat.data_version);
         recipe.reference_path_mm = self.req.ref_path_mm;
         recipe.treatments = treatments.to_vec();
+        recipe.fermi = self.req.fermi;
         for (id, v) in &self.locked {
             recipe.set_amount(id, *v);
         }

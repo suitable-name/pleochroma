@@ -1,5 +1,5 @@
 //! At most one retained background Ray compiler/upload worker.
-use super::{PreparedRay, RayPrepKey, frame_scene};
+use super::{PreparedRay, RayPrepKey, ray_finishes, ray_scene};
 use crate::bridge::render_thread::gpu_backend::{BackendFrame, owned_frame::OwnedFrame};
 use pleochroma::renderer::{
     env_map::EnvironmentMap,
@@ -148,10 +148,11 @@ impl RayGpu {
                     .unwrap_or_else(WhittedGpuBackend::acquire)
             });
             let frame = owned.as_frame();
-            let upload =
-                backend.prepare_cancellable(&frame_scene(&frame), frame.tools, &prep, &|| {
-                    worker_cancel.load(Ordering::Acquire)
-                });
+            let finishes = ray_finishes(&frame);
+            let scene = ray_scene(&frame, &finishes);
+            let upload = backend.prepare_cancellable(&scene, frame.tools, &prep, &|| {
+                worker_cancel.load(Ordering::Acquire)
+            });
             Prepared {
                 key,
                 backend,
@@ -276,8 +277,9 @@ mod tests {
     }
 
     fn prepared(frame: &BackendFrame<'_>) -> PreparedRay {
+        let finishes = ray_finishes(frame);
         let prep = WhittedPrep::new(
-            &frame_scene(frame),
+            &ray_scene(frame, &finishes),
             frame.fluorescence,
             RayOptions::default(),
         )

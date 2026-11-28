@@ -1,6 +1,7 @@
 //! Physically based chromophore absorption modeling, recipe compilation, and inverse solving.
 
 pub mod catalogue;
+pub mod fermi;
 pub mod fluorescence;
 pub mod recipe;
 pub mod resolve;
@@ -10,6 +11,9 @@ pub use catalogue::{
     BandData, ChromophoreCatalogue, ChromophoreData, EDGE_DEFAULT_FWHM_CM1, EndMemberData,
     FluorescenceData, HostData, QuenchData, SidebandData, TreatmentData, TreatmentEffectData,
     garnet_optics, species_element, unit_is_valid,
+};
+pub use fermi::{
+    Atmosphere, FermiInput, FermiMode, FermiState, Growth, recipe_split, recipe_state,
 };
 pub use fluorescence::{
     EmitterReport, FluorescenceReport, GlowStrength, UV365_NM, UV395_NM, UvGlow,
@@ -45,7 +49,7 @@ mod tests {
     #[test]
     fn catalogue_loads_and_versions() {
         let cat = ChromophoreCatalogue::global();
-        assert_eq!(cat.data_version, 5);
+        assert_eq!(cat.data_version, 7);
         assert_ne!(cat.hosts.len(), 0, "the catalogue lists hosts");
         assert!(cat.host("corundum").is_some());
         assert!(cat.host("beryl").is_some());

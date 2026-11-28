@@ -81,15 +81,15 @@ pub(super) struct ExitPath {
 /// by the energy it actually delivers, rather than counting every surviving ray equally
 /// regardless of how much of its light made it through the entry and exit interfaces.
 pub(super) fn fresnel_transmittance(n1: f32, n2: f32, cos_i: f32, cos_t: f32) -> f32 {
-    let denom_s = n2.mul_add(cos_t, n1 * cos_i);
-    let denom_p = n2.mul_add(cos_i, n1 * cos_t);
+    let denom_s = n2 * cos_t + n1 * cos_i;
+    let denom_p = n2 * cos_i + n1 * cos_t;
     // Denominators vanish only at grazing incidence, where reflectance already tends
     // to 1 (T -> 0); zero transmittance there is safe (no 0/0 NaN) and physically correct.
     if denom_s.abs() < 1e-6 || denom_p.abs() < 1e-6 {
         return 0.0;
     }
-    let rs = (n2.mul_add(-cos_t, n1 * cos_i) / denom_s).powi(2);
-    let rp = (n2.mul_add(-cos_i, n1 * cos_t) / denom_p).powi(2);
+    let rs = ((n1 * cos_i - n2 * cos_t) / denom_s).powi(2);
+    let rp = ((n1 * cos_t - n2 * cos_i) / denom_p).powi(2);
     let r = f32::midpoint(rs, rp);
     (1.0 - r).clamp(0.0, 1.0)
 }
@@ -117,7 +117,14 @@ pub(super) struct StoneArena<'a> {
     /// plain one, bit for bit. `PreparedEval::stone` always leaves it `None`; only the face-up
     /// tone pass asks for the frame (`PreparedEval::stone_with_principal`).
     pub(super) principal: Option<PrincipalFrame>,
+    /// How far past a hit, in model units, the next interior segment starts: the stone's
+    /// girdle half-width times [`SELF_INTERSECTION_OFFSET`].
+    pub(super) offset: f32,
 }
+
+/// The self-intersection offset of an interior segment, in girdle half-widths, so it scales
+/// with the size the design was solved at.
+pub(super) const SELF_INTERSECTION_OFFSET: f32 = 1e-4;
 
 impl StoneArena<'_> {
     /// First surface `ray` meets; see [`intersect_stone_soa`].
@@ -231,7 +238,7 @@ impl Escape {
 /// facet's normal turned to face the stone (see the `frosted` module). `crossed` means the
 /// ray leaves; otherwise it scatters back into the stone.
 fn frosted_interior(hit: InteriorHit, index: f32, seed: u32) -> FrostedEvent {
-    let sin2_t = (index * index) * hit.cos_theta.mul_add(-hit.cos_theta, 1.0);
+    let sin2_t = (index * index) * (1.0 - hit.cos_theta * hit.cos_theta);
     // Bounce 0 is the entry event; interior hit `k` is event `k + 1`.
     frosted_event(
         (index, 1.0),
@@ -291,7 +298,7 @@ pub(super) fn trace_entry(
     }
     note_reason(&mut detail, ExtinctionReason::BounceBudget);
     let seed = path_seed(entry.point, entry.dir);
-    let sin2_t = (1.0 / (index * index)) * entry.cos_i.mul_add(-entry.cos_i, 1.0);
+    let sin2_t = (1.0 / (index * index)) * (1.0 - entry.cos_i * entry.cos_i);
     let event = frosted_event(
         (1.0, index),
         entry.cos_i,
@@ -303,7 +310,7 @@ pub(super) fn trace_entry(
     if event.crossed {
         return trace_interior(
             Interior {
-                hit_point: entry.point + event.dir * 1e-4,
+                hit_point: entry.point + event.dir * stone.offset,
                 dir: event.dir,
                 entry_transmittance: 1.0,
                 seed,
@@ -352,7 +359,7 @@ fn trace_wavelength_detail(
     };
     trace_interior(
         Interior {
-            hit_point: entry_point + curr_dir * 1e-4,
+            hit_point: entry_point + curr_dir * stone.offset,
             dir: curr_dir,
             entry_transmittance,
             seed,
@@ -375,13 +382,12 @@ pub(super) fn refract_into(
     cos_i: f32,
     index: f32,
 ) -> Option<(Vec3, f32)> {
-    let sin2_t = (1.0 / (index * index)) * cos_i.mul_add(-cos_i, 1.0);
+    let sin2_t = (1.0 / (index * index)) * (1.0 - cos_i * cos_i);
     if sin2_t > 1.0 {
         return None;
     }
     let cos_t = (1.0 - sin2_t).sqrt();
-    let dir =
-        ((1.0 / index) * incoming + (1.0 / index).mul_add(cos_i, -cos_t) * n_entry).normalize();
+    let dir = ((1.0 / index) * incoming + ((1.0 / index) * cos_i - cos_t) * n_entry).normalize();
     Some((dir, cos_t))
 }
 
@@ -403,7 +409,7 @@ pub(super) fn trace_interior(
     mut detail: Option<&mut RayDetail>,
 ) -> RayFate {
     // `(index, travel direction)` of a ray with wave normal `k`: constant for an isotropic ray.
-    let state = |k: Vec3| mode.map_or((index, k), |m| (m.index_at(k), m.ray_dir(k)));
+    let state = |k: Vec3| mode.map_or((index, k), |m| m.state(k));
     let mut curr_dir = start.dir;
     let mut hit_point = start.hit_point;
     let (mut index, mut ray_dir) = state(curr_dir);
@@ -441,14 +447,14 @@ pub(super) fn trace_interior(
                 |m| m.principal_weights(frame.axes(), curr_dir),
             );
             for (slot, weight) in principal_path.iter_mut().zip(weights) {
-                *slot = next_rec.t.mul_add(weight, *slot);
+                *slot += next_rec.t * weight;
             }
         }
         let next_point = inside_ray.origin + next_rec.t * inside_ray.dir;
         let n_out = next_rec.normal; // outward-pointing facet normal
 
         let cos_theta = curr_dir.dot(n_out).clamp(0.0, 1.0);
-        let sin_theta = cos_theta.mul_add(-cos_theta, 1.0).max(0.0).sqrt();
+        let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
         let hit = InteriorHit {
             n_out,
             dir: curr_dir,
@@ -464,17 +470,17 @@ pub(super) fn trace_interior(
             };
             curr_dir = dir;
             (index, ray_dir) = state(curr_dir);
-            hit_point = next_point + ray_dir * 1e-4;
+            hit_point = next_point + ray_dir * stone.offset;
             continue;
         }
 
         if sin_theta < sin_crit {
             // Refracts out of the stone (TIR failed)
-            let sin2_out = (index * index) * cos_theta.mul_add(-cos_theta, 1.0);
+            let sin2_out = (index * index) * (1.0 - cos_theta * cos_theta);
             if sin2_out <= 1.0 {
                 let cos_out = (1.0 - sin2_out).sqrt();
                 let out_dir =
-                    (index * curr_dir + index.mul_add(-cos_theta, cos_out) * n_out).normalize();
+                    (index * curr_dir + (cos_out - index * cos_theta) * n_out).normalize();
                 escape.record(
                     hit,
                     out_dir,
@@ -489,7 +495,7 @@ pub(super) fn trace_interior(
         // Total Internal Reflection (TIR)
         curr_dir = (curr_dir - 2.0 * cos_theta * n_out).normalize();
         (index, ray_dir) = state(curr_dir);
-        hit_point = next_point + ray_dir * 1e-4;
+        hit_point = next_point + ray_dir * stone.offset;
         if let Some(d) = detail.as_deref_mut() {
             d.bounces = bounce + 1;
         }

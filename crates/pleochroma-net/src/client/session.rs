@@ -1,32 +1,102 @@
-//! Wires the write and read sides of one render session together.
+//! The write side of one render session: the request writers.
 //!
-//! The write side (`RenderRequest`/`CANCEL`) and the read side (the [`StreamEvent`]
-//! reply stream, driven through an [`Accumulator`]).
+//! A reply stream is read with [`messages::read_stream_event`] and applied to an
+//! [`Accumulator`] by the caller, which owns its read loop (the apps keep the accumulator
+//! behind a mutex shared with the sending thread, because [`Accumulator::begin_request`] must
+//! run from whichever thread sends the request, exactly once per `RenderRequest`, at send
+//! time and not at first-reply time -- see its doc comment).
 //!
-//! # Why this is two independent halves, not one call
+//! # Borrowed writers
 //!
-//! [`run_client_session`] blocks reading [`StreamEvent`]s for as long as the connection
-//! stays open, while [`send_cancel`]/[`send_render_request`] need to be callable from
-//! elsewhere (a UI thread reacting to the user dragging the stone again) at any time,
-//! including mid-blocking-read. A real `TcpStream` supports this split via
-//! `TcpStream::try_clone` -- one clone goes to [`run_client_session`] as the reader, the
-//! other stays with whoever decides when to cancel or pipeline the next request. This
-//! module doesn't assume a socket (both halves are generic over `Read`/`Write`
-//! independently), but is written to compose that way.
-//!
-//! [`run_client_session`] takes the [`Accumulator`] by `&mut` rather than owning it: the
-//! caller also needs `Accumulator::begin_request` to run synchronously, from whichever
-//! thread sends the request, exactly once per `RenderRequest` -- at send time, not at
-//! first-reply time (see [`Accumulator::begin_request`]'s doc comment).
+//! The request writers serialise their request in place as the matching [`ClientMessage`]
+//! variant (a borrowing `Tagged` wrapper); they do not clone the request (a scene is large)
+//! to box it into the enum first. The variant indices are pinned by this module's tests
+//! against the enum.
 
-use super::{
-    ClientError,
-    accumulate::{Accumulator, ApplyOutcome},
-};
-use crate::messages::{self, Cancel, ClientMessage, ErrorMsg, Stats, StreamEvent};
-use std::io::{Read, Write};
+use super::ClientError;
+#[cfg(doc)]
+use super::accumulate::Accumulator;
+#[cfg(doc)]
+use crate::messages::StreamEvent;
+use crate::messages::{self, Cancel, ClientMessage};
+use serde::{Serialize, Serializer};
+#[cfg(feature = "render")]
+use std::io::Read;
+use std::io::Write;
 
-/// Sends a `RenderRequest` -- the client's `-> RENDER`.
+#[cfg(test)]
+mod tests;
+
+/// The postcard index of [`ClientMessage::Library`].
+const LIBRARY_VARIANT: u32 = 1;
+/// The postcard index of `ClientMessage::RenderRequest`.
+#[cfg(feature = "render")]
+const RENDER_REQUEST_VARIANT: u32 = 2;
+/// The postcard index of `ClientMessage::TiltCurvesRequest`.
+#[cfg(feature = "render")]
+const TILT_CURVES_VARIANT: u32 = 3;
+/// The postcard index of `ClientMessage::FinalImageRequest`.
+#[cfg(feature = "render")]
+const FINAL_IMAGE_VARIANT: u32 = 5;
+/// The postcard index of `ClientMessage::RiRangeRequest`.
+#[cfg(feature = "render")]
+const RI_RANGE_VARIANT: u32 = 13;
+
+/// A request borrowed as the [`ClientMessage`] variant at `index`: serialises to the same
+/// bytes as `ClientMessage::Variant(Box::new(request.clone()))` without the clone.
+struct Tagged<'a, T> {
+    index: u32,
+    name: &'static str,
+    body: &'a T,
+}
+
+impl<T: Serialize> Serialize for Tagged<'_, T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_newtype_variant("ClientMessage", self.index, self.name, self.body)
+    }
+}
+
+/// Writes `body` as the `ClientMessage` variant `name` at postcard index `index`.
+///
+/// A request is a control message: one whose encoding is over
+/// [`crate::framing::MAX_CONTROL_FRAME_LEN`] is refused before anything is written, because
+/// every reader would refuse the frame and close the connection.
+fn write_tagged<W: Write, T: Serialize>(
+    writer: &mut W,
+    index: u32,
+    name: &'static str,
+    body: &T,
+) -> Result<(), ClientError> {
+    messages::write_control_message(writer, &Tagged { index, name, body })?;
+    Ok(())
+}
+
+/// Sends the zones of a zoned scene ahead of its request (they are `serde(skip)` in the
+/// scene; see `crate::messages::zoning`). A scene without zones sends nothing. A zoned scene
+/// for a peer without the zoning capability sends nothing and is refused.
+#[cfg(feature = "render")]
+fn write_zones_first<W: Write>(
+    writer: &mut W,
+    request_id: u32,
+    scene: &crate::scene::SceneState,
+    peer_zoning: bool,
+) -> Result<(), ClientError> {
+    let Some(payload) = crate::messages::ZoningPayload::for_scene(request_id, scene) else {
+        return Ok(());
+    };
+    if !peer_zoning {
+        return Err(ClientError::PeerLacksZoning);
+    }
+    messages::write_zoning_payload(writer, &payload)?;
+    Ok(())
+}
+
+/// Sends a `RenderRequest` -- the client's `-> RENDER` -- to a peer whose `WELCOME` advertised
+/// the zoning capability (`peer_zoning`, [`crate::messages::Welcome::zoning`]) or did not.
+///
+/// A zoned scene is preceded by its zones; for a peer without the capability, a zoned scene is
+/// refused with [`ClientError::PeerLacksZoning`] before anything is written, because that peer
+/// cannot decode the zones and would render the stone without them.
 ///
 /// Callers MUST call [`Accumulator::begin_request`] with `request.request_id` before or
 /// immediately after this returns, before any reply for it can possibly be processed --
@@ -39,31 +109,22 @@ use std::io::{Read, Write};
 ///
 /// # Errors
 ///
-/// Returns [`ClientError::Net`] if writing fails.
+/// Returns [`ClientError::PeerLacksZoning`] as above, or [`ClientError::Net`] if writing
+/// fails.
 #[cfg(feature = "render")]
-pub fn send_render_request<W: Write>(
+pub fn send_render_request_for_peer<W: Write>(
     writer: &mut W,
     request: &crate::messages::RenderRequest,
+    peer_zoning: bool,
 ) -> Result<(), ClientError> {
-    // A zoned scene is preceded by its zones (they are `serde(skip)` in the
-    // scene). The caller has checked `Welcome::zoning`; see `crate::messages::zoning`.
-    if let Some(payload) =
-        crate::messages::ZoningPayload::for_scene(request.request_id, &request.scene)
-    {
-        messages::write_zoning_payload(writer, &payload)?;
-    }
-    messages::write_message(
-        writer,
-        &ClientMessage::RenderRequest(Box::new(request.clone())),
-    )?;
-    Ok(())
+    write_zones_first(writer, request.request_id, &request.scene, peer_zoning)?;
+    write_tagged(writer, RENDER_REQUEST_VARIANT, "RenderRequest", request)
 }
 
 /// Sends a `PING`.
 ///
-/// The answer arrives as [`StreamEvent::Pong`] with the same `nonce`, reported by
-/// [`run_client_session`] as [`SessionUpdate::Pong`]. Only compiled under this crate's
-/// `render` feature, like the variant itself.
+/// The answer arrives as [`StreamEvent::Pong`] with the same `nonce`. Only compiled under this
+/// crate's `render` feature, like the variant itself.
 ///
 /// # Errors
 ///
@@ -74,7 +135,8 @@ pub fn send_ping<W: Write>(writer: &mut W, nonce: u64) -> Result<(), ClientError
     Ok(())
 }
 
-/// Sends a `FINAL_IMAGE_REQUEST`.
+/// Sends a `FINAL_IMAGE_REQUEST` to a peer that does or does not speak zoning, as
+/// [`send_render_request_for_peer`] does for a `RenderRequest`.
 ///
 /// See `crate::messages::final_image` for the reply sequence. Call
 /// [`Accumulator::begin_request`] with its `request_id` first, as for a `RenderRequest`;
@@ -83,24 +145,16 @@ pub fn send_ping<W: Write>(writer: &mut W, nonce: u64) -> Result<(), ClientError
 ///
 /// # Errors
 ///
-/// Returns [`ClientError::Net`] if writing fails.
+/// Returns [`ClientError::PeerLacksZoning`] for a zoned scene and a peer without the
+/// capability, or [`ClientError::Net`] if writing fails.
 #[cfg(feature = "render")]
-pub fn send_final_image_request<W: Write>(
+pub fn send_final_image_request_for_peer<W: Write>(
     writer: &mut W,
     request: &crate::messages::FinalImageRequest,
+    peer_zoning: bool,
 ) -> Result<(), ClientError> {
-    // As in `send_render_request`: the zones of a zoned scene go first.
-    #[cfg(feature = "render")]
-    if let Some(payload) =
-        crate::messages::ZoningPayload::for_scene(request.request_id, &request.scene)
-    {
-        messages::write_zoning_payload(writer, &payload)?;
-    }
-    messages::write_message(
-        writer,
-        &ClientMessage::FinalImageRequest(Box::new(request.clone())),
-    )?;
-    Ok(())
+    write_zones_first(writer, request.request_id, &request.scene, peer_zoning)?;
+    write_tagged(writer, FINAL_IMAGE_VARIANT, "FinalImageRequest", request)
 }
 
 /// Sends the asset a server asked for with `NEED_ASSET` (HDR environment maps).
@@ -117,6 +171,25 @@ pub fn send_final_image_request<W: Write>(
 #[cfg(feature = "render")]
 pub fn send_asset<W: Write>(writer: &mut W, bytes: &[u8]) -> Result<(), ClientError> {
     messages::write_asset_message(writer, bytes)?;
+    Ok(())
+}
+
+/// [`send_asset`] for a caller that already holds the asset's hash (the name the server asked
+/// for), so the bytes are not hashed a second time.
+///
+/// `hash` must be the SHA-256 of `bytes`; the server refuses bytes that hash to anything else.
+/// `render`-feature only.
+///
+/// # Errors
+///
+/// As [`send_asset`].
+#[cfg(feature = "render")]
+pub fn send_asset_with_hash<W: Write>(
+    writer: &mut W,
+    bytes: &[u8],
+    hash: &messages::ContentHash,
+) -> Result<(), ClientError> {
+    messages::write_asset_message_with_hash(writer, bytes, hash)?;
     Ok(())
 }
 
@@ -173,15 +246,14 @@ pub fn send_contribution_with_link<W: Write>(
 
 /// Sends a `TILT_CURVES` request -- the client's `-> TiltCurvesRequest(...)`.
 ///
-/// Wraps `request` in the tagged [`ClientMessage::TiltCurvesRequest`] envelope, the way
-/// [`send_render_request`] wraps a `RenderRequest`. Only compiled under this crate's
+/// Writes `request` as the tagged [`ClientMessage::TiltCurvesRequest`] envelope, the way
+/// [`send_render_request_for_peer`] writes a `RenderRequest`. Only compiled under this crate's
 /// `render` feature -- check `crate::messages::Welcome::tilt_curves` before calling.
 ///
 /// The reply is a SINGLE [`crate::messages::TiltCurvesResponse`], read back with
-/// [`recv_tilt_curves_response`], never through [`run_client_session`]'s [`StreamEvent`]
-/// loop (scoped to `RENDER`'s progressive-reply shape). Mirrors
-/// [`send_library_request`]/[`crate::library::LibraryResponse`], not
-/// [`send_render_request`]/[`StreamEvent`].
+/// [`recv_tilt_curves_response`], never through the [`StreamEvent`] loop (scoped to `RENDER`'s
+/// progressive-reply shape). Mirrors [`send_library_request`]/[`crate::library::LibraryResponse`],
+/// not [`send_render_request_for_peer`]/[`StreamEvent`].
 ///
 /// # Errors
 ///
@@ -191,11 +263,7 @@ pub fn send_tilt_curves_request<W: Write>(
     writer: &mut W,
     request: &crate::messages::TiltCurvesRequest,
 ) -> Result<(), ClientError> {
-    messages::write_message(
-        writer,
-        &ClientMessage::TiltCurvesRequest(Box::new(request.clone())),
-    )?;
-    Ok(())
+    write_tagged(writer, TILT_CURVES_VARIANT, "TiltCurvesRequest", request)
 }
 
 /// Reads the single reply to a [`send_tilt_curves_request`] call.
@@ -215,12 +283,46 @@ pub fn recv_tilt_curves_response<R: Read>(
     Ok(messages::read_control_message(reader)?)
 }
 
+/// Sends an `RI_RANGE` request -- the client's `-> RiRangeRequest(...)`.
+///
+/// Writes `request` as the tagged [`ClientMessage::RiRangeRequest`] envelope, as
+/// [`send_tilt_curves_request`] does for tilt curves. Only compiled under this crate's `render`
+/// feature. The peer must speak the same `PROTOCOL_VERSION` and be render-capable (check
+/// `crate::messages::Welcome::tilt_curves`, which tracks `render.is_some()`). A build from before
+/// the request was added to this version is refused at the handshake by the build-hash check.
+///
+/// The reply is a SINGLE [`crate::messages::RiRangeResponse`], read back with
+/// [`recv_ri_range_response`].
+///
+/// # Errors
+///
+/// Returns [`ClientError::Net`] if writing fails.
+#[cfg(feature = "render")]
+pub fn send_ri_range_request<W: Write>(
+    writer: &mut W,
+    request: &crate::messages::RiRangeRequest,
+) -> Result<(), ClientError> {
+    write_tagged(writer, RI_RANGE_VARIANT, "RiRangeRequest", request)
+}
+
+/// Reads the single reply to a [`send_ri_range_request`] call: one blocking read of exactly one
+/// [`crate::messages::RiRangeResponse`], like [`recv_tilt_curves_response`].
+///
+/// # Errors
+///
+/// Returns [`ClientError::Net`] if reading or decoding fails.
+#[cfg(feature = "render")]
+pub fn recv_ri_range_response<R: Read>(
+    reader: &mut R,
+) -> Result<crate::messages::RiRangeResponse, ClientError> {
+    Ok(messages::read_control_message(reader)?)
+}
+
 /// Sends a [`crate::library::LibraryRequest`] -- the client's `-> Library(...)`.
 ///
 /// Always available, regardless of this crate's `render` feature. A reply arrives as a
 /// single [`crate::library::LibraryResponse`] via `crate::messages::read_message`, not
-/// through [`run_client_session`]'s `StreamEvent` loop -- library requests are
-/// request/response, never streamed.
+/// through a [`StreamEvent`] loop -- library requests are request/response, never streamed.
 ///
 /// # Errors
 ///
@@ -229,15 +331,14 @@ pub fn send_library_request<W: Write>(
     writer: &mut W,
     request: &crate::library::LibraryRequest,
 ) -> Result<(), ClientError> {
-    messages::write_message(writer, &ClientMessage::Library(Box::new(request.clone())))?;
-    Ok(())
+    write_tagged(writer, LIBRARY_VARIANT, "Library", request)
 }
 
 /// Sends a `CANCEL` for `request_id` -- the client's `-> CANCEL`.
 ///
 /// Does not touch any [`Accumulator`]; it naturally stops accepting payload for this
 /// epoch once [`Accumulator::begin_request`] is next called for a different id, which
-/// is the caller's responsibility, same as after [`send_render_request`].
+/// is the caller's responsibility, same as after [`send_render_request_for_peer`].
 ///
 /// # Errors
 ///
@@ -245,613 +346,4 @@ pub fn send_library_request<W: Write>(
 pub fn send_cancel<W: Write>(writer: &mut W, request_id: u32) -> Result<(), ClientError> {
     messages::write_message(writer, &ClientMessage::Cancel(Cancel { request_id }))?;
     Ok(())
-}
-
-/// One [`StreamEvent`] processed by [`run_client_session`].
-///
-/// Carries enough context (the event's `request_id`, where it has one) for a caller to
-/// decide what to do -- update a progress bar, redraw a preview, surface an error toast
-/// -- without separately tracking epochs itself; [`Accumulator`] has already done that
-/// gating by the time this reaches the caller.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SessionUpdate {
-    /// A `FRAME` delta for the current epoch was summed into the accumulator.
-    /// [`Accumulator::buffer`] already reflects it.
-    Frame { request_id: u32, samples_done: u32 },
-    /// A `PREVIEW` snapshot for the current epoch replaced
-    /// [`Accumulator::last_preview`]. Display-only -- see that method's doc comment.
-    Preview { request_id: u32 },
-    /// A `PROGRESS` ping for the current epoch.
-    Progress { request_id: u32, samples_done: u32 },
-    /// A `PREPARING` notice for the current epoch: the server is building its shader cache
-    /// and has traced nothing yet, `done` of `total` steps (`total == 0`: unknown). Proof of
-    /// life like `Progress`; a caller shows "preparing" text and keeps its stall deadline
-    /// moving.
-    Preparing {
-        request_id: u32,
-        done: u32,
-        total: u32,
-    },
-    /// `DONE` for the current epoch.
-    Done {
-        request_id: u32,
-        cancelled: bool,
-        stats: Stats,
-    },
-    /// The worker rejected the request outright -- never epoch-gated, since `ERROR`
-    /// carries no `request_id` of its own.
-    WorkerError(ErrorMsg),
-    /// A payload arrived for a `request_id` that does not match the accumulator's
-    /// current epoch -- correctly dropped. Surfaced only so a caller can log it at
-    /// debug level; no action is expected.
-    StaleDropped { request_id: u32 },
-    /// A `DISPLAY_FRAME` for the current epoch replaced
-    /// [`Accumulator::last_display_frame`].
-    DisplayFrame { request_id: u32 },
-    /// The current epoch's `FINAL_IMAGE` is in [`Accumulator::final_image`].
-    FinalImage { request_id: u32 },
-    /// A `PONG` answering the `PING` with this `nonce`.
-    Pong { nonce: u64 },
-    /// The server's render capability changed since `WELCOME`.
-    CapabilityChanged {
-        render: Option<crate::messages::RenderCapability>,
-    },
-    /// The server needs the asset with this SHA-256 before it proceeds --
-    /// answer with [`send_asset`] on the write side.
-    NeedAsset { content_hash: [u8; 32] },
-}
-
-fn to_update(event: &StreamEvent, outcome: ApplyOutcome) -> SessionUpdate {
-    match outcome {
-        ApplyOutcome::FrameSummed { samples_done } => {
-            let StreamEvent::Frame(h) = event else {
-                unreachable!("FrameSummed only ever comes from applying a Frame event")
-            };
-            SessionUpdate::Frame {
-                request_id: h.request_id,
-                samples_done,
-            }
-        }
-        ApplyOutcome::PreviewReplaced => {
-            let StreamEvent::Preview(h) = event else {
-                unreachable!("PreviewReplaced only ever comes from applying a Preview event")
-            };
-            SessionUpdate::Preview {
-                request_id: h.request_id,
-            }
-        }
-        ApplyOutcome::Progress { samples_done } => {
-            let StreamEvent::Progress(p) = event else {
-                unreachable!("Progress outcome only ever comes from applying a Progress event")
-            };
-            SessionUpdate::Progress {
-                request_id: p.request_id,
-                samples_done,
-            }
-        }
-        ApplyOutcome::Preparing { done, total } => {
-            let StreamEvent::Preparing(p) = event else {
-                unreachable!("Preparing outcome only ever comes from applying a Preparing event")
-            };
-            SessionUpdate::Preparing {
-                request_id: p.request_id,
-                done,
-                total,
-            }
-        }
-        ApplyOutcome::Done { cancelled } => {
-            let StreamEvent::Done(d) = event else {
-                unreachable!("Done outcome only ever comes from applying a Done event")
-            };
-            SessionUpdate::Done {
-                request_id: d.request_id,
-                cancelled,
-                stats: d.stats,
-            }
-        }
-        ApplyOutcome::WorkerError => {
-            let StreamEvent::Error(e) = event else {
-                unreachable!("WorkerError outcome only ever comes from applying an Error event")
-            };
-            SessionUpdate::WorkerError(e.clone())
-        }
-        ApplyOutcome::StaleDropped => {
-            let Some(request_id) = event.request_id() else {
-                unreachable!("request-less events are never epoch-gated, so never StaleDropped")
-            };
-            SessionUpdate::StaleDropped { request_id }
-        }
-        ApplyOutcome::DisplayFrameReplaced | ApplyOutcome::FinalImageReceived => {
-            let request_id = event
-                .request_id()
-                .expect("picture events always carry a request_id");
-            if outcome == ApplyOutcome::DisplayFrameReplaced {
-                SessionUpdate::DisplayFrame { request_id }
-            } else {
-                SessionUpdate::FinalImage { request_id }
-            }
-        }
-        ApplyOutcome::Pong { nonce } => SessionUpdate::Pong { nonce },
-        ApplyOutcome::NeedAsset { content_hash } => SessionUpdate::NeedAsset { content_hash },
-        ApplyOutcome::CapabilityChanged => {
-            let StreamEvent::CapabilityChanged { render } = event else {
-                unreachable!("CapabilityChanged only ever comes from a CapabilityChanged event")
-            };
-            SessionUpdate::CapabilityChanged {
-                render: render.clone(),
-            }
-        }
-    }
-}
-
-/// Drives `accumulator` from whatever `reader` sends for as long as the connection
-/// stays open.
-///
-/// Runs across as many pipelined `RenderRequest`s as the caller sends on the write side.
-/// Every [`StreamEvent`] read is applied via [`Accumulator::apply`] and reported to
-/// `on_update`.
-///
-/// Returns `Ok(())` on a clean EOF at a frame boundary, the normal way this loop ends (the
-/// peer closed the connection). A connection that ends inside a frame is an error
-/// ([`crate::framing::FramingError::TruncatedFrame`]).
-///
-/// There is no other way to stop this loop from the inside: a blocking read cannot notice a
-/// "please stop" short of the connection closing. A caller that wants to stop early shuts
-/// down the underlying stream from another thread (e.g. `TcpStream::shutdown`), which
-/// unblocks the read with an I/O error. A caller doing this deliberately should treat that
-/// error as expected.
-///
-/// # Errors
-///
-/// Returns [`ClientError::Net`] for a transport-level failure other than a clean EOF between
-/// frames, or [`ClientError::Radiance`] if a `FRAME`/`PREVIEW` payload fails to decode.
-pub fn run_client_session<R: Read>(
-    reader: &mut R,
-    accumulator: &mut Accumulator,
-    mut on_update: impl FnMut(SessionUpdate),
-) -> Result<(), ClientError> {
-    loop {
-        let (event, payload) = match messages::read_stream_event(reader) {
-            Ok(v) => v,
-            Err(messages::NetError::Framing(crate::framing::FramingError::Io(e)))
-                if e.kind() == std::io::ErrorKind::UnexpectedEof =>
-            {
-                return Ok(());
-            }
-            Err(e) => return Err(e.into()),
-        };
-
-        let outcome = accumulator.apply(&event, payload.as_deref())?;
-        on_update(to_update(&event, outcome));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        client::accumulate::ApplyOutcome,
-        messages::{Done, FrameHeader, write_stream_event},
-        radiance,
-    };
-    use glam::Vec3;
-    use std::io::Cursor;
-
-    #[cfg(feature = "render")]
-    fn tiny_scene() -> crate::SceneState {
-        use pleochroma::{
-            geometry::cuts::StandardGemCuts,
-            optics::{materials::GemMaterial, raytracer::LightingPreset},
-        };
-        crate::SceneState {
-            engine: pleochroma::renderer::engine::EngineSpec::default(),
-            width: 2,
-            height: 2,
-            yaw: 0.4,
-            camera_roll: 0.0,
-            stone_shadow: false,
-            tray_reflection: 0.0,
-            hdr_orientation: pleochroma::renderer::env_map::HdrOrientation::default(),
-            estimator: pleochroma::optics::raytracer::Estimator::Branching,
-            pitch: 0.3,
-            distance: 3.0,
-            light_yaw: 0.85,
-            light_pitch: 0.95,
-            exposure: 1.0,
-            max_bounces: 4,
-            lighting_preset: LightingPreset::Daylight,
-            material: GemMaterial::diamond(),
-            planes: StandardGemCuts::standard_round_brilliant(),
-            girdle_frosted: false,
-            backdrop: 0.0,
-            environment: crate::scene::SceneEnvironment::Studio,
-            surface_glare: 1.0,
-            tools: Vec::new(),
-            fluorescence: pleochroma::optics::fluorescence::Fluorescence::default(),
-            head_shadow_deg: 16.0,
-            frosted_planes: Vec::new(),
-            effects: crate::scene::effects::SceneEffects::default(),
-            camera_pan: [0.0, 0.0],
-            stone_pose: [0.0, 0.0, 0.0],
-        }
-    }
-
-    #[cfg(feature = "render")]
-    fn render_request(request_id: u32) -> crate::messages::RenderRequest {
-        use crate::messages::{PreviewConfig, RequestIntent, StreamConfig, TransferMode};
-        crate::messages::RenderRequest {
-            request_id,
-            scene: tiny_scene(),
-            first_sample: 0,
-            samples: 4,
-            stream: StreamConfig {
-                transfer_mode: TransferMode::LiveProgressive,
-                cadence_ms: 50,
-                preview: Some(PreviewConfig {
-                    width: 1,
-                    height: 1,
-                }),
-            },
-            intent: RequestIntent::Interactive,
-        }
-    }
-
-    /// Connection-level events reach `on_update` through the session loop, ahead of (and
-    /// independent of) any request epoch.
-    #[test]
-    fn run_client_session_reports_pong_and_capability_changed() {
-        let mut wire = Vec::new();
-        write_stream_event(&mut wire, &StreamEvent::Pong { nonce: 5 }, None).unwrap();
-        write_stream_event(
-            &mut wire,
-            &StreamEvent::CapabilityChanged { render: None },
-            None,
-        )
-        .unwrap();
-        let mut acc = Accumulator::new(1, 1);
-        let mut updates = Vec::new();
-        run_client_session(&mut Cursor::new(wire), &mut acc, |u| updates.push(u)).unwrap();
-        assert_eq!(
-            updates,
-            vec![
-                SessionUpdate::Pong { nonce: 5 },
-                SessionUpdate::CapabilityChanged { render: None },
-            ]
-        );
-    }
-
-    #[cfg(feature = "render")]
-    #[test]
-    fn send_render_request_wraps_it_in_the_tagged_client_message_envelope() {
-        let mut buf = Vec::new();
-        send_render_request(&mut buf, &render_request(9)).unwrap();
-        let mut cursor = Cursor::new(buf);
-        let decoded: ClientMessage = messages::read_message(&mut cursor).unwrap();
-        assert!(matches!(
-            decoded,
-            ClientMessage::RenderRequest(r) if r.request_id == 9
-        ));
-    }
-
-    /// A zoned scene's zones go first, then the unchanged request; an unzoned scene sends the
-    /// request alone, exactly as a default build does.
-    #[cfg(feature = "render")]
-    #[test]
-    fn a_zoned_request_is_preceded_by_its_zoning_payload() {
-        use pleochroma::optics::{
-            absorption::AbsorptionTensor,
-            zoning::{ZoneAbsorption, ZonedAbsorption},
-        };
-        let mut request = render_request(11);
-        request.scene.material =
-            request
-                .scene
-                .material
-                .with_zoning(ZonedAbsorption::new(ZoneAbsorption::per_mm(
-                    AbsorptionTensor::isotropic(vec![]),
-                )));
-        let mut buf = Vec::new();
-        send_render_request(&mut buf, &request).unwrap();
-        let mut cursor = Cursor::new(buf);
-        let first: ClientMessage = messages::read_message(&mut cursor).unwrap();
-        let second: ClientMessage = messages::read_message(&mut cursor).unwrap();
-        assert!(matches!(
-            first,
-            ClientMessage::ZoningPayload(p) if p.request_id == 11
-        ));
-        assert!(matches!(
-            second,
-            ClientMessage::RenderRequest(r) if r.request_id == 11
-        ));
-
-        let mut plain = Vec::new();
-        send_render_request(&mut plain, &render_request(12)).unwrap();
-        let mut cursor = Cursor::new(plain);
-        let only: ClientMessage = messages::read_message(&mut cursor).unwrap();
-        assert!(matches!(only, ClientMessage::RenderRequest(_)));
-        assert_eq!(
-            usize::try_from(cursor.position()).unwrap(),
-            cursor.get_ref().len()
-        );
-    }
-
-    #[cfg(feature = "render")]
-    #[test]
-    fn send_tilt_curves_request_wraps_it_in_the_tagged_client_message_envelope() {
-        let request = crate::messages::TiltCurvesRequest {
-            request_id: 9,
-            scene: tiny_scene(),
-        };
-        let mut buf = Vec::new();
-        send_tilt_curves_request(&mut buf, &request).unwrap();
-        let mut cursor = Cursor::new(buf);
-        let decoded: ClientMessage = messages::read_message(&mut cursor).unwrap();
-        assert!(matches!(
-            decoded,
-            ClientMessage::TiltCurvesRequest(r) if r.request_id == 9
-        ));
-    }
-
-    #[cfg(feature = "render")]
-    #[test]
-    fn recv_tilt_curves_response_reads_back_each_variant() {
-        use crate::messages::{AxisTiltCurves, TiltCurvesResponse, TiltCurvesResult};
-
-        let axis = AxisTiltCurves {
-            brilliance_pct: vec![1.0; 181],
-            extinction_pct: vec![2.0; 181],
-            windowing_pct: vec![3.0; 181],
-        };
-        for response in [
-            TiltCurvesResponse::Curves(Box::new(TiltCurvesResult {
-                request_id: 9,
-                axes: [axis.clone(), axis.clone(), axis.clone(), axis],
-            })),
-            TiltCurvesResponse::Cancelled { request_id: 9 },
-            TiltCurvesResponse::Error(ErrorMsg {
-                code: 2,
-                message: "scene.planes must not be empty".to_string(),
-                request_id: None,
-            }),
-        ] {
-            let mut buf = Vec::new();
-            messages::write_message(&mut buf, &response).unwrap();
-            let mut cursor = Cursor::new(buf);
-            let decoded = recv_tilt_curves_response(&mut cursor).unwrap();
-            assert_eq!(decoded, response);
-        }
-    }
-
-    #[test]
-    fn send_cancel_wraps_the_request_id_in_the_tagged_envelope() {
-        let mut buf = Vec::new();
-        send_cancel(&mut buf, 9).unwrap();
-        let mut cursor = Cursor::new(buf);
-        let decoded: ClientMessage = messages::read_message(&mut cursor).unwrap();
-        assert_eq!(decoded, ClientMessage::Cancel(Cancel { request_id: 9 }));
-    }
-
-    #[test]
-    fn send_library_request_wraps_it_in_the_tagged_client_message_envelope() {
-        let mut buf = Vec::new();
-        send_library_request(&mut buf, &crate::library::LibraryRequest::FilterOptions).unwrap();
-        let mut cursor = Cursor::new(buf);
-        let decoded: ClientMessage = messages::read_message(&mut cursor).unwrap();
-        assert_eq!(
-            decoded,
-            ClientMessage::Library(Box::new(crate::library::LibraryRequest::FilterOptions))
-        );
-    }
-
-    #[test]
-    fn run_client_session_returns_ok_on_clean_eof_with_no_events() {
-        let mut cursor = Cursor::new(Vec::new());
-        let mut acc = Accumulator::new(2, 2);
-        let mut updates = Vec::new();
-        run_client_session(&mut cursor, &mut acc, |u| updates.push(u)).unwrap();
-        assert_eq!(updates.len(), 0);
-    }
-
-    /// End-to-end version of `Accumulator`'s own epoch tests: a scripted reply stream
-    /// carrying a cancelled request's leftover FRAME/DONE, immediately followed by a
-    /// pipelined request's own FRAME/DONE. Proves the reader loop, not just
-    /// `Accumulator` in isolation, honors the epoch rule.
-    #[test]
-    fn stale_events_from_a_cancelled_request_are_dropped_while_the_pipelined_ones_apply() {
-        let pixel_count = 4usize;
-        let mut wire = Vec::new();
-
-        // Epoch 1's leftovers: already in flight when the write-side thread sent
-        // CANCEL/RenderRequest(2) and called `begin_request(2)`, so by the time this
-        // reader loop processes them the accumulator's current epoch is already 2.
-        let delta1 = vec![Vec3::splat(1.0); pixel_count];
-        let bytes1 = radiance::encode(&delta1);
-        let header1 = FrameHeader::for_payload(1, 0, 2, &bytes1);
-        write_stream_event(&mut wire, &StreamEvent::Frame(header1), Some(&bytes1)).unwrap();
-        write_stream_event(
-            &mut wire,
-            &StreamEvent::Done(Done {
-                request_id: 1,
-                cancelled: true,
-                stats: Stats {
-                    samples_done: 2,
-                    requested_cadence_ms: 50,
-                    effective_cadence_ms: 0,
-                    reclaimed_samples: 0,
-                },
-            }),
-            None,
-        )
-        .unwrap();
-
-        // Epoch 2: the pipelined request's own FRAME + DONE.
-        let delta2 = vec![Vec3::splat(9.0); pixel_count];
-        let bytes2 = radiance::encode(&delta2);
-        let header2 = FrameHeader::for_payload(2, 0, 4, &bytes2);
-        write_stream_event(&mut wire, &StreamEvent::Frame(header2), Some(&bytes2)).unwrap();
-        write_stream_event(
-            &mut wire,
-            &StreamEvent::Done(Done {
-                request_id: 2,
-                cancelled: false,
-                stats: Stats {
-                    samples_done: 4,
-                    requested_cadence_ms: 50,
-                    effective_cadence_ms: 20,
-                    reclaimed_samples: 0,
-                },
-            }),
-            None,
-        )
-        .unwrap();
-
-        let mut cursor = Cursor::new(wire);
-        let mut acc = Accumulator::new(2, 2);
-        acc.begin_request(2); // write-side thread already moved on to epoch 2
-
-        let mut updates = Vec::new();
-        run_client_session(&mut cursor, &mut acc, |u| updates.push(u)).unwrap();
-
-        assert_eq!(
-            updates,
-            vec![
-                SessionUpdate::StaleDropped { request_id: 1 },
-                SessionUpdate::StaleDropped { request_id: 1 },
-                SessionUpdate::Frame {
-                    request_id: 2,
-                    samples_done: 4
-                },
-                SessionUpdate::Done {
-                    request_id: 2,
-                    cancelled: false,
-                    stats: Stats {
-                        samples_done: 4,
-                        requested_cadence_ms: 50,
-                        effective_cadence_ms: 20,
-                        reclaimed_samples: 0
-                    }
-                },
-            ]
-        );
-
-        // Only epoch 2's delta (9.0 per pixel) reflects in the buffer, never epoch 1's.
-        for v in acc.buffer() {
-            assert!((*v - Vec3::splat(9.0)).length() < 1e-6);
-        }
-    }
-
-    #[test]
-    fn run_client_session_reports_preview_progress_and_worker_error() {
-        let mut wire = Vec::new();
-        let preview_buf = vec![Vec3::splat(3.0); 1];
-        let preview_bytes = radiance::encode(&preview_buf);
-        let preview_header =
-            crate::messages::PreviewHeader::for_payload(1, 1, 1, 2, &preview_bytes);
-        write_stream_event(
-            &mut wire,
-            &StreamEvent::Preview(preview_header),
-            Some(&preview_bytes),
-        )
-        .unwrap();
-        write_stream_event(
-            &mut wire,
-            &StreamEvent::Progress(crate::messages::Progress {
-                request_id: 1,
-                samples_done: 2,
-            }),
-            None,
-        )
-        .unwrap();
-        write_stream_event(
-            &mut wire,
-            &StreamEvent::Error(ErrorMsg {
-                code: 3,
-                message: "internal error while tracing this request".to_string(),
-                request_id: None,
-            }),
-            None,
-        )
-        .unwrap();
-
-        let mut cursor = Cursor::new(wire);
-        let mut acc = Accumulator::new(2, 2);
-        acc.begin_request(1);
-        let mut updates = Vec::new();
-        run_client_session(&mut cursor, &mut acc, |u| updates.push(u)).unwrap();
-
-        assert_eq!(
-            updates,
-            vec![
-                SessionUpdate::Preview { request_id: 1 },
-                SessionUpdate::Progress {
-                    request_id: 1,
-                    samples_done: 2
-                },
-                SessionUpdate::WorkerError(ErrorMsg {
-                    code: 3,
-                    message: "internal error while tracing this request".to_string(),
-                    request_id: None,
-                }),
-            ]
-        );
-    }
-
-    /// `PREPARING` reaches `on_update` as liveness with its counts, ahead of any sample, and
-    /// a stale epoch's notice is dropped.
-    #[test]
-    fn run_client_session_reports_preparing_as_liveness() {
-        let mut wire = Vec::new();
-        for (request_id, done, total) in [(1, 0, 40), (1, 12, 40), (0, 5, 40)] {
-            write_stream_event(
-                &mut wire,
-                &StreamEvent::Preparing(crate::messages::Preparing {
-                    request_id,
-                    done,
-                    total,
-                }),
-                None,
-            )
-            .unwrap();
-        }
-
-        let mut cursor = Cursor::new(wire);
-        let mut acc = Accumulator::new(1, 1);
-        acc.begin_request(1);
-        let mut updates = Vec::new();
-        run_client_session(&mut cursor, &mut acc, |u| updates.push(u)).unwrap();
-
-        assert_eq!(
-            updates,
-            vec![
-                SessionUpdate::Preparing {
-                    request_id: 1,
-                    done: 0,
-                    total: 40
-                },
-                SessionUpdate::Preparing {
-                    request_id: 1,
-                    done: 12,
-                    total: 40
-                },
-                SessionUpdate::StaleDropped { request_id: 0 },
-            ]
-        );
-    }
-
-    #[test]
-    fn apply_outcome_variants_are_exhaustively_reachable_via_to_update() {
-        // Guards `to_update`'s `unreachable!` arms against drifting out of sync with
-        // `Accumulator::apply`.
-        let mut acc = Accumulator::new(1, 1);
-        acc.begin_request(1);
-        let (event, bytes) = {
-            let buf = vec![Vec3::ONE; 1];
-            let bytes = radiance::encode(&buf);
-            let header = FrameHeader::for_payload(1, 0, 1, &bytes);
-            (StreamEvent::Frame(header), bytes)
-        };
-        let outcome = acc.apply(&event, Some(&bytes)).unwrap();
-        assert!(matches!(outcome, ApplyOutcome::FrameSummed { .. }));
-        let _ = to_update(&event, outcome);
-    }
 }

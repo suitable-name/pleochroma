@@ -141,7 +141,7 @@ export component EmptyState inherits Rectangle {
 
                 // Start from a library design -- shows the library, puts the cursor in its
                 // search box and explains, in the hint line under the cards, how to open the
-                // chosen design into the editor with the existing Load Selected button.
+                // chosen design into the editor with a click on its row.
                 // Locked with the other file actions while a guide has them locked.
                 StartCard {
                     x: 180px;
@@ -150,7 +150,7 @@ export component EmptyState inherits Rectangle {
                     body: "Pick a design from the library and open it in the editor.";
                     label: "Start from a Library Design";
                     hint: GuideModel.allows_file_ops()
-                        ? "Go to the library list so you can pick a design and open it here with Load Selected."
+                        ? "Go to the library list so you can pick a design and open it here with a click."
                         : GuideModel.locked_hint;
                     enabled: GuideModel.allows_file_ops();
                     dim_opacity: GuideModel.allows_file_ops() ? 1.0 : 0.55;
@@ -251,7 +251,7 @@ export component EmptyState inherits Rectangle {
             alignment: center;
             Text {
                 max-width: 480px;
-                text: "Type a name in the search box at the top of the window, click a design in the list on the left, then click Load Selected on the command bar.";
+                text: "Type a name in the search box at the top of the window, then click a design in the list on the left to open it.";
                 font-size: 10px;
                 color: Theme.accent-cyan;
                 horizontal-alignment: center;

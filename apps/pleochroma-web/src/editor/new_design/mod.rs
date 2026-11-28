@@ -251,10 +251,10 @@ fn install_template(ctx: &Ctx, choice: &NewDesignChoice) {
     }
     install_session(ctx, session, name);
     if let Some(message) = created.adaptation.message() {
-        let kind = if created.adaptation.adapted() {
-            MessageKind::Info
-        } else {
+        let kind = if created.adaptation.refused() {
             MessageKind::Warning
+        } else {
+            MessageKind::Info
         };
         show_message(ctx, kind, &message);
     }

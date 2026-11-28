@@ -6,9 +6,8 @@
 //! word.
 
 use pleochroma_cut_core::{
-    CutSheetRow, Design, Edit, History, MaterialSelection, PreformSpec, RemapRounding,
-    ScheduleState, TierFrosting,
-    native::{DesignExtras, design_from_str, design_to_string},
+    CutSheetRow, Design, Edit, History, PreformSpec, RemapRounding, ScheduleState, TierFrosting,
+    native::design_from_str,
 };
 use pleochroma_formats::{
     asc::AscSchedule,
@@ -18,50 +17,14 @@ use pleochroma_formats::{
     },
 };
 
-/// A five-tier round brilliant on a 16-tooth gear: girdle, two pavilion tiers, two crown tiers,
-/// four facets each. Tier 1 is `-42` degrees at `0 4 8 12`, tier 2 is `-38` at `2 6 10 14`,
-/// tier 3 is `32` at `0 4 8 12`, tier 4 is `40` at `2 6 10 14`.
-fn fixture() -> Design {
-    const ASC: &str = "GemCad 5.0\n\
-         g 16 0.0\n\
-         y 4 n\n\
-         I 1.54\n\
-         a 90.000000 1.00000000 0 4 8 12 G Set girdle thickness\n\
-         a -42.000000 0.60000000 0 4 8 12 P1 Set stone size\n\
-         a -38.000000 0.55000000 2 6 10 14 P2 Set stone size\n\
-         a 32.000000 0.45000000 0 4 8 12 C1 Set stone size\n\
-         a 40.000000 0.40000000 2 6 10 14 C2 Set stone size\n";
-    let schedule = pleochroma_formats::asc::parse_asc(ASC).expect("fixture .asc must parse");
-    let mut design = Design::from_asc_schedule(PreformSpec::block(2.0, 1.0, 2.0), &schedule);
-    design.girdle_diameter_mm = Some(6.5);
-    design.material = MaterialSelection {
-        name: Some("Diamond".to_string()),
-        specific_gravity_override: None,
-        refractive_index_override: Some(1.54),
-        body_color_override: None,
-        body_color_bands_override: None,
-        absorption_path_scale_override: None,
-        color_pattern_override: None,
-        color_variant_override: None,
-    };
-    design.ensure_tier_ids();
-    design
-}
+mod common;
+
+use common::{fixture, native_text, version_lines};
 
 fn set(design: &mut Design, index: usize, frosting: Option<TierFrosting>) -> Edit {
     design
         .apply_edit(Edit::SetTierFrosting { index, frosting })
         .expect("the tier exists")
-}
-
-fn native_text(design: &Design) -> String {
-    design_to_string(design, None, &DesignExtras::default()).expect("the design saves")
-}
-
-fn version_lines(text: &str) -> Vec<&str> {
-    text.lines()
-        .filter(|line| line.starts_with("version"))
-        .collect()
 }
 
 // ---- the edit ----
@@ -406,19 +369,100 @@ fn a_partial_arrangement_marks_the_same_planes_by_value() {
     assert_eq!(polished.frosted_planes_in(&solved, &planes).len(), 0);
 }
 
+#[test]
+fn a_partial_arrangement_marks_only_the_frosted_planes_it_holds() {
+    let mut design = fixture();
+    set(&mut design, 3, Some(TierFrosting::Tier));
+    let solved = design.solve().expect("solves");
+    let whole = design.frosted_planes_from_solved(&solved);
+    assert_eq!(whole.len(), 4);
+
+    // The stone cut through tier 2 does not hold tier 3 yet.
+    let before = design.planes_through_tier(&solved, 2);
+    assert!(
+        design.frosted_planes_in(&solved, &before).is_empty(),
+        "tier 3 is not frosted before it is cut"
+    );
+
+    // Through tier 3 it holds all four, at the places the whole stone has them (a prefix).
+    let through = design.planes_through_tier(&solved, 3);
+    assert_eq!(design.frosted_planes_in(&solved, &through), whole);
+
+    // Without the preform and the first tier, the four planes slide down by the planes cut off.
+    let dropped = design.preform.planes().len() + 4;
+    let tail: Vec<_> = design.planes_from_solved(&solved)[dropped..].to_vec();
+    let expected: Vec<u32> = whole
+        .iter()
+        .map(|&i| u32::try_from(i as usize - dropped).expect("fits"))
+        .collect();
+    assert_eq!(design.frosted_planes_in(&solved, &tail), expected);
+}
+
+#[test]
+fn the_gear_position_and_zero_are_one_facet_for_frosting() {
+    // The fixture's gear has 16 teeth, so 16 is the position 0 (tier 1 has a facet there).
+    let mut design = fixture();
+    let solved = design.solve().expect("solves");
+    set(&mut design, 1, Some(TierFrosting::Facets(vec![16.0])));
+    assert!(design.tier_has_frosting(1));
+    assert_eq!(design.tier_frosting_text(1), "Frosted: 1 of 4");
+    assert_eq!(design.frosted_planes_from_solved(&solved).len(), 1);
+
+    // Toggling the facet by either name unfrosts it.
+    assert_eq!(design.frosting_with_facet_toggled(1, 0.0), None);
+    assert_eq!(design.frosting_with_facet_toggled(1, 16.0), None);
+}
+
+#[test]
+fn a_frosting_of_positions_the_tier_no_longer_has_frosts_nothing() {
+    let mut design = fixture();
+    // Tier 1's facets are at 0 4 8 12; position 5 names none of them.
+    set(&mut design, 1, Some(TierFrosting::Facets(vec![5.0])));
+    assert!(!design.tier_has_frosting(1));
+    assert!(!design.has_frosting());
+    assert_eq!(design.tier_frosting_text(1), "");
+    assert_eq!(design.asc_frosting_note(), None);
+
+    // A tier that does have a frosted facet is counted.
+    set(&mut design, 3, Some(TierFrosting::Facets(vec![4.0])));
+    assert!(design.has_frosting());
+    assert!(
+        design
+            .asc_frosting_note()
+            .is_some_and(|note| note.contains("1 frosted tier "))
+    );
+}
+
+#[test]
+fn a_gcs_that_frosts_every_facet_singly_is_the_whole_tier() {
+    let mut design = fixture();
+    design.apply_imported_frosting(&[(1, GcsTierFrosting::Facets(vec![0, 1, 2, 3]))]);
+    assert_eq!(design.tier_frosting(1), Some(&TierFrosting::Tier));
+    // Some of the facets stay a list of positions.
+    design.apply_imported_frosting(&[(1, GcsTierFrosting::Facets(vec![0, 2]))]);
+    assert_eq!(
+        design.tier_frosting(1),
+        Some(&TierFrosting::Facets(vec![0.0, 8.0]))
+    );
+}
+
 // ---- the cutting sheet ----
 
 #[test]
 fn the_cutting_sheet_says_frosted_and_only_for_frosted_tiers() {
     let mut design = fixture();
     let solved = design.solve().expect("solves");
-    let plain = design.cutting_sheet(&solved);
+    let plain = design
+        .try_cutting_sheet(&solved)
+        .expect("the solve has one entry per tier");
     assert!(plain.rows.iter().all(|row| row.frosting.is_none()));
     assert!(!plain.to_text().contains("Frosted"));
 
     set(&mut design, 1, Some(TierFrosting::Tier));
     set(&mut design, 3, Some(TierFrosting::Facets(vec![4.0, 12.0])));
-    let sheet = design.cutting_sheet(&solved);
+    let sheet = design
+        .try_cutting_sheet(&solved)
+        .expect("the solve has one entry per tier");
     let frosted: Vec<_> = sheet.rows.iter().filter(|r| r.frosting.is_some()).collect();
     assert_eq!(frosted.len(), 2);
     let whole = frosted

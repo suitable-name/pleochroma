@@ -24,10 +24,9 @@ pub(super) fn refresh_material(
     let row = db
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .get_custom_materials()
-        .unwrap_or_default()
-        .into_iter()
-        .find(|row| row.name.eq_ignore_ascii_case(name));
+        .get_custom_material(name)
+        .ok()
+        .flatten();
     let Some(row) = row else {
         return;
     };

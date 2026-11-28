@@ -46,7 +46,7 @@ impl Film<'_> {
     }
 
     pub(crate) fn film_compare_table(&mut self, visual: bool) -> Result<(), String> {
-        // Compare is an item of the command bar's Baseline menu ("Compare with Snapshot…", read
+        // Compare is an item of the command bar's Baseline menu ("Compare…", read
         // out as "Compare"): the menu button is pressed first, unless the menu is already open.
         // The target `compare_button` falls back to the menu button while the menu is closed.
         let role = uiprobe::AccessibleRole::Button;

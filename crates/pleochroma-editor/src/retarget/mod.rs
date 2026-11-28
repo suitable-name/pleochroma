@@ -13,8 +13,10 @@
 //!
 //! The desktop dialog uses the richer pieces on top of that:
 //!
-//! - [`plan`]: [`build_plan`] is the cheap synchronous half (which tiers move, the
-//!   guarded new angles, the per-row margin and risk). Nothing in it solves the design.
+//! - [`plan`]: [`build_shift_plan`] is the cheap synchronous half (how far the pavilion has
+//!   to move, which tiers move, the guarded new angles, the per-row margin and risk).
+//!   Nothing in it solves the design. [`build_plan`] is the same plan for the whole change
+//!   of the critical angle.
 //! - [`check`]: the half that needs a solved stone and runs on a worker thread. It
 //!   seeds the masts so every facet turns about its girdle corners, projects that
 //!   seed back onto the ORIGINAL meet network (the girdle keeps its outline and height),
@@ -32,10 +34,13 @@
 //!
 //! - [`RetargetMode::Shift`] (default; [`build_proposal`] additionally requires the
 //!   angle-only result to keep the original meets): every pavilion tier's angle moves by
-//!   `retarget_angle_deg`, which keeps that tier's margin over the critical angle
-//!   exactly fixed; every crown tier moves by [`CrownShift`]'s policy -- by default it
-//!   follows the pavilion's vertical stretch so the stone keeps its silhouette, with a
-//!   fraction of the shift or the critical-angle ratio as opt-ins. A shifted angle
+//!   the same part of the change of the critical angle, and only as far as safety asks
+//!   ([`plan::shift_part`]): until every pavilion facet has the margin over the target's
+//!   critical angle it had, or 2 degrees of it. `retarget_angle_deg` is the whole change,
+//!   which keeps every margin exactly; a move to a smaller critical angle needs none of
+//!   it and changes no angle. Every crown tier moves by [`CrownShift`]'s policy -- by
+//!   default it follows the pavilion's vertical stretch so the stone keeps its
+//!   silhouette, with a fraction of the shift or the critical-angle ratio as opt-ins. A shifted angle
 //!   never crosses the horizontal and stays within 1 to 89.5 degrees (see
 //!   `pleochroma_cut_core::optics_hints::guard_retargeted_angle_deg`). Flat tiers (the
 //!   table, the culet) are never changed: the plan lists them, the proposal does not.
@@ -60,12 +65,13 @@ use pleochroma::{
 };
 use pleochroma_cut_core::{
     AngleChange, Design, DesignSolveError, Edit, OptimizeConfig, ResolvedMaterial, Risk,
-    SearchHooks, critical_angle_deg, optics_hints::is_horizontal_angle_deg,
+    SearchHooks, critical_angle_deg, is_horizontal_angle,
 };
 
 pub mod anchors;
 pub mod check;
 pub mod keep_meets;
+pub mod look;
 pub mod metrics;
 pub mod plan;
 pub mod refit;
@@ -77,7 +83,7 @@ pub mod view;
 
 pub use anchors::{AnchorChange, apply_with_anchors};
 pub use check::GirdleAllowance;
-pub use plan::{PlanRow, RetargetPlan, build_plan};
+pub use plan::{PlanRow, RetargetPlan, build_plan, build_shift_plan};
 
 /// How a crown tier's angle follows the pavilion critical-angle shift.
 ///
@@ -256,9 +262,7 @@ fn shifted_angle(
 pub fn retarget_scope(design: &Design) -> (Vec<usize>, Vec<Block>) {
     let blocks = classify_blocks(&design.meet_tier_inputs());
     let scope = (0..design.tiers.len())
-        .filter(|&i| {
-            blocks[i] != Block::Girdle && !is_horizontal_angle_deg(design.tiers[i].angle_deg)
-        })
+        .filter(|&i| blocks[i] != Block::Girdle && !is_horizontal_angle(design.tiers[i].angle_deg))
         .collect();
     (scope, blocks)
 }
@@ -362,7 +366,7 @@ pub fn build_notes(
     }
     if matches!(mode, RetargetMode::Optimize(_)) {
         notes.push(
-            "Optimize mode seeds from the critical-angle shift, then searches free tiers only; anchored tiers keep their seeded angle."
+            "Optimize mode searches the free crown and pavilion tiers, starting from the design as it is."
                 .to_string(),
         );
     }
@@ -428,7 +432,9 @@ fn build_proposal_impl(
         pleochroma_cut_core::meet_preservation::MeetPreservationBaseline::capture(design)
             .map_err(|e| RetargetError::Solve(DesignSolveError::Preservation(e)))?;
     let proposal = match mode {
-        RetargetMode::Shift => plan::build_plan_from(design, n_from, target, crown).proposal(),
+        RetargetMode::Shift => {
+            plan::build_shift_plan_from(design, n_from, target, crown).proposal()
+        }
         RetargetMode::Optimize(config) => {
             // Every pavilion/crown tier that moves, in schedule order. Girdle tiers and
             // flat tiers are never part of this set -- not filtered out later, never
@@ -443,13 +449,9 @@ fn build_proposal_impl(
             RetargetProposal {
                 rows: plan::legacy_rows(design, &entries, target.n_d),
                 target: target.clone(),
-                notes: build_notes(
-                    mode,
-                    n_from,
-                    target.n_d,
-                    crown,
-                    plan::pavilion_stretch(design, n_from, target.n_d),
-                ),
+                // The search starts from the design as it is and scales no crown, so the
+                // crown-follows note does not apply: no stretch is passed.
+                notes: build_notes(mode, n_from, target.n_d, crown, 1.0),
             }
         }
     };

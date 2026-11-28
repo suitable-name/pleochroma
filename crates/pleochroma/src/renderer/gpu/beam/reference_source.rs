@@ -33,6 +33,7 @@
 //!   event passes it) and read by the finalize hook. Not the spare lanes of `EwRayCore`: a
 //!   `bitcast<f32>` of a `u32` risks NaN or denormal canonicalisation.
 
+#[cfg(test)]
 use std::sync::OnceLock;
 
 use super::kept::{KEPT_STORAGE_BUFFERS, kept_wgsl};
@@ -394,6 +395,7 @@ pub fn reference_kept_megakernel_for_live() -> Option<String> {
 /// The reference variant of the megakernel (`transport_main`), built once per process.
 ///
 /// `None` if any anchor drifted; callers decline.
+#[cfg(test)]
 #[must_use]
 pub fn reference_megakernel_source() -> Option<String> {
     static SOURCE: OnceLock<Option<String>> = OnceLock::new();
@@ -406,6 +408,7 @@ pub fn reference_megakernel_source() -> Option<String> {
 /// `EwKernel::ALL` order, built once per process.
 ///
 /// `None` if any anchor of any kernel drifted; callers decline.
+#[cfg(test)]
 #[must_use]
 pub fn reference_event_wavefront_sources() -> Option<Vec<(String, String)>> {
     static SOURCES: OnceLock<Option<Vec<(String, String)>>> = OnceLock::new();

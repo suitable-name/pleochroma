@@ -329,7 +329,7 @@ fn start_search(
         if checking {
             "Checking the change against the original meets..."
         } else {
-            "Seeding from the critical-angle shift, then searching..."
+            "Searching from the design as it is..."
         }
         .into(),
     );
@@ -497,10 +497,18 @@ fn apply(ctx: &Ctx) {
                 &design_state.session.design,
                 edit,
             );
+            // The tiers whose angle changes: none when the Shift has nothing to move (a
+            // material with a smaller critical angle), and Apply then changes the material only.
+            let moved = held
+                .proposal
+                .rows
+                .iter()
+                .filter(|row| row.new_angle.to_bits() != row.old_angle.to_bits())
+                .count();
             design_state
                 .session
                 .apply(edit)
-                .map(|_| (held.proposal.rows.len(), name))
+                .map(|_| (moved, name))
                 .map_err(Some)
         } else {
             Err(None)
@@ -511,11 +519,12 @@ fn apply(ctx: &Ctx) {
             next_epoch();
             model.set_is_open(false);
             finish(ctx, Dirty::All);
-            show_message(
-                ctx,
-                MessageKind::Success,
-                &format!("Retargeted {applied} tier(s) for {name}."),
-            );
+            let text = if applied == 0 {
+                format!("Changed the material to {name}. No angle had to move.")
+            } else {
+                format!("Retargeted {applied} tier(s) for {name}.")
+            };
+            show_message(ctx, MessageKind::Success, &text);
         }
         Err(None) => show_message(
             ctx,

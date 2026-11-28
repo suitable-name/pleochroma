@@ -15,7 +15,7 @@ extern "C" __global__ void classify_records(float* records,const float* poses,co
 }
 
 // One owner per face-up candidate visits returned rays in the reference offer order.
-// This preserves every f32 histogram/FMA rounding; compaction and f64 denominator
+// This preserves every f32 histogram/plain a*b+c rounding; compaction and f64 denominator
 // accumulation preserve the principal-ray list order. No ray records leave the GPU.
 extern "C" __global__ void compact_tone_paths(const float* records,const double* config,
  unsigned candidate_count,double* paths,double* metadata){
@@ -26,7 +26,7 @@ extern "C" __global__ void compact_tone_paths(const float* records,const double*
  double* output=paths+candidate*4096*5;double invalid=0;
  for(unsigned ray=begin;ray<end;ray++){const float* r=records+12*ray;if(r[0]==0)continue;total++;
   if(r[0]<0){invalid=1;continue;}if(r[0]!=4)continue;
-  float weight=share*r[1],length=r[2];weighted=fmaf(length,weight,weighted);weights+=weight;returned++;
+  float weight=share*r[1],length=r[2];weighted+=length*weight;weights+=weight;returned++;
   if(principal){if(count>=4096){invalid=1;continue;}double* p=output+5*count++;
    p[0]=(double)weight;p[1]=(double)r[3];p[2]=(double)r[4];p[3]=(double)r[5];p[4]=c[4];denominator+=(double)weight;
   }else {float ratio=length/width;unsigned bin=isnan(ratio)||ratio<=0?0:ratio>=127?127:(unsigned)ratio;bins[bin]+=weight;}

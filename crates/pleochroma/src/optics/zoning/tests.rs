@@ -1117,10 +1117,22 @@ fn validation_rejects_bad_units_bands_softness_and_frames() {
     );
 
     // Softness and frame.
-    for softness in [-0.1_f32, f32::NAN, f32::INFINITY] {
+    for softness in [
+        -0.1_f32,
+        f32::NAN,
+        f32::INFINITY,
+        f32::MIN_POSITIVE,
+        1e-7,
+        2e3,
+    ] {
         let mut z = ok.clone();
         z.boundary_softness_mm = softness;
-        assert_eq!(z.validate(), Err(ZoningError::BadSoftness));
+        assert_eq!(z.validate(), Err(ZoningError::BadSoftness), "{softness}");
+    }
+    for softness in [0.0_f32, 1e-6, 0.25, 1e3] {
+        let mut z = ok.clone();
+        z.boundary_softness_mm = softness;
+        assert_eq!(z.validate(), Ok(()), "{softness}");
     }
     let mut bad_rotation = ok.clone();
     bad_rotation.frame.rotation = DQuat::from_xyzw(0.0, 0.0, 0.0, 2.0);
@@ -1128,6 +1140,52 @@ fn validation_rejects_bad_units_bands_softness_and_frames() {
     let mut bad_translation = ok;
     bad_translation.frame.translation = DVec3::new(f64::NAN, 0.0, 0.0);
     assert_eq!(bad_translation.validate(), Err(ZoningError::BadFrame));
+}
+
+#[test]
+fn a_mesh_shell_with_an_index_out_of_range_does_not_panic_the_kernel() {
+    let (vertices, mut triangles) = cube_parts(DVec3::ZERO, 1.0);
+    triangles[0][1] = 9_999;
+    let z = one_zone(ZoneShape::MeshShell {
+        vertices,
+        triangles,
+    });
+    assert!(z.validate().is_err());
+    let kernel = ZoneKernel::new(&z);
+    let lengths = kernel.lengths(DVec3::new(-3.0, 0.1, 0.2), DVec3::new(3.0, 0.1, 0.2));
+    assert!(lengths.iter().all(|l| l.is_finite() && *l >= 0.0));
+    let _ = kernel.mesh_contains(0, DVec3::ZERO);
+}
+
+#[test]
+fn a_prism_depth_uses_the_side_normals_of_its_own_angles() {
+    let shape = ZoneShape::CoaxialPrism {
+        axis_point: DVec3::new(0.1, -0.2, 0.3),
+        axis_dir: unit(0.2, 1.0, -0.4),
+        n_sides: 6,
+        r_in: 0.2,
+        r_out: 1.1,
+        phase: 0.37,
+    };
+    let z = build(vec![shape.clone()], 0.15);
+    let kernel = ZoneKernel::new(&z);
+    let mut rng = Rng(11);
+    for _ in 0..50 {
+        let p = rng.point(1.5);
+        let want = depth_of(&shape, z.frame.inverse_point(p), false);
+        assert!((kernel.depth_at(0, p) - want).abs() < 1e-12, "{p}");
+    }
+}
+
+#[test]
+fn a_line_that_misses_a_mesh_shell_has_no_length_inside_it() {
+    let z = one_zone(cube_shape(DVec3::ZERO, 1.0));
+    let kernel = ZoneKernel::new(&z);
+    let miss = kernel.lengths(DVec3::new(-3.0, 5.0, 0.0), DVec3::new(3.0, 5.0, 0.0));
+    assert_eq!(miss[1], 0.0);
+    assert!((miss[0] - 6.0).abs() < 1e-12);
+    let hit = kernel.lengths(DVec3::new(-3.0, 0.1, 0.2), DVec3::new(3.0, 0.1, 0.2));
+    assert!((hit[1] - 2.0).abs() < 1e-12);
 }
 
 #[test]

@@ -126,7 +126,9 @@ fn grid_values(
 ///
 /// `marked` is the pixel the user clicked, if any; the result then carries the distance to it,
 /// the reprojection error. `None` when the view does not exist, the target is behind the camera
-/// or no ray near it enters the stone.
+/// or no ray near it enters the stone. The scene's rig must be validated
+/// ([`RigProfile::validate`](super::rig::RigProfile::validate)); the search traces thousands
+/// of rays and does not check it.
 #[must_use]
 pub fn reproject(
     scene: &Scene<'_>,
@@ -224,6 +226,7 @@ fn stone_window(scene: &Scene<'_>, view: usize) -> Option<(DVec2, DVec2)> {
 /// The search covers the box around the stone's projection in the photo. Each ghost is a local
 /// minimum of the distance found on a coarse grid and refined, so very faint or very narrow
 /// ghosts can be missed. Hollow markers at these pixels show which image a click may have hit.
+/// The scene's rig must be validated, as for [`reproject`].
 #[must_use]
 pub fn predict_ghosts(
     scene: &Scene<'_>,

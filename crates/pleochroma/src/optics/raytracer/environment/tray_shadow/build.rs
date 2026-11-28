@@ -5,12 +5,15 @@ use super::{
     TRAY_SHADOW_MODEL_VERSION, TrayShadowKey, TrayShadowMap, TrayShadowOff, TrayShadowQuality,
     gather::blocked_fraction,
     geometry::{StoneFrame, StoneHit},
-    lights::LightTable,
+    lights::{LightTable, lowest_light_pitch},
     photons::{Deposit, PhotonCtx, trace_chunk},
 };
 use crate::{
     geometry::tool::StoneGeometry,
-    optics::materials::{GemMaterial, material_fingerprint},
+    optics::{
+        materials::{GemMaterial, material_fingerprint},
+        raytracer::scattering::hg::clamped_sigma_s,
+    },
     render_setup::hash_geometry,
     renderer::whitted::tint::{bin_weights, binned_absorption_for},
 };
@@ -170,11 +173,6 @@ fn build_inner(
     settings: BuildSettings,
     #[cfg(test)] energy: Option<&mut [f64; TRAY_SHADOW_BANDS]>,
 ) -> Result<TrayShadowMap, TrayShadowOff> {
-    let BuildSettings {
-        resolution,
-        photons,
-        ..
-    } = settings;
     if input.preset.is_uv_lamp() {
         return Err(TrayShadowOff::UvLamp);
     }
@@ -184,7 +182,19 @@ fn build_inner(
     if cancel.load(Ordering::Relaxed) {
         return Err(TrayShadowOff::Cancelled);
     }
-    let frame = StoneFrame::new(input.geom)?;
+    let lowest_pitch = lowest_light_pitch(input.preset, input.yaw, input.pitch);
+    let frame = StoneFrame::for_light(input.geom, lowest_pitch)?;
+    // The map's resolution grows with its extent, so a long shadow keeps the texel size of a short
+    // one; the extent and the resolution reach the GPU through the map's header.
+    let settings = BuildSettings {
+        resolution: scaled_resolution(settings.resolution, frame.resolution_scale),
+        ..settings
+    };
+    let BuildSettings {
+        resolution,
+        photons,
+        ..
+    } = settings;
     let stone = StoneHit::new(input.geom);
     let gather = LightTable::gather(input.preset, input.yaw, input.pitch);
     let emission = LightTable::emission(input.preset, input.yaw, input.pitch);
@@ -209,7 +219,7 @@ fn build_inner(
         table: &emission,
         n,
         absorption: &absorption,
-        opaque_body: input.material.scattering_sigma_s > 0.0,
+        sigma_s: clamped_sigma_s(input.material.scattering_sigma_s),
         convex: input.geom.tools.is_empty(),
         max_bounces: input.max_bounces,
         weight: round_to_f32(weight),
@@ -264,6 +274,10 @@ fn build_inner(
 
 /// Combines the blocked fractions and filtered caustic into faded per-band ratios and their
 /// Ray-Traced RGB projections, one entry per texel.
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "the precompute has no GPU twin and no bit pin; a plain multiply-add avoids a library fma call on targets without the instruction"
+)]
 fn assemble_factors(
     caustic: &[f32],
     blocked: Vec<f32>,
@@ -277,12 +291,12 @@ fn assemble_factors(
         let u = -1.0 + (2 * (texel % side) + 1) as f32 / resolution as f32;
         let v = -1.0 + (2 * (texel / side) + 1) as f32 / resolution as f32;
         let edge = ((u.abs().max(v.abs()) - 0.85) / 0.15).clamp(0.0, 1.0);
-        let smooth = edge * edge * (-2.0_f32).mul_add(edge, 3.0);
+        let smooth = edge * edge * (-2.0_f32 * edge + 3.0);
         let fade = 1.0 - smooth;
         let mut texel_factors = [0.0; TRAY_SHADOW_BANDS];
         for (band, value) in texel_factors.iter_mut().enumerate() {
             let redirected = caustic[texel * TRAY_SHADOW_BANDS + band];
-            let factor = (redirected - blocked).mul_add(fade, 1.0);
+            let factor = (redirected - blocked) * fade + 1.0;
             factors.push(factor);
             *value = factor;
         }
@@ -292,12 +306,16 @@ fn assemble_factors(
 }
 
 /// Adds photons in chunk order, preserving every floating-point reduction across workers.
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "the precompute has no GPU twin and no bit pin; a plain multiply-add avoids a library fma call on targets without the instruction"
+)]
 fn splat(acc: &mut [f64], frame: &StoneFrame, resolution: u32, deposits: &[Deposit]) {
     let side = usize::try_from(resolution).expect("map resolution fits usize");
     for deposit in deposits {
         let half = 0.5 * resolution as f32;
-        let fx = ((deposit.x - frame.center[0]) / frame.half_extent + 1.0).mul_add(half, -0.5);
-        let fy = ((deposit.z - frame.center[1]) / frame.half_extent + 1.0).mul_add(half, -0.5);
+        let fx = ((deposit.x - frame.center[0]) / frame.half_extent + 1.0) * half - 0.5;
+        let fy = ((deposit.z - frame.center[1]) / frame.half_extent + 1.0) * half - 0.5;
         let x0 = fx.floor();
         let y0 = fy.floor();
         let ax = f64::from(fx - x0);
@@ -308,7 +326,7 @@ fn splat(acc: &mut [f64], frame: &StoneFrame, resolution: u32, deposits: &[Depos
                     let ix = texel_index(x);
                     let iy = texel_index(y);
                     let slot = (iy * side + ix) * TRAY_SHADOW_BANDS + usize::from(deposit.band);
-                    acc[slot] = (f64::from(deposit.weight) * wx).mul_add(wy, acc[slot]);
+                    acc[slot] += (f64::from(deposit.weight) * wx) * wy;
                 }
             }
         }
@@ -539,6 +557,17 @@ fn ordered_photons(
 )]
 const fn round_to_f32(value: f64) -> f32 {
     value as f32
+}
+
+/// The map's resolution per side after growing by `scale` (at least one), rounded to whole
+/// texels. A scale of exactly one gives the resolution back.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the product is a small positive texel count, and the cast saturates"
+)]
+fn scaled_resolution(resolution: u32, scale: f32) -> u32 {
+    ((resolution as f32 * scale).round() as u32).max(resolution)
 }
 
 /// Converts an already bounds-checked nonnegative integral texel coordinate.

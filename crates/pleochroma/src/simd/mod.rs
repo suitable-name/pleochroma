@@ -87,7 +87,10 @@ const fn rank(level: SimdLevel) -> u8 {
 // is a runtime CPUID check, not `const`-compatible, so only the non-x86_64 arm can be `const fn`.
 #[cfg(target_arch = "x86_64")]
 fn detect_level() -> SimdLevel {
-    if std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("fma")
+    // The AVX-512 level also calls `avx2,fma` kernels (`exp_f32x8_avx2`), so it needs AVX2 too.
+    if std::arch::is_x86_feature_detected!("avx512f")
+        && std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma")
     {
         return SimdLevel::Avx512;
     }

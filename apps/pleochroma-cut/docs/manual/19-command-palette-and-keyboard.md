@@ -20,22 +20,29 @@ There are three ways, and they all do the same thing:
 - Choose **Edit → Command Palette...** in the menu bar.
 
 The two key presses work **anywhere in the window, even while you are typing in a text
-field**, because neither of them types a character. The menu item is greyed out only
+field**, because neither of them types a character. The menu item is grayed out only
 while one of the confirmation dialogs (unsaved changes, overwrite, close) or the
 start-up restore question is on screen: answer that first.
 
 The palette opens in the middle of the window with the cursor already in its search
 box, so you can start typing at once.
 
-**It lists what belongs to the page you are on.** In the Edit view you get the designing
-commands: tiers, Solve, Optimize, Undo, the view modes and the inspector tabs. On the
-Live Render you get its display modes and the lighting and render settings, but no tier,
-solve or edit command, since none of them does anything there. The Cutting Instructions
+**It lists what belongs to the page you are on.** In the Design place you get the designing
+commands (tiers, Solve, Optimize, Undo, the view modes and the inspector tabs), the side
+panel's tabs and the render settings. The Cutting Instructions
 tab offers its instructions commands (Edit as Text, Cutting Mode, the cutting sheet and
 diagram exports). File, Help, the library and interface commands are there on every page.
 A command that takes you to the page already on screen is left out, and Abandon Solve,
 Cancel Deep Solve and Cancel Optimize appear on every page, but only while that work runs.
-To reach a designing command from another page, run **Show Edit Tab** first.
+To reach a designing command from another page, run **Go to Design** first.
+
+While the picture shows a library design or a render job's view instead of the design
+open in the editor, the designing commands (every tier and solve command, Undo and Redo,
+Keep as Trial, Save as Variant, Angle Sweep, the Diagram, Slice, Pick Meet, Snap and the
+inspector tabs) stay listed but dimmed with "Go back to your own design first".
+**Show Design** hands the picture back to the editor's design. The view modes Solid,
+Path-Traced, Ray-Traced and Solid and Path-Traced, the render settings and the export
+commands work on any picture.
 
 ## Searching
 
@@ -111,14 +118,15 @@ for. Examples:
 | Wait for the running solve to finish | A solve, Deep Solve or Optimize is running, and this command would change the design underneath it. |
 | No solve is running | Abandon Solve and the Cancel commands only make sense while their job runs. |
 | Set a Baseline first | Compare to Baseline needs a Baseline (Chapter 14). A Baseline is set when a design opens, so this shows only before a design has one. |
-| Needs a library design with printed proportions | Deep Solve compares against catalogue proportions (Chapter 8). |
-| Select a design in the library first | Load Selected Library Design needs a highlighted design. |
-| Open the Edit tab first | The command only makes sense in the Edit tab. |
+| Needs a library design with printed proportions | Deep Solve compares against catalog proportions (Chapter 8). |
+| Select a design in the library first | Load Selected Library Design needs a highlighted design. A click on a library row opens it already; the command opens the selection in every state, with the Save / Discard / Cancel question. |
+| Open the Design place first | The command only makes sense in the Design place. |
+| Go back to your own design first | The picture shows a library design or a render job's view, and the command works on the design open in the editor. Run Show Design, or press "Back to <name>". |
 | Leave the Diagram view first | Slice mode needs the 3D picture, not the flat diagram. |
 | Already using the Simple interface | You are already in the interface the command would switch to. |
 | Switch to the Advanced interface first | The control exists only in the Advanced interface (for example Surface Finish; Chapter 17). |
 | No render jobs yet | Load Job View... needs at least one job in the Render Jobs window (Chapter 23). |
-| No job view is showing | Back to My View works only while a job's view is shown in the Live Render. |
+| No job view is showing | Back to My View works only while a job's view is shown on the Design place's picture. |
 | The job cannot be updated from this view right now | Update Job from This View needs a job view on screen and the job not rendering. |
 | The material check set cannot be queued right now | Queue Material Check Set needs a design open and the RI chart's conditions met (Chapter 6). |
 | Locked by the guide | A guide or tutorial step has locked this control (Chapters 7 and 22). |
@@ -146,17 +154,18 @@ the keys, the menus and the buttons:
   inspector's Tier tab, **Filter Tiers** puts the cursor in the tier list's filter box,
   **Optimize** shows the Optimize tab's Search view with the weights it runs with, and a
   view mode or **Toggle Slice Mode** shows the 3D picture. Whatever is folded on the way
-  (the tier list, the inspector) is unfolded. On a short, narrow window the Edit view
+  (the tier list, the inspector, the side panel) is unfolded, and **Filter Tiers** opens the
+  Tiers tab first. On a short, narrow window the Design place
   shows one pane at a time, **3D View** or **Tier Editor**; the command switches to the
   pane it needs. **Pick Meet Point** switches to the 3D View for the pick and goes back
   to the Tier Editor afterwards.
 - A dialog that floats over every page does not move you while it is open (New
   Design..., Export Render Image..., Edit Instructions as Text..., RI Chart...). When
   it commits, you are taken to the result if you could not see it otherwise: applying
-  the instructions text from the Files & Downloads tab shows the Edit view.
+  the instructions text from the Files & Downloads tab shows the Design place.
 - Work that finishes later does not pull you away from what you are doing. When
   Optimize finishes, a message says so; the inspector switches to the Optimize tab only
-  if it is folded, already on that tab, or the Edit view is not on screen, and never
+  if it is folded, already on that tab, or the Design place is not on screen, and never
   while you are typing in a field.
 - Nothing moves when the result is already on screen, and a guide's lock always wins: a
   command never takes you to a place the current guide step has locked.
@@ -173,12 +182,12 @@ of the row.
   Folder.
 - **Edit:** Undo, Redo, Keep as Trial (**Ctrl+Shift+K**, Chapter 18), Edit Instructions as Text... (Chapter 11), Preferences..., Use the
   Simple Interface, Use the Advanced Interface.
-- **View:** Go to 3D Spectral Preview (the Live Render / Edit places), Go to Cutting Instructions (it also replaces the old Inspector: Schedule Tab command), Go to Files &
-  Downloads, Show Live Render, Show Edit Tab, the five Solid viewport modes (Solid,
-  Path-Traced, Solid and Path-Traced, Diagram, Ray-Traced), the three Live Render modes, the
+- **View:** Go to Design, Go to Cutting Instructions, Go to Files &
+  Downloads, Show Design, Fold or Unfold the Side Panel (**Ctrl+E**), the five picture views (Solid,
+  Path-Traced, Solid and Path-Traced, Diagram, Ray-Traced), the
   inspector tabs (Tier, Preform, Optimize, History) and the History tab's
   Variants view (Chapter 18), Show or Hide the Library Panel,
-  Toggle Slice Mode, Toggle Snap to Gear Steps.
+  Toggle Slice Mode, Pick Meet Point, Toggle Snap to Gear Steps.
 - **Tiers:** Add Tier, Add Concave Tier, Duplicate Selected Tier, Delete Selected Tier,
   Move Selected Tier Earlier / Later, Adopt All Imported Meets, Adopt Imported Meets of
   Selected Tiers, Filter Tiers, Clear Tier Selection.
@@ -186,8 +195,8 @@ of the row.
   Optimize, Retarget..., Set Baseline, Compare to Baseline, Compute Tilt Curves, and
   the five Auto-solve settings (Off, 150 ms, 300 ms, 1 s, 3 s).
 - **Tools:** Plan Rough..., Angle Sweep... (Chapter 21), Cutting Mode... (Chapter 20), the
-  three Regenerate commands for the catalogue's preview images and tilt curves, Show Tilt
-  Performance Chart, New or Edit Gem Material..., Stone Properties..., Lighting & Environment..., Render & Output... (the Parameters dock's three tabs; the Render Settings... entry, kept as an alias, opens the last one), Export Render Image..., and six commands for render jobs and refractive-index ranges:
+  three Regenerate commands for the catalog's preview images and tilt curves, Show Tilt
+  Performance Chart, New or Edit Gem Material..., Stone Properties..., Lighting & Environment..., Render & Output... (the side panel's Stone, Lighting and Render tabs; the Render Settings... entry, kept as an alias, opens the last one), Export Render Image..., and six commands for render jobs and refractive-index ranges:
   **Load Job View...**, **Back to My View**, **Update Job from This View** (Chapter 23), **RI Chart...**, **Queue Material Check Set** (Chapter 6) and **Compute RI Ranges...**, which computes the stored RI ranges of the library's designs as a batch (Chapter 6).
 - **Help:** User Manual, Help for This Screen (F1), Keyboard Shortcuts, Guide: New Design
   Walkthrough, Tutorials..., Build the Selected Library Design and Welcome Tour
@@ -197,9 +206,8 @@ Every command that has a key of its own shows that key at the right-hand end of 
 row, so the palette also teaches you the shortcuts: look at what you ran, and use the
 key next time.
 
-**Ray-Traced View** selects the Edit viewport's deterministic renderer (key **5**).
-**Live Render: Ray-Traced Mode** selects it on the Live Render tab. Keys **1–4** keep
-their existing Solid, Path-Traced, Solid + Path-Traced and Diagram meanings.
+**Ray-Traced View** selects the picture's deterministic renderer (key **5**). Keys **1–4**
+select Solid, Path-Traced, Solid + Path-Traced and Diagram.
 
 Where a command is a pair of states (Simple and Advanced interface, Slice mode, Snap,
 the Library panel), the palette flips the same setting the matching button flips, so
@@ -217,10 +225,11 @@ list.
 | File | Ctrl+N New, Ctrl+O Open, Ctrl+S Save, Ctrl+Shift+S Save As |
 | History | Ctrl+Z Undo, Ctrl+Y (or Ctrl+Shift+Z) Redo, Ctrl+Shift+K Keep as Trial |
 | Solving | F5 Solve |
-| Tabs | Ctrl+1, Ctrl+2, Ctrl+3 switch the three top-level tabs; Ctrl+E toggles Live Render and Edit, and goes to Edit from the other two tabs |
-| Solid viewport | 1, 2, 3, 4 switch the view mode; S toggles Slice mode |
+| Places | Ctrl+1, Ctrl+2, Ctrl+3 switch the three places (Design, Cutting Instructions, Files & Downloads) |
+| Side panel | Ctrl+E folds and unfolds it, and goes to Design from the other two places; Ctrl+Alt+1, Ctrl+Alt+2, Ctrl+Alt+3 open its Stone, Lighting and Render tabs |
+| Picture | 1, 2, 3, 4, 5 switch the view; S toggles Slice mode |
 | Tier list | Up / Down, Home / End, Delete, Ctrl+D, Alt+Up / Alt+Down, F2 |
-| Search | Ctrl+F focuses the library search or, in the Edit view, the tier filter, and unfolds the list it searches |
+| Search | Ctrl+F focuses the library search and unfolds the library; Ctrl+Shift+F focuses the tier filter and opens the Tiers tab |
 | Everywhere | Ctrl+K opens the palette, Ctrl+, opens Preferences, Esc backs out, ? shows the shortcuts |
 
 A key that types a character (a digit, S, ? or a comma) does nothing while you are
@@ -230,8 +239,8 @@ to keep Ctrl+K in mind: it works even then.
 ## Limits of the Palette
 
 - It lists **actions**, not data. It does not search your library designs, your tiers
-  or your files by name; the catalogue's search box and the tier list's filter do
-  that. **Filter Tiers** (Ctrl+F in the Edit tab) is the palette's way to jump to the
+  or your files by name; the catalog's search box and the tier list's filter do
+  that. **Filter Tiers** (Ctrl+Shift+F) is the palette's way to jump to the
   filter.
 - There is no **Open Recent** list in it, and the import commands are not in it yet;
   use the menus and panels they live in for those.
@@ -239,10 +248,10 @@ to keep Ctrl+K in mind: it works even then.
   use its own fields and buttons.
 - It does not move the camera. Orbiting, zooming, moving the light and moving the stone
   within the picture (middle-drag, or Ctrl and drag) are mouse gestures in the 3D views
-  (Chapter 2); **Reset Camera** and the named views on the viewport's toolbar centre the
+  (Chapter 2); **Reset Camera** and the named views in the picture's **View** menu center the
   stone again.
 - While a confirmation question (unsaved changes, overwrite, close) is on screen,
-  the menu item is greyed out. Answer the question before you start anything else.
+  the menu item is grayed out. Answer the question before you start anything else.
 - The recent-commands list is forgotten when you close the app.
 
 ## Troubleshooting

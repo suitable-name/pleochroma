@@ -678,7 +678,7 @@ fn setup_delete_lighting_preset_callback(ui: &MainWindow, settings_store: &Arc<S
         });
 }
 
-/// The Parameters panel's "usable for export" checkbox next to each preset row -- see
+/// The Lighting tab's "usable for export" checkbox next to each preset row -- see
 /// `settings::model::LightingPreset::export_usable`'s own doc comment for what this
 /// controls, and `SettingsFile::set_preset_export_usable` for why this is deliberately
 /// NOT refused for a built-in preset the way rename/delete are.
@@ -765,7 +765,7 @@ mod tests {
         assert_eq!(ctx.camera_pan, [-0.3, 0.2]);
         values.camera_pan = None;
         apply_camera_pose(&mut ctx, &values);
-        assert_eq!(ctx.camera_pan, [0.0, 0.0], "an older view is centred");
+        assert_eq!(ctx.camera_pan, [0.0, 0.0], "an older view is centered");
         values.camera_yaw = None;
         ctx.camera_pan = [0.5, 0.5];
         apply_camera_pose(&mut ctx, &values);

@@ -1,5 +1,5 @@
 //! Builds a [`super::CuttingSheet`] from a [`Design`] and its already-solved
-//! masts ([`Design::cutting_sheet`] and siblings), and [`Design::facet_meets`]:
+//! masts ([`Design::try_cutting_sheet`] and siblings), and [`Design::facet_meets`]:
 //! which other tiers a tier's own `MeetConstraint::MeetNamed` resolves to,
 //! using the same [`MeetNameResolver`] the solver itself uses.
 //!
@@ -148,7 +148,7 @@ impl DepthPlacement {
     /// when the stone does not close or nothing needed it), where its meet points lie is `place`
     /// ([`crate::design::CutMeets::place`]; `None` when there is no meet) and whose solved mast is `mast`
     /// (`depth_mm` in millimetres when known).
-    fn of(
+    pub(super) fn of(
         meet: Option<&CutMeet>,
         place: Option<MeetPlace>,
         mast: f64,
@@ -219,24 +219,51 @@ impl DepthPlacement {
 /// computed `"Meet P1, P2, G1"`, or its depth (`"Cut to depth 2.81 mm."`).
 pub(super) fn meet_instruction(
     tier: &ConstraintTier,
+    tiers: &[ConstraintTier],
     resolver: &MeetNameResolver<'_>,
     codes: &[TierLabelInfo],
     placement: &DepthPlacement,
 ) -> String {
     if let Some(notes) = recorded_notes(tier) {
+        // A note imported as a named meet whose every name is a tier's own file name
+        // (`Meet 2`) prints those tiers by their codes: the sheet relabels the rows, so the
+        // file's name `2` would read as another row's code. Any other note prints verbatim.
+        if let Some(MeetConstraint::MeetNamed(names)) = &tier.imported_meet
+            && !names.is_empty()
+            && names.iter().all(|name| names_a_tier(name, tiers))
+        {
+            return named_meet_text(names, resolver, codes);
+        }
         return notes.to_owned();
     }
     match &tier.constraint {
-        MeetConstraint::MeetNamed(names) => format!(
-            "Meet {}",
-            names
-                .iter()
-                .map(|name| meet_name_as_code(name, resolver, codes))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        MeetConstraint::MeetNamed(names) => named_meet_text(names, resolver, codes),
         MeetConstraint::MeetExisting | MeetConstraint::ScaleReference(_) => placement.text(codes),
     }
+}
+
+/// `true` when `name` is one of the names of a tier in `tiers`, compared ASCII
+/// case-insensitively (as the solver's own name match does).
+fn names_a_tier(name: &str, tiers: &[ConstraintTier]) -> bool {
+    tiers
+        .iter()
+        .any(|tier| tier.names().iter().any(|n| n.eq_ignore_ascii_case(name)))
+}
+
+/// `"Meet P1, P2, G1"`: the names of a named meet as the codes of their tiers.
+fn named_meet_text(
+    names: &[String],
+    resolver: &MeetNameResolver<'_>,
+    codes: &[TierLabelInfo],
+) -> String {
+    format!(
+        "Meet {}",
+        names
+            .iter()
+            .map(|name| meet_name_as_code(name, resolver, codes))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
 }
 
 /// A concave tier's facet-line row. It has no mast and no depth (its cut is bounded by the
@@ -258,7 +285,6 @@ fn concave_row(tier: &ConcaveTier, code: &str, sequence: usize) -> CutSheetRow {
         },
         meets_tiers: Vec::new(),
         cheater_offset_deg: None,
-        angle_of_elevation_deg: tier.angle_deg.abs(),
         depth_mm: None,
         concave: Some(ConcaveRowInfo {
             tool: tier.tool,
@@ -275,7 +301,7 @@ fn concave_row(tier: &ConcaveTier, code: &str, sequence: usize) -> CutSheetRow {
 
 /// Resolves `tier`'s own [`MeetConstraint::MeetNamed`] against an
 /// already-built `resolver` -- the shared body of [`Design::facet_meets`]
-/// and [`Design::cutting_sheet`], so the latter builds one
+/// and [`Design::try_cutting_sheet_with_default`], so the latter builds one
 /// [`MeetNameResolver`] for the whole design instead of one per row.
 /// `MeetExisting`/`ScaleReference` both resolve to an empty list, same as
 /// [`Design::facet_meets`] documents.
@@ -305,10 +331,10 @@ impl Design {
     /// [`EditError`] if `tier_index` is out of range.
     pub fn facet_meets(&self, tier_index: usize) -> Result<Vec<usize>, EditError> {
         let tier_count = self.tiers.len();
-        let tier = self.tiers.get(tier_index).ok_or(EditError {
-            index: tier_index,
-            tier_count,
-        })?;
+        let tier = self
+            .tiers
+            .get(tier_index)
+            .ok_or_else(|| EditError::at(tier_index, tier_count))?;
         let inputs = meet_inputs(&self.tiers);
         let resolver = MeetNameResolver::new(&inputs);
         Ok(resolve_meets(tier, &resolver))
@@ -322,62 +348,25 @@ impl Design {
     ///
     /// Built-ins-only for the printed "Refractive index" line -- see
     /// [`Self::effective_refractive_index`]'s own doc comment. A caller with a
-    /// resolved custom catalogue on hand should call [`Self::cutting_sheet_with`]
+    /// resolved custom catalogue on hand should call [`Self::try_cutting_sheet_with`]
     /// instead.
-    ///
-    /// # Panics
-    ///
-    /// Same alignment contract as [`Self::to_asc_schedule_from_solved`]:
-    /// `solved` must have one entry per tier `self` currently has, in the
-    /// same order.
-    #[must_use]
-    pub fn cutting_sheet(&self, solved: &[SolvedTier]) -> CuttingSheet {
-        self.cutting_sheet_with(solved, &[])
-    }
-
-    /// Catalogue-aware sibling of [`Self::cutting_sheet`]: also consults `custom` --
-    /// see [`Self::effective_refractive_index_with`] -- so the printed "Refractive
-    /// index" line reflects a CUSTOM catalogue material's own `n_D` instead of
-    /// silently falling back to the legacy schedule RI. Passing `&[]` behaves
-    /// exactly like [`Self::cutting_sheet`] (that method's own implementation, in
-    /// fact).
-    ///
-    /// # Panics
-    ///
-    /// Same alignment contract as [`Self::cutting_sheet`].
-    #[must_use]
-    pub fn cutting_sheet_with(
-        &self,
-        solved: &[SolvedTier],
-        custom: &[GemMaterial],
-    ) -> CuttingSheet {
-        self.try_cutting_sheet_with(solved, custom)
-            .unwrap_or_else(|e| {
-                panic!(
-                    "cutting_sheet: `solved` ({} masts) is not aligned with this design's current \
-                 {} tier(s)",
-                    e.got_tiers, e.expected_tiers
-                )
-            })
-    }
-
-    /// Fallible sibling of [`Self::cutting_sheet`]: returns [`SolveMismatch`]
-    /// instead of panicking when `solved` is not aligned with
-    /// [`Self::tiers`]. Identical construction otherwise.
     ///
     /// # Errors
     ///
-    /// [`SolveMismatch`] when `solved.len() != self.tiers.len()`.
+    /// [`SolveMismatch`] when `solved.len() != self.tiers.len()`: `solved` must
+    /// have one entry per tier `self` currently has, in the same order.
     pub fn try_cutting_sheet(&self, solved: &[SolvedTier]) -> Result<CuttingSheet, SolveMismatch> {
         self.try_cutting_sheet_with(solved, &[])
     }
 
-    /// Catalogue-aware, fallible sibling of [`Self::cutting_sheet_with`] -- returns
-    /// [`SolveMismatch`] instead of panicking, exactly like
-    /// [`Self::try_cutting_sheet`] but also consulting `custom` for the printed
-    /// "Refractive index" line (see [`Self::effective_refractive_index_with`]).
-    /// Every other cutting-sheet entry point in this impl ultimately calls through
-    /// here, so this is the one place that line is actually decided.
+    /// Catalogue-aware version of [`Self::try_cutting_sheet`]: also consults `custom` --
+    /// see [`Self::effective_refractive_index_with`] -- so the printed "Refractive
+    /// index" line reflects a CUSTOM catalogue material's own `n_D` instead of
+    /// silently falling back to the legacy schedule RI. Passing `&[]` behaves
+    /// exactly like [`Self::try_cutting_sheet`] (that method's own implementation, in
+    /// fact). Every other cutting-sheet entry point in this impl ultimately calls
+    /// through [`Self::try_cutting_sheet_with_default`], so that is the one place
+    /// the sheet is actually built.
     ///
     /// # Errors
     ///
@@ -390,50 +379,9 @@ impl Design {
         self.try_cutting_sheet_with_default(solved, custom, None)
     }
 
-    /// [`Self::cutting_sheet_with`] with the stored default orientation of the design's
-    /// material (`LibraryMaterial::default_orientation` of its library row), so a custom
-    /// material whose cutter explicitly set "tilt 0" still prints the Orientation block. With
-    /// `None` it is [`Self::cutting_sheet_with`].
-    ///
-    /// # Panics
-    ///
-    /// Same alignment contract as [`Self::cutting_sheet`].
-    #[must_use]
-    pub fn cutting_sheet_with_default(
-        &self,
-        solved: &[SolvedTier],
-        custom: &[GemMaterial],
-        stored_default: Option<CrystalOrientation>,
-    ) -> CuttingSheet {
-        self.try_cutting_sheet_with_default(solved, custom, stored_default)
-            .unwrap_or_else(|e| {
-                panic!(
-                    "cutting_sheet: `solved` ({} masts) is not aligned with this design's current \
-                 {} tier(s)",
-                    e.got_tiers, e.expected_tiers
-                )
-            })
-    }
-
-    /// [`Self::try_cutting_sheet_with`] with the stored default orientation of the design's
-    /// material, as for [`Self::cutting_sheet_with_default`].
-    ///
-    /// # Errors
-    ///
-    /// [`SolveMismatch`] when `solved.len() != self.tiers.len()`.
-    pub fn try_cutting_sheet_with_default(
-        &self,
-        solved: &[SolvedTier],
-        custom: &[GemMaterial],
-        stored_default: Option<CrystalOrientation>,
-    ) -> Result<CuttingSheet, SolveMismatch> {
-        if solved.len() != self.tiers.len() {
-            return Err(SolveMismatch {
-                expected_tiers: self.tiers.len(),
-                got_tiers: solved.len(),
-            });
-        }
-
+    /// The first header lines of the sheet: material, refractive index, index gear and the
+    /// girdle diameter when it is set.
+    fn sheet_header_lines(&self, custom: &[GemMaterial]) -> Vec<String> {
         let mut header = vec![format!(
             "Material: {}",
             self.material.name.as_deref().unwrap_or("(unset)")
@@ -451,6 +399,31 @@ impl Design {
         if let Some(mm) = self.girdle_diameter_mm {
             header.push(format!("Girdle diameter: {mm:.3} mm"));
         }
+        header
+    }
+
+    /// [`Self::try_cutting_sheet_with`] with the stored default orientation of the design's
+    /// material (`LibraryMaterial::default_orientation` of its library row), so a custom
+    /// material whose cutter explicitly set "tilt 0" still prints the Orientation block. With
+    /// `None` it is [`Self::try_cutting_sheet_with`].
+    ///
+    /// # Errors
+    ///
+    /// [`SolveMismatch`] when `solved.len() != self.tiers.len()`.
+    pub fn try_cutting_sheet_with_default(
+        &self,
+        solved: &[SolvedTier],
+        custom: &[GemMaterial],
+        stored_default: Option<CrystalOrientation>,
+    ) -> Result<CuttingSheet, SolveMismatch> {
+        if solved.len() != self.tiers.len() {
+            return Err(SolveMismatch {
+                expected_tiers: self.tiers.len(),
+                got_tiers: solved.len(),
+            });
+        }
+
+        let mut header = self.sheet_header_lines(custom);
         // Carat weight, with its caveat on the same line: the estimate assumes the facets reach
         // the preform's walls, so a stone left smaller than its rough reads lighter than it
         // (see `crate::yield_metrics::report`).
@@ -491,7 +464,11 @@ impl Design {
         };
         let flat_row = |i: usize, sequence: usize| {
             let (tier, solved_tier) = (&self.tiers[i], &solved[i]);
-            let depth_mm = mm_per_unit.map(|scale| solved_tier.mast * scale);
+            // The sheet prints the magnitude of the depth, like the angle: the solver and the
+            // plane builder take the absolute value of a mast, so a sign on the sheet would
+            // describe a setting the machine does not have.
+            let mast = solved_tier.mast.abs();
+            let depth_mm = mm_per_unit.map(|scale| (mast * scale).abs());
             let placement = if sizing_tier == Some(i) {
                 DepthPlacement::SetStoneSize
             } else {
@@ -500,7 +477,7 @@ impl Design {
                     cut_meets
                         .as_ref()
                         .and_then(|meets| meets.place.get(i).copied()),
-                    solved_tier.mast,
+                    mast,
                     depth_mm,
                 )
             };
@@ -510,11 +487,16 @@ impl Design {
                 name: tier.name.clone(),
                 angle_deg: tier.angle_deg.abs(),
                 indices: tier.indices.clone(),
-                mast: solved_tier.mast,
-                meet_instruction: meet_instruction(tier, &resolver, &codes.flat, &placement),
+                mast,
+                meet_instruction: meet_instruction(
+                    tier,
+                    &self.tiers,
+                    &resolver,
+                    &codes.flat,
+                    &placement,
+                ),
                 meets_tiers: resolve_meets(tier, &resolver),
                 cheater_offset_deg: self.cheater_offset_deg(i),
-                angle_of_elevation_deg: tier.angle_deg.abs(),
                 depth_mm,
                 concave: None,
                 frosting: self.tier_frosting(i).cloned(),

@@ -45,8 +45,8 @@
 //! the server's retention (default 7 days) after it ended; [`JobInfo::expires_unix`] says
 //! when. A job past its retention is deleted and answers `JOB_UNKNOWN`.
 //!
-//! A scene with colour zones (`GemMaterial::zoning`) travels beside the scene and is not part
-//! of a job; a client must not submit one.
+//! A scene with color zones (`GemMaterial::zoning`) travels beside the scene and is not part
+//! of a job; [`JobSubmit::check_shape`] refuses to send one.
 
 use super::{ErrorMsg, WireColorSpace, asset::AssetHeader};
 use crate::{framing, scene::SceneState};
@@ -174,6 +174,9 @@ impl JobSubmit {
         if self.scene.width == 0 || self.scene.height == 0 {
             return Err("a job's picture size must be positive".to_owned());
         }
+        if self.scene.material.zoning.is_some() {
+            return Err("a job cannot carry a scene with color zones".to_owned());
+        }
         Ok(())
     }
 }
@@ -244,31 +247,17 @@ pub enum JobResponse {
 /// `job_id` as 32 lowercase hexadecimal characters.
 #[must_use]
 pub fn job_id_hex(job_id: &JobId) -> String {
-    use std::fmt::Write as _;
-    job_id
-        .iter()
-        .fold(String::with_capacity(32), |mut out, byte| {
-            let _ = write!(out, "{byte:02x}");
-            out
-        })
+    crate::hex::encode(job_id)
 }
 
-/// Reads 32 lowercase hexadecimal characters back into a [`JobId`].
+/// Reads 32 lowercase hexadecimal characters back into a [`JobId`]; upper case is refused,
+/// so an id has one spelling.
 #[must_use]
 pub fn parse_job_id_hex(text: &str) -> Option<JobId> {
-    if text.len() != 32 {
+    if text.bytes().any(|byte| byte.is_ascii_uppercase()) {
         return None;
     }
-    let mut id = [0_u8; 16];
-    for (slot, pair) in id.iter_mut().zip(text.as_bytes().as_chunks::<2>().0) {
-        let digit = |byte: u8| match byte {
-            b'0'..=b'9' => Some(byte - b'0'),
-            b'a'..=b'f' => Some(byte - b'a' + 10),
-            _ => None,
-        };
-        *slot = (digit(pair[0])? << 4) | digit(pair[1])?;
-    }
-    Some(id)
+    crate::hex::decode_array::<16>(text)
 }
 
 /// The durable id of the job `client_token` makes for `owner`; see the module doc comment.
@@ -285,19 +274,34 @@ pub fn derive_job_id(owner: &str, client_token: &[u8; 16]) -> JobId {
     id
 }
 
+/// The `postcard` index of `ClientMessage::Job`.
+const JOB_MESSAGE_INDEX: u8 = 10;
+/// The `postcard` index of `JobResponse::Result`.
+const JOB_RESULT_INDEX: u8 = 4;
+
+/// The encoding of a single-field tuple variant: its `index`, then `value`'s encoding. That is
+/// what a `Box<T>` field of an enum variant encodes to, without boxing a clone of `value`.
+fn tagged<T: Serialize>(index: u8, value: &T) -> Result<Vec<u8>, super::NetError> {
+    let body = postcard::to_allocvec(value)?;
+    let mut bytes = Vec::with_capacity(body.len() + 1);
+    bytes.push(index);
+    bytes.extend_from_slice(&body);
+    Ok(bytes)
+}
+
 /// Writes `request` as a tagged `ClientMessage::Job` frame.
 ///
 /// # Errors
 ///
-/// [`super::NetError`] if encoding or writing fails.
+/// [`super::NetError`] if encoding or writing fails, including `FrameTooLarge` (before
+/// anything is written) when the encoding is over the control-frame bound every reader
+/// applies.
 pub fn write_job_request<W: std::io::Write>(
     writer: &mut W,
     request: &JobRequest,
 ) -> Result<(), super::NetError> {
-    super::write_message(
-        writer,
-        &super::ClientMessage::Job(Box::new(request.clone())),
-    )
+    let bytes = tagged(JOB_MESSAGE_INDEX, request)?;
+    super::codec::write_control_frame(writer, &bytes)
 }
 
 /// Writes a `PutAsset` request: the tagged header, then `bytes` as one raw frame.
@@ -310,6 +314,23 @@ pub fn write_job_asset<W: std::io::Write>(
     writer: &mut W,
     bytes: &[u8],
 ) -> Result<(), super::NetError> {
+    write_job_asset_with_hash(writer, bytes, &super::content_hash(bytes))
+}
+
+/// [`write_job_asset`] for a caller that already holds the asset's content hash (the name
+/// the asset is cached under), so the bytes are not hashed a second time.
+///
+/// `hash` must be `content_hash(bytes)`: the server verifies it and refuses the asset
+/// otherwise.
+///
+/// # Errors
+///
+/// As [`write_job_asset`].
+pub fn write_job_asset_with_hash<W: std::io::Write>(
+    writer: &mut W,
+    bytes: &[u8],
+    hash: &super::ContentHash,
+) -> Result<(), super::NetError> {
     let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
     if len > super::MAX_ASSET_LEN {
         return Err(framing::FramingError::FrameTooLarge {
@@ -319,7 +340,7 @@ pub fn write_job_asset<W: std::io::Write>(
         .into());
     }
     let header = AssetHeader {
-        content_hash: super::content_hash(bytes),
+        content_hash: *hash,
         len,
     };
     write_job_request(writer, &JobRequest::PutAsset(header))?;
@@ -336,7 +357,7 @@ pub fn write_job_response<W: std::io::Write>(
     writer: &mut W,
     response: &JobResponse,
 ) -> Result<(), super::NetError> {
-    super::write_message(writer, response)
+    super::write_control_message(writer, response)
 }
 
 /// Writes a `Result` response for `info` followed by the PNG as one raw frame.
@@ -360,7 +381,8 @@ pub fn write_job_result<W: std::io::Write>(
         }
         .into());
     }
-    write_job_response(writer, &JobResponse::Result(Box::new(info.clone())))?;
+    let bytes = tagged(JOB_RESULT_INDEX, info)?;
+    super::codec::write_control_frame(writer, &bytes)?;
     framing::write_frame(writer, png)?;
     Ok(())
 }
@@ -374,6 +396,52 @@ pub fn read_job_response<R: std::io::Read>(reader: &mut R) -> Result<JobResponse
     super::read_control_message(reader)
 }
 
+/// Why the PNG frame of a [`JobResponse::Result`] could not be used. Each variant says
+/// whether the frame was consumed.
+#[derive(Debug)]
+pub enum JobResultError {
+    /// The response promises no result (`result_len` is `None`). Nothing was read; the stream
+    /// is in sync.
+    NoResult,
+    /// The promised length is over [`MAX_JOB_RESULT_LEN`]. Nothing was read, so the frame is
+    /// still on the stream: the connection must be dropped.
+    TooLarge,
+    /// The frame carried `actual` bytes where `promised` were promised, and was shorter. The
+    /// whole frame was consumed; the stream is in sync.
+    LengthMismatch {
+        /// The promised length.
+        promised: u32,
+        /// The frame's length.
+        actual: usize,
+    },
+    /// Reading the frame failed (including a frame longer than promised, refused from its
+    /// length prefix): the stream is not in sync and the connection must be dropped.
+    Framing(framing::FramingError),
+}
+
+impl std::fmt::Display for JobResultError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoResult => write!(f, "the job response carries no result"),
+            Self::TooLarge => write!(f, "the job result exceeds the client's size limit"),
+            Self::LengthMismatch { .. } => write!(
+                f,
+                "the job result differs in length from what the server promised"
+            ),
+            Self::Framing(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for JobResultError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Framing(e) => Some(e),
+            Self::NoResult | Self::TooLarge | Self::LengthMismatch { .. } => None,
+        }
+    }
+}
+
 /// Reads the PNG frame that follows a [`JobResponse::Result`], checking it against `info`.
 ///
 /// The length is bounded by [`MAX_JOB_RESULT_LEN`] and by `info.result_len` before anything
@@ -381,21 +449,21 @@ pub fn read_job_response<R: std::io::Read>(reader: &mut R) -> Result<JobResponse
 ///
 /// # Errors
 ///
-/// A sentence when `info` promises no result, the frame is longer than promised, or reading
-/// fails.
-pub fn read_job_result<R: std::io::Read>(
+/// See [`JobResultError`], which also says whether the stream is still in sync.
+pub fn read_job_result_checked<R: std::io::Read>(
     reader: &mut R,
     info: &JobInfo,
-) -> Result<Vec<u8>, String> {
-    let promised = info
-        .result_len
-        .ok_or_else(|| "the job response carries no result".to_owned())?;
+) -> Result<Vec<u8>, JobResultError> {
+    let promised = info.result_len.ok_or(JobResultError::NoResult)?;
     if promised > MAX_JOB_RESULT_LEN {
-        return Err("the job result exceeds the client's size limit".to_owned());
+        return Err(JobResultError::TooLarge);
     }
-    let bytes = framing::read_frame_bounded(reader, promised).map_err(|error| error.to_string())?;
-    if bytes.len() != promised as usize {
-        return Err("the job result differs in length from what the server promised".to_owned());
+    let bytes = framing::read_frame_bounded(reader, promised).map_err(JobResultError::Framing)?;
+    if u32::try_from(bytes.len()).ok() != Some(promised) {
+        return Err(JobResultError::LengthMismatch {
+            promised,
+            actual: bytes.len(),
+        });
     }
     Ok(bytes)
 }
@@ -406,41 +474,7 @@ mod tests {
     use crate::messages::{ClientMessage, codec::write_message, read_message};
 
     fn scene() -> SceneState {
-        use pleochroma::{
-            geometry::cuts::StandardGemCuts,
-            optics::{materials::GemMaterial, raytracer::LightingPreset},
-        };
-        SceneState {
-            engine: pleochroma::renderer::engine::EngineSpec::default(),
-            width: 8,
-            height: 6,
-            yaw: 0.4,
-            camera_roll: 0.0,
-            stone_shadow: false,
-            tray_reflection: 0.0,
-            hdr_orientation: pleochroma::renderer::env_map::HdrOrientation::default(),
-            estimator: pleochroma::optics::raytracer::Estimator::Branching,
-            pitch: 0.3,
-            distance: 3.0,
-            light_yaw: 0.85,
-            light_pitch: 0.95,
-            exposure: 1.0,
-            max_bounces: 4,
-            lighting_preset: LightingPreset::Daylight,
-            material: GemMaterial::diamond(),
-            planes: StandardGemCuts::standard_round_brilliant(),
-            girdle_frosted: false,
-            backdrop: 0.0,
-            environment: crate::scene::SceneEnvironment::Studio,
-            surface_glare: 1.0,
-            tools: Vec::new(),
-            fluorescence: pleochroma::optics::fluorescence::Fluorescence::default(),
-            head_shadow_deg: 16.0,
-            frosted_planes: Vec::new(),
-            effects: crate::scene::effects::SceneEffects::default(),
-            camera_pan: [0.0, 0.0],
-            stone_pose: [0.0, 0.0, 0.0],
-        }
+        crate::messages::test_scene::scene(8, 6)
     }
 
     fn submit() -> JobSubmit {
@@ -561,17 +595,20 @@ mod tests {
             panic!("expected a Result response");
         };
         assert_eq!(*read_info, done);
-        assert_eq!(read_job_result(&mut cursor, &read_info).unwrap(), png);
+        assert_eq!(
+            read_job_result_checked(&mut cursor, &read_info).unwrap(),
+            png
+        );
 
         // A frame longer than the promise is refused from the frame header alone.
         let mut lying = done.clone();
         lying.result_len = Some(2);
         let mut wire = Vec::new();
         framing::write_frame(&mut wire, &png).unwrap();
-        assert!(read_job_result(&mut std::io::Cursor::new(wire), &lying).is_err());
+        assert!(read_job_result_checked(&mut std::io::Cursor::new(wire), &lying).is_err());
         // A job that is not done promises nothing.
         assert!(
-            read_job_result(
+            read_job_result_checked(
                 &mut std::io::Cursor::new(Vec::new()),
                 &info(JobPhase::Queued)
             )
@@ -643,12 +680,75 @@ mod tests {
     }
 
     #[test]
-    fn phases_know_when_they_are_over() {
-        use JobPhase::{Cancelled, Done, Failed, Queued, Running};
-        assert!(!Queued.is_terminal() && !Running.is_terminal());
-        assert!(Done.is_terminal() && Failed.is_terminal() && Cancelled.is_terminal());
-        for phase in [Queued, Running, Done, Failed, Cancelled] {
-            assert!(phase.label().starts_with(|c: char| c.is_ascii_uppercase()));
-        }
+    fn a_zoned_scene_is_refused_by_the_shape_check() {
+        use pleochroma::optics::{
+            absorption::AbsorptionTensor,
+            zoning::{ZoneAbsorption, ZonedAbsorption},
+        };
+        let mut zoned = submit();
+        zoned.scene.material =
+            zoned
+                .scene
+                .material
+                .with_zoning(ZonedAbsorption::new(ZoneAbsorption::per_mm(
+                    AbsorptionTensor::isotropic(vec![]),
+                )));
+        assert!(zoned.check_shape().is_err());
     }
+
+    /// The writers that avoid cloning the request or the info write the bytes the tagged
+    /// message encodes to.
+    #[test]
+    fn the_unboxed_writers_match_the_tagged_encoding() {
+        let request = JobRequest::Submit(Box::new(submit()));
+        let mut direct = Vec::new();
+        write_job_request(&mut direct, &request).unwrap();
+        let mut boxed = Vec::new();
+        write_message(&mut boxed, &ClientMessage::Job(Box::new(request))).unwrap();
+        assert_eq!(direct, boxed);
+
+        let done = info(JobPhase::Done);
+        let png = vec![1, 2, 3, 4];
+        let mut direct = Vec::new();
+        write_job_result(&mut direct, &done, &png).unwrap();
+        let mut boxed = Vec::new();
+        write_message(&mut boxed, &JobResponse::Result(Box::new(done))).unwrap();
+        framing::write_frame(&mut boxed, &png).unwrap();
+        assert_eq!(direct, boxed);
+    }
+
+    #[test]
+    fn a_result_error_says_whether_the_frame_was_consumed() {
+        let png = vec![0x89, b'P', b'N', b'G'];
+        let mut promised = info(JobPhase::Done);
+        promised.result_len = Some(8);
+        let mut wire = Vec::new();
+        framing::write_frame(&mut wire, &png).unwrap();
+        let mut cursor = std::io::Cursor::new(wire);
+        let err = read_job_result_checked(&mut cursor, &promised).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                JobResultError::LengthMismatch {
+                    promised: 8,
+                    actual: 4
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(
+            usize::try_from(cursor.position()).unwrap(),
+            cursor.get_ref().len(),
+            "a shorter frame is consumed whole"
+        );
+        assert!(matches!(
+            read_job_result_checked(
+                &mut std::io::Cursor::new(Vec::new()),
+                &info(JobPhase::Queued)
+            ),
+            Err(JobResultError::NoResult)
+        ));
+    }
+
+    mod index_tests;
 }

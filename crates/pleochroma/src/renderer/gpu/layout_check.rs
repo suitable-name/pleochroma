@@ -20,9 +20,17 @@ use crate::{
     },
 };
 
-const SHADER_SRC: &str = include_str!("../shaders/layout_echo.wgsl");
-const PHASE1_SHADER_SRC: &str = include_str!("../shaders/phase1_layout_echo.wgsl");
-const PHASE2_SHADER_SRC: &str = include_str!("../shaders/phase2_layout_echo.wgsl");
+// The echo units `build.rs` assembles from the echo shaders and the production struct
+// declarations (`generate_echo_shaders`).
+const SHADER_SRC: &str = include_str!(concat!(env!("OUT_DIR"), "/layout_echo.generated.wgsl"));
+const PHASE1_SHADER_SRC: &str = include_str!(concat!(
+    env!("OUT_DIR"),
+    "/phase1_layout_echo.generated.wgsl"
+));
+const PHASE2_SHADER_SRC: &str = include_str!(concat!(
+    env!("OUT_DIR"),
+    "/phase2_layout_echo.generated.wgsl"
+));
 
 /// One byte-level disagreement between the input and echoed-output buffers.
 #[derive(Debug, Clone, Copy)]
@@ -63,9 +71,12 @@ fn small(index: usize) -> u32 {
 /// Builds a [`GpuGemMaterial`] with distinct, non-zero, non-symmetric values in every
 /// field.
 ///
-/// Distinct values are essential here: if two fields held the same value, a
-/// bug that swapped their offsets would echo back byte-identical, defeating the whole
-/// point of the test. Padding fields are left zeroed (via
+/// Distinct values keep a swap of two fields of the same size from hiding behind equal values.
+/// The echo still cannot see a permutation of same-sized fields: it reads and writes through
+/// one WGSL struct, so it detects a size mismatch and a field that lands on padding, not a
+/// renamed or reordered field. Names and offsets of the shipped megakernel structs are pinned by
+/// `shader_validation_layout_tests::the_megakernel_param_structs_match_the_rust_layouts`. Padding fields
+/// are left zeroed (via
 /// [`bytemuck::Zeroable::zeroed`]) and never touched again, so any padding byte that
 /// comes back non-zero after the echo is itself evidence of a layout bug (a real field
 /// landed where padding should be).
@@ -461,7 +472,10 @@ pub fn run_transport_params(ctx: &crate::renderer::gpu::GpuContext) -> LayoutChe
     // A distinct, non-default HDR exposure (offset 92), same rationale.
     .with_hdr_exposure(1.75)
     // A distinct, non-identity HDR map yaw (offsets 112 and 116), same rationale.
-    .with_hdr_rotation(crate::renderer::env_map::EnvRotation::from_yaw(0.7));
+    .with_hdr_rotation(crate::renderer::env_map::EnvRotation::from_yaw(0.7))
+    // Distinct, non-zero values for the first pixel (offset 44) and the tool count (offset 88).
+    .with_pixel_offset(777)
+    .with_tool_count(5);
     let input_bytes = bytemuck::bytes_of(&sample).to_vec();
 
     let pipeline = compute::create_compute_pipeline(
@@ -671,12 +685,10 @@ const _: () = assert!(MAX_ABSORPTION_BANDS == 8);
 // Zone table: the WGSL twin of `renderer::buffers::GpuZoneTable`.
 // ---------------------------------------------------------------------------------
 
-/// The echo shader followed by the zone-table struct declarations it copies (the table
-/// unit is the very file the transport shaders are built from).
-const ZONE_TABLE_SHADER_SRC: &str = concat!(
-    include_str!("../shaders/zoning/zone_table_echo.wgsl"),
-    include_str!("../shaders/zoning/01_zone_table.wgsl"),
-);
+/// The zone-table echo shader with the zone-table struct declarations it copies (the table
+/// unit is the very file the transport shaders are built from), assembled by `build.rs`.
+const ZONE_TABLE_SHADER_SRC: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/zone_table_echo.generated.wgsl"));
 
 // The table sits at the end of `GpuGemMaterial`; the byte offsets the echo is judged against.
 const _: () = {
@@ -706,12 +718,10 @@ const _: () = {
 };
 
 /// The zone-kernel echo shader, the table declarations and the kernel under test (the
-/// transport shaders' own `01_zone_table.wgsl` and `02_zone_kernel.wgsl`).
-const ZONE_KERNEL_SHADER_SRC: &str = concat!(
-    include_str!("../shaders/zoning/zone_kernel_echo.wgsl"),
-    include_str!("../shaders/zoning/01_zone_table.wgsl"),
-    include_str!("../shaders/zoning/02_zone_kernel.wgsl"),
-);
+/// transport shaders' own `01_zone_table.wgsl` and `02_zone_kernel.wgsl`), assembled by
+/// `build.rs`.
+const ZONE_KERNEL_SHADER_SRC: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/zone_kernel_echo.generated.wgsl"));
 
 /// One segment of [`run_zone_kernel_echo`]: `from` and `to` in stone millimetres (`w` unused),
 /// the 32-byte `EchoSegment` of `zone_kernel_echo.wgsl`.

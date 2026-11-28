@@ -2,7 +2,7 @@
 
 use pleochroma::renderer::engine::RenderEngine;
 
-/// Edit viewport choices. Existing discriminants are durable UI settings.
+/// Design viewport choices. Existing discriminants are durable UI settings.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(i32)]
 pub enum EditViewMode {
@@ -47,42 +47,6 @@ impl EditViewMode {
     }
 }
 
-/// Live Render viewport choices, independent of the Edit viewport.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(i32)]
-pub enum LiveViewMode {
-    #[default]
-    Solid = 0,
-    PathTraced = 1,
-    RayTraced = 2,
-}
-
-impl LiveViewMode {
-    /// Unknown persisted or toolkit values explicitly fall back to Solid.
-    pub(crate) const fn from_raw(raw: i32) -> Self {
-        match raw {
-            1 => Self::PathTraced,
-            2 => Self::RayTraced,
-            _ => Self::Solid,
-        }
-    }
-
-    pub(crate) const fn raw(self) -> i32 {
-        self as i32
-    }
-
-    pub(crate) const fn is_traced(self) -> bool {
-        matches!(self, Self::PathTraced | Self::RayTraced)
-    }
-
-    pub(crate) const fn engine(self) -> RenderEngine {
-        match self {
-            Self::RayTraced => RenderEngine::RayTraced,
-            _ => RenderEngine::PathTraced,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,15 +62,8 @@ mod tests {
                 matches!(raw, 4 | 5)
             );
         }
-        for raw in 0..=2 {
-            let mode = LiveViewMode::from_raw(raw);
-            assert_eq!(mode.raw(), raw);
-            assert_eq!(mode.is_traced(), raw != 0);
-            assert_eq!(mode.engine() == RenderEngine::RayTraced, raw == 2);
-        }
         for raw in [-1, 6, i32::MAX] {
             assert_eq!(EditViewMode::from_raw(raw), EditViewMode::Solid);
-            assert_eq!(LiveViewMode::from_raw(raw), LiveViewMode::Solid);
         }
     }
 }

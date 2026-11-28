@@ -10,16 +10,24 @@
 //!                     | Ping { nonce } | FinalImageRequest | Asset { content_hash, len }
 //!                       + payload
 //!                     | Contribution + payload                        (post-handshake, tagged)
+//!                     | BatchRenderRequest (`render` feature only, see `batch`)
+//!                     | Job (`render` feature only, see `job`; replied to by JobResponse)
 //!                     | ZoningPayload (`render` feature only; no protocol bump, see `zoning`)
 //!                     | LivePassRequest (`render` feature only, see `live_pass`)
 //!                     | BeamTileRequest (`render` feature only, see `beam_tiles`)
+//!                     | RiRangeRequest (`render` feature only, see `ri_range`)
 //! <- <StreamEvent>    Frame | Preview | Progress | Preparing | Done | Error
 //!                     | Pong { nonce } | DisplayFrame | FinalImage | CapabilityChanged { render }
 //!                     | NeedAsset { content_hash }                      (tagged)
+//!                     | BatchItemProgress | BatchItemDone | BatchItemFailed | BatchDone
+//!                       (the replies to a BatchRenderRequest)
 //!                     | LivePass (the reply to a LivePassRequest)
 //!                     | BeamTiles (the reply to a BeamTileRequest)
+//! <- <JobResponse>         (the reply to a ClientMessage::Job, not a stream)
 //! <- <TiltCurvesResponse>  Curves | Cancelled | Error
 //!                          (TILT_CURVES's single reply, not a stream)
+//! <- <RiRangeResponse>     Range | Cancelled | Error
+//!                          (RI_RANGE's single reply, not a stream)
 //! ```
 //!
 //! Split across submodules by topic:
@@ -46,6 +54,7 @@
 //!   retired `beam` features send or serve them; a worker or coordinator built without the
 //!   feature answers `UNSUPPORTED_REQUEST` (code 5) and keeps the connection.
 //! - [`tilt`]: `TILT_CURVES`'s request/response shapes (`render` feature only).
+//! - [`ri_range`]: `RI_RANGE`'s request/response shapes (`render` feature only).
 //! - [`stream`]: everything else post-handshake -- [`stream::ClientMessage`],
 //!   [`stream::StreamEvent`], and [`stream::ErrorMsg`].
 //! - [`error_codes`]: the `ErrorMsg::code` vocabulary.
@@ -84,7 +93,12 @@ pub mod job;
 pub mod live_pass;
 #[cfg(feature = "render")]
 mod render;
+/// RI ranges on a worker -- see this module's own doc comment.
+#[cfg(feature = "render")]
+pub mod ri_range;
 mod stream;
+#[cfg(all(test, feature = "render"))]
+mod test_scene;
 #[cfg(feature = "render")]
 mod tilt;
 /// The zoning wire extension (`render` feature only; no protocol bump).
@@ -94,25 +108,25 @@ mod tilt;
 #[cfg(feature = "render")]
 pub mod zoning;
 
-#[cfg(feature = "render")]
-pub use asset::write_asset_message;
 pub use asset::{
     AssetError, AssetHeader, ContentHash, MAX_ASSET_LEN, content_hash, discard_asset_payload,
     hash_hex, read_asset_payload,
 };
+#[cfg(feature = "render")]
+pub use asset::{write_asset_message, write_asset_message_with_hash};
 #[cfg(feature = "render")]
 pub use batch::{
     BatchItem, BatchRenderRequest, BatchReply, MAX_BATCH_ITEMS, MAX_BATCHES_IN_FLIGHT,
 };
 #[cfg(feature = "render")]
 pub use beam_tiles::{
-    BEAM_TILE_PIXEL_BYTES, BeamTileError, BeamTilePixel, BeamTileRequest, MAX_BEAM_TILE_PIXELS,
-    beam_tiles_reply, decode_beam_tile_pixels, decode_beam_tile_request, decode_beam_tiles_reply,
-    encode_beam_tile_pixels, encode_beam_tile_request,
+    BEAM_TILE_PIXEL_BYTES, BeamTileError, BeamTilePixel, BeamTileRequest,
+    MAX_BEAM_TILE_MEMORY_BYTES, MAX_BEAM_TILE_PIXELS, beam_tiles_reply, decode_beam_tile_pixels,
+    encode_beam_tile_pixels,
 };
 pub use codec::{
     NetError, decode_control_frame, read_control_message, read_message, read_message_bounded,
-    write_message,
+    write_control_message, write_message,
 };
 #[cfg(feature = "render")]
 pub use contribution::{
@@ -128,10 +142,10 @@ pub use final_image::{FinalImageRequest, FinalOutput, WireColorSpace};
 pub use hello::{Backend, Hello, PeerRole, RenderCapability, Welcome, WorkerRegistration};
 #[cfg(feature = "render")]
 pub use job::{
-    JobId, JobInfo, JobPhase, JobRequest, JobResponse, JobSubmit, MAX_JOB_LABEL_CHARS,
-    MAX_JOB_LIST, MAX_JOB_RESULT_LEN, MAX_JOB_SAMPLES, derive_job_id, job_id_hex, parse_job_id_hex,
-    read_job_response, read_job_result, write_job_asset, write_job_request, write_job_response,
-    write_job_result,
+    JobId, JobInfo, JobPhase, JobRequest, JobResponse, JobResultError, JobSubmit,
+    MAX_JOB_LABEL_CHARS, MAX_JOB_LIST, MAX_JOB_RESULT_LEN, MAX_JOB_SAMPLES, derive_job_id,
+    job_id_hex, parse_job_id_hex, read_job_response, read_job_result_checked, write_job_asset,
+    write_job_asset_with_hash, write_job_request, write_job_response, write_job_result,
 };
 #[cfg(feature = "render")]
 pub use live_pass::{
@@ -141,12 +155,14 @@ pub use live_pass::{
 };
 #[cfg(feature = "render")]
 pub use render::{PreviewConfig, RenderRequest, RequestIntent, StreamConfig, TransferMode};
+#[cfg(feature = "render")]
+pub use ri_range::{RiRangeRequest, RiRangeResponse, RiRangeResult};
 pub use stream::{
     BatchDone, BatchItemDoneHeader, BatchItemFailed, BatchItemProgress, BeamTileStats,
     BeamTilesHeader, Cancel, ClientMessage, DisplayFrameHeader, Done, ErrorMsg, FinalImageHeader,
-    FrameHeader, LivePassHeader, Preparing, PreviewHeader, Progress, Stats, StreamEvent,
-    read_frame_message, read_preview_message, read_stream_event, write_frame_message,
-    write_preview_message, write_stream_event,
+    FrameHeader, LivePassHeader, MAX_BATCH_PICTURE_LEN, MAX_BEAM_TILES_PAYLOAD_LEN,
+    MAX_LIVE_PASS_PAYLOAD_LEN, Preparing, PreviewHeader, Progress, Stats, StreamEvent,
+    read_stream_event, write_stream_event,
 };
 #[cfg(feature = "render")]
 pub use tilt::{
@@ -155,24 +171,26 @@ pub use tilt::{
 };
 #[cfg(feature = "render")]
 pub use zoning::{
-    MAX_ZONED_ENTRIES, ZONING_TAIL, ZonedMaterialEntry, ZoningPayload, ZoningPayloadError,
-    hello_from_bytes, split_welcome_tail, write_hello_message, write_welcome_message,
-    write_zoning_payload,
+    MAX_ZONE_BANDS, MAX_ZONED_ENTRIES, ZONING_TAIL, ZonedMaterialEntry, ZoningPayload,
+    ZoningPayloadError, hello_from_bytes, split_welcome_tail, write_hello_message,
+    write_welcome_message, write_zoning_payload,
 };
 
 /// The wire protocol version this build of `pleochroma-net` speaks.
 ///
 /// Bumped only for changes to the MESSAGE SHAPES in this module. A change to `pleochroma`'s
-/// physics does not touch the wire format and is caught instead by the two-level identity
-/// check in [`crate::handshake`] (`build_hash`, and -- when both sides can establish it --
-/// `source_hash`).
+/// physics does not touch the wire format and is caught instead by the identity check in
+/// [`crate::handshake`]: `build_hash` must match and be known on both sides. A differing
+/// `source_hash` (same version, different source) never refuses a pairing: both sides log a
+/// warning, and [`crate::handshake::source_hashes_differ`] lets a front end show it.
 ///
 /// This is pre-release software: every peer runs its own private build, so there is no
-/// deployed fleet to stay wire-compatible with, and this crate carries no compatibility
-/// shim or version-conditional decode path -- [`crate::handshake::verify_compatible`]
-/// simply refuses to pair peers speaking different versions. The bump's job is making
-/// that refusal a clear, diagnosable handshake failure instead of a peer silently
-/// mis-decoding garbage.
+/// deployed fleet to stay wire-compatible with, and this crate carries no version-conditional
+/// decode path -- [`crate::handshake::verify_compatible`] simply refuses to pair peers
+/// speaking different versions. Two additions avoid a bump on purpose: the zoning capability
+/// marker (see `zoning`) and the path-cache flag in a live pass's request id (see
+/// `live_pass`). The bump's job is making that refusal a clear, diagnosable handshake
+/// failure instead of a peer silently mis-decoding garbage.
 ///
 /// Note: [`StreamEvent::Progress`] doubles as the stream's liveness heartbeat, not just
 /// real sample progress -- a peer must not assume otherwise. [`StreamEvent::Preparing`] takes
@@ -259,7 +277,7 @@ pub use zoning::{
 /// 35: HDR header `EXPOSURE` and `COLORCORR` are applied. No message changed shape, but a
 ///     peer on 34 would light such a file differently.
 /// 36: a coordinator forwards zones (see [`zoning`]). The bump also separates builds whose
-///     Ray-Traced engine tints by the binned absorption spectrum (`WHITTED_VERSION` 3) and
+///     Ray-Traced engine tints by the binned absorption spectrum (the `WHITTED_VERSION` of that build) and
 ///     whose final pictures use the keep-color highlight rule by default, from earlier builds.
 /// 37: adaptive live passes: `ClientMessage::LivePassRequest` and `StreamEvent::LivePass`
 ///     appended. The messages stay in every build; see `messages::live_pass`.
@@ -279,6 +297,17 @@ pub use zoning::{
 ///     `StreamEvent::Preparing` (index 16, appended last) is part of 45 too, since 45 is not
 ///     released yet: the server's shader-cache warm-up reports `done` of `total` steps while a
 ///     request has no samples, and a viewer counts it as liveness like `Progress`.
+///     RI ranges on a worker are part of 45 too: `ClientMessage::RiRangeRequest` appended
+///     (index 13, `render` feature only) and its single reply `RiRangeResponse`; see
+///     `messages::ri_range`. A worker on 44 is refused at the handshake, so the RI range batch
+///     computes its designs locally.
+///     The wire changes of the 2026-11 review are part of 45 too: `FrameHeader::width` and
+///     `FrameHeader::height` appended (the receiver refuses a frame whose size differs from its
+///     accumulator's), the library fields `AngleSettingWire::tool`, `DesignRecord::concave_tiers`,
+///     `DesignRecord::concave_facets` and `SearchPage::tag_filter` appended, and the error code
+///     `NO_RENDER_CAPACITY` (code 2 keeps `validation failed` only), and
+///     `admin::status::RenderComputerStatus::source_differs` appended (the render computer runs the
+///     same version from another source tree).
 pub const PROTOCOL_VERSION: u16 = 45;
 
 #[cfg(test)]

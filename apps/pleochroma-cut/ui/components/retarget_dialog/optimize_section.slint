@@ -83,7 +83,7 @@ export component OptimizeSection inherits VerticalLayout {
 
     if GuideModel.shows_advanced(): ToggleRow {
         text: "Keep the Design's Look";
-        hint: "Scores every option with a penalty for drifting from the table size and the crown-to-pavilion ratio of the design as it is.";
+        hint: "Searches only stones in which every facet row keeps its share of the crown, pavilion or girdle within a fifth and the rows keep their order, and scores every option with a penalty for drifting from the table size and the crown-to-pavilion ratio of the design as it is. When the Shift result itself changes the look and the search finds no stone that keeps it, the search starts again from the largest part of the Shift change that keeps the look. When no valid option keeps the look even then, it runs without the first limit and marks the options.";
         checked: RetargetModel.keep_look;
         enabled: !RetargetModel.is_busy;
         label_color: Theme.text-secondary;

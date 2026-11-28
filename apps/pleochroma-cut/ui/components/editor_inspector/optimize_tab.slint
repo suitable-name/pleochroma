@@ -338,8 +338,15 @@ export component OptimizeTab inherits VerticalLayout {
         spacing: 0px;
         OptionRow {
             active: root.unlocked;
+            label: "Keep the Design's Look (Angles Only)";
+            tip: "Fine-tunes the angles only. Every facet keeps its place and its size\nwithin a fifth, the rows keep their order, and the table, crown and\npavilion stay close to the design. Turn this off to let Optimize\nreshape the design.";
+            checked <=> OptimizeModel.keep_look;
+            toggled(on) => { OptimizeModel.settings_edited(); }
+        }
+        OptionRow {
+            active: root.unlocked;
             label: "Vary Anchored Tiers (Keeps Each Facet's Girdle Edge)";
-            tip: "A tier pinned to a scale value normally stays put. With this on, the\nsearch turns it about the edge it keeps on the girdle, so the girdle\noutline stays the same while the angle changes. Needed for designs\nimported from the catalogue, where every tier is pinned. See the glossary.";
+            tip: "A tier pinned to a scale value normally stays put. With this on, the\nsearch turns it about the edge it keeps on the girdle, so the girdle\noutline stays the same while the angle changes. Needed for designs\nimported from the catalog, where every tier is pinned. See the glossary.";
             checked <=> OptimizeModel.vary_anchored;
             toggled(on) => { OptimizeModel.vary_toggled(on); }
         }
@@ -537,6 +544,15 @@ export component OptimizeTab inherits VerticalLayout {
     }
     if root.hidden_in_use: AdvancedNote { }
 
+    // --- Keep the Design's Look (Simple; Advanced has it under WHAT MAY CHANGE) ---
+    if !root.advanced: OptionRow {
+        active: root.unlocked;
+        label: "Keep the Design's Look (Angles Only)";
+        tip: "Fine-tunes the angles only. Every facet keeps its place and its size\nwithin a fifth, the rows keep their order, and the table, crown and\npavilion stay close to the design. Turn this off to let Optimize\nreshape the design.";
+        checked <=> OptimizeModel.keep_look;
+        toggled(on) => { OptimizeModel.settings_edited(); }
+    }
+
     // --- Optimize, with its estimate ---
     HorizontalLayout {
         spacing: 8px;
@@ -714,7 +730,7 @@ export component OptimizeTab inherits VerticalLayout {
             // The predicted face-up colour before and after, as the screen shows that light.
             if OptimizeModel.tone_swatches.has: Rectangle {
                 height: 16px;
-                Tooltip { text: @markdown("The predicted color of the light the stone returns face-up, before\nand after, under the lighting preset the run used, shown as your\nscreen shows that light (white-balanced like the Live Render)."); }
+                Tooltip { text: @markdown("The predicted color of the light the stone returns face-up, before\nand after, under the lighting preset the run used, shown as your\nscreen shows that light (white-balanced like the traced picture)."); }
                 HorizontalLayout {
                     spacing: 4px;
                     Text { text: "Face-Up Color"; font-size: 10px; color: Theme.text-secondary; vertical-alignment: center; accessible-role: AccessibleRole.text; }

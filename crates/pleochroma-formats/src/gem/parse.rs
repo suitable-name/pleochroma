@@ -4,7 +4,18 @@ use super::{
     error::GemParseError,
     model::{GemDesign, GemFacet},
 };
-use crate::encoding::decode_windows_1252_or_utf8;
+use crate::encoding::{decode_windows_1252_or_utf8, windows_1252_char};
+
+/// A facet plane vector whose length lies outside `MIN_PLANE_NORM..=MAX_PLANE_NORM` is
+/// rejected. The length is the reciprocal of the facet's distance from the centre (the
+/// `.asc` mast), so the range is a distance of a millionth to a million stone radii, far
+/// beyond any design, and well inside the range where squaring the components is safe.
+const MIN_PLANE_NORM: f64 = 1e-6;
+const MAX_PLANE_NORM: f64 = 1e6;
+
+/// A vertex coordinate whose magnitude exceeds this is rejected: with the plane bound
+/// above it keeps every `p·v` finite.
+const MAX_VERTEX_COORD: f64 = 1e12;
 
 /// The `f64` that stands in place of the next facet's plane `x` to end the facet
 /// list (bytes `00 00 00 00 f0 69 f8 c0`).
@@ -28,6 +39,10 @@ enum LengthPrefix {
 }
 
 /// A cursor over the file bytes that turns every short read into a typed error.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the four flags are independent parser observations, not one state"
+)]
 struct Reader<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -35,6 +50,12 @@ struct Reader<'a> {
     /// Set when a length byte with bit 7 set was read, so [`parse_gem`] knows a
     /// varint retry is worth trying.
     saw_high_bit_length: bool,
+    /// Read every string as Windows-1252, without trying UTF-8 first.
+    windows_1252_only: bool,
+    /// Set when a string with non-ASCII bytes was valid UTF-8.
+    saw_utf8_text: bool,
+    /// Set when a string with non-ASCII bytes was not valid UTF-8.
+    saw_other_text: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -44,7 +65,22 @@ impl<'a> Reader<'a> {
             pos: 0,
             prefix,
             saw_high_bit_length: false,
+            windows_1252_only: false,
+            saw_utf8_text: false,
+            saw_other_text: false,
         }
+    }
+
+    /// The same reader, reading every string as Windows-1252.
+    const fn windows_1252_only(mut self) -> Self {
+        self.windows_1252_only = true;
+        self
+    }
+
+    /// Whether some strings read as UTF-8 and others did not: the format is ANSI, so
+    /// the file is one code page, and the UTF-8 readings are coincidences of the bytes.
+    const fn mixed_encodings(&self) -> bool {
+        self.saw_utf8_text && self.saw_other_text
     }
 
     const fn remaining(&self) -> usize {
@@ -93,6 +129,16 @@ impl<'a> Reader<'a> {
             }
         };
         let raw = self.take(len, expected)?;
+        if self.windows_1252_only {
+            return Ok(raw.iter().map(|&byte| windows_1252_char(byte)).collect());
+        }
+        if !raw.is_ascii() {
+            if std::str::from_utf8(raw).is_ok() {
+                self.saw_utf8_text = true;
+            } else {
+                self.saw_other_text = true;
+            }
+        }
         Ok(decode_windows_1252_or_utf8(raw).into_owned())
     }
 
@@ -130,25 +176,40 @@ impl<'a> Reader<'a> {
 /// that reading is accepted only if it frames the whole file; otherwise the first
 /// error is returned.
 ///
+/// A string is read as UTF-8 when its bytes are valid UTF-8 and as Windows-1252
+/// otherwise. If a file mixes the two (the format is ANSI, so a UTF-8 reading is a
+/// coincidence of the bytes), every string in it is read as Windows-1252.
+///
 /// # Errors
 ///
 /// [`GemParseError::EmptyInput`] for empty input, otherwise the framing error at
 /// the first byte where the layout breaks (end of file inside a field, a vertex
-/// flag other than 0/1, an invalid plane, a mirror flag other than 0/1, bytes
-/// after the trailer that are not a `preform` section, or a `preform` section
-/// nested inside another).
+/// flag other than 0/1, an invalid plane vector (not finite, or a length outside
+/// `1e-6..=1e6`), a vertex coordinate that is not finite or exceeds 1e12, a mirror
+/// flag other than 0/1, bytes after the trailer that are not a `preform` section, or a
+/// `preform` section nested inside another).
 pub fn parse_gem(content: &[u8]) -> Result<GemDesign, GemParseError> {
     if content.is_empty() {
         return Err(GemParseError::EmptyInput);
     }
     let mut reader = Reader::new(content, LengthPrefix::Byte);
-    match parse_to_end(&mut reader) {
+    let (design, reader) = match parse_to_end(&mut reader) {
+        Ok(design) => (design, reader),
         Err(first_error) if reader.saw_high_bit_length => {
             let mut retry = Reader::new(content, LengthPrefix::Varint);
-            parse_to_end(&mut retry).map_err(|_| first_error)
+            match parse_to_end(&mut retry) {
+                Ok(design) => (design, retry),
+                Err(_) => return Err(first_error),
+            }
         }
-        result => result,
+        Err(error) => return Err(error),
+    };
+    if reader.mixed_encodings() {
+        // The framing is known to hold; only the string decoding changes.
+        let mut again = Reader::new(content, reader.prefix).windows_1252_only();
+        return parse_to_end(&mut again);
     }
+    Ok(design)
 }
 
 /// Parses one design and requires the reader to be at end of file afterwards.
@@ -245,7 +306,10 @@ fn parse_facets(reader: &mut Reader<'_>) -> Result<Vec<GemFacet>, GemParseError>
         let py = reader.f64("a facet plane's y")?;
         let pz = reader.f64("a facet plane's z")?;
         let plane = [px, py, pz];
-        if plane.iter().any(|c| !c.is_finite()) || plane.iter().all(|c| *c == 0.0) {
+        // `hypot` does not overflow or underflow, so a component of 1e200 or 1e-200 is
+        // measured, not lost; a NaN or infinite component fails the range test too.
+        let norm = px.hypot(py).hypot(pz);
+        if !(MIN_PLANE_NORM..=MAX_PLANE_NORM).contains(&norm) {
             return Err(GemParseError::InvalidPlane { offset });
         }
         let tier = reader.i32("a facet's tier number")?;
@@ -277,11 +341,20 @@ fn parse_vertices(reader: &mut Reader<'_>) -> Result<Vec<[f64; 3]>, GemParseErro
         let offset = reader.pos;
         match reader.i32("a vertex flag")? {
             0 => return Ok(vertices),
-            1 => vertices.push([
-                reader.f64("a vertex x")?,
-                reader.f64("a vertex y")?,
-                reader.f64("a vertex z")?,
-            ]),
+            1 => {
+                let vertex = [
+                    reader.f64("a vertex x")?,
+                    reader.f64("a vertex y")?,
+                    reader.f64("a vertex z")?,
+                ];
+                if vertex
+                    .iter()
+                    .any(|c| !c.is_finite() || c.abs() > MAX_VERTEX_COORD)
+                {
+                    return Err(GemParseError::InvalidVertex { offset });
+                }
+                vertices.push(vertex);
+            }
             found => return Err(GemParseError::BadVertexFlag { offset, found }),
         }
     }

@@ -4,6 +4,7 @@
 //! caller uses, and one attachment's content fetched lazily by id.
 
 use super::Database;
+use crate::model::field_set::FieldSet;
 use anyhow::{Context, Result};
 use rusqlite::{OptionalExtension, Row, params, types::ValueRef};
 
@@ -87,41 +88,22 @@ impl Database {
         &self,
         entry_id: i64,
     ) -> Result<Option<crate::model::entry::FullDiagramRecord>> {
-        let mut stmt = self.conn.prepare(RECORD_ROW_SQL)?;
+        let mut stmt = self.conn.prepare_cached(RECORD_ROW_SQL)?;
 
         let mut rows = stmt.query(params![entry_id])?;
         if let Some(row) = rows.next()? {
             let detail_id_opt: Option<i64> = row.get(4)?;
 
             let (angles, files) = if let Some(detail_id) = detail_id_opt {
-                let mut stmt_angles = self.conn.prepare(
-                    "SELECT facet, angle, index_val, notes, order_idx, tool, tool_line
-                     FROM angle_settings
-                     WHERE detail_id = ?1
-                     ORDER BY order_idx ASC",
-                )?;
-                let a_rows = stmt_angles.query_map(params![detail_id], |arow| {
-                    Ok(crate::model::angle::AngleSetting {
-                        facet: arow.get(0)?,
-                        angle: arow.get(1)?,
-                        index: arow.get(2)?,
-                        notes: arow.get(3)?,
-                        order_index: arow.get(4)?,
-                        tool: arow.get(5)?,
-                        tool_line: arow.get(6)?,
-                    })
-                })?;
-                let angles: Vec<_> =
-                    a_rows
-                        .collect::<rusqlite::Result<Vec<_>>>()
-                        .context(format!(
-                            "Failed to decode an angle setting row for detail_id: {detail_id}"
-                        ))?;
+                let angles = self.read_angle_settings(detail_id, false)?;
 
-                let mut stmt_files = self.conn.prepare(
+                // Attachment order is insertion order: the backfills define "the first
+                // `.psdd`" by it.
+                let mut stmt_files = self.conn.prepare_cached(
                     "SELECT name, url, content
                      FROM attached_files
-                     WHERE detail_id = ?1",
+                     WHERE detail_id = ?1
+                     ORDER BY id",
                 )?;
                 let f_rows = stmt_files.query_map(params![detail_id], |frow| {
                     Ok(crate::model::file::AttachedFile {
@@ -133,15 +115,18 @@ impl Database {
                 let files: Vec<_> =
                     f_rows
                         .collect::<rusqlite::Result<Vec<_>>>()
-                        .context(format!(
-                            "Failed to decode an attached-file row for detail_id: {detail_id}"
-                        ))?;
+                        .with_context(|| {
+                            format!(
+                                "Failed to decode an attached-file row for detail_id: {detail_id}"
+                            )
+                        })?;
 
                 (angles, files)
             } else {
                 (Vec::new(), Vec::new())
             };
 
+            let (hand_edits, file_fields) = self.read_import_identity(entry_id)?;
             return Ok(Some(crate::model::entry::FullDiagramRecord {
                 entry_id: row.get(0)?,
                 title: row.get(1)?,
@@ -173,10 +158,45 @@ impl Database {
                 angle_settings: angles,
                 attached_files: files,
                 frosting: self.diagram_frosting(entry_id)?,
+                hand_edits,
+                file_fields,
             }));
         }
 
         Ok(None)
+    }
+
+    /// The fields of `entry_id` edited by hand and the fields its last imported file supplied
+    /// (`diagram_entries.hand_edits` and `file_fields`), as [`FieldSet`]s.
+    ///
+    /// A read-only database of a file this build has not opened yet may lack the columns
+    /// ([`Self::open_read_only`] runs no migration): that reads as two empty sets, which is
+    /// what a design stored before the library tracked them has.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query fails for a reason other than the missing columns.
+    fn read_import_identity(&self, entry_id: i64) -> Result<(FieldSet, FieldSet)> {
+        let read = self
+            .conn
+            .prepare_cached("SELECT hand_edits, file_fields FROM diagram_entries WHERE id = ?1")
+            .and_then(|mut stmt| {
+                stmt.query_row(params![entry_id], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                })
+            });
+        match read {
+            Ok((hand_edits, file_fields)) => Ok((
+                FieldSet::from_stored(hand_edits),
+                FieldSet::from_stored(file_fields),
+            )),
+            Err(error) if error.to_string().contains("no such column") => {
+                Ok((FieldSet::EMPTY, FieldSet::EMPTY))
+            }
+            Err(error) => Err(error).with_context(|| {
+                format!("Failed to read the import identity of entry_id: {entry_id}")
+            }),
+        }
     }
 
     /// Loads the same record [`Self::get_diagram_full`] would, except attached files
@@ -228,7 +248,7 @@ impl Database {
     ) -> Result<Option<(crate::model::entry::FullDiagramMeta, bool)>> {
         // Same row and the same exact-digits treatment of the REAL columns as
         // get_diagram_full, above.
-        let mut stmt = self.conn.prepare(if read_image {
+        let mut stmt = self.conn.prepare_cached(if read_image {
             RECORD_ROW_SQL
         } else {
             RECORD_ROW_LITE_SQL
@@ -242,32 +262,14 @@ impl Database {
             let mut files = Vec::new();
 
             if let Some(detail_id) = detail_id_opt {
-                let mut stmt_angles = self.conn.prepare(
-                    "SELECT facet, angle, index_val, notes, order_idx, tool, tool_line
-                     FROM angle_settings
-                     WHERE detail_id = ?1
-                     ORDER BY order_idx ASC",
-                )?;
-                let a_rows = stmt_angles.query_map(params![detail_id], |arow| {
-                    Ok(crate::model::angle::AngleSetting {
-                        facet: arow.get(0)?,
-                        angle: arow.get(1)?,
-                        index: arow.get(2)?,
-                        notes: arow.get(3)?,
-                        order_index: arow.get(4)?,
-                        tool: arow.get(5)?,
-                        tool_line: arow.get(6)?,
-                    })
-                })?;
-                for a in a_rows.flatten() {
-                    angles.push(a);
-                }
+                angles = self.read_angle_settings(detail_id, true)?;
 
                 // length(content), never content itself, keeps this metadata-only.
-                let mut stmt_files = self.conn.prepare(
+                let mut stmt_files = self.conn.prepare_cached(
                     "SELECT id, name, url, length(content)
                      FROM attached_files
-                     WHERE detail_id = ?1",
+                     WHERE detail_id = ?1
+                     ORDER BY id",
                 )?;
                 let f_rows = stmt_files.query_map(params![detail_id], |frow| {
                     Ok(crate::model::entry::AttachedFileMeta {
@@ -325,6 +327,48 @@ impl Database {
         Ok(None)
     }
 
+    /// `detail_id`'s angle-setting rows in tier order (`order_idx`, then the row id, since
+    /// `order_idx` is not unique). `skip_damaged` is the loaders' decode policy: `false`
+    /// fails on a row that does not decode ([`Self::get_diagram_full`]), `true` leaves it
+    /// out ([`Self::get_diagram_full_meta`], which remote library listings rely on).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query fails, or, with `skip_damaged` false, if a row fails
+    /// to decode.
+    fn read_angle_settings(
+        &self,
+        detail_id: i64,
+        skip_damaged: bool,
+    ) -> Result<Vec<crate::model::angle::AngleSetting>> {
+        let mut stmt_angles = self.conn.prepare_cached(
+            "SELECT facet, angle, index_val, notes, order_idx, tool, tool_line
+             FROM angle_settings
+             WHERE detail_id = ?1
+             ORDER BY order_idx ASC, id ASC",
+        )?;
+        let a_rows = stmt_angles.query_map(params![detail_id], |arow| {
+            Ok(crate::model::angle::AngleSetting {
+                facet: arow.get(0)?,
+                angle: arow.get(1)?,
+                index: arow.get(2)?,
+                notes: arow.get(3)?,
+                order_index: arow.get(4)?,
+                tool: arow.get(5)?,
+                tool_line: arow.get(6)?,
+            })
+        })?;
+        if skip_damaged {
+            Ok(a_rows.flatten().collect())
+        } else {
+            a_rows
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .with_context(|| {
+                    format!("Failed to decode an angle setting row for detail_id: {detail_id}")
+                })
+        }
+    }
+
     /// Loads exactly one attachment's name and content by id -- never a whole design's
     /// attachment set (see [`Self::get_diagram_full_meta`] for why that split exists).
     /// Bounds per-request memory use to one attachment's size.
@@ -342,9 +386,9 @@ impl Database {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
-            .context(format!(
-                "Failed to load attachment content for attachment_id: {attachment_id}"
-            ))
+            .with_context(|| {
+                format!("Failed to load attachment content for attachment_id: {attachment_id}")
+            })
     }
 
     /// `entry_id`'s revision stamp (`diagram_entries.updated_at`, Unix seconds), `None`
@@ -390,6 +434,33 @@ impl Database {
         Ok(u32::try_from(count.unwrap_or(0)).unwrap_or(0))
     }
 
+    /// The stored concave counts of `entry_id`: how many tiers are concave
+    /// (`diagram_details.concave_tiers`) and how many facets those tiers hold
+    /// (`diagram_details.concave_facets`). `(0, 0)` for a planar design, or one with no
+    /// detail row. A primary-key lookup, like [`Self::entry_concave_tiers`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query fails.
+    pub fn entry_concave_counts(&self, entry_id: i64) -> Result<(u32, u32)> {
+        let counts: Option<(i64, i64)> = self
+            .conn
+            .query_row(
+                "SELECT concave_tiers, concave_facets FROM diagram_details WHERE entry_id = ?1",
+                params![entry_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .with_context(|| {
+                format!("Failed to read the concave counts for entry_id: {entry_id}")
+            })?;
+        let (tiers, facets) = counts.unwrap_or((0, 0));
+        Ok((
+            u32::try_from(tiers).unwrap_or(0),
+            u32::try_from(facets).unwrap_or(0),
+        ))
+    }
+
     /// Every non-ignored `diagram_entries.id`, ordered by id: the whole local
     /// catalogue, for the "regenerate all previews / tilt curves" batches.
     ///
@@ -402,7 +473,7 @@ impl Database {
             .prepare("SELECT id FROM diagram_entries WHERE ignored = 0 ORDER BY id")?;
         stmt.query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<Vec<i64>>>()
-            .context("Failed to read the catalogue's entry ids")
+            .context("Failed to read the catalog's entry ids")
     }
 }
 
@@ -412,13 +483,7 @@ mod tests {
     use crate::model::{detail::FacetingDiagramDetail, entry::FacetingDiagramEntry};
 
     fn temp_db() -> (Database, std::path::PathBuf) {
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "pleochroma-vault-entry-read-test-{}-{n}.sqlite",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
+        let path = crate::db::sqlite::tests::fixtures::temp_db_path("entry_read");
         let db = Database::new(Some(path.to_str().unwrap())).unwrap();
         (db, path)
     }
@@ -437,6 +502,42 @@ mod tests {
         db.save_diagram_detail(&FacetingDiagramDetail::default(), entry_id)
             .unwrap();
         entry_id
+    }
+
+    #[test]
+    fn entry_concave_counts_reads_the_stored_tiers_and_facets() {
+        let (db, path) = temp_db();
+        let planar = add_entry_with_detail(&db);
+        assert_eq!(db.entry_concave_counts(planar).unwrap(), (0, 0));
+
+        let scooped = db
+            .save_diagram_entry(
+                &FacetingDiagramEntry {
+                    title: "Scooped".to_string(),
+                    url: "local://scooped.asc".to_string(),
+                    design_id: String::new(),
+                },
+                "local-import",
+            )
+            .unwrap();
+        assert_eq!(
+            db.entry_concave_counts(scooped).unwrap(),
+            (0, 0),
+            "no detail row"
+        );
+        db.save_diagram_detail(
+            &FacetingDiagramDetail {
+                concave_tiers: 2,
+                concave_facets: 12,
+                ..Default::default()
+            },
+            scooped,
+        )
+        .unwrap();
+        assert_eq!(db.entry_concave_counts(scooped).unwrap(), (2, 12));
+        assert_eq!(db.entry_concave_counts(planar).unwrap(), (0, 0));
+        drop(db);
+        let _ = std::fs::remove_file(&path);
     }
 
     /// A double that needs all 17 significant digits to be told apart from its

@@ -43,16 +43,8 @@ fn deep_solve() -> GuideOverlay {
                     "It needs a design with printed proportions: type them in Design Settings under Printed Proportions, or open a file that carries them. A new design or a template has none, and the button is dim. The line under the Deep Solve heading says why.",
                 )
                 .sub(
-                    "Adopt in the row's \u{2026} menu, Actions for Tier N",
+                    "Adopt in the row's ... menu, Actions for Tier N",
                     "the Adopt button in the tier table",
-                )
-                .sub(
-                    "click Add Anchor in the \u{2026} menu of that block's row",
-                    "click Add Anchor on that block's row",
-                )
-                .sub(
-                    "(the status strip says so)",
-                    "(the status box under the tier table says so)",
                 )
                 .line(
                     "If the button is dim, use Skip Step: this lesson only reads the result of a run. Load a catalog design from the Library, adopt a tier, and start the lesson again to run it.",
@@ -119,7 +111,7 @@ fn cut_slider() -> GuideOverlay {
         .step(
             StepOverlay::of("Find the Cut slider")
                 .line(
-                    "Click the Edit tab above the picture, then Solid, Path-Traced or Ray-Traced. Solid can be combined with either tracer.",
+                    "Turn the Solid layer on in the mode segment above the picture: Solid alone, or Solid together with a tracer. A tracer alone hides the slider.",
                     "Click the Solid tab above the picture.",
                 )
                 .sub("reads Finished", "reads Cut: Finished"),
@@ -131,7 +123,7 @@ fn cut_slider() -> GuideOverlay {
         ))
         .step(StepOverlay::of("Back to the finished stone").sub("reads Finished", "reads Cut: Finished"))
         .step(StepOverlay::of("What the slider leaves alone").drop_line(
-            "Live Render follows the cut, with a small amber badge and a Show Finished button.",
+            "A traced picture follows the cut, with a small amber badge and a Show Finished button.",
         ))
 }
 
@@ -139,7 +131,7 @@ fn cutting_mode() -> GuideOverlay {
     GuideOverlay::new("output-cutting-mode").step(
         StepOverlay::of("Open it and mark a step")
             .line(
-                "Click the Edit tab, then Cut Mode in the command bar (or choose Edit, Cutting Mode..., or press Ctrl+K and type cutting).",
+                "Click Cut Mode in the command bar (or choose Edit, Cutting Mode..., or press Ctrl+K and type cutting).",
                 "Click Cut Mode in the header (or choose Design > Cutting Mode..., or press Alt+C).",
             )
             .line(
@@ -254,7 +246,7 @@ fn library_search() -> GuideOverlay {
                     "The detail pane shows the design's picture, its title and designer, and its shape, refractive index and proportions.",
                 )
                 .drop_line(
-                    "Right-click a card for more: Generate Previews, Compute Tilt Curves, Ignore, Exclude from Planner and Build This Design.",
+                    "Right-click a card for more: Generate Previews, Compute Tilt Curves, Ignore, Exclude from Planner and Build This Design. Outside a tutorial a click also opens the design in the editor when nothing would be lost; this step holds that back.",
                 )
                 .allow_add(OPEN_LIBRARY),
         )
@@ -344,10 +336,12 @@ fn library_filters() -> GuideOverlay {
 
 fn library_load_design() -> GuideOverlay {
     GuideOverlay::new("library-load-design")
+        // The browser's library is a screen of its own: a click only selects, and Open Design
+        // opens the design (the button its `load_button` outline marks).
         .step(
-            StepOverlay::of("Select a design")
+            StepOverlay::of("Open a design")
                 .line(
-                    "Load Selected opens the design that is highlighted in the Catalog list.",
+                    "A click on a design in the Catalog list opens it in the editor when nothing would be lost.",
                     "Open Design opens the design that is highlighted in the library's list.",
                 )
                 .line(
@@ -355,21 +349,28 @@ fn library_load_design() -> GuideOverlay {
                     "Open the library with File > Design Library... (Alt+L), then click a design in the list. If the list is empty, run the Import tutorial first.",
                 )
                 .line(
-                    "The detail header shows the design's title and chips.",
-                    "The detail pane shows the design's picture, title and fields.",
-                ),
-        )
-        .step(
-            StepOverlay::of("Load it")
-                .drop_line("Click the Edit tab above the picture.")
-                .line(
-                    "Choose File > Load Selected in the command bar. If the design on screen has unsaved changes you are asked first.",
+                    "If a line above the tier list says the design is shown view-only, the open design has unsaved changes: Edit This Design on that line opens the clicked design after asking what to do with them, and Back to <name> keeps your own design.",
                     "Click Open Design in the detail pane (or double-click the design in the list). If the design on screen has unsaved changes you are asked first.",
                 )
-                .sub("its stone is in the Solid view", "its stone is in the picture")
+                .sub(
+                    "in the tier list of the Tiers tab and its stone is in the picture",
+                    "in the tier table and its stone is in the picture",
+                )
                 .line(
-                    "The design is built from the entry's own file (its .asc, else its .gem, else its .gcs). An entry with only an angle table is rebuilt from the table with placeholder depths, so solve it before you trust it.",
-                    "The design is built from the entry's own file: its design file (.psdd) if it has one, else its .gcs, .asc or .gem. The library closes and the design opens in the editor.",
+                    "A click also only shows the design while a Deep Solve, Optimize or Angle Sweep runs.",
+                    "The library closes and the design opens in the editor.",
+                )
+                .highlight("load_button")
+                .allow_add(OPEN_LIBRARY),
+        )
+        .step(
+            StepOverlay::of("Where the design comes from")
+                .line(
+                    "The editor reads the entry's .asc file; without one its .gem, and without that its .gcs.",
+                    "The editor reads the entry's design file (.psdd) if it has one, else its .gcs, .asc or .gem.",
+                )
+                .drop_line(
+                    "An entry with only an angle table is rebuilt from the table with placeholder depths, so solve it before you trust it.",
                 ),
         )
         .step(
@@ -396,7 +397,7 @@ mod tests {
     fn web(id: &str) -> Guide {
         GuideCatalog::new()
             .guide_for(id, Platform::Web)
-            .unwrap_or_else(|| panic!("the catalogue has no lesson {id}"))
+            .unwrap_or_else(|| panic!("the catalog has no lesson {id}"))
     }
 
     /// Every text a learner reads in `guide`, one per line.

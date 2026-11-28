@@ -12,9 +12,15 @@ use pleochroma::geometry::meet_solver::MeetConstraint;
 /// definition of a junction (`network_topology::arrangement_junctions`), so an unchanged
 /// design reproduces every original meet with nothing added or moved, including a junction
 /// with two candidate points that carry its whole support.
+///
+/// The residual of the unchanged design is at most the design's own miss plus the
+/// reproduction bar: corners closer together than the identification radius are one meet,
+/// and a meet read that way is as open as its corners are apart (both fixtures have such
+/// corners).
 fn assert_unchanged_design_validates(name: &str, design: &Design) {
     let baseline = MeetPreservationBaseline::capture(design)
         .unwrap_or_else(|error| panic!("{name} must capture: {error}"));
+    let own = baseline.max_slack();
     for policy in [PreservationPolicy::OPTIMIZE, PreservationPolicy::RETARGET] {
         let facts = baseline.validate(design, policy).unwrap_or_else(|error| {
             panic!("{name} must validate against its own capture: {error}")
@@ -22,7 +28,10 @@ fn assert_unchanged_design_validates(name: &str, design: &Design) {
         assert!(facts.original_meets > 0, "{name}");
         assert_eq!(facts.added_meets, 0, "{name}: no meet is added");
         assert!(facts.shape_distance <= 1e-9, "{name}: {facts:?}");
-        assert!(facts.max_normalized_residual <= 2e-6, "{name}: {facts:?}");
+        assert!(
+            facts.max_normalized_residual <= own + 2e-6,
+            "{name}: own miss {own}, {facts:?}"
+        );
     }
 }
 

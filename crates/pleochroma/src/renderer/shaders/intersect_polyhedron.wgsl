@@ -40,7 +40,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var far_facet: i32 = -1;
     var far_normal: vec3<f32> = vec3<f32>(0.0, 0.0, 0.0);
 
-    var result: GpuHitRecord;
+    var result = GpuHitRecord();
     let num_planes = arrayLength(&planes);
     for (var i: u32 = 0u; i < num_planes; i = i + 1u) {
         let p = planes[i];

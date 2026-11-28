@@ -82,7 +82,7 @@ pub fn select_all_names(entries: &[LogEntry]) -> Vec<String> {
         .collect()
 }
 
-/// The text of `device.txt`: model, SoC, GPU, driver, Android version and RAM, nothing else.
+/// The text of `device.txt`: model, `SoC`, GPU, driver, Android version and RAM, nothing else.
 ///
 /// No account, advertising or device id, and no serial number.
 #[must_use]

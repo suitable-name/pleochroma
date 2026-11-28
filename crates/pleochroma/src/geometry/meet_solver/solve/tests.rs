@@ -8,11 +8,11 @@ use glam::{DMat3, DVec3};
 use super::{
     super::{
         MAX_PLANES, MeetConstraint, MeetPick, MeetPickPlane, MeetTierInput, NonFiniteField,
-        SolveControl, SolveError, SolvePhase, SolveProgress, SolveStrategy,
+        SolveControl, SolveError, SolvePhase, SolveProgress, SolveStrategy, SolvedTierFacts,
         solve_meet_points_verified, tier_instance_normals,
     },
     context::SolveContext,
-    solve_meet_points, solve_meet_points_with,
+    solve_meet_points, solve_meet_points_with, solve_meet_points_with_facts,
 };
 use crate::geometry::stone_metrics::ExternalProportions;
 
@@ -77,6 +77,51 @@ fn selects_the_rank1_vertex_level_against_a_capped_box() {
         solved[3].mast,
         solved[3].detail
     );
+}
+
+/// A committed level override (`overrides` of `run_pipeline`, the move of the repair
+/// search) forces the tier onto that vertex level: level 0 of the capped box is the
+/// first-touch level, not the rank-1 one, and phase 3 keeps it there.
+#[test]
+fn a_level_override_forces_the_tier_onto_that_vertex_level() {
+    let gear = 4;
+    let anchor = |angle_deg: f64, indices: Vec<f64>, mast: f64| MeetTierInput {
+        angle_deg,
+        indices,
+        constraint: MeetConstraint::ScaleReference(mast),
+        names: vec![],
+        pick: None,
+    };
+    let tiers = vec![
+        anchor(90.0, vec![0.0, 1.0, 2.0, 3.0], 1.0),
+        anchor(0.0, vec![], 0.6),
+        anchor(-0.0, vec![], 0.6),
+        MeetTierInput {
+            angle_deg: 45.0,
+            indices: vec![0.5],
+            constraint: MeetConstraint::MeetExisting,
+            names: vec![],
+            pick: None,
+        },
+    ];
+    let ctx = SolveContext::new(gear, &tiers);
+    let control = SolveControl::default();
+    let default_run = ctx
+        .run_pipeline(&BTreeMap::new(), &BTreeMap::new(), &control)
+        .expect("an unused control never cancels");
+    assert_eq!(default_run.last_pick[3].map(|(li, _)| li), Some(1));
+
+    let forced = ctx
+        .run_pipeline(&BTreeMap::from([(3, 0)]), &BTreeMap::new(), &control)
+        .expect("an unused control never cancels");
+    assert_eq!(forced.last_pick[3].map(|(li, _)| li), Some(0));
+    let first_touch = std::f64::consts::FRAC_1_SQRT_2.mul_add(0.6, 1.0);
+    assert!(
+        (forced.mast[3] - first_touch).abs() < 1e-6,
+        "forced mast {} vs the first-touch level {first_touch}",
+        forced.mast[3]
+    );
+    assert!(forced.mast[3] > default_run.mast[3]);
 }
 
 /// A stated `"Meet <names>"` reference must override the rank-1 prior: the tier
@@ -171,6 +216,135 @@ fn a_stated_named_meet_overrides_the_rank1_prior() {
         x.mast,
         n_x.dot(v)
     );
+}
+
+/// `solve_meet_points_with_facts` returns the same tiers as `solve_meet_points_with` and
+/// reports the named-rule use as data: the facts agree with the prose of `detail`, so
+/// a caller never has to parse it.
+#[test]
+fn the_facts_say_which_tier_used_its_named_references() {
+    let gear = 4;
+    let anchor = |angle_deg: f64, indices: Vec<f64>, mast: f64, name: &str| MeetTierInput {
+        angle_deg,
+        indices,
+        constraint: MeetConstraint::ScaleReference(mast),
+        names: vec![name.to_string()],
+        pick: None,
+    };
+    let tiers = vec![
+        anchor(90.0, vec![0.0, 1.0, 2.0, 3.0], 1.0, "girdle"),
+        anchor(0.0, vec![], 0.6, "table"),
+        anchor(-0.0, vec![], 0.6, "culet"),
+        MeetTierInput {
+            angle_deg: 45.0,
+            indices: vec![0.5],
+            constraint: MeetConstraint::MeetNamed(vec![
+                "Y".to_string(),
+                "girdle".to_string(),
+                "table".to_string(),
+            ]),
+            names: vec!["X".to_string()],
+            pick: None,
+        },
+        MeetTierInput {
+            angle_deg: 60.0,
+            indices: vec![0.5],
+            constraint: MeetConstraint::MeetExisting,
+            names: vec!["Y".to_string()],
+            pick: None,
+        },
+    ];
+    let control = SolveControl::default();
+    let (solved, facts) =
+        solve_meet_points_with_facts(gear, &tiers, &control).expect("under MAX_PLANES");
+    let plain = solve_meet_points_with(gear, &tiers, &control).expect("under MAX_PLANES");
+    assert_eq!(solved.len(), facts.len());
+    for (a, b) in solved.iter().zip(&plain) {
+        assert_eq!(a.mast.to_bits(), b.mast.to_bits());
+        assert_eq!(a.detail, b.detail);
+    }
+    for (i, (s, f)) in solved.iter().zip(&facts).enumerate() {
+        assert_eq!(
+            f.used_named,
+            s.detail.contains("named reference"),
+            "tier {i}: {}",
+            s.detail
+        );
+        assert_eq!(
+            f.named_fallback.is_some(),
+            s.detail.contains("named fallback"),
+            "tier {i}: {}",
+            s.detail
+        );
+    }
+    assert!(facts[3].used_named, "X used its named references");
+    assert!(!facts[4].used_named && facts[4].named_fallback.is_none());
+    assert_eq!(facts[0], SolvedTierFacts::default());
+}
+
+/// A refused solve names its reason: a NaN angle on a 6-plane-sized design is not the
+/// plane cap, and a non-finite anchor does not come back as a given scale reference.
+#[test]
+fn a_refused_solve_names_the_reason_not_always_the_plane_cap() {
+    let tiers = vec![
+        MeetTierInput {
+            angle_deg: 90.0,
+            indices: vec![0.0, 1.0, 2.0, 3.0],
+            constraint: MeetConstraint::ScaleReference(f64::NAN),
+            names: vec![],
+            pick: None,
+        },
+        MeetTierInput {
+            angle_deg: f64::NAN,
+            indices: vec![0.5],
+            constraint: MeetConstraint::MeetExisting,
+            names: vec![],
+            pick: None,
+        },
+    ];
+    let solved = solve_meet_points(4, &tiers);
+    assert_eq!(solved.len(), 2);
+    for s in &solved {
+        assert_eq!(s.strategy, SolveStrategy::Failed, "{}", s.detail);
+        assert!(!s.detail.contains("plane cap"), "{}", s.detail);
+        assert!(s.detail.contains("non-finite"), "{}", s.detail);
+        assert!(s.mast.is_finite());
+    }
+    let (verified, _report) =
+        solve_meet_points_verified(4, &tiers, &ExternalProportions::default(), &[]);
+    assert!(verified.iter().all(|s| !s.detail.contains("plane cap")));
+
+    // The over-cap refusal keeps its wording, which callers key on.
+    let indices: Vec<f64> = (0..401).map(f64::from).collect();
+    let over = vec![MeetTierInput {
+        angle_deg: 90.0,
+        indices,
+        constraint: MeetConstraint::MeetExisting,
+        names: vec![],
+        pick: None,
+    }];
+    let capped = solve_meet_points(400, &over);
+    assert!(
+        capped[0].detail.contains("400-plane cap"),
+        "{}",
+        capped[0].detail
+    );
+}
+
+/// A control built with `with_stop` stops a whole solve, in phase 1's cache update and in
+/// the refinement sweeps, not only a control carrying a cancel flag.
+#[test]
+fn a_stop_predicate_cancels_a_whole_solve() {
+    let tiers = pick_fixture(1.0, -40.0, &P3_ALL, None);
+    let polls = std::cell::Cell::new(0usize);
+    let stop_after = 3usize;
+    let stop = || {
+        polls.set(polls.get() + 1);
+        polls.get() > stop_after
+    };
+    let result = solve_meet_points_with(PICK_GEAR, &tiers, &SolveControl::with_stop(&stop));
+    assert!(matches!(result, Err(SolveError::Cancelled)), "{result:?}");
+    assert!(polls.get() > stop_after);
 }
 
 /// Two identical calls produce byte-identical results.
@@ -410,9 +584,9 @@ fn solve_meet_points_with_rejects_a_nan_angle() {
 /// The progress callback must report [`SolvePhase::Constructive`] before
 /// [`SolvePhase::LeastSquares`] before [`SolvePhase::Refine`] (the fixed
 /// phase order the module docs describe), `sweep` must never decrease
-/// within one phase's own run of reports, and every phase must reach
-/// `blocks_done == blocks_total` at least once (each phase fully
-/// processes every tier, or reports zero-work-to-do, before moving on).
+/// within one phase's own run of reports, and the constructive and refinement phases
+/// must reach `blocks_done == blocks_total` at least once. The least-squares phase
+/// reports `0` of the total once and is not asserted to reach it.
 #[test]
 fn solve_meet_points_with_reports_monotonic_progress_reaching_every_phases_total() {
     let schedule = pleochroma_formats::asc::parse_asc(
@@ -829,9 +1003,28 @@ fn the_repair_search_leaves_a_picked_tier_alone() {
         "a picked tier carries no vertex-level pick"
     );
 
-    let (solved, _report) =
-        solve_meet_points_verified(PICK_GEAR, &tiers, &ExternalProportions::default(), &[]);
-    let plain = solve_meet_points(PICK_GEAR, &tiers);
+    // A closed stone (a flat table on top) and a printed figure the plain solve misses, so
+    // the score is finite, not accepted, and the search really runs: its only
+    // meet-derived tier is the picked one, which carries no level to move.
+    let mut closed = tiers;
+    closed.push(MeetTierInput {
+        angle_deg: 0.0,
+        indices: vec![],
+        constraint: MeetConstraint::ScaleReference(0.4),
+        names: vec!["T".to_string()],
+        pick: None,
+    });
+    let targets = ExternalProportions {
+        hw: Some(5.0),
+        ..Default::default()
+    };
+    let (solved, report) = solve_meet_points_verified(PICK_GEAR, &closed, &targets, &[]);
+    assert!(
+        report.initial_score.is_finite() && !report.accepted,
+        "the search must have something to repair: {report:?}"
+    );
+    assert_eq!(report.overrides_applied, 0, "{report:?}");
+    let plain = solve_meet_points(PICK_GEAR, &closed);
     assert_eq!(
         solved[PICK_P3].mast.to_bits(),
         plain[PICK_P3].mast.to_bits()

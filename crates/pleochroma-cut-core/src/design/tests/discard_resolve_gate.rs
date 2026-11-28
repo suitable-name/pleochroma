@@ -4,11 +4,10 @@
 //! the separate (exact, not tolerance-bound) property that a pinned import
 //! reproduces its original masts exactly.
 
-use super::fixtures::real_fixtures;
+use super::fixtures::{anchored_meet_inputs, real_fixtures};
 use crate::{design::Design, preform::PreformSpec};
 use pleochroma::geometry::meet_solver::{
-    Block, MeetConstraint, MeetTierInput, SolveStrategy, SolvedTier, classify_blocks,
-    meet_tier_inputs_from_asc, solve_meet_points,
+    MeetConstraint, SolveStrategy, SolvedTier, solve_meet_points,
 };
 
 /// The measured `worst_meet_derived_rel_err` of each expected-FAIL fixture, pinned within 10%.
@@ -165,20 +164,7 @@ fn importing_pins_every_tier_and_resolving_reproduces_the_original_masts_exactly
 fn worst_meet_derived_rel_err(name: &str, text: &str) -> Option<f64> {
     let schedule = pleochroma_formats::asc::parse_asc(text)
         .unwrap_or_else(|e| panic!("{name}: must parse: {e}"));
-    let mut inputs: Vec<MeetTierInput> = meet_tier_inputs_from_asc(&schedule);
-    let blocks = classify_blocks(&inputs);
-    for block in [Block::Crown, Block::Pavilion, Block::Girdle] {
-        let anchored = inputs
-            .iter()
-            .zip(&blocks)
-            .any(|(t, &b)| b == block && matches!(t.constraint, MeetConstraint::ScaleReference(_)));
-        if anchored {
-            continue;
-        }
-        if let Some(i) = (0..inputs.len()).find(|&i| blocks[i] == block) {
-            inputs[i].constraint = MeetConstraint::ScaleReference(schedule.tiers[i].mast);
-        }
-    }
+    let inputs = anchored_meet_inputs(&schedule);
 
     let solved: Vec<SolvedTier> = solve_meet_points(schedule.gear_teeth_abs(), &inputs);
 

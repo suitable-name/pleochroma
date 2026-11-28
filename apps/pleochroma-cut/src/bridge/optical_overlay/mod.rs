@@ -9,7 +9,7 @@ pub mod snapshot;
 mod summary;
 mod worker;
 use crate::{
-    MainWindow, OpticalModel, ViewportModel,
+    MainWindow, OpticalModel, SolidPreviewModel, ViewportModel,
     bridge::{frame_cache::stone_width::StoneWidthCache, render_thread::RenderContext},
 };
 pub use labels::facet_labels;
@@ -330,8 +330,10 @@ fn tick(ui: &MainWindow, ctx: &Arc<Mutex<RenderContext>>) {
             return;
         }
         let mut ctx = RenderContext::lock(ctx);
+        // Path-Traced (1) and Solid + Path-Traced (2) are the views with a path-traced picture.
         if ctx.engine.is_ray()
-            || !(ctx.tab_visible && ui.global::<ViewportModel>().get_live_view_mode() == 1)
+            || !(ctx.tab_visible
+                && matches!(ui.global::<SolidPreviewModel>().get_view_mode(), 1 | 2))
         {
             drop(ctx);
             inactive(ui, c, true);

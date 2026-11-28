@@ -4,11 +4,15 @@
 //! times, the detected SIMD dispatch level, and two CHECKSUMS that must never change
 //! unless a numerical change is deliberate and re-baselined:
 //!
-//! - tracer: `Vec3(17811.94, 20155.729, 17381.953)` -- checksum for a fixed ray set
-//!   through Tourmaline (uniaxial), sensitive to any physics change in
-//!   `optics::raytracer`/`simd`; re-baseline deliberately, never silently
-//! - solver mast checksum: `154.252885863`; it changes only with a deliberate solver
+//! - tracer: [`TRACER_CHECKSUM`] -- checksum for a fixed ray set through Tourmaline (uniaxial),
+//!   sensitive to any physics change in `optics::raytracer`/`simd`; re-baseline deliberately,
+//!   never silently
+//! - solver mast checksum: [`SOLVER_CHECKSUM`]; it changes only with a deliberate solver
 //!   numerics change
+//!
+//! Each checksum is compared with its pinned value, and the run exits with status 1 when one
+//! differs. After a deliberate numerical change, run with `--rebaseline` to print the new values
+//! (the run then exits 0) and update the constants.
 //!
 //! Run before and after any change to `optics::raytracer`, `simd`, or
 //! `geometry::meet_solver`. The timings are single runs, so use an otherwise idle machine.
@@ -29,13 +33,33 @@ use pleochroma::{
 };
 use std::time::Instant;
 
+/// The pinned tracer checksum of the fixed ray set.
+const TRACER_CHECKSUM: Vec3 = Vec3::new(17811.94, 20155.729, 17381.953);
+
+/// The pinned solver mast checksum.
+const SOLVER_CHECKSUM: f64 = 154.252_885_863;
+
+/// Relative tolerance of the tracer comparison: the pinned digits were written with five to
+/// seven significant figures.
+const TRACER_TOLERANCE: f32 = 1e-6;
+
+/// Whether the tracer checksum matches the pinned one to the digits written down.
+fn tracer_matches(checksum: Vec3) -> bool {
+    checksum
+        .to_array()
+        .into_iter()
+        .zip(TRACER_CHECKSUM.to_array())
+        .all(|(got, want)| (got - want).abs() <= TRACER_TOLERANCE * want.abs())
+}
+
 fn main() {
+    let rebaseline = std::env::args().any(|arg| arg == "--rebaseline");
     println!("simd level: {:?}", pleochroma::simd::simd_level());
 
     // ---- Tracer benchmark: fixed ray set, real material, deep bounces. ----
     let planes = StandardGemCuts::standard_round_brilliant();
-    // Bare built-in on purpose (scale 1.0, no `material_for_stone`): it compares CPU with GPU
-    // on the same material, so only parity matters, not the render's color scale.
+    // Bare built-in on purpose (scale 1.0, no `material_for_stone`): a fixed material for a
+    // checksum that pins the numerics, not the render's color scale.
     let material = GemMaterial::by_name("Tourmaline").expect("built-in material");
     let lighting = LightingPreset::RingLights.studio(1.0, 0.85, 0.95);
     // The `PlanesSoA32` arena is built once and reused for all 60,000 samples, the case
@@ -109,4 +133,22 @@ fn main() {
         "solver: {solves} solves in {solver_elapsed:.2?} ({:.2} ms/solve), mast checksum {mast_sum:.9}",
         solver_elapsed.as_secs_f64() * 1000.0 / f64::from(solves)
     );
+
+    let tracer_ok = tracer_matches(checksum);
+    let solver_ok = (mast_sum - SOLVER_CHECKSUM).abs() <= 1e-8 * SOLVER_CHECKSUM;
+    if rebaseline {
+        println!(
+            "re-baseline: TRACER_CHECKSUM = Vec3::new({}, {}, {}), SOLVER_CHECKSUM = {mast_sum:.9}",
+            checksum.x, checksum.y, checksum.z
+        );
+    } else if !(tracer_ok && solver_ok) {
+        eprintln!(
+            "simd_bench: CHECKSUM MISMATCH (tracer {}, solver {}): expected tracer {TRACER_CHECKSUM:?} \
+             and solver {SOLVER_CHECKSUM:.9}. A numerical change that is deliberate is re-baselined \
+             with --rebaseline.",
+            if tracer_ok { "ok" } else { "CHANGED" },
+            if solver_ok { "ok" } else { "CHANGED" },
+        );
+        std::process::exit(1);
+    }
 }

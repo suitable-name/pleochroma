@@ -23,8 +23,8 @@ use crate::support::{
     query::is_clickable_role,
 };
 use pleochroma_cut::{
-    EditorModel, GuideModel, MainWindow, PreferencesModel, TutorialsModel, VariantsModel,
-    harness_support,
+    EditorModel, GuideModel, MainWindow, ParametersModel, PreferencesModel, TutorialsModel,
+    VariantsModel, harness_support,
 };
 use pleochroma_editor::guide::{
     Goal,
@@ -63,7 +63,7 @@ const VARIANT_SETTLE: Duration = Duration::from_secs(15);
 /// (`pleochroma-editor` `guide/tutorials/solving/compare.rs`): opening the first variant puts the
 /// template's crown and pavilion back.
 const FIRST_VARIANT_CHECK: &str = "the template's own crown and pavilion";
-/// A window tall enough that the Edit view's dock shows the inspector whole (the coverage
+/// A window tall enough that the Tiers tab shows the inspector whole (the coverage
 /// click-through's `coverage::overlays::TALL`).
 const TALL: (u32, u32) = (1366, 3200);
 /// The names the Variants lesson asks for, in order of saving.
@@ -426,7 +426,8 @@ const fn drivable_part(goal: &Goal) -> bool {
 }
 
 /// One part of an `All` goal: an inspector tab is shown the way the app's own "show tab" does
-/// it (the Edit view, the tab, the inspector expanded), an event goes through [`drive_event`].
+/// it (the Design place with the Tiers tab, the inspector tab, the inspector expanded), an event
+/// goes through [`drive_event`].
 fn drive_part(ctx: &mut Ctx<'_>, part: &Goal, stats: &mut RunStats) {
     match part {
         Goal::InspectorTab(tab) => {
@@ -468,7 +469,7 @@ fn open_variants_view(ctx: &mut Ctx<'_>, stats: &mut RunStats) {
         variants.set_view(0);
         pump(50);
     }
-    // The inspector is the last part of the Edit view's scrolling dock: at the default 1366 x 768
+    // The inspector is the last part of the Tiers tab's scrolling dock: at the default 1366 x 768
     // it lies below the dock's visible area, and the harness does not enumerate scrolled-out
     // controls. The window is made tall like the coverage click-through's
     // (`coverage::overlays::TALL`) for the press.
@@ -523,11 +524,11 @@ fn open_variants_view(ctx: &mut Ctx<'_>, stats: &mut RunStats) {
         let ui = ctx.app.ui();
         let editor = ui.global::<EditorModel>();
         let parts = format!(
-            "active tab {}, render view {}, editor enabled {}, inspector collapsed {}, height {}; \
+            "active tab {}, side panel tab {}, editor enabled {}, inspector collapsed {}, height {}; \
              EditorView {}, EditorInspector {}, InspectorTabPill {}, HistoryTab {}, \
              HistoryViewPill {}",
             ui.get_active_tab(),
-            ui.get_render_view_tab(),
+            ui.global::<ParametersModel>().get_panel_tab(),
             editor.get_enabled(),
             editor.get_inspector_collapsed(),
             editor.get_inspector_height(),

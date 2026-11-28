@@ -300,9 +300,9 @@ impl Film<'_> {
         Ok(())
     }
 
-    /// Retarget in Shift mode to topaz: waits for Valid, then applies.
-    pub(super) fn retarget_shift_to_topaz(&mut self) -> Result<(), String> {
-        self.retarget_choose_material("Topaz")?;
+    /// Retarget in Shift mode to quartz: waits for Valid, then applies.
+    pub(super) fn retarget_shift_to_quartz(&mut self) -> Result<(), String> {
+        self.retarget_choose_material("Quartz")?;
         let retarget = self.ui.global::<RetargetModel>();
         if retarget.get_mode_index() != 0 {
             let shift = self.scoped_button("RetargetDialog", "1. Shift")?;
@@ -314,17 +314,17 @@ impl Film<'_> {
         pump(60);
         if !pacing::wait_real(pacing::STEP_TIMEOUT, || retarget.get_validity_state() == 2) {
             return Err(format!(
-                "Retarget to Topaz did not become Valid, state={}",
+                "Retarget to Quartz did not become Valid, state={}",
                 retarget.get_validity_state()
             ));
         }
         self.hold(pacing::RESULT_HOLD)?;
-        self.retarget_apply("Topaz")
+        self.retarget_apply("Quartz")
     }
 
-    /// Retarget in Optimize mode to sapphire: searches, picks the first candidate, applies.
-    pub(super) fn retarget_optimize_to_sapphire(&mut self) -> Result<(), String> {
-        self.retarget_choose_material("Sapphire")?;
+    /// Retarget in Optimize mode to quartz: searches, picks the first candidate, applies.
+    pub(super) fn retarget_optimize_to_quartz(&mut self) -> Result<(), String> {
+        self.retarget_choose_material("Quartz")?;
         let retarget = self.ui.global::<RetargetModel>();
         if retarget.get_mode_index() != 1 {
             let optimize = self.scoped_button("RetargetDialog", "2. Optimize")?;
@@ -392,7 +392,7 @@ impl Film<'_> {
         if retarget.get_selected_candidate() != 0 {
             return Err("Retarget Candidate 1 was not selected".into());
         }
-        self.retarget_apply("Sapphire")
+        self.retarget_apply("Quartz")
     }
 
     fn retarget_combo(&self, label: &str) -> Result<targets::Spot, String> {

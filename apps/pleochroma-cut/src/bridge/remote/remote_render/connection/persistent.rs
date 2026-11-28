@@ -191,6 +191,30 @@ pub(super) fn live_stream_config(
     config
 }
 
+/// Begins `request_id` on `accumulator` and declares the requested range too: a FRAME outside it
+/// is a protocol bug and is never summed -- see `Accumulator::begin_request_for_range`. A plain
+/// worker's frames are contiguous sub-ranges, so a repeated or reordered one is refused too; a
+/// coordinator merges several workers' frames and keeps the plain range check.
+fn begin_accumulating(
+    accumulator: &std::sync::Mutex<pleochroma_net::client::Accumulator>,
+    backend: &pleochroma_net::messages::Backend,
+    request_id: u32,
+    first_sample: u32,
+    samples: u32,
+) {
+    let mut acc = accumulator
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if matches!(
+        backend,
+        pleochroma_net::messages::Backend::Coordinator { .. }
+    ) {
+        acc.begin_request_for_range(request_id, first_sample, samples);
+    } else {
+        acc.begin_request_contiguous(request_id, first_sample, samples);
+    }
+}
+
 /// Handles one [`ConnectionCommand::Render`]: supersedes whatever was previously
 /// current, connects/reconnects on demand, checks render capacity, and sends the
 /// request -- everything `super::one_shot::run` does once per call, except this can run
@@ -288,17 +312,18 @@ fn dispatch_render(
         intent: request.intent,
     };
 
-    // Declares the requested range too: a FRAME outside it is a protocol
-    // bug and is never summed -- see `Accumulator::begin_request_for_range`.
-    accumulator
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .begin_request_for_range(request_id, request.first_sample, request.samples);
+    begin_accumulating(
+        &accumulator,
+        &capability.backend,
+        request_id,
+        request.first_sample,
+        request.samples,
+    );
 
     let s = stream
         .as_mut()
         .expect("just connected above if this was None");
-    match pleochroma_net::client::send_render_request(s, &render_request) {
+    match pleochroma_net::client::send_render_request_for_peer(s, &render_request, w.zoning) {
         Ok(()) => {
             *current = Some(CurrentRequest {
                 request_id,

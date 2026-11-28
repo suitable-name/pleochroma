@@ -7,30 +7,31 @@
 
 use super::{
     Baseline, CoordinateStageOutcome, OptimizeConfig, PolishStageOutcome, SearchHooks, SearchStage,
-    seeded_permutation,
+    default_polish_evaluations, seeded_permutation,
+    sweep::{self, Decided, SweepState, SweepTask, Width},
 };
 use crate::{
     design::{Design, DesignSolveError},
-    manufacturability::{DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2, check_manufacturability},
+    manufacturability::{
+        DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2, check_manufacturability_flat_with_geometry,
+    },
+    meet_preservation::{SolvedGeometry, telemetry::PhaseSlot},
     optimize::{
         candidate::{
             BaselineWarningCounts, CandidateOutcome, ScoredStone, SearchContext,
-            build_free_angle_candidate, evaluate_candidate_pair, evaluate_in_context,
-            free_tier_indices_with, measure_with_tone, measure_with_tone_cancellable,
-            shape_penalty_for_planes, yield_loss_pct,
+            build_free_angle_candidate, evaluate_in_context, measure_with_tone,
+            measure_with_tone_cancellable, shape_penalty, yield_loss_pct,
         },
         guard::ShapeGuard,
+        look::LookBaseline,
         objective::ObjectiveFidelity,
         options::OptimizeOptions,
         polish,
         pool::CandidatePool,
-        space::measure_anchors,
+        space::free_tiers_with_anchors,
     },
 };
-use pleochroma::{
-    geometry::stone_metrics::{SolidStatus, build_solid_mesh, measure_solid},
-    optics::materials::GemMaterial,
-};
+use pleochroma::optics::materials::GemMaterial;
 
 #[cfg(doc)]
 use super::optimize_design;
@@ -43,6 +44,43 @@ pub(super) struct StartRun {
     pub(super) seed: u64,
     /// The `Fast` score of the design the descent starts from.
     pub(super) initial_score: f32,
+    /// The threads the descent's candidates may use at once: what decides how many decisions
+    /// of a sweep are worked out ahead ([`sweep::Width`]). The result does not depend on it.
+    pub(super) threads: usize,
+}
+
+/// The preservation baseline the request carries, or one captured from `design`.
+fn preservation_baseline_of(
+    design: &Design,
+    options: &OptimizeOptions,
+    hooks: &SearchHooks<'_>,
+) -> Result<std::sync::Arc<crate::meet_preservation::MeetPreservationBaseline>, DesignSolveError> {
+    if let Some(baseline) = &options.preservation_baseline {
+        return Ok(baseline.clone());
+    }
+    crate::meet_preservation::MeetPreservationBaseline::capture_with(design, hooks.cancel)
+        .map(std::sync::Arc::new)
+        .map_err(DesignSolveError::Preservation)
+}
+
+/// The look a run holds its results to, or `None` when the request neither guards nor badges
+/// the look.
+///
+/// It is the request's own look when it brings one that fits this design (a Retarget: the
+/// design before the shift), else the look of the start, which `of_start` measures.
+fn look_to_hold(
+    design: &Design,
+    options: &OptimizeOptions,
+    of_start: impl FnOnce() -> LookBaseline,
+) -> Option<LookBaseline> {
+    (options.look_guard.is_some() || options.look_badges).then(|| {
+        options
+            .look_baseline
+            .as_deref()
+            .filter(|given| given.tier_count() == design.tiers.len())
+            .cloned()
+            .unwrap_or_else(of_start)
+    })
 }
 
 /// Builds [`optimize_design`]'s [`Baseline`].
@@ -66,31 +104,38 @@ pub(super) fn baseline_report(
     options: &OptimizeOptions,
     hooks: &SearchHooks<'_>,
 ) -> Result<Baseline, DesignSolveError> {
-    let preservation = match &options.preservation_baseline {
-        Some(baseline) => baseline.clone(),
-        None => std::sync::Arc::new(
-            crate::meet_preservation::MeetPreservationBaseline::capture_with(design, hooks.cancel)
-                .map_err(DesignSolveError::Preservation)?,
-        ),
-    };
-    // The validating solve is the baseline's only solve beyond the capture's own: its tiers
-    // are those of `design` as passed.
-    let (_, baseline_solved) = preservation
-        .validate_and_solve_with(design, options.preservation_policy, hooks.cancel)
+    let preservation = preservation_baseline_of(design, options, hooks)?;
+    // The validating solve is the baseline's only solve and arrangement beyond the capture's
+    // own: its tiers, planes, mesh and metrics are those of `design` as passed.
+    let SolvedGeometry {
+        facts: baseline_facts,
+        solved: baseline_solved,
+        planes: baseline_planes,
+        mesh: baseline_mesh,
+        metrics: baseline_solid,
+    } = preservation
+        .validate_and_solve_with_geometry(design, options.preservation_policy, hooks.cancel)
         .map_err(DesignSolveError::Preservation)?;
+    let baseline_metrics = Some(baseline_solid);
     let weights = &config.weights;
     let lighting = config.lighting;
     hooks.report(0, SearchStage::BaselineFull);
-    let baseline_planes = design.planes_from_solved(&baseline_solved);
-    let warnings = BaselineWarningCounts::count(&check_manufacturability(
+    // The same flat checks every candidate passes.
+    let warnings = BaselineWarningCounts::count(&check_manufacturability_flat_with_geometry(
         design,
         &baseline_solved,
+        Some(&baseline_mesh),
+        baseline_metrics.as_ref(),
         DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2,
     ));
     // The stone with its concave tools (none for a flat design): every score of the run,
     // the baseline's included, measures the stone the cutter holds.
     let baseline_stone = ScoredStone::of(design, &baseline_solved, &baseline_planes);
-    let full_timer = preservation.telemetry.phase(5);
+    let (baseline_yield, carve_closed) =
+        baseline_stone.yield_metrics_checked(&baseline_planes, baseline_metrics.as_ref());
+    // A carve that closes now must keep closing in every candidate.
+    let warnings = warnings.with_carve_closed(carve_closed);
+    let full_timer = preservation.telemetry.phase_slot(PhaseSlot::FullOptics);
     // The `Full` sweep stops when the caller cancels; a stopped sweep is a cancelled baseline
     // (the error the solve reports for it), never a scored one.
     let Some((before, tone_before, before_tone_loss)) = measure_with_tone_cancellable(
@@ -106,25 +151,20 @@ pub(super) fn baseline_report(
         ));
     };
     drop(full_timer);
-    let baseline_metrics = measure_solid(&baseline_planes);
-    let before_yield_loss_pct = yield_loss_pct(
-        design,
-        baseline_stone
-            .yield_metrics(&baseline_planes, baseline_metrics.as_ref())
-            .as_ref(),
-    );
+    let before_yield_loss_pct = yield_loss_pct(design, baseline_yield.as_ref());
     // The starting design pays the same shape penalty its candidates do (zero when the
     // target was read off it), so every score in the run stays comparable.
-    let before_penalty = shape_penalty_for_planes(
+    let before_penalty = shape_penalty(
         options.active_shape_target(),
         baseline_metrics.as_ref(),
+        &baseline_mesh,
         &baseline_planes,
     );
     let before_score =
         weights.score_with_tone(&before, before_yield_loss_pct, before_tone_loss) + before_penalty;
     // Same planes and yield, re-scored at `Fast` so `run_search` compares like with like
     // (see `Baseline::before_score_fast`). The tone is measured only when it is weighted.
-    let fast_timer = preservation.telemetry.phase(4);
+    let fast_timer = preservation.telemetry.phase_slot(PhaseSlot::FastOptics);
     let (before_fast, _, before_fast_tone_loss) = measure_with_tone(
         baseline_stone.finished(),
         material,
@@ -136,25 +176,33 @@ pub(super) fn baseline_report(
     let before_score_fast =
         weights.score_with_tone(&before_fast, before_yield_loss_pct, before_fast_tone_loss)
             + before_penalty;
-    let mut free = free_tier_indices_with(design, options);
-    let anchors = measure_anchors(design, options, &free, &baseline_solved, &baseline_planes);
-    // An anchored tier with no facet plane to read an azimuth from cannot turn about its
-    // hinge, so it is not part of this run.
-    free.retain(|&tier| {
-        options.anchored_hinge(design, tier).is_none() || anchors.contains_key(&tier)
+    let (free, anchors) =
+        free_tiers_with_anchors(design, options, &baseline_solved, &baseline_planes);
+    // The start closes (the gate that returned the geometry requires it), so the guard and
+    // the look baseline read the one mesh already built.
+    let guard = options.min_girdle_fraction.map(|fraction| {
+        ShapeGuard::measure(
+            design,
+            &baseline_solved,
+            &baseline_planes,
+            &baseline_mesh,
+            baseline_metrics.as_ref(),
+            fraction,
+        )
+        .with_thinnest_fraction(options.min_girdle_thinnest_fraction)
     });
-    let guard = options.min_girdle_fraction.and_then(|fraction| {
-        // Nothing closes without a closed start, so nothing needs guarding.
-        let SolidStatus::Closed(mesh) = build_solid_mesh(&baseline_planes) else {
-            return None;
-        };
-        Some(
-            ShapeGuard::measure(design, &baseline_solved, &baseline_planes, &mesh, fraction)
-                .with_thinnest_fraction(options.min_girdle_thinnest_fraction),
+    let look = look_to_hold(design, options, || {
+        LookBaseline::measure(
+            design,
+            &baseline_solved,
+            &baseline_planes,
+            &baseline_mesh,
+            baseline_facts.shape,
         )
     });
     Ok(Baseline {
         preservation,
+        facts: baseline_facts,
         before,
         before_score,
         before_score_fast,
@@ -164,6 +212,7 @@ pub(super) fn baseline_report(
         free,
         anchors,
         guard,
+        look,
     })
 }
 
@@ -179,105 +228,66 @@ pub(super) fn baseline_report(
 ///
 /// `pool` collects every accepted candidate that beats the starting design's own
 /// `Fast` score (see [`CandidatePool`]): the candidates the request keeps plus the
-/// full-fidelity gate's reserve of fallbacks. The offers cost a clone of the accepted
-/// design each; a disabled pool ignores them.
+/// full-fidelity gate's reserve of fallbacks. An offer clones the accepted design only when
+/// the pool keeps it; a disabled pool ignores the offers.
 ///
-/// `start` carries the three values a run owns when several starts share one config:
-/// its slice of the evaluation budget, its sweep seed, and the `Fast` score of `design`
-/// (the point it starts from). A single-start search passes the config's own values and
-/// the baseline's `Fast` score, so nothing changes for it.
+/// `start` carries the values a run owns when several starts share one config: its slice of
+/// the evaluation budget, its sweep seed, the `Fast` score of `design` (the point it starts
+/// from) and the threads it may use. A single-start search passes the config's own values,
+/// the baseline's `Fast` score and the machine's threads.
+///
+/// The decisions of a sweep (the two axial tries, then one pair per free tier) are taken in
+/// order, each from the state the one before left. Several of them are worked out at once on
+/// threads of their own and read in that order ([`Descent::sweep`], [`sweep`]); the result is
+/// the same for any number of threads.
 pub(super) fn run_search(
     design: &Design,
     config: &OptimizeConfig,
     ctx: &SearchContext,
     baseline: &Baseline,
-    mut pool: CandidatePool,
+    pool: CandidatePool,
     hooks: &SearchHooks<'_>,
     start: &StartRun,
 ) -> CoordinateStageOutcome {
     let free = &baseline.free;
-    let mut current = design.clone();
-    // Seeded from the `Fast` baseline, never `baseline.before_score` (`Full`): every
-    // candidate compared against `current_score` is scored at `Fast`, so a `Full` start
-    // could accept a candidate that only reproduces the starting point (see
-    // `Baseline::before_score_fast`).
-    let mut current_score = start.initial_score;
-    let mut evaluations = 0usize;
+    let sweeps = Sweeps {
+        ctx,
+        baseline,
+        hooks,
+        max_evaluations: start.max_evaluations,
+    };
+    let mut descent = Descent {
+        current: design.clone(),
+        // Seeded from the `Fast` baseline, never `baseline.before_score` (`Full`): every
+        // candidate compared against the score is scored at `Fast`, so a `Full` start could
+        // accept a candidate that only reproduces the starting point (see
+        // `Baseline::before_score_fast`).
+        score: start.initial_score,
+        evaluations: 0,
+        pool,
+        width: Width::new(start.threads),
+        cancelled: false,
+    };
     let mut step_deg = config.initial_step_deg;
     let mut sweep_index = 0u64;
-    let mut cancelled = false;
 
-    'search: while step_deg >= config.min_step_deg && evaluations < start.max_evaluations {
+    while step_deg >= config.min_step_deg && descent.evaluations < start.max_evaluations {
         let order = seeded_permutation(
             free.len(),
             start.seed ^ sweep_index.wrapping_mul(0x9E37_79B9_7F4A_7C15),
         );
         sweep_index += 1;
-        let mut improved_this_sweep = false;
-
         // The axial family is tried first, within the same evaluation budget: a multi-way
         // meet need not wait for one coordinate to cross an infeasible region.
-        for sign in [1.0_f64, -1.0] {
-            if hooks.is_cancelled() {
-                cancelled = true;
-                break 'search;
-            }
-            if evaluations >= start.max_evaluations {
-                break;
-            }
-            let factor = (sign * step_deg.to_radians()).exp();
-            evaluations += 1;
-            if let Some(preference) = crate::optimize::families::axial_preference(&current, factor)
-                && let CandidateOutcome::Accepted { design, score } =
-                    evaluate_in_context(&preference, ctx)
-            {
-                if score < baseline.before_score_fast {
-                    pool.offer_design((*design).clone(), free, score);
-                }
-                if score < current_score {
-                    current = *design;
-                    current_score = score;
-                    improved_this_sweep = true;
-                }
-            }
-            hooks.report(evaluations, SearchStage::Coordinate);
+        let tasks: Vec<SweepTask> = [SweepTask::Axial(1.0), SweepTask::Axial(-1.0)]
+            .into_iter()
+            .chain(order.iter().map(|&slot| SweepTask::Tier(free[slot])))
+            .collect();
+        let improved = descent.sweep(&tasks, step_deg, &sweeps);
+        if descent.cancelled {
+            break;
         }
-
-        for &free_slot in &order {
-            if hooks.is_cancelled() {
-                cancelled = true;
-                break 'search;
-            }
-            if evaluations >= start.max_evaluations {
-                break;
-            }
-            let tier_index = free[free_slot];
-            let original_deg = current.tiers[tier_index].angle_deg;
-
-            let pair = evaluate_candidate_pair(
-                &current,
-                tier_index,
-                original_deg,
-                step_deg,
-                ctx,
-                current_score,
-            );
-            evaluations += pair.evaluations;
-            hooks.report(evaluations, SearchStage::Coordinate);
-
-            for (candidate, score) in pair.accepted {
-                if score < baseline.before_score_fast {
-                    pool.offer_design(candidate, free, score);
-                }
-            }
-            if let Some((new_design, new_score)) = pair.best {
-                current = new_design;
-                current_score = new_score;
-                improved_this_sweep = true;
-            }
-        }
-
-        if !improved_this_sweep {
+        if !improved {
             step_deg /= 2.0;
             // Once the step is this fine, further axis-aligned halving only grinds on a
             // ridge, so hand off to the polish stage (see `optimize_design`'s "Two stages").
@@ -291,11 +301,124 @@ pub(super) fn run_search(
     }
 
     CoordinateStageOutcome {
-        design: current,
-        score: current_score,
-        evaluations,
-        cancelled,
-        pool,
+        design: descent.current,
+        score: descent.score,
+        evaluations: descent.evaluations,
+        cancelled: descent.cancelled,
+        pool: descent.pool,
+    }
+}
+
+/// How many decisions open a sweep before the tier decisions: the two axial tries.
+const AXIAL_TRIES: usize = 2;
+
+/// What the sweeps of one descent share.
+struct Sweeps<'a> {
+    ctx: &'a SearchContext<'a>,
+    baseline: &'a Baseline,
+    hooks: &'a SearchHooks<'a>,
+    /// The descent's evaluation budget (a soft cap, checked before every decision).
+    max_evaluations: usize,
+}
+
+/// Where one coordinate descent stands.
+struct Descent {
+    /// The design the search stands on, and its `Fast` score.
+    current: Design,
+    score: f32,
+    /// The evaluations of the decisions read so far.
+    evaluations: usize,
+    pool: CandidatePool,
+    /// How many decisions are worked out at once.
+    width: Width,
+    /// The caller cancelled.
+    cancelled: bool,
+}
+
+impl Descent {
+    /// One sweep: the decisions `tasks` in order, at the step `step_deg`. `true` when one of
+    /// them improved on the state.
+    ///
+    /// The next few decisions are worked out at once against the present state
+    /// ([`sweep::decide_batch`]) and read in order, each only where the search would have made
+    /// it: after a look at the cancel flag and at the budget, and only while the state they
+    /// started from still holds. The sweep ends at the budget, and with [`Self::cancelled`]
+    /// set when the caller cancelled.
+    fn sweep(&mut self, tasks: &[SweepTask], step_deg: f64, run: &Sweeps<'_>) -> bool {
+        let mut improved = false;
+        let mut next = 0usize;
+        while next < tasks.len() {
+            if run.hooks.is_cancelled() {
+                self.cancelled = true;
+                return improved;
+            }
+            if self.evaluations >= run.max_evaluations {
+                // The axial tries and the tier decisions each end at the budget on their own.
+                if next < AXIAL_TRIES {
+                    next = AXIAL_TRIES;
+                    continue;
+                }
+                break;
+            }
+            let batch = &tasks[next..next + self.width.of(tasks.len() - next)];
+            let decided = sweep::decide_batch(
+                batch,
+                &SweepState {
+                    current: &self.current,
+                    score: self.score,
+                    step_deg,
+                    ctx: run.ctx,
+                },
+            );
+            let mut changed = false;
+            for (ahead, decision) in decided.into_iter().enumerate() {
+                if ahead > 0 {
+                    if run.hooks.is_cancelled() {
+                        self.cancelled = true;
+                        return improved;
+                    }
+                    if self.evaluations >= run.max_evaluations {
+                        break;
+                    }
+                }
+                next += 1;
+                if self.read(decision, run) {
+                    // The decisions after this one started from the state before it.
+                    changed = true;
+                    improved = true;
+                    break;
+                }
+            }
+            self.width.learn(changed);
+        }
+        improved
+    }
+
+    /// Reads one decision: counts it, reports it, offers what it accepted to the pool and
+    /// moves to the candidate that improves on the state. `true` when the state changed.
+    fn read(&mut self, mut decision: Decided, run: &Sweeps<'_>) -> bool {
+        decision.read(run.ctx);
+        self.evaluations += decision.found.evaluations;
+        #[cfg(test)]
+        if let Some(elapsed) = decision.axial_time {
+            crate::optimize::tests::timing_axial::record_axial(elapsed);
+        }
+        run.hooks.report(self.evaluations, SearchStage::Coordinate);
+        let free = &run.baseline.free;
+        for (candidate, score) in &decision.found.accepted {
+            if *score < run.baseline.before_score_fast {
+                self.pool.offer_design(candidate, free, *score);
+            }
+        }
+        // The winner is one of the accepted designs: it moves out of the list, nothing
+        // clones it.
+        let Some(best) = decision.found.best else {
+            return false;
+        };
+        let (design, score) = decision.found.accepted.swap_remove(best);
+        self.current = design;
+        self.score = score;
+        true
     }
 }
 
@@ -313,7 +436,6 @@ pub(super) fn run_search(
 /// `coord.evaluations`, so a caller's counter keeps climbing across the hand-off. Only
 /// called with `coord.cancelled == false`.
 pub(super) fn run_polish_stage(
-    _design: &Design,
     baseline: &Baseline,
     config: &OptimizeConfig,
     ctx: &SearchContext,
@@ -344,7 +466,7 @@ pub(super) fn run_polish_stage(
     let starting_point: Vec<f64> = free.iter().map(|&i| current.tiers[i].angle_deg).collect();
     let max_evaluations = config
         .polish_max_evaluations
-        .unwrap_or_else(|| 3 * free.len() + 20);
+        .unwrap_or_else(|| default_polish_evaluations(free.len()));
     let min_spread = config.min_step_deg / 2.0;
 
     let mut polish_evaluations_done = 0usize;
@@ -356,7 +478,7 @@ pub(super) fn run_polish_stage(
                     CandidateOutcome::Rejected => f32::INFINITY,
                     CandidateOutcome::Accepted { score, design } => {
                         if score < baseline.before_score_fast {
-                            pool.offer_design((*design).clone(), free, score);
+                            pool.offer_design(&design, free, score);
                         }
                         if score < current_score
                             && best_polished.as_ref().is_none_or(|(_, best)| score < *best)

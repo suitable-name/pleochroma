@@ -24,8 +24,13 @@ use crate::{
     },
 };
 use pleochroma::{geometry::meet_solver::SolvedTier, optics::LightingPreset};
-use pleochroma_cut_core::{Design, TierDelta, diff_tiers};
-use pleochroma_editor::{guide::solving_events::COMPARE_OPENED, snapshot::DesignSnapshot};
+use pleochroma_cut_core::Design;
+#[cfg(test)]
+use pleochroma_cut_core::TierDelta;
+use pleochroma_editor::{
+    guide::solving_events::COMPARE_OPENED,
+    snapshot::{DesignSnapshot, DiffRowView, compare_rows},
+};
 use slint::{Color, ComponentHandle, ModelRc, VecModel};
 use std::{
     cell::RefCell,
@@ -222,20 +227,20 @@ fn fill_original_masts(epoch: u64, solved: Option<Vec<SolvedTier>>) {
 
 // The pure diff-row view lives in `pleochroma_editor::snapshot`, shared with the web snapshot
 // dialog. Re-exported here for `super::tests`.
+#[cfg(test)]
 pub(super) use pleochroma_editor::snapshot::diff_row_view;
 
-/// Maps `deltas` (from `pleochroma_cut_core::diff_tiers`) to [`RetargetModel::compare_rows`]
-/// rows, reusing [`RetargetRowItem`]. `margin` carries the signed mast delta, since there is no
-/// target material to measure a critical-angle margin against. `risk_label` carries the change
-/// status ("Same", "Changed", "Added", "Removed"), and `block` is left blank.
+/// Maps the comparison rows (`pleochroma_editor::snapshot::compare_rows`) to
+/// [`RetargetModel::compare_rows`] rows, reusing [`RetargetRowItem`]. `margin` carries the signed
+/// mast delta, since there is no target material to measure a critical-angle margin against.
+/// `risk_label` carries the change status ("Same", "Changed", "Added", "Removed"), and `block`
+/// carries a concave tier's tool badge (blank for a flat tier).
 #[must_use]
-pub(super) fn diff_rows_from_deltas(deltas: &[TierDelta]) -> Vec<RetargetRowItem> {
-    deltas
-        .iter()
-        .map(diff_row_view)
+pub(super) fn compare_row_items(rows: Vec<DiffRowView>) -> Vec<RetargetRowItem> {
+    rows.into_iter()
         .map(|v| RetargetRowItem {
             tier_index: i32::try_from(v.tier_index).unwrap_or(i32::MAX),
-            block: "".into(),
+            block: v.badge.into(),
             name: v.name.into(),
             old_angle: v.old_angle.into(),
             new_angle: v.new_angle.into(),
@@ -246,8 +251,15 @@ pub(super) fn diff_rows_from_deltas(deltas: &[TierDelta]) -> Vec<RetargetRowItem
         .collect()
 }
 
+/// [`compare_row_items`] over the rows of a plain tier diff, for the tests that pin the mapping.
+#[cfg(test)]
+#[must_use]
+pub(super) fn diff_rows_from_deltas(deltas: &[TierDelta]) -> Vec<RetargetRowItem> {
+    compare_row_items(deltas.iter().map(diff_row_view).collect())
+}
+
 /// The tail of `compare_to_snapshot`: diffs `snapshot` against `design` with
-/// [`pleochroma_cut_core::diff_tiers`] and opens the dialog's Compare mode
+/// [`pleochroma_editor::snapshot::compare_rows`] and opens the dialog's Compare mode
 /// (`RetargetModel.compare_open`, which mounts `retarget_dialog/baseline_compare.slint`).
 /// Both of that callback's cache paths share it, so they report a comparison the same way.
 ///
@@ -261,13 +273,9 @@ fn show_compare_to_snapshot(
     current_label: &str,
     current_solved: Option<&[SolvedTier]>,
 ) {
-    let deltas = diff_tiers(
-        &snapshot.design.tiers,
-        snapshot.solved.as_deref(),
-        &design.tiers,
-        current_solved,
-    );
-    let rows = diff_rows_from_deltas(&deltas);
+    // A rename, constraint, cheater offset, note or frosting change, and every concave tier
+    // change, count as differences here as well as in the angle, indices and mast.
+    let rows = compare_row_items(compare_rows(snapshot, design, current_solved));
     let custom = render_ctx
         .lock()
         .unwrap_or_else(PoisonError::into_inner)

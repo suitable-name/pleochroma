@@ -111,7 +111,7 @@ fn the_girdle_frosting_is_folded_into_explicit_planes_on_the_unrotated_stone() {
     scene.stone_pose = UPRIGHT;
     apply_pose(&mut scene);
     assert!(!scene.girdle_frosted);
-    assert!(!scene.frosted_planes.is_empty());
+    assert_ne!(scene.frosted_planes, [] as [u32; 0]);
     assert_eq!(crate::render_core::resolve_facet_finishes(&scene), designed);
 }
 

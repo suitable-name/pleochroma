@@ -139,6 +139,9 @@ pub fn environment_from_hdr_bytes_with_info(
         .into_rgb32f();
     let (w, h) = (rgb.width() as usize, rgb.height() as usize);
     let mut pixels: Vec<[f32; 3]> = rgb.pixels().map(|p| p.0).collect();
+    // The decoded buffer is not needed again; releasing it keeps the peak at one copy of the
+    // image plus the importance distribution that `from_rgb` builds.
+    drop(rgb);
 
     let exposure = meta.exposure.unwrap_or(1.0);
     let corr = meta.color_correction.map_or([1.0; 3], Into::into);

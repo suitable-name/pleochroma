@@ -23,7 +23,7 @@ use pleochroma_render_jobs::{
     job::{DesignInfo, HdrSource, MetricCurvesData, OverlaySelection, TiltVideoJob, format_for},
 };
 use pleochroma_vault::{
-    db::sqlite::{Database, ExpectedRow},
+    db::sqlite::{Database, ExpectedRow, RenderJobState},
     model::render_job::{NewRenderJob, RenderJobMeta},
 };
 use std::{path::Path, sync::Mutex};
@@ -150,16 +150,15 @@ fn reload(db: &Database, id: i64) -> (RenderJobMeta, RenderJobFile) {
 }
 
 fn expected(meta: &RenderJobMeta) -> ExpectedRow {
-    ExpectedRow {
-        state: meta.state.clone(),
-        frames_done: i64::from(meta.frames_done),
-    }
+    ExpectedRow::from_meta(meta)
 }
 
 /// Puts the row in `state` with `frames` finished.
 fn put(db: &Database, id: i64, state: &str, frames: u32) {
+    let state = RenderJobState::parse(state).expect("a known state");
     db.set_render_job_state(id, state, None, 1).expect("state");
-    db.set_render_job_progress(id, frames, 1).expect("progress");
+    db.set_render_job_progress(id, state, frames, 1)
+        .expect("progress");
 }
 
 /// The job with another label, so that the update has something to write.
@@ -214,7 +213,7 @@ fn a_still_keeps_its_token_output_design_and_size() {
 }
 
 #[test]
-fn path_to_ray_sets_the_taps_both_engine_copies_and_a_local_compute() {
+fn path_to_ray_sets_the_taps_both_engine_copies_and_keeps_the_compute_target() {
     let mut job = still_job("out/a.png");
     job.compute.target = ComputeChoice::Both;
     job.format = format_for(&job);
@@ -222,7 +221,7 @@ fn path_to_ray_sets_the_taps_both_engine_copies_and_a_local_compute() {
     assert_eq!(new.engine, ray(4));
     assert_eq!(new.scene.engine, ray(4));
     assert_eq!(samples(&new), 4);
-    assert_eq!(new.compute.target, ComputeChoice::Local);
+    assert_eq!(new.compute.target, ComputeChoice::Both);
     assert!(new.optical_diagnostics.is_none());
     assert!(new.zoning.is_none());
     assert_eq!(new.validate(), Ok(()));

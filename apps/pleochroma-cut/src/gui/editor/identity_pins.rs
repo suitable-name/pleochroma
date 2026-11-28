@@ -155,6 +155,15 @@ fn without_flat_defaults(dump: &str) -> String {
         .replace("second_line: \"\", ", "")
 }
 
+/// Prints every dump whose hash is not the pinned one, so a failing pin shows the text it covers.
+fn print_moved_dumps(dumps: &[String], pinned: &[u64]) {
+    for (index, (dump, pinned)) in dumps.iter().zip(pinned).enumerate() {
+        if fnv1a(dump.as_bytes()) != *pinned {
+            println!("PIN fixture {index} no longer has its pinned hash; it reads:\n{dump}");
+        }
+    }
+}
+
 fn row_dump(design: &Design, customs: &[GemMaterial]) -> String {
     let n_d = design.effective_refractive_index_with(customs);
     let mut out = String::new();
@@ -209,10 +218,18 @@ fn row_dump(design: &Design, customs: &[GemMaterial]) -> String {
 #[test]
 fn tier_rows_and_formats_are_pinned() {
     let customs = custom_materials();
-    let got: Vec<u64> = fixtures()
-        .iter()
-        .map(|d| fnv1a(row_dump(d, &customs).as_bytes()))
-        .collect();
+    let dumps: Vec<String> = fixtures().iter().map(|d| row_dump(d, &customs)).collect();
+    let got: Vec<u64> = dumps.iter().map(|dump| fnv1a(dump.as_bytes())).collect();
+    print_moved_dumps(
+        &dumps,
+        &[
+            761_389_637_856_618_493,
+            3_122_411_685_594_035_671,
+            267_159_621_429_231_893,
+            5_527_885_909_529_035_141,
+            17_206_618_785_430_422_565,
+        ],
+    );
     // A polished chip's `frosted: false` is taken out of the dump, wherever the dump puts it.
     let chips = format!(
         "{:?}",
@@ -222,14 +239,16 @@ fn tier_rows_and_formats_are_pinned() {
     .replace(", frosted: false", "");
     // Each fixture's hash covers its tier rows, cutting instructions, warnings and gear remap.
     // The three template fixtures store their tiers in cutting order (pavilion first, table
-    // last). The chips hash covers `index_chip_items`.
+    // last), and their solved rows carry the culet's small-facet warning, which reads "is only
+    // the size of a square ... of the stone's width across". The chips hash covers
+    // `index_chip_items`.
     assert_eq!(
         (got, fnv1a(chips.as_bytes())),
         (
             vec![
-                7_916_919_930_096_416_889,
-                342_975_176_282_995_537,
-                155_074_689_381_684_089,
+                761_389_637_856_618_493,
+                3_122_411_685_594_035_671,
+                267_159_621_429_231_893,
                 5_527_885_909_529_035_141,
                 17_206_618_785_430_422_565,
             ],
@@ -270,10 +289,18 @@ fn yield_dump(design: &Design, customs: &[GemMaterial]) -> String {
 #[test]
 fn yield_and_proportion_texts_are_pinned() {
     let customs = custom_materials();
-    let got: Vec<u64> = fixtures()
-        .iter()
-        .map(|d| fnv1a(yield_dump(d, &customs).as_bytes()))
-        .collect();
+    let dumps: Vec<String> = fixtures().iter().map(|d| yield_dump(d, &customs)).collect();
+    let got: Vec<u64> = dumps.iter().map(|dump| fnv1a(dump.as_bytes())).collect();
+    print_moved_dumps(
+        &dumps,
+        &[
+            16_897_768_568_272_466_331,
+            13_603_431_834_376_684_309,
+            4_253_141_147_723_768_253,
+            6_638_080_532_459_035_504,
+            4_860_840_979_635_099_632,
+        ],
+    );
     let misc = format!(
         "{} {} {} {} {}",
         preform_y_offset_mm_text(0.3, Some(4.0)),
@@ -286,9 +313,9 @@ fn yield_and_proportion_texts_are_pinned() {
         (got, misc.as_str()),
         (
             // The templates' meet-point masts, and the girdle figures read at the girdle line
-            // (`GirdleReading`).
+            // (`GirdleReading`), whose thickness is read corner by corner.
             vec![
-                16_526_355_916_744_590_532,
+                16_897_768_568_272_466_331,
                 13_603_431_834_376_684_309,
                 4_253_141_147_723_768_253,
                 6_638_080_532_459_035_504,
@@ -344,11 +371,11 @@ fn solid_status_is_pinned() {
         (got, filters),
         (
             vec![
-                2_872_048_525_647_084_630,
-                8_339_025_376_295_679_342,
-                15_790_257_466_976_397_087,
+                2_713_555_182_876_173_624,
+                2_566_573_997_938_902_860,
+                15_782_699_034_220_665_730,
                 1_089_956_317_437_908_903,
-                4_120_773_658_827_740_825,
+                13_059_707_190_558_356_573,
             ],
             vec![true, true, true, false, false, false, true]
         )

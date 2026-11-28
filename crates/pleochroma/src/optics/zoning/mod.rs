@@ -53,6 +53,11 @@ pub const MAX_ZONES: usize = 4;
 pub const MIN_PRISM_SIDES: u32 = 3;
 /// The most sides of a [`ZoneShape::CoaxialPrism`].
 pub const MAX_PRISM_SIDES: u32 = 12;
+/// The smallest nonzero boundary softness, mm: below it the reciprocal width overflows `f32`
+/// arithmetic of the blend.
+pub const MIN_SOFTNESS_MM: f32 = 1e-6;
+/// The largest boundary softness, mm.
+pub const MAX_SOFTNESS_MM: f32 = 1e3;
 /// The most triangles a [`ZoneShape::MeshShell`] may hold. Shells are tested by brute force,
 /// which is cheap at this size compared with building a BVH.
 pub const MAX_MESH_TRIANGLES: usize = 512;
@@ -298,10 +303,13 @@ impl ZoneAbsorption {
 
     /// The absorption coefficient at `lambda_nm`, per millimetre.
     ///
-    /// * Not pleochroic: the `o_ray` band sum (`o_ray == e_ray` for such tensors).
-    /// * Pleochroic and `mode == Some`: the same evaluation the tracer uses on an anisotropic
-    ///   host: `AbsorptionTensor3::{uniaxial, biaxial_oriented}(..., c_axis)` then
-    ///   `.quadratic_form(e_mode_hat)`.
+    /// * Not pleochroic: the `o_ray` band sum (`o_ray == e_ray` and no `beta_ray` for such a
+    ///   tensor read from a file, see `AbsorptionTensor::from_parts`).
+    /// * Pleochroic and `mode == Some`: the evaluation the tracer uses on an anisotropic host:
+    ///   `AbsorptionTensor3::{uniaxial, biaxial_oriented}(..., c_axis)` then
+    ///   `.quadratic_form(e_mode_hat)`. A `beta_ray` is read whenever the tensor has one; the
+    ///   tracer reads it only on a biaxial host, which this function does not know, so on a
+    ///   uniaxial host with a `beta_ray` tensor the two differ.
     /// * Pleochroic and `mode == None`: the orientation mean of the principal coefficients,
     ///   `(2 o + e) / 3` (uniaxial) or `(o + beta + e) / 3` (biaxial), the value for a randomly
     ///   oriented crystal or an unpolarised average. The tracer passes `Some`.
@@ -494,8 +502,8 @@ impl ZonedAbsorption {
     /// Checks the zone count, finiteness, shape parameters, the closed and consistently
     /// wound mesh shells, the softness rule and the per-millimetre unit of every zone.
     ///
-    /// The kernels assume this passed. They never panic on invalid input, but their results
-    /// are then unspecified.
+    /// The kernels assume this passed. They do not panic on a mesh shell whose triangle index is
+    /// out of range (such a triangle is skipped), but their results are then unspecified.
     ///
     /// # Errors
     /// The first problem found, see [`ZoningError`].
@@ -505,7 +513,8 @@ impl ZonedAbsorption {
                 count: self.zones.len(),
             });
         }
-        if !self.boundary_softness_mm.is_finite() || self.boundary_softness_mm < 0.0 {
+        let softness = self.boundary_softness_mm;
+        if softness != 0.0 && !(MIN_SOFTNESS_MM..=MAX_SOFTNESS_MM).contains(&softness) {
             return Err(ZoningError::BadSoftness);
         }
         let q = self.frame.rotation;
@@ -770,7 +779,7 @@ pub enum ZoningError {
         /// Which zone (1-based).
         zone: usize,
     },
-    /// The softness width is negative or not finite.
+    /// The softness width is neither 0 nor within [`MIN_SOFTNESS_MM`] to [`MAX_SOFTNESS_MM`].
     BadSoftness,
     /// The frame rotation is not a finite unit quaternion, or the translation is not finite.
     BadFrame,
@@ -826,7 +835,7 @@ impl core::fmt::Display for ZoningError {
             Self::NotPerMm { zone } => {
                 write!(
                     f,
-                    "{}: zoned absorption must be per millimetre",
+                    "{}: zoned absorption must be per millimeter",
                     zone_label(*zone)
                 )
             }
@@ -848,7 +857,10 @@ impl core::fmt::Display for ZoningError {
             Self::BadAngles { zone } => {
                 write!(f, "zone {zone}: sector span must be in (0, 2 pi]")
             }
-            Self::BadSoftness => write!(f, "boundary softness must be finite and not negative"),
+            Self::BadSoftness => write!(
+                f,
+                "boundary softness must be 0 or between {MIN_SOFTNESS_MM} and {MAX_SOFTNESS_MM} mm"
+            ),
             Self::BadFrame => write!(
                 f,
                 "zone frame must be a finite unit rotation and translation"

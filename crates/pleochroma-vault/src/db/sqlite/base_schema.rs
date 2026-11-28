@@ -28,14 +28,28 @@ pub(super) const DIAGRAM_ENTRIES_TABLE_SQL: &str = "
         -- predates this column -- never backfilled with a fabricated time, see
         -- migrate_diagram_entries_timestamps's doc comment.
         created_at INTEGER,
-        updated_at INTEGER
+        updated_at INTEGER,
+        -- Import identity (crate::model::FieldSet bit sets): the fields edited by hand
+        -- (hand_edits) and the fields the last imported file supplied (file_fields). They sit
+        -- on the entry because save_diagram_detail deletes and re-inserts the detail row; see
+        -- migrate_import_identity_columns.
+        hand_edits INTEGER NOT NULL DEFAULT 0,
+        file_fields INTEGER NOT NULL DEFAULT 0
     );
 ";
 
-/// The `diagram_details` table: the one detail row per entry (proportions, shape,
-/// designer, source files and the diagram image BLOB, declared last).
-pub(super) const DIAGRAM_DETAILS_TABLE_SQL: &str = "
-    CREATE TABLE IF NOT EXISTS diagram_details (
+/// The `CREATE TABLE` text of `diagram_details` under the table head `$head` (the name,
+/// with `IF NOT EXISTS` before it where wanted). The one place the column list is written:
+/// [`DIAGRAM_DETAILS_TABLE_SQL`] is the table itself, and
+/// [`DIAGRAM_DETAILS_REORDERED_TABLE_SQL`] is the staging table the blob-columns-last rebuild
+/// fills.
+macro_rules! diagram_details_table_sql {
+    ($head:literal) => {
+        concat!(
+            "
+    CREATE TABLE ",
+            $head,
+            " (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         entry_id INTEGER NOT NULL UNIQUE, -- Each entry should have only one detail record
         page_url TEXT NOT NULL,
@@ -87,7 +101,21 @@ pub(super) const DIAGRAM_DETAILS_TABLE_SQL: &str = "
         diagram_image_data BLOB,
         FOREIGN KEY (entry_id) REFERENCES diagram_entries (id) ON DELETE CASCADE
     );
-";
+"
+        )
+    };
+}
+
+/// The `diagram_details` table: the one detail row per entry (proportions, shape,
+/// designer, source files and the diagram image BLOB, declared last).
+pub(super) const DIAGRAM_DETAILS_TABLE_SQL: &str =
+    diagram_details_table_sql!("IF NOT EXISTS diagram_details");
+
+/// [`DIAGRAM_DETAILS_TABLE_SQL`] under the staging name `diagram_details__reordered` (no
+/// `IF NOT EXISTS`, since the staging table must never already exist): the rebuild target of
+/// `Database::migrate_blob_columns_last`.
+pub(in crate::db::sqlite) const DIAGRAM_DETAILS_REORDERED_TABLE_SQL: &str =
+    diagram_details_table_sql!("diagram_details__reordered");
 
 /// The `angle_settings` table: one row per cutting-instruction line of a detail.
 pub(super) const ANGLE_SETTINGS_TABLE_SQL: &str = "
@@ -204,8 +232,17 @@ pub(super) const SHAPE_VOCABULARY_TABLE_SQL: &str = "
     );
 ";
 
+/// The `library_writer` table: the one row that records the lowest writer generation a build
+/// must have to write this library safely (see `WRITER_GENERATION`).
+pub(super) const LIBRARY_WRITER_TABLE_SQL: &str = "
+    CREATE TABLE IF NOT EXISTS library_writer (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        min_generation INTEGER NOT NULL
+    );
+";
+
 /// Every table defined here, in creation order.
-pub(super) const BASE_TABLES_SQL: [&str; 7] = [
+pub(super) const BASE_TABLES_SQL: [&str; 8] = [
     DIAGRAM_ENTRIES_TABLE_SQL,
     DIAGRAM_DETAILS_TABLE_SQL,
     ANGLE_SETTINGS_TABLE_SQL,
@@ -213,4 +250,5 @@ pub(super) const BASE_TABLES_SQL: [&str; 7] = [
     CUSTOM_GEM_MATERIALS_TABLE_SQL,
     LIBRARY_MIRROR_STATE_TABLE_SQL,
     SHAPE_VOCABULARY_TABLE_SQL,
+    LIBRARY_WRITER_TABLE_SQL,
 ];

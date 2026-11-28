@@ -56,9 +56,10 @@ pub(in crate::gui::editor) use gear_remap::{
     setup_gear_apply_callback, setup_gear_remap_cancel_callback, setup_gear_remap_confirm_callback,
 };
 pub(in crate::gui::editor) use history::{
-    HistoryMove, refresh_after_history_move, refresh_after_renumbering_move, setup_redo_callback,
-    setup_undo_callback,
+    HistoryMove, refresh_after_history_move, refresh_after_jump, refresh_after_renumbering_move,
+    setup_redo_callback, setup_undo_callback,
 };
+pub(in crate::gui) use lifecycle::{editor_holds_row, open_selection_if_safe};
 pub(in crate::gui::editor) use lifecycle::{setup_load_selected_callback, setup_solve_callback};
 pub(in crate::gui::editor) use material_suggestion::{
     setup_material_suggestion_accept_callback, setup_material_suggestion_dismiss_callback,

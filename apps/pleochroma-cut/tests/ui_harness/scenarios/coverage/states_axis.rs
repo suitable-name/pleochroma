@@ -1,7 +1,7 @@
 //! States of the click-through passes for the Crystal Axis.
 //!
 //! The Stone tab's section with an axis set for the stone (a sapphire, and a tanzanite with its
-//! Second Axis), the Edit view's "Crystal Axis" toolbar toggle with the axis drawn, and Cutting
+//! Second Axis), the picture toolbar's "Crystal Axis" toggle with the axis drawn, and Cutting
 //! Mode's first step with the picture of the axis.
 //!
 //! Proves: in each state every enabled button, tab, pill and slider of the scope is pressed once
@@ -80,7 +80,7 @@ fn orient(a: &HarnessApp, pick: Pick) {
     pump(500);
 }
 
-/// The Edit view's design in `material` with the axis turned as `pick` says.
+/// The Design place's design in `material` with the axis turned as `pick` says.
 fn oriented_design(a: &HarnessApp, material: &str, pick: Pick) {
     edit_tab(a);
     if design_material(a, material) {
@@ -88,7 +88,7 @@ fn oriented_design(a: &HarnessApp, material: &str, pick: Pick) {
     }
 }
 
-/// The Parameters panel on the Stone tab, scrolled by `dy` so the Crystal Axis section shows.
+/// The side panel on the Stone tab, scrolled by `dy` so the Crystal Axis section shows.
 fn stone_tab(a: &HarnessApp, material: &str, pick: Pick, dy: f32) {
     oriented_design(a, material, pick);
     // The Crystal Axis card is folded until opened; the folds are read when the tab mounts.
@@ -96,7 +96,7 @@ fn stone_tab(a: &HarnessApp, material: &str, pick: Pick, dy: f32) {
     scroll_scope(a, "ParametersPanel", 0.0, dy);
 }
 
-/// The Edit view with the axis drawn over a tanzanite (both handles) and the toolbar toggle on.
+/// The Design place with the axis drawn over a tanzanite (both handles) and the toolbar toggle on.
 fn overlay_drawn(a: &HarnessApp) {
     oriented_design(a, "tanzanite", Pick::Color(0));
     a.ui().global::<CrystalAxisModel>().set_show_axis(true);
@@ -135,7 +135,7 @@ fn axis_states() -> Vec<State> {
             open: |a| stone_tab(a, "tanzanite", Pick::Color(0), -4000.0),
         },
         State {
-            name: "Edit view, crystal axis drawn",
+            name: "Design place, crystal axis drawn",
             base: Base::Design,
             scope: Some("SolidViewportToolbar"),
             deny: NONE,

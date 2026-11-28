@@ -25,6 +25,18 @@ pub(super) fn candidate_row(line: &CandidateLine) -> OptimizeCandidateRow {
             .tone_srgb
             .map_or(slint::Color::from_argb_u8(0, 0, 0, 0), srgb_color),
         has_tone: line.tone_srgb.is_some(),
+        look_state: line
+            .look
+            .as_ref()
+            .map_or(0, |badge| if badge.kept { 1 } else { 2 }),
+        look_label: line
+            .look
+            .as_ref()
+            .map_or_default(|badge| badge.label.as_str().into()),
+        look_tooltip: line
+            .look
+            .as_ref()
+            .map_or_default(|badge| badge.tooltip.as_str().into()),
     }
 }
 
@@ -77,6 +89,7 @@ pub(super) fn range_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pleochroma_editor::optimize_view::LookBadge;
 
     fn row(driven: bool) -> RangeRow {
         RangeRow {
@@ -107,6 +120,7 @@ mod tests {
             tone: "L* 62.3".to_string(),
             tone_direction: 1,
             tone_srgb: Some([10, 20, 30]),
+            look: None,
         };
         let row = candidate_row(&line);
         assert_eq!(row.tone.as_str(), "L* 62.3");
@@ -132,6 +146,33 @@ mod tests {
             ),
             (1, 1, 0, -1, 1)
         );
+    }
+
+    #[test]
+    fn a_look_badge_becomes_the_rows_look_fields() {
+        let none = candidate_row(&CandidateLine::default());
+        assert_eq!(none.look_state, 0);
+        assert!(none.look_label.is_empty());
+        let mut line = CandidateLine {
+            look: Some(LookBadge {
+                kept: true,
+                label: "Look kept".to_string(),
+                tooltip: "Every facet keeps its share.".to_string(),
+            }),
+            ..CandidateLine::default()
+        };
+        let kept = candidate_row(&line);
+        assert_eq!(kept.look_state, 1);
+        assert_eq!(kept.look_label.as_str(), "Look kept");
+        assert_eq!(kept.look_tooltip.as_str(), "Every facet keeps its share.");
+        line.look = Some(LookBadge {
+            kept: false,
+            label: "Look changed".to_string(),
+            tooltip: "Rows reordered: C1 and C2".to_string(),
+        });
+        let changed = candidate_row(&line);
+        assert_eq!(changed.look_state, 2);
+        assert_eq!(changed.look_label.as_str(), "Look changed");
     }
 
     #[test]

@@ -188,7 +188,7 @@ pub fn refresh_remote_ui(ui: &MainWindow, remote: Option<&RemoteEndpoint>) {
     publish_route(remote);
     model.set_rediscovery_status("".into());
     model.set_endpoint_paired(remote.is_some_and(|r| r.fixed_name));
-    model.set_endpoint_address_summary(remote.map(address_summary).unwrap_or_default().into());
+    model.set_endpoint_address_summary(remote.map_or_default(address_summary).into());
     publish_availability(
         ui,
         if remote.is_some() {
@@ -257,7 +257,7 @@ mod tests {
 
         item.address = "somewhere-else.lan:7878".into();
         let edited = from_worker_item(&item, Some(&paired));
-        assert!(edited.addresses.is_empty());
+        assert_eq!(edited.addresses, [] as [String; 0]);
         assert_eq!(edited.enroll_port, 0);
         assert!(!edited.fixed_name);
         assert_eq!(

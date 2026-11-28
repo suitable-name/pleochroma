@@ -12,9 +12,9 @@ use super::{
 pub(super) const fn view_tab_3d() -> Command {
     command(
         "view.tab_3d",
-        "Go to 3D Spectral Preview",
+        "Go to Design",
         Category::View,
-        "gem viewer first tab",
+        "gem viewer first tab 3d spectral preview design edit picture",
         Some("Ctrl+1"),
         NONE,
         |ui: &MainWindow| run::show_tab(ui, run::TAB_3D),
@@ -45,30 +45,29 @@ pub(super) const fn view_tab_files() -> Command {
     )
 }
 
-pub(super) const fn view_live_render() -> Command {
+pub(super) const fn view_design() -> Command {
     command(
-        "view.live_render",
-        "Show Live Render",
+        "view.design",
+        "Show Design",
         Category::View,
-        "render ray trace view tab",
-        Some("Ctrl+E"),
-        VIEW_TABS,
-        // Fires the view pill's callback even when Live Render is already shown (the start-up
-        // view), which a plain view switch never does. Tutorial steps that wait for the pill's
-        // event rely on it.
-        run::enter_live_render_view,
+        "editor designer tier table view tab back to my design picture",
+        None,
+        EDITOR,
+        // Also hands the picture back to the editor's design when a library design or a job
+        // view holds it.
+        run::show_edit_view,
     )
 }
 
-pub(super) const fn view_edit() -> Command {
+pub(super) const fn view_fold_panel() -> Command {
     command(
-        "view.edit",
-        "Show Edit Tab",
+        "view.fold_panel",
+        "Fold or Unfold the Side Panel",
         Category::View,
-        "editor designer tier table view tab",
+        "side panel rail tiers stone lighting render collapse expand hide show picture large",
         Some("Ctrl+E"),
         EDITOR,
-        run::show_edit_view,
+        run::toggle_side_panel,
     )
 }
 
@@ -77,7 +76,7 @@ pub(super) const fn view_solid() -> Command {
         "view.solid",
         "Solid View",
         Category::View,
-        "edit viewport mode shaded",
+        "design picture view mode shaded fast raster",
         Some("1"),
         EDITOR,
         |ui: &MainWindow| run::set_solid_view_mode(ui, 0),
@@ -89,7 +88,7 @@ pub(super) const fn view_path_traced() -> Command {
         "view.path_traced",
         "Path-Traced View",
         Category::View,
-        "edit viewport mode render ray",
+        "design picture view mode render ray traced accurate",
         Some("2"),
         EDITOR,
         |ui: &MainWindow| run::set_solid_view_mode(ui, 1),
@@ -113,7 +112,7 @@ pub(super) const fn view_both() -> Command {
         "view.both",
         "Solid and Path-Traced View",
         Category::View,
-        "edit viewport mode both overlay",
+        "design picture view mode both overlay",
         Some("3"),
         EDITOR,
         |ui: &MainWindow| run::set_solid_view_mode(ui, 2),
@@ -125,46 +124,10 @@ pub(super) const fn view_diagram() -> Command {
         "view.diagram",
         "Diagram View",
         Category::View,
-        "edit viewport mode gemcad 2d plan",
+        "design picture view mode gemcad 2d plan",
         Some("4"),
         EDITOR,
         |ui: &MainWindow| run::set_solid_view_mode(ui, 3),
-    )
-}
-
-pub(super) const fn view_live_solid() -> Command {
-    command(
-        "view.live_solid",
-        "Live Render: Solid Mode",
-        Category::View,
-        "fast raster shaded",
-        None,
-        VIEW_TABS,
-        |ui: &MainWindow| run::set_live_view_mode(ui, 0),
-    )
-}
-
-pub(super) const fn view_live_traced() -> Command {
-    command(
-        "view.live_traced",
-        "Live Render: Path-Traced Mode",
-        Category::View,
-        "ray traced accurate",
-        None,
-        VIEW_TABS,
-        |ui: &MainWindow| run::set_live_view_mode(ui, 1),
-    )
-}
-
-pub(super) const fn view_live_ray_traced() -> Command {
-    command(
-        "view.live_ray_traced",
-        "Live Render: Ray-Traced Mode",
-        Category::View,
-        "deterministic fast whitted ray traced",
-        None,
-        VIEW_TABS,
-        |ui: &MainWindow| run::set_live_view_mode(ui, 2),
     )
 }
 
@@ -233,7 +196,7 @@ pub(super) const fn view_library_panel() -> Command {
         "view.library_panel",
         "Show or Hide the Library Panel",
         Category::View,
-        "catalogue list sidebar collapse expand",
+        "catalog list sidebar collapse expand",
         None,
         NONE,
         run::toggle_library_panel,

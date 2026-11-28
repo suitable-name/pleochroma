@@ -10,7 +10,9 @@ use std::{collections::BTreeSet, sync::OnceLock};
 use serde::Deserialize;
 
 use super::{
-    ColorVariant, VariantProvenance, VariantTensorRows, material_slug, validate::VariantProblem,
+    ColorVariant, VariantBandRow, VariantBandShape, VariantProvenance, VariantTensorRows,
+    material_slug,
+    validate::{VariantProblem, check_band_bounds},
 };
 use crate::optics::materials::{AbsorptionUnit, GemMaterial};
 
@@ -40,6 +42,69 @@ impl EntryUnit {
     }
 }
 
+/// One band row of a data file: a [`VariantBandRow`] and the marker of a stand-in band.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EntryRow {
+    center_nm: f32,
+    width_nm: f32,
+    peak: f32,
+    shape: VariantBandShape,
+    /// A band that stands in for a broad pedestal or an edge and lies outside the bounds every
+    /// other band keeps (centre range, sigma below the energy of the centre); the bounds are not
+    /// applied to it.
+    #[serde(default)]
+    stand_in: bool,
+}
+
+impl EntryRow {
+    const fn row(self) -> VariantBandRow {
+        VariantBandRow {
+            center_nm: self.center_nm,
+            width_nm: self.width_nm,
+            peak: self.peak,
+            shape: self.shape,
+        }
+    }
+}
+
+/// The `absorption` table of an entry: [`VariantTensorRows`] with the stand-in marker per band.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EntryTensor {
+    o_ray: Vec<EntryRow>,
+    e_ray: Vec<EntryRow>,
+    #[serde(default)]
+    beta_ray: Option<Vec<EntryRow>>,
+    pleochroic: bool,
+}
+
+impl EntryTensor {
+    fn rows_of(rows: &[EntryRow]) -> Vec<VariantBandRow> {
+        rows.iter().map(|r| r.row()).collect()
+    }
+
+    fn to_rows(&self) -> VariantTensorRows {
+        VariantTensorRows {
+            o_ray: Self::rows_of(&self.o_ray),
+            e_ray: Self::rows_of(&self.e_ray),
+            beta_ray: self.beta_ray.as_deref().map(Self::rows_of),
+            pleochroic: self.pleochroic,
+        }
+    }
+
+    /// The first bound a band not marked `stand_in` breaks. The numbers must be finite and above
+    /// zero (checked by `ColorVariant::validate_for`).
+    fn bounds_problem(&self) -> Option<VariantProblem> {
+        [Some(&self.o_ray), Some(&self.e_ray), self.beta_ray.as_ref()]
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|r| !r.stand_in)
+            .find_map(|r| check_band_bounds(&r.row().to_band()).err())
+    }
+}
+
 /// One `[[variant]]` table.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,7 +118,7 @@ struct Entry {
     sources: Vec<String>,
     #[serde(default)]
     fit_record: Option<String>,
-    absorption: VariantTensorRows,
+    absorption: EntryTensor,
 }
 
 /// The whole file.
@@ -175,11 +240,12 @@ pub(super) fn parse(src: &str) -> Result<Vec<ColorVariant>, String> {
                 entry.key
             ));
         }
+        let entry_bounds = entry.absorption.bounds_problem();
         let variant = ColorVariant {
             key: entry.key,
             label: entry.label,
             material: host.name.clone(),
-            absorption: entry.absorption.to_tensor(),
+            absorption: entry.absorption.to_rows().to_tensor(),
             unit: entry.unit.to_unit(),
             reference_path_mm: entry.reference_path_mm,
             provenance: VariantProvenance::BuiltIn {
@@ -191,6 +257,9 @@ pub(super) fn parse(src: &str) -> Result<Vec<ColorVariant>, String> {
         variant
             .validate_for(host)
             .map_err(|p: VariantProblem| format!("{}: {p}", variant.key))?;
+        if let Some(problem) = entry_bounds {
+            return Err(format!("{}: {problem}", variant.key));
+        }
         out.push(variant);
     }
     Ok(out)

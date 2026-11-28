@@ -427,22 +427,19 @@ impl Session {
                 .append(true)
                 .open(self.logs_dir.join(&name))
         });
-        match opened {
-            Ok(handle) => {
-                file.writer = Some(Box::new(handle));
-                file.mode = Mode::On;
-                self.on.store(true, Ordering::Relaxed);
-                if fresh {
-                    let text = self.header_text(header);
-                    self.append(file, &text);
-                }
+        if let Ok(handle) = opened {
+            file.writer = Some(Box::new(handle));
+            file.mode = Mode::On;
+            self.on.store(true, Ordering::Relaxed);
+            if fresh {
+                let text = self.header_text(header);
+                self.append(file, &text);
             }
-            Err(_) => {
-                if fresh {
-                    file.name = None;
-                }
-                self.storage_stopped(file);
+        } else {
+            if fresh {
+                file.name = None;
             }
+            self.storage_stopped(file);
         }
     }
 
@@ -615,15 +612,14 @@ mod tests {
     }
 
     fn tracer_files(dir: &std::path::Path) -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(dir.join(LOGS_DIR))
-            .map(|entries| {
+        let mut names: Vec<String> =
+            std::fs::read_dir(dir.join(LOGS_DIR)).map_or_default(|entries| {
                 entries
                     .filter_map(Result::ok)
                     .map(|entry| entry.file_name().to_string_lossy().into_owned())
                     .filter(|name| name.starts_with("tracer-"))
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         names.sort();
         names
     }
@@ -659,7 +655,7 @@ mod tests {
     fn a_line_written_while_off_goes_nowhere() {
         let (session, dir) = session("session-off");
         session.write_line("nothing");
-        assert!(tracer_files(&dir).is_empty());
+        assert_eq!(tracer_files(&dir), [] as [String; 0]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

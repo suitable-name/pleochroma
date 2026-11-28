@@ -19,10 +19,10 @@ one place.
 | SOLVE column shows bold amber **Least-squares est.** or **FAILED (untrusted)** | The solver could not derive that tier's mast from real geometry and fell back to an estimate or a placeholder. | Treat the design as not actually finished. Review the tier's constraint and its neighbours; re-solve after changes. |
 | Solve is slow on a large design | Solve is a full geometric solve plus a solid-closure check across every tier -- this can take a second or two once a design has over a hundred tiers. This is expected, not a hang. | Wait for it to finish; this is exactly why Solve is a deliberate button press rather than something that reruns on every keystroke (Chapter 5). |
 | Deep Solve takes minutes | Deep Solve is a separate, much slower external verification pass -- a mean of roughly 68 solves per design on the app's own reference corpus. This is normal for Deep Solve specifically, not for ordinary Solve. | Let it finish, or click **Cancel** to stop waiting (the background computation keeps running to completion regardless; its result is simply discarded) -- Chapter 8. |
-| Deep Solve button is greyed out, saying it needs the design's printed proportions | This design has no printed proportions (Vol/W^3, L/W, C/W, P/W, H/W) recorded in the catalogue to verify against, as with a brand-new design. | Nothing to fix. Deep Solve has nothing to check the design against (Chapter 8). |
-| Deep Solve button is greyed out, saying every tier is pinned | Every tier is still pinned exactly as imported -- there is nothing Deep Solve could move even if it found a discrepancy. | Adopt at least one tier first (Chapter 8), then try again. |
+| Deep Solve button is grayed out, saying it needs the design's printed proportions | This design has no printed proportions (Vol/W^3, L/W, C/W, P/W, H/W) recorded in the catalog to verify against, as with a brand-new design. | Nothing to fix. Deep Solve has nothing to check the design against (Chapter 8). |
+| Deep Solve button is grayed out, saying every tier is pinned | Every tier is still pinned exactly as imported -- there is nothing Deep Solve could move even if it found a discrepancy. | Adopt at least one tier first (Chapter 8), then try again. |
 | Deep Solve on a concave design says "flat stone" | Deep Solve verifies the flat stone against the printed proportions; concave tools are not part of printed proportions. The hint and the verdict line both say so. | Nothing to fix. A pass means the flat facets reproduce the printed figures, not that the carved stone was checked. Do not enter figures measured on the carved stone as printed proportions (Chapter 8). |
-| Optimize button is greyed out: "Every tier is currently pinned as a scale reference..." | A freshly loaded catalogue design starts with zero free tiers -- this is expected, not broken. | Adopt at least one tier's real meet constraint, or author one by hand (Chapter 8). |
+| Optimize button is grayed out: "Every tier is currently pinned as a scale reference..." | A freshly loaded catalog design starts with zero free tiers -- this is expected, not broken. | Adopt at least one tier's real meet constraint, or author one by hand (Chapter 8). |
 | Optimize will not move a particular tier | That tier is either pinned as an Exact Scale Value (including the girdle, which Optimize never moves), or its SOLVE strategy is still uncertain (Least-squares est. / FAILED / not solved / blocked / no anchor yet). | Adopt the tier if it is pinned and you want it free; otherwise fix the uncertain solve first -- see "Trusting the SOLVE Column" (Chapter 8). |
 | Clicking Solve turns the button into **Abandon Solve** instead of Cancel | A background solve (a design of more than 16 tiers, or an auto-solve) has no partial result to keep, so the same button is relabeled Abandon rather than Cancel. It stops the solver within a sweep or pipeline run, typically a few milliseconds, and discards the result (Chapter 5). | Nothing to fix; click it to stop waiting, then Solve again when you are ready. |
 | A dialog titled "This Design Is Not a Closed Solid" appears when saving or exporting | The design does not currently solve to a closed solid, and you are about to write a file anyway. | Click **Cancel** and fix the design first, or **Save Anyway** (**Export Anyway**) to write it with a `NOT A CLOSED SOLID` header stamp so the file itself carries the warning (Chapter 11). |
@@ -99,12 +99,12 @@ environment is left alone. A headless worker has the same switch as a command-li
 | A render job is **Failed** with "The folder ... belongs to another render job." | The frame folder of a tilt video already holds frames, or a marker, from a different job or export. | Choose another folder when you add the job, or delete the frames in that folder, then press **Restart** (Chapter 23). |
 | The exported script does nothing on Windows, or PowerShell says running scripts is disabled | Windows blocks unsigned scripts by default. | Run it as `powershell -ExecutionPolicy Bypass -File run-render-jobs.ps1` (Chapter 23). |
 
-## Catalogue Problems
+## Catalog Problems
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| A design's notes contain what looks like leftover web-page text, or only one tier (crown or pavilion) is stored where you would expect two | The design was imported from an external design-sharing source whose import left web-page text in the notes or dropped a tier. | Re-sync your catalogue against its original source to pick up a clean import. If you do not manage the catalogue yourself, ask whoever does to re-run the sync. |
-| Catalogue seems to have lost designs you had before | You most likely started the program from a different folder than usual -- the catalogue file is opened relative to the program's working directory, not a fixed location (Chapter 1). | Start the program the same way you did before. Your designs are not deleted, just not the ones this session is looking at. |
+| A design's notes contain what looks like leftover web-page text, or only one tier (crown or pavilion) is stored where you would expect two | The design was imported from an external design-sharing source whose import left web-page text in the notes or dropped a tier. | Re-sync your catalog against its original source to pick up a clean import. If you do not manage the catalog yourself, ask whoever does to re-run the sync. |
+| Catalog seems to have lost designs you had before | You most likely started the program from a different folder than usual -- the catalog file is opened relative to the program's working directory, not a fixed location (Chapter 1). | Start the program the same way you did before. Your designs are not deleted, just not the ones this session is looking at. |
 
 ## Log File
 
@@ -142,29 +142,30 @@ a full backtrace; attach that too if it exists.
   a stone with tools, a rough or ground surface, or Tray Reflection fall back to the classic
   estimator and are as noisy as before.- **The live margin estimate under an angle field ignores custom materials.**
   Export Edited .asc, Save, the cutting sheet, the Solid view's windowing-risk
-  hatch and a tier row's margin mark all resolve a custom catalogue material's own RI
+  hatch and a tier row's margin mark all resolve a custom catalog material's own RI
   (Chapter 6), but the small estimate shown while you type an angle uses the
-  built-in materials only. For a design whose Material names a custom catalogue
+  built-in materials only. For a design whose Material names a custom catalog
   material with no RI override, it can differ a little from the row's margin mark until
   you commit the angle. Set an explicit RI override matching the custom
   material's own value if you notice this (Chapter 6).
 - **Deep Solve never modifies the design.** It is a read-only diagnostic
   that reports and suggests; nothing it finds is written back to the tier
   list unless you separately make the same change yourself (Chapter 8).
-- **A catalogue row's stone effects are not remembered.** The Stone tab's effects
+- **A catalog row's stone effects are not remembered.** The Stone tab's effects
   (Inclusion Haze, Crystal Axis, Frosted Girdle, Edge Rounding) are saved
-  with a design you open in the Edit tab. A catalogue row you are only browsing shows
-  them view-only: they start from the defaults for every row and are lost when you
-  open another (Chapter 2).
+  with a design open in the editor. A library design shown view-only (while the
+  open design has unsaved changes, or while an Optimize, Deep Solve or Angle Sweep
+  runs) shows them without saving: they start from the defaults for every row and
+  are lost when you open another (Chapter 2).
 - **Material effects and the stone width come from the design only.** The old
   app-wide values for them are applied once, to the first design you open after
   updating, and are ignored afterwards; a design file saved by an older version has no
   effects and opens with all of them off (Chapter 11).
-- **The Solid and Live Render viewports show a generic placeholder for a
-  brand-new, empty design.** Both read "Solve to preview" / "Select a
-  design to preview" rather than a message that names New Design.../Load
-  Selected/Open as the next step -- only the tier table itself got
-  that friendlier empty-state text (Chapter 3).
+- **The picture shows a generic placeholder for a brand-new, empty
+  design.** It reads "Solve to preview" / "Select a design to preview"
+  rather than a message that names New Design.../Open as the next
+  step -- only the start cards over the picture and the tier table itself
+  carry that friendlier empty-state text (Chapter 3).
 - **Titanite (Sphene) and Rutile are extreme cases.** Both carry birefringence and
   dispersion far beyond the other built-in render materials. They are in the Stone
   tab's material lists like every other built-in (Appendix C).
@@ -184,7 +185,7 @@ a full backtrace; attach that too if it exists.
   remote ever answers that it cannot send finished pictures, the app falls
   back to full data once, with a note (Chapter 10).
 - **Loading a remote design into the editor needs a real attached `.asc`
-  file on the worker's side.** "Load Selected" fetches a remote design's
+  file on the worker's side.** Clicking a remote design (or "Load Selected") fetches its
   original cutting-instructions file over the network and loads it exactly
   like a local one (Chapter 10). A design with no `.asc` ever attached on
   the worker has nothing genuine to fetch, so this fails with a clear

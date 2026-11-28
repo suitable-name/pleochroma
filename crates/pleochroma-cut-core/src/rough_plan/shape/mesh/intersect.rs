@@ -18,9 +18,11 @@
 
 use glam::DVec3;
 
+#[cfg(test)]
+use super::geometry::build_bvh;
 use super::{
     BvhNode,
-    geometry::{bounds_of, build_bvh},
+    geometry::{bounds_of, walk},
 };
 
 /// The length tolerance, as a fraction of the mesh's size. Distinct vertices are further
@@ -29,9 +31,23 @@ pub(super) const TOLERANCE_FRACTION: f64 = 1e-9;
 
 /// The first (at most `limit`) pairs `(i, j)`, `i < j`, of triangles of `tris` that cross, in
 /// ascending order of `i` and then `j`. `scale` is the mesh's size.
+#[cfg(test)]
 pub(super) fn first_self_intersections(
     verts: &[DVec3],
     tris: &[[u32; 3]],
+    scale: f64,
+    limit: usize,
+) -> Vec<(u32, u32)> {
+    let (bvh, order) = build_bvh(verts, tris);
+    first_self_intersections_in(verts, tris, (&bvh, &order), scale, limit)
+}
+
+/// [`first_self_intersections`] with the BVH of `tris` already built (`bvh` and `order`, as
+/// [`build_bvh`] returns them).
+pub(super) fn first_self_intersections_in(
+    verts: &[DVec3],
+    tris: &[[u32; 3]],
+    (bvh, order): (&[BvhNode], &[u32]),
     scale: f64,
     limit: usize,
 ) -> Vec<(u32, u32)> {
@@ -40,7 +56,6 @@ pub(super) fn first_self_intersections(
         return found;
     }
     let tolerance = TOLERANCE_FRACTION * scale;
-    let (bvh, order) = build_bvh(verts, tris);
     let corners = |t: u32| tris[t as usize].map(|v| verts[v as usize]);
     let mut candidates: Vec<u32> = Vec::new();
     for i in 0..super::geometry::index_u32(tris.len()) {
@@ -48,13 +63,14 @@ pub(super) fn first_self_intersections(
         let (lo, hi) = (lo - DVec3::splat(tolerance), hi + DVec3::splat(tolerance));
         candidates.clear();
         walk(
-            &bvh,
-            &order,
+            bvh,
+            order,
             |node| node.min.cmple(hi).all() && node.max.cmpge(lo).all(),
             |j| {
                 if j > i {
                     candidates.push(j);
                 }
+                true
             },
         );
         candidates.sort_unstable();
@@ -71,30 +87,6 @@ pub(super) fn first_self_intersections(
         }
     }
     found
-}
-
-/// Visits the triangles of every leaf under a node `enter` accepts.
-fn walk(
-    bvh: &[BvhNode],
-    order: &[u32],
-    enter: impl Fn(&BvhNode) -> bool,
-    mut visit: impl FnMut(u32),
-) {
-    let mut stack = vec![0_u32];
-    while let Some(index) = stack.pop() {
-        let node = &bvh[index as usize];
-        if !enter(node) {
-            continue;
-        }
-        if node.count > 0 {
-            for &t in &order[node.first as usize..(node.first + node.count) as usize] {
-                visit(t);
-            }
-        } else {
-            stack.push(node.first + 1);
-            stack.push(node.first);
-        }
-    }
 }
 
 /// Whether the two triangles name a common vertex.

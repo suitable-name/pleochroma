@@ -7,6 +7,9 @@
 use pleochroma::geometry::meet_solver::SolvedTier;
 use pleochroma_cut_core::{ConcaveTierDelta, Design, TierDelta, diff_concave_tiers, diff_tiers};
 
+/// The "Changed" badge: its label and its color.
+const CHANGED_BADGE: (&str, (u8, u8, u8)) = ("Changed", (0xf5, 0x9e, 0x0b));
+
 /// A mast difference no larger than this is not a change, so a tier whose angle and
 /// indices also hold shows as "Same".
 pub const MAST_DIFF_TOLERANCE: f64 = 1e-4;
@@ -65,8 +68,9 @@ fn diff_status_label_and_rgb(delta: &TierDelta) -> (&'static str, (u8, u8, u8)) 
     } else if delta.angle_changed()
         || delta.indices_changed()
         || delta.mast_changed(MAST_DIFF_TOLERANCE)
+        || delta.details_changed()
     {
-        ("Changed", (0xf5, 0x9e, 0x0b))
+        CHANGED_BADGE
     } else {
         ("Same", (0x10, 0xb9, 0x81))
     }
@@ -111,7 +115,7 @@ pub fn concave_diff_row_view(delta: &ConcaveTierDelta) -> DiffRowView {
     let (status_label, status_rgb) = match (&delta.before, &delta.after) {
         (None, _) => ("Added", (0x38, 0xbd, 0xf8)),
         (_, None) => ("Removed", (0xf4, 0x3f, 0x5e)),
-        _ => ("Changed", (0xf5, 0x9e, 0x0b)),
+        _ => CHANGED_BADGE,
     };
     let badge = match (&delta.before, &delta.after) {
         (Some(before), Some(after)) if before.tool != after.tool => {
@@ -151,9 +155,9 @@ pub fn compare_rows(
     current_solved: Option<&[SolvedTier]>,
 ) -> Vec<DiffRowView> {
     let flat = diff_tiers(
-        &snapshot.design.tiers,
+        &snapshot.design,
         snapshot.solved.as_deref(),
-        &design.tiers,
+        design,
         current_solved,
     );
     let concave = diff_concave_tiers(&snapshot.design.concave_tiers, &design.concave_tiers);
@@ -209,6 +213,31 @@ mod tests {
     }
 
     #[test]
+    fn a_renamed_tier_with_the_same_angle_and_indices_reads_changed() {
+        let session = EditorSession::from_template(
+            pleochroma_cut_core::FreshDesignSpec {
+                gear_teeth: 96,
+                symmetry_order: 8,
+                mirror: true,
+                material: pleochroma_cut_core::MaterialSelection::none(),
+                preform: pleochroma_cut_core::PreformSpec::cylinder(96, 1.5, 1.0, 1.5),
+            },
+            1,
+        );
+        let snapshot = DesignSnapshot {
+            design: session.design.clone(),
+            solved: None,
+            label: "before".to_string(),
+            from_retarget_apply: false,
+        };
+        let mut renamed = session.design;
+        renamed.tiers[0].name.push_str(" renamed");
+        let rows = compare_rows(&snapshot, &renamed, None);
+        assert_eq!(rows[0].status_label, "Changed");
+        assert!(rows[1..].iter().all(|row| row.status_label == "Same"));
+    }
+
+    #[test]
     fn compare_rows_include_concave_deltas() {
         let design = Design::concave_fixture();
         let solved = design.solve().ok();
@@ -248,6 +277,12 @@ mod tests {
             indices_after: None,
             mast_before: None,
             mast_after: None,
+            name_changed: false,
+            constraint_changed: false,
+            detached_changed: false,
+            cheater_changed: false,
+            note_changed: false,
+            frosting_changed: false,
         };
         let row = diff_row_view(&delta);
         assert_eq!(row.old_angle, "40.30\u{b0}");

@@ -2,7 +2,8 @@
 //!
 //! [`build_solid_mesh`](super::build_solid_mesh) and
 //! [`measure_solid`](super::measure_solid) both start from the same steps:
-//! [`dedup_planes`], scale the offsets by [`pow2_scale_norm`], then enumerate the
+//! [`dedup_planes`], scale the offsets by [`pow2_scale_norm`], merge parallel
+//! planes closer than the face tolerance ([`merge_near_parallel`]), then enumerate the
 //! feasible vertices ([`feasible_vertices`], the expensive part). An
 //! [`Arrangement`] holds the result of those steps, and [`face_rings`] holds the
 //! per-plane polygon rings both consumers read, so a caller that wants the mesh
@@ -24,6 +25,7 @@ use super::{
     types::SolidStatus,
     vertices::{
         SolidVertex, dedup_origin_indices, dedup_planes, escaping_plane_indices, feasible_vertices,
+        merge_near_parallel,
     },
 };
 
@@ -60,9 +62,10 @@ pub(super) enum ArrangeFailure {
 /// failure path cheap.
 pub(super) fn try_arrange(planes: &[(DVec3, f64)]) -> Result<Arrangement, ArrangeFailure> {
     let deduped = dedup_planes(planes);
-    let origin = dedup_origin_indices(planes, &deduped);
+    let mut origin = dedup_origin_indices(planes, &deduped);
     let scale = pow2_scale_norm(max_abs_offset(&deduped));
-    let deduped: Vec<(DVec3, f64)> = deduped.iter().map(|&(n, m)| (n, m / scale)).collect();
+    let mut deduped: Vec<(DVec3, f64)> = deduped.iter().map(|&(n, m)| (n, m / scale)).collect();
+    merge_near_parallel(&mut deduped, &mut origin);
 
     let Some(verts) = feasible_vertices(&deduped) else {
         return Err(ArrangeFailure::Unbounded { deduped, origin });

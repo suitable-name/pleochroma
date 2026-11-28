@@ -134,7 +134,7 @@ fn send_request(
     conn.set_timeouts(Some(POLL), Some(WRITE_TIMEOUT))
         .map_err(|e| e.to_string())?;
     if let Some(payload) = ZoningPayload::for_scene(local_id, &request.scene) {
-        pleochroma_net::messages::write_message(
+        pleochroma_net::messages::write_control_message(
             &mut conn,
             &ClientMessage::ZoningPayload(Box::new(payload)),
         )

@@ -65,11 +65,7 @@ fn turned_about_vertical(camera: &Camera, angle: f32) -> Camera {
         if angle == 0.0 {
             v
         } else {
-            Vec3::new(
-                v.x.mul_add(cos, v.z * sin),
-                v.y,
-                v.z.mul_add(cos, -(v.x * sin)),
-            )
+            Vec3::new(v.x * cos + v.z * sin, v.y, v.z * cos - v.x * sin)
         }
     };
     Camera {
@@ -131,8 +127,8 @@ impl<'a> TemporalSampler<'a> {
         // The pixel's centre sample, at the same screen coordinate as sample 0 of the map.
         let (jx, jy) = offset(0);
         let ray = self.cameras[index].generate_ray(
-            (x as f32 + jx).mul_add(self.scale[0], self.origin[0] as f32 - 0.5),
-            (y as f32 + jy).mul_add(self.scale[1], self.origin[1] as f32 - 0.5),
+            (x as f32 + jx) * self.scale[0] + (self.origin[0] as f32 - 0.5),
+            (y as f32 + jy) * self.scale[1] + (self.origin[1] as f32 - 0.5),
             self.projection[0] as f32,
             self.projection[1] as f32,
             0.0,
@@ -214,7 +210,7 @@ fn window_spatial(
         {
             if let Some(f) = fractions[wy * width + wx] {
                 sum += f;
-                sum_sq = f.mul_add(f, sum_sq);
+                sum_sq += f * f;
                 count += 1;
             }
         }
@@ -314,7 +310,7 @@ pub(super) fn image_scintillation_pct(image: &OpticalImage) -> f32 {
     for p in image.pixels.iter().filter(|p| p.hits > 0) {
         let f = p.fractions()[2];
         sum += f;
-        sum_sq = f.mul_add(f, sum_sq);
+        sum_sq += f * f;
         count += 1;
     }
     let mut variance_sum = 0.0_f32;

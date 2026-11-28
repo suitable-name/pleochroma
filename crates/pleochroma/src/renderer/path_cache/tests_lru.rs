@@ -201,13 +201,16 @@ fn using_a_cache_protects_it_from_eviction() {
 }
 
 #[test]
-fn clear_deletes_the_contents_and_keeps_the_root() {
+fn clear_deletes_the_cache_folders_and_nothing_else() {
     let root = TempDir::new("lru_clear");
     add(root.path(), 1, 100, 10);
     add(root.path(), 2, 100, 20);
     fs::write(root.path().join("loose.txt"), "x").expect("writes");
-    assert_eq!(clear(root.path()).expect("clears"), 3);
+    fs::create_dir_all(root.path().join("my_photos")).expect("creates");
+    assert_eq!(clear(root.path()).expect("clears"), 2);
     assert!(root.path().is_dir());
-    assert_eq!(fs::read_dir(root.path()).expect("lists").count(), 0);
+    assert!(root.path().join("loose.txt").is_file());
+    assert!(root.path().join("my_photos").is_dir());
+    assert_eq!(scan(root.path()).expect("scans"), Vec::new());
     assert_eq!(clear(root.path()).expect("clears"), 0, "already clear");
 }

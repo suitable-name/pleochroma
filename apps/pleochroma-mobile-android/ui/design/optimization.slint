@@ -18,6 +18,7 @@ export global OptimizeModel {
     in-out property <bool> only-selected: false;
     in-out property <bool> vary-anchored: false;
     in-out property <bool> keep-girdle: true;
+    in-out property <bool> keep-look: true;
     in-out property <bool> advanced: false;
     in-out property <string> budget: "300";
     in-out property <int> starts: 4;
@@ -33,6 +34,7 @@ export global OptimizeModel {
     in property <bool> running: false;
     in property <string> status;
     in property <[string]> results;
+    in-out property <[string]> result-notes: [];
     in property <string> comparison;
     in property <bool> can-apply: false;
     in-out property <string> variant-name: "Optimize candidate";
@@ -104,6 +106,7 @@ export component OptimizeScreen inherits Rectangle {
                                 selected(value) => { OptimizeModel.budget = OptimizeModel.effort == 0 ? "100" : OptimizeModel.effort == 1 ? "300" : "800"; }
                             }
                         }
+                        ToggleRow { text: "Keep the Design's Look"; detail: "Fine-tunes angles only; facets and rows keep their place."; checked <=> OptimizeModel.keep-look; }
                         ToggleRow { text: "Only Selected Flat Tiers"; checked <=> OptimizeModel.only-selected; }
                         ToggleRow { text: "Vary Anchored Tiers About Their Girdle Hinges"; checked <=> OptimizeModel.vary-anchored; toggled => { OptimizeModel.reset-ranges(); } }
                         ToggleRow { text: "Keep Girdle Thickness"; checked <=> OptimizeModel.keep-girdle; }
@@ -159,7 +162,7 @@ export component OptimizeScreen inherits Rectangle {
                     if OptimizeModel.running: TextButton { text: "Cancel Search"; clicked => { OptimizeModel.cancel(); } }
                     Text { text: OptimizeModel.status; color: Theme.on-surface; wrap: word-wrap; }
                 }
-                for candidate[index] in OptimizeModel.results: ListRow { title: candidate; clicked => { OptimizeModel.select(index); } }
+                for candidate[index] in OptimizeModel.results: ListRow { title: candidate; supporting: OptimizeModel.result-notes[index]; clicked => { OptimizeModel.select(index); } }
                 Pad {
                     Text { text: OptimizeModel.comparison; color: Theme.on-surface; wrap: word-wrap; }
                     PrimaryButton { text: "Apply Selected Candidate"; enabled: OptimizeModel.can-apply; clicked => { OptimizeModel.apply(); } }

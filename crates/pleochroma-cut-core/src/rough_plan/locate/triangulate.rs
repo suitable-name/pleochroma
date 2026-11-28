@@ -5,8 +5,9 @@
 //! the least-squares sense, to all those interior rays: with `d` the unit direction and `p` a
 //! point of each, it solves the closed-form system `sum (I - d d^T) X = sum (I - d d^T) p`.
 //!
-//! Afterwards the point is kept inside the mesh, the RMS distance of the rays from it is the
-//! uncertainty, and a leave-one-out pass names the views that disagree with all the others (a
+//! Afterwards the point is kept inside the mesh, the position covariance of the rays gives the
+//! uncertainty (the RMS distance of the rays from the point says only how well they agree), and
+//! a leave-one-out pass names the views that disagree with all the others (a
 //! ghost image or a wrong click).
 
 use std::fmt;
@@ -14,7 +15,10 @@ use std::fmt;
 use glam::{DMat3, DVec2, DVec3};
 use serde::{Deserialize, Serialize};
 
-use super::trace::{Leg, Scene, TraceError, trace_pixel};
+use super::{
+    rig::{Projection, RigError},
+    trace::{Leg, Scene, TraceError, trace_pixel},
+};
 
 /// A mark the user placed on a photo.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -133,18 +137,29 @@ pub enum InsideState {
 pub struct Located {
     /// The point, in the mesh frame in mm.
     pub point: [f64; 3],
-    /// The RMS distance of the interior rays from the point, in mm: the uncertainty.
+    /// The RMS distance of the interior rays from the point, in mm: how well the rays agree. It
+    /// does not say how well the rays fix the point; see `uncertainty_mm`.
     pub rms_mm: f64,
     /// The same corrected for the degrees of freedom (`2n - 3` for `n` views), the estimate of
     /// the per-ray error in mm.
     pub sigma_mm: f64,
-    /// How many views were used.
+    /// How many distinct views were used.
     pub used_views: usize,
     /// Whether the point had to be moved into the mesh.
     pub inside: InsideState,
     /// One report per mark, in the order the marks were given.
     pub views: Vec<ViewReport>,
+    /// The largest semi-axis of the 1 sigma position ellipsoid, in mm: `sigma` divided by the
+    /// square root of the smallest eigenvalue of `sum (I - d d^T)`, with `sigma` the larger of
+    /// `sigma_mm` and the size of [`PIXEL_SIGMA_PX`] pixels at the point. Rays that cross at a
+    /// small angle fix the point poorly along the viewing direction even when they agree
+    /// exactly. 0 in a record stored without it.
+    #[serde(default)]
+    pub uncertainty_mm: f64,
 }
+
+/// The accuracy of a click, in pixels: the smallest ray error the position uncertainty assumes.
+pub const PIXEL_SIGMA_PX: f64 = 1.0;
 
 impl Located {
     /// The point as a vector.
@@ -166,8 +181,9 @@ impl Located {
 
 /// Why a point could not be located.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum LocateError {
-    /// Fewer than two marks could be traced into the stone.
+    /// Marks of fewer than two views could be traced into the stone.
     TooFewViews {
         /// How many could.
         usable: usize,
@@ -176,6 +192,8 @@ pub enum LocateError {
     },
     /// The rays are all parallel (or nearly): the point is undetermined.
     Degenerate,
+    /// The rig cannot be used (see [`RigProfile::validate`](super::rig::RigProfile::validate)).
+    Rig(RigError),
     /// The views of a polyline do not all have the same number of vertices.
     MismatchedVertexCount,
     /// A vertex of a polyline could not be located.
@@ -195,6 +213,7 @@ impl fmt::Display for LocateError {
                 "only {usable} of the marks reach the stone's interior; at least 2 are needed"
             ),
             Self::Degenerate => write!(f, "the rays are parallel, so the position is undetermined"),
+            Self::Rig(error) => write!(f, "{error}"),
             Self::MismatchedVertexCount => {
                 write!(f, "the views do not have the same number of vertices")
             }
@@ -217,7 +236,7 @@ pub struct LocatedPolyline {
 }
 
 impl LocatedPolyline {
-    /// The largest uncertainty of any vertex, in mm.
+    /// The largest ray residual of any vertex, in mm.
     #[must_use]
     pub fn worst_rms_mm(&self) -> f64 {
         self.vertices
@@ -225,12 +244,21 @@ impl LocatedPolyline {
             .map(|vertex| vertex.rms_mm)
             .fold(0.0, f64::max)
     }
+
+    /// The largest position uncertainty of any vertex, in mm (`Located::uncertainty_mm`).
+    #[must_use]
+    pub fn worst_uncertainty_mm(&self) -> f64 {
+        self.vertices
+            .iter()
+            .map(|vertex| vertex.uncertainty_mm)
+            .fold(0.0, f64::max)
+    }
 }
 
 /// The point closest, in the least-squares sense, to all the lines: `None` when they are all
 /// parallel (or there are none).
 #[must_use]
-pub fn closest_point_to_lines(lines: &[Line]) -> Option<DVec3> {
+pub(super) fn closest_point_to_lines(lines: &[Line]) -> Option<DVec3> {
     let mut normal = DMat3::ZERO;
     let mut rhs = DVec3::ZERO;
     for line in lines {
@@ -251,9 +279,71 @@ pub fn closest_point_to_lines(lines: &[Line]) -> Option<DVec3> {
     Some(normal.inverse() * rhs)
 }
 
+/// The smallest eigenvalue of `sum (I - d d^T)` over the lines.
+#[expect(
+    clippy::many_single_char_names,
+    reason = "a to f are the six entries of the symmetric 3x3 matrix in the closed-form eigenvalue formula"
+)]
+fn smallest_normal_eigenvalue(lines: impl Iterator<Item = Line>) -> f64 {
+    let mut normal = DMat3::ZERO;
+    for line in lines {
+        let dir = line.dir;
+        normal += DMat3::from_cols(
+            DVec3::X - dir * dir.x,
+            DVec3::Y - dir * dir.y,
+            DVec3::Z - dir * dir.z,
+        );
+    }
+    let (a, b, c) = (normal.x_axis.x, normal.y_axis.y, normal.z_axis.z);
+    let (d, e, f) = (normal.y_axis.x, normal.z_axis.x, normal.z_axis.y);
+    let off_diagonal = f64::mul_add(f, f, e.mul_add(e, d * d));
+    let mean = (a + b + c) / 3.0;
+    if off_diagonal <= 1e-30 * mean * mean {
+        return a.min(b).min(c);
+    }
+    let squares = (a - mean).mul_add(a - mean, (b - mean).powi(2));
+    let spread = 2.0_f64.mul_add(off_diagonal, (c - mean).mul_add(c - mean, squares));
+    let scale = (spread / 6.0).sqrt();
+    let shifted = (normal - DMat3::from_diagonal(DVec3::splat(mean))) * (1.0 / scale);
+    let cosine = (shifted.determinant() / 2.0).clamp(-1.0, 1.0);
+    let angle = cosine.acos() / 3.0;
+    // The eigenvalues are `mean + 2 scale cos(angle + 2 k pi / 3)`; k = 1 is the smallest.
+    2.0_f64.mul_add(
+        scale * 2.0_f64.mul_add(std::f64::consts::FRAC_PI_3, angle).cos(),
+        mean,
+    )
+}
+
+/// The largest semi-axis of the position ellipsoid of the usable rays at `point`, in mm.
+fn position_uncertainty_mm(
+    scene: &Scene<'_>,
+    marks: &[Mark],
+    usable: &[Usable],
+    point: DVec3,
+    sigma_mm: f64,
+) -> f64 {
+    let point_in_rig = scene.alignment.to_rig(point);
+    let pixel_sizes: Vec<f64> = usable
+        .iter()
+        .filter_map(|item| {
+            let pose = scene.rig.views.get(marks[item.report].view)?;
+            Some(match pose.projection {
+                Projection::Pinhole { focal_px } => {
+                    (point_in_rig - pose.position_vec()).length() / focal_px
+                }
+                Projection::Orthographic { px_per_mm } => 1.0 / px_per_mm,
+            })
+        })
+        .collect();
+    let pixel_sigma = PIXEL_SIGMA_PX * rms_of(&pixel_sizes);
+    let sigma = sigma_mm.max(pixel_sigma);
+    let smallest = smallest_normal_eigenvalue(usable.iter().map(|item| item.line));
+    sigma / smallest.max(f64::MIN_POSITIVE).sqrt()
+}
+
 /// One mark that was traced into the stone.
 struct Usable {
-    /// Index into the reports.
+    /// Index into the reports (and the marks).
     report: usize,
     line: Line,
     leg: Leg,
@@ -377,17 +467,22 @@ fn leave_one_out(usable: &[Usable], options: &LocateOptions, reports: &mut [View
 ///
 /// # Errors
 ///
-/// [`LocateError::TooFewViews`] when fewer than two marks could be traced, and
-/// [`LocateError::Degenerate`] when their rays are all parallel.
+/// [`LocateError::Rig`] when the rig cannot be used, [`LocateError::TooFewViews`] when marks of
+/// fewer than two views could be traced, and [`LocateError::Degenerate`] when their rays are all
+/// parallel.
 pub fn locate_point(
     scene: &Scene<'_>,
     marks: &[Mark],
     options: &LocateOptions,
 ) -> Result<Located, LocateError> {
+    scene.rig.validate().map_err(LocateError::Rig)?;
     let (mut reports, usable) = trace_marks(scene, marks);
-    if usable.len() < 2 {
+    let mut used: Vec<usize> = usable.iter().map(|item| marks[item.report].view).collect();
+    used.sort_unstable();
+    used.dedup();
+    if used.len() < 2 {
         return Err(LocateError::TooFewViews {
-            usable: usable.len(),
+            usable: used.len(),
             views: reports,
         });
     }
@@ -404,13 +499,15 @@ pub fn locate_point(
     let all = distances(&usable, None, point);
     let degrees_of_freedom = (2 * usable.len()).saturating_sub(3).max(1) as f64;
     let sigma_mm = (all.iter().map(|v| v * v).sum::<f64>() / degrees_of_freedom).sqrt();
+    let uncertainty_mm = position_uncertainty_mm(scene, marks, &usable, point, sigma_mm);
     Ok(Located {
         point: point.to_array(),
         rms_mm: rms_of(&all),
         sigma_mm,
-        used_views: usable.len(),
+        used_views: used.len(),
         inside,
         views: reports,
+        uncertainty_mm,
     })
 }
 
@@ -459,3 +556,6 @@ pub fn locate_polyline(
     }
     Ok(LocatedPolyline { vertices, closed })
 }
+
+#[cfg(test)]
+mod tests_inside;

@@ -44,6 +44,9 @@ pub(super) struct Opening {
     pub material_name: String,
     pub stone_apply: Option<Rc<StonePatternApply>>,
     pub targets_design: bool,
+    /// A stone session's design on view, for the Stone view (see `StonePatternOpening`). A
+    /// material session ignores it and previews the editor's open design.
+    pub shown_design: Option<pleochroma_cut_core::Design>,
     /// The pattern to edit.
     pub pattern: ColorPattern,
     /// A sentence about where the pattern came from, if it was not stored as a pattern.
@@ -218,8 +221,10 @@ pub(super) fn open_session(main: &MainWindow, deps: &Deps, opening: Opening) {
             Vec::new()
         })
     };
-    let preview_design = if opening.stone_apply.is_some() && !opening.targets_design {
-        None
+    // A stone session renders the stone on view, a view-only one too (a Library row, or the
+    // editor's stone with a guessed material); a material session previews the open design.
+    let preview_design = if opening.stone_apply.is_some() {
+        opening.shown_design
     } else {
         crate::gui::editor::native_io::live_design()
     };
@@ -314,6 +319,7 @@ pub fn harness_open(main: &MainWindow) {
             material_name: "Harness Material".to_owned(),
             stone_apply: None,
             targets_design: false,
+            shown_design: None,
             pattern,
             import_note: None,
             stone_width_mm: 8.0,

@@ -50,17 +50,11 @@
 
 use super::{
     NEG,
-    dp::{candidate_of_tree, leaf_of},
+    dp::{arg_byte, candidate_of_tree, leaf_of},
     piece::{Grid, PieceTable},
     tree::{Bar, Slab, Tree},
     types::{CandidateDesign, CutOrder, RoughLayout},
 };
-
-/// A stored run length or stone budget as one byte (a run is at most 48 cells, a budget at
-/// most 99).
-fn arg_byte(value: usize) -> u8 {
-    u8::try_from(value).expect("a run is at most 48 cells and a stone budget at most 99")
-}
 
 /// A stored argmax of a slab or root cell: the run that ends the units, in units, and the
 /// stones given to it.

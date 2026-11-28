@@ -24,6 +24,23 @@ const SEPARATION_TOLERANCE_DEG: f64 = 1e-9;
 /// identical states "distinct".
 const MIN_SEPARATION_DEG: f64 = 1e-6;
 
+/// The relative difference below which two pinned masts count as the same depth when a run
+/// has no free angle to tell its states apart by.
+const SAME_MAST_RELATIVE_TOLERANCE: f64 = 1e-5;
+
+/// The absolute floor of the mast comparison, so two masts of zero are the same depth.
+const SAME_MAST_FLOOR: f64 = 1e-9;
+
+/// `separation_deg` as the pool and the multi-start driver read it: a non-finite value or
+/// one below the smallest separation becomes the smallest, so both use one figure.
+pub(super) const fn sanitised_separation(separation_deg: f64) -> f64 {
+    if separation_deg.is_finite() {
+        separation_deg.max(MIN_SEPARATION_DEG)
+    } else {
+        MIN_SEPARATION_DEG
+    }
+}
+
 /// One state in the pool.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct PoolEntry {
@@ -48,14 +65,14 @@ pub(super) struct CandidatePool {
 /// Whether no angle of `a` and `b` differs by `separation_deg`: the two states are
 /// the same candidate for the user's purposes. States of different length are never
 /// similar.
-fn similar(separation_deg: f64, a: &[f64], b: &[f64]) -> bool {
+pub(super) fn similar(separation_deg: f64, a: &[f64], b: &[f64]) -> bool {
     a.len() == b.len()
         && a.iter()
             .zip(b)
             .all(|(x, y)| (x - y).abs() < separation_deg - SEPARATION_TOLERANCE_DEG)
 }
 
-/// Whether no pinned mast of `a` and `b` differs (within a relative `1e-5`). Only a
+/// Whether no pinned mast of `a` and `b` differs (within [`SAME_MAST_RELATIVE_TOLERANCE`]). Only a
 /// mast-only run reads this, see [`same_candidate`]; a missing design (a synthetic test
 /// engine) counts as the same depths.
 fn same_depths(a: Option<&crate::design::Design>, b: Option<&crate::design::Design>) -> bool {
@@ -69,7 +86,11 @@ fn same_depths(a: Option<&crate::design::Design>, b: Option<&crate::design::Desi
                         (
                             pleochroma::geometry::meet_solver::MeetConstraint::ScaleReference(x),
                             pleochroma::geometry::meet_solver::MeetConstraint::ScaleReference(y),
-                        ) => (x - y).abs() < 1e-5 * x.abs().max(y.abs()).max(1e-9),
+                        ) => {
+                            (x - y).abs()
+                                < SAME_MAST_RELATIVE_TOLERANCE
+                                    * x.abs().max(y.abs()).max(SAME_MAST_FLOOR)
+                        }
                         _ => a.constraint == b.constraint,
                     })
         }
@@ -98,14 +119,9 @@ fn same_candidate(
 impl CandidatePool {
     /// A pool keeping at most `capacity` states at least `separation_deg` apart.
     pub(super) const fn new(capacity: usize, separation_deg: f64) -> Self {
-        let separation_deg = if separation_deg.is_finite() {
-            separation_deg.max(MIN_SEPARATION_DEG)
-        } else {
-            MIN_SEPARATION_DEG
-        };
         Self {
             capacity,
-            separation_deg,
+            separation_deg: sanitised_separation(separation_deg),
             entries: Vec::new(),
         }
     }
@@ -139,35 +155,49 @@ impl CandidatePool {
         });
     }
 
+    /// Offers the state of `design`: its free angles and `score`. The design is cloned only
+    /// when the pool keeps the state, so an offer that is dropped costs nothing.
     pub(super) fn offer_design(
         &mut self,
-        design: crate::design::Design,
+        design: &crate::design::Design,
         free: &[usize],
         score: f32,
     ) {
-        let angles = free.iter().map(|&i| design.tiers[i].angle_deg).collect();
-        self.offer_entry(PoolEntry {
-            angles,
-            score,
-            design: Some(design),
-        });
+        let angles: Vec<f64> = free.iter().map(|&i| design.tiers[i].angle_deg).collect();
+        if self.admits(&angles, Some(design), score) {
+            self.keep(PoolEntry {
+                angles,
+                score,
+                design: Some(design.clone()),
+            });
+        }
     }
 
     pub(super) fn offer_entry(&mut self, offered: PoolEntry) {
+        if self.admits(&offered.angles, offered.design.as_ref(), offered.score) {
+            self.keep(offered);
+        }
+    }
+
+    /// Whether a state with these `angles`, `design` and `score` would be kept: the pool is
+    /// enabled, the score is finite and no similar entry with an equal or better score is
+    /// there.
+    fn admits(&self, angles: &[f64], design: Option<&crate::design::Design>, score: f32) -> bool {
+        self.is_enabled()
+            && score.is_finite()
+            && !self.entries.iter().any(|entry| {
+                entry.score <= score && same_candidate(self.separation_deg, entry, angles, design)
+            })
+    }
+
+    /// Inserts an offered state that [`Self::admits`] accepted.
+    fn keep(&mut self, offered: PoolEntry) {
         let PoolEntry {
             angles,
             score,
             design,
         } = offered;
-        if !self.is_enabled() || !score.is_finite() {
-            return;
-        }
         let separation = self.separation_deg;
-        if self.entries.iter().any(|entry| {
-            entry.score <= score && same_candidate(separation, entry, &angles, design.as_ref())
-        }) {
-            return;
-        }
         // Every similar entry left has a worse score than this one: evict them all.
         let mut kept: Vec<PoolEntry> = std::mem::take(&mut self.entries)
             .into_iter()
@@ -200,6 +230,57 @@ impl CandidatePool {
             .filter(|entry| !same_candidate(self.separation_deg, entry, &angles, Some(best)))
             .take(self.capacity.saturating_sub(1))
             .collect()
+    }
+
+    /// [`Self::rivals_for_design`] with the kept state that is the same candidate as `lead`
+    /// moved to the front, when the pool holds one and it is not `best` itself.
+    ///
+    /// A keep-look run that descended twice ends on the better of its two end points by
+    /// `Fast` score and reads the other one first among the alternatives, so the `Full` gate
+    /// judges both end points before any state the descents merely passed through. No state
+    /// is added: the lead is found among the kept states by the pool's own rule
+    /// ([`same_candidate`]), so the alternatives stay the separation apart.
+    pub(super) fn rivals_led_by(
+        self,
+        best: &crate::design::Design,
+        lead: &crate::design::Design,
+        free: &[usize],
+    ) -> Vec<PoolEntry> {
+        let angles_of = |design: &crate::design::Design| -> Vec<f64> {
+            free.iter().map(|&i| design.tiers[i].angle_deg).collect()
+        };
+        self.rivals_led_by_angles(
+            (&angles_of(best), Some(best)),
+            (&angles_of(lead), Some(lead)),
+        )
+    }
+
+    /// [`Self::rivals_led_by`] on the two states as free-angle vectors with their designs
+    /// (absent only for a synthetic test engine).
+    pub(super) fn rivals_led_by_angles(
+        self,
+        (best_angles, best): (&[f64], Option<&crate::design::Design>),
+        (lead_angles, lead): (&[f64], Option<&crate::design::Design>),
+    ) -> Vec<PoolEntry> {
+        let Self {
+            capacity,
+            separation_deg,
+            entries,
+        } = self;
+        let mut rivals: Vec<PoolEntry> = entries
+            .into_iter()
+            .filter(|entry| !same_candidate(separation_deg, entry, best_angles, best))
+            .collect();
+        // The lead comes first before the list is cut to its length, so a lead far down the
+        // list is not lost to the cut.
+        if let Some(at) = rivals
+            .iter()
+            .position(|entry| same_candidate(separation_deg, entry, lead_angles, lead))
+        {
+            rivals[..=at].rotate_right(1);
+        }
+        rivals.truncate(capacity.saturating_sub(1));
+        rivals
     }
 
     /// The kept states other than `best_angles` itself (and anything similar to it),

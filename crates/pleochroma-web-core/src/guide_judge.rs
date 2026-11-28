@@ -190,14 +190,14 @@ fn web_inspector_tab_of(target: &str) -> Option<i32> {
 }
 
 /// The view and inspector tab that `stage` of `step` asks for. The desktop's library panel,
-/// accordion sections, Parameters dock and camera pose have no web counterpart and are ignored.
+/// accordion sections, side panel and camera pose have no web counterpart and are ignored.
 #[must_use]
 pub fn wanted_of(stage: &Stage, step: &GuideStep) -> Wanted {
     let view = match (stage.view, stage.solid_view_mode) {
-        (StageView::LiveRender, _) => ViewWish::Render,
-        (StageView::Edit | StageView::Either, Some(3)) => ViewWish::Diagram,
-        (StageView::Edit | StageView::Either, Some(0)) => ViewWish::Solid,
-        (StageView::Edit, _) => ViewWish::Edit,
+        (StageView::Look, _) => ViewWish::Render,
+        (StageView::Tiers | StageView::Either, Some(3)) => ViewWish::Diagram,
+        (StageView::Tiers | StageView::Either, Some(0)) => ViewWish::Solid,
+        (StageView::Tiers, _) => ViewWish::Edit,
         (StageView::Either, _) => ViewWish::Any,
     };
     let inspector_tab = if reads_inspector_tab(&step.goal) {
@@ -565,7 +565,7 @@ mod tests {
     fn a_step_that_waits_for_an_inspector_tab_does_not_insist_on_one() {
         let reading = step_with(Goal::InspectorTab(1));
         let stage = Stage {
-            view: StageView::Edit,
+            view: StageView::Tiers,
             inspector_tab: Some(0),
             ..Stage::default()
         };
@@ -590,10 +590,10 @@ mod tests {
             )
             .view
         };
-        assert_eq!(of(StageView::LiveRender, None), ViewWish::Render);
-        assert_eq!(of(StageView::Edit, None), ViewWish::Edit);
-        assert_eq!(of(StageView::Edit, Some(3)), ViewWish::Diagram);
-        assert_eq!(of(StageView::Edit, Some(0)), ViewWish::Solid);
+        assert_eq!(of(StageView::Look, None), ViewWish::Render);
+        assert_eq!(of(StageView::Tiers, None), ViewWish::Edit);
+        assert_eq!(of(StageView::Tiers, Some(3)), ViewWish::Diagram);
+        assert_eq!(of(StageView::Tiers, Some(0)), ViewWish::Solid);
         assert_eq!(of(StageView::Either, None), ViewWish::Any);
         assert_eq!(of(StageView::Either, Some(3)), ViewWish::Diagram);
     }

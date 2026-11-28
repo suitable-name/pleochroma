@@ -144,7 +144,14 @@ export component EditorStatusStrip inherits Rectangle {
     property <length> activity_text_max: root.width < 560px ? 0px
         : Math.max(60px, Math.min(260px, root.width - 630px - (EditorModel.is_dirty ? 70px : 0px) - (root.saved_shown ? 120px : 0px)));
 
-    property <bool> has_manuf: EditorModel.manufacturability_warnings.length > 0;
+    // Every finding of the last pass. The Log's list holds all of them too (flat tiers, concave
+    // tiers and the design as a whole), so the two agree; the larger of the two is kept as a guard.
+    property <int> manuf_total: EditorModel.manufacturability_warning_count > EditorModel.manufacturability_warnings.length ? EditorModel.manufacturability_warning_count : EditorModel.manufacturability_warnings.length;
+    property <bool> has_manuf: root.manuf_total > 0;
+    // "2 manufacturability warnings (8 facets)". The facet part is the Baseline strip's "Problem
+    // Facets" number, left out before a solve and when no finding is a problem facet.
+    property <string> manuf_text: root.manuf_total + (root.manuf_total == 1 ? " manufacturability warning" : " manufacturability warnings")
+        + (EditorModel.manufacturability_facet_count > 0 ? (" (" + EditorModel.manufacturability_facet_count + (EditorModel.manufacturability_facet_count == 1 ? " facet)" : " facets)")) : "");
     property <bool> has_preform_warn: EditorModel.preform_fit_warning != "";
     // Deep Solve counts as a strip message only while it is running or has a status. Its
     // always-present hint must not count, or it would starve every segment below it. That hint
@@ -165,7 +172,7 @@ export component EditorStatusStrip inherits Rectangle {
     // stays empty then instead of saying it a second time.
     property <string> strip_text: EditorModel.solve_running ? (ActivityModel.busy ? "" : EditorModel.status_text)
         : root.has_validation_problem ? EditorModel.status_text
-        : root.has_manuf ? (EditorModel.manufacturability_warnings.length + (EditorModel.manufacturability_warnings.length == 1 ? " manufacturability warning" : " manufacturability warnings"))
+        : root.has_manuf ? root.manuf_text
         : root.has_preform_warn ? EditorModel.preform_fit_warning
         : root.has_solved_message ? (root.closed_solid ? "Closed solid" : EditorModel.status_text)
         : root.has_deep_solve ? EditorModel.deep_solve_status

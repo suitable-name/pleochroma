@@ -4,21 +4,33 @@
 //!
 //! # Usage
 //!
-//! Capture baseline or after-change golden files:
+//! Capture baseline or after-change golden files, into a directory that does not exist yet or is
+//! empty (a capture that died midway must not leave files beside an older `meta.json`):
 //! ```text
-//! cargo run --profile probe -p pleochroma --features gpu --example gpu_golden_capture -- \
+//! cargo run --profile probe -p pleochroma --features gpu,gpu-self-test --example gpu_golden_capture -- \
 //!     capture --out target/gpu_golden/baseline
 //! ```
 //!
 //! Compare two golden directories:
 //! ```text
-//! cargo run --profile probe -p pleochroma --features gpu --example gpu_golden_capture -- \
+//! cargo run --profile probe -p pleochroma --features gpu,gpu-self-test --example gpu_golden_capture -- \
 //!     compare target/gpu_golden/baseline target/gpu_golden/after_l5
 //! ```
 //!
-//! `compare` reads both `meta.json` files and exits 2 when the adapter, the scene
-//! parameters or (within one pipeline) the shader hash differ; `--allow-mismatch`
-//! overrides. NaN or Inf anywhere in either buffer is always a FAIL.
+//! `compare` reads both `meta.json` files and walks the scene list they record. It exits 2 when
+//! the scenes (names, materials, sizes, samples, bounces, offsets, estimators), the adapter, the
+//! driver or (within one pipeline) the stage ends or the shader hash differ.
+//! `--allow-shader-change` accepts a shader or stage-end difference and `--allow-adapter-mismatch` an adapter or driver difference; a scene
+//! difference is never accepted. NaN or Inf anywhere in either buffer is always a FAIL.
+//!
+//! Scenes 1 to 11 run the `Branching` estimator, the library default; scenes 12 and 13 run exit
+//! collection, the estimator the applications run. `meta.json` names the estimator of each scene.
+//! The pipelines are `megakernel` (one dispatch), `staged` (the default staged split) and `event`.
+//! `meta.json` also records the stage ends the frame renderer ran with (`stage_ends`), read from
+//! `GpuFrameRenderer::stage_ends`.
+//!
+//! The unit tests of this example run with
+//! `cargo test -p pleochroma --features gpu,gpu-self-test --example gpu_golden_capture`.
 
 use std::path::{Path, PathBuf};
 
@@ -35,6 +47,7 @@ mod scenes;
 use compare::{
     ComparisonResult, Verdict, compare_buffers, format_comparison_table, write_f32_buffer,
 };
+use meta::{CaptureMeta, Waivers, json_escape};
 use scenes::{SceneBundle, all_scenes};
 
 /// Generated WGSL source for the spectral transport megakernel.
@@ -56,11 +69,13 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 }
 
 const USAGE: &str = "Usage:
-  gpu_golden_capture capture --out <dir> [--pipeline <megakernel|event>] [--date <str>]
-  gpu_golden_capture compare <dir_a> <dir_b> [--allow-mismatch]
+  gpu_golden_capture capture --out <dir> [--pipeline <megakernel|staged|event>] [--date <str>]
+  gpu_golden_capture compare <dir_a> <dir_b> [--allow-shader-change] [--allow-adapter-mismatch]
 
-compare refuses (exit 2) when the two meta.json files show a different adapter, different
-scene parameters, or (within one pipeline) a different shader hash, unless --allow-mismatch.";
+capture needs a missing or empty <dir>. compare refuses (exit 2) when the two meta.json files
+show different scenes, a different adapter or driver, or (within one pipeline) a different
+shader hash. --allow-shader-change accepts the shader hash, --allow-adapter-mismatch the adapter
+and the driver; different scenes are never accepted.";
 
 enum CliCommand {
     Capture {
@@ -71,7 +86,7 @@ enum CliCommand {
     Compare {
         path_a: PathBuf,
         path_b: PathBuf,
-        allow_mismatch: bool,
+        waivers: Waivers,
     },
 }
 
@@ -96,7 +111,8 @@ fn parse_cli(mut args: impl Iterator<Item = String>) -> Result<CliCommand, Strin
                     }
                     "--pipeline" => {
                         let val = args.next().ok_or_else(|| {
-                            "--pipeline requires an argument ('megakernel' or 'event')".to_string()
+                            "--pipeline requires an argument ('megakernel', 'staged' or 'event')"
+                                .to_string()
                         })?;
                         pipeline = val;
                     }
@@ -122,10 +138,12 @@ fn parse_cli(mut args: impl Iterator<Item = String>) -> Result<CliCommand, Strin
         }
         "compare" => {
             let mut positional: Vec<String> = Vec::new();
-            let mut allow_mismatch = false;
+            let mut waivers = Waivers::default();
             for arg in args {
-                if arg == "--allow-mismatch" {
-                    allow_mismatch = true;
+                if arg == "--allow-shader-change" {
+                    waivers.shader_change = true;
+                } else if arg == "--allow-adapter-mismatch" {
+                    waivers.adapter = true;
                 } else if arg.starts_with("--") {
                     return Err(format!("unknown option '{arg}' for compare"));
                 } else {
@@ -145,7 +163,7 @@ fn parse_cli(mut args: impl Iterator<Item = String>) -> Result<CliCommand, Strin
             Ok(CliCommand::Compare {
                 path_a: PathBuf::from(path_a),
                 path_b: PathBuf::from(path_b),
-                allow_mismatch,
+                waivers,
             })
         }
         "help" | "-h" | "--help" => Err(USAGE.to_string()),
@@ -169,28 +187,40 @@ fn write_meta_json(
     adapter_info: &wgpu::AdapterInfo,
     date: &str,
     pipeline: &str,
+    stage_ends: &str,
     shader_hash: u64,
     scenes: &[SceneBundle],
 ) -> std::io::Result<()> {
     let mut scene_json_entries = Vec::new();
     for s in scenes {
         scene_json_entries.push(format!(
-            "    {{\n      \"name\": \"{}\",\n      \"file\": \"{}.f32\",\n      \"description\": \"{}\",\n      \"width\": {},\n      \"height\": {},\n      \"spp\": {},\n      \"max_bounces\": {},\n      \"sample_offset\": {},\n      \"material\": \"{}\"\n    }}",
-            s.name, s.name, s.description, s.width, s.height, s.spp, s.max_bounces, s.sample_offset, s.material.name
+            "    {{\n      \"name\": \"{}\",\n      \"file\": \"{}.f32\",\n      \"description\": \"{}\",\n      \"width\": {},\n      \"height\": {},\n      \"spp\": {},\n      \"max_bounces\": {},\n      \"sample_offset\": {},\n      \"material\": \"{}\",\n      \"estimator\": \"{}\"\n    }}",
+            json_escape(s.name),
+            json_escape(s.name),
+            json_escape(s.description),
+            s.width,
+            s.height,
+            s.spp,
+            s.max_bounces,
+            s.sample_offset,
+            json_escape(&s.material.name),
+            s.estimator.cli_word()
         ));
     }
 
     let json = format!(
-        "{{\n  \"adapter\": {{\n    \"name\": \"{}\",\n    \"vendor\": {},\n    \"device\": {},\n    \"device_type\": \"{:?}\",\n    \"backend\": \"{:?}\",\n    \"driver\": \"{}\",\n    \"driver_info\": \"{}\"\n  }},\n  \"date\": \"{}\",\n  \"pipeline\": \"{}\",\n  \"shader_src_fnv1a64\": \"0x{:016x}\",\n  \"scenes\": [\n{}\n  ]\n}}\n",
-        adapter_info.name,
+        "{{\n  \"adapter\": {{\n    \"name\": \"{}\",\n    \"vendor\": {},\n    \"device\": {},\n    \"device_type\": \"{:?}\",\n    \"backend\": \"{:?}\",\n    \"driver\": \"{}\",\n    \"driver_info\": \"{}\"\n  }},\n  \"date\": \"{}\",\n  \"build_id\": \"{}\",\n  \"pipeline\": \"{}\",\n  \"stage_ends\": \"{}\",\n  \"shader_src_fnv1a64\": \"0x{:016x}\",\n  \"scenes\": [\n{}\n  ]\n}}\n",
+        json_escape(&adapter_info.name),
         adapter_info.vendor,
         adapter_info.device,
         adapter_info.device_type,
         adapter_info.backend,
-        adapter_info.driver,
-        adapter_info.driver_info,
-        date,
-        pipeline,
+        json_escape(&adapter_info.driver),
+        json_escape(&adapter_info.driver_info),
+        json_escape(date),
+        json_escape(pleochroma::BUILD_ID),
+        json_escape(pipeline),
+        json_escape(stage_ends),
         shader_hash,
         scene_json_entries.join(",\n")
     );
@@ -198,14 +228,26 @@ fn write_meta_json(
     std::fs::write(path, json)
 }
 
-/// `true` for the event pipeline, `false` for the megakernel; exits 2 on any other name.
-fn parse_pipeline(kind: &str) -> bool {
+/// The pipeline a capture runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pipeline {
+    /// The megakernel in one dispatch.
+    Megakernel,
+    /// The megakernel with the default staged split.
+    Staged,
+    /// The event wavefront.
+    Event,
+}
+
+/// The pipeline `kind` names; exits 2 on any other name.
+fn parse_pipeline(kind: &str) -> Pipeline {
     match kind {
-        "megakernel" => false,
-        "event" => true,
+        "megakernel" => Pipeline::Megakernel,
+        "staged" => Pipeline::Staged,
+        "event" => Pipeline::Event,
         other => {
             eprintln!(
-                "gpu_golden_capture: unknown pipeline kind '{other}', expected 'megakernel' or 'event'"
+                "gpu_golden_capture: unknown pipeline kind '{other}', expected 'megakernel', 'staged' or 'event'"
             );
             std::process::exit(2);
         }
@@ -222,10 +264,11 @@ fn acquire_context() -> GpuContext {
     }
 }
 
-/// The megakernel renderer. It acquires its own device, while `meta.json` records the
-/// adapter of the capture's context; on a multi-GPU machine the two can differ, which would
-/// make the baseline mislabelled, so that is warned about.
-fn build_megakernel_renderer(adapter_info: &wgpu::AdapterInfo) -> GpuFrameRenderer {
+/// The megakernel renderer, in one dispatch (`staged` false) or with the default staged split.
+/// It acquires its own device, while `meta.json` records the adapter of the capture's context;
+/// on a multi-GPU machine the two can differ, which would make the baseline mislabelled, so
+/// that is warned about.
+fn build_megakernel_renderer(adapter_info: &wgpu::AdapterInfo, staged: bool) -> GpuFrameRenderer {
     let mut r = match GpuFrameRenderer::new() {
         Ok(r) => r,
         Err(e) => {
@@ -234,8 +277,10 @@ fn build_megakernel_renderer(adapter_info: &wgpu::AdapterInfo) -> GpuFrameRender
         }
     };
     r.set_pipeline_kind(GpuPipelineKind::Megakernel);
-    // An empty stage list: one megakernel dispatch, not the default staged split.
-    r.set_stage_ends(Some(Vec::new()));
+    if !staged {
+        // An empty stage list: one megakernel dispatch, not the default staged split.
+        r.set_stage_ends(Some(Vec::new()));
+    }
     if !r.adapter_label().contains(adapter_info.name.as_str()) {
         eprintln!(
             "gpu_golden_capture: WARNING: the megakernel renderer uses adapter '{}' but meta.json will record '{}'; the capture is mislabelled. Re-run with a single GPU visible.",
@@ -246,9 +291,11 @@ fn build_megakernel_renderer(adapter_info: &wgpu::AdapterInfo) -> GpuFrameRender
     r
 }
 
-/// The hash `meta.json` records for the capture's pipeline.
-fn pipeline_shader_hash(is_event: bool) -> u64 {
-    if is_event {
+/// The hash `meta.json` records for the capture's pipeline. The megakernel pipelines record the
+/// hash of the generated megakernel source; the staged split's extra units are not part of it,
+/// so `meta.json` records the stage ends beside it.
+fn pipeline_shader_hash(pipeline: Pipeline) -> u64 {
+    if pipeline == Pipeline::Event {
         u64::from_str_radix(KERNEL_SET_HASH, 16)
             .expect("build.rs writes KERNEL_SET_HASH as 16 hex digits")
     } else {
@@ -263,13 +310,28 @@ struct Renderers {
 }
 
 impl Renderers {
+    /// The stage ends the frame renderer runs with, comma-joined (`8,16`). Empty for one
+    /// megakernel dispatch and for the event wavefront, which has no stages.
+    fn stage_ends_text(&self) -> String {
+        self.megakernel.as_ref().map_or_default(|renderer| {
+            renderer
+                .stage_ends()
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+    }
+
     /// Renders `scene` into `accum` on whichever pipeline the run captures.
     fn accumulate(&mut self, scene: &SceneBundle, accum: &mut [Vec3]) -> Result<(), String> {
         let frame_scene = scene.as_frame_scene();
         if let Some(mr) = self.megakernel.as_mut() {
+            mr.set_estimator(Some(scene.estimator));
             mr.accumulate(&frame_scene, scene.sample_offset, scene.spp, accum)
                 .map_err(|e| e.to_string())
         } else if let Some(er) = self.event.as_mut() {
+            er.set_estimator(Some(scene.estimator));
             pollster::block_on(er.accumulate(&frame_scene, scene.sample_offset, scene.spp, accum))
                 .map_err(|e| e.to_string())
         } else {
@@ -305,8 +367,22 @@ fn capture_scene(scene: &SceneBundle, out_dir: &Path, renderers: &mut Renderers)
     }
 }
 
+/// Exits 2 unless `out_dir` is missing or empty: files of an earlier capture beside the new
+/// `meta.json` would pass for one capture.
+fn require_fresh_directory(out_dir: &Path) {
+    let occupied = std::fs::read_dir(out_dir).is_ok_and(|mut entries| entries.next().is_some());
+    if occupied {
+        eprintln!(
+            "gpu_golden_capture: {} is not empty; capture into a new directory",
+            out_dir.display()
+        );
+        std::process::exit(2);
+    }
+}
+
 fn run_capture(out_dir: &Path, pipeline_kind_str: &str, date_arg: Option<String>) {
-    let is_event = parse_pipeline(pipeline_kind_str);
+    let pipeline = parse_pipeline(pipeline_kind_str);
+    require_fresh_directory(out_dir);
     let ctx = acquire_context();
     let adapter_info = ctx.adapter.get_info();
     println!(
@@ -315,8 +391,9 @@ fn run_capture(out_dir: &Path, pipeline_kind_str: &str, date_arg: Option<String>
     );
 
     let mut renderers = Renderers {
-        megakernel: (!is_event).then(|| build_megakernel_renderer(&adapter_info)),
-        event: is_event.then(|| EventWavefrontRenderer::new(ctx)),
+        megakernel: (pipeline != Pipeline::Event)
+            .then(|| build_megakernel_renderer(&adapter_info, pipeline == Pipeline::Staged)),
+        event: (pipeline == Pipeline::Event).then(|| EventWavefrontRenderer::new(ctx)),
     };
 
     if let Err(e) = std::fs::create_dir_all(out_dir) {
@@ -328,10 +405,10 @@ fn run_capture(out_dir: &Path, pipeline_kind_str: &str, date_arg: Option<String>
     }
 
     let date = get_date_string(date_arg);
-    let shader_hash = pipeline_shader_hash(is_event);
+    let shader_hash = pipeline_shader_hash(pipeline);
     println!(
         "Shader hash ({}): 0x{:016x}",
-        if is_event {
+        if pipeline == Pipeline::Event {
             "KERNEL_SET_HASH"
         } else {
             "SHADER_SRC FNV-1a 64"
@@ -339,9 +416,10 @@ fn run_capture(out_dir: &Path, pipeline_kind_str: &str, date_arg: Option<String>
         shader_hash
     );
 
+    let stage_ends = renderers.stage_ends_text();
     let scenes = all_scenes();
     println!(
-        "Capturing {} scenes to {} using pipeline '{}'...",
+        "Capturing {} scenes to {} using pipeline '{}' (stage ends [{stage_ends}])...",
         scenes.len(),
         out_dir.display(),
         pipeline_kind_str
@@ -357,6 +435,7 @@ fn run_capture(out_dir: &Path, pipeline_kind_str: &str, date_arg: Option<String>
         &adapter_info,
         &date,
         pipeline_kind_str,
+        &stage_ends,
         shader_hash,
         &scenes,
     ) {
@@ -370,46 +449,70 @@ fn run_capture(out_dir: &Path, pipeline_kind_str: &str, date_arg: Option<String>
     println!("Capture completed successfully.");
 }
 
-fn check_meta(path_a: &Path, path_b: &Path, allow_mismatch: bool) {
+/// Reads both captures' `meta.json` and exits 2 on a mismatch `waivers` do not accept (a missing
+/// `meta.json` and different scenes are never accepted). Returns the first capture's metadata.
+fn check_meta(path_a: &Path, path_b: &Path, waivers: Waivers) -> CaptureMeta {
     let (dir_a, dir_b) = if path_a.is_dir() && path_b.is_dir() {
         (path_a, path_b)
     } else {
         // Two bare .f32 files: look next to them.
-        match (path_a.parent(), path_b.parent()) {
-            (Some(a), Some(b)) => (a, b),
-            _ => return,
+        let (Some(a), Some(b)) = (path_a.parent(), path_b.parent()) else {
+            eprintln!("gpu_golden_capture: cannot find the directories of the two files");
+            std::process::exit(2);
+        };
+        (a, b)
+    };
+    let (a, b) = match (meta::read_meta(dir_a), meta::read_meta(dir_b)) {
+        (Ok(a), Ok(b)) => (a, b),
+        (a, b) => {
+            for message in [a.err(), b.err()].into_iter().flatten() {
+                eprintln!("gpu_golden_capture: {message}");
+            }
+            eprintln!("  Refusing to compare without both meta.json files.");
+            std::process::exit(2);
         }
     };
-    let problems = match (meta::read_meta(dir_a), meta::read_meta(dir_b)) {
-        (Ok(a), Ok(b)) => {
-            println!(
-                "a: pipeline={} shader hash={} adapter={}
-b: pipeline={} shader hash={} adapter={}",
-                a.pipeline, a.shader_hash, a.adapter, b.pipeline, b.shader_hash, b.adapter
-            );
-            meta::mismatches(&a, &b)
-        }
-        (a, b) => [a.err(), b.err()].into_iter().flatten().collect(),
-    };
-    if problems.is_empty() {
-        return;
-    }
-    eprintln!(
-        "
-!!! gpu_golden_capture: THE TWO CAPTURES ARE NOT COMPARABLE !!!"
+    println!(
+        "a: pipeline={} shader hash={} adapter={} driver={} build={}\nb: pipeline={} shader hash={} adapter={} driver={} build={}",
+        a.pipeline,
+        a.shader_hash,
+        a.adapter,
+        a.driver,
+        a.build_id,
+        b.pipeline,
+        b.shader_hash,
+        b.adapter,
+        b.driver,
+        b.build_id
     );
-    for p in &problems {
-        eprintln!("  - {p}");
+    let problems = meta::mismatches(&a, &b);
+    if problems.is_empty() {
+        return a;
     }
-    if allow_mismatch {
+    eprintln!("\n!!! gpu_golden_capture: THE TWO CAPTURES ARE NOT COMPARABLE !!!");
+    let mut refused = false;
+    for p in &problems {
+        let waived = p.waived_by(waivers);
+        refused |= !waived;
         eprintln!(
-            "  (continuing because --allow-mismatch was given)
-"
+            "  - {}{}",
+            p.text,
+            if waived {
+                "\n    (accepted by a flag)"
+            } else {
+                ""
+            }
         );
-    } else {
-        eprintln!("  Refusing to compare. Pass --allow-mismatch to compare anyway.");
+    }
+    if refused {
+        eprintln!(
+            "  Refusing to compare. --allow-shader-change accepts a shader hash difference, \
+             --allow-adapter-mismatch an adapter or driver difference; different scenes are never accepted."
+        );
         std::process::exit(2);
     }
+    eprintln!();
+    a
 }
 
 /// Reads `path` as a buffer of `num_pixels` pixels; exits 1 when it cannot be read.
@@ -451,59 +554,62 @@ fn require_file(file: &Path, label: &str) {
     }
 }
 
-/// Compares every scene's file of two capture directories.
-fn compare_directories(path_a: &Path, path_b: &Path) -> Vec<ComparisonResult> {
+/// Compares every scene `meta` lists, from the two capture directories. A scene whose file is
+/// missing from either directory ends the run (exit 1): the lists are the same, so nothing may
+/// be skipped.
+fn compare_directories(path_a: &Path, path_b: &Path, meta: &CaptureMeta) -> Vec<ComparisonResult> {
     let mut results = Vec::new();
-    for s in &all_scenes() {
+    for s in &meta.scenes {
+        let Some((width, height, spp)) = s.dimensions() else {
+            eprintln!(
+                "gpu_golden_capture: scene {} has an unreadable size or sample count in meta.json",
+                s.name
+            );
+            std::process::exit(1);
+        };
         let file_a = path_a.join(format!("{}.f32", s.name));
         let file_b = path_b.join(format!("{}.f32", s.name));
-
-        if !file_a.exists() && !file_b.exists() {
-            println!("Scene {} skipped (not found in either directory)", s.name);
-            continue;
-        }
         require_file(&file_a, "<a>");
         require_file(&file_b, "<b>");
 
-        let num_pixels = (s.width * s.height) as usize;
+        let num_pixels = (width * height) as usize;
         let buf_a = read_buffer_or_exit(&file_a, num_pixels);
         let buf_b = read_buffer_or_exit(&file_b, num_pixels);
-        results.push(compare_buffers(
-            s.name, &buf_a, &buf_b, s.width, s.height, s.spp,
-        ));
+        results.push(compare_buffers(&s.name, &buf_a, &buf_b, width, height, spp));
     }
     results
 }
 
-/// Prints the table and every verdict beyond a clean pass, then exits: 1 for a FAIL or a STAT
-/// result awaiting review, 0 when every scene is EXACT or TOL.
+/// Prints the table and every verdict beyond a clean pass, then exits: 1 for a FAIL or a REVIEW
+/// result awaiting a decision, 0 when every scene is EXACT or TOL.
 fn report_and_exit(results: &[ComparisonResult]) -> ! {
     print!("{}", format_comparison_table(results));
 
-    let mut any_stat = false;
+    let mut any_review = false;
     let mut any_fail = false;
 
     for r in results.iter().filter(|r| !r.verdict.is_pass()) {
         match r.verdict {
             // Filtered out above.
             Verdict::Exact | Verdict::Tol => {}
-            Verdict::StatPass => {
-                any_stat = true;
+            Verdict::Review => {
+                any_review = true;
                 println!(
-                    "STAT (Pass): {} had {} pixels with |z| > 3.0, cluster sizes: {:?}",
-                    r.scene_name, r.stat_over_3_sigma, r.stat_cluster_sizes
+                    "REVIEW: {} had {} pixels with |z| > 3.0, cluster sizes: {:?}, mean z (X, Y, Z) = {:.3?}",
+                    r.scene_name, r.stat_over_3_sigma, r.stat_cluster_sizes, r.stat_mean_z
                 );
             }
             Verdict::Fail => {
                 any_fail = true;
                 println!(
-                    "FAIL: {} had {} differing pixels (max abs: {:e}, max rel: {:e}), {} pixels with |z| > 3.0, clusters: {:?}",
+                    "FAIL: {} had {} differing pixels (max abs: {:e}, max rel: {:e}), {} pixels with |z| > 3.0, clusters: {:?}, mean z (X, Y, Z) = {:.3?}",
                     r.scene_name,
                     r.differing_pixels,
                     r.max_abs_diff,
                     r.max_rel_diff,
                     r.stat_over_3_sigma,
-                    r.stat_cluster_sizes
+                    r.stat_cluster_sizes,
+                    r.stat_mean_z
                 );
             }
         }
@@ -513,21 +619,25 @@ fn report_and_exit(results: &[ComparisonResult]) -> ! {
         eprintln!("\ngpu_golden_capture: comparison FAILED.");
         std::process::exit(1);
     }
-    if any_stat {
-        println!("\ngpu_golden_capture: STAT results require human/owner review per §7.2.");
+    if any_review {
+        println!("\ngpu_golden_capture: REVIEW results require human/owner review per §7.2.");
         std::process::exit(1);
     }
-    println!("\ngpu_golden_capture: all scenes PASSED (EXACT or TOL).");
+    println!(
+        "\ngpu_golden_capture: {} of {} scenes compared, all PASSED (EXACT or TOL).",
+        results.len(),
+        results.len()
+    );
     std::process::exit(0)
 }
 
-fn run_compare(path_a: &Path, path_b: &Path, allow_mismatch: bool) {
-    check_meta(path_a, path_b, allow_mismatch);
+fn run_compare(path_a: &Path, path_b: &Path, waivers: Waivers) {
+    let meta = check_meta(path_a, path_b, waivers);
 
     let results = if path_a.is_file() && path_b.is_file() {
         compare_files(path_a, path_b)
     } else if path_a.is_dir() && path_b.is_dir() {
-        compare_directories(path_a, path_b)
+        compare_directories(path_a, path_b, &meta)
     } else {
         eprintln!("gpu_golden_capture: arguments must be either two directories or two .f32 files");
         std::process::exit(1);
@@ -566,9 +676,9 @@ fn main() {
         CliCommand::Compare {
             path_a,
             path_b,
-            allow_mismatch,
+            waivers,
         } => {
-            run_compare(&path_a, &path_b, allow_mismatch);
+            run_compare(&path_a, &path_b, waivers);
         }
     }
 }

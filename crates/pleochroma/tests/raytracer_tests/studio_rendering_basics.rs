@@ -7,61 +7,73 @@ use pleochroma::{
     geometry::cuts::StandardGemCuts,
     optics::{
         materials::GemMaterial,
-        raytracer::{LightingPreset, Ray, hash_u32, trace_spectral_ray, xyz_to_srgb_gamma},
+        raytracer::{
+            LightingPreset, Ray, hash_u32, intersect_polyhedron, trace_spectral_ray,
+            xyz_to_srgb_gamma,
+        },
     },
 };
 
-#[test]
-fn test_background_studio_color_not_blown_out() {
+/// Mean XYZ, as sRGB, of a camera ray that passes beside the stone (x = 3, rising away from
+/// it), so the result is the preset's own background, averaged over 64 hero draws.
+fn mean_background_rgba(preset: LightingPreset) -> ([u8; 4], Vec3) {
     let planes = StandardGemCuts::standard_round_brilliant();
     let diamond = GemMaterial::diamond();
     let ray_miss = Ray {
-        origin: Vec3::new(0.0, 10.0, 0.0),
-        dir: Vec3::new(0.0, -1.0, 0.0),
+        origin: Vec3::new(3.0, 0.0, 10.0),
+        dir: Vec3::new(0.0, 0.3, -1.0).normalize(),
     };
-
-    let xyz = trace_spectral_ray(
-        ray_miss,
-        &planes,
-        &diamond,
-        12,
-        LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
-        1337,
-        (hash_u32(1337) as f32) / 4_294_967_295.0,
-        None,
+    assert!(
+        intersect_polyhedron(ray_miss, &planes).is_none(),
+        "the background ray must miss the stone"
     );
 
-    let rgba = xyz_to_srgb_gamma(xyz);
+    let mut sum = Vec3::ZERO;
+    for seed in 0u32..64 {
+        sum += trace_spectral_ray(
+            ray_miss,
+            &planes,
+            &diamond,
+            12,
+            preset.studio(1.0, 0.85, 0.95),
+            seed,
+            (hash_u32(seed) as f32) / 4_294_967_295.0,
+            None,
+        );
+    }
+    let xyz = sum / 64.0;
+    (xyz_to_srgb_gamma(xyz), xyz)
+}
+
+#[test]
+fn test_background_studio_color_not_blown_out() {
+    let (rgba, xyz) = mean_background_rgba(LightingPreset::RingLights);
     assert!(
-        rgba[0] < 100 && rgba[1] < 100 && rgba[2] < 100,
-        "Background should be dark studio tone (got {rgba:?})"
+        xyz.y > 0.0,
+        "the studio background must not be black (got XYZ {xyz:?})"
+    );
+    // A miss ray sees the lit backdrop: measured [239, 240, 240] under `RingLights`. The band
+    // leaves room for the noise of the 64 draws.
+    assert!(
+        rgba[..3].iter().all(|&c| (200..=250).contains(&c)),
+        "the studio background should be lit but not blown out, every channel in 200..=250 \
+         (got {rgba:?})"
     );
 }
 
 #[test]
-fn test_daylight_background_is_neutral_and_not_blown_out() {
-    let planes = StandardGemCuts::standard_round_brilliant();
-    let diamond = GemMaterial::diamond();
-    let ray_miss = Ray {
-        origin: Vec3::new(0.0, 10.0, 0.0),
-        dir: Vec3::new(0.0, -1.0, 0.0),
-    };
-
-    let xyz = trace_spectral_ray(
-        ray_miss,
-        &planes,
-        &diamond,
-        12,
-        LightingPreset::Daylight.studio(1.0, 0.85, 0.95),
-        1337,
-        (hash_u32(1337) as f32) / 4_294_967_295.0,
-        None,
-    );
-
-    let rgba = xyz_to_srgb_gamma(xyz);
+fn test_daylight_background_is_lit_and_not_blown_out() {
+    let (rgba, xyz) = mean_background_rgba(LightingPreset::Daylight);
     assert!(
-        rgba[0] < 100 && rgba[1] < 100 && rgba[2] < 100,
-        "Daylight background must be dark slate tone (got {rgba:?})"
+        xyz.y > 0.0,
+        "the Daylight background must not be black (got XYZ {xyz:?})"
+    );
+    // A miss ray sees the lit backdrop: measured [239, 240, 239] under `Daylight`. The band
+    // leaves room for the noise of the 64 draws.
+    assert!(
+        rgba[..3].iter().all(|&c| (200..=250).contains(&c)),
+        "the Daylight background should be lit but not blown out, every channel in 200..=250 \
+         (got {rgba:?})"
     );
 }
 
@@ -123,7 +135,7 @@ fn test_custom_gem_material_creation_and_rendering() {
     assert_eq!(custom_opal.name, "Custom Opal");
     let nd = custom_opal.dispersion.evaluate(589.3);
     assert!(
-        (nd - 1.450).abs() < 0.05,
+        (nd - 1.450).abs() < 0.005,
         "Refractive index should be approximately 1.45"
     );
 

@@ -48,6 +48,34 @@ impl GpuResidentRun<'_> {
     pub const fn finish(self) -> Option<(Vec<Vec3>, Vec<Vec3>)> {
         match self.never {}
     }
+
+    /// Unreachable: no value of this type exists.
+    #[must_use]
+    pub const fn restricted_to(
+        self,
+        _tile_starts: &[(u32, u32)],
+        _offset: &[Vec3],
+        _rows: (u32, u32),
+    ) -> Option<Self> {
+        match self.never {}
+    }
+
+    /// Unreachable: no value of this type exists.
+    #[must_use]
+    pub const fn finish_rows(self) -> Option<(Vec<Vec3>, Vec<Vec3>)> {
+        match self.never {}
+    }
+
+    /// Unreachable: no value of this type exists.
+    #[cfg(feature = "beam")]
+    #[must_use]
+    pub const fn with_reference_kept(
+        self,
+        _kept: &crate::renderer::beam::beam::PackedKept,
+        _n_lambda: u32,
+    ) -> Self {
+        match self.never {}
+    }
 }
 
 impl GpuBackend {
@@ -103,6 +131,14 @@ impl GpuBackend {
     /// Always `None`, since [`Self::is_lost`] is always `false`.
     #[must_use]
     pub const fn last_lost_reason(&self) -> Option<String> {
+        None
+    }
+
+    /// Always `None`: with no `gpu` feature every call declines for the same fixed reason and
+    /// the backend records none. See the `gpu`-gated
+    /// [`super::backend::GpuBackend::last_decline_reason`].
+    #[must_use]
+    pub const fn last_decline_reason(&self) -> Option<&'static str> {
         None
     }
 
@@ -310,6 +346,14 @@ impl GpuBackend {
         Vec::new()
     }
 
+    /// Always `None`: there is no beam device -- see the `gpu`-gated
+    /// [`super::backend::GpuBackend::beam_binding_limit`].
+    #[cfg(feature = "beam")]
+    #[must_use]
+    pub const fn beam_binding_limit(&self) -> Option<u64> {
+        None
+    }
+
     /// Always declines, leaving `out` untouched -- see the `gpu`-gated
     /// [`super::backend::GpuBackend::try_beam_fragments`].
     #[cfg(feature = "beam")]
@@ -320,6 +364,21 @@ impl GpuBackend {
         _params: super::BeamFragmentParams,
         _out: &mut [Vec3],
         _cancel: &AtomicBool,
+    ) -> super::GpuBeamFragments {
+        super::GpuBeamFragments::Declined("built without the gpu feature")
+    }
+
+    /// Always declines, leaving `out` untouched, and never calls `observe_wait` -- see the
+    /// `gpu`-gated [`super::backend::GpuBackend::try_beam_fragments_observed`].
+    #[cfg(feature = "beam")]
+    pub const fn try_beam_fragments_observed(
+        &self,
+        _scene: &GpuSceneRef<'_>,
+        _packed: &crate::renderer::beam::beam::PackedLeaves,
+        _params: super::BeamFragmentParams,
+        _out: &mut [Vec3],
+        _cancel: &AtomicBool,
+        _observe_wait: &mut dyn FnMut(bool),
     ) -> super::GpuBeamFragments {
         super::GpuBeamFragments::Declined("built without the gpu feature")
     }
@@ -418,6 +477,13 @@ mod tests {
         );
         assert_eq!(outcome, GpuAccumulate::Declined);
         assert!(accum.iter().chain(&half_b).all(|p| *p == sentinel));
+    }
+
+    /// The stand-in records no decline reason, like the `gpu` build's disabled backend before
+    /// its first request.
+    #[test]
+    fn the_stub_has_no_decline_reason() {
+        assert_eq!(GpuBackend::acquire().last_decline_reason(), None);
     }
 
     /// The stand-in never starts a GPU-resident run, so callers take the host path.

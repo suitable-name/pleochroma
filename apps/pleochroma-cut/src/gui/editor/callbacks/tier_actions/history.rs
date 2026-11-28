@@ -17,14 +17,17 @@ use crate::{
     gui::{
         editor::{
             state::EditorState,
-            view::{SolidLastSolved, refresh_editor_panel_stale, submit_preview_replan},
+            view::{
+                SolidLastSolved, refresh_editor_panel_finish_only, refresh_editor_panel_stale,
+                submit_preview_replan,
+            },
         },
         show_toast,
         solid_preview::preview_state::SolidPreviewState,
     },
 };
 use pleochroma_cut_core::Edit;
-use pleochroma_editor::{EditChange, session::TierIndexMap};
+use pleochroma_editor::{EditChange, JumpFailure, JumpOutcome, session::TierIndexMap};
 
 /// What one move along the history (an Undo, a Redo, or the History tab's jump over any
 /// number of steps) did to the rows of the tier table: the change the session reported
@@ -141,8 +144,93 @@ pub(in crate::gui::editor) fn refresh_after_history_move(
 
 /// Whether `edit` is the RI range choice alone: a step that moves no geometry, so its Undo and
 /// Redo need no re-solve and no new preview, and leave a finished solve current.
-fn is_range_only(edit: &Edit) -> bool {
+const fn is_range_only(edit: &Edit) -> bool {
     matches!(edit, Edit::SetRiRangeChoice { .. })
+}
+
+/// How an Undo or Redo of the step that replays `edit` refreshes the display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MoveKind {
+    /// The RI range choice alone: see [`refresh_after_range_move`].
+    Range,
+    /// A finish-only step (`Edit::keeps_masts`): see [`refresh_after_finish_move`].
+    Finish,
+    /// Anything else: a full refresh, trusting no cached mast.
+    General,
+}
+
+/// The [`MoveKind`] of replaying `edit` (what `History::peek_undo` and `peek_redo` return)
+/// against `design`; `None` (nothing to replay) is [`MoveKind::General`].
+fn move_kind(edit: Option<&Edit>, design: &pleochroma_cut_core::Design) -> MoveKind {
+    match edit {
+        Some(edit) if is_range_only(edit) => MoveKind::Range,
+        Some(edit) if edit.keeps_masts(design) => MoveKind::Finish,
+        _ => MoveKind::General,
+    }
+}
+
+/// The [`MoveKind`] of a History-tab jump: [`MoveKind::Finish`] only when it succeeded and
+/// every step it crossed, in either direction, was finish-only
+/// (`JumpOutcome::finish_only`). A jump that stopped on a failed replay, or crossed any
+/// geometry step, is [`MoveKind::General`]. A jump bumps the generation once however many
+/// steps it walked, so [`refresh_editor_panel_finish_only`]'s one-generation check holds.
+const fn jump_move_kind(result: &Result<JumpOutcome, JumpFailure>) -> MoveKind {
+    match result {
+        Ok(outcome) if outcome.finish_only => MoveKind::Finish,
+        _ => MoveKind::General,
+    }
+}
+
+/// [`refresh_after_renumbering_move`] for a History-tab jump that ended in `result`: the
+/// selected row follows its tier, then a jump over finish-only steps keeps a solved design
+/// solved ([`refresh_after_finish_move`]), and every other jump refreshes in full.
+pub(in crate::gui::editor) fn refresh_after_jump(
+    ui: &MainWindow,
+    render_ctx: &Arc<Mutex<RenderContext>>,
+    preview_state: &Arc<SolidPreviewState>,
+    solid_last_solved: &SolidLastSolved,
+    state: &mut EditorState,
+    result: &Result<JumpOutcome, JumpFailure>,
+    moved: &HistoryMove,
+) {
+    if jump_move_kind(result) == MoveKind::Finish {
+        follow_selection(ui, moved);
+        refresh_after_finish_move(ui, render_ctx, preview_state, solid_last_solved, state);
+    } else {
+        refresh_after_renumbering_move(
+            ui,
+            render_ctx,
+            preview_state,
+            solid_last_solved,
+            state,
+            moved,
+        );
+    }
+}
+
+/// What an Undo or Redo of a finish-only step (a material, effects, frosting or surface change)
+/// owes the display. It moved no mast and no plane, so a solved design stays solved: the panel
+/// is pushed from the kept masts, the frosted planes and surface words are handed to the path
+/// tracer, and the preview is replanned from the cached masts (a material changes its overlay).
+fn refresh_after_finish_move(
+    ui: &MainWindow,
+    render_ctx: &Arc<Mutex<RenderContext>>,
+    preview_state: &Arc<SolidPreviewState>,
+    solid_last_solved: &SolidLastSolved,
+    state: &mut EditorState,
+) {
+    refresh_editor_panel_finish_only(ui, render_ctx, state);
+    super::frosting::push_frosted_planes(ui, render_ctx, solid_last_solved, state);
+    submit_preview_replan(
+        ui,
+        render_ctx,
+        preview_state,
+        solid_last_solved,
+        state,
+        BTreeSet::new(),
+        false,
+    );
+    crate::gui::editor::ri_range::field::refresh(ui, state);
 }
 
 /// What an Undo or Redo of the RI range choice owes the display: the panel without a re-solve,
@@ -150,7 +238,9 @@ fn is_range_only(edit: &Edit) -> bool {
 /// the range has no look.
 ///
 /// `generation_before` is the generation the move started from; a Deep Solve verdict or an
-/// Optimize result that was current stays current ([`EditorState::keep_results_current`]).
+/// Optimize result that was current stays current ([`EditorState::keep_results_current`]). The
+/// panel goes through [`refresh_editor_panel_finish_only`], so a solved design stays solved (as on
+/// the web and mobile apps) and any other state refreshes as stale.
 fn refresh_after_range_move(
     ui: &MainWindow,
     render_ctx: &Arc<Mutex<RenderContext>>,
@@ -158,7 +248,7 @@ fn refresh_after_range_move(
     generation_before: u64,
 ) {
     state.keep_results_current(generation_before);
-    refresh_editor_panel_stale(ui, render_ctx, state, &BTreeSet::new());
+    refresh_editor_panel_finish_only(ui, render_ctx, state);
     crate::gui::editor::ri_range::field::refresh(ui, state);
 }
 
@@ -202,11 +292,20 @@ pub(in crate::gui::editor) fn setup_undo_callback(
         };
         super::viewport_material::flush_pending_effects_commit();
         let mut st = state.borrow_mut();
-        let range_only = st.history.peek_undo().is_some_and(is_range_only);
+        let kind = move_kind(st.history.peek_undo(), &st.design);
         let generation_before = st.current_generation();
         match st.undo_mapped() {
-            Ok(Some(_)) if range_only => {
+            Ok(Some(_)) if kind == MoveKind::Range => {
                 refresh_after_range_move(&ui, &render_ctx, &mut st, generation_before);
+            }
+            Ok(Some(_)) if kind == MoveKind::Finish => {
+                refresh_after_finish_move(
+                    &ui,
+                    &render_ctx,
+                    &preview_state,
+                    &solid_last_solved,
+                    &mut st,
+                );
             }
             Ok(Some((change, renumbering))) => {
                 refresh_after_renumbering_move(
@@ -245,11 +344,20 @@ pub(in crate::gui::editor) fn setup_redo_callback(
         };
         super::viewport_material::flush_pending_effects_commit();
         let mut st = state.borrow_mut();
-        let range_only = st.history.peek_redo().is_some_and(is_range_only);
+        let kind = move_kind(st.history.peek_redo(), &st.design);
         let generation_before = st.current_generation();
         match st.redo_mapped() {
-            Ok(Some(_)) if range_only => {
+            Ok(Some(_)) if kind == MoveKind::Range => {
                 refresh_after_range_move(&ui, &render_ctx, &mut st, generation_before);
+            }
+            Ok(Some(_)) if kind == MoveKind::Finish => {
+                refresh_after_finish_move(
+                    &ui,
+                    &render_ctx,
+                    &preview_state,
+                    &solid_last_solved,
+                    &mut st,
+                );
             }
             Ok(Some((change, renumbering))) => {
                 // As in `setup_undo_callback`: the blast radius is unknown, and the row follows
@@ -286,6 +394,26 @@ mod tests {
             original_notes: None,
             detached: Vec::new(),
         }
+    }
+
+    #[test]
+    fn an_undo_of_a_finish_edit_keeps_the_solve_but_a_tier_edit_does_not() {
+        let state = state_with_five_tiers();
+        let design = &state.design;
+        let finish = Edit::SetTierNote {
+            index: 0,
+            note: None,
+        };
+        assert_eq!(move_kind(Some(&finish), design), MoveKind::Finish);
+        let range = Edit::SetRiRangeChoice {
+            choice: design.ri_range_choice,
+        };
+        assert_eq!(move_kind(Some(&range), design), MoveKind::Range);
+        assert_eq!(
+            move_kind(Some(&Edit::RemoveTier { index: 0 }), design),
+            MoveKind::General
+        );
+        assert_eq!(move_kind(None, design), MoveKind::General);
     }
 
     /// An editor holding five pavilion tiers named `P0` to `P4`.
@@ -331,7 +459,7 @@ mod tests {
         assert_eq!(
             tier_name(&state, selected),
             "P4",
-            "the row left alone names the neighbour"
+            "the row left alone names the neighbor"
         );
         selected = selected_row_after(selected, &moved);
         assert_eq!(selected, 3);
@@ -384,6 +512,36 @@ mod tests {
         let moved = HistoryMove::new(change, renumbering);
         assert_eq!(selected_row_after(-1, &moved), -1);
         assert_eq!(selected_row_after(-5, &moved), -5);
+    }
+
+    /// A jump keeps the solve only when it succeeded over finish-only steps alone.
+    #[test]
+    fn a_jump_is_a_finish_move_only_over_finish_steps() {
+        let mut state = state_with_five_tiers();
+        for note in ["a", "b"] {
+            state
+                .apply(Edit::SetTierNote {
+                    index: 0,
+                    note: Some(note.to_string()),
+                })
+                .expect("a note sets");
+        }
+        let (result, _) = state.jump_to_mapped(5);
+        assert_eq!(jump_move_kind(&result), MoveKind::Finish, "back over notes");
+        let (result, _) = state.jump_to_mapped(7);
+        assert_eq!(
+            jump_move_kind(&result),
+            MoveKind::Finish,
+            "forward over notes"
+        );
+        let (result, _) = state.jump_to_mapped(4);
+        assert_eq!(
+            jump_move_kind(&result),
+            MoveKind::General,
+            "over a tier add"
+        );
+        let (result, _) = state.jump_to_mapped(99);
+        assert_eq!(jump_move_kind(&result), MoveKind::General, "a refused jump");
     }
 
     /// A jump over several steps moves the row through all of them, and the session's own

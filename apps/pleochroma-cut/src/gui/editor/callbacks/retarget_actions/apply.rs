@@ -53,7 +53,8 @@ pub(super) enum RetargetApplyError {
 /// `Edit::Batch`, so the whole action is a single undo step. `None` commits the checked
 /// geometry without a material edit. The accepted angles and masts come from the current
 /// successful check, so unchecked depth changes cannot be substituted. Returns the number
-/// of tiers the retarget named.
+/// of tiers whose angle the retarget changes: none when the Shift has nothing to move (a
+/// material with a smaller critical angle), and Apply then changes the material only.
 pub(super) fn apply_pending_retarget(
     state: &mut EditorState,
     pending: (RetargetProposal, u64),
@@ -68,7 +69,11 @@ pub(super) fn apply_pending_retarget(
     }
     let angle_edit = super::check_run::validated_candidate_edit(&state.design)
         .map_err(|_| RetargetApplyError::Stale)?;
-    let applied = proposal.rows.len();
+    let applied = proposal
+        .rows
+        .iter()
+        .filter(|row| row.new_angle.to_bits() != row.old_angle.to_bits())
+        .count();
     let edit = match material_change {
         Some(material) => {
             // One batch (angles, masts, material), so the history label and Undo cover all of it.
@@ -217,7 +222,7 @@ pub(in crate::gui::editor) fn setup_retarget_apply_callback(
 
 /// What [`finish_applied_retarget`] needs from the apply handler once the edit landed.
 struct AppliedRetarget {
-    /// Tiers the retarget named.
+    /// Tiers whose angle the retarget changed.
     applied: usize,
     /// Display name of the target material, for the snapshot label and the toast.
     target_name: String,
@@ -287,16 +292,20 @@ fn finish_applied_retarget(
     super::shift_seed::clear();
     forget_results();
     release_modal_viewport(ui, render_ctx);
-    show_toast(
-        ui,
-        &format!(
+    let text = if done.applied == 0 {
+        format!(
+            "Changed the material to {}. No angle had to move.",
+            done.target_name
+        )
+    } else {
+        format!(
             "Retargeted {} {} for {}.",
             done.applied,
             if done.applied == 1 { "tier" } else { "tiers" },
             done.target_name
-        ),
-        "success",
-    );
+        )
+    };
+    show_toast(ui, &text, "success");
 }
 
 /// The solved masts for the "Original" snapshot. Uses the check run's cached solve of that

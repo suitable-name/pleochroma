@@ -77,6 +77,32 @@ pub enum ConsistencyWarning {
     /// The stone photo was not measured as linear (8-bit, or a 16-bit one without a linear
     /// profile), so colours will be less certain.
     NonLinearSource,
+    /// The stone photo is not linear and its white-balance mode is automatic: the camera chose
+    /// the channel gains for this scene, and chose others for the empty rig, which biases the
+    /// per-channel transmittance. Needs a fixed white balance (or RAW).
+    AutomaticWhiteBalance,
+    /// The camera make or model differs between the stone photo and the frame.
+    CameraMismatch {
+        /// The frame.
+        frame: FrameRole,
+        /// The stone photo's maker and model, as one text.
+        stone: String,
+        /// The frame's maker and model, as one text.
+        other: String,
+    },
+    /// The stone photo carries an ICC profile that does not name itself sRGB: it is decoded with
+    /// the sRGB curve and primaries nevertheless.
+    NonSrgbProfile,
+    /// The EXIF orientation differs between the stone photo and the frame: the camera was turned
+    /// between the shots, while the pixels are used in sensor orientation.
+    OrientationMismatch {
+        /// The frame.
+        frame: FrameRole,
+        /// The stone photo's orientation (EXIF `Orientation`).
+        stone: u16,
+        /// The frame's orientation.
+        other: u16,
+    },
 }
 
 /// The findings for one view.
@@ -114,6 +140,11 @@ fn differs(a: f64, b: f64, tolerance: f64) -> bool {
     (a - b).abs() > tolerance * a.abs().max(b.abs())
 }
 
+/// The photo carries none of the exposure time, ISO or white-balance mode.
+const fn has_no_shooting_data(meta: &super::linear::CaptureMeta) -> bool {
+    meta.exposure_time_s.is_none() && meta.iso.is_none() && meta.white_balance_mode.is_none()
+}
+
 fn compare(
     stone: &LinearImage,
     other: &LinearImage,
@@ -129,11 +160,26 @@ fn compare(
         });
     }
     let (a, b) = (&stone.meta, &other.meta);
-    let nothing = |m: &super::linear::CaptureMeta| {
-        m.exposure_time_s.is_none() && m.iso.is_none() && m.white_balance_mode.is_none()
-    };
-    if nothing(a) || nothing(b) {
+    // The stone photo's own missing data is reported once by `check_view`.
+    if has_no_shooting_data(b) {
         out.push(ConsistencyWarning::MissingExif { frame: Some(role) });
+    }
+    let name = |m: &super::linear::CaptureMeta| {
+        format!(
+            "{} {}",
+            m.camera_make.as_deref().unwrap_or_default(),
+            m.camera_model.as_deref().unwrap_or_default()
+        )
+        .trim()
+        .to_owned()
+    };
+    let (name_a, name_b) = (name(a), name(b));
+    if !name_a.is_empty() && !name_b.is_empty() && name_a != name_b {
+        out.push(ConsistencyWarning::CameraMismatch {
+            frame: role,
+            stone: name_a,
+            other: name_b,
+        });
     }
     if let (Some(s), Some(o)) = (a.exposure_time_s, b.exposure_time_s)
         && differs(s, o, options.relative_tolerance)
@@ -171,6 +217,15 @@ fn compare(
             other: o,
         });
     }
+    if let (Some(s), Some(o)) = (a.orientation, b.orientation)
+        && s != o
+    {
+        out.push(ConsistencyWarning::OrientationMismatch {
+            frame: role,
+            stone: s,
+            other: o,
+        });
+    }
 }
 
 /// Compares the stone photo of a view with its calibration frames.
@@ -183,6 +238,9 @@ pub fn check_view(
     let mut warnings = Vec::new();
     if frames.white.is_empty() {
         warnings.push(ConsistencyWarning::NoWhiteFrame);
+    }
+    if has_no_shooting_data(&stone.meta) {
+        warnings.push(ConsistencyWarning::MissingExif { frame: None });
     }
     for (i, frame) in frames.white.iter().enumerate() {
         compare(stone, frame, FrameRole::White(i), options, &mut warnings);
@@ -204,6 +262,12 @@ pub fn check_view(
     }
     if stone.non_linear_source {
         warnings.push(ConsistencyWarning::NonLinearSource);
+        if stone.meta.white_balance_mode == Some(0) {
+            warnings.push(ConsistencyWarning::AutomaticWhiteBalance);
+        }
+    }
+    if stone.non_srgb_profile {
+        warnings.push(ConsistencyWarning::NonSrgbProfile);
     }
     ConsistencyReport {
         warnings,

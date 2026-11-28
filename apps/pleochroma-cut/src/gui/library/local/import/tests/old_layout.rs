@@ -105,7 +105,7 @@ const OLD_LAYOUT_SCHEMA_SQL: &str = "
 ///
 /// Returns the three seeded `diagram_entries.id`s, read back via `last_insert_rowid`.
 fn seed_old_layout_catalogue(path: &std::path::Path) -> [i64; 3] {
-    let conn = pleochroma_vault::db::sqlite::Connection::open(path)
+    let conn = rusqlite::Connection::open(path)
         .unwrap_or_else(|e| panic!("open raw pre-migration fixture connection: {e}"));
     conn.execute_batch(OLD_LAYOUT_SCHEMA_SQL)
         .unwrap_or_else(|e| panic!("create pre-migration schema: {e}"));
@@ -252,7 +252,7 @@ fn import_into_a_catalogue_created_in_the_old_column_layout_survives_the_migrati
 
     let outcome = run_import_catching_panics(&db, &corpus_dir).unwrap_or_else(|panic_msg| {
         panic!(
-            "import_path PANICKED against a catalogue migrated from the old column \
+            "import_path PANICKED against a catalog migrated from the old column \
              layout: {panic_msg}"
         )
     });

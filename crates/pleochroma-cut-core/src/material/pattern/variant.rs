@@ -29,8 +29,8 @@ use pleochroma::{
         materials::{
             AbsorptionUnit, GemMaterial,
             variants::{
-                ColorVariant, MAX_VARIANT_BANDS, TensorRank, VariantBandRow, VariantProblem,
-                VariantProvenance, VariantTensorRows, host_rank,
+                ColorVariant, MATERIAL_DEFAULT_REFERENCE_PATH_MM, MAX_VARIANT_BANDS, TensorRank,
+                VariantBandRow, VariantProblem, VariantProvenance, VariantTensorRows, host_rank,
             },
         },
         zoning::ZoneAbsorption,
@@ -40,9 +40,6 @@ use pleochroma::{
     },
 };
 use serde::{Deserialize, Serialize};
-
-/// The reference path the converted rows of a variant are checked at (the built-ins' own 7 mm).
-const CHECK_REFERENCE_PATH_MM: f32 = 7.0;
 
 /// A per-axis tensor as stored rows, per millimeter: the content of a
 /// [`VariantTensorRows`], with every field always written (see the module notes).
@@ -231,7 +228,8 @@ pub fn zone_rank_fit(color: &PatternColor, host: &GemMaterial, allowed: TensorRa
             material: host.name.clone(),
             absorption: absorption.to_tensor(),
             unit: AbsorptionUnit::PerMm,
-            reference_path_mm: CHECK_REFERENCE_PATH_MM,
+            // The reference path the rows are checked at: the built-ins' own 7 mm.
+            reference_path_mm: MATERIAL_DEFAULT_REFERENCE_PATH_MM,
             provenance: if key.ends_with(".default") {
                 VariantProvenance::MaterialDefault
             } else {

@@ -332,7 +332,7 @@ fn the_tiers_tutorials_are_registered_in_order() {
         assert_eq!(
             catalogue.iter().filter(|guide| guide.id == id).count(),
             1,
-            "{id} is in the catalogue exactly once"
+            "{id} is in the catalog exactly once"
         );
     }
 }

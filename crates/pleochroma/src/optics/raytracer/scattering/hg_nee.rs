@@ -98,7 +98,7 @@ impl ShadowAlphas<'_> {
 /// (`NeeContext::edge_band`; the bounce loop treats that event as a ground bounce), or
 /// whenever the exit facet is [`FacetFinish::Frosted`] (a frosted
 /// exit has no well-defined specular Fresnel/refraction for this shadow ray to use --
-/// [`nee_contribution_frosted_exterior`](super::nee_contribution_frosted_exterior)
+/// [`nee_contribution_frosted_exterior`](super::frosted::nee_contribution_frosted_exterior)
 /// already handles NEE for a frosted exit's own diffusely-sampled surface point, so this
 /// is a genuine division of labour, not a dropped case).
 ///
@@ -352,9 +352,9 @@ fn nee_contribution_scatter(
     // An oriented medium's coefficient depends on the shadow direction and on the channel.
     let sigma_s_abs: [f32; NUM_CHANNELS] = match &medium {
         NeeMedium::Hg { sigma_s, .. } => [sigma_s / absorption_path_scale; NUM_CHANNELS],
-        NeeMedium::Oriented(oriented) => std::array::from_fn(|k| {
-            oriented.sigma_s(sample.dir, lambdas[k]) / absorption_path_scale
-        }),
+        NeeMedium::Oriented(oriented) => oriented
+            .sigma_s_channels(sample.dir)
+            .map(|s| s / absorption_path_scale),
     };
     let mut trans_args = [0f32; NUM_CHANNELS];
     for k in 0..NUM_CHANNELS {
@@ -365,8 +365,8 @@ fn nee_contribution_scatter(
     for k in 0..NUM_CHANNELS {
         let common = t_unpol * phase_ch[k] * mis_weight / sample.pdf;
         let env_k = crate::renderer::env_map::rgb_to_spectral_radiance(env_rgb, lambdas[k]);
-        radiance[k] =
-            (stokes[k].intensity() * transmittance[k] * common * env_k).mul_add(1.0, radiance[k]);
+        let contribution = stokes[k].intensity() * transmittance[k] * common * env_k;
+        radiance[k] += contribution;
     }
 }
 

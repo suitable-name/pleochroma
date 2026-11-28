@@ -174,7 +174,8 @@ fn build_nee_hg_cases() -> Vec<NeeHgScatterCase> {
 ///
 /// # Panics
 ///
-/// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches.
+/// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches,
+/// or if no case deposits any light on the CPU side.
 #[must_use]
 pub fn run_nee_hg_scatter(
     ctx: &crate::renderer::gpu::GpuContext,
@@ -274,6 +275,7 @@ fn accumulate_nee_hg_cpu_results(
     // per-case `frosted_exit` flag is set, matching `frosted_exit: u32` driving the
     // WGSL twin's own skip (see `NeeHgScatterCase::frosted_exit`'s doc comment).
     let all_frosted = [FacetFinish::Frosted; 6];
+    let mut non_zero_deposits = 0usize;
     for (idx, case) in cases.iter().enumerate() {
         let mut cpu_deposit = [0.0f32; 8];
         let stokes_cpu: [StokesVector; 8] = std::array::from_fn(|k| {
@@ -315,6 +317,9 @@ fn accumulate_nee_hg_cpu_results(
             0,
             compat,
         );
+        if cpu_xyz != Vec3::ZERO {
+            non_zero_deposits += 1;
+        }
         let base = idx * 3;
         for (offset, component, cpu) in [
             (0, "x", cpu_xyz.x),
@@ -324,4 +329,12 @@ fn accumulate_nee_hg_cpu_results(
             acc.record(case, component, cpu, gpu_out[base + offset]);
         }
     }
+    // A bank whose CPU deposits are mostly zero compares zero with zero and proves little: a
+    // tenth of the cases (the frosted-exit seventh, misses and total internal reflections take
+    // the rest) has to put light into the pixel.
+    assert!(
+        non_zero_deposits * 10 >= cases.len(),
+        "only {non_zero_deposits} of the {} NEE scatter cases deposit light on the CPU side",
+        cases.len()
+    );
 }

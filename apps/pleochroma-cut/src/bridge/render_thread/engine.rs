@@ -2,7 +2,10 @@
 use super::gpu_backend::{BackendFrame, FrameOutputs, HybridPacing, ViewportGpu};
 use crate::settings::model::LocalComputeTarget;
 use pleochroma::{
-    optics::{fluorescence::Fluorescence, raytracer::LightingPreset},
+    optics::{
+        fluorescence::Fluorescence,
+        raytracer::{FacetFinish, LightingPreset},
+    },
     renderer::{
         engine::EngineSpec,
         frame_scene::FrameScene,
@@ -10,12 +13,15 @@ use pleochroma::{
             GpuAccumulate,
             whitted::{WhittedGpuBackend, WhittedGpuPrepared},
         },
-        whitted::{WhittedDecline, WhittedPrep},
+        whitted::{WhittedDecline, WhittedPrep, merged_finishes},
     },
 };
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    borrow::Cow,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 #[path = "ray_gpu_warmup.rs"]
@@ -128,6 +134,40 @@ pub(super) const fn frame_scene<'a>(frame: &BackendFrame<'a>) -> FrameScene<'a> 
     }
 }
 
+/// The finishes the Ray-Traced engine reads for `frame`.
+///
+/// They are the frame's own with every ground surface word folded in as a frosted facet
+/// (`whitted::merged_finishes`); borrowed, and free, unless a ground word is missing from the
+/// list. The Path-Traced route folds them in the same way where it traces.
+pub(super) fn ray_finishes<'a>(frame: &BackendFrame<'a>) -> Cow<'a, [FacetFinish]> {
+    merged_finishes(&frame_scene(frame), &frame.surface)
+}
+
+/// [`frame_scene`] with `finishes` (from [`ray_finishes`]) as its finish list.
+///
+/// Every Ray-Traced route is built from it: the preparation, the CPU frame and the GPU upload.
+pub(super) const fn ray_scene<'s>(
+    frame: &BackendFrame<'s>,
+    finishes: &'s [FacetFinish],
+) -> FrameScene<'s> {
+    FrameScene {
+        facet_finishes: finishes,
+        ..frame_scene(frame)
+    }
+}
+
+/// The owned Ray-Traced preparation of `frame`, built from [`ray_scene`].
+fn prepare_ray(
+    frame: &BackendFrame<'_>,
+    engine: EngineSpec,
+    shared_hdr: Option<&Arc<pleochroma::renderer::env_map::EnvironmentMap>>,
+) -> Result<WhittedPrep<'static>, WhittedDecline> {
+    let finishes = ray_finishes(frame);
+    let scene = ray_scene(frame, &finishes);
+    Ok(WhittedPrep::new(&scene, frame.fluorescence, engine.ray)?
+        .into_owned_with_hdr(shared_hdr.cloned()))
+}
+
 /// Renders the pixels of `frame` that `covered` leaves out with the Ray-Traced CPU tracer.
 /// The `frame.spp` taps from `frame.sample_offset` are summed into `accum`. A re-shade of the
 /// stone (`reshade_view`) calls this for the background and for any pixel the stored light
@@ -156,8 +196,7 @@ pub(super) fn accumulate_uncovered(
     }
     let key = ray_prep_key(generation, frame);
     if cache.prep.as_ref().is_none_or(|cached| cached.key != key) {
-        let prep = WhittedPrep::new(&frame_scene(frame), frame.fluorescence, engine.ray)?
-            .into_owned_with_hdr(shared_hdr.cloned());
+        let prep = prepare_ray(frame, engine, shared_hdr)?;
         cache.prep = Some(PreparedRay {
             key,
             prep: Arc::new(prep),
@@ -231,8 +270,7 @@ pub(super) fn accumulate_engine_samples(
     if cache.prep.as_ref().is_none_or(|cached| cached.key != key) {
         #[cfg(feature = "render-bench")]
         let timer = PhaseTimer::start("whitted_prep", false);
-        let prep = WhittedPrep::new(&frame_scene(frame), frame.fluorescence, engine.ray)
-            .map(|prep| prep.into_owned_with_hdr(shared_hdr.cloned()));
+        let prep = prepare_ray(frame, engine, shared_hdr);
         #[cfg(feature = "render-bench")]
         {
             timer.finish(&mut cache.observation);
@@ -439,6 +477,57 @@ pub(super) fn diagnostic_hit_pixels(frame: &BackendFrame<'_>, cancel: &AtomicBoo
             whitted_primary_hit(&scene, frame.tools, &planes, ray).is_some()
         })
         .count()
+}
+
+#[cfg(test)]
+mod ray_finishes_tests {
+    use super::{BackendFrame, ray_finishes, ray_scene};
+    use pleochroma::{
+        geometry::cuts::StandardGemCuts,
+        optics::{
+            fluorescence::Fluorescence,
+            materials::GemMaterial,
+            raytracer::{
+                Camera, DEFAULT_FOV_DEG, FacetFinish, LightingPreset,
+                surface::{FacetSurface, SurfaceScene},
+            },
+        },
+    };
+
+    /// A ground surface word reaches the Ray-Traced scene as a frosted facet, though the frame's
+    /// own finish list is empty.
+    #[test]
+    fn a_ground_surface_word_is_a_frosted_facet_of_the_ray_scene() {
+        let camera = Camera::new(0.3, 0.4, 5.0, DEFAULT_FOV_DEG);
+        let planes = StandardGemCuts::standard_round_brilliant();
+        let material = GemMaterial::diamond();
+        let words = [FacetSurface::IDEAL, FacetSurface::ground(0.3, 1.0)];
+        let frame = BackendFrame {
+            width: 4,
+            height: 4,
+            yaw: 0.3,
+            pitch: 0.4,
+            distance: 5.0,
+            camera: &camera,
+            planes: &planes,
+            tools: &[],
+            fluorescence: Fluorescence::none(),
+            facet_finishes: &[],
+            surface: SurfaceScene {
+                facet_surfaces: &words,
+                ..SurfaceScene::IDEAL
+            },
+            material: &material,
+            max_bounces: 2,
+            environment: LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
+            spp: 1,
+            sample_offset: 0,
+        };
+        let finishes = ray_finishes(&frame);
+        assert_eq!(&*finishes, &[FacetFinish::Polished, FacetFinish::Frosted]);
+        let scene = ray_scene(&frame, &finishes);
+        assert_eq!(scene.facet_finishes, &*finishes);
+    }
 }
 
 #[cfg(test)]

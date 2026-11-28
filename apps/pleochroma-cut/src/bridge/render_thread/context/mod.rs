@@ -55,7 +55,7 @@ use std::sync::{
 pub struct RenderContext {
     /// Image renderer and deterministic anti-aliasing options, separate from compute.
     pub engine: pleochroma::renderer::engine::EngineSpec,
-    /// Live render resolution, set by the Parameters panel's resolution pills
+    /// Live render resolution, set by the side panel's resolution pills
     /// (`gui::render::quality`). Limited to fixed choices (640x480 ... 1920x1080) because
     /// Slint cannot report a widget's rendered size to Rust. This is always the configured
     /// resolution: `local_preview_scale` and `camera_moving` shadow a reduced copy per frame
@@ -88,7 +88,7 @@ pub struct RenderContext {
     /// `gui::editor::view::inspector::sync_viewport_material_link`. `None` (default) means
     /// by-name resolution only.
     pub material_override: Option<GemMaterial>,
-    /// The Live Render toolbar's view-only body colour ([`ViewColor`]: an absorption triple, see
+    /// The picture toolbar's view-only body colour ([`ViewColor`]: an absorption triple, see
     /// `GemMaterial::with_body_color`, plus the L*C*h editor's seven-band rows when it came
     /// from there); `None` is "Material default". Only applies while
     /// the view is NOT showing the linked open design -- there the design's own colour
@@ -131,17 +131,14 @@ pub struct RenderContext {
     /// generation (`TrayMirrorPlan` in the render worker).
     pub tray_reflection: f32,
     /// The stone's pose on the tray (`AppSettings::stone_pose`): tilt, turn and spin in degrees,
-    /// the identity being the stone as designed. Part of the Live Render camera pose and read
-    /// only through [`Self::effective_stone_pose`], which gives the identity while the Edit tab
-    /// is shown; the render loop applies it to the planes, tools and material it traces, and
-    /// the exports and render jobs carry it as it is (`SceneSnapshot::stone_pose`).
+    /// the identity being the stone as designed. Part of the camera pose of the Design
+    /// picture and read through [`Self::effective_stone_pose`]; the render loop applies
+    /// it to the planes, tools and material it traces, the Solid raster shows it as the camera
+    /// turned by the inverse pose (`gui::render::pose_camera::solid_camera`), and the exports
+    /// and render jobs carry it as it is (`SceneSnapshot::stone_pose`).
     pub stone_pose: StonePose,
-    /// Whether the Live Render tab is the one shown (`render_view_tab == 0`), kept by
-    /// `gui::render::render_visibility::recompute_tab_visible`. The Edit tab never shows the
-    /// stone posed, and its traced modes share this render loop, so the loop learns the tab here.
-    pub live_tab_shown: bool,
     /// Whether a pose drag or a pose slider is held: the Stone Shadow starts no new build while
-    /// it is, and for 250 ms after it is released. Written by the Live Render viewport's pose
+    /// it is, and for 250 ms after it is released. Written by the Design viewport's pose
     /// gesture and the Lighting tab's pose sliders. Not a scene field: `scene_identity` ignores
     /// it.
     pub pose_drag_held: bool,
@@ -161,7 +158,7 @@ pub struct RenderContext {
     /// Crystal-axis orientation override: `Some(axis)` replaces the resolved
     /// material's `c_axis` (skipped for isotropic materials); `None` (default, "as
     /// cut") leaves it untouched. Already resolved to a `Vec3` --
-    /// `gui::optics::c_axis::angles_to_c_axis` converts the Parameters panel's
+    /// `gui::optics::c_axis::angles_to_c_axis` converts the side panel's
     /// tilt/azimuth sliders here.
     pub c_axis_override: Option<Vec3>,
     /// The Second Axis (the alpha direction of a biaxial stone) that goes with
@@ -246,7 +243,9 @@ pub struct RenderContext {
     /// life), registered by the editor's setup; `None` before that.
     pub editor_generation: Option<Arc<AtomicU64>>,
     /// The editor generation that was current when a Library selection or a job view last
-    /// claimed the slot; `None` while anything else owns it. See
+    /// claimed the slot; `None` while anything else owns it. Also `None` when the row that
+    /// claimed is the design the editor has just opened, and once the cutter has asked for the
+    /// editor's design back: the editor's next solve then takes the slot. See
     /// [`Self::library_took_over_since`].
     pub catalogue_over_generation: Option<u64>,
     /// The names of the design of the job whose stone shows while [`Self::planes_owner`] is
@@ -304,8 +303,8 @@ pub struct RenderContext {
     /// pausing must never look like a tab-visibility change.
     pub paused: bool,
     /// Automatic suspend when the rendered image isn't visible anywhere: combines the
-    /// UI's `active_tab`, the Live Render/Edit sub-tab, each sub-tab's view mode and
-    /// the open Retarget dialog -- see `gui::render::render_visibility`, the single
+    /// UI's `active_tab`, the picture's view mode, whether a running action holds the
+    /// render and the open Retarget dialog -- see `gui::render::render_visibility`, the single
     /// place that computes this flag. Not user-facing on its own.
     pub tab_visible: bool,
     /// Whether the À-Trous denoiser is applied to the tone-mapped output -- see
@@ -523,25 +522,14 @@ pub struct JobStone {
     pub design: JobDesignNames,
 }
 
-/// The pose the render loop and the scene identity use: `pose` clamped while the Live Render
-/// tab is shown, the identity on the Edit tab (`live_tab_shown` false), which always shows the
-/// stone as designed.
-#[must_use]
-pub fn live_render_pose(live_tab_shown: bool, pose: StonePose) -> StonePose {
-    if live_tab_shown {
-        pose.clamped()
-    } else {
-        StonePose::IDENTITY
-    }
-}
-
 impl RenderContext {
-    /// [`Self::stone_pose`] as the Live Render tab shows it ([`live_render_pose`]): the traced
-    /// picture, the shadow, the mirror, the Solid view's camera and the scene identity read this,
-    /// not the raw field.
+    /// [`Self::stone_pose`] clamped to its ranges, on both tabs.
+    ///
+    /// The traced picture, the shadow, the mirror, the Solid view's camera and the scene identity
+    /// read this, not the raw field.
     #[must_use]
     pub fn effective_stone_pose(&self) -> StonePose {
-        live_render_pose(self.live_tab_shown, self.stone_pose)
+        self.stone_pose.clamped()
     }
 
     /// Whether a write tagged `new_owner` may overwrite the slot's current owner. Every
@@ -751,6 +739,23 @@ impl RenderContext {
             self.planes_owner,
             PlanesOwner::Editor { generation } if generation != current_generation
         )
+    }
+
+    /// Carries the editor's claim on the planes forward to `generation` without touching them,
+    /// for an edit that moved no plane (a finish-only edit, see `Edit::keeps_masts`): the trace
+    /// on screen still describes the design, so it must not read "one edit behind".
+    ///
+    /// Only an [`PlanesOwner::Editor`] claim at an older generation moves. Any other owner, and a
+    /// claim already at or past `generation`, is left alone. Returns whether the claim moved.
+    pub const fn restamp_editor_generation(&mut self, generation: u64) -> bool {
+        match self.planes_owner {
+            PlanesOwner::Editor { generation: held } if held < generation => {
+                self.planes_owner = PlanesOwner::Editor { generation };
+                self.dirty = true;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Looks up `name`'s specific gravity in [`Self::custom_material_specific_gravity`],

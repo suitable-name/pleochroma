@@ -6,14 +6,14 @@
 //! measuring geometry (the two hooks of [`import_bytes`], usually built on
 //! [`apply_measured_metadata`](super::apply_measured_metadata)), how a failure reads to the
 //! user, and how the row is stored (see
-//! [`reconcile_with_existing`](super::reconcile_with_existing)).
+//! [`reconcile_import`](super::reconcile_import)).
 //!
 //! The function does no panic isolation of its own: measuring reaches into geometry code
 //! this crate does not own, so callers wrap the call in the same guard they use elsewhere.
 
 use super::{
-    DesignFileKind, ImportedAsc, design_file_to_asc_text, import_asc, import_asc_bytes,
-    import_native_design, is_native_design_name,
+    DesignFileKind, ImportedAsc, build_import, design_file_to_asc_text, import_asc_bytes_noted,
+    import_native_design, is_native_design_name, native_design::apply_beside_design_file,
 };
 use crate::model::{detail::FacetingDiagramDetail, file::AttachedFile};
 
@@ -83,19 +83,25 @@ impl std::fmt::Display for ImportFailure {
     }
 }
 
+impl std::error::Error for ImportFailure {}
+
 /// One file read: the parsed design and what the converter noted about it.
 pub struct ImportedBytes {
     /// The entry, detail and extras, ready to store.
     pub parsed: ImportedAsc,
-    /// What the `.gem`/`.gcs` reader and converter noted (a preform section that is not
-    /// converted, hidden or guide tiers, a missing refractive index, ...). Empty for every
-    /// other kind and for a clean file.
+    /// What the readers noted about the file: for an `.asc` (and the `.asc` text a `.gem`/`.gcs`
+    /// converts to) the lines the reader skipped and the records it saw twice; for a
+    /// `.gem`/`.gcs` also what the converter noted (a preform section that is not converted,
+    /// hidden or guide tiers, a missing refractive index, ...). Empty for a design file and
+    /// for a clean file. A file with a warning was not read completely: the caller shows
+    /// them, so the user knows the stored design may lack what the file held.
     pub warnings: Vec<String>,
 }
 
 /// Reads one file's `bytes` as a `kind` design into an [`ImportedAsc`].
 ///
-/// - `Asc`: the vault's [`import_asc_bytes`] (the original bytes are the attachment).
+/// - `Asc`: the vault's [`import_asc_bytes`](super::import_asc_bytes) (the original bytes are
+///   the attachment).
 /// - `Design`: [`import_native_design`]; `design_file` is not used.
 /// - `Gem` / `Gcs`: converted to `.asc` cutting instructions
 ///   ([`design_file_to_asc_text`]) and parsed like any `.asc`. The generated text is the
@@ -106,12 +112,17 @@ pub struct ImportedBytes {
 ///
 /// `design_file` is the `<stem>.psdd` design file a caller with
 /// a file system found beside the file, as `(name, bytes)`; a caller with only the picked bytes
-/// passes `None`.
+/// passes `None`. It is attached to the row, and parsed once: a readable one fills the row as a
+/// stand-alone design file does (its `[meta]` fields, tags and marks, frosting, crystal axis,
+/// surface finish and inclusion choice, in [`ImportedAsc::extras`]), so the row of a schedule
+/// imported with its design file is the one the file alone would give. One that does not read
+/// stays attached and sets nothing.
 ///
-/// `after_parse` runs on the detail right after the file is parsed, before any attachment is
-/// added or renamed; `after_attach` runs last, when the attachments are as they will be
-/// stored. A caller measures in the one that matches where its geometry reads from (the angle
-/// table: either; the stored design file: `after_attach`).
+/// `after_parse` runs on the detail right after the file is parsed (for an `.asc`, with the
+/// design file beside it already attached and read; for a `.gem` or `.gcs`, before any
+/// attachment is added or renamed); `after_attach` runs last, when the attachments are as they
+/// will be stored. A caller measures in the one that matches where its geometry reads from (the
+/// angle table: either; the stored design file: `after_attach`).
 ///
 /// # Errors
 ///
@@ -126,26 +137,42 @@ pub fn import_bytes(
 ) -> Result<ImportedBytes, ImportFailure> {
     let fail = |stage: ImportStage| move |message: String| ImportFailure { stage, message };
     let Some(foreign) = kind.foreign() else {
-        let mut parsed = if kind == ImportKind::Design {
-            import_native_design(file_name, bytes).map_err(fail(ImportStage::Design))?
+        let (mut parsed, warnings) = if kind == ImportKind::Design {
+            let parsed =
+                import_native_design(file_name, bytes).map_err(fail(ImportStage::Design))?;
+            (parsed, Vec::new())
         } else {
-            import_asc_bytes(file_name, bytes, design_file).map_err(fail(ImportStage::Asc))?
+            let (mut parsed, warnings) = import_asc_bytes_noted(file_name, bytes, design_file)
+                .map_err(fail(ImportStage::Asc))?;
+            // The design file is already attached; a readable one also states the row's meta
+            // and extras, an unreadable one sets nothing.
+            if let Some((_, design_bytes)) = design_file {
+                apply_beside_design_file(&mut parsed, design_bytes);
+            }
+            (parsed, warnings)
         };
         after_parse(&mut parsed.detail);
         after_attach(&mut parsed.detail);
-        return Ok(ImportedBytes {
-            parsed,
-            warnings: Vec::new(),
-        });
+        return Ok(ImportedBytes { parsed, warnings });
     };
 
     let converted =
         design_file_to_asc_text(file_name, foreign, bytes).map_err(fail(ImportStage::Convert))?;
-    let mut parsed = import_asc(file_name, &converted.asc_text, None)
-        .map_err(fail(ImportStage::ConvertedSchedule))?;
+    let (mut parsed, schedule_warnings) = build_import(
+        file_name,
+        &converted.asc_text,
+        converted.asc_text.as_bytes(),
+        None,
+    )
+    .map_err(fail(ImportStage::ConvertedSchedule))?;
     after_parse(&mut parsed.detail);
-    // `.asc` has no notation for frosting, so what a `.gcs` states is stored with the row.
-    let mut parsed = parsed.with_frosting(&converted.frosting);
+    // `.asc` has no notation for frosting, so what a `.gcs` states is stored with the row. A
+    // `.gem` states none, and leaves the row's own alone.
+    let mut parsed = if kind == ImportKind::Gcs {
+        parsed.with_frosting(&converted.frosting)
+    } else {
+        parsed
+    };
     let asc_name = converted.asc_file_name;
     // `import_asc` names its one attachment after `file_name` but holds the generated `.asc`
     // text: rename it, and keep the original file beside it.
@@ -163,6 +190,7 @@ pub fn import_bytes(
             url: String::new(),
             content: content.to_vec(),
         });
+        apply_beside_design_file(&mut parsed, content);
     }
     if kind == ImportKind::Gem {
         parsed.detail.gem_file = Some(file_name.to_owned());
@@ -173,24 +201,15 @@ pub fn import_bytes(
             .clone_into(&mut parsed.entry.title);
     }
     after_attach(&mut parsed.detail);
-    Ok(ImportedBytes {
-        parsed,
-        warnings: converted.warnings,
-    })
+    let mut warnings = converted.warnings;
+    warnings.extend(schedule_warnings);
+    Ok(ImportedBytes { parsed, warnings })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::tests::SAMPLE_ASC, *};
     use std::cell::RefCell;
-
-    const SAMPLE_ASC: &str = "GemCad 5.0\n\
-g 96 0.0\n\
-y 6 y\n\
-I 1.72\n\
-H Round Trichecker-12\n\
-a -41.000000 0.64991234 92 n 1 84 76 68 60\n\
-a 41.000000 0.5 92 n T\n";
 
     #[test]
     fn the_kind_follows_the_extension_case_insensitively_and_defaults_to_asc() {
@@ -235,6 +254,35 @@ a 41.000000 0.5 92 n T\n";
             .collect();
         assert_eq!(names, ["trichecker.asc", "trichecker.psdd"]);
         assert_eq!(*order.borrow(), ["parse:2", "attach:2"]);
+    }
+
+    /// The reader's notes about skipped lines reach the caller for an `.asc`.
+    #[test]
+    fn an_asc_with_a_line_the_reader_skipped_imports_with_a_warning() {
+        let text = format!("{SAMPLE_ASC}this line is not a record\n");
+        let imported = import_bytes(
+            "noisy.asc",
+            ImportKind::Asc,
+            text.as_bytes(),
+            None,
+            |_| {},
+            |_| {},
+        )
+        .unwrap_or_else(|failure| panic!("{failure}"));
+        assert!(
+            !imported.warnings.is_empty(),
+            "the import reports a warning"
+        );
+        let clean = import_bytes(
+            "clean.asc",
+            ImportKind::Asc,
+            SAMPLE_ASC.as_bytes(),
+            None,
+            |_| {},
+            |_| {},
+        )
+        .unwrap_or_else(|failure| panic!("{failure}"));
+        assert!(clean.warnings.is_empty(), "a clean import has no warning");
     }
 
     #[test]

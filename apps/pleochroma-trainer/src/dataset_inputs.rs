@@ -206,7 +206,9 @@ fn native_source_material(loaded: &native::LoadedDesign) -> Result<ResolvedMater
             .name
             .as_deref()
             .ok_or("custom snapshot has no material name")?;
-        let lookup = SnapshotLookup(native::gem_material_from_custom_snapshot(name, snapshot));
+        let gem = native::try_gem_material_from_custom_snapshot(name, snapshot)
+            .map_err(|error| format!("native custom material {name:?} is unusable: {error}"))?;
+        let lookup = SnapshotLookup(gem);
         let mut material = selection.resolve(&lookup);
         material.gem = selection.apply_overrides(material.gem);
         return Ok(material);

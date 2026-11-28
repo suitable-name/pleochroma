@@ -252,6 +252,16 @@ pub(crate) fn principal_weights(
     }
 }
 
+/// `true` when the interior absorption of the hero's material is carried as optical-depth
+/// coefficients ([`segment_principal_depths`]) rather than applied to the Stokes vectors.
+///
+/// That is the case for every material that is neither zoned (its comb weights keep the zone
+/// absorption) nor scattering (no Beer-Lambert segment).
+#[must_use]
+pub fn carries_depth(hero: &HeroContext<'_>) -> bool {
+    !hero.ctx.material.scatters() && hero.cache.zoned.is_none()
+}
+
 /// The optical-depth coefficients of the interior segment a bounce ends: the segment's length in
 /// absorption-length units times [`principal_weights`].
 ///
@@ -269,7 +279,7 @@ pub fn segment_principal_depths(
 ) -> [f32; DEPTH_LEN] {
     let (ctx, cache) = (&hero.ctx, &hero.cache);
     let inside = side.map_or(state.inside, |entering| !entering);
-    if !inside || ctx.material.scatters() || cache.zoned.is_some() {
+    if !inside || !carries_depth(hero) {
         return [0.0; DEPTH_LEN];
     }
     let scaled = path_len * ctx.material.absorption_path_scale;
@@ -299,9 +309,13 @@ pub fn prepare_bounce<'x, 'a>(
     prepare_bounce_with(hero, planes, (state, ray, hit), side, prev_plane, true)
 }
 
-/// [`prepare_bounce`] without the [`SegmentDepths`], for callers that never read them (the
-/// path cache's own tree build): the same input, bit for bit, without the second per-zone
-/// length computation.
+/// [`prepare_bounce`] for the path cache's own tree build: no [`SegmentDepths`], and no
+/// absorption applied to the Stokes vectors where [`carries_depth`] holds.
+///
+/// The tree carries the absorption-free Stokes vectors of such a branch and its optical-depth
+/// coefficients ([`segment_principal_depths`]), and evaluates the absorbed intensity from them, so
+/// a channel absorbed to nothing keeps its absorption-free weight. Every other material gets the
+/// same input as [`prepare_bounce`], bit for bit, without the second per-zone length computation.
 #[must_use]
 pub fn prepare_bounce_input<'x, 'a>(
     hero: &'x HeroContext<'a>,
@@ -315,14 +329,15 @@ pub fn prepare_bounce_input<'x, 'a>(
     prepare_bounce_with(hero, planes, (state, ray, hit), side, prev_plane, false).0
 }
 
-/// The body of [`prepare_bounce`]; `want_depths` skips the depth computation when `false`.
+/// The body of [`prepare_bounce`]; `with_absorption` `false` skips the depth computation and,
+/// where [`carries_depth`] holds, the absorption of the Stokes vectors.
 fn prepare_bounce_with<'x, 'a>(
     hero: &'x HeroContext<'a>,
     planes: &[GpuFacetPlane],
     (state, ray, hit): (PathState, Ray, &HitRecord),
     side: Option<bool>,
     prev_plane: Option<Vec3>,
-    want_depths: bool,
+    with_absorption: bool,
 ) -> (BounceInput<'x, 'a>, SegmentDepths) {
     let (ctx, cache) = (&hero.ctx, &hero.cache);
     let mut state = state;
@@ -345,15 +360,17 @@ fn prepare_bounce_with<'x, 'a>(
     if state.inside {
         normal = -normal;
         if !ctx.material.scatters() {
-            apply_segment_absorption(
-                ctx,
-                cache,
-                state.k,
-                state.is_ext,
-                (ray, hit.t),
-                &mut state.stokes,
-            );
-            if want_depths {
+            if with_absorption || !carries_depth(hero) {
+                apply_segment_absorption(
+                    ctx,
+                    cache,
+                    state.k,
+                    state.is_ext,
+                    (ray, hit.t),
+                    &mut state.stokes,
+                );
+            }
+            if with_absorption {
                 depths = SegmentDepths::of_segment(ctx, cache, (state.k, state.is_ext), ray, hit.t);
             }
         }
@@ -499,7 +516,10 @@ fn reflected(
 
 /// Re-draws the eigenmode label after an internal reflection: ordinary with `p_ordinary`.
 ///
-/// The path tracer relabels without reweighting, so the probabilities scale the branch.
+/// The path tracer relabels without reweighting, so the probabilities scale the branch. In an
+/// anisotropic stone each child's energy direction is then derived from the label it ends with
+/// (`poynting_dir_for_mode`), as the tracer does after its mode coupling: the direction the base
+/// child carries belongs to the label before the relabel.
 fn with_modes(
     b: &BounceInput<'_, '_>,
     base: Child,
@@ -507,10 +527,23 @@ fn with_modes(
     dropped: &mut f32,
 ) -> Vec<Child> {
     let ctx = &b.hero.ctx;
-    if !(ctx.enable_internal_mode_coupling && ctx.is_anisotropic) {
-        return vec![base];
+    let mut children = if ctx.enable_internal_mode_coupling && ctx.is_anisotropic {
+        split_modes(base, p_ordinary, dropped)
+    } else {
+        vec![base]
+    };
+    if ctx.is_anisotropic {
+        for child in &mut children {
+            child.s = poynting_dir_for_mode(
+                ctx,
+                &b.geo,
+                child.state.k,
+                child.state.inside,
+                child.state.is_ext,
+            );
+        }
     }
-    split_modes(base, p_ordinary, dropped)
+    children
 }
 
 /// Splits `base` into its ordinary (probability `p_ordinary`) and extraordinary children.
@@ -732,17 +765,18 @@ fn uniaxial_internal(
             exact_p_o = power_o / (power_o + power_e).max(1e-12);
         }
     }
-    let base = reflected(b, reflection, EventKind::Reflect, false, false);
+    // A channel past its critical angle splits the reflected and the transmitted child alike.
+    let diverged = (0..COMB_LEN)
+        .any(|k| (geo.n1_ch[k] / geo.n2_ch[k]).powi(2) * geo.cos_i.mul_add(-geo.cos_i, 1.0) > 1.0);
+    let base = reflected(b, reflection, EventKind::Reflect, diverged, false);
     let mut children = with_modes(b, base, exact_p_o, dropped);
 
     let wave = refracted(st.k, b.normal, geo.n1 / geo.n2, geo.cos_i);
     let mut stokes = st.stokes;
-    let mut diverged = false;
     for (k, (slot, sol)) in stokes.iter_mut().zip(&solutions).enumerate() {
         let sin2_t_k = (geo.n1_ch[k] / geo.n2_ch[k]).powi(2) * geo.cos_i.mul_add(-geo.cos_i, 1.0);
         if sin2_t_k > 1.0 {
             *slot = slot.scale(0.0);
-            diverged = true;
             continue;
         }
         let flux_inc = sol.flux_inc.max(1e-12);

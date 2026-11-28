@@ -14,8 +14,8 @@
 use glam::{DVec2, DVec3};
 
 use super::{
-    add_located_point, closest_point_to_lines, critical_angle_deg, locate_point, locate_polyline,
-    predict_ghosts, reflect, refract, reproject,
+    closest_point_to_lines, critical_angle_deg, locate_point, locate_polyline, predict_ghosts,
+    reflect, refract, reproject,
     rig::{Projection, RigProfile, Rigid, ViewPose},
     shapes::sphere_shell,
     suggested_margin_mm,
@@ -23,10 +23,11 @@ use super::{
         DISTANCE, FOCAL, IMAGE, Lcg, N_BK7, cube_mesh, marks_for, octant_views, pinhole, rig_of,
     },
     trace::{Scene, TraceError, trace_pixel},
-    triangulate::{InsideState, Line, LocateError, LocateOptions, Located, ViewPolyline},
+    triangulate::{InsideState, Line, LocateError, LocateOptions, Located, Mark, ViewPolyline},
 };
 use crate::rough_plan::shape::{
     RoughMesh,
+    hull::add_inclusion_points,
     mesh_fixture::{CUBE_OBJ, icosphere, import_obj},
 };
 
@@ -415,6 +416,66 @@ fn polylines_are_located_vertex_by_vertex() {
     );
 }
 
+/// Two cameras 15 degrees apart around the z axis, both looking at the origin.
+fn two_close_views() -> Vec<ViewPose> {
+    [-7.5_f64, 7.5]
+        .into_iter()
+        .map(|degrees| {
+            let angle = degrees.to_radians();
+            let position = DVec3::new(angle.cos(), angle.sin(), 0.0) * DISTANCE;
+            ViewPose::look_at("close", position, DVec3::ZERO, DVec3::Z, pinhole(), IMAGE)
+        })
+        .collect()
+}
+
+#[test]
+fn two_views_at_a_small_angle_report_the_uncertainty_along_the_rays() {
+    let mesh = cube_mesh(10.0);
+    let rig = rig_of(two_close_views(), N_BK7, 1.0);
+    let scene = Scene::new(&mesh, &rig, Rigid::IDENTITY);
+    let target = DVec3::new(1.0, -1.0, 0.0);
+    let mut rng = Lcg::new(2);
+    let marks = marks_for(&scene, target, 1e-4, &mut rng, 0.0);
+    assert_eq!(marks.len(), 2, "both cameras see an exact image");
+    let exact = locate_point(&scene, &marks, &LocateOptions::default()).expect("two views");
+    assert!((exact.point_vec() - target).length() < 1e-4);
+    // One click 2 px off along the image's horizontal axis, which lies in the plane of the rays:
+    // the two rays still meet exactly, but further along the viewing direction.
+    let mut shifted_marks = marks;
+    shifted_marks[0].pixel[0] += 2.0;
+    let shifted =
+        locate_point(&scene, &shifted_marks, &LocateOptions::default()).expect("two views");
+    let error = (shifted.point_vec() - target).length();
+    assert!(
+        error > 0.1,
+        "the shifted click moved the point by {error} mm"
+    );
+    assert!(shifted.rms_mm < 1e-3, "rms {} mm", shifted.rms_mm);
+    assert!(
+        shifted.uncertainty_mm > 0.15,
+        "uncertainty {} mm",
+        shifted.uncertainty_mm
+    );
+    assert!(
+        shifted.suggested_margin_mm() >= error,
+        "margin {} mm against error {error} mm",
+        shifted.suggested_margin_mm()
+    );
+}
+
+#[test]
+fn two_marks_in_one_view_are_one_view() {
+    let mesh = cube_mesh(10.0);
+    let rig = rig_of(octant_views(pinhole()), N_BK7, 1.0);
+    let scene = Scene::new(&mesh, &rig, Rigid::IDENTITY);
+    let mut rng = Lcg::new(4);
+    let marks = marks_for(&scene, DVec3::new(1.0, 1.0, 1.0), 1e-4, &mut rng, 0.0);
+    let twice = [marks[0], marks[0]];
+    let error = locate_point(&scene, &twice, &LocateOptions::default())
+        .expect_err("one view is not enough");
+    assert!(matches!(error, LocateError::TooFewViews { usable: 1, .. }));
+}
+
 #[test]
 fn the_margin_is_the_larger_of_the_default_and_twice_the_uncertainty() {
     assert!((suggested_margin_mm(0.05) - 0.3).abs() < 1e-12);
@@ -442,18 +503,52 @@ fn a_located_point_becomes_a_closed_shell_that_the_rough_accepts() {
         used_views: 8,
         inside: InsideState::Inside,
         views: Vec::new(),
+        uncertainty_mm: 0.05,
     };
     let shell = located.to_shell(1.0);
     assert!((shell.margin_mm - 0.3).abs() < 1e-12);
     assert!(shell.mesh().is_ok());
-    let with = add_located_point(&base, &located, 1.0).expect("it fits in the middle of the cube");
+    let with = add_inclusion_points(&base, &shell.points, &shell.triangles, shell.margin_mm)
+        .expect("it fits in the middle of the cube");
     assert_ne!(base, with);
     // A point on the surface does not fit.
     let on_surface = Located {
         point: [0.0, 10.0, 10.0],
         ..located
     };
-    assert!(add_located_point(&base, &on_surface, 1.0).is_err());
+    let shell = on_surface.to_shell(1.0);
+    assert!(add_inclusion_points(&base, &shell.points, &shell.triangles, shell.margin_mm).is_err());
+}
+
+/// Two cameras at the same place see the same ray through the same pixel: the rays are not
+/// parallel lines at different places but one line, which fixes no point.
+#[test]
+fn marks_whose_rays_coincide_leave_the_point_undetermined() {
+    let mesh = cube_mesh(10.0);
+    let view = ViewPose::look_at(
+        "twin",
+        DVec3::new(0.0, -DISTANCE, 0.0),
+        DVec3::ZERO,
+        DVec3::Z,
+        pinhole(),
+        IMAGE,
+    );
+    let rig = rig_of(vec![view.clone(), view], N_BK7, 1.0);
+    let scene = Scene::new(&mesh, &rig, Rigid::IDENTITY);
+    let centre = [f64::from(IMAGE[0]) * 0.5, f64::from(IMAGE[1]) * 0.5];
+    let marks = [
+        Mark {
+            view: 0,
+            pixel: centre,
+        },
+        Mark {
+            view: 1,
+            pixel: centre,
+        },
+    ];
+    let error = locate_point(&scene, &marks, &LocateOptions::default())
+        .expect_err("one line does not fix a point");
+    assert_eq!(error, LocateError::Degenerate);
 }
 
 #[test]

@@ -26,7 +26,7 @@ path = "src/main.rs"
 # The `hdr` feature is the PNG writer of `image-compare --error-png` (the app already enables it).
 pleochroma = { workspace = true, features = ["hdr", "path-cache-disk", "stone-shadow"] }
 # `Design`, the solver, the optimizer, the native `.psdd` codec, manufacturability checks.
-pleochroma-cut-core = { workspace = true }
+pleochroma-cut-core = { workspace = true, features = ["test-fixtures"] }
 # The GUI-free editor session and view models both front ends share: the retarget engine and
 # its validity gate, the sweep engine, the verdict, the cut sheet and the `.asc` text export.
 pleochroma-editor = { workspace = true }

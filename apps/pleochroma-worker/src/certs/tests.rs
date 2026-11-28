@@ -140,8 +140,8 @@ fn certificate_names_carry_the_fixed_name_the_lan_ips_and_localhost() {
     ];
     let (hosts, ips) = certificate_names(&lan_list, &["vpn.example".into(), "  ".into()]);
     assert_eq!(hosts[0], COORDINATOR_TLS_NAME);
-    assert!(hosts.contains(&"localhost".to_string()));
-    assert!(hosts.contains(&"vpn.example".to_string()));
+    assert!(hosts.iter().any(|i: &String| i == "localhost"));
+    assert!(hosts.iter().any(|i: &String| i == "vpn.example"));
     assert_eq!(hosts.len(), 3, "blank extra names are dropped: {hosts:?}");
     assert_eq!(ips[0], IpAddr::V4(Ipv4Addr::LOCALHOST));
     assert!(ips.contains(&IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20))));
@@ -161,7 +161,7 @@ fn virtual_adapters_are_used_when_nothing_else_exists() {
 #[test]
 fn an_extra_name_that_is_an_ip_address_joins_the_ip_list() {
     let (hosts, ips) = certificate_names(&[], &["100.64.1.9".into()]);
-    assert!(!hosts.contains(&"100.64.1.9".to_string()));
+    assert!(!hosts.iter().any(|i: &String| i == "100.64.1.9"));
     assert!(ips.contains(&"100.64.1.9".parse::<IpAddr>().unwrap()));
 }
 
@@ -299,10 +299,13 @@ fn migration_keeps_the_names_of_an_old_certificate() {
 
     let (hosts, ips) = names_in(&dir.join(pki::SERVER_CERT_FILE));
     assert!(
-        hosts.contains(&COORDINATOR_TLS_NAME.to_string()),
+        hosts.iter().any(|i: &String| i == COORDINATOR_TLS_NAME),
         "{hosts:?}"
     );
-    assert!(hosts.contains(&"render.lan".to_string()), "{hosts:?}");
+    assert!(
+        hosts.iter().any(|i: &String| i == "render.lan"),
+        "{hosts:?}"
+    );
     assert!(
         ips.contains(&"100.64.1.9".parse::<IpAddr>().unwrap()),
         "{ips:?}"
@@ -394,10 +397,13 @@ fn migration_and_reissue_use_the_custom_cert_and_key_files() {
 
     let (hosts, _) = names_in(&files.cert);
     assert!(
-        hosts.contains(&COORDINATOR_TLS_NAME.to_string()),
+        hosts.iter().any(|i: &String| i == COORDINATOR_TLS_NAME),
         "{hosts:?}"
     );
-    assert!(hosts.contains(&"custom.lan".to_string()), "{hosts:?}");
+    assert!(
+        hosts.iter().any(|i: &String| i == "custom.lan"),
+        "{hosts:?}"
+    );
     assert_ne!(std::fs::read(&files.key).unwrap(), key_before, "a new key");
     assert!(
         !dir.join(pki::SERVER_CERT_FILE).exists() && !dir.join(pki::SERVER_KEY_FILE).exists(),
@@ -420,7 +426,10 @@ fn migration_and_reissue_use_the_custom_cert_and_key_files() {
     );
     assert!(refresh.check(&[lan([10, 20, 30, 99], false)]).unwrap());
     let (hosts, ips) = names_in(&files.cert);
-    assert!(hosts.contains(&"custom.lan".to_string()), "{hosts:?}");
+    assert!(
+        hosts.iter().any(|i: &String| i == "custom.lan"),
+        "{hosts:?}"
+    );
     assert!(
         ips.contains(&"10.20.30.99".parse::<IpAddr>().unwrap()),
         "{ips:?}"
@@ -455,7 +464,10 @@ fn the_watch_does_not_drop_a_vpn_name_when_the_network_changes() {
     );
     assert!(refresh.check(&[lan([192, 168, 7, 7], false)]).unwrap());
     let (hosts, ips) = names_in(&dir.join(pki::SERVER_CERT_FILE));
-    assert!(hosts.contains(&"vpn.example".to_string()), "{hosts:?}");
+    assert!(
+        hosts.iter().any(|i: &String| i == "vpn.example"),
+        "{hosts:?}"
+    );
     assert!(
         ips.contains(&"100.64.1.9".parse::<IpAddr>().unwrap()),
         "{ips:?}"
@@ -465,6 +477,44 @@ fn the_watch_does_not_drop_a_vpn_name_when_the_network_changes() {
         "{ips:?}"
     );
 
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_watch_start_that_reissues_has_finished_before_it_returns() {
+    let dir = temp_dir("watch-start-reissues");
+    pki::init(&dir).unwrap();
+    issue_server_certificate(&dir, &[], &[lan([10, 20, 30, 40], false)]).unwrap();
+    let files = ServerFiles::in_dir(&dir);
+    let key = load_certified_key(&files.cert, &files.key).unwrap();
+    let swaps = Arc::new(AtomicUsize::new(0));
+    let hook_swaps = Arc::clone(&swaps);
+    let refresh = CertificateRefresh::new(
+        files.clone(),
+        Vec::new(),
+        Arc::new(SwappableCert::new(key)),
+        Arc::new(move |_: &CertificateSwap| {
+            hook_swaps.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    let address = Ipv4Addr::new(192, 168, 7, 7);
+
+    let mut watch = AddressWatch::start_with_interval(
+        refresh,
+        || vec![lan([192, 168, 7, 7], false)],
+        std::time::Duration::from_secs(3600),
+    );
+
+    // No waiting: the reissue is complete when the start returns.
+    assert_eq!(swaps.load(Ordering::SeqCst), 1, "the hook ran once");
+    let der = server_der(&dir);
+    assert!(certificate_lists_addresses(&der, &[address]));
+    assert!(
+        load_certified_key(&files.cert, &files.key).is_ok(),
+        "the certificate and the key on disk belong together"
+    );
+
+    watch.stop();
     std::fs::remove_dir_all(&dir).ok();
 }
 

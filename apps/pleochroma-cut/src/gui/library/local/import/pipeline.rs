@@ -4,12 +4,11 @@
 //! or a stand-alone `.psdd`. Each becomes a saved catalogue row. [`import_path`] runs a batch.
 
 use super::{
-    measure::{apply_measured_metadata, merge_reimport_metadata},
+    measure::apply_measured_metadata,
     scan::{collect_import_candidates, find_design_file_beside},
 };
 use pleochroma_vault::{db::sqlite::Database, local};
 use std::{
-    collections::HashSet,
     path::Path,
     sync::{Arc, Mutex},
 };
@@ -45,97 +44,120 @@ pub(super) struct ImportOutcome {
     /// the toast kind from this, not from the summary text: "Imported 3 file(s); 12 skipped"
     /// starts with "Imported" and would otherwise read as a success.
     pub(super) had_failures: bool,
-    /// Whether at least one imported file replaced an existing catalogue row (filename-only
-    /// match). With `had_failures`, it keeps the import popup open on completion.
+    /// Whether at least one imported file updated the catalogue row of the same design, or was
+    /// stored under a numbered name because a different design held its file name. With
+    /// `had_failures`, it keeps the import popup open on completion.
     pub(super) had_collision: bool,
     /// Whether at least one `.gem`/`.gcs` file came with reader or converter warnings. Listed
     /// in `summary`; keeps the import popup open so the list can be read.
     pub(super) had_notes: bool,
 }
 
-/// Saves one parsed candidate into `db` and reports whether it replaced an existing row.
+/// What [`save_imported_design`] did with one candidate.
+struct SavedDesign {
+    /// The `diagram_entries.id` the design was stored under.
+    id: i64,
+    /// Whether the file is the design a row already held, which it replaced.
+    replaced: bool,
+    /// The file name the design was stored under when another design held its own name; `None`
+    /// when it kept its name.
+    stored_as: Option<String>,
+}
+
+/// Saves one parsed candidate into `db` and reports what became of it.
 ///
 /// Split out of [`import_path`] for clippy's `too_many_lines` limit.
 ///
-/// A replacement carries the old row's hand-entered metadata forward (see
-/// [`merge_reimport_metadata`]) and invalidates its preview and tilt caches, so a regenerate
-/// pass rebuilds from the new geometry. A fresh row takes `derived_from_entry_id` only when
-/// that source row still exists; a replacement never derives, since it already is that row.
-/// Tags and the ignored and planner marks a design file states are applied afterwards by
-/// `local::apply_imported_extras`.
+/// The row of the file name is found with `Database::local_entry_id_for_file_name` (a name that
+/// differs only in letter case or in the Unicode form of an accented letter is the same name)
+/// and the file is settled against it by `local::reconcile_import`. The same design replaces
+/// the row: its hand-edited fields keep their values, its preview and tilt caches are
+/// invalidated so a regenerate pass rebuilds from the new geometry, and it takes no
+/// `derived_from_entry_id` (it already is that row). Another design under the same name is
+/// stored as a new row under the name `local::free_local_name` finds, and `stored_as` says so.
+/// A fresh row takes `derived_from_entry_id` only when that source row still exists.
 ///
-/// The entry and detail are written by `Database::save_design` in one transaction, so a
-/// failure cannot leave a detail-less entry that the next import would read as "no
-/// collision". A failed collision check is an error for this file: treating it as "no
-/// collision" would skip the merge and the cache invalidation.
+/// The entry, the detail, the fields the file supplied and the row state its design file
+/// carries (frosting, axis, finish, inclusions, tags and the two marks) are written by
+/// `Database::save_design_with_extras` in one transaction, so a failure leaves the old row and
+/// its side rows as they were.
 ///
 /// # Errors
 ///
-/// Returns the underlying `Database` error if the collision check or the entry/detail
-/// write fails.
+/// Returns the underlying `Database` error if a lookup or the write fails, and an error when
+/// every numbered name for a different design under a taken name is taken too.
 fn save_imported_design(
     db: &Arc<Mutex<Database>>,
-    url: &str,
-    seen_before_in_batch: bool,
     parsed: local::ImportedAsc,
     file_name: &str,
-) -> anyhow::Result<(i64, bool)> {
-    let local::ImportedAsc {
-        entry,
-        mut detail,
-        derived_from_entry_id,
-        extras,
-    } = parsed;
-    let (id, is_collision) = {
-        let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let is_collision = seen_before_in_batch || db.has_detail_for_entry_url(url)?;
-        // The replaced row is read BEFORE the write, while its old detail still exists; the
-        // url-keyed upsert in `save_design` then reuses this same row.
-        if is_collision
-            && let Some(existing_id) = db.diagram_entry_id_for_url(&entry.url)?
-            && let Ok(Some(existing)) = db.get_diagram_full(existing_id)
-        {
-            merge_reimport_metadata(&mut detail, &existing);
-        }
-        let id = db.save_design(&entry, &detail, local::LOCAL_SOURCE_ID)?;
-        // Tags, the ignored mark and the planner exclusion a design file carries. Only
-        // sets: a re-import never clears what the existing row already has.
-        if let Err(e) = local::apply_imported_extras(&db, id, &extras) {
-            warn!("Import: could not restore the tags/marks of '{file_name}' on entry #{id}: {e}");
-        }
-        if is_collision {
-            invalidate_stale_caches(&db, id, file_name);
-        } else if let Some(source_id) = derived_from_entry_id {
-            record_provenance(&db, id, source_id, file_name);
-        }
-        drop(db);
-        (id, is_collision)
+) -> anyhow::Result<SavedDesign> {
+    let db = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut parsed = parsed;
+    // The row is read BEFORE the write, while its old detail still exists.
+    let existing = match db.local_entry_id_for_file_name(file_name)? {
+        Some(existing_id) => db.get_diagram_full(existing_id)?,
+        None => None,
     };
-    Ok((id, is_collision))
+    // What the file itself states, before it is settled against the stored row.
+    let supplied = local::supplied_fields(&parsed.entry, &parsed.detail);
+    let target = local::reconcile_import(
+        &mut parsed.entry,
+        &mut parsed.detail,
+        existing.as_ref(),
+        false,
+    );
+    let mut replaced = false;
+    let mut stored_as = None;
+    match target {
+        local::ImportTarget::Absent => {}
+        local::ImportTarget::Identical | local::ImportTarget::Replaced => {
+            replaced = true;
+            // The row is keyed by its stored url, which may differ from this file's in letter
+            // case or Unicode form.
+            if let Some(existing) = existing.as_ref() {
+                parsed.entry.url.clone_from(&existing.url);
+            }
+        }
+        local::ImportTarget::OtherDesign => {
+            // A name whose lookup fails counts as taken.
+            let free = local::free_local_name(file_name, |name| {
+                !db.local_entry_id_for_file_name(name)
+                    .is_ok_and(|found| found.is_none())
+            })
+            .ok_or_else(|| {
+                anyhow::anyhow!("every numbered file name for '{file_name}' is already taken")
+            })?;
+            parsed = parsed.renamed(&free);
+            stored_as = Some(free);
+        }
+    }
+    let id = db.save_design_with_extras(
+        &parsed.entry,
+        &parsed.detail,
+        &parsed.extras,
+        supplied,
+        local::LOCAL_SOURCE_ID,
+    )?;
+    if replaced {
+        invalidate_stale_caches(&db, id, file_name);
+    } else if let Some(source_id) = parsed.derived_from_entry_id {
+        record_provenance(&db, id, source_id, file_name);
+    }
+    drop(db);
+    Ok(SavedDesign {
+        id,
+        replaced,
+        stored_as,
+    })
 }
 
-/// Deletes `id`'s cached previews, tilt curves and solid extents after a re-import.
+/// Deletes `id`'s cached previews, tilt curves, solid extents and hull after a re-import.
 ///
-/// A regenerate pass then rebuilds them from the new geometry. Failures are logged, not
+/// A regenerate pass then rebuilds them from the new geometry. A failure is logged, not
 /// propagated, since the import itself succeeded.
 fn invalidate_stale_caches(db: &Database, id: i64, file_name: &str) {
-    if let Err(e) = db.delete_preview_images(id) {
-        warn!(
-            "Import: failed to invalidate stale preview cache for entry #{id} \
-             ('{file_name}'): {e}"
-        );
-    }
-    if let Err(e) = db.delete_tilt_curves(id) {
-        warn!(
-            "Import: failed to invalidate stale tilt-curve cache for entry #{id} \
-             ('{file_name}'): {e}"
-        );
-    }
-    if let Err(e) = db.delete_solid_extents(id) {
-        warn!(
-            "Import: failed to invalidate stale solid-extents cache for entry #{id} \
-             ('{file_name}'): {e}"
-        );
+    if let Err(e) = db.invalidate_design_caches(id) {
+        warn!("Import: failed to invalidate the stale caches for entry #{id} ('{file_name}'): {e}");
     }
 }
 
@@ -270,12 +292,12 @@ pub(super) fn import_path(
     let total = candidates.len();
     let mut imported_ids: Vec<i64> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
-    // Known limitation: the vault dedupes imports on the bare file name (`local://<file_name>`),
-    // not the source path, and `diagram_entries.url` is UNIQUE. `round.asc` from two folders
-    // therefore replaces the first. The key lives in `pleochroma_vault`; this loop only
-    // detects the collision and reports it in the summary.
-    let mut seen_in_batch: HashSet<String> = HashSet::new();
+    // The vault keys a local design by its bare file name (`local://<file_name>`), and
+    // `diagram_entries.url` is UNIQUE. A file that is the design a row already holds replaces
+    // that row; another design under the same name (`round.asc` from two folders, say) is stored
+    // under a numbered name beside it. `replaced` and `renamed` carry both into the summary.
     let mut replaced: Vec<String> = Vec::new();
+    let mut renamed: Vec<String> = Vec::new();
     let mut noted: Vec<String> = Vec::new();
 
     for (i, file_path) in candidates.into_iter().enumerate() {
@@ -285,11 +307,6 @@ pub(super) fn import_path(
         );
         on_progress(i + 1, total);
 
-        let url = format!("local://{file_name}");
-        // Recorded before parsing, unconditionally, so a batch-internal name
-        // collision is still caught even if this occurrence fails to parse or panics.
-        let seen_before_in_batch = !seen_in_batch.insert(file_name.clone());
-
         let (parsed, warnings) = match read_and_parse_candidate(&file_path, &file_name) {
             Ok(result) => result,
             Err(message) => {
@@ -298,14 +315,16 @@ pub(super) fn import_path(
             }
         };
 
-        match save_imported_design(db, &url, seen_before_in_batch, parsed, &file_name) {
-            Ok((id, is_collision)) => {
-                imported_ids.push(id);
+        match save_imported_design(db, parsed, &file_name) {
+            Ok(saved) => {
+                imported_ids.push(saved.id);
                 if !warnings.is_empty() {
                     tracing::info!("Import: '{file_name}' converted with notes: {warnings:?}");
                     noted.push(warning_line(&file_name, &warnings));
                 }
-                if is_collision {
+                if let Some(stored_as) = saved.stored_as {
+                    renamed.push(format!("{file_name} as {stored_as}"));
+                } else if saved.replaced {
                     replaced.push(file_name);
                 }
             }
@@ -314,23 +333,32 @@ pub(super) fn import_path(
     }
 
     ImportOutcome {
-        summary: import_summary(path, imported_ids.len(), &failed, &replaced, &noted),
+        summary: import_summary(
+            path,
+            imported_ids.len(),
+            &failed,
+            &replaced,
+            &renamed,
+            &noted,
+        ),
         imported_ids,
         had_failures: !failed.is_empty(),
-        had_collision: !replaced.is_empty(),
+        had_collision: !replaced.is_empty() || !renamed.is_empty(),
         had_notes: !noted.is_empty(),
     }
 }
 
 /// Builds [`import_path`]'s summary text.
 ///
-/// It gives the counts, the skipped files and why, the replaced files, and the converter
-/// notes. Each list is capped by [`name_preview`], and the full lists go to the log.
+/// It gives the counts, the skipped files and why, the replaced files, the files stored under
+/// another name because a different design held theirs, and the converter notes. Each list is
+/// capped by [`name_preview`], and the full lists go to the log.
 fn import_summary(
     path: &Path,
     imported: usize,
     failed: &[String],
     replaced: &[String],
+    renamed: &[String],
     noted: &[String],
 ) -> String {
     use std::fmt::Write as _;
@@ -361,10 +389,24 @@ fn import_summary(
         // The import dialog's `result_text` is the only place this is shown.
         let _ = write!(
             summary,
-            " {} design(s) replaced an existing entry with the same file name ({}) -- \
-             filename-only matching, not a content comparison.",
+            " {} design(s) are the design an existing entry holds and updated it ({}).",
             replaced.len(),
             name_preview(replaced, ", ")
+        );
+    }
+    if !renamed.is_empty() {
+        tracing::info!(
+            "Import from {}: {} stored under another file name: {:?}",
+            path.display(),
+            renamed.len(),
+            renamed
+        );
+        let _ = write!(
+            summary,
+            " {} design(s) share a file name with a different design already in the catalog and \
+             were stored under a numbered name beside it ({}).",
+            renamed.len(),
+            name_preview(renamed, ", ")
         );
     }
     if !noted.is_empty() {

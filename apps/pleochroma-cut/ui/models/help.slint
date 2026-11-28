@@ -39,6 +39,8 @@ export struct HelpBlock {
     weights: [float],
     // The row is a table's header row.
     header: bool,
+    // A figure's picture, built into the program; empty (size 0) when there is none.
+    image: image,
     // The index of the section the block belongs to (`HelpModel.scroll_section`).
     section: int,
 }

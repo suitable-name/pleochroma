@@ -3,7 +3,7 @@ import { KitButton, KitGlass, KitIcon, KitIcons } from "../kit/kit.slint";
 import { WrappedNote } from "../export_dialog/wrapped_note.slint";
 
 // The mouse button at the bottom left of a viewport and the card of gestures it opens above it.
-// Shared by the Live Render and the Edit viewports.
+// Mounted by the design viewport's toolbar.
 //
 // The card opens by itself once (`open_by_default`, bound to "not seen yet"). It closes when the
 // button is pressed again, with "Got It" or Escape, and on the first drag in the view (`dragging`
@@ -25,6 +25,14 @@ export component GesturesButton inherits KitGlass {
     // The room above the button inside its view. A card taller than that stops at the view's top
     // edge and covers the button, so it never leaves the view (and the window).
     in property <length> room_above: 100000px;
+    // The card with its extra line is about 257px tall and needs 8px more to stand above the
+    // button. In a view with less room it is laid out tighter (about 29px shorter), so that at the
+    // smallest window it stays inside the view and clear of the controls beside the button.
+    property <bool> tight: root.room_above < 270px;
+    // True while another panel of the view stands where the card opens (the figures help of the
+    // design viewport): the card is not drawn then and comes back when that panel closes. It
+    // stays open and is not marked as seen.
+    in property <bool> covered: false;
     in-out property <bool> open: false;
     callback dismissed();
 
@@ -102,7 +110,7 @@ export component GesturesButton inherits KitGlass {
         clicked => { root.toggle(); }
     }
 
-    if root.open: Rectangle {
+    if root.open && !root.covered: Rectangle {
         x: 0px;
         y: max(-self.height - 8px, -root.room_above);
         width: 236px;
@@ -117,8 +125,8 @@ export component GesturesButton inherits KitGlass {
         accessible-label: "Mouse gestures";
 
         card_lay := VerticalLayout {
-            padding: 12px;
-            spacing: 7px;
+            padding: root.tight ? 8px : 12px;
+            spacing: root.tight ? 4px : 7px;
             Text {
                 text: "IN THE VIEW";
                 font-size: 10px;

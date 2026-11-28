@@ -180,17 +180,16 @@ fn resolve_design(ctx: &BatchContext<'_>, entry_id: i64) -> Option<ResolvedDesig
     let (resolved, frosted) = record_planes_with_frosting(ctx, &full)?;
 
     let target_ri = target_ri_for_design(&full);
-    let chosen = {
-        let guard = ctx.db.lock().unwrap_or_else(PoisonError::into_inner);
-        catalogue_material(
-            &guard,
-            entry_id,
-            &resolved,
-            ctx.custom_materials,
-            ctx.material_candidates,
-            target_ri,
-        )
-    };
+    // The material pick traces rays, so `catalogue_material` takes the database lock itself, only
+    // for its reads and writes.
+    let chosen = catalogue_material(
+        ctx.db,
+        entry_id,
+        &resolved,
+        ctx.custom_materials,
+        ctx.material_candidates,
+        target_ri,
+    );
     let chosen = match chosen {
         Ok(Some(chosen)) => chosen,
         Ok(None) => return None,
@@ -470,7 +469,7 @@ pub(super) fn run_local_lane(
 /// `stone` holds the planes with their concave tools (a planar design passes
 /// `StoneGeometry::planes_only`). It is typically the open design's solved stone with
 /// `gui::editor::material_lookup::resolved_gem_material`, not a database row. That bypasses
-/// [`resolve_design`], which only sees what the catalogue row stores. Routing the Edit tab's
+/// [`resolve_design`], which only sees what the catalogue row stores. Routing the editor's
 /// "analyse the design on the bench" action through the batch would score a stale on-disk
 /// copy, or fail for a design that was never saved.
 ///

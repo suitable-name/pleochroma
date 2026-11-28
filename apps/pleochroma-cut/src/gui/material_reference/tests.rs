@@ -89,11 +89,14 @@ fn opening_a_hidden_material_clears_the_filter_and_the_search() {
         query: "no such text".to_owned(),
         ..ViewPrefs::default()
     });
-    assert!(session.visible().is_empty());
+    assert_eq!(
+        session.visible(),
+        [] as [&pleochroma_editor::material_reference::ReferenceRow; 0]
+    );
     let outcome = session.select("Diamond");
     assert_eq!(outcome, Selection::Selected { view_changed: true });
     assert_eq!(session.prefs().filter, Filter::All);
-    assert!(session.prefs().query.is_empty());
+    assert_eq!(session.prefs().query, "");
     assert!(session.selected_index().is_some());
 }
 
@@ -262,7 +265,7 @@ fn copy_table_copies_the_visible_rows() {
     session.set_filter(Filter::Glass);
     let (text, count) = session.copy_text();
     assert_eq!(count, session.visible().len());
-    assert!(count > 0, "the catalogue has glasses");
+    assert!(count > 0, "the catalog has glasses");
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), count + 1, "a header and one line per row");
     assert!(lines[0].starts_with("Material\t"), "{}", lines[0]);

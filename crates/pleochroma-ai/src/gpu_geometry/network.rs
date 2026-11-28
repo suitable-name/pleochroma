@@ -215,7 +215,7 @@ fn canonical_junctions(
     triples: Vec<([usize; 3], DVec3)>,
     scale: f64,
 ) -> Option<Vec<Junction>> {
-    let identify = scale * 5e-5;
+    let identify = scale * pleochroma_cut_core::meet_preservation::IDENTIFY_FRACTION;
     let mut clusters: Vec<(DVec3, Vec<usize>)> = Vec::new();
     for (triple, p) in triples {
         if planes.iter().any(|(n, d)| n.dot(p) > d + identify) {
@@ -395,7 +395,7 @@ impl Network {
         let Some((low, high, scale)) = extent(&mesh) else {
             return Ok(None);
         };
-        let identify = scale * 5e-5;
+        let identify = scale * pleochroma_cut_core::meet_preservation::IDENTIFY_FRACTION;
         let triples = if let Some(solid) = solid {
             solid.feasible_plane_triples(&planes, scale)?
         } else {

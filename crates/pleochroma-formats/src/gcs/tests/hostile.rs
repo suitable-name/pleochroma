@@ -4,8 +4,11 @@
 
 use super::{GCS_OCTABAR_X_EXCERPT, GCS_SPEC_EXAMPLE};
 use crate::{
-    asc::{AscSchedule, parse_asc, to_asc_string},
-    gcs::{GcsParseError, gcs_to_asc_schedule, parse_gcs},
+    asc::{AscParseError, AscSchedule, parse_asc, to_asc_string},
+    gcs::{
+        GcsDesign, GcsFacet, GcsIndex, GcsParseError, GcsRender, GcsTier, gcs_to_asc_schedule,
+        parse_gcs,
+    },
 };
 use std::time::{Duration, Instant};
 
@@ -76,6 +79,250 @@ fn non_finite_numbers_are_rejected_with_a_typed_error() {
             ),
             "vertex y {bad}"
         );
+    }
+}
+
+/// A finite but huge number overflows the first product it meets (`angle * teeth`, an
+/// `n·v` sum), so it is rejected at parse like `nan`.
+#[test]
+fn huge_finite_numbers_are_rejected_with_a_typed_error() {
+    for huge in ["1e307", "-1e307", "2e6"] {
+        let tier = format!(r#"angle="30" depth="{huge}""#);
+        assert!(
+            matches!(
+                parse_gcs(&file_with(&tier, FACET, VERTEX)),
+                Err(GcsParseError::TierAttributeNotNumeric { attr: "depth", .. })
+            ),
+            "tier depth {huge}"
+        );
+        // A flat facet reads its stored index angle: `index_angle * 96` would be infinite.
+        let facet = format!(r#"nx="0" ny="0" nz="1" index_angle="{huge}""#);
+        assert!(
+            matches!(
+                parse_gcs(&file_with(TIER, &facet, VERTEX)),
+                Err(GcsParseError::FacetAttributeNotNumeric {
+                    attr: "index_angle",
+                    ..
+                })
+            ),
+            "facet index angle {huge}"
+        );
+        let vertex = format!(r#"x="{huge}" y="0.2" z="0.3""#);
+        assert!(
+            matches!(
+                parse_gcs(&file_with(TIER, FACET, &vertex)),
+                Err(GcsParseError::VertexAttributeNotNumeric { attr: "x", .. })
+            ),
+            "vertex x {huge}"
+        );
+    }
+    // A tier without `depth` derives it from `n·v`: with unbounded vertices that sum
+    // overflowed to infinity.
+    let tier = r#"angle="30""#;
+    let vertex = r#"x="1e300" y="1e300" z="1e300""#;
+    assert!(parse_gcs(&file_with(tier, FACET, vertex)).is_err());
+    // The limit itself is accepted.
+    let tier = r#"angle="30" depth="1e6""#;
+    parse_gcs(&file_with(tier, FACET, VERTEX)).expect("a magnitude of 1e6 is within bounds");
+}
+
+/// A hand-built facet with a huge stored `index_angle` still reads a finite tooth.
+#[test]
+fn a_huge_stored_index_angle_reduces_before_it_is_scaled() {
+    let facet = GcsFacet {
+        normal: [0.0, 0.0, 1.0],
+        index_angle_deg: 1e307,
+        ..GcsFacet::default()
+    };
+    let tooth = facet.index(96);
+    assert!(tooth.is_finite(), "{tooth}");
+    assert!((0.0..=96.0).contains(&tooth), "{tooth}");
+}
+
+/// A hand-built design with non-finite numbers converts to a schedule that writes and
+/// parses back, with one warning per substituted field.
+#[test]
+fn a_design_with_non_finite_numbers_converts_to_a_writable_schedule() {
+    let design = GcsDesign {
+        index: GcsIndex {
+            gear: 96,
+            symmetry: 1,
+            ..GcsIndex::default()
+        },
+        tiers: vec![GcsTier {
+            angle_deg: 30.0,
+            depth: f64::NAN,
+            name: "C1".to_string(),
+            visible: true,
+            facets: vec![GcsFacet {
+                normal: [f64::NAN, f64::NAN, f64::NAN],
+                index_angle_deg: f64::NAN,
+                ..GcsFacet::default()
+            }],
+            ..GcsTier::default()
+        }],
+        render: Some(GcsRender {
+            refractive_index: 1.5,
+            ..GcsRender::default()
+        }),
+        ..GcsDesign::default()
+    };
+    let schedule = gcs_to_asc_schedule(&design);
+    assert_eq!(schedule.tiers[0].mast, 0.0);
+    assert!(schedule.tiers[0].indices.iter().all(|i| i.is_finite()));
+    for field in ["mast", "index"] {
+        assert!(
+            schedule.warnings.iter().any(|w| w.contains(field)),
+            "{field}: {:?}",
+            schedule.warnings
+        );
+    }
+    let reparsed = reparse(&schedule);
+    assert_eq!(reparsed.tiers.len(), 1);
+}
+
+/// A tier angle outside `0..=180` is an error; `f32` residue just past either end is
+/// read as that end.
+#[test]
+fn a_tier_angle_outside_zero_to_one_eighty_is_rejected() {
+    for bad in ["181", "-1", "360", "-90"] {
+        let tier = format!(r#"angle="{bad}" depth="0.5""#);
+        assert!(
+            matches!(
+                parse_gcs(&file_with(&tier, FACET, VERTEX)),
+                Err(GcsParseError::TierAngleOutOfRange { tier_index: 0, .. })
+            ),
+            "tier angle {bad}"
+        );
+    }
+    for (text, expected) in [
+        ("180", 180.0),
+        ("0", 0.0),
+        ("180.00000000000003", 180.0),
+        ("-0.00000000000001", 0.0),
+    ] {
+        let tier = format!(r#"angle="{text}" depth="0.5""#);
+        let design = parse_gcs(&file_with(&tier, FACET, VERTEX)).expect("an end of the range");
+        assert_eq!(design.tiers[0].angle_deg, expected, "tier angle {text}");
+    }
+    let culet = parse_gcs(&file_with(
+        r#"angle="180.00000000000003" depth="0.5""#,
+        FACET,
+        VERTEX,
+    ))
+    .expect("residue past 180");
+    assert!(culet.tiers[0].to_signed_asc_angle().is_sign_negative());
+}
+
+/// A symmetry order `.asc` would reject (zero, or above the shared bound) is replaced
+/// with a warning, so the text parses and no consumer walks billions of orbit steps.
+#[test]
+fn a_hostile_symmetry_order_is_defaulted_with_a_warning() {
+    let tier =
+        r#"<tier angle="40" depth="0.9" name="C1"><facet nx="0" ny="-0.64" nz="0.77"/></tier>"#;
+    let bound = AscParseError::MAX_GEAR_TEETH;
+    for (symmetry, expected) in [
+        (0, 1),
+        (bound + 1, 1),
+        (4_000_000_000, 1),
+        (bound, bound),
+        (8, 8),
+    ] {
+        let content = format!(
+            r#"<GemCutStudio version="1000"><index gear="96" symmetry="{symmetry}"/>{tier}</GemCutStudio>"#
+        );
+        let schedule = gcs_to_asc_schedule(&parse_gcs(&content).expect("the file parses"));
+        assert_eq!(schedule.symmetry_order, expected, "symmetry {symmetry}");
+        let warned = schedule
+            .warnings
+            .iter()
+            .any(|w| w.contains("symmetry order"));
+        assert_eq!(warned, symmetry != expected, "symmetry {symmetry}");
+        assert_eq!(reparse(&schedule).symmetry_order, expected);
+    }
+}
+
+/// An unclosed `<facet>`, `<tier>` or `<render>` is an error, not a block that swallows
+/// the elements after it.
+#[test]
+fn mis_nested_markup_is_an_error() {
+    let unclosed_facet = format!(
+        r#"<GemCutStudio version="1000"><index gear="96"/>
+        <tier {TIER}><facet {FACET}><vertex {VERTEX}/></tier>
+        <tier {TIER}><facet {FACET}/></tier></GemCutStudio>"#
+    );
+    assert_eq!(
+        parse_gcs(&unclosed_facet).map(|_| ()),
+        Err(GcsParseError::UnterminatedElement { name: "facet" })
+    );
+    let unclosed_tier = format!(
+        r#"<GemCutStudio version="1000"><index gear="96"/>
+        <tier {TIER}><facet {FACET}/>
+        <tier {TIER}><facet {FACET}/></tier></GemCutStudio>"#
+    );
+    assert_eq!(
+        parse_gcs(&unclosed_tier).map(|_| ()),
+        Err(GcsParseError::UnterminatedElement { name: "tier" })
+    );
+    let unclosed_render = r#"<GemCutStudio version="1000"><index gear="96"/>
+        <render refractive_index="1.5"><color r="1"/></GemCutStudio>"#;
+    assert_eq!(
+        parse_gcs(unclosed_render).map(|_| ()),
+        Err(GcsParseError::UnterminatedElement { name: "render" })
+    );
+}
+
+/// The tag of an unknown wrapper is skipped with one warning; the tier inside it is still read.
+#[test]
+fn the_content_of_an_unknown_wrapper_is_read_in_its_place() {
+    let wrapped = format!(
+        r#"<GemCutStudio version="1000"><index gear="96"/>
+        <wrapper><tier {TIER}><facet {FACET}/></tier></wrapper></GemCutStudio>"#
+    );
+    let design = parse_gcs(&wrapped).expect("an unknown wrapper is tolerated");
+    assert_eq!(design.tiers.len(), 1);
+    assert_eq!(design.tiers[0].facets.len(), 1);
+    assert_eq!(design.warnings.len(), 1, "{:?}", design.warnings);
+    assert!(
+        design.warnings[0].contains("unknown element <wrapper>"),
+        "{:?}",
+        design.warnings
+    );
+}
+
+/// An attribute without a quoted value is malformed and does not take the next
+/// attribute's value.
+#[test]
+fn an_attribute_without_a_quoted_value_is_malformed() {
+    for tier in [
+        r#"angle=30 depth="0.5""#,
+        r#"angle depth="0.5""#,
+        r#"angle="30" depth"#,
+    ] {
+        let result = parse_gcs(&file_with(tier, FACET, VERTEX));
+        assert!(
+            matches!(result, Err(GcsParseError::MalformedAttribute { .. })),
+            "{tier}: {:?}",
+            result.map(|_| ())
+        );
+    }
+}
+
+/// `visible` and `guide` read in any letter case, `0` and `1` included.
+#[test]
+fn visible_and_guide_flags_ignore_letter_case() {
+    for (value, visible, guide) in [
+        ("False", false, false),
+        ("FALSE", false, false),
+        ("0", false, false),
+        ("True", true, true),
+        ("1", true, true),
+        ("true", true, true),
+    ] {
+        let tier = format!(r#"angle="30" depth="0.5" visible="{value}" guide="{value}""#);
+        let design = parse_gcs(&file_with(&tier, FACET, VERTEX)).expect("parses");
+        assert_eq!(design.tiers[0].visible, visible, "visible {value}");
+        assert_eq!(design.tiers[0].guide, guide, "guide {value}");
     }
 }
 

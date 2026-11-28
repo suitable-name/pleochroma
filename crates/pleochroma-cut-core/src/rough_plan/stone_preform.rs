@@ -153,8 +153,9 @@ impl ToDesign {
 ///
 /// `None` when the pose is not a proper rotation, the scale is not positive, `design` is not
 /// valid, or the result is not finite.
+#[cfg(test)]
 #[must_use]
-pub fn halfspace_to_design_frame(
+pub(crate) fn halfspace_to_design_frame(
     plane: (DVec3, f64),
     pose: &StonePose,
     design: &DesignPlacement,

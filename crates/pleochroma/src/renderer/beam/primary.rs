@@ -357,30 +357,53 @@ pub fn image_polygon(beam: &Beam) -> Option<ConvexPolygon> {
     (count == points.len() && kept[..count] == points[..]).then_some(polygon)
 }
 
-/// Splits a primary beam into two halves by bisecting its image polygon across the longest edge.
+/// The area in square pixels of the polygon through `beam`'s vertex states, in their order.
 ///
-/// The halves are new primary beams over the two image pieces (fresh exact states); the branch
-/// bookkeeping (`sig`, `prefix`, `bounces`) is copied from `beam`. `None` for a beam that is not a
-/// primary one, or whose polygon cannot be split.
+/// It is for a beam whose [`image_polygon`] cannot be built (a drop then carries its real area);
+/// zero when fewer than three vertex states exist or the area is not finite.
+#[must_use]
+pub fn vertex_state_area(beam: &Beam) -> f64 {
+    let points: Vec<DVec2> = (0..beam.state.vertices)
+        .filter_map(|i| beam.state.vertex(i).map(|state| state.image))
+        .collect();
+    let count = points.len();
+    if count < 3 {
+        return 0.0;
+    }
+    let twice: f64 = (0..count)
+        .map(|i| points[i].perp_dot(points[(i + 1) % count]))
+        .sum();
+    let area = twice.abs() * 0.5;
+    if area.is_finite() { area } else { 0.0 }
+}
+
+/// Splits a primary beam by bisecting its image polygon across the longest edge.
+///
+/// The pieces are new primary beams over the image pieces (fresh exact states), the near side of
+/// the cut first. They are two beams, or more when a side of the cut needs several polygons (a
+/// 12-gon, see `ConvexPolygon::bisect`). The branch bookkeeping (`sig`, `prefix`, `bounces`) is
+/// copied from `beam`. `None` for a beam that is not a primary one, whose polygon cannot be split,
+/// or when a piece cannot be carried to the facet.
 #[must_use]
 pub fn split_beam(
     beam: &Beam,
     stone: &BeamStone,
     camera: &Camera,
     size: (u32, u32),
-) -> Option<(Beam, Beam)> {
+) -> Option<Vec<Beam>> {
     if beam.inside || beam.bounces != 0 {
         return None;
     }
-    let mut halves = <[_; 2]>::from(image_polygon(beam)?.split_longest_edge()?).map(|piece| {
-        beam_for_image(stone, camera, size, beam.facet, &piece, beam.spectrum).map(|mut half| {
-            half.sig = beam.sig;
-            half.prefix = beam.prefix;
-            half.bounces = beam.bounces;
-            half
+    let (near, far) = image_polygon(beam)?.bisect()?;
+    near.iter()
+        .chain(&far)
+        .map(|piece| {
+            beam_for_image(stone, camera, size, beam.facet, piece, beam.spectrum).map(|mut half| {
+                half.sig = beam.sig;
+                half.prefix = beam.prefix;
+                half.bounces = beam.bounces;
+                half
+            })
         })
-    });
-    let second = halves[1].take()?;
-    let first = halves[0].take()?;
-    Some((first, second))
+        .collect()
 }

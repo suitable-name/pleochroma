@@ -1,7 +1,7 @@
 import { Theme } from "../../theme.slint";
 import { KitIcon, KitIcons } from "icons.slint";
 
-// Parts of the Edit panel tabs (round 3c): a selectable tile, a change chip that carries an arrow
+// Parts of the Design panel's tabs (round 3c): a selectable tile, a change chip that carries an arrow
 // as well as a color, a wide primary button and a text link. They sit beside the kit and are not
 // exported from `kit.slint`.
 
@@ -90,6 +90,9 @@ export component R3Delta inherits Rectangle {
     in property <int> trend: 0;
     in property <int> arrow: 0;
     in property <string> hint;
+    // What a screen reader says instead of the text with its better/worse reading: for a chip
+    // that states a fact and is no figure to compare (Look kept, Look changed).
+    in property <string> reader_label;
     // The best value of its column: an outline.
     in property <bool> best: false;
 
@@ -100,7 +103,8 @@ export component R3Delta inherits Rectangle {
     border-width: root.best ? 1px : 0px;
     border-color: Theme.accent-cyan;
     accessible-role: AccessibleRole.text;
-    accessible-label: root.text + (root.trend > 0 ? ", better" : (root.trend < 0 ? ", worse" : ", about the same")) + (root.best ? ", best of the list" : "");
+    accessible-label: root.reader_label != "" ? root.reader_label
+        : root.text + (root.trend > 0 ? ", better" : (root.trend < 0 ? ", worse" : ", about the same")) + (root.best ? ", best of the list" : "");
     if root.hint != "": Tooltip { text: @markdown("\{root.hint}"); }
     delta_text := Text {
         x: 6px;

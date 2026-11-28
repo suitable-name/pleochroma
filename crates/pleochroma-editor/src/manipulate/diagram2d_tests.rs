@@ -397,7 +397,7 @@ fn an_angle_drag_on_the_crown_panel_snaps_like_in_the_3d_view() {
     let DragValue::AngleDeg(off) = drag_value(&drag, pointer, SnapMode::Off) else {
         panic!("an angle drag yields an angle");
     };
-    assert!((off - 39.54).abs() < 0.01, "unsnapped: {off}");
+    assert!((off - 39.54).abs() < 1e-9, "unsnapped holds to 0.01: {off}");
 }
 
 #[test]

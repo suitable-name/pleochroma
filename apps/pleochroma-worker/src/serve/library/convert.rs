@@ -151,13 +151,26 @@ pub(super) fn stamp_design_versions(summaries: &mut [DesignSummary], db: &Databa
     }
 }
 
+/// The concave counts a design's row carries: `(tiers, placements)`.
+///
+/// Both counts are read with [`Database::entry_concave_counts`]; counts that cannot be
+/// read count as planar.
+pub(super) fn concave_counts(db: &Database, entry_id: i64) -> (u32, u32) {
+    db.entry_concave_counts(entry_id).unwrap_or_else(|e| {
+        tracing::debug!("library: no readable concave counts for entry {entry_id}: {e:#}");
+        (0, 0)
+    })
+}
+
 /// Builds the full record of one design. `revision` must have been read BEFORE `meta`
 /// was loaded, so an edit landing in between leaves the token older than the content
-/// (one harmless extra re-fetch) rather than newer (a missed edit).
+/// (one harmless extra re-fetch) rather than newer (a missed edit). `concave` is the
+/// design's `(tiers, placements)` count ([`concave_counts`]).
 pub(super) fn to_record(
     meta: &FullDiagramMeta,
     preview_material: Option<String>,
     revision: Revision,
+    (concave_tiers, concave_facets): (u32, u32),
 ) -> DesignRecord {
     let angle_settings = meta
         .angle_settings
@@ -169,6 +182,7 @@ pub(super) fn to_record(
             index: a.index.clone(),
             notes: a.notes.clone(),
             tool_line: a.tool_line.clone(),
+            tool: a.tool.clone(),
         })
         .collect();
     let attachments = meta
@@ -215,6 +229,8 @@ pub(super) fn to_record(
         shape_category: meta.shape_category.clone(),
         version: revision_token(&meta.url, revision),
         frosting: to_frosting_wire(&meta.frosting),
+        concave_tiers,
+        concave_facets,
     }
 }
 

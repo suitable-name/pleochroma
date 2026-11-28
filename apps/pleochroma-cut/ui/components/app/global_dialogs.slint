@@ -37,7 +37,7 @@ import { RiRangeBatchDialog } from "../ri_range_batch_dialog.slint";
 
 // Every modal dialog `app.slint` mounts that is driven entirely by a global model (no
 // `MainWindow`-local property or callback). `MaterialEditorDialog`, `PerformanceGraphDialog` and
-// `ExportDialog` are mounted here at window size, so a short Edit viewport cannot shrink them.
+// `ExportDialog` are mounted here at window size, so a short viewport cannot shrink them.
 // The window-close question and the `Toast` stay in `app.slint`, as they read `MainWindow`'s
 // own properties and callbacks.
 //
@@ -330,8 +330,8 @@ export component GlobalDialogsOverlay inherits Rectangle {
         z: 450;
     }
 
-    // The gem material editor (Live Render's Material actions, the Edit tab's material
-    // button). Mounted at window size, not inside a viewport: the Edit viewport can be only
+    // The gem material editor (the toolbar's Material actions, the Stone tab's material
+    // button). Mounted at window size, not inside a viewport: the viewport can be only
     // 170-260px tall in the narrow stack, which would size the dialog card from that.
     if ViewportModel.material_editor_open: MaterialEditorDialog {
         width: 100%;
@@ -360,7 +360,7 @@ export component GlobalDialogsOverlay inherits Rectangle {
         cancel => { PhysicscolorModel.color_conflict_resolved(false); }
     }
 
-    // The high-resolution render export dialog (Render & Output tab, the Live Render toolbar,
+    // The high-resolution render export dialog (the Render tab, the viewport's Export menu,
     // the header's export indicator). At window level, so its scrim dims the whole window.
     if ExportModel.is_open: ExportDialog {
         width: 100%;
@@ -368,7 +368,7 @@ export component GlobalDialogsOverlay inherits Rectangle {
         z: 400;
     }
 
-    // The tilt-performance chart, opened by both viewports' "Tilt Curve" pills. Mounted at
+    // The tilt-performance chart, opened by the viewport's "Tilt Curve" pill and the command bar. Mounted at
     // window size, like the material editor.
     if TiltModel.dialog_open: PerformanceGraphDialog {
         width: 100%;

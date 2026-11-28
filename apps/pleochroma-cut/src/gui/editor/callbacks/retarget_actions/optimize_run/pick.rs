@@ -132,6 +132,8 @@ mod tests {
             evaluations: 1,
             free_tiers: 1,
             keep_look: false,
+            look_fallback: false,
+            look_start: false,
             baseline,
         }
     }

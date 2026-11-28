@@ -174,16 +174,25 @@ fn the_halving_rule_splits_by_tiles_until_the_buffers_fit() {
 
 #[test]
 fn the_halving_rule_counts_the_fragment_slots() {
-    let packed = four_square_tiles(2);
+    // A 5 x 5 pixel leaf in each of two tiles: 25 slots of 16 bytes a leaf, 800 bytes for both.
+    // Everything else is smaller (the vertices 144 bytes, the reduction 400, the slot ids 200),
+    // so only the slot term decides where the batch halves.
+    let mut packed = PackedLeaves::default();
+    for tile in 0..2 {
+        push_leaf(&mut packed, [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0]]);
+        packed.tiles.push(10 + tile);
+        packed.tile_offsets.push(tile);
+    }
+    packed.tile_offsets.push(2);
     let plan = FragmentPlan::from_leaves(&packed, (8, 8));
-    // Four pixels a tile: 64 slot bytes a tile, 128 for both; the vertices need 72 and 144.
+    assert_eq!(plan.total, 50);
     let both = 0..2;
     assert_eq!(
-        split_into_batches(&packed, &plan, 144),
+        split_into_batches(&packed, &plan, 800),
         Some(std::iter::once(both).collect::<Vec<_>>())
     );
     assert_eq!(
-        split_into_batches(&packed, &plan, 143),
+        split_into_batches(&packed, &plan, 799),
         Some(vec![0..1, 1..2])
     );
 }
@@ -288,6 +297,69 @@ fn a_sub_batch_rebases_vertices_nodes_and_the_tile_csr() {
     assert_eq!(sub.nodes, packed.nodes[3..9].to_vec());
     // The whole range is the batch itself.
     assert_eq!(sub_batch(&packed, 0..4), Some(packed));
+}
+
+#[test]
+fn a_leaf_edge_on_a_cell_boundary_does_not_reach_into_the_next_pixel() {
+    // The cell of pixel `k` is `[k - 0.5, k + 0.5)`: a leaf cut at the tile edges `-0.5` and
+    // `15.5` covers exactly the 16 x 16 pixels of its tile.
+    let mut packed = PackedLeaves::default();
+    push_leaf(&mut packed, [[-0.5, -0.5], [15.5, -0.5], [15.5, 15.5]]);
+    let plan = FragmentPlan::from_leaves(&packed, (32, 32));
+    assert_eq!(plan.pixel_rects, vec![[0, 0, 16, 16]]);
+    assert_eq!(plan.total, 256);
+}
+
+#[test]
+fn a_tile_range_without_leaves_is_a_header_less_piece() {
+    // Tile 0 holds no leaf: a split can hand the backend a range with nothing to upload, which
+    // `shade_into_slots` skips.
+    let mut packed = PackedLeaves::default();
+    push_leaf(&mut packed, [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]);
+    push_leaf(&mut packed, [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]);
+    packed.tiles.extend([10, 11, 12]);
+    packed.tile_offsets.extend([0, 0, 1, 2]);
+    let plan = FragmentPlan::from_leaves(&packed, (8, 8));
+    assert_eq!(
+        split_into_batches(&packed, &plan, 1),
+        None,
+        "a limit below one tile declines"
+    );
+    let empty = sub_batch(&packed, 0..1).expect("tile 0 exists");
+    assert_eq!(empty.headers, &[] as &[GpuLeafHeader]);
+    assert_eq!(empty.tile_offsets, vec![0, 0]);
+    // Two leaves need 144 vertex bytes, so a 100-byte limit halves the batch down to one leaf
+    // tile each; the leaf-less tile stays a range of its own.
+    let ranges = split_into_batches(&packed, &plan, 100).expect("fits in pieces");
+    assert_eq!(ranges, vec![0..1, 1..2, 2..3]);
+    assert!(
+        sub_batch(&packed, ranges[0].clone()).is_some_and(|piece| piece.headers.is_empty()),
+        "the split produces a leaf-less range"
+    );
+}
+
+#[test]
+fn a_falling_tile_offset_table_is_refused_not_wrapped() {
+    let mut packed = four_square_tiles(2);
+    packed.tile_offsets = vec![0, 2, 1];
+    assert_eq!(sub_batch(&packed, 1..2), None);
+}
+
+#[test]
+fn a_saturated_plan_gives_no_csr_instead_of_an_overflow() {
+    let plan = FragmentPlan {
+        first_fragment: vec![u32::MAX - 1, u32::MAX],
+        pixel_rects: vec![[0, 0, 2, 2]],
+        total: u32::MAX,
+    };
+    assert_eq!(PixelCsr::try_from_plan(&plan), None);
+    assert_eq!(
+        PixelCsr::from_plan(&plan),
+        PixelCsr {
+            offsets: vec![0],
+            ..PixelCsr::default()
+        }
+    );
 }
 
 /// Parses and validates the reduction kernel; returns the bindings its entry point reaches.
@@ -412,8 +484,8 @@ fn the_gpu_reduction_equals_the_cpu_sum_bit_for_bit() {
         Ok(ctx) => ctx,
         Err(error) => {
             assert!(
-                std::env::var(REQUIRE_GPU_ENV).is_err(),
-                "{REQUIRE_GPU_ENV} is set but no adapter is available: {error:?}"
+                !std::env::var(REQUIRE_GPU_ENV).is_ok_and(|value| value == "1"),
+                "{REQUIRE_GPU_ENV}=1 but no adapter is available: {error:?}"
             );
             eprintln!("skipping the GPU reduction test: no adapter ({error:?})");
             return;
@@ -450,8 +522,8 @@ fn the_beam_caches_die_with_the_last_context_clone() {
         Ok(ctx) => ctx,
         Err(error) => {
             assert!(
-                std::env::var(REQUIRE_GPU_ENV).is_err(),
-                "{REQUIRE_GPU_ENV} is set but no adapter is available: {error:?}"
+                !std::env::var(REQUIRE_GPU_ENV).is_ok_and(|value| value == "1"),
+                "{REQUIRE_GPU_ENV}=1 but no adapter is available: {error:?}"
             );
             eprintln!("skipping the beam caches lifetime test: no adapter ({error:?})");
             return;
@@ -488,8 +560,8 @@ fn pieces_of_different_sizes_reuse_one_reduction_buffer_set() {
         Ok(ctx) => ctx,
         Err(error) => {
             assert!(
-                std::env::var(REQUIRE_GPU_ENV).is_err(),
-                "{REQUIRE_GPU_ENV} is set but no adapter is available: {error:?}"
+                !std::env::var(REQUIRE_GPU_ENV).is_ok_and(|value| value == "1"),
+                "{REQUIRE_GPU_ENV}=1 but no adapter is available: {error:?}"
             );
             eprintln!("skipping the reduction reuse test: no adapter ({error:?})");
             return;
@@ -538,8 +610,8 @@ fn the_renderer_lock_is_free_during_the_reduction_readback() {
     let backend = GpuBackend::acquire();
     if backend.adapter_label().is_none() {
         assert!(
-            std::env::var(REQUIRE_GPU_ENV).is_err(),
-            "{REQUIRE_GPU_ENV} is set but no adapter is available"
+            !std::env::var(REQUIRE_GPU_ENV).is_ok_and(|value| value == "1"),
+            "{REQUIRE_GPU_ENV}=1 but no adapter is available"
         );
         eprintln!("skipping the lock test: no adapter");
         return;
@@ -583,8 +655,8 @@ fn the_compact_fragment_entry_equals_the_frame_entry_in_batch_order() {
     let backend = GpuBackend::acquire();
     if backend.adapter_label().is_none() {
         assert!(
-            std::env::var(REQUIRE_GPU_ENV).is_err(),
-            "{REQUIRE_GPU_ENV} is set but no adapter is available"
+            !std::env::var(REQUIRE_GPU_ENV).is_ok_and(|value| value == "1"),
+            "{REQUIRE_GPU_ENV}=1 but no adapter is available"
         );
         eprintln!("skipping the compact fragment test: no adapter");
         return;

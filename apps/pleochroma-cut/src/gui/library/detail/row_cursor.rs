@@ -74,7 +74,7 @@ pub(super) fn setup_row_cursor_callback(ui: &MainWindow) {
     ui.global::<CuttingTableModel>()
         .on_split_indices(|text| ModelRc::new(VecModel::from(split_indices(&text))));
 
-    // A click on a step's note: the Edit view with that tier selected and shown in the Tier
+    // A click on a step's note: the Design place with that tier selected and shown in the Tier
     // form (tier table and inspector unfolded, the tier editor pane), and the viewport given
     // back to the editor's design (`commands::show_tier`).
     let ui_weak = ui.as_weak();
@@ -197,6 +197,6 @@ mod tests {
             .collect();
         assert_eq!(chips, ["4", "56", "64", "116"]);
         assert_eq!(super::split_indices("Table").len(), 1);
-        assert!(super::split_indices("").is_empty());
+        assert_eq!(super::split_indices(""), [] as [slint::SharedString; 0]);
     }
 }

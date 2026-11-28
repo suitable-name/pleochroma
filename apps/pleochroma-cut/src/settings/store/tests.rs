@@ -330,27 +330,32 @@ fn missing_solid_view_mode_key_defaults_to_solid() {
 }
 
 #[test]
-fn live_view_mode_round_trips_through_save_and_load() {
-    let dir = TempDir::new("live-view-mode");
+fn retired_view_and_dock_keys_are_ignored_on_load() {
+    let dir = TempDir::new("retired-view-keys");
     let path = dir.path().join("settings.toml");
-
-    let mut solid = SettingsFile::default();
-    solid.settings.live_view_mode = 0;
-    save(&path, &solid).unwrap();
-    assert_eq!(load_or_default(&path).settings.live_view_mode, 0);
-
-    let mut traced = SettingsFile::default();
-    traced.settings.live_view_mode = 1;
-    save(&path, &traced).unwrap();
-    assert_eq!(load_or_default(&path).settings.live_view_mode, 1);
+    std::fs::write(
+        &path,
+        "[settings]\nexposure = 1.5\nlive_view_mode = 1\nparameters_dock_open = false\nparameters_dock_tab = 2\n",
+    )
+    .unwrap();
+    let loaded = load_or_default(&path).settings;
+    assert!((loaded.exposure - 1.5).abs() < f32::EPSILON);
+    assert!(!loaded.design_panel_folded, "the panel starts expanded");
+    assert_eq!(loaded.design_panel_tab, 0, "on the Tiers tab");
 }
 
 #[test]
-fn missing_live_view_mode_key_defaults_to_path_traced() {
-    let dir = TempDir::new("live-view-mode-missing-key");
+fn the_design_panel_state_round_trips_through_save_and_load() {
+    let dir = TempDir::new("design-panel-state");
     let path = dir.path().join("settings.toml");
-    std::fs::write(&path, "[settings]\nexposure = 1.0\n").unwrap();
-    assert_eq!(load_or_default(&path).settings.live_view_mode, 1);
+
+    let mut file = SettingsFile::default();
+    file.settings.design_panel_folded = true;
+    file.settings.design_panel_tab = 3;
+    save(&path, &file).unwrap();
+    let loaded = load_or_default(&path).settings;
+    assert!(loaded.design_panel_folded);
+    assert_eq!(loaded.design_panel_tab, 3);
 }
 
 #[test]

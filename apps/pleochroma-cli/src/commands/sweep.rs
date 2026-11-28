@@ -92,7 +92,8 @@ fn shown_metrics(tilt: bool) -> Vec<SweepMetric> {
         .collect()
 }
 
-/// The count of facet warnings of a row, or `-` for a row that is not a stone.
+/// The count of problem facets (vanishing or undersized) of a row, or `-` for a row that is not
+/// a stone.
 fn warning_cell(row: &SweepRow) -> String {
     row.metrics.map_or_else(
         || "-".to_string(),
@@ -104,7 +105,7 @@ fn warning_cell(row: &SweepRow) -> String {
 fn rows_table(outcome: &SweepOutcome, metrics: &[SweepMetric]) -> String {
     let mut headers = vec!["Angle", "Now"];
     headers.extend(metrics.iter().copied().map(SweepMetric::column_title));
-    headers.extend(["Warn", "Notes"]);
+    headers.extend(["Prob. Facets", "Notes"]);
     let mut aligns = vec![Align::Right, Align::Left];
     aligns.extend(metrics.iter().map(|_| Align::Right));
     aligns.extend([Align::Right, Align::Left]);
@@ -208,6 +209,9 @@ fn row_json(row: &SweepRow, metrics: &[SweepMetric]) -> Value {
             json_optional(metric.value(row), FIGURE_DECIMALS),
         );
     }
+    // The key stays `facet_warnings` although the CSV column and the table header say
+    // `problem_facets` / "Prob. Facets" for the same number: renaming a JSON key breaks the
+    // scripts that read it.
     figures.insert(
         "facet_warnings".to_string(),
         row.metrics

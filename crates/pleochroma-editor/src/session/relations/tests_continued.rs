@@ -1,4 +1,12 @@
 #[test]
+fn the_orbit_warning_appears_only_when_the_order_does_not_divide_the_gear() {
+    let mut session = EditorSession::fresh();
+    assert_eq!(session.orbit_step_warning(), None, "96 teeth, order 8");
+    session.design.meta.symmetry_order = 7;
+    assert!(session.orbit_step_warning().is_some(), "96 teeth, order 7");
+}
+
+#[test]
 fn a_pavilion_tier_keeps_its_side_through_a_relation() {
     let mut session = EditorSession::fresh();
     for (index, (name, angle)) in [("P1", -40.0), ("P2", -38.0)].into_iter().enumerate() {
@@ -151,10 +159,7 @@ fn the_notice_text_is_plain_english() {
             .to_string()
             .starts_with("P2 (was P2 = P1 - 2) no longer follows")
     );
-    let error = SessionEditError::from(EditError {
-        index: 3,
-        tier_count: 2,
-    });
+    let error = SessionEditError::from(EditError::at(3, 2));
     assert_eq!(
         error.to_string(),
         "tier index 3 out of range (schedule has 2 tier(s))"

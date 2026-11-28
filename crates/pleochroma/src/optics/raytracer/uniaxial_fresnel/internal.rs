@@ -4,12 +4,11 @@
 //! solve, including genuine total-internal-reflection (evanescent) cases.
 
 use super::{
-    complex::{CVec3, Cplx},
+    complex::Cplx,
     frame::{
-        ModeFields, UniaxialFrame, extraordinary_mode_fields, ordinary_mode_fields, poynting_z,
-        uniaxial_q_roots,
+        FrameMode, UniaxialFrame, extraordinary_frame_mode, ordinary_frame_mode, uniaxial_q_roots,
     },
-    linalg::{solve4, tangential_components},
+    linalg::solve2,
 };
 use glam::Vec3;
 
@@ -53,66 +52,48 @@ pub(crate) struct InternalPolarizationSolution {
     /// wirings take the next mode label from `apply_internal_mode_coupling`'s
     /// Poynting-weighted split instead, so bounce dispatch does not read these. The GPU
     /// parity check `renderer::gpu::transport_check::p2_uniaxial_fresnel` does.
-    #[cfg_attr(
-        not(feature = "gpu"),
-        expect(
-            dead_code,
-            reason = "validated reflected-mode-axis data, not wired into any bounce \
-                      dispatch -- see doc comment above; read by the gpu-feature-gated \
-                      Tier 2 parity check"
-        )
-    )]
+    #[cfg(all(feature = "gpu", any(test, feature = "gpu-self-test")))]
     pub o_hat: Vec3,
-    #[cfg_attr(
-        not(feature = "gpu"),
-        expect(
-            dead_code,
-            reason = "validated reflected-mode-axis data, not wired into any bounce \
-                      dispatch -- see o_hat's doc comment"
-        )
-    )]
+    #[cfg(all(feature = "gpu", any(test, feature = "gpu-self-test")))]
     pub e_hat: Vec3,
 }
 
+/// The two continuity rows of one crystal mode against the isotropic exit side with normal
+/// component `q_t` (`inv_n2_sq` is `1 / n2^2`): the `s` and `p` isotropic amplitudes are
+/// eliminated.
+fn exit_rows(mode: &FrameMode, q_t: Cplx, inv_n2_sq: f32) -> [Cplx; 2] {
+    let comps = mode.comps;
+    [
+        comps[2] + q_t * comps[1],
+        comps[0] - (q_t * comps[3]).scale(inv_n2_sq),
+    ]
+}
+
+/// Solves the crystal-to-air event as a 2x2 system for the two reflected crystal modes.
+///
+/// The isotropic exit modes have the tangential components `(0, 1, -q_t, 0)` (s) and
+/// `(q_t / n2^2, 0, 0, 1)` (p); eliminating their amplitudes from the four continuity equations
+/// leaves two equations for `r_o` and `r_e`, and the transmitted amplitudes are then the `E_s`
+/// and `H_s` components of the crystal-side field.
 #[must_use]
-#[expect(
-    clippy::similar_names,
-    reason = "ordinary/extraordinary and s/p pairs (f_o_bwd/f_e_bwd, es_t/ep_t, flux_ro/flux_re, flux_ts/flux_tp) are the established mode names"
-)]
 pub(crate) fn internal_solve(
     n_mode_inc: f32,
     n_o: f32,
     n_e: f32,
-    c_axis: Vec3,
+    _c_axis: Vec3,
     frame: &UniaxialFrame,
     incident_is_ordinary: bool,
 ) -> InternalPolarizationSolution {
     let k_tan = n_mode_inc * frame.sin_i;
     let roots = uniaxial_q_roots(n_o, n_e, frame, k_tan);
 
-    let f_inc = if incident_is_ordinary {
-        ordinary_mode_fields(n_o, c_axis, frame.that, frame.zhat, k_tan, roots.qo_plus)
+    let inc = if incident_is_ordinary {
+        ordinary_frame_mode(n_o, frame, k_tan, roots.qo_plus)
     } else {
-        extraordinary_mode_fields(
-            n_o,
-            n_e,
-            c_axis,
-            frame.that,
-            frame.zhat,
-            k_tan,
-            roots.qe_plus,
-        )
+        extraordinary_frame_mode(n_o, n_e, frame, k_tan, roots.qe_plus)
     };
-    let f_o_bwd = ordinary_mode_fields(n_o, c_axis, frame.that, frame.zhat, k_tan, roots.qo_minus);
-    let f_e_bwd = extraordinary_mode_fields(
-        n_o,
-        n_e,
-        c_axis,
-        frame.that,
-        frame.zhat,
-        k_tan,
-        roots.qe_minus,
-    );
+    let ord_bwd = ordinary_frame_mode(n_o, frame, k_tan, roots.qo_minus);
+    let ext_bwd = extraordinary_frame_mode(n_o, n_e, frame, k_tan, roots.qe_minus);
 
     // Isotropic exit side (n2 = 1), forward (away from interface, into air).
     let n2 = 1.0f32;
@@ -125,63 +106,31 @@ pub(crate) fn internal_solve(
             im: zeta.mul_add(zeta, -1.0).sqrt(),
         }
     };
-    let k_iso = CVec3::wavevector(frame.that, frame.zhat, k_tan, cos_t.scale(n2));
-    let s_axis_c = CVec3::from_real(frame.s_axis);
-    let es_t = s_axis_c;
-    let hs_t = k_iso.cross(es_t);
-    let ep_t = k_iso.cross(s_axis_c).scale_real(-1.0 / (n2 * n2));
-    let hp_t = k_iso.cross(ep_t);
-    let f_s_t = ModeFields {
-        k: k_iso,
-        e: es_t,
-        h: hs_t,
-    };
-    let f_p_t = ModeFields {
-        k: k_iso,
-        e: ep_t,
-        h: hp_t,
-    };
+    let q_t = cos_t.scale(n2);
+    let inv_n2_sq = 1.0 / (n2 * n2);
 
-    let inc_c = tangential_components(&f_inc, frame.that, frame.s_axis);
-    let eo_c = tangential_components(&f_o_bwd, frame.that, frame.s_axis);
-    let ee_c = tangential_components(&f_e_bwd, frame.that, frame.s_axis);
-    let es_c = tangential_components(&f_s_t, frame.that, frame.s_axis);
-    let ep_c = tangential_components(&f_p_t, frame.that, frame.s_axis);
-
-    let mut a = [[Cplx::ZERO; 4]; 4];
-    let mut b = [Cplx::ZERO; 4];
-    for i in 0..4 {
-        a[i] = [
-            eo_c[i],
-            ee_c[i],
-            Cplx::ZERO.sub(es_c[i]),
-            Cplx::ZERO.sub(ep_c[i]),
-        ];
-        b[i] = Cplx::ZERO.sub(inc_c[i]);
-    }
-    let sol = solve4(a, b);
-    let [r_o, r_e, t_s, t_p] = sol;
-
-    let flux_ro = poynting_z(&f_o_bwd, Cplx::re(1.0), frame.zhat).abs();
-    let flux_re = poynting_z(&f_e_bwd, Cplx::re(1.0), frame.zhat).abs();
-    let flux_ts = poynting_z(&f_s_t, Cplx::re(1.0), frame.zhat).abs();
-    let flux_tp = poynting_z(&f_p_t, Cplx::re(1.0), frame.zhat).abs();
-    let flux_inc = poynting_z(&f_inc, Cplx::re(1.0), frame.zhat).abs();
-
-    let o_hat = f_o_bwd.e.re.normalize_or_zero();
-    let e_hat = f_e_bwd.e.re.normalize_or_zero();
+    let rows_ord = exit_rows(&ord_bwd, q_t, inv_n2_sq);
+    let rows_ext = exit_rows(&ext_bwd, q_t, inv_n2_sq);
+    let rows_inc = exit_rows(&inc, q_t, inv_n2_sq);
+    let refl = solve2(
+        [[rows_ord[0], rows_ext[0]], [rows_ord[1], rows_ext[1]]],
+        [Cplx::ZERO.sub(rows_inc[0]), Cplx::ZERO.sub(rows_inc[1])],
+    );
+    let flux_exit = 0.5 * q_t.re.abs();
 
     InternalPolarizationSolution {
-        r_o,
-        r_e,
-        t_s,
-        t_p,
-        flux_ro,
-        flux_re,
-        flux_ts,
-        flux_tp,
-        flux_inc,
-        o_hat,
-        e_hat,
+        r_o: refl[0],
+        r_e: refl[1],
+        t_s: inc.comps[1] + refl[0] * ord_bwd.comps[1] + refl[1] * ext_bwd.comps[1],
+        t_p: inc.comps[3] + refl[0] * ord_bwd.comps[3] + refl[1] * ext_bwd.comps[3],
+        flux_ro: ord_bwd.flux().abs(),
+        flux_re: ext_bwd.flux().abs(),
+        flux_ts: flux_exit,
+        flux_tp: flux_exit * inv_n2_sq,
+        flux_inc: inc.flux().abs(),
+        #[cfg(all(feature = "gpu", any(test, feature = "gpu-self-test")))]
+        o_hat: ord_bwd.e_world(frame).normalize_or_zero(),
+        #[cfg(all(feature = "gpu", any(test, feature = "gpu-self-test")))]
+        e_hat: ext_bwd.e_world(frame).normalize_or_zero(),
     }
 }

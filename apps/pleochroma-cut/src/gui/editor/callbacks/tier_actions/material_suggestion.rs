@@ -17,7 +17,7 @@ use crate::{
         editor::{
             loading,
             state::EditorState,
-            view::{SolidLastSolved, refresh_editor_panel_stale, submit_preview_replan},
+            view::{SolidLastSolved, refresh_editor_panel_finish_only, submit_preview_replan},
         },
         show_toast,
         solid_preview::preview_state::SolidPreviewState,
@@ -57,7 +57,7 @@ pub(in crate::gui::editor) fn setup_material_suggestion_accept_callback(
                 material: Box::new(material),
             }) {
                 Ok(()) => {
-                    refresh_editor_panel_stale(&ui, &render_ctx, &st, &BTreeSet::new());
+                    refresh_editor_panel_finish_only(&ui, &render_ctx, &mut st);
                     // Material-only: geometry is unchanged, only the critical-angle
                     // overlay (which depends on n_D) needs a fresh render.
                     submit_preview_replan(

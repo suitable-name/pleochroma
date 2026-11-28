@@ -42,7 +42,7 @@ use pleochroma_web_core::{
     solve::{OptimizeParams, SolveRequest, SolveResponse, design_to_toml},
     solve_error::SolveError,
 };
-use slint::{ComponentHandle, ModelRc, VecModel};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 
 /// A finished result waiting for Apply.
@@ -109,6 +109,7 @@ fn build_params(
         }),
         lighting_preset_index,
         starts: 1,
+        keep_look: model.get_keep_look(),
     })
 }
 
@@ -231,6 +232,7 @@ fn run(ctx: &Ctx) {
     model.set_result_stale(false);
     model.set_running(true);
     model.set_status(optimize_start_status(defaulted_ri).into());
+    model.set_look_note(SharedString::new());
     model.set_status_is_problem(false);
     model.set_progress(-1.0);
     model.set_can_apply(false);
@@ -282,7 +284,11 @@ fn finish_run(
     model.set_progress(-1.0);
     match result {
         Ok(SolveResponse::Optimized(data)) => {
-            show_outcome(ctx, &model, design, generation, data.to_outcome());
+            let look = LookInfo {
+                keep_look: data.keep_look,
+                note: look_note(data.look_label.as_deref(), &data.look_lines),
+            };
+            show_outcome(ctx, &model, design, generation, data.to_outcome(), &look);
         }
         Ok(SolveResponse::AnalysisFailed {
             message,
@@ -340,6 +346,47 @@ fn finish_run(
     }
 }
 
+/// What a finished run says about the design's look.
+struct LookInfo {
+    /// The run searched in keep-look mode.
+    keep_look: bool,
+    /// The look note under the result text, empty for none.
+    note: String,
+}
+
+/// The look note: the badge label, then what changed (a changed look only), or the label alone.
+fn look_note(label: Option<&str>, lines: &[String]) -> String {
+    match label {
+        None => String::new(),
+        Some(label) if lines.is_empty() => label.to_owned(),
+        Some(label) => format!("{label}: {}", lines.join("; ")),
+    }
+}
+
+/// The result text of a finished search. A keep-look run that found nothing says that no
+/// better design keeps the look, and how to let Optimize reshape it; one that changed tiers
+/// says it keeps the look.
+fn outcome_text(outcome: &OptimizeOutcome, look: &LookInfo) -> String {
+    let text = optimize_status_text(outcome);
+    if !look.keep_look {
+        return text;
+    }
+    if outcome.changes.is_empty() {
+        let note = if outcome.cancelled {
+            " (cancelled -- showing the best partial result found before the checkpoint fired)"
+        } else {
+            ""
+        };
+        return format!(
+            "No better design keeps this look in {} evaluation{}. Turn off Keep the Design's \
+             Look to let Optimize reshape it. No meets were relaxed.{note}",
+            outcome.evaluations,
+            if outcome.evaluations == 1 { "" } else { "s" },
+        );
+    }
+    format!("{text} It keeps the design's look.")
+}
+
 /// The result table, the change rows and Apply for a finished search.
 fn show_outcome(
     ctx: &Ctx,
@@ -347,6 +394,7 @@ fn show_outcome(
     design: &Design,
     generation: u64,
     outcome: OptimizeOutcome,
+    look: &LookInfo,
 ) {
     let stale = ctx.state.borrow().generation() != Some(generation);
     let no_net_improvement =
@@ -354,12 +402,13 @@ fn show_outcome(
     let status = if no_net_improvement {
         format!(
             "No net improvement at full tilt fidelity -- not recommended ({})",
-            optimize_status_text(&outcome)
+            outcome_text(&outcome, look)
         )
     } else {
-        optimize_status_text(&outcome)
+        outcome_text(&outcome, look)
     };
     model.set_status(status.as_str().into());
+    model.set_look_note(look.note.as_str().into());
     model.set_status_is_problem(no_net_improvement);
     model.set_result_rows(ModelRc::new(VecModel::from(
         optimize_result_rows(&outcome)

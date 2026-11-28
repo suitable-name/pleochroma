@@ -419,11 +419,15 @@ pub fn design_record_at(
             index: "96".to_string(),
             notes: String::new(),
             tool_line: None,
+            tool: None,
         }],
         attachments: Vec::new(),
         version: revision_token(url, revision),
         // Unfrosted; the frosting tests set their own.
         frosting: Vec::new(),
+        // A planar design.
+        concave_tiers: 0,
+        concave_facets: 0,
     }
 }
 

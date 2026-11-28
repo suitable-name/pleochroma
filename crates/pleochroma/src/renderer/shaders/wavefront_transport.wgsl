@@ -80,6 +80,8 @@
 // modest amount of recomputed ALU (a handful of dispersion evaluations and band
 // summations per bounce) for a meaningfully smaller ray-state buffer and simpler
 // generate/bounce kernels. Revisit if profiling shows this recomputation dominates.
+// The observer direction is the exception: it is stored in the `.w` lanes of `ray_origin`,
+// `ray_dir` and `ray_k` (bindings 16-18), so no bounce regenerates the camera ray.
 struct WavefrontParams {
     chunk_rays: u32,
     active_count: u32,
@@ -89,6 +91,10 @@ struct WavefrontParams {
 
 @group(0) @binding(15) var<uniform> wf_params: WavefrontParams;
 
+// Bindings 16-18 hold the ray's origin, direction and wave vector in `.xyz`. Their `.w`
+// lanes carry the observer direction (the reversed camera ray direction): `ray_origin.w`,
+// `ray_dir.w` and `ray_k.w` are its x, y and z. `wavefront_generate` writes it and
+// `wavefront_bounce` reads it and writes it back unchanged.
 @group(0) @binding(16) var<storage, read_write> ray_origin: array<vec4<f32>>;
 @group(0) @binding(17) var<storage, read_write> ray_dir: array<vec4<f32>>;
 @group(0) @binding(18) var<storage, read_write> ray_k: array<vec4<f32>>;
@@ -179,9 +185,10 @@ fn wavefront_generate(@builtin(global_invocation_id) gid: vec3<u32>) {
     // `transport_generate_ray`'s doc comment (`shaders/transport_bounce/`).
     let gen = transport_generate_ray(idx);
 
-    ray_origin[idx] = vec4<f32>(gen.origin, 0.0);
-    ray_dir[idx] = vec4<f32>(gen.dir, 0.0);
-    ray_k[idx] = vec4<f32>(gen.dir, 0.0);
+    let observer = -gen.dir;
+    ray_origin[idx] = vec4<f32>(gen.origin, observer.x);
+    ray_dir[idx] = vec4<f32>(gen.dir, observer.y);
+    ray_k[idx] = vec4<f32>(gen.dir, observer.z);
     ray_prev_plane_normal[idx] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     // Every ray starts outside the gem, ordinary-mode, no previous plane normal, not
     // escaped -- ALIVE is the only bit set, mirroring `transport_main`'s own initial
@@ -242,7 +249,7 @@ fn wavefront_bounce(
     }
     let ray_idx = active_ray_indices[active_pos];
 
-    var lambdas: array<f32, 8>;
+    var lambdas = array<f32, 8>();
     for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
         lambdas[k] = ray_lambdas[ray_idx * 8u + k];
     }
@@ -250,15 +257,20 @@ fn wavefront_bounce(
     // See `transport_hoist_ray_constants`'s own doc comment: recomputed fresh every
     // bounce round from this ray's own stored `lambdas`, rather than stored.
     let rc = transport_hoist_ray_constants(lambdas);
-    // The megakernel's `observer = -gen.dir` (`spectral_transport.wgsl`): recomputed from
-    // this ray's own deterministic generation rather than stored, like `rc`.
-    // This call also binds the ray's estimator (`collect_bind`), so it must come before
+    // Binds the ray's estimator (`collect_bind`); it must come before
     // `transport_bounce_step`.
-    let observer = -transport_generate_ray(ray_idx).dir;
+    collect_bind(params.write_debug_buffers);
 
-    var current_origin = ray_origin[ray_idx].xyz;
-    var current_dir = ray_dir[ray_idx].xyz;
-    var current_k = ray_k[ray_idx].xyz;
+    let origin4 = ray_origin[ray_idx];
+    let dir4 = ray_dir[ray_idx];
+    let k4 = ray_k[ray_idx];
+    // The megakernel's `observer = -gen.dir` (`spectral_transport.wgsl`): the camera ray's
+    // reversed direction, carried in the `.w` lanes of `ray_origin`, `ray_dir` and `ray_k`.
+    let observer = vec3<f32>(origin4.w, dir4.w, k4.w);
+
+    var current_origin = origin4.xyz;
+    var current_dir = dir4.xyz;
+    var current_k = k4.xyz;
     var prev_plane_normal = ray_prev_plane_normal[ray_idx].xyz;
     let flags = ray_flags[ray_idx];
     var inside_gem = (flags & RAY_FLAG_INSIDE_GEM) != 0u;
@@ -266,11 +278,11 @@ fn wavefront_bounce(
     var have_prev_plane_normal = (flags & RAY_FLAG_HAVE_PREV_PLANE_NORMAL) != 0u;
     var path_escaped = (flags & RAY_FLAG_PATH_ESCAPED) != 0u;
 
-    var stokes: array<vec4<f32>, 8>;
-    var radiance: array<f32, 8>;
-    var path_pdf: array<f32, 8>;
-    var split_radiance: array<f32, 8>;
-    var compat: array<u32, 8>;
+    var stokes = array<vec4<f32>, 8>();
+    var radiance = array<f32, 8>();
+    var path_pdf = array<f32, 8>();
+    var split_radiance = array<f32, 8>();
+    var compat = array<u32, 8>();
     for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
         stokes[k] = ray_stokes[ray_idx * 8u + k];
         radiance[k] = ray_radiance[ray_idx * 8u + k];
@@ -304,9 +316,9 @@ fn wavefront_bounce(
     }
 
     // Still alive: write the mutated state back for the next bounce round.
-    ray_origin[ray_idx] = vec4<f32>(current_origin, 0.0);
-    ray_dir[ray_idx] = vec4<f32>(current_dir, 0.0);
-    ray_k[ray_idx] = vec4<f32>(current_k, 0.0);
+    ray_origin[ray_idx] = vec4<f32>(current_origin, observer.x);
+    ray_dir[ray_idx] = vec4<f32>(current_dir, observer.y);
+    ray_k[ray_idx] = vec4<f32>(current_k, observer.z);
     ray_prev_plane_normal[ray_idx] = vec4<f32>(prev_plane_normal, 0.0);
     var new_flags = RAY_FLAG_ALIVE;
     if (inside_gem) {
@@ -427,11 +439,11 @@ fn wavefront_finalize_survivors(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let ray_idx = active_ray_indices[active_pos];
 
-    var radiance: array<f32, 8>;
-    var path_pdf: array<f32, 8>;
-    var split_radiance: array<f32, 8>;
-    var compat: array<u32, 8>;
-    var lambdas: array<f32, 8>;
+    var radiance = array<f32, 8>();
+    var path_pdf = array<f32, 8>();
+    var split_radiance = array<f32, 8>();
+    var compat = array<u32, 8>();
+    var lambdas = array<f32, 8>();
     for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
         radiance[k] = ray_radiance[ray_idx * 8u + k];
         path_pdf[k] = ray_path_pdf[ray_idx * 8u + k];

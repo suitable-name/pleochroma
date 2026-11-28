@@ -22,16 +22,21 @@
 use super::{
     NEG,
     dp_capped::run_order_dp_capped,
-    pareto::pareto_front,
+    pareto::{pareto_front, sanitize},
     piece::{Grid, PieceTable},
-    rank::{best_layout, least_contributing_design, most_used_design, pool_without},
+    rank::{
+        best_layout_valued, least_contributing_design, most_used_design, pool_without,
+        second_least_contributing_design,
+    },
     tree::{Bar, Leaf, Slab, Tree, layout_from_tree},
     types::{CandidateDesign, CutOrder, LayoutGroup, PlanProgress, RoughLayout},
+    uniform::best_uniform_designs,
 };
 
-/// A stored argmax (a run length) as one byte.
-fn arg_byte(value: usize) -> u8 {
-    u8::try_from(value).expect("a run is at most 48 cells")
+/// A stored run length or stone budget as one byte (a run is at most 48 cells, a budget at
+/// most 99).
+pub(super) fn arg_byte(value: usize) -> u8 {
+    u8::try_from(value).expect("a run is at most 48 cells and a stone budget at most 99")
 }
 
 /// The number of leave-one-out alternative rounds.
@@ -352,7 +357,7 @@ pub fn plan_alternatives_lanes(
         let layouts = plan_rough_for_order(grid, &table, &pool, best.cut_order, &mut |_| {
             on_progress(progress)
         })?;
-        let Some(next) = best_layout(&layouts).cloned() else {
+        let Some(next) = best_layout_valued(&layouts, designs).cloned() else {
             break;
         };
         current = next;
@@ -363,6 +368,54 @@ pub fn plan_alternatives_lanes(
         total: ALTERNATIVE_ROUNDS,
     };
     on_progress(done).then_some(groups)
+}
+
+/// The designs [`plan_single_designs`] solves a DP for.
+pub const SINGLE_DESIGN_DPS: usize = 3;
+
+/// The best staged layouts of single designs, for a design cap of one.
+///
+/// The design-cap chain ends in the one design the mixed layout drops towards, so a design that
+/// is second best in every piece is never solved on its own: only its equal-cell grids reach
+/// the list. This pass solves the best `count` designs of the equal-cell scan
+/// ([`best_uniform_designs`]) each alone: one piece table over that design and the six cut
+/// orders, one [`LayoutGroup`] per design whose pool is that design. The list ranks them with
+/// everything else, so a design the chain missed can win with its staged layout.
+///
+/// `designs` is the sanitised catalogue. Each table is built on `lanes` scoped threads and the
+/// result does not depend on that count. Reports [`PlanProgress::Alternatives`] (`done` of the
+/// designs solved); `None` when `on_progress` cancels.
+pub fn plan_single_designs(
+    grid: &Grid,
+    designs: &[CandidateDesign],
+    count: usize,
+    lanes: usize,
+    on_progress: &mut dyn FnMut(PlanProgress) -> bool,
+) -> Option<Vec<LayoutGroup>> {
+    let front = pareto_front(designs);
+    let chosen = best_uniform_designs(&grid.rough, &grid.settings, &front, count);
+    let total = chosen.len();
+    let mut groups = Vec::with_capacity(total);
+    for (round, design) in chosen.into_iter().enumerate() {
+        let label = PlanProgress::Alternatives { done: round, total };
+        if !on_progress(label) {
+            return None;
+        }
+        let pool = vec![design];
+        let table = build_piece_table_quiet(grid, &pool, lanes, on_progress, label)?;
+        let mut layouts = Vec::new();
+        for order in CutOrder::ALL {
+            layouts.extend(plan_rough_for_order(
+                grid,
+                &table,
+                &pool,
+                order,
+                &mut |_| on_progress(label),
+            )?);
+        }
+        groups.push(LayoutGroup { pool, layouts });
+    }
+    on_progress(PlanProgress::Alternatives { done: total, total }).then_some(groups)
 }
 
 /// Build a piece table, re-labelling its per-plane progress as `label`.
@@ -387,7 +440,8 @@ pub(super) fn build_piece_table_quiet(
 /// per round, so the chain ends after at most `best.design_count() - max_designs` rounds.
 /// Nothing runs when `best` is already within the cap.
 ///
-/// `designs` is the sanitised catalogue (sorted by `entry_id`). Each round's tables are built
+/// `designs` is the FULL candidate list; it is sanitised internally, so any input order gives
+/// the same result. Each round's tables are built
 /// on `lanes` scoped threads and the result does not depend on that count. Reports
 /// [`PlanProgress::Alternatives`] (`done` of the rounds needed at the start) and relabels the
 /// round's own events as that; `None` when `on_progress` cancels.
@@ -399,6 +453,57 @@ pub fn plan_design_cap(
     lanes: usize,
     on_progress: &mut dyn FnMut(PlanProgress) -> bool,
 ) -> Option<Vec<LayoutGroup>> {
+    design_cap_chain(grid, designs, best, max_designs, lanes, None, on_progress)
+}
+
+/// The second branch of the design-cap chain: [`plan_design_cap`] with the design that
+/// contributes the second least volume to `best` dropped first.
+///
+/// The chain of [`plan_design_cap`] is greedy: a design that is second best in every piece is
+/// never the one it ends on. This branch starts from the other end of the first drop, so a
+/// cap of two or more also solves the layouts the first branch cannot reach; both branches
+/// continue greedily and their groups are ranked together. Nothing runs when `best` is within
+/// the cap or uses a single design.
+///
+/// The arguments, the sanitising, the lane count and the progress events are those of
+/// [`plan_design_cap`]; `None` when `on_progress` cancels.
+pub fn plan_design_cap_branch(
+    grid: &Grid,
+    designs: &[CandidateDesign],
+    best: &RoughLayout,
+    max_designs: usize,
+    lanes: usize,
+    on_progress: &mut dyn FnMut(PlanProgress) -> bool,
+) -> Option<Vec<LayoutGroup>> {
+    if best.design_count() <= max_designs {
+        return Some(Vec::new());
+    }
+    let Some(first) = second_least_contributing_design(best) else {
+        return Some(Vec::new());
+    };
+    design_cap_chain(
+        grid,
+        designs,
+        best,
+        max_designs,
+        lanes,
+        Some(first),
+        on_progress,
+    )
+}
+
+/// The chain of [`plan_design_cap`]; `first_drop`, when given, replaces the least contributing
+/// design as the first design dropped (it must be a design of `best`).
+fn design_cap_chain(
+    grid: &Grid,
+    designs: &[CandidateDesign],
+    best: &RoughLayout,
+    max_designs: usize,
+    lanes: usize,
+    first_drop: Option<i64>,
+    on_progress: &mut dyn FnMut(PlanProgress) -> bool,
+) -> Option<Vec<LayoutGroup>> {
+    let designs = &sanitize(designs);
     let total = best.design_count().saturating_sub(max_designs);
     let mut current = best.clone();
     let mut groups = Vec::new();
@@ -412,7 +517,8 @@ pub fn plan_design_cap(
             return None;
         }
         round += 1;
-        let Some(drop) = least_contributing_design(&current) else {
+        let forced = first_drop.filter(|_| round == 1);
+        let Some(drop) = forced.or_else(|| least_contributing_design(&current)) else {
             break;
         };
         let pool = pool_without(designs, &current, drop);
@@ -430,7 +536,7 @@ pub fn plan_design_cap(
                 &mut |_| on_progress(label),
             )?);
         }
-        let Some(next) = best_layout(&layouts).cloned() else {
+        let Some(next) = best_layout_valued(&layouts, designs).cloned() else {
             break;
         };
         current = next;

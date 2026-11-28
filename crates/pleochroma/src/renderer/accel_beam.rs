@@ -141,6 +141,19 @@ pub const MAX_FRAGMENT_LEVELS_LIMIT: u32 = 6;
 pub const MAX_BATCH_TILES: u32 = 4096;
 /// The most residual samples per pixel a request may ask for as a minimum.
 pub const MAX_RESIDUAL_MIN_SPP: u32 = 1 << 16;
+/// The most bytes a request may ask for as the leaf-cache retention cap or as the memory cap per
+/// batch side: 1 TiB.
+pub const MAX_BEAM_CACHE_BYTES: u64 = 1 << 40;
+
+// The mirrors above must stay equal to the values they copy.
+#[cfg(feature = "beam")]
+const _: () = {
+    assert!(MIN_SPECTRAL_NODES == super::beam::leaf::MIN_NODES);
+    assert!(MAX_SPECTRAL_NODES == super::beam::leaf::MAX_NODES);
+    assert!(MAX_ABSORPTION_SUBNODES == super::beam::subnodes::MAX_SUB_NODES);
+};
+#[cfg(all(feature = "beam", feature = "gpu"))]
+const _: () = assert!(MAX_FRAGMENT_LEVELS_LIMIT == super::gpu::beam::fragments::MAX_REFINE_LEVELS);
 
 /// The smallest accepted `chord_tolerance_px`.
 ///
@@ -183,6 +196,13 @@ pub enum BeamSettingsError {
         /// The largest accepted value.
         max: u32,
     },
+    /// The named byte count is above its limit.
+    TooLargeBytes {
+        /// The field name.
+        field: &'static str,
+        /// The largest accepted value in bytes.
+        max: u64,
+    },
 }
 
 impl fmt::Display for BeamSettingsError {
@@ -202,6 +222,9 @@ impl fmt::Display for BeamSettingsError {
             Self::Cutoff => write!(f, "cutoff must be finite and within 0 to 1"),
             Self::Zero(field) => write!(f, "{field} must be at least 1"),
             Self::TooLarge { field, max } => write!(f, "{field} must be at most {max}"),
+            Self::TooLargeBytes { field, max } => {
+                write!(f, "{field} must be at most {max} bytes")
+            }
         }
     }
 }
@@ -290,6 +313,20 @@ impl BeamSettings {
         for (field, value, max) in limits {
             if value > max {
                 return Err(BeamSettingsError::TooLarge { field, max });
+            }
+        }
+        if self.memory_cap_bytes == 0 {
+            return Err(BeamSettingsError::Zero("memory_cap_bytes"));
+        }
+        for (field, value) in [
+            ("leaf_cache_bytes", self.leaf_cache_bytes),
+            ("memory_cap_bytes", self.memory_cap_bytes),
+        ] {
+            if value > MAX_BEAM_CACHE_BYTES {
+                return Err(BeamSettingsError::TooLargeBytes {
+                    field,
+                    max: MAX_BEAM_CACHE_BYTES,
+                });
             }
         }
         Ok(())
@@ -442,6 +479,44 @@ impl fmt::Display for BeamOff {
 #[cfg(test)]
 mod tests_declines {
     use super::*;
+
+    /// The defaults pass, and the two byte caps are bounded (these run in every build).
+    #[test]
+    fn the_memory_caps_are_bounded() {
+        let ok = BeamSettings::default();
+        assert_eq!(ok.validate(), Ok(()));
+        let zero = BeamSettings {
+            memory_cap_bytes: 0,
+            ..ok
+        };
+        assert_eq!(
+            zero.validate(),
+            Err(BeamSettingsError::Zero("memory_cap_bytes"))
+        );
+        for (leaf, cap, field) in [
+            (u64::MAX, ok.memory_cap_bytes, "leaf_cache_bytes"),
+            (ok.leaf_cache_bytes, u64::MAX, "memory_cap_bytes"),
+        ] {
+            let bad = BeamSettings {
+                leaf_cache_bytes: leaf,
+                memory_cap_bytes: cap,
+                ..ok
+            };
+            assert_eq!(
+                bad.validate(),
+                Err(BeamSettingsError::TooLargeBytes {
+                    field,
+                    max: MAX_BEAM_CACHE_BYTES
+                })
+            );
+        }
+        let at_limit = BeamSettings {
+            leaf_cache_bytes: MAX_BEAM_CACHE_BYTES,
+            memory_cap_bytes: MAX_BEAM_CACHE_BYTES,
+            ..ok
+        };
+        assert_eq!(at_limit.validate(), Ok(()));
+    }
 
     #[test]
     fn the_tray_reflection_decline_is_named_and_not_silent() {

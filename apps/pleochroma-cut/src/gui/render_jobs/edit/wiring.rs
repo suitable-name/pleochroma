@@ -176,10 +176,7 @@ fn open_dialog(ui: &MainWindow, id: i64) -> bool {
     if !materials.contains(&job.scene.material.name) {
         materials.insert(0, job.scene.material.name.clone());
     }
-    let expected = ExpectedRow {
-        state: meta.state.clone(),
-        frames_done: i64::from(meta.frames_done),
-    };
+    let expected = ExpectedRow::from_meta(&meta);
     let seed = Seed::new(id, expected, state, job, materials);
     write_controls(ui, &seed.controls);
     publish_static(ui, &seed);
@@ -360,7 +357,7 @@ fn analyse(seed: &mut Seed, now: &Controls) -> (Status, Option<MeasureRequest>, 
     let facts = FooterFacts {
         state: seed.state,
         is_video: seed.is_video(),
-        frames_done: u32::try_from(seed.expected.frames_done).unwrap_or(0),
+        frames_done: seed.expected.frames_done,
         edited,
         only_label: edit.only_label_or_name(),
         resets: edit.resets_progress(&seed.job),
@@ -374,7 +371,7 @@ fn analyse(seed: &mut Seed, now: &Controls) -> (Status, Option<MeasureRequest>, 
     let message = seed
         .refused
         .clone()
-        .or(error.clone())
+        .or_else(|| error.clone())
         .unwrap_or_else(|| seed.message.clone());
     let status = Status {
         footer: footer_text(&facts),

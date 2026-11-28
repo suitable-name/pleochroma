@@ -61,11 +61,7 @@ fn zone_list_swatches(db: &Database, name: &str, width: f32) -> Vec<[u8; 3]> {
 
 /// Works out the section for material `name` at the stone width `width` (millimeters).
 fn section_for(db: &Database, name: &str, width: f32) -> Section {
-    let row = db
-        .get_custom_materials()
-        .unwrap_or_default()
-        .into_iter()
-        .find(|row| row.name.eq_ignore_ascii_case(name));
+    let row = db.get_custom_material(name).ok().flatten();
     let Some(row) = row else {
         // A built-in: only Ametrine has zones, and they are shown read-only.
         return if built_in_zoning(name).is_some() {

@@ -34,7 +34,7 @@ pub const HIGHLIGHT_TARGETS: &[&str] = &[
     // The inspector's Tier tab.
     "inspector_tier",
     // The Design Settings panel. On the desktop the material is in the Stone tab of the
-    // Parameters dock, which the worked example's material step outlines and opens as well.
+    // side panel, which the worked example's material step outlines and opens as well.
     "design_settings",
     // The Solve button on the command bar.
     "solve_button",
@@ -79,12 +79,12 @@ pub const HIGHLIGHT_TARGETS: &[&str] = &[
     "slice_pill",
     // The Crystal Axis pill of the viewport toolbar.
     "crystal_axis_toggle",
-    // The Live Render tab above the picture.
-    "live_render_tab",
-    // The Lighting chip of the Live Render toolbar (it opens the rig menu).
-    "lighting_combo",
-    // The three tabs of the Parameters dock (pill in the panel and the toolbar button of the
-    // same tab). A step that names one opens it (`ParametersModel.show_tab`).
+    // The Design tab of the places row above the picture (Design, Cutting Instructions, Files &
+    // Downloads).
+    "design_tab",
+    // The four tabs of the side panel (the cells of its tab row and the buttons of its rail). A
+    // step that names one opens it (`ParametersModel.show_panel`).
+    "tiers_tab",
     "stone_tab",
     "lighting_tab",
     "render_output_tab",
@@ -105,8 +105,8 @@ pub const HIGHLIGHT_TARGETS: &[&str] = &[
     "library_import",
     // The Simple | Advanced pill in the header.
     "mode_switch",
-    // The render jobs lessons (`tutorials::viewing::render_jobs`): the Live Render toolbar's
-    // Export button, the export dialog's Add to Queue, the header's Jobs chip, the Render Jobs
+    // The render jobs lessons (`tutorials::viewing::render_jobs`): the picture's Export button
+    // (it opens the Export menu), the export dialog's Add to Queue, the header's Jobs chip, the Render Jobs
     // window's Start Queue, Pause Queue and Export Script... buttons, and a paused job's Resume.
     "render_export_button",
     "add_to_queue_button",
@@ -209,7 +209,9 @@ pub const EVENTS: &[&str] = &[
     tutorials::viewing_events::ROUGH_COLOR_WIZARD_OPENED,
     tutorials::viewing_events::ROUGH_COLOR_BEST_CHOSEN,
     tutorials::viewing_events::ROUGH_COLOR_USED,
-    // Materials, Live Render and a design's lighting.
+    // Materials, the picture's traced views and a design's lighting. `LIVE_RENDER_OPENED` is
+    // raised whenever the Design place is shown with the picture as it was; no lesson waits
+    // for it.
     tutorials::viewing_events::CUSTOM_MATERIAL_SAVED,
     tutorials::viewing_events::COEFFICIENT_MATERIAL_SAVED,
     tutorials::viewing_events::PATTERN_EDITOR_OPENED,

@@ -59,6 +59,11 @@ fn average_luminance(
 /// `c_axis = Vec3::Y`. There the wave normal is parallel to `c_axis`, and the polarization
 /// quadratic form reduces to the o-ray (see `birefringence::AbsorptionTensor3::quadratic_form`).
 /// Luminance is averaged over 20,000 seeds, a margin about ten times the seed-to-seed noise.
+///
+/// The ray runs along the axis, table to culet at normal incidence: a two-interface slab with
+/// no total internal reflection and no change of the plane of incidence.
+/// `tourmaline_oblique_ray_luminance_is_unchanged_by_the_c_axis_sign` covers the frame handling
+/// on an oblique path, where no darker-or-brighter sign is guaranteed.
 #[test]
 fn tourmaline_face_up_is_darker_with_c_axis_along_view_axis_than_in_table_plane() {
     const SAMPLES: u32 = 20_000;
@@ -107,6 +112,69 @@ fn tourmaline_face_up_is_darker_with_c_axis_along_view_axis_than_in_table_plane(
         "face-up down the closed/dark axis (c_axis=Y, forced) should be measurably DARKER \
          than the real cut-orientation override (c_axis=X) -- got luminance(Y)={lum_wrong_way:.6} \
          vs luminance(X)={lum_real:.6}"
+    );
+}
+
+/// Tourmaline on an oblique ray, the one `(0.18, -1, 0.07)` the other files use: it enters the
+/// table off axis and reaches the pavilion at oblique incidence, so the internal bounces change
+/// the plane of incidence and the Mueller frame, which the on-axis ray never reaches.
+///
+/// After the pavilion bounce the path runs across the stone, where `c_axis = X` is the strongly
+/// absorbing direction, so no darker-or-brighter sign is guaranteed between `c_axis = X` and
+/// `c_axis = Y`; that sign is the claim of the on-axis test only. What an oblique path does
+/// guarantee is that the axis sign does not matter: absorption and indices are quadratic in
+/// the axis, so `c_axis = X` and `c_axis = -X` give the same luminance (relative difference
+/// below 1 percent with the same seeds). The `c_axis = Y` luminance is printed for information.
+#[test]
+fn tourmaline_oblique_ray_luminance_is_unchanged_by_the_c_axis_sign() {
+    const SAMPLES: u32 = 20_000;
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let tourmaline_real =
+        GemMaterial::by_name("Tourmaline").expect("Tourmaline must be a built-in material");
+    let mut tourmaline_wrong_way = tourmaline_real.clone();
+    tourmaline_wrong_way.c_axis = Vec3::Y;
+    let mut tourmaline_flipped = tourmaline_real.clone();
+    tourmaline_flipped.c_axis = -Vec3::X;
+
+    let ray = Ray {
+        origin: Vec3::new(0.0, 2.5, 0.0),
+        dir: Vec3::new(0.18, -1.0, 0.07).normalize(),
+    };
+
+    let lum_real = average_luminance(
+        &tourmaline_real,
+        &planes,
+        ray,
+        LightingPreset::RingLights,
+        SAMPLES,
+        0xB007_0004,
+    );
+    let lum_wrong_way = average_luminance(
+        &tourmaline_wrong_way,
+        &planes,
+        ray,
+        LightingPreset::RingLights,
+        SAMPLES,
+        0xB007_0004,
+    );
+    let lum_flipped = average_luminance(
+        &tourmaline_flipped,
+        &planes,
+        ray,
+        LightingPreset::RingLights,
+        SAMPLES,
+        0xB007_0004,
+    );
+    println!(
+        "[tourmaline oblique orientation] luminance c_axis=X (real) = {lum_real:.6}, c_axis=-X \
+         (flipped) = {lum_flipped:.6}, c_axis=Y (forced, information only) = {lum_wrong_way:.6}"
+    );
+    let relative_difference = (lum_flipped - lum_real).abs() / lum_real;
+    assert!(
+        relative_difference < 0.01,
+        "an oblique ray must read the same luminance with c_axis=X and c_axis=-X -- got \
+         luminance(-X)={lum_flipped:.6} vs luminance(X)={lum_real:.6} (relative difference \
+         {relative_difference:.5})"
     );
 }
 
@@ -328,17 +396,17 @@ fn alexandrite_face_up_is_brighter_than_with_green_gamma_axis_rotated_into_table
 /// entry angles. The integral still uses the same `spectral_absorption` that
 /// `raytracer::apply_absorption` calls on every bounce, at several path lengths.
 ///
-/// The side-on transmission uses the 50/50 o/e average, which
-/// `birefringence::effective_pleochroic_alpha` computes for unpolarized light perpendicular to
-/// `c_axis`. That is what light entering a flat facet at normal incidence is.
+/// The side-on transmittance is the mean of the two eigenmodes' Beer-Lambert transmittances,
+/// `0.5 exp(-alpha_o L) + 0.5 exp(-alpha_e L)`: unpolarized light perpendicular to `c_axis`
+/// couples equally into both modes, as `face_up_lch` computes it. That is what light entering a
+/// flat facet at normal incidence is.
 #[test]
 fn sapphire_side_on_hue_rotates_toward_green_relative_to_face_up() {
-    fn spectral_chroma(bands_alpha: impl Fn(f32) -> f32, path_len: f32) -> (f32, f32) {
+    fn spectral_chroma(transmittance: impl Fn(f32) -> f32) -> (f32, f32) {
         let mut xyz = Vec3::ZERO;
         for step in 0..=(780 - 380) {
             let lambda = 380.0f32 + step as f32;
-            let transmittance = (-bands_alpha(lambda) * path_len).exp();
-            xyz += cie_1931_cmf(lambda) * transmittance;
+            xyz += cie_1931_cmf(lambda) * transmittance(lambda);
         }
         let sum = xyz.x + xyz.y + xyz.z;
         (xyz.x / sum, xyz.y / sum)
@@ -349,16 +417,14 @@ fn sapphire_side_on_hue_rotates_toward_green_relative_to_face_up() {
     let e_bands = sapphire.absorption.e_ray;
 
     for path_len in [0.5f32, 1.0, 1.5, 2.0] {
-        let (x_face, y_face) = spectral_chroma(|l| spectral_absorption(&o_bands, l), path_len);
-        let (x_side, y_side) = spectral_chroma(
-            |l| {
-                0.5f32.mul_add(
-                    spectral_absorption(&e_bands, l),
-                    0.5 * spectral_absorption(&o_bands, l),
-                )
-            },
-            path_len,
-        );
+        let (x_face, y_face) =
+            spectral_chroma(|l| (-spectral_absorption(&o_bands, l) * path_len).exp());
+        let (x_side, y_side) = spectral_chroma(|l| {
+            f32::midpoint(
+                (-spectral_absorption(&o_bands, l) * path_len).exp(),
+                (-spectral_absorption(&e_bands, l) * path_len).exp(),
+            )
+        });
 
         println!(
             "[sapphire hue shift] path_len={path_len:.2}  face-up=({x_face:.5},{y_face:.5})  \

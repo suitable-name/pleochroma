@@ -133,20 +133,27 @@ fn surf_word_main(@builtin(global_invocation_id) gid: vec3<u32>) {
 // The compensation table, as `compensation::table_values` lays it out.
 @group(0) @binding(116) var<storage, read> surf_ground_table: array<f32>;
 
-// `ground_albedo` reading this file's table binding. The cell and the blend are the shared
-// physics functions.
+// `ground_albedo` (`transport_bounce/08c_surface.wgsl`) reading this file's table binding in
+// place of the tail of `dist_func`. The table binding holds exactly `GROUND_TABLE_WORDS` words, so
+// `base` is 0. A host test (`transport_check::nee::twin_text_tests`) holds the statements equal to
+// the production function after renaming the binding.
 fn tf_ground_albedo(alpha: f32, cos_i: f32, eta_rel: f32) -> f32 {
+    let total = arrayLength(&surf_ground_table);
+    if (total < GROUND_TABLE_WORDS) {
+        return 1.0;
+    }
+    let base = total - GROUND_TABLE_WORDS;
     let cell = ground_albedo_cell(alpha, cos_i, eta_rel);
     return ground_albedo_blend(
         cell,
-        surf_ground_table[ground_cell_index(cell, 0u, 0u, 0u)],
-        surf_ground_table[ground_cell_index(cell, 0u, 0u, 1u)],
-        surf_ground_table[ground_cell_index(cell, 0u, 1u, 0u)],
-        surf_ground_table[ground_cell_index(cell, 0u, 1u, 1u)],
-        surf_ground_table[ground_cell_index(cell, 1u, 0u, 0u)],
-        surf_ground_table[ground_cell_index(cell, 1u, 0u, 1u)],
-        surf_ground_table[ground_cell_index(cell, 1u, 1u, 0u)],
-        surf_ground_table[ground_cell_index(cell, 1u, 1u, 1u)],
+        surf_ground_table[base + ground_cell_index(cell, 0u, 0u, 0u)],
+        surf_ground_table[base + ground_cell_index(cell, 0u, 0u, 1u)],
+        surf_ground_table[base + ground_cell_index(cell, 0u, 1u, 0u)],
+        surf_ground_table[base + ground_cell_index(cell, 0u, 1u, 1u)],
+        surf_ground_table[base + ground_cell_index(cell, 1u, 0u, 0u)],
+        surf_ground_table[base + ground_cell_index(cell, 1u, 0u, 1u)],
+        surf_ground_table[base + ground_cell_index(cell, 1u, 1u, 0u)],
+        surf_ground_table[base + ground_cell_index(cell, 1u, 1u, 1u)],
     );
 }
 

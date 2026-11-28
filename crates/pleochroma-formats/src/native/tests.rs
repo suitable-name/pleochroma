@@ -377,6 +377,149 @@ fn an_unreadable_dispersion_model_loads_as_none_and_a_hand_written_one_loads() {
     }
 }
 
+/// A dispersion model this build cannot read is not deleted by opening and saving the file:
+/// the raw table stays in `unknown` and is written back, for every curve key.
+#[test]
+fn an_unreadable_dispersion_model_is_written_back_unchanged() {
+    let mut native = sample_file();
+    native.material = native
+        .material
+        .with_custom(Some(CustomMaterialSnapshot::new(
+            1.62,
+            0.017,
+            0.0,
+            None,
+            "Cubic",
+            "Isotropic",
+        )));
+    let base = write(&native);
+    for key in [
+        "dispersion_model",
+        "dispersion_model_e",
+        "dispersion_model_alpha",
+        "dispersion_model_gamma",
+    ] {
+        let text = format!(
+            "{base}\n[material.custom.{key}]\nkind = \"tabulated\"\nsamples = [1.5, 1.6]\n"
+        );
+        let parsed = read(&text);
+        let custom = parsed
+            .material
+            .custom
+            .as_ref()
+            .expect("snapshot loads back");
+        assert_eq!(custom.dispersion_model, None, "{key}");
+        assert_eq!(custom.dispersion_model_e, None, "{key}");
+        let kept = custom
+            .unknown
+            .get(key)
+            .and_then(toml::Value::as_table)
+            .expect("the raw table is kept");
+        assert_eq!(
+            kept.get("kind").and_then(toml::Value::as_str),
+            Some("tabulated")
+        );
+        let saved = write(&parsed);
+        assert!(
+            saved.contains(&format!("[material.custom.{key}]")),
+            "{saved}"
+        );
+        assert!(saved.contains("kind = \"tabulated\""), "{saved}");
+        assert_eq!(read(&saved), parsed, "{key}");
+
+        // Setting a model of this build's own replaces the parked table: one key, not two.
+        let model = DispersionModelDto::Cauchy {
+            a: 1.7,
+            b: 0.006,
+            c: 0.0,
+        };
+        let mut replaced = parsed.clone();
+        let snapshot = replaced.material.custom.take().expect("snapshot");
+        let snapshot = if key == "dispersion_model" {
+            snapshot.with_dispersion_model(Some(model))
+        } else if key == "dispersion_model_e" {
+            snapshot.with_axis_dispersion(Some(model), None, None)
+        } else if key == "dispersion_model_alpha" {
+            snapshot.with_axis_dispersion(None, Some(model), None)
+        } else {
+            snapshot.with_axis_dispersion(None, None, Some(model))
+        };
+        assert!(snapshot.unknown.is_empty(), "{key}");
+        replaced.material.custom = Some(snapshot);
+        let saved = write(&replaced);
+        assert_eq!(
+            saved.matches(&format!("[material.custom.{key}]")).count(),
+            1
+        );
+        assert!(!saved.contains("tabulated"), "{saved}");
+    }
+}
+
+/// A gem figure of the wrong type is kept in the table's `unknown` and written back.
+#[test]
+fn an_unreadable_gem_figure_is_written_back_unchanged() {
+    let base = write(&gem_file(Some(full_gem_table())));
+    let text = with_edited_gem_table(&base, |gem| {
+        gem.insert("mohs".to_owned(), "hard".into());
+    });
+    let parsed = read(&text);
+    let table = parsed
+        .material
+        .custom
+        .as_ref()
+        .and_then(|c| c.gem_data.as_ref())
+        .expect("table loads");
+    assert_eq!(table.mohs, None);
+    assert_eq!(
+        table.unknown.get("mohs").and_then(toml::Value::as_str),
+        Some("hard")
+    );
+    let saved = write(&parsed);
+    assert!(saved.contains("mohs = \"hard\""), "{saved}");
+    assert_eq!(read(&saved), parsed);
+
+    // A gem_data that is not a table at all is kept on the snapshot.
+    let mut doc: toml::Table = toml::from_str(&base).expect("valid toml");
+    let custom = doc
+        .get_mut("material")
+        .and_then(toml::Value::as_table_mut)
+        .and_then(|m| m.get_mut("custom"))
+        .and_then(toml::Value::as_table_mut)
+        .expect("[material.custom]");
+    custom.insert("gem_data".to_owned(), "none".into());
+    let parsed = read(&toml::to_string(&doc).expect("serializes"));
+    let custom = parsed.material.custom.as_ref().expect("snapshot");
+    assert_eq!(custom.gem_data, None);
+    assert_eq!(
+        custom.unknown.get("gem_data").and_then(toml::Value::as_str),
+        Some("none")
+    );
+    assert!(write(&parsed).contains("gem_data = \"none\""));
+}
+
+/// The stored `f64` of an `f32` narrows back to the identical `f32`, whatever the value.
+#[test]
+fn stored_f32_values_return_their_exact_bits() {
+    let mut values = vec![
+        0.1_f32,
+        0.2,
+        1.0 / 3.0,
+        f32::MIN_POSITIVE,
+        f32::from_bits(1),
+        f32::MAX,
+        -0.0,
+        16_777_217.0,
+        1.0e-30,
+    ];
+    values.extend((0..2000_u32).map(|i| f32::from_bits(0x3f00_0000 + i.wrapping_mul(7919))));
+    for v in values {
+        let color = CustomMaterialSnapshot::new(1.5, 0.0, 0.0, None, "Cubic", "Isotropic")
+            .with_body_color(Some([v, v, v]));
+        let back = color.body_color().expect("color stored");
+        assert_eq!(back.map(f32::to_bits), [v.to_bits(); 3], "{v:e}");
+    }
+}
+
 /// A material with no custom snapshot must not even write a `[material.custom]`
 /// table, and must still load back as `None`.
 #[test]
@@ -823,12 +966,12 @@ fn meet_pick_round_trips_through_toml_text() {
             MeetPickFacetTable { tier: 2, at: 12.0 },
         ]
     );
-    assert!(parsed.tiers[1].meet_pick.is_empty());
+    assert_eq!(parsed.tiers[1].meet_pick, [] as [MeetPickFacetTable; 0]);
     assert_eq!(write(&parsed), text);
 
     // A file written before the key existed reads as no pick.
     let old = read(&hand_written(4, BLOCK_PREFORM, ""));
-    assert!(old.tiers[0].meet_pick.is_empty());
+    assert_eq!(old.tiers[0].meet_pick, [] as [MeetPickFacetTable; 0]);
 }
 
 /// A design without a pick serializes exactly as it did before the key existed.
@@ -874,6 +1017,7 @@ fn full_gem_table() -> CustomGemDataTable {
         fracture: Some("Conchoidal".to_owned()),
         care: Some("Avoid sudden temperature changes while dopping.".to_owned()),
         source: Some("My notes, 2026".to_owned()),
+        unknown: toml::Table::new(),
     }
 }
 
@@ -900,7 +1044,10 @@ fn custom_snapshot_gem_data_round_trips_as_a_sub_table() {
             .and_then(CustomGemDataTable::toughness_ranks),
         Some((3, 3))
     );
-    assert!(custom.gem_data.expect("table").load_notes().is_empty());
+    assert_eq!(
+        custom.gem_data.expect("table").load_notes(),
+        [] as [String; 0]
+    );
 }
 
 /// T-C2: without gem data no key is written, the file equals the bytes of a build that has no

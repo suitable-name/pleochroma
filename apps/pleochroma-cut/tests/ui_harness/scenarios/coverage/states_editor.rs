@@ -20,7 +20,7 @@
 
 use super::{
     super::{Piece, dialogs, existing_install},
-    overlay_states::{Base, NONE, State, deny, edit_tab, inspector, live_tab, press},
+    overlay_states::{Base, NONE, State, deny, design_tab, edit_tab, inspector, press},
     overlays, state_pieces,
     states_reach::{library_list_open, type_into},
 };
@@ -32,7 +32,7 @@ use crate::support::{
 };
 use pleochroma_cut::{
     ConcaveFormData, EditorModel, EditorTierItem, ExportModel, LibraryModel, ManipulateModel,
-    OpticalModel, SolidPreviewModel, VerdictModel, ViewportModel,
+    OpticalModel, SolidPreviewModel, VerdictModel,
 };
 use slint::{ComponentHandle, Model, ModelRc, VecModel, platform::WindowEvent};
 use std::time::Duration;
@@ -160,10 +160,7 @@ fn elements_at(root: &uiprobe::ElementHandle, x: f32, y: f32) -> Vec<String> {
         let p = element.absolute_position();
         let s = element.size();
         let inside = x >= p.x && y >= p.y && x <= p.x + s.width && y <= p.y + s.height;
-        let name = element
-            .type_name()
-            .map(|n| n.to_string())
-            .unwrap_or_default();
+        let name = element.type_name().map_or_default(|n| n.to_string());
         let takes_pointer = [
             "TouchArea",
             "FocusScope",
@@ -177,7 +174,7 @@ fn elements_at(root: &uiprobe::ElementHandle, x: f32, y: f32) -> Vec<String> {
                 .bases()
                 .is_some_and(|mut bases| bases.any(|b| b.contains("TouchArea")));
         if inside && takes_pointer && s.width > 0.0 && s.height > 0.0 {
-            let id = element.id().map(|i| i.to_string()).unwrap_or_default();
+            let id = element.id().map_or_default(|i| i.to_string());
             found.push(format!("{name} #{id} {}x{}", s.width, s.height));
         }
         std::ops::ControlFlow::Continue(())
@@ -198,8 +195,8 @@ fn wait_settled(app: &HarnessApp) {
 // Solid viewport
 // ---------------------------------------------------------------------------------------------
 
-/// The Diagram mode's pills (Reset View, Crown, Pavilion, Profile), the Cut slider and the Live
-/// Render view's "Show Finished" badge.
+/// The Diagram mode's pills (Reset View, Crown, Pavilion, Profile), the Cut slider and the cut
+/// badge of a clean traced picture.
 fn viewport_states() -> Vec<State> {
     vec![
         State {
@@ -258,16 +255,19 @@ fn viewport_states() -> Vec<State> {
             },
         },
         State {
-            name: "Live Render, stone cut back",
+            name: "Design, clean traced picture, stone cut back",
             base: Base::Design,
             scope: Some("LiveCutBadge"),
             deny: NONE,
             open: |a| {
-                live_tab(a);
+                design_tab(a);
                 wait_settled(a);
-                // The badge shows while the Edit tab's slider is not on Finished; step 0 exists
-                // in every design that has a tier.
+                // A clean traced picture (Path-Traced without the Solid layer) has no Cut To
+                // slider; the badge beside Show says the stone is cut back while the cut is not on
+                // Finished. Step 0 exists in every design that has a tier.
                 let model = a.ui().global::<SolidPreviewModel>();
+                model.set_view_mode(1);
+                pump(300);
                 model.set_cut_step_count(6);
                 model.set_tier_cutoff(0);
                 model.set_cut_label("After P1 (1 of 6)".into());
@@ -325,9 +325,9 @@ fn pick_mode_armed(a: &HarnessApp) {
     pump(300);
 }
 
-/// The Live Render toolbar's Export button while an export is running ("Exporting..."): the
-/// overlay passes deny the plain label "Export", so the press is made here. Proves the button
-/// brings the export window back (`ExportModel.is_open`).
+/// The picture toolbar's Export button while an export is running ("Exporting..."): the overlay
+/// passes deny the plain label "Export", so the press is made here. Proves the button brings the
+/// export window back (`ExportModel.is_open`) instead of opening the Export menu.
 fn exporting_button(ctx: &mut Ctx<'_>) {
     if let Err(message) = overlays::launch_base(&mut *ctx.app, ctx.profile, &ctx.seed, Base::Design)
     {
@@ -338,31 +338,35 @@ fn exporting_button(ctx: &mut Ctx<'_>) {
         );
         return;
     }
-    live_tab(ctx.app);
+    design_tab(ctx.app);
     ctx.app.ui().global::<ExportModel>().set_is_exporting(true);
     pump(300);
     let pressed = press(ctx.app, "Exporting...", None);
     ctx.expect(
         pressed,
         "exporting-button",
-        "the Live Render toolbar shows no \"Exporting...\" button while ExportModel.is_exporting is set",
+        "the picture toolbar shows no \"Exporting...\" button while ExportModel.is_exporting is set",
     );
     if pressed {
         let opened = ctx.app.ui().global::<ExportModel>().get_is_open();
-        if ctx.expect(
+        ctx.expect(
             opened,
             "exporting-button-effect",
             "pressing the Exporting... button did not open the export window",
-        ) {
-            coverage::record_site_id("ToolbarTail::toolbar-button-is-exporting");
-        }
+        );
+        let menu = ctx.app.main_view().has("Export Menu");
+        ctx.expect(
+            !menu,
+            "exporting-button-menu",
+            "the Exporting... button opened the Export menu instead of the export window",
+        );
     }
     ctx.check_health("exporting button");
 }
 
-/// The Optical Diagnostics panel's Scintillation check box: it is a control of the Live Render
-/// view's panel, found by its accessible label, and each press flips `OpticalModel.scintillation`
-/// (the layer the overlay controller reads to trace the five yaw poses).
+/// The Optical Diagnostics panel's Scintillation check box: it is a control of the picture's
+/// panel, found by its accessible label, and each press flips `OpticalModel.scintillation` (the
+/// layer the overlay controller reads to trace the five yaw poses).
 fn optical_scintillation_checkbox(ctx: &mut Ctx<'_>) {
     if let Err(message) = overlays::launch_base(&mut *ctx.app, ctx.profile, &ctx.seed, Base::Design)
     {
@@ -373,10 +377,10 @@ fn optical_scintillation_checkbox(ctx: &mut Ctx<'_>) {
         );
         return;
     }
-    live_tab(ctx.app);
+    design_tab(ctx.app);
     // The panel (and the toolbar button that opens it) exists only in Path-Traced mode; the app
-    // starts the Live Render tab in Solid (`startup_settings` writes `live_view_mode` 0).
-    ctx.app.ui().global::<ViewportModel>().set_live_view_mode(1);
+    // starts the picture in Solid.
+    ctx.app.ui().global::<SolidPreviewModel>().set_view_mode(1);
     pump(300);
     ctx.app.ui().global::<OpticalModel>().set_panel_open(true);
     pump(300);
@@ -410,10 +414,10 @@ fn optical_scintillation_checkbox(ctx: &mut Ctx<'_>) {
 // The empty design
 // ---------------------------------------------------------------------------------------------
 
-/// The Edit view over an empty design, made by the Empty template's Create.
+/// The Design place over an empty design, made by the Empty template's Create.
 fn empty_design_states() -> Vec<State> {
     vec![State {
-        name: "Edit view, empty design",
+        name: "Design place, empty design",
         base: Base::Startup,
         scope: None,
         deny: NONE,
@@ -568,6 +572,10 @@ fn concave_data(name: &str, angle: &str) -> ConcaveFormData {
 
 /// The unsaved-draft banner (the selection moved on), the tier-changed-under-the-draft banner,
 /// Remove Relation (a tier that follows another), and the same two banners of the concave form.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table of states: each entry is a name, a scope and the steps that open it"
+)]
 fn tier_form_states() -> Vec<State> {
     let scope = Some("EditorInspector");
     vec![
@@ -613,7 +621,7 @@ fn tier_form_states() -> Vec<State> {
                     0,
                     "",
                     "No corner picked: Lower Girdle meets the shallowest point where its named facets meet.",
-                )
+                );
             },
         },
         State {

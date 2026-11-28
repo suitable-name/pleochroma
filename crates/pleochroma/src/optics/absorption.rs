@@ -82,10 +82,20 @@ impl AbsorptionBand {
     /// This band's own contribution to the absorption coefficient at `lambda_nm`.
     #[must_use]
     pub fn evaluate(&self, lambda_nm: f32) -> f32 {
+        self.peak * self.exponent(lambda_nm).exp()
+    }
+
+    /// The argument of the exponential in [`Self::evaluate`] at `lambda_nm`: the band's
+    /// contribution is `peak * exp(exponent)`.
+    ///
+    /// Callers that evaluate several wavelengths at once take the exponential of the eight
+    /// exponents together.
+    #[must_use]
+    pub fn exponent(&self, lambda_nm: f32) -> f32 {
         match self.shape {
             BandShape::GaussianWavelength => {
                 let t = (lambda_nm - self.center_nm) / self.width_nm;
-                self.peak * (-0.5 * t * t).exp()
+                -0.5 * t * t
             }
             BandShape::GaussianEnergy => {
                 // Wavenumber difference `nu - nu0 = 1e7 * (center_nm - lambda_nm) /
@@ -96,7 +106,7 @@ impl AbsorptionBand {
                 let delta_nm = self.center_nm - lambda_nm;
                 let nu_diff = 1.0e7 * delta_nm / (lambda_nm * self.center_nm);
                 let t = nu_diff / self.width_nm;
-                self.peak * (-0.5 * t * t).exp()
+                -0.5 * t * t
             }
         }
     }
@@ -171,6 +181,41 @@ mod band_shape_tests {
         );
     }
 
+    /// The exponent is the Gaussian argument of each shape, written out here, and `evaluate` is
+    /// `peak * exp(exponent)`, both bit for bit.
+    #[test]
+    fn the_band_exponent_reproduces_evaluate() {
+        let wavelength_band = AbsorptionBand::new(550.0, 20.0, 2.0);
+        let energy_band = AbsorptionBand::energy(620.0, 1_500.0, 0.7);
+        assert_eq!(wavelength_band.shape, BandShape::GaussianWavelength);
+        assert_eq!(energy_band.shape, BandShape::GaussianEnergy);
+        // The energy band's standard deviation in cm^-1, as `AbsorptionBand::energy` derives it.
+        let sigma_cm_inv = 1_500.0_f32 / 2.354_82;
+        for step in 0..=400u16 {
+            let lambda = f32::from(step) + 380.0;
+            let t = (lambda - 550.0) / 20.0;
+            assert_eq!(
+                wavelength_band.exponent(lambda).to_bits(),
+                (-0.5 * t * t).to_bits(),
+                "wavelength band at {lambda} nm"
+            );
+            let t = (1.0e7 * (620.0 - lambda) / (lambda * 620.0)) / sigma_cm_inv;
+            assert_eq!(
+                energy_band.exponent(lambda).to_bits(),
+                (-0.5 * t * t).to_bits(),
+                "energy band at {lambda} nm"
+            );
+            for band in [wavelength_band, energy_band] {
+                assert_eq!(
+                    band.evaluate(lambda).to_bits(),
+                    (band.peak * band.exponent(lambda).exp()).to_bits(),
+                    "{:?} at {lambda} nm",
+                    band.shape
+                );
+            }
+        }
+    }
+
     /// Converting a wavelength-domain band's width to the energy domain via the
     /// documented `sigma_nu ~= sigma_lambda * 1e7 / center_nm^2` formula must agree with
     /// the original wavelength-domain band to within 1% NEAR the center (a first-order
@@ -217,7 +262,11 @@ mod band_shape_tests {
 /// representation used by `isotropic` and `uniaxial` materials.
 /// Naming: `o_ray` -> `n_alpha`, `beta_ray` -> `n_beta`, `e_ray` -> `n_gamma`; see
 /// `birefringence::AbsorptionTensor3::biaxial` for the world axis of each.
+///
+/// A tensor read through serde goes through [`Self::from_parts`], so `is_pleochroic` is `true`
+/// whenever the band sets differ or `beta_ray` is present, whatever the stored flag says.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(from = "AbsorptionTensorRaw")]
 pub struct AbsorptionTensor {
     /// Absorption bands for the ordinary ray (uniaxial) / the `n_alpha` principal
     /// direction (biaxial, when `beta_ray` is `Some`).
@@ -229,11 +278,49 @@ pub struct AbsorptionTensor {
     /// biaxial (trichroic) material; `None` for uniaxial/isotropic materials and for
     /// biaxial materials still using the two-set approximation. See [`Self::biaxial`].
     pub beta_ray: Option<Vec<AbsorptionBand>>,
-    /// Whether the two eigenmodes use different band sets.
+    /// Whether the two eigenmodes use different band sets. `true` for every tensor whose sets
+    /// differ or that has a `beta_ray`; a tensor made with [`Self::uniaxial`] or
+    /// [`Self::biaxial`] from equal sets keeps `true` (it is evaluated by the pleochroic path).
     pub is_pleochroic: bool,
 }
 
+/// The stored fields of an [`AbsorptionTensor`], in the same order, before the flag is derived.
+#[derive(serde::Deserialize)]
+struct AbsorptionTensorRaw {
+    o_ray: Vec<AbsorptionBand>,
+    e_ray: Vec<AbsorptionBand>,
+    beta_ray: Option<Vec<AbsorptionBand>>,
+    is_pleochroic: bool,
+}
+
+impl From<AbsorptionTensorRaw> for AbsorptionTensor {
+    fn from(raw: AbsorptionTensorRaw) -> Self {
+        Self::from_parts(raw.o_ray, raw.e_ray, raw.beta_ray, raw.is_pleochroic)
+    }
+}
+
 impl AbsorptionTensor {
+    /// A tensor of the given band sets whose `is_pleochroic` is `stored_flag`, forced to `true`
+    /// when the sets differ or `beta_ray` is present (a tensor with different rays that claimed
+    /// to be non-pleochroic would be read as the `o_ray` alone by some consumers and as both rays
+    /// by others). The single place the flag is made to agree with the data; serde reads through
+    /// it.
+    #[must_use]
+    pub fn from_parts(
+        o_ray: Vec<AbsorptionBand>,
+        e_ray: Vec<AbsorptionBand>,
+        beta_ray: Option<Vec<AbsorptionBand>>,
+        stored_flag: bool,
+    ) -> Self {
+        let is_pleochroic = stored_flag || beta_ray.is_some() || o_ray != e_ray;
+        Self {
+            o_ray,
+            e_ray,
+            beta_ray,
+            is_pleochroic,
+        }
+    }
+
     /// A non-pleochroic material: the same band set applies to both eigenmodes (also
     /// used for isotropic/cubic materials, which have no o-ray/e-ray distinction).
     ///
@@ -388,6 +475,32 @@ mod scaled_tensor_tests {
         assert_eq!(shape(&s), shape(&t));
         assert_eq!(s.is_pleochroic, t.is_pleochroic);
         assert_eq!(t.clone().scaled(1.0), t);
+    }
+
+    /// A tensor read from a file with different rays, or a `beta_ray`, is pleochroic whatever
+    /// its stored flag says; equal rays keep the stored flag.
+    #[test]
+    fn a_tensor_read_from_a_file_agrees_with_its_band_sets() {
+        let band = |c: f32, p: f32| AbsorptionBand::energy(c, 2_000.0, p);
+        let read = |t: &AbsorptionTensor| -> AbsorptionTensor {
+            toml::from_str(&toml::to_string(t).expect("serialises")).expect("reads")
+        };
+        let mut differing =
+            AbsorptionTensor::uniaxial(vec![band(500.0, 1.0)], vec![band(600.0, 2.0)]);
+        differing.is_pleochroic = false;
+        assert!(read(&differing).is_pleochroic);
+        let mut with_beta = AbsorptionTensor::biaxial(
+            vec![band(500.0, 1.0)],
+            vec![band(500.0, 1.0)],
+            vec![band(500.0, 1.0)],
+        );
+        with_beta.is_pleochroic = false;
+        assert!(read(&with_beta).is_pleochroic);
+        let isotropic = AbsorptionTensor::isotropic(vec![band(500.0, 1.0)]);
+        assert!(!read(&isotropic).is_pleochroic);
+        let equal_but_pleochroic =
+            AbsorptionTensor::uniaxial(vec![band(500.0, 1.0)], vec![band(500.0, 1.0)]);
+        assert!(read(&equal_but_pleochroic).is_pleochroic);
     }
 }
 

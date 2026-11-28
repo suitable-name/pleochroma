@@ -5,11 +5,13 @@
 
 use super::*;
 use crate::{
-    geometry::cuts::StandardGemCuts,
+    geometry::{cuts::StandardGemCuts, plane::GpuFacetPlane},
     optics::{
         fluorescence::Fluorescence,
         raytracer::{
-            environment::LightingPreset, intersect::build_plane_soa, refraction::DirectionMatch,
+            environment::{LightingPreset, TrayMirror},
+            intersect::{build_plane_soa, intersect_polyhedron_soa},
+            refraction::DirectionMatch,
         },
     },
 };
@@ -108,4 +110,179 @@ fn check_flush(exit_splitting: bool) {
 fn the_flush_moves_the_integrated_radiance_to_nee_and_zeroes_both_accumulators() {
     check_flush(true);
     check_flush(false);
+}
+
+/// The axis-aligned cube `[-half, half]^3` as outward facet planes.
+fn cube_planes(half: f32) -> Vec<GpuFacetPlane> {
+    [
+        Vec3::X,
+        Vec3::NEG_X,
+        Vec3::Y,
+        Vec3::NEG_Y,
+        Vec3::Z,
+        Vec3::NEG_Z,
+    ]
+    .into_iter()
+    .map(|n| GpuFacetPlane::new(n, -half))
+    .collect()
+}
+
+/// The switches of a plain branching trace.
+fn plain_switches() -> TraceSwitches {
+    TraceSwitches {
+        internal_mode_coupling: false,
+        exit_splitting: false,
+        nee: false,
+        direction_match: DirectionMatch::default(),
+        estimator: Estimator::Branching,
+    }
+}
+
+/// A scene over `planes` with a bounce budget of `max_bounces`.
+fn scene_over<'a>(
+    planes: &'a [GpuFacetPlane],
+    plane_soa: &'a crate::simd::PlanesSoA32,
+    material: &'a GemMaterial,
+    environment: EnvironmentSource<'a>,
+    max_bounces: u32,
+) -> TraceScene<'a> {
+    TraceScene {
+        planes,
+        tools: &[],
+        plane_soa,
+        facet_finishes: &[],
+        material,
+        fluorescence: Fluorescence::none(),
+        max_bounces,
+        environment,
+        surface_glare: 1.0,
+        surface: crate::optics::raytracer::surface::SurfaceScene::IDEAL,
+        zone_kernels: None,
+        tables: None,
+    }
+}
+
+/// A miss while `inside_gem` ends the path with no radiance, where the same miss outside the
+/// stone deposits the environment.
+#[test]
+fn an_interior_miss_ends_the_path_without_radiance() {
+    let planes = cube_planes(0.5);
+    let plane_soa = build_plane_soa(&planes);
+    let diamond = GemMaterial::diamond();
+    let ray = Ray {
+        origin: Vec3::new(0.0, 2.5, 0.0),
+        dir: Vec3::Y,
+    };
+    let miss = |inside_gem: bool| {
+        let environment = LightingPreset::IsoHemisphere.studio(1.0, 0.85, 0.95);
+        let scene = scene_over(&planes, &plane_soa, &diamond, environment, 4);
+        let mut split_radiance = [0.0f32; NUM_CHANNELS];
+        let mut path = PathState::new(scene, ray, 11, 0.37, plain_switches(), &mut split_radiance);
+        path.inside_gem = inside_gem;
+        let mut termination: Option<&mut (u32, PathTermination)> = None;
+        let flow = path.handle_miss(1, None, &mut termination);
+        (
+            matches!(flow, Flow::Stop),
+            path.path_escaped,
+            path.radiance,
+            path.nee_xyz,
+        )
+    };
+    let (stopped, escaped, radiance, _) = miss(false);
+    assert!(stopped && escaped);
+    assert!(
+        radiance.iter().any(|&r| r > 0.0),
+        "the exterior miss must see the environment"
+    );
+    let (stopped, escaped, radiance, nee_xyz) = miss(true);
+    assert!(stopped, "an interior miss ends the path");
+    assert!(!escaped, "an interior miss is no escape");
+    assert_eq!(radiance, [0.0f32; NUM_CHANNELS]);
+    assert_eq!(nee_xyz, Vec3::ZERO);
+}
+
+/// A ray inside the stone whose exit facet lies within the restart offset is missed by the
+/// polyhedron intersection and leaves through that facet; one already just outside the facet
+/// it faces leaves at once; nothing is resolved outside the stone.
+#[test]
+fn an_interior_ray_near_its_exit_facet_leaves_through_it() {
+    let planes = cube_planes(0.5);
+    let plane_soa = build_plane_soa(&planes);
+    let diamond = GemMaterial::diamond();
+    let exit = |x: f32, inside_gem: bool| {
+        let environment = LightingPreset::IsoHemisphere.studio(1.0, 0.85, 0.95);
+        let scene = scene_over(&planes, &plane_soa, &diamond, environment, 4);
+        let ray = Ray {
+            origin: Vec3::new(x, 0.1, -0.2),
+            dir: Vec3::X,
+        };
+        let mut split_radiance = [0.0f32; NUM_CHANNELS];
+        let mut path = PathState::new(scene, ray, 11, 0.37, plain_switches(), &mut split_radiance);
+        path.inside_gem = inside_gem;
+        (
+            intersect_polyhedron_soa(ray, &plane_soa).is_none(),
+            path.interior_exit_hit(),
+        )
+    };
+    // 5e-5 short of the +X facet: the intersection reports no hit.
+    let (lost, hit) = exit(0.49995, true);
+    assert!(lost, "the fixture ray must be lost by the intersection");
+    let hit = hit.expect("the facet ahead is the exit");
+    assert_eq!(hit.facet_idx, 0);
+    assert_eq!(hit.normal, Vec3::X);
+    assert!((hit.t - 5e-5).abs() < 1e-6, "t = {}", hit.t);
+    // 3e-5 past the facet: it leaves at once.
+    let (lost, hit) = exit(0.50003, true);
+    assert!(lost);
+    let hit = hit.expect("a point just outside the facet it faces leaves through it");
+    assert_eq!((hit.facet_idx, hit.t), (0, 0.0));
+    // Outside the stone nothing is resolved.
+    assert!(exit(0.49995, false).1.is_none());
+}
+
+/// The restart off the tray floor leaves the path in the air, whatever side flag it arrived with.
+#[test]
+fn a_tray_reflection_restart_clears_inside_gem() {
+    let planes = cube_planes(0.5);
+    let plane_soa = build_plane_soa(&planes);
+    let diamond = GemMaterial::diamond();
+    let mirror = TrayMirror::new(-1.0, 0.04).expect("R0 = 0.04 is a mirror");
+    let environment = LightingPreset::RingLights
+        .studio(1.0, 0.0, 0.85)
+        .with_backdrop(0.23)
+        .with_head_shadow(0.0)
+        .with_tray_mirror(Some(mirror));
+    let scene = scene_over(&planes, &plane_soa, &diamond, environment, 4);
+    let ray = Ray {
+        origin: Vec3::ZERO,
+        dir: Vec3::NEG_Y,
+    };
+    let mut split_radiance = [0.0f32; NUM_CHANNELS];
+    let mut path = PathState::new(scene, ray, 11, 0.37, plain_switches(), &mut split_radiance);
+    path.inside_gem = true;
+    let floor = mirror
+        .hit(ray.origin, ray.dir)
+        .expect("the ray meets the tray plane");
+    path.restart_from_floor(&floor);
+    assert!(!path.inside_gem);
+    assert_eq!(path.current_ray.dir, floor.reflected);
+}
+
+/// A bounce budget of `u32::MAX` runs at most [`MAX_TRACER_BOUNCES`] iterations.
+#[test]
+fn an_unbounded_bounce_budget_is_clamped() {
+    let planes = cube_planes(0.5);
+    let plane_soa = build_plane_soa(&planes);
+    let diamond = GemMaterial::diamond();
+    let environment = LightingPreset::IsoHemisphere.studio(1.0, 0.85, 0.95);
+    let ray = Ray {
+        origin: Vec3::new(0.0, 2.5, 0.0),
+        dir: Vec3::NEG_Y,
+    };
+    let scene = scene_over(&planes, &plane_soa, &diamond, environment, u32::MAX);
+    let mut split_radiance = [0.0f32; NUM_CHANNELS];
+    let path = PathState::new(scene, ray, 11, 0.37, plain_switches(), &mut split_radiance);
+    assert_eq!(path.bounce_limit(), MAX_TRACER_BOUNCES);
+    let xyz = trace_spectral_ray_core(&scene, ray, 11, 0.37, plain_switches(), (None, None, None));
+    assert!(xyz.is_finite(), "{xyz}");
 }

@@ -179,7 +179,8 @@ pub fn browse(
                     if !record.is_some_and(|r| txt::matches_ca(&r, &wanted)) {
                         continue;
                     }
-                    let addrs = info.get_addresses_v4().into_iter().copied();
+                    // mdns-sd 0.22 hands the addresses over by value.
+                    let addrs = info.get_addresses_v4();
                     if let Some(found) = make_found(info.get_fullname(), info.get_port(), addrs) {
                         on_found(found);
                     }
@@ -201,21 +202,24 @@ impl Drop for Browser {
 }
 
 /// Builds a [`Found`] from a resolved service: the instance name, the port, and the
-/// addresses sorted and deduplicated. `None` when there is no usable address (an
-/// unspecified `0.0.0.0` does not count).
+/// addresses sorted and deduplicated. `None` when there is no usable address
+/// ([`netinfo::usable`]: not unspecified, loopback, link-local, multicast or broadcast).
+///
+/// The name is cleaned like an announced one ([`txt::instance_label`]: no control
+/// characters, cut to a DNS label), since it comes from the network and goes into status text.
 fn make_found(
     fullname: &str,
     port: u16,
     addrs: impl IntoIterator<Item = Ipv4Addr>,
 ) -> Option<Found> {
-    let mut addrs: Vec<Ipv4Addr> = addrs.into_iter().filter(|a| !a.is_unspecified()).collect();
+    let mut addrs: Vec<Ipv4Addr> = addrs.into_iter().filter(|a| netinfo::usable(*a)).collect();
     addrs.sort_unstable();
     addrs.dedup();
     if addrs.is_empty() {
         return None;
     }
     Some(Found {
-        name: txt::instance_name(fullname),
+        name: txt::instance_label(&txt::instance_name(fullname)),
         addrs,
         port,
     })
@@ -252,6 +256,48 @@ mod tests {
         assert!(make_found("x._pleochroma._tcp.local.", 1, [Ipv4Addr::UNSPECIFIED]).is_none());
     }
 
+    /// An announcement may carry addresses nobody can dial from the LAN.
+    #[test]
+    fn make_found_drops_loopback_link_local_multicast_and_broadcast_addresses() {
+        let found = make_found(
+            "x._pleochroma._tcp.local.",
+            1,
+            [
+                Ipv4Addr::LOCALHOST,
+                Ipv4Addr::new(169, 254, 3, 4),
+                Ipv4Addr::new(224, 0, 0, 251),
+                Ipv4Addr::BROADCAST,
+                Ipv4Addr::new(192, 168, 1, 20),
+            ],
+        )
+        .expect("one address is usable");
+        assert_eq!(found.addrs, vec![Ipv4Addr::new(192, 168, 1, 20)]);
+        assert!(
+            make_found(
+                "x._pleochroma._tcp.local.",
+                1,
+                [Ipv4Addr::LOCALHOST, Ipv4Addr::new(224, 0, 0, 251)]
+            )
+            .is_none()
+        );
+    }
+
+    /// The name is announced text from the network: control characters never reach a
+    /// status line.
+    #[test]
+    fn make_found_cleans_the_announced_name() {
+        let found = make_found(
+            "Evil\u{7}\n PC._pleochroma._tcp.local.",
+            1,
+            [Ipv4Addr::new(10, 0, 0, 5)],
+        )
+        .expect("has an address");
+        assert_eq!(found.name, "Evil PC");
+        let long = format!("{}{}", "n".repeat(200), txt::SERVICE_SUFFIX);
+        let found = make_found(&long, 1, [Ipv4Addr::new(10, 0, 0, 5)]).expect("has an address");
+        assert!(found.name.len() <= 60, "{}", found.name.len());
+    }
+
     /// Announces and browses on this machine's real network. Needs working multicast on at
     /// least one LAN interface, which CI containers and many VPN-only hosts lack, so it is
     /// ignored by default. Run it by hand with `cargo test -p pleochroma-net --features
@@ -282,7 +328,7 @@ mod tests {
             .expect("the matching browser finds the announcement");
         assert_eq!(found.name, "Discovery Test");
         assert_eq!(found.port, 47_811);
-        assert!(!found.addrs.is_empty());
+        assert_ne!(found.addrs, [] as [std::net::Ipv4Addr; 0]);
 
         // The browser of another CA must stay silent.
         assert!(other_rx.recv_timeout(Duration::from_secs(3)).is_err());

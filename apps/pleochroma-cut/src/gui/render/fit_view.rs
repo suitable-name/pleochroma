@@ -1,7 +1,7 @@
 //! The pose pills' "Fit" (`ViewportModel.set_view(5)`): the orbit distance that shows the
 //! whole stone in the picture on screen. It takes two inputs:
 //!
-//! - The radius. The Live view's path-traced image draws `RenderContext::active_planes`
+//! - The radius. The path-traced image draws `RenderContext::active_planes`
 //!   directly, and no solid frame is redrawn for it, so the solid worker's last frame radius
 //!   (`SlintSolidSink::mesh_bounding_radius`) can describe another stone. Fit therefore
 //!   measures the stone the tracer holds ([`planar_bounding_radius`]). Where the solid raster
@@ -11,7 +11,7 @@
 //!   wide needs the stone further away ([`fit_distance_for_view`]).
 
 use crate::{
-    MainWindow, SolidPreviewModel, ViewportModel,
+    MainWindow, SolidPreviewModel,
     bridge::render_thread::{PlanesOwner, RenderContext},
 };
 use pleochroma::{geometry::plane::GpuFacetPlane, optics::raytracer::DEFAULT_POSE};
@@ -70,7 +70,7 @@ thread_local! {
 
 /// The Fit distance for the picture on screen now.
 ///
-/// In the Live view's path-traced mode the measured radius is also stored as the
+/// In a traced-only mode (Path-Traced, Ray-Traced) the measured radius is also stored as the
 /// frame radius, so the zoom clamp that reads it afterwards does not pull the fitted
 /// camera back in.
 ///
@@ -86,24 +86,17 @@ pub fn fit_distance(
         (Arc::clone(&ctx.active_planes), (ctx.width, ctx.height))
     };
     let solid = ui.global::<SolidPreviewModel>();
-    let on_live_tab = ui.get_render_view_tab() == 0;
-    let traced_only = on_live_tab
-        && crate::gui::view_modes::LiveViewMode::from_raw(
-            ui.global::<ViewportModel>().get_live_view_mode(),
-        )
-        .is_traced();
+    let mode = crate::gui::view_modes::EditViewMode::from_raw(solid.get_view_mode());
+    // The traced image alone (no solid raster beside it) draws the tracer's planes.
+    let traced_only = matches!(
+        mode,
+        crate::gui::view_modes::EditViewMode::PathTraced
+            | crate::gui::view_modes::EditViewMode::RayTraced
+    );
     // The path-traced image is letterboxed to the render resolution (`image-fit:
     // contain`), so its own aspect is what has to hold the stone.
-    let traced = traced_only
-        || (!on_live_tab
-            && crate::gui::view_modes::EditViewMode::from_raw(solid.get_view_mode()).is_traced());
-    let aspect = if traced {
+    let aspect = if mode.is_traced() {
         ratio(render_size.0 as f32, render_size.1 as f32)
-    } else if on_live_tab {
-        ratio(
-            solid.get_live_viewport_width(),
-            solid.get_live_viewport_height(),
-        )
     } else {
         ratio(solid.get_viewport_width(), solid.get_viewport_height())
     };
@@ -155,10 +148,7 @@ pub fn frame_stand_in_stone(ui: &MainWindow, render_ctx: &Arc<Mutex<RenderContex
         Arc::clone(&ctx.active_planes)
     };
     let solid = ui.global::<SolidPreviewModel>();
-    let aspect = ratio(
-        solid.get_live_viewport_width(),
-        solid.get_live_viewport_height(),
-    );
+    let aspect = ratio(solid.get_viewport_width(), solid.get_viewport_height());
     // Measured outside the `RenderContext` lock, which the render thread shares.
     let radius = PLANAR_RADIUS.with_borrow_mut(|cache| {
         cache.get_or_measure(&planes, || {
@@ -243,18 +233,10 @@ pub fn auto_frame_distance(
     Some(fit_distance_for_view(radius, shown_viewport_aspect(ui)).max(min))
 }
 
-/// `width / height` of the viewport picture the cutter is looking at: the Live tab's, or the
-/// Edit tab's.
+/// `width / height` of the viewport picture the cutter is looking at.
 fn shown_viewport_aspect(ui: &MainWindow) -> f32 {
     let solid = ui.global::<SolidPreviewModel>();
-    if ui.get_render_view_tab() == 0 {
-        ratio(
-            solid.get_live_viewport_width(),
-            solid.get_live_viewport_height(),
-        )
-    } else {
-        ratio(solid.get_viewport_width(), solid.get_viewport_height())
-    }
+    ratio(solid.get_viewport_width(), solid.get_viewport_height())
 }
 
 /// Records `distance` (what [`auto_frame_distance`] returned and the caller installed) as the

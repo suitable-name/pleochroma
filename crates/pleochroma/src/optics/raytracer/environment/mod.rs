@@ -72,8 +72,8 @@ pub use tray_plane::tray_plane_y;
 pub use crate::renderer::env_map::{EnvRotation, HdrOrientation};
 
 // source.rs
-pub(crate) use source::environment_white_balance;
 pub use source::{BACKDROP_GREY, EnvironmentSource, hdr_rgb_at_exposure};
+pub(crate) use source::{clamp_surface_glare, environment_white_balance};
 
 // tray.rs
 pub use tray::{
@@ -102,7 +102,7 @@ pub(crate) use sun::{SUN_DISC_COS, SUN_RADIANCE};
 /// The analytic sun's cone sampler for key direction `key_dir`, for the GPU Tier-2 twin check
 /// (`renderer::gpu::environment_check::sun_nee`): the direction drawn from `(u0, u1)` and the
 /// pdf of the sampling technique there.
-#[cfg(feature = "gpu")]
+#[cfg(all(feature = "gpu", any(test, feature = "gpu-self-test")))]
 #[must_use]
 pub(crate) fn sun_nee_reference_sample(key_dir: Vec3, u0: f32, u1: f32) -> (Vec3, f32) {
     let dir = sun::sun_cone_direction(key_dir, u0, u1);
@@ -111,14 +111,14 @@ pub(crate) fn sun_nee_reference_sample(key_dir: Vec3, u0: f32, u1: f32) -> (Vec3
 
 /// The sun's wavelength-independent radiance factor (radiance 40 000 faded by the horizon
 /// at the key direction), for the same GPU check.
-#[cfg(feature = "gpu")]
+#[cfg(all(feature = "gpu", any(test, feature = "gpu-self-test")))]
 #[must_use]
 pub(crate) fn sun_nee_reference_factor(key_dir: Vec3) -> f32 {
     sun::sun_radiance_factor(key_dir)
 }
 
 /// The sun's NEE pdf at `dir` (`0.0` outside the disc), for the same GPU check.
-#[cfg(feature = "gpu")]
+#[cfg(all(feature = "gpu", any(test, feature = "gpu-self-test")))]
 #[must_use]
 pub(crate) fn sun_nee_reference_pdf(key_dir: Vec3, dir: Vec3) -> f32 {
     sun::sun_nee_pdf(key_dir, dir)
@@ -147,9 +147,11 @@ pub const MAX_HEAD_SHADOW_DEG: f32 = 88.0;
 /// Smallest nonzero head-shadow size (the inner cone, `deg - 2`, stays at or above 1 degree).
 pub const MIN_HEAD_SHADOW_DEG: f32 = 3.0;
 
-/// The `[outer, inner]` cosine pair of a head shadow `deg` degrees wide, evaluated once
-/// per scene. The cone is fully dark within `deg - 2` degrees of the eye direction and
-/// gone by `deg + 2`.
+/// The `[outer, inner]` cosine pair of a head shadow `deg` degrees wide.
+///
+/// The default size returns a literal pair; any other size costs two `cos` calls, so a caller
+/// that looks up many directions evaluates it once and keeps the pair. The cone is fully dark
+/// within `deg - 2` degrees of the eye direction and gone by `deg + 2`.
 ///
 /// `deg <= 0` switches the shadow off: the pair `[2.0, 3.0]` is never
 /// reached by a dot product, so `smoothstep` is `0` and the visibility is exactly `1`.

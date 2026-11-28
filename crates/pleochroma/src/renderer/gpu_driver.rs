@@ -19,7 +19,8 @@
 //!   touching wgpu itself ([`recorded_adapter`]).
 //! * [`plan`] / [`apply`], the start-up step: set `ACO_DEBUG` (unless the user set it) and
 //!   point Mesa's on-disk shader cache at a folder of its own, so a shader compiled WITHOUT
-//!   the workaround is never served from the cache. Mesa reads both variables when the
+//!   the workaround is never served from the cache. A user-set `ACO_DEBUG` that names the
+//!   workaround keeps its value and gets the same cache folder. Mesa reads both variables when the
 //!   Vulkan device is created, so [`apply`] must run before the first wgpu call, from
 //!   `main`, while the process is single-threaded.
 //! * [`restart_env_edits`], what a restarted child must NOT inherit from this process.
@@ -234,8 +235,10 @@ pub enum WorkaroundStatus {
     NotRequested,
     /// Not a Linux build: RADV exists only there.
     UnsupportedPlatform,
-    /// The user set `ACO_DEBUG` themselves; their value stays and nothing else is touched.
-    UserAcoDebug(String),
+    /// The user set `ACO_DEBUG` themselves; their value stays. When it names the workaround
+    /// ([`RADV_ACO_DEBUG`]) the Mesa shader cache moves exactly as for [`Self::Applied`], and
+    /// the second field says where; any other value changes nothing else (the field is `None`).
+    UserAcoDebug(String, Option<ShaderCache>),
     /// The workaround is in force: `ACO_DEBUG` is [`RADV_ACO_DEBUG`] and the cache moved.
     Applied(ShaderCache),
 }
@@ -247,7 +250,7 @@ impl WorkaroundStatus {
     pub fn is_active(&self) -> bool {
         match self {
             Self::Applied(_) => true,
-            Self::UserAcoDebug(value) => aco_debug_has(value, RADV_ACO_DEBUG),
+            Self::UserAcoDebug(value, _) => aco_debug_has(value, RADV_ACO_DEBUG),
             Self::NotRequested | Self::UnsupportedPlatform => false,
         }
     }
@@ -260,8 +263,15 @@ impl WorkaroundStatus {
             Self::UnsupportedPlatform => {
                 "RADV scheduler workaround: not applicable on this platform".to_owned()
             }
-            Self::UserAcoDebug(value) => format!(
+            Self::UserAcoDebug(value, None) => format!(
                 "RADV scheduler workaround: {ACO_DEBUG_ENV}={value} was set by the user and is left alone"
+            ),
+            Self::UserAcoDebug(value, Some(ShaderCache::Folder(dir))) => format!(
+                "RADV scheduler workaround on: {ACO_DEBUG_ENV}={value} was set by the user, {SHADER_CACHE_DIR_ENV}={}",
+                dir.display()
+            ),
+            Self::UserAcoDebug(value, Some(ShaderCache::Disabled)) => format!(
+                "RADV scheduler workaround on: {ACO_DEBUG_ENV}={value} was set by the user, Mesa shader cache disabled (no cache folder)"
             ),
             Self::Applied(ShaderCache::Folder(dir)) => format!(
                 "RADV scheduler workaround on: {ACO_DEBUG_ENV}={RADV_ACO_DEBUG}, {SHADER_CACHE_DIR_ENV}={}",
@@ -293,21 +303,29 @@ pub fn plan(
     if !linux {
         return WorkaroundStatus::UnsupportedPlatform;
     }
+    let cache = || {
+        cache_root.map_or(ShaderCache::Disabled, |root| {
+            ShaderCache::Folder(root.join(shader_cache_folder()))
+        })
+    };
     if let Some(value) = user_aco_debug.filter(|value| !value.is_empty()) {
-        return WorkaroundStatus::UserAcoDebug(value.to_string_lossy().into_owned());
+        let value = value.to_string_lossy().into_owned();
+        // The workaround only works with a cache of its own, whoever set the value.
+        let cache = aco_debug_has(&value, RADV_ACO_DEBUG).then(cache);
+        return WorkaroundStatus::UserAcoDebug(value, cache);
     }
-    WorkaroundStatus::Applied(cache_root.map_or(ShaderCache::Disabled, |root| {
-        ShaderCache::Folder(root.join(shader_cache_folder()))
-    }))
+    WorkaroundStatus::Applied(cache())
 }
 
 /// What [`apply`] changed, so a restarted child can be started without it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AppliedRecord {
+    /// The user's own `ACO_DEBUG`, which [`apply`] left in place; `None` when it set the value.
+    aco_debug: Option<OsString>,
     /// `MESA_SHADER_CACHE_DIR` before [`apply`] replaced it.
-    previous_cache_dir: Option<OsString>,
+    cache_dir: Option<OsString>,
     /// `MESA_SHADER_CACHE_DISABLE` before [`apply`] set it.
-    previous_cache_disable: Option<OsString>,
+    cache_disable: Option<OsString>,
 }
 
 static APPLIED: OnceLock<AppliedRecord> = OnceLock::new();
@@ -331,7 +349,15 @@ pub fn apply(requested: bool, cache_root: Option<&Path>) -> WorkaroundStatus {
         user.as_deref(),
         cache_root,
     );
-    if let WorkaroundStatus::Applied(cache) = &mut status {
+    // A value the user set stays as it is; only the cache moves.
+    let own_value = matches!(status, WorkaroundStatus::UserAcoDebug(..));
+    let moved_cache = match &mut status {
+        WorkaroundStatus::Applied(cache) | WorkaroundStatus::UserAcoDebug(_, Some(cache)) => {
+            Some(cache)
+        }
+        _ => None,
+    };
+    if let Some(cache) = moved_cache {
         // A folder that cannot be made falls back to no cache at all: correctness first.
         if let ShaderCache::Folder(dir) = cache
             && let Err(error) = std::fs::create_dir_all(&*dir)
@@ -344,13 +370,16 @@ pub fn apply(requested: bool, cache_root: Option<&Path>) -> WorkaroundStatus {
             *cache = ShaderCache::Disabled;
         }
         let record = AppliedRecord {
-            previous_cache_dir: std::env::var_os(SHADER_CACHE_DIR_ENV),
-            previous_cache_disable: std::env::var_os(SHADER_CACHE_DISABLE_ENV),
+            aco_debug: if own_value { user } else { None },
+            cache_dir: std::env::var_os(SHADER_CACHE_DIR_ENV),
+            cache_disable: std::env::var_os(SHADER_CACHE_DISABLE_ENV),
         };
         // SAFETY: `apply` runs first thing in `main`, before any thread, window or subscriber
         // exists, so nothing else reads or writes the process environment meanwhile.
         unsafe {
-            std::env::set_var(ACO_DEBUG_ENV, RADV_ACO_DEBUG);
+            if !own_value {
+                std::env::set_var(ACO_DEBUG_ENV, RADV_ACO_DEBUG);
+            }
             match cache {
                 ShaderCache::Folder(dir) => std::env::set_var(SHADER_CACHE_DIR_ENV, &*dir),
                 ShaderCache::Disabled => std::env::set_var(SHADER_CACHE_DISABLE_ENV, "true"),
@@ -365,18 +394,15 @@ pub fn apply(requested: bool, cache_root: Option<&Path>) -> WorkaroundStatus {
 /// environment again.
 ///
 /// `(variable, value)` pairs where `None` means "remove it". Empty when [`apply`] changed
-/// nothing; user-set variables are inherited as they are. Without these edits a child of a
-/// run with the workaround would take the inherited `ACO_DEBUG` for the user's own.
+/// nothing; a user-set `ACO_DEBUG` comes back as the user set it. Without these edits a child
+/// of a run with the workaround would take the inherited `ACO_DEBUG` for the user's own.
 #[must_use]
 pub fn restart_env_edits() -> Vec<(&'static str, Option<OsString>)> {
     APPLIED.get().map_or_else(Vec::new, |record| {
         vec![
-            (ACO_DEBUG_ENV, None),
-            (SHADER_CACHE_DIR_ENV, record.previous_cache_dir.clone()),
-            (
-                SHADER_CACHE_DISABLE_ENV,
-                record.previous_cache_disable.clone(),
-            ),
+            (ACO_DEBUG_ENV, record.aco_debug.clone()),
+            (SHADER_CACHE_DIR_ENV, record.cache_dir.clone()),
+            (SHADER_CACHE_DISABLE_ENV, record.cache_disable.clone()),
         ]
     })
 }
@@ -505,12 +531,40 @@ mod tests {
     fn a_value_the_user_set_is_respected_and_nothing_else_is_touched() {
         let root = Path::new("/home/u/.cache/pleochroma-cut");
         let status = plan(true, true, Some(OsStr::new("noopt")), Some(root));
-        assert_eq!(status, WorkaroundStatus::UserAcoDebug("noopt".to_owned()));
+        assert_eq!(
+            status,
+            WorkaroundStatus::UserAcoDebug("noopt".to_owned(), None)
+        );
         assert!(!status.is_active(), "noopt is not the workaround");
         assert!(status.log_line().contains("left alone"));
+    }
 
-        let own = plan(true, true, Some(OsStr::new("nosched")), Some(root));
-        assert!(own.is_active(), "the user already runs the workaround");
+    #[test]
+    fn a_user_value_naming_the_workaround_gets_the_cache_folder_of_its_own() {
+        let root = Path::new("/home/u/.cache/pleochroma-cut");
+        for value in ["nosched", "validateir,nosched"] {
+            let own = plan(true, true, Some(OsStr::new(value)), Some(root));
+            assert_eq!(
+                own,
+                WorkaroundStatus::UserAcoDebug(
+                    value.to_owned(),
+                    Some(ShaderCache::Folder(root.join(shader_cache_folder())))
+                )
+            );
+            assert!(own.is_active(), "the user already runs the workaround");
+            assert!(own.log_line().contains(SHADER_CACHE_DIR_ENV));
+        }
+        let without_root = plan(true, true, Some(OsStr::new("nosched")), None);
+        assert_eq!(
+            without_root,
+            WorkaroundStatus::UserAcoDebug("nosched".to_owned(), Some(ShaderCache::Disabled))
+        );
+        assert!(without_root.log_line().contains("cache disabled"));
+        // A value that only looks like the workaround does not move the cache.
+        assert_eq!(
+            plan(true, true, Some(OsStr::new("noschedx")), Some(root)),
+            WorkaroundStatus::UserAcoDebug("noschedx".to_owned(), None)
+        );
     }
 
     #[test]

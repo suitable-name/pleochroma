@@ -38,7 +38,7 @@ use std::{
     cell::{Cell, RefCell},
     rc::Rc,
     sync::mpsc::{Receiver, Sender, channel},
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
 
@@ -444,9 +444,8 @@ fn add_show(window: &AppWindow, backend: &ActiveBackend, issued: IssuedToken) {
         expires_at,
         ..
     } = issued;
-    let remaining = expires_at
-        .duration_since(SystemTime::now())
-        .unwrap_or(Duration::ZERO);
+    let remaining =
+        Duration::from_secs(expires_at.saturating_sub(crate::control::status::unix_now()));
     let Some(image) = qr::image(&link) else {
         cancel_in_background(backend, id);
         add_problem(
@@ -523,8 +522,7 @@ fn add_tick(window: &AppWindow, backend: &ActiveBackend) {
         cell.borrow()
             .events
             .as_ref()
-            .map(|events| events.try_iter().collect())
-            .unwrap_or_default()
+            .map_or_default(|events| events.try_iter().collect())
     });
     for event in events {
         match event {
@@ -741,6 +739,10 @@ fn connected_rows(status: &CoordinatorStatus, now: u64) -> Vec<RcConnectedRow> {
         .collect()
 }
 
+/// What a row of the joined table says about a computer that runs the same version from
+/// another source tree.
+const SOURCE_DIFFERS_TEXT: &str = "same version, different source";
+
 /// One row of the joined table.
 fn connected_row(computer: &RenderComputerStatus, now: u64) -> RcConnectedRow {
     let hardware = if computer.hardware_name.is_empty() {
@@ -765,6 +767,15 @@ fn connected_row(computer: &RenderComputerStatus, now: u64) -> RcConnectedRow {
         )
     } else {
         String::new()
+    };
+    let state_sub = if computer.source_differs {
+        if state_sub.is_empty() {
+            SOURCE_DIFFERS_TEXT.to_string()
+        } else {
+            format!("{state_sub} \u{b7} {SOURCE_DIFFERS_TEXT}")
+        }
+    } else {
+        state_sub
     };
     RcConnectedRow {
         id: i32::try_from(computer.id.0).unwrap_or(i32::MAX),
@@ -811,8 +822,7 @@ fn allowed_rows(status: &CoordinatorStatus, now: u64) -> Vec<RcAllowedRow> {
             },
             added: device
                 .added
-                .map(|added| format!("Added {}", ago(now.saturating_sub(added))))
-                .unwrap_or_default()
+                .map_or_default(|added| format!("Added {}", ago(now.saturating_sub(added))))
                 .into(),
             online: device.online,
             state: if device.online { "Online" } else { "Offline" }.into(),
@@ -882,6 +892,7 @@ mod tests {
             connected_since: Some(1_000),
             activity: String::new(),
             address: Some("192.168.178.40".to_string()),
+            source_differs: false,
         }
     }
 
@@ -968,6 +979,21 @@ mod tests {
         assert_eq!(row.state_sub.as_str(), "1 of 2 slots busy");
         assert_eq!(row.since.as_str(), "Connected for 12 min");
         assert_eq!(row.rate.as_str(), "12.5 samples per second");
+    }
+
+    #[test]
+    fn a_joined_row_names_a_different_source_tree() {
+        let mut computer = rig(false);
+        computer.source_differs = true;
+        let row = connected_row(&computer, 1_000 + 12 * 60);
+        assert_eq!(
+            row.state_sub.as_str(),
+            "1 of 2 slots busy \u{b7} same version, different source"
+        );
+        computer.activity.clear();
+        computer.slots = 0;
+        let row = connected_row(&computer, 1_000);
+        assert_eq!(row.state_sub.as_str(), "same version, different source");
     }
 
     #[test]

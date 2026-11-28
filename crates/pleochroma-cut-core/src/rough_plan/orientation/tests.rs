@@ -5,7 +5,8 @@ use pleochroma::optics::materials::GemMaterial;
 
 use super::{
     ResolvedRule, RuleHold, RuleStatus, RuleTarget, StoneChoice, align_to_edge, align_to_face,
-    fit_to_crystal_length, stone_orientation_in_stone_frame, stone_orientation_row,
+    fit_to_crystal_length, fit_to_crystal_length_of_surface, stone_orientation_in_stone_frame,
+    stone_orientation_row,
 };
 use crate::{
     crystal_axis::{
@@ -16,7 +17,7 @@ use crate::{
     },
 };
 
-fn sapphire() -> GemMaterial {
+pub(super) fn sapphire() -> GemMaterial {
     GemMaterial::by_name("Sapphire").expect("sapphire is a built-in material")
 }
 
@@ -29,7 +30,7 @@ fn rule(kind: OrientationRuleKind, tolerance_deg: f64, strength: RuleStrength) -
 }
 
 /// Half a percent per degree, as the rule type spells it.
-const HALF_PERCENT: RuleStrength = RuleStrength::Preferred {
+pub(super) const HALF_PERCENT: RuleStrength = RuleStrength::Preferred {
     weight_per_deg: 0.5,
 };
 
@@ -411,5 +412,205 @@ fn a_biaxial_material_reports_the_color_direction() {
     )
     .expect("a proper pose");
     let angle = row.color_direction_deg.expect("tanzanite is biaxial");
-    assert!((0.0..=90.0).contains(&angle), "{angle}");
+    // Gamma runs along the table normal (the axis is on it, the turn is zero), so alpha, the
+    // color direction without a color-named rule, lies in the table plane.
+    assert!((angle - 90.0).abs() < 1e-6, "{angle}");
+}
+
+#[test]
+fn an_exact_fit_is_judged_in_its_own_pose_not_in_the_best_box_pose() {
+    let rough = CrystalOrientation::from_angles(90.0, 30.0, None);
+    let rule = resolved(
+        OrientationRuleKind::CustomAngle {
+            tilt_deg: 90.0,
+            azimuth_deg: Some(150.0),
+        },
+        1.0,
+        RuleStrength::Required,
+        rough,
+    );
+    let identity = assignment_axes(&ASSIGNMENTS[2]);
+    // A box stone is turned to the pose that reaches the target; an exact fit is not.
+    assert!((rule.factor_for_axes(&identity) - 1.0).abs() < 1e-15);
+    assert!(rule.factor_for_exact_axes(&identity).abs() < 1e-15);
+    // Without an azimuth target the two agree.
+    let across = resolved(
+        OrientationRuleKind::TableAcross,
+        15.0,
+        RuleStrength::Required,
+        CrystalOrientation::from_angles(0.0, 0.0, None),
+    );
+    for assignment in &ASSIGNMENTS {
+        let axes = assignment_axes(assignment);
+        assert_eq!(
+            across.factor_for_exact_axes(&axes).to_bits(),
+            across.factor_for_axes(&axes).to_bits()
+        );
+    }
+}
+
+#[test]
+fn a_required_rule_lets_nothing_through_that_it_cannot_measure() {
+    let up = CrystalOrientation::from_angles(0.0, 0.0, None);
+    let required = resolved(
+        OrientationRuleKind::TableAcross,
+        15.0,
+        RuleStrength::Required,
+        up,
+    );
+    let preferred = resolved(OrientationRuleKind::TableAcross, 15.0, HALF_PERCENT, up);
+    assert!(required.factor_of(None).abs() < 1e-15);
+    assert!((preferred.factor_of(None) - 1.0).abs() < 1e-15);
+    // An azimuth rule of a design with an unusable placement cannot be measured.
+    let azimuth = ResolvedRule {
+        placement: DesignPlacement {
+            width_dir: [0.0, 0.0],
+            centre_units: [0.0; 3],
+        },
+        ..resolved(
+            OrientationRuleKind::CustomAngle {
+                tilt_deg: 90.0,
+                azimuth_deg: Some(150.0),
+            },
+            1.0,
+            RuleStrength::Required,
+            up,
+        )
+    };
+    assert!(
+        azimuth
+            .deviation_for_axes(&assignment_axes(&ASSIGNMENTS[2]))
+            .is_none()
+    );
+    assert!(
+        azimuth
+            .assignment_factors()
+            .iter()
+            .all(|factor| factor.abs() < 1e-15)
+    );
+}
+
+#[test]
+fn the_table_normals_of_a_tight_cone_lie_on_both_sides_of_the_axis() {
+    let slanted = CrystalOrientation::from_angles(37.0, 123.0, None);
+    let axis = slanted.axis.direction();
+    let normals = |kind, tolerance| {
+        resolved(kind, tolerance, RuleStrength::Required, slanted).table_directions()
+    };
+    // Table Across: the axis and its opposite.
+    let across = normals(OrientationRuleKind::TableAcross, 2.0);
+    assert_eq!(across.len(), 2);
+    assert!(DVec3::from_array(across[0]).dot(axis) > 0.999);
+    assert!(DVec3::from_array(across[1]).dot(axis) < -0.999);
+    // A tilt of 30: a ring of twelve around the axis and one around its opposite.
+    let tilted = normals(
+        OrientationRuleKind::CustomAngle {
+            tilt_deg: 30.0,
+            azimuth_deg: None,
+        },
+        2.0,
+    );
+    assert_eq!(tilted.len(), 24);
+    let cosine = 30.0_f64.to_radians().cos();
+    assert!(
+        tilted
+            .iter()
+            .any(|n| (DVec3::from_array(*n).dot(axis) - cosine).abs() < 1e-9)
+    );
+    assert!(
+        tilted
+            .iter()
+            .any(|n| (DVec3::from_array(*n).dot(axis) + cosine).abs() < 1e-9)
+    );
+    // In Plane (90 degrees) is its own opposite: one ring.
+    assert_eq!(normals(OrientationRuleKind::InTablePlane, 2.0).len(), 12);
+}
+
+#[test]
+fn the_row_follows_the_search_in_folding_the_target_tilt() {
+    let material = sapphire();
+    // A rule built in code with a target tilt past 90 degrees: the same line as 60 degrees.
+    let past = OrientationRule {
+        kind: OrientationRuleKind::CustomAngle {
+            tilt_deg: 120.0,
+            azimuth_deg: None,
+        },
+        tolerance_deg: 5.0,
+        strength: RuleStrength::Required,
+    };
+    let rough = CrystalOrientation::from_angles(60.0, 0.0, None);
+    let row = stone_orientation_row(
+        &rough,
+        &pose_of(2),
+        &DesignPlacement::IDENTITY,
+        &material,
+        Some(&past),
+        None,
+    )
+    .expect("a proper pose");
+    assert_eq!(row.status, RuleStatus::Followed, "{:?}", row.status);
+}
+
+#[test]
+fn an_off_row_never_rounds_down_to_the_tolerance() {
+    assert_eq!(RuleStatus::Off { degrees: 15.3 }.text(), "16\u{b0} off");
+    assert_eq!(RuleStatus::Off { degrees: 0.4 }.text(), "1\u{b0} off");
+    assert_eq!(RuleStatus::Off { degrees: 90.0 }.text(), "90\u{b0} off");
+}
+
+#[test]
+fn fit_to_crystal_length_of_a_surface_follows_its_area_not_its_vertex_count() {
+    // A 10 x 10 x 12 box whose top face is a fine grid: most of its vertices lie in the top
+    // plane, so the vertices alone would pull the axis into the xy plane; by area the long
+    // direction z wins.
+    let (w, h) = (10.0, 12.0);
+    let mut vertices = Vec::new();
+    for z in [0.0, h] {
+        for y in [0.0, w] {
+            for x in [0.0, w] {
+                vertices.push(DVec3::new(x, y, z));
+            }
+        }
+    }
+    let mut tris: Vec<[u32; 3]> = Vec::new();
+    for [a, b, c, d] in [
+        [0, 1, 3, 2],
+        [0, 1, 5, 4],
+        [2, 3, 7, 6],
+        [0, 2, 6, 4],
+        [1, 3, 7, 5],
+    ] {
+        tris.push([a, b, c]);
+        tris.push([a, c, d]);
+    }
+    let n = 9;
+    let base = 8;
+    for j in 0..=n {
+        for i in 0..=n {
+            vertices.push(DVec3::new(
+                w * f64::from(i) / f64::from(n),
+                w * f64::from(j) / f64::from(n),
+                h,
+            ));
+        }
+    }
+    let at = |i: u32, j: u32| base + j * (n + 1) + i;
+    for j in 0..n {
+        for i in 0..n {
+            tris.push([at(i, j), at(i + 1, j), at(i + 1, j + 1)]);
+            tris.push([at(i, j), at(i + 1, j + 1), at(i, j + 1)]);
+        }
+    }
+    let by_area =
+        fit_to_crystal_length_of_surface(&vertices, &tris, None).expect("a surface with spread");
+    assert!(
+        by_area.orientation.axis.direction().dot(DVec3::Z).abs() > 0.99,
+        "{:?}",
+        by_area.orientation.axis.direction()
+    );
+    let by_vertex = fit_to_crystal_length(&vertices, None).expect("points with spread");
+    assert!(by_vertex.orientation.axis.direction().dot(DVec3::Z).abs() < 0.99);
+    // No triangles, or a triangle that names a vertex that is not there, is no fit.
+    assert!(fit_to_crystal_length_of_surface(&vertices, &[], None).is_none());
+    assert!(fit_to_crystal_length_of_surface(&vertices, &[[0, 1, 999]], None).is_none());
 }

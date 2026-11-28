@@ -145,6 +145,10 @@ pub enum ToolPrimitiveError {
     UnknownSweep(u32),
     /// A padding lane or a `w` lane that must be zero is not.
     PaddingNotZero,
+    /// The radius lanes disagree for the kind: a lane the kind does not read
+    /// differs from the radius it stands for, or a bicone's rim is smaller than
+    /// the mean of its end radii (a non-convex shape).
+    InconsistentRadii,
 }
 
 impl std::fmt::Display for ToolPrimitiveError {
@@ -158,6 +162,9 @@ impl std::fmt::Display for ToolPrimitiveError {
             Self::UnknownKind(k) => write!(f, "unknown tool kind {k}"),
             Self::UnknownSweep(k) => write!(f, "unknown tool sweep {k}"),
             Self::PaddingNotZero => f.write_str("tool primitive padding is not zero"),
+            Self::InconsistentRadii => {
+                f.write_str("tool primitive radius lanes are inconsistent for its kind")
+            }
         }
     }
 }
@@ -476,7 +483,10 @@ impl ToolPrimitive {
     /// Checks everything a producer must guarantee: every float finite, radii
     /// `>= 0` with one `> 0`, lengths `>= 0` (`> 0` for a non-ball), axis (and
     /// the sweep direction when read) unit to `1e-4` and perpendicular, pad and
-    /// `w` lanes zero, kinds known.
+    /// `w` lanes zero, kinds known, and radius lanes consistent for the kind (a
+    /// lane the kind does not read is zero or equals the radius it stands for; a
+    /// bicone's rim reaches the mean of its end radii, so the pieces are a convex
+    /// union).
     ///
     /// # Errors
     ///
@@ -508,6 +518,20 @@ impl ToolPrimitive {
             || stroke < 0.0
         {
             return Err(ToolPrimitiveError::NonPositiveRadius);
+        }
+        // A lane the kind does not read is zero or equals the radius it stands for.
+        let agrees = |lane: f32, radius: f32| lane == 0.0 || (lane - radius).abs() <= 1e-6 * radius;
+        let radii_consistent = match kind {
+            ToolKind::Ball | ToolKind::Cylinder => {
+                agrees(self.profile[0], self.origin[3]) && agrees(self.profile[1], self.origin[3])
+            }
+            ToolKind::Frustum => agrees(2.0 * self.origin[3], self.profile[0] + self.profile[1]),
+            // The pieces of a bicone are a convex union only when the rim reaches the
+            // mean of the end radii.
+            ToolKind::Bicone => self.profile[0] + self.profile[1] <= 2.0 * self.origin[3],
+        };
+        if !radii_consistent {
+            return Err(ToolPrimitiveError::InconsistentRadii);
         }
         let axis = self.axis_vec();
         if (axis.length() - 1.0).abs() > 1e-4 {

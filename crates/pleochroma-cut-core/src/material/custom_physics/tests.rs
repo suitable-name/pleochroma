@@ -1,14 +1,11 @@
 //! Tests for the text forms of a custom material's render-physics data.
 
 use super::*;
+use crate::material::test_fixtures::cauchy;
 use pleochroma::optics::inclusions::{
     CrystalDir, FamilyKind,
     bragg::{DEFAULT_SEED, StructurePattern},
 };
-
-fn cauchy(a: f32, b: f32) -> DispersionModel {
-    DispersionModel::Cauchy { a, b, c: 0.0 }
-}
 
 /// The beta curve of the biaxial sample below: `1.72 + 0.0105 / lambda^2`.
 fn beta_curve() -> DispersionModel {

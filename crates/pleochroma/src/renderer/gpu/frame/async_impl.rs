@@ -98,6 +98,7 @@ impl GpuFrameRenderer {
             ns_per_tuple_ema: None,
             last_scene_key: None,
             measured_chunk_tuples: None,
+            timing_memory: Vec::new(),
             pipeline_kind: GpuPipelineKind::default(),
             wavefront_pipelines: std::collections::HashMap::new(),
             poisoned: false,
@@ -110,6 +111,9 @@ impl GpuFrameRenderer {
             estimator: None,
             staged: super::staged::StagedState::default(),
             sorted: super::sorted::SortedState::default(),
+            engine_memory: super::failure::EngineMemory::default(),
+            #[cfg(any(test, feature = "gpu-self-test"))]
+            chunks_dispatched: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -120,11 +124,8 @@ impl GpuFrameRenderer {
     ///
     /// # Errors
     ///
-    /// Same conditions as [`Self::accumulate`]'s.
-    ///
-    /// # Panics
-    ///
-    /// Same conditions as [`Self::accumulate`]'s.
+    /// Same conditions as [`Self::accumulate`]'s. A convex stone only: the scene's planes are
+    /// uploaded and there is no tool list, so a concave stone is traced elsewhere.
     pub async fn accumulate_async(
         &mut self,
         scene: &GpuFrameScene<'_>,
@@ -139,17 +140,31 @@ impl GpuFrameRenderer {
         // variant, whatever the process default says.
         let pipeline_class = classify_material_with_tables(scene.material, OpticsTables::Off);
         let num_pixels = scene.width as usize * scene.height as usize;
-        assert_eq!(
-            accum.len(),
-            num_pixels,
-            "accumulation buffer must have one entry per pixel"
-        );
+        if accum.len() != num_pixels {
+            return Err(GpuFrameError::InvalidRequest(format!(
+                "the accumulation buffer holds {} entries for a {}x{} frame",
+                accum.len(),
+                scene.width,
+                scene.height
+            )));
+        }
         if spp == 0 || num_pixels == 0 {
             return Ok(());
         }
+        // The plane buffer is bound whole, and the shader takes its plane count from the
+        // binding: an empty list has no valid binding.
+        if scene.planes.is_empty() {
+            return Err(GpuFrameError::InvalidRequest(
+                "the scene has no facet planes".to_string(),
+            ));
+        }
+        if spp as usize > super::MAX_WORKGROUPS_PER_DIMENSION * super::WORKGROUP_SIZE {
+            return Err(GpuFrameError::InvalidRequest(format!(
+                "{spp} samples per pixel exceed what one dispatch holds"
+            )));
+        }
 
-        // See Self::accumulate_via_pipeline's identical check: unreachable today, kept as
-        // defensive future-proofing.
+        // See Self::accumulate_turn_body's identical check.
         if !scene.material.gpu_supported() {
             return Err(GpuFrameError::UnsupportedMaterial(
                 scene.material.name.clone(),

@@ -73,8 +73,7 @@ impl StoneChoice {
 /// layout's stones into it. `designs` are the candidates the layout was planned with (they carry
 /// the resolved rules). `0` for every stone whose rule does not depend on the azimuth, whose
 /// design is not in `designs`, and for an exact single-stone fit (its pose is unique).
-#[must_use]
-pub fn suggested_poses(layout: &RoughLayout, designs: &[CandidateDesign]) -> Vec<u8> {
+fn suggested_poses(layout: &RoughLayout, designs: &[CandidateDesign]) -> Vec<u8> {
     layout
         .stones
         .iter()
@@ -214,22 +213,23 @@ pub fn refit_shaped_piece(
         Some(_) => None,
         None => {
             let norm = Norm::of(design);
-            let mut best: Option<PlacedStone> = None;
-            for orient in 0..6 {
-                if norm.factors[orient] <= 0.0 {
+            // The best assignment is the one with the largest `volume * factor`, as the block
+            // path and the planner rank them; a tie goes to the lower assignment.
+            let mut best: Option<(f64, PlacedStone)> = None;
+            for (orient, factor) in norm.factors.iter().enumerate() {
+                if *factor <= 0.0 {
                     continue;
                 }
-                if let Some(found) = fit(orient)
-                    && best
-                        .as_ref()
-                        .is_none_or(|b| found.volume_mm3 > b.volume_mm3)
-                {
-                    best = Some(found);
+                if let Some(found) = fit(orient) {
+                    let value = found.volume_mm3 * *factor;
+                    if best.as_ref().is_none_or(|(held, _)| value > *held) {
+                        best = Some((value, found));
+                    }
                 }
             }
             // Under the rule the stone takes the pose the rule credited (see
             // `refit_block_piece`).
-            best.map(|found| with_suggested_pose(found, design))
+            best.map(|(_, found)| with_suggested_pose(found, design))
         }
     }
 }

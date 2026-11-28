@@ -1,8 +1,10 @@
 //! A custom material's render-physics data (per-axis dispersion curves, inclusion families and
 //! play-of-color structure), between a [`GemMaterial`] and a [`CustomMaterialSnapshot`].
 //!
-//! The reading and gating live in [`crate::material`]: this module only feeds them the snapshot's
-//! tables, so a library row and a design file's snapshot build the same stone. Without the tables
+//! The reading and gating live in [`crate::material`]: this module only reads the snapshot's
+//! tables ([`snapshot_physics_parts`]) and feeds them to the same two functions a library row
+//! uses. The one build order of both sources is `CustomBuild::build` in `crate::material`; it
+//! applies these parts last. Without the tables
 //! the material is bit-identical to one that never had them. A table that fails
 //! [`pleochroma::optics::dispersion::DispersionModel::validate`] reads as absent, like the main
 //! one, and one biaxial curve without the other is ignored.
@@ -11,12 +13,12 @@ use super::dispersion_dto::dispersion_model_dto;
 use crate::{
     crystal_axis::CrystalOrientation,
     material::{
-        PerAxisDispersion, custom_structure_from_json, inclusion_families_from_json,
-        per_axis_dispersion_of_material, per_axis_dispersion_of_snapshot, with_custom_physics,
-        with_custom_structure,
+        CustomStructure, PerAxisDispersion, custom_structure_from_json,
+        inclusion_families_from_json, per_axis_dispersion_of_material,
+        per_axis_dispersion_of_snapshot, with_custom_physics, with_custom_structure,
     },
 };
-use pleochroma::optics::materials::GemMaterial;
+use pleochroma::optics::{inclusions::Family, materials::GemMaterial};
 use pleochroma_formats::native::{CustomMaterialSnapshot, DispersionModelDto};
 
 /// `mat` with the render-physics data `snapshot` carries applied.
@@ -34,21 +36,32 @@ pub fn with_snapshot_physics(
     snapshot: &CustomMaterialSnapshot,
     orientation: Option<CrystalOrientation>,
 ) -> GemMaterial {
-    let families = snapshot
-        .inclusions
-        .as_deref()
-        .and_then(inclusion_families_from_json);
-    let mat = with_custom_physics(
-        mat,
-        per_axis_dispersion_of_snapshot(snapshot),
-        families.as_deref(),
-        orientation,
-    );
-    let structure = snapshot
-        .structure
-        .as_deref()
-        .and_then(custom_structure_from_json);
+    let (per_axis, families, structure) = snapshot_physics_parts(snapshot);
+    let mat = with_custom_physics(mat, per_axis, families.as_deref(), orientation);
     with_custom_structure(mat, structure.as_ref())
+}
+
+/// The render-physics data `snapshot` carries, as the build reads it: the per-axis curves, the
+/// inclusion families and the play-of-color structure, each `None` when absent or unusable.
+#[must_use]
+pub fn snapshot_physics_parts(
+    snapshot: &CustomMaterialSnapshot,
+) -> (
+    Option<PerAxisDispersion>,
+    Option<Vec<Family>>,
+    Option<CustomStructure>,
+) {
+    (
+        per_axis_dispersion_of_snapshot(snapshot),
+        snapshot
+            .inclusions
+            .as_deref()
+            .and_then(inclusion_families_from_json),
+        snapshot
+            .structure
+            .as_deref()
+            .and_then(custom_structure_from_json),
+    )
 }
 
 /// The per-axis curves of `mat` as the snapshot's tables: `(e, alpha, gamma)`, each `None` when

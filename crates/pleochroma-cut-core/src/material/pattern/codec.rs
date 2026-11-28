@@ -6,12 +6,50 @@
 //! unsolved in a stored pattern (a draft); geometry is validated when the pattern becomes zones
 //! ([`ColorPattern::to_zoned`]).
 
-use super::{ColorPattern, MAX_PATTERN_ZONES, PATTERN_FORMAT_VERSION, PatternColor, ZoneColor};
+use super::{
+    ColorPattern, MAX_PATTERN_ZONES, PATTERN_BASE_FORMAT_VERSION, PATTERN_FORMAT_VERSION,
+    PatternColor, PatternZone, ZoneColor,
+};
+use pleochroma::optics::materials::variants::MAX_VARIANT_BANDS;
 use std::fmt;
 
 /// The longest pattern text a reader accepts, in bytes (a pattern is a few kilobytes; this is
 /// only a guard against garbage).
 pub const MAX_PATTERN_TEXT_BYTES: usize = 1024 * 1024;
+
+/// Why a pattern that parsed cannot be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatternInvalid {
+    /// The format version is below [`PATTERN_BASE_FORMAT_VERSION`].
+    FormatVersion(u32),
+    /// The pattern holds more zones than [`MAX_PATTERN_ZONES`].
+    TooManyZones,
+    /// The edge softness is not a number of zero or more.
+    Softness,
+    /// A color holds a value that is not a number.
+    NotANumber,
+    /// A color holds more than [`MAX_VARIANT_BANDS`] band rows.
+    TooManyBandRows,
+}
+
+impl fmt::Display for PatternInvalid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::FormatVersion(version) => {
+                write!(f, "its format version {version} does not exist")
+            }
+            Self::TooManyZones => write!(
+                f,
+                "it holds more than {MAX_PATTERN_ZONES} zones besides the base"
+            ),
+            Self::Softness => f.write_str("its edge softness is not a number of zero or more"),
+            Self::NotANumber => f.write_str("a color holds a value that is not a number"),
+            Self::TooManyBandRows => {
+                write!(f, "a color holds more than {MAX_VARIANT_BANDS} band rows")
+            }
+        }
+    }
+}
 
 /// Why a stored pattern text could not be used.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,7 +57,7 @@ pub enum PatternCodecError {
     /// The text is not the expected JSON.
     Json(String),
     /// The text parsed but describes a pattern that cannot be used.
-    Invalid(String),
+    Invalid(PatternInvalid),
     /// The pattern was written by a newer build.
     UnsupportedVersion(u32),
     /// The text is longer than [`MAX_PATTERN_TEXT_BYTES`].
@@ -30,7 +68,7 @@ impl fmt::Display for PatternCodecError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Json(message) => write!(f, "The stored pattern is not readable: {message}"),
-            Self::Invalid(message) => write!(f, "The stored pattern cannot be used: {message}"),
+            Self::Invalid(reason) => write!(f, "The stored pattern cannot be used: {reason}."),
             Self::UnsupportedVersion(version) => write!(
                 f,
                 "The stored pattern was written by a newer version (format {version}). \
@@ -53,17 +91,22 @@ fn color_is_sane(color: &ZoneColor) -> bool {
             .all(|row| row.iter().all(|v| v.is_finite()))
 }
 
+/// Whether the picked colors of `zone` hold at most [`MAX_VARIANT_BANDS`] band rows each (the
+/// limit of a variant color; the GPU declines a zone with more).
+fn color_rows_fit(zone: &PatternZone) -> bool {
+    zone.color
+        .zone_colors()
+        .into_iter()
+        .all(|color| color.bands.len() <= MAX_VARIANT_BANDS)
+}
+
 /// Checks what serde cannot: the zone count, the softness and the finiteness of every color.
 fn check_structure(pattern: &ColorPattern) -> Result<(), PatternCodecError> {
     if pattern.zones.len() > MAX_PATTERN_ZONES {
-        return Err(PatternCodecError::Invalid(
-            "it holds more zones than a pattern may".to_owned(),
-        ));
+        return Err(PatternCodecError::Invalid(PatternInvalid::TooManyZones));
     }
     if !(pattern.softness.is_finite() && pattern.softness >= 0.0) {
-        return Err(PatternCodecError::Invalid(
-            "its edge softness is not a number of zero or more".to_owned(),
-        ));
+        return Err(PatternCodecError::Invalid(PatternInvalid::Softness));
     }
     let sane = std::iter::once(&pattern.base)
         .chain(&pattern.zones)
@@ -71,13 +114,16 @@ fn check_structure(pattern: &ColorPattern) -> Result<(), PatternCodecError> {
             PatternColor::Variant { absorption, .. } => absorption.is_usable(),
             color => color.zone_colors().into_iter().all(color_is_sane),
         });
-    if sane {
-        Ok(())
-    } else {
-        Err(PatternCodecError::Invalid(
-            "a color holds a value that is not a number".to_owned(),
-        ))
+    if !sane {
+        return Err(PatternCodecError::Invalid(PatternInvalid::NotANumber));
     }
+    if !std::iter::once(&pattern.base)
+        .chain(&pattern.zones)
+        .all(color_rows_fit)
+    {
+        return Err(PatternCodecError::Invalid(PatternInvalid::TooManyBandRows));
+    }
+    Ok(())
 }
 
 /// The pattern as JSON text, with [`ColorPattern::format_version`] as its version.
@@ -109,7 +155,7 @@ pub fn encode_pattern(pattern: &ColorPattern) -> Result<String, PatternCodecErro
 ///
 /// [`PatternCodecError::TooLarge`], [`PatternCodecError::Json`] for text that does not parse,
 /// [`PatternCodecError::UnsupportedVersion`] for a newer version and
-/// [`PatternCodecError::Invalid`] for a pattern that fails the structure check.
+/// [`PatternCodecError::Invalid`] for version 0 or a pattern that fails the structure check.
 pub fn decode_pattern(text: &str) -> Result<ColorPattern, PatternCodecError> {
     if text.len() > MAX_PATTERN_TEXT_BYTES {
         return Err(PatternCodecError::TooLarge(text.len()));
@@ -125,6 +171,11 @@ pub fn decode_pattern(text: &str) -> Result<ColorPattern, PatternCodecError> {
         ));
     }
     let pattern: ColorPattern = serde_json::from_value(value).map_err(json_error)?;
+    if pattern.version < PATTERN_BASE_FORMAT_VERSION {
+        return Err(PatternCodecError::Invalid(PatternInvalid::FormatVersion(
+            pattern.version,
+        )));
+    }
     check_structure(&pattern)?;
     Ok(pattern)
 }

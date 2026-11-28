@@ -96,7 +96,7 @@ impl Worklist {
     }
 }
 
-fn restarted(point: Vec3, dir: Vec3) -> Ray {
+const fn restarted(point: Vec3, dir: Vec3) -> Ray {
     Ray {
         origin: scale_add(dir, RESTART, point),
         dir,
@@ -161,7 +161,8 @@ fn resolve_escape(
 /// reflects there instead of reading the paper. A stone with tools pushes its leaf instead,
 /// floor-bound or not, so that [`first_hit`] can find a re-entry into the cavity first; a
 /// pushed leaf that misses the stone meets the tray at the branch miss, which calls
-/// [`resolve_escape`] as well.
+/// [`resolve_escape`] as well. A leaf past the depth cap would be discarded by the push, so it
+/// resolves at once, as it does for a stone without tools.
 fn emit_outside(
     work: &mut Worklist,
     sum: &mut Vec3,
@@ -170,7 +171,7 @@ fn emit_outside(
     leaf: Branch,
     observer: Vec3,
 ) {
-    if tools.is_empty() || work.len >= WORKLIST_CAPACITY - 1 {
+    if tools.is_empty() || work.len >= WORKLIST_CAPACITY - 1 || leaf.depth > prep.max_depth {
         resolve_escape(work, sum, prep, leaf, observer);
     } else {
         work.push(leaf, prep.max_depth);
@@ -445,6 +446,23 @@ mod tests {
             primary: false,
             ..Branch::camera(ray)
         }
+    }
+
+    #[test]
+    fn a_leaf_past_the_depth_cap_resolves_for_a_stone_with_tools() {
+        let color = Vec3::new(0.3, 0.7, 0.9);
+        let prep = WhittedPrep::for_tests(1.5, Vec3::ZERO, color, 4, 1);
+        let tools = [ToolPrimitive::ball(Vec3::ZERO, 0.2)];
+        let leaf = Branch {
+            depth: prep.max_depth + 1,
+            ..escaping_leaf()
+        };
+        let mut work = Worklist::new(CUTOFF);
+        let mut sum = Vec3::ZERO;
+        emit_outside(&mut work, &mut sum, &prep, &tools, leaf, Vec3::Y);
+        // The push would discard it; the environment radiance is accounted for instead.
+        assert_eq!(work.len, 0);
+        assert!((sum - color).abs().max_element() < 1e-6, "{sum:?}");
     }
 
     #[test]

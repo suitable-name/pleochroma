@@ -1,9 +1,10 @@
 //! Abraded edges: a band of ground surface along every facet edge.
 //!
-//! In a band of width `width` (model units) around every edge the surface is Ground with
-//! roughness `alpha`. The band is found with the nearest-plane search that edge rounding uses:
-//! for a convex polyhedron, a facet's edges are exactly where another half-space boundary comes
-//! within reach.
+//! In a band of width `width` (model units, measured along the facet) around every edge the
+//! surface is Ground with roughness `alpha`. The band is found with a nearest-plane search: for a
+//! convex polyhedron, a facet's edges are exactly where another half-space boundary comes within
+//! reach, and the distance to that edge along the facet is the distance to the plane divided by
+//! the sine of the angle between the two normals.
 //!
 //! The optional TIS boost dulls the polish next to the band. It raises the roughness of a
 //! polished (or ideal) facet to `halo_rq_nm` at the band's rim and lets it fall to nothing over
@@ -51,7 +52,8 @@ impl EdgeAbrasion {
         self.ground_active() || self.boost_active()
     }
 
-    /// The roughness floor (nm Rq) of a polish at `distance` from the nearest other facet plane:
+    /// The roughness floor (nm Rq) of a polish at `distance` from the nearest edge
+    /// ([`edge_distance`]):
     /// `halo_rq_nm` up to the band's width, falling linearly to `0` over one more width.
     #[must_use]
     pub fn wear_rq_nm(&self, distance: f32) -> f32 {
@@ -63,28 +65,56 @@ impl EdgeAbrasion {
     }
 }
 
-/// The signed distance of `point` on facet `facet_idx` to the nearest OTHER facet plane.
+/// The smallest `sin` of the angle between two facet normals that [`along_facet_distance`]
+/// divides by: facets closer to parallel than this have no edge within reach.
+const MIN_EDGE_SIN: f32 = 1e-3;
+
+/// The distance from `point` on the facet with normal `facet_normal` to the line where that
+/// facet meets `plane`, measured along the facet: the signed distance to `plane`, negated as in
+/// `shading_normal_near_edge`, divided by the sine of the angle between the two normals.
+fn along_facet_distance(facet_normal: Option<Vec3>, plane: &GpuFacetPlane, point: Vec3) -> f32 {
+    let normal = Vec3::from_array(plane.normal);
+    let to_plane = -(plane.d + normal.dot(point));
+    let Some(facet_normal) = facet_normal else {
+        return to_plane;
+    };
+    let cos = facet_normal.dot(normal);
+    let sin = cos.mul_add(-cos, 1.0).max(0.0).sqrt().max(MIN_EDGE_SIN);
+    to_plane / sin
+}
+
+/// The normal of facet `facet_idx`, when it names a plane.
+fn facet_normal(planes: &[GpuFacetPlane], facet_idx: usize) -> Option<Vec3> {
+    planes
+        .get(facet_idx)
+        .map(|plane| Vec3::from_array(plane.normal))
+}
+
+/// The signed distance of `point` on facet `facet_idx` to the nearest OTHER facet's edge,
+/// measured along the facet.
 ///
 /// Negated so that it is zero at a shared edge and positive inside the stone (the convention of
 /// `shading_normal_near_edge`). `f32::INFINITY` for a stone with one plane. Planar stones only.
 #[must_use]
 pub fn edge_distance(planes: &[GpuFacetPlane], point: Vec3, facet_idx: usize) -> f32 {
+    let own = facet_normal(planes, facet_idx);
     planes
         .iter()
         .enumerate()
         .filter(|&(i, _)| i != facet_idx)
-        .map(|(_, plane)| -(plane.d + Vec3::from_array(plane.normal).dot(point)))
+        .map(|(_, plane)| along_facet_distance(own, plane, point))
         .fold(f32::INFINITY, f32::min)
 }
 
-/// Whether `point` on facet `facet_idx` lies within `width` of another facet's plane, that is,
-/// in the band along an edge. Planar stones only.
+/// Whether `point` on facet `facet_idx` lies within `width` of another facet's edge, measured
+/// along the facet, that is, in the band along an edge. Planar stones only.
 #[must_use]
 pub fn in_edge_band(planes: &[GpuFacetPlane], point: Vec3, facet_idx: usize, width: f32) -> bool {
-    planes.iter().enumerate().any(|(i, plane)| {
-        // Signed distance to plane `i`, negated as in `shading_normal_near_edge`.
-        i != facet_idx && -(plane.d + Vec3::from_array(plane.normal).dot(point)) < width
-    })
+    let own = facet_normal(planes, facet_idx);
+    planes
+        .iter()
+        .enumerate()
+        .any(|(i, plane)| i != facet_idx && along_facet_distance(own, plane, point) < width)
 }
 
 /// The ground band as the next-event estimators see it: the planes and the width, so a shadow

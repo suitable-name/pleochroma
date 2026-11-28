@@ -1,17 +1,18 @@
 //! Walks of the lessons in `viewing/render.rs`.
 
 use super::{Sim, act, event, guide_named, read, viewing_events as events, walk};
+use crate::guide::Group;
 use pleochroma_cut_core::material::pattern::TemplateId;
 
 #[test]
-fn live_render_opens_changes_the_light_and_returns_to_edit() {
+fn the_picture_lesson_traces_changes_the_light_and_returns_to_the_tiers() {
     walk(
         "viewing-live-render",
         vec![
-            event(events::LIVE_RENDER_OPENED),
+            act(Sim::click_path),
             read(),
             event(events::LIGHTING_PRESET_CHOSEN),
-            // The Parameters dock, the stone's material, back to the Edit tab.
+            // The Lighting tab, the stone's material, back to the Tiers tab.
             read(),
             read(),
             read(),
@@ -20,9 +21,9 @@ fn live_render_opens_changes_the_light_and_returns_to_edit() {
 }
 
 #[test]
-fn the_dock_lessons_outline_and_open_the_tab_they_talk_about() {
-    // A step that names a tab of the Parameters dock outlines it (and `app.slint` opens it),
-    // and the lessons that send the learner to the dock use only those targets for it.
+fn the_panel_lessons_outline_and_open_the_tab_they_talk_about() {
+    // A step that names a tab of the side panel outlines it (and the window opens it), and the
+    // lessons that send the learner to the panel use only those targets for it.
     let live = guide_named("viewing-live-render");
     let targets: Vec<&str> = live
         .steps
@@ -32,7 +33,7 @@ fn the_dock_lessons_outline_and_open_the_tab_they_talk_about() {
     assert!(targets.contains(&"lighting_tab"), "{targets:?}");
     assert!(targets.contains(&"stone_tab"), "{targets:?}");
     let lighting = guide_named("viewing-design-lighting");
-    for step in &lighting.steps[2..4] {
+    for step in &lighting.steps[0..3] {
         assert_eq!(step.highlight_target, "lighting_tab", "{:?}", step.title);
     }
     for id in ["viewing-custom-material", "viewing-material-coefficients"] {
@@ -52,7 +53,6 @@ fn a_design_can_remember_its_lighting_and_forget_it_again() {
     walk(
         "viewing-design-lighting",
         vec![
-            event(events::LIVE_RENDER_OPENED),
             event(events::LIGHTING_PRESET_CHOSEN),
             event(events::DESIGN_LIGHTING_SAVED),
             event(events::DESIGN_LIGHTING_FORGOTTEN),
@@ -68,11 +68,11 @@ fn saving_the_lighting_is_not_done_by_choosing_a_rig() {
     let mut sim = Sim::start(&guide.starting_state);
     sim.fire(events::LIGHTING_PRESET_CHOSEN);
     assert!(
-        !sim.met(&guide.steps[2].goal),
+        !sim.met(&guide.steps[1].goal),
         "the save step waits for the save, not for a rig"
     );
     assert!(
-        !sim.met(&guide.steps[3].goal),
+        !sim.met(&guide.steps[2].goal),
         "the forget step waits for the forget"
     );
 }
@@ -179,10 +179,28 @@ fn optical_diagnostics_has_five_explicit_interpretation_checkpoints() {
 #[test]
 fn the_desktop_lighting_lesson_names_stone_shadow() {
     let guide = guide_named("viewing-live-render");
-    let dock = guide
+    let tab = guide
         .steps
         .iter()
-        .find(|step| step.title == "The Parameters dock")
-        .expect("dock lesson");
-    assert!(dock.actions.join(" ").contains("Stone Shadow"));
+        .find(|step| step.title == "The Lighting tab")
+        .expect("lighting tab step");
+    assert!(tab.actions.join(" ").contains("Stone Shadow"));
+}
+
+#[test]
+fn a_step_that_shows_an_advanced_control_allows_the_advanced_group() {
+    // The Viewer card, the pose rows and Preview As... are Advanced controls: the guide shows
+    // them for the step that talks about them.
+    let guide = guide_named("viewing-live-render");
+    for title in ["The Lighting tab", "The stone's material"] {
+        let step = guide
+            .steps
+            .iter()
+            .find(|step| step.title == title)
+            .unwrap_or_else(|| panic!("no step {title:?}"));
+        assert!(
+            step.allow.contains(&Group::Advanced),
+            "{title:?} must show its Advanced controls"
+        );
+    }
 }

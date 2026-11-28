@@ -62,7 +62,7 @@ impl LightingValues {
         known_rig(&self.lighting_rig)
     }
 
-    /// One plain sentence about the lighting, for the Parameters panel.
+    /// One plain sentence about the lighting, for the Lighting tab.
     pub(super) fn summary(&self) -> String {
         let mut text = format!(
             "{}, light {:.0}° around and {:.0}° up, exposure {:.2}x",
@@ -113,7 +113,7 @@ pub(super) fn env_path_for_capture(map_loaded: bool, path_text: &str) -> Option<
 }
 
 /// The HDR map path to store when the live lighting is saved for a design: the map being
-/// decoded for that lighting (`pending`) when a decode is on its way, since the Parameters panel
+/// decoded for that lighting (`pending`) when a decode is on its way, since the Lighting tab
 /// keeps showing the earlier map until it lands, and otherwise the map in use
 /// ([`env_path_for_capture`]).
 pub(super) fn env_path_to_store(
@@ -146,7 +146,7 @@ pub(super) enum EnvSource {
 /// path of the map in use now (`loaded`, see [`env_path_for_capture`]).
 ///
 /// Decoding a large `.hdr` takes long enough to freeze the window, so a map that is loaded
-/// already is never decoded again. Paths are compared as typed in the Parameters panel: the
+/// already is never decoded again. Paths are compared as typed in the Lighting tab: the
 /// same text, ignoring blanks at the ends.
 pub(super) fn env_source(wanted: Option<&str>, loaded: Option<&str>) -> EnvSource {
     match (wanted.map(str::trim), loaded.map(str::trim)) {

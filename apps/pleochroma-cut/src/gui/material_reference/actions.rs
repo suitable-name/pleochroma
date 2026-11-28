@@ -53,8 +53,8 @@ pub(super) fn current_material(ui: &MainWindow) -> String {
 /// takes it as its view selection, as the Stone tab's material pick does.
 ///
 /// The Material Reference is its own window, so the main window may be on the Cutting
-/// Instructions or the Files tab, where no viewport shows: the 3D tab is brought forward (its
-/// Live Render or Edit view as it was left; the 3D tab is never locked by a guide).
+/// Instructions or the Files tab, where no viewport shows: the Design place is brought forward
+/// (as it was left; the Design place is never locked by a guide).
 pub(super) fn preview_as(ui: &MainWindow, name: &str) {
     let viewport = ui.global::<ViewportModel>();
     let name = SharedString::from(name);
@@ -124,7 +124,7 @@ fn color_row_of(options: &ModelRc<SharedString>, label: &str) -> Option<i32> {
 /// a tile of the Stone tab's color list does (`EditorModel.apply_design_material`, one undo
 /// step). When the design is made of another material, that material is chosen first.
 ///
-/// Once the color is applied the 3D tab is brought forward, like [`preview_as`]: the stone
+/// Once the color is applied the Design place is brought forward, like [`preview_as`]: the stone
 /// that changed is shown there. A refusal (toasted) leaves the main window as it is.
 pub(super) fn use_variant(ui: &MainWindow, detail: &MaterialDetail, index: usize) {
     if !design_is_open(ui) {

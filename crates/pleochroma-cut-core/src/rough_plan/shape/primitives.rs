@@ -65,7 +65,7 @@ impl PrimitivePose {
     #[must_use]
     pub fn rotation(&self) -> DQuat {
         let [x, y, z] = self.rotation_deg.map(f64::to_radians);
-        DQuat::from_euler(EulerRot::XYZ, x, y, z)
+        DQuat::from_euler(EulerRot::XYZEx, x, y, z)
     }
 }
 

@@ -1,10 +1,10 @@
 //! Filmed key presses of the Keyboard Shortcuts lesson: the digit keys that switch the Solid
-//! viewport's view mode, Ctrl+E between Live Render and Edit, and the ? key that lists every
-//! shortcut. The lesson teaches the keys, so no pill, menu or palette stands in for them, and each
-//! press is followed by the visible change it must cause.
+//! viewport's view mode, Ctrl+E that folds and unfolds the side panel, and the ? key that lists
+//! every shortcut. The lesson teaches the keys, so no pill, menu or palette stands in for them,
+//! and each press is followed by the visible change it must cause.
 
 use crate::{director::Film, pacing, support::app::pump, targets::Spot};
-use pleochroma_cut::{ShortcutsModel, SolidPreviewModel};
+use pleochroma_cut::{ParametersModel, ShortcutsModel, SolidPreviewModel};
 use slint::ComponentHandle;
 use std::time::Duration;
 
@@ -16,8 +16,9 @@ impl Film<'_> {
         let shown = self.ui.global::<SolidPreviewModel>().get_view_mode();
         if shown != mode {
             return Err(format!(
-                "pressing {key} left the view mode at {shown}, not {mode}; the Edit tab must be \
-                 open and no text box may have the keyboard"
+                "pressing {key} left the view mode at {shown}, not {mode}; the Design place must \
+                 be open (with its own design on the picture for the Diagram) and no text box may \
+                 have the keyboard"
             ));
         }
         // The picture of the new mode arrives a frame or two later (the Diagram's first frame
@@ -35,36 +36,37 @@ impl Film<'_> {
         self.hold(pacing::RESULT_HOLD)
     }
 
-    /// Presses Ctrl+E to leave the Edit tab for Live Render and once more to come back, and
-    /// requires the tab to change both times. The app restores its global shortcut scope after
-    /// switching view subtrees; a click on the view pill would not focus it.
-    pub(super) fn swap_tabs_with_keys(&mut self) -> Result<(), String> {
-        if self.ui.get_active_tab() != 0 || self.ui.get_render_view_tab() != 1 {
+    /// Presses Ctrl+E to fold the side panel away to its rail and once more to unfold it, and
+    /// requires the panel to change both times. The app restores its global shortcut scope after
+    /// a place or tab change; a click on a tab would not focus it.
+    pub(super) fn fold_panel_with_keys(&mut self) -> Result<(), String> {
+        let panel = self.ui.global::<ParametersModel>();
+        if self.ui.get_active_tab() != 0 || !panel.get_open() {
             return Err(format!(
-                "Ctrl+E lesson must start in the Edit view: top_tab={}, render_view={}",
+                "Ctrl+E lesson must start in the Design place with the side panel open: top_tab={}, panel_open={}",
                 self.ui.get_active_tab(),
-                self.ui.get_render_view_tab()
+                panel.get_open()
             ));
         }
         self.key("Ctrl+E")?;
         if !pacing::wait_real(pacing::START_TIMEOUT, || {
-            self.ui.get_active_tab() == 0 && self.ui.get_render_view_tab() == 0
+            self.ui.get_active_tab() == 0 && !panel.get_open()
         }) {
             return Err(format!(
-                "Ctrl+E did not leave Edit for Live Render: top_tab={}, render_view={}",
+                "Ctrl+E did not fold the side panel: top_tab={}, panel_open={}",
                 self.ui.get_active_tab(),
-                self.ui.get_render_view_tab()
+                panel.get_open()
             ));
         }
         self.hold(pacing::RESULT_HOLD)?;
         self.key("Ctrl+E")?;
         if !pacing::wait_real(pacing::START_TIMEOUT, || {
-            self.ui.get_active_tab() == 0 && self.ui.get_render_view_tab() == 1
+            self.ui.get_active_tab() == 0 && panel.get_open()
         }) {
             return Err(format!(
-                "the second Ctrl+E did not bring Edit back: top_tab={}, render_view={}",
+                "the second Ctrl+E did not unfold the side panel: top_tab={}, panel_open={}",
                 self.ui.get_active_tab(),
-                self.ui.get_render_view_tab()
+                panel.get_open()
             ));
         }
         self.hold(pacing::RESULT_HOLD)

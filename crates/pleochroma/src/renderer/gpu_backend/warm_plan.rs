@@ -182,7 +182,8 @@ pub struct StepDone {
     /// What the step did. [`GpuAccumulate::Cancelled`] when the cancel flag stopped it.
     pub outcome: GpuAccumulate,
     /// The step compiled a kernel from source instead of loading it from the disk cache, or its
-    /// device keeps no disk cache at all. Exact per step, whatever the thread count.
+    /// device keeps no disk cache at all. Exact per step, whatever the thread count. Never set
+    /// for a step that was declined or cancelled.
     pub fresh: bool,
     /// The step ran on the lane device, not on a helper.
     pub on_lane: bool,
@@ -354,9 +355,16 @@ fn run_step(
     let compiled = GpuBackend::fresh_pipeline_compiles_on_this_thread() > before;
     StepResult {
         outcome,
-        // A device that keeps no disk cache compiles everything from source.
-        fresh: compiled || !device.persists_pipelines(),
+        // A device that keeps no disk cache compiles everything from source. A step that did not
+        // finish built nothing.
+        fresh: outcome == GpuAccumulate::Done && (compiled || !device.persists_pipelines()),
     }
+}
+
+/// What a helper reports for a finished step: `None` hands the step back when the helper's device
+/// declined it, so the lane or another helper runs it.
+fn helper_report(result: StepResult) -> Option<StepResult> {
+    (result.outcome != GpuAccumulate::Declined).then_some(result)
 }
 
 /// Warms `steps` on `lane` and, when the lane keeps a disk cache, on `threads - 1` helper devices
@@ -428,7 +436,7 @@ fn warm_steps(
             if gpu.is_lost() {
                 return None;
             }
-            Some(run_step(&gpu, steps.get(index), families, cancel))
+            helper_report(run_step(&gpu, steps.get(index), families, cancel))
         }))
     };
     schedule(
@@ -607,7 +615,7 @@ mod tests {
     #[test]
     fn a_cancel_stops_new_steps() {
         let cancel = AtomicBool::new(true);
-        assert!(run_all(10, 2, true, &cancel).indices().is_empty());
+        assert_eq!(run_all(10, 2, true, &cancel).indices(), [] as [usize; 0]);
 
         // Cancelled after the third step, serially: no fourth step starts.
         let cancel = AtomicBool::new(false);
@@ -755,7 +763,23 @@ mod tests {
         );
         let reports = lock(&reports);
         assert_eq!(reports.len(), steps.len(), "serial, each reported once");
-        assert!(reports.iter().all(|s| s.on_lane && s.fresh));
+        assert!(
+            reports
+                .iter()
+                .all(|s| s.on_lane && !s.fresh && s.outcome == GpuAccumulate::Declined),
+            "a declined step is not a fresh build"
+        );
         drop(reports);
+    }
+
+    #[test]
+    fn a_helper_hands_back_a_declined_step_only() {
+        let result = |outcome| StepResult {
+            outcome,
+            fresh: false,
+        };
+        assert!(helper_report(result(GpuAccumulate::Declined)).is_none());
+        assert!(helper_report(result(GpuAccumulate::Done)).is_some());
+        assert!(helper_report(result(GpuAccumulate::Cancelled)).is_some());
     }
 }

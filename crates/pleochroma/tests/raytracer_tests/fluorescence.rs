@@ -10,6 +10,7 @@
 
 use glam::Vec3;
 use pleochroma::{
+    color::cie1931::CIE_1931_Y_INTEGRAL_5NM,
     geometry::{StoneGeometry, cuts::StandardGemCuts},
     optics::{
         absorption::{AbsorptionBand, AbsorptionTensor},
@@ -199,7 +200,8 @@ fn furnace_emission_energy_matches_absorbed_energy_times_the_stokes_factor() {
     let planes = StandardGemCuts::standard_round_brilliant();
     let geom = StoneGeometry::planes_only(&planes);
 
-    // One camera ray through the table, and its chord through the stone.
+    // The central camera ray of the near-profile furnace view (it enters a crown facet near the
+    // girdle), and its chord through the stone, from the real intersections.
     let ray = Camera::new(0.35, 0.28, 5.0, 18.0).generate_ray(6.0, 6.0, 12.0, 12.0, 0.5, 0.5);
     let entry = intersect_polyhedron(ray, &planes).expect("the central ray hits the stone");
     let inside = Ray {
@@ -211,10 +213,10 @@ fn furnace_emission_energy_matches_absorbed_energy_times_the_stokes_factor() {
     assert!(chord > 0.5, "chord {chord}");
 
     // Spectral radiance at `lambda`, one estimate per seed, from the traced XYZ: with every
-    // channel at one wavelength, Y = Y-bar(l) * L(l) * 400 / 106.856 (times the sample
-    // weight). The same seeds drive the glowing and the dark render, so a stochastic
-    // event shared by both (the small Fresnel reflection at the entry facet, which sends
-    // a path straight back out) cancels in their difference.
+    // channel at one wavelength, Y = Y-bar(l) * L(l) * 400 / CIE_1931_Y_INTEGRAL_5NM
+    // (106.85546875; times the sample weight). The same seeds drive the glowing and the dark
+    // render, so a stochastic event shared by both (the small Fresnel reflection at the entry
+    // facet, which sends a path straight back out) cancels in their difference.
     let radiance_samples = |fluorescence: &Fluorescence, lambda: f32, samples: u32| -> Vec<f64> {
         let hero = if fluorescence.emitters()[0].quantum_yield > 0.0 {
             // First half of the mixture: the uniform branch, `lambda = 380 + 800 hero`.
@@ -239,7 +241,8 @@ fn furnace_emission_energy_matches_absorbed_energy_times_the_stokes_factor() {
                     hero,
                     None,
                 );
-                f64::from(xyz.y) / (f64::from(weight) * y_bar * 400.0 / 106.856)
+                f64::from(xyz.y)
+                    / (f64::from(weight) * y_bar * 400.0 / f64::from(CIE_1931_Y_INTEGRAL_5NM))
             })
             .collect()
     };
@@ -263,7 +266,8 @@ fn furnace_emission_energy_matches_absorbed_energy_times_the_stokes_factor() {
             .sum::<f64>()
             / f64::from(SAMPLES_PER_WAVELENGTH);
 
-        // Independent of every table in the crate: the analytic bands, 0.1 nm steps.
+        // Independent of the crate's band tables: the analytic bands in 0.1 nm steps, weighted
+        // by the environment's own spectral reconstruction (`rgb_to_spectral_radiance`).
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
@@ -293,7 +297,8 @@ fn furnace_emission_energy_matches_absorbed_energy_times_the_stokes_factor() {
 /// in [0, 40] degrees (the red R line) and more than ten times the luminance of the same stone
 /// with `Phi = 0`. Quenching by Fe follows `Phi_eff = Phi_0 / (1 + (c / c_half)^n)`: 1.0 wt%
 /// `FeO` against `c_half = 0.2`, `n = 2` leaves 3.5 % of the yield, and the luminance falls
-/// below 10 % of the unquenched render.
+/// below 10 % of the unquenched render. The quench law is evaluated in this test and only its
+/// effect on the render is checked; the recipe test below covers the real route.
 #[test]
 fn ruby_glows_red_under_the_365nm_lamp_and_quenching_dims_it() {
     const SPP: u32 = 640;
@@ -397,27 +402,37 @@ fn recipe_ruby_glows_red_under_the_365nm_lamp_and_iron_quenches_it() {
     assert!(dimmed.y < 0.1 * with.y, "{} vs {}", dimmed.y, with.y);
 }
 
-/// A diamond with the N3 centre (nitrogen aggregates, the recipe's `N`) under
-/// the 365 nm lamp glows blue: hue `h_ab` in [230, 290] degrees.
+/// The light a diamond's N3 centre (nitrogen aggregates, the recipe's `N`) emits under the
+/// 365 nm lamp is blue: hue `h_ab` in [230, 290] degrees.
+///
+/// The hue is taken from the emitted light alone: the render with the emitter less the render
+/// of the same stone with the yield set to zero. The whole image also holds the lamp's own
+/// violet tail on the facets, which is no part of the glow.
 #[test]
-#[ignore = "slow in debug: 12 x 12 pixels x 1024 samples of a weakly absorbing, weakly glowing stone"]
+#[ignore = "slow in debug: two renders of 12 x 12 pixels x 1024 samples of a faintly glowing stone"]
 fn recipe_diamond_n3_glows_blue_under_the_365nm_lamp() {
     const SPP: u32 = 1024;
+    const SALT: u32 = 0x4433_4e33;
     let catalogue = ChromophoreCatalogue::global();
     let mut recipe = ColorRecipe::new("diamond", catalogue.data_version);
     recipe.set_amount("N", 1500.0);
     let (stone, glowing) = recipe_stone(GemMaterial::diamond(), &recipe);
     assert_eq!(glowing.emitters().len(), 1, "the N3 centre");
-    let with = render_mean(
-        &stone,
-        &glowing,
-        LightingPreset::UvLamp365,
-        SPP,
-        0x4433_4e33,
+    let lamp = LightingPreset::UvLamp365;
+    let with = render_mean(&stone, &glowing, lamp, SPP, SALT);
+    let without = render_mean(&stone, &without_yield(&glowing), lamp, SPP, SALT);
+    let emitted = with - without;
+    let hue = lab_hue_deg(emitted);
+    eprintln!(
+        "recipe diamond N3 under UV 365: XYZ {with:?}, Phi=0 XYZ {without:?}, emitted {emitted:?}, \
+         hue of the emitted light {hue:.1}, hue of the image {:.1}",
+        lab_hue_deg(with)
     );
-    let hue = lab_hue_deg(with);
-    eprintln!("recipe diamond N3 under UV 365: XYZ {with:?}, hue {hue:.1}");
     assert!(with.y > 0.0 && with.is_finite(), "{with:?}");
+    assert!(
+        emitted.y > 0.0 && emitted.is_finite(),
+        "the emitter adds no light: {emitted:?}"
+    );
     assert!((230.0..=290.0).contains(&hue), "hue {hue}");
 }
 

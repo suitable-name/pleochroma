@@ -10,8 +10,9 @@ use crate::design::TierId;
 /// mutator of `Design`, and this module does not touch one.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ManufacturabilityWarning {
-    /// A facet plane this tier describes never reaches the solid's surface --
-    /// some later tier's cut removed it entirely. `vanished` counts how many
+    /// A facet plane this tier describes never reaches the solid's surface. Usually a
+    /// later tier's cut removed it entirely; a facet outside the rough, or one whose
+    /// material an earlier tier removed, is reported the same way. `vanished` counts how many
     /// of the tier's own facet-plane copies (its index-wheel orbit) are
     /// affected; `total` is how many that tier contributes in total (`1` for
     /// a tier with no listed indices).
@@ -26,11 +27,14 @@ pub enum ManufacturabilityWarning {
         total: usize,
     },
     /// A facet survives (it has a real polygon on the solid's surface) but
-    /// that polygon's area falls under the configured threshold -- see
+    /// that polygon is too small -- its area falls under the configured threshold, or it
+    /// is so narrow that a square as wide as the facet would -- see
     /// [`super::DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2`]. `facet_plane_index` is the
     /// index into [`crate::design::Design::planes`]'s combined list, for a caller that
     /// wants to highlight the exact facet (e.g. via
-    /// [`pleochroma::geometry::stone_metrics::SolidMesh::rings`]). `area` and
+    /// [`pleochroma::geometry::stone_metrics::SolidMesh::rings`]). `area` is the
+    /// polygon's area, or for a narrow facet the area of the square its width allows;
+    /// `area` and
     /// `threshold` stay in the design's own arbitrary "mast unit" scale (never
     /// meaningful to a cutter on their own -- see [`Self`]'s `Display` impl,
     /// which reports both as a fraction of `width_axis` instead).
@@ -42,8 +46,8 @@ pub enum ManufacturabilityWarning {
         facet_plane_index: usize,
         area: f64,
         threshold: f64,
-        /// The solid's own measured width along its widest axis, in the same
-        /// "mast unit" scale as `area`/`threshold` -- lets [`Self`]'s `Display`
+        /// The solid's own measured width (the smaller of its two horizontal extents), in
+        /// the same "mast unit" scale as `area`/`threshold` -- lets [`Self`]'s `Display`
         /// impl report the facet's size as a cutter-meaningful percentage of
         /// stone width (`sqrt(area) / width_axis`) instead of a raw area no
         /// design-independent number could ever be compared against.
@@ -87,7 +91,7 @@ pub enum ManufacturabilityWarning {
         unsafe_names: Vec<String>,
     },
     /// A concave tool removes nothing: its volume lies outside the stone (or only
-    /// grazes it), so the tier cuts no facet there. `tier` indexes
+    /// grazes it, or the part inside it has no volume), so the tier cuts no facet there. `tier` indexes
     /// [`crate::design::Design::concave_tiers`] and `placement` that tier's
     /// `indices`; both concave variants below use the same pair.
     ToolMissesStone { tier: usize, placement: usize },
@@ -119,9 +123,10 @@ pub enum ManufacturabilityWarning {
     /// an index into the flat planes followed by the tools (a tool's facet id is
     /// `planes.len() + k`), the numbering `build_solid_mesh_geom` uses.
     ConcaveSliver { facet: usize },
-    /// A concave tool cuts away an extreme vertex of the stone (one that sets its
-    /// width, length or height), so the finished stone is smaller than the flat
-    /// schedule implies.
+    /// The concave tools shrink the stone's width, length or height: the finished stone is
+    /// smaller than the flat schedule implies on that side, and this tool cuts away a vertex
+    /// at that extreme. A tool that takes a vertex which another vertex or a face still backs
+    /// does not raise it.
     ToolRemovesHullVertex { tier: usize, placement: usize },
     /// A concave tool sits wholly inside the stone: it removes volume but never reaches
     /// a flat facet, so it would be an internal void, which no cutter can reach. The
@@ -208,9 +213,33 @@ impl ManufacturabilityWarning {
         }
     }
 
+    /// How many real facets this warning counts as problem facets: the `vanished` facets of a
+    /// [`Self::VanishingFacet`] (one finding covers a whole tier's orbit), `1` for an
+    /// [`Self::UndersizedFacet`], `0` for every other variant. The Baseline strip's "Problem
+    /// Facets" figure, the sweep's `problem_facets` column and the status strip's "(M facets)"
+    /// all sum this.
+    #[must_use]
+    pub const fn problem_facets(&self) -> usize {
+        match self {
+            Self::VanishingFacet { vanished, .. } => *vanished,
+            Self::UndersizedFacet { .. } => 1,
+            Self::FractionalIndex { .. }
+            | Self::OutOfOrderMeet { .. }
+            | Self::MeetNameNotAscSafe { .. }
+            | Self::ConcaveTiersOmittedFromExport { .. }
+            | Self::ToolMissesStone { .. }
+            | Self::ToolBreaksThrough { .. }
+            | Self::ToolRemovesMeet { .. }
+            | Self::ToolsOverlap { .. }
+            | Self::ConcaveSliver { .. }
+            | Self::ToolRemovesHullVertex { .. }
+            | Self::ToolEnclosed { .. } => 0,
+        }
+    }
+
     /// The facet-plane index a caller should highlight in the 3D view, when this
-    /// warning names one -- only [`Self::UndersizedFacet`] does; every other
-    /// variant is about a tier as a whole (a vanished facet has no surviving
+    /// warning names one -- [`Self::UndersizedFacet`] and [`Self::ToolBreaksThrough`] do;
+    /// every other variant is about a tier as a whole (a vanished facet has no surviving
     /// polygon left to highlight, and the index/cut-order checks are about
     /// authored state, not a specific facet).
     #[must_use]
@@ -255,8 +284,8 @@ impl std::fmt::Display for ManufacturabilityWarning {
                 ..
             } => write!(
                 f,
-                "tier {} ({tier_name}): {vanished}/{total} facet(s) cut away entirely \
-                 by a later tier",
+                "tier {} ({tier_name}): {vanished}/{total} facet(s) do not reach the \
+                 stone's surface",
                 tier_index + 1
             ),
             Self::UndersizedFacet {
@@ -281,8 +310,8 @@ impl std::fmt::Display for ManufacturabilityWarning {
                 };
                 write!(
                     f,
-                    "tier {} ({tier_name}): facet spans only {facet_pct:.2}% of the stone's \
-                     width, below the {threshold_pct:.2}% minimum",
+                    "tier {} ({tier_name}): facet is only the size of a square {facet_pct:.2}% of \
+                     the stone's width across, below the {threshold_pct:.2}% minimum",
                     tier_index + 1
                 )
             }
@@ -328,44 +357,42 @@ impl std::fmt::Display for ManufacturabilityWarning {
             ),
             Self::ToolMissesStone { tier, placement } => write!(
                 f,
-                "concave tier {} placement {}: the tool lies outside the stone and cuts nothing",
+                "concave tier {} placement {}: the tool removes nothing from the stone (it lies \
+                 outside it or only grazes it)",
                 tier + 1,
                 placement + 1
             ),
+            // The facet, vertex, tool and sliver numbers of these variants index internal lists
+            // (the combined plane list, the stone's vertices, the expanded tool list), which no
+            // table or view shows, so the texts name the tier and placement where there is one
+            // and leave the internal number out.
             Self::ToolBreaksThrough {
-                tier,
-                placement,
-                facet,
+                tier, placement, ..
             } => write!(
                 f,
                 "concave tier {} placement {}: the tool cuts clean through the stone \
-                 (it reaches facet {} and the facet opposite it)",
+                 (it reaches a facet and the facet opposite it)",
                 tier + 1,
                 placement + 1,
-                facet + 1
             ),
             Self::ToolRemovesMeet {
-                tier,
-                placement,
-                vertex,
+                tier, placement, ..
             } => write!(
                 f,
-                "concave tier {} placement {}: the tool cuts away the meet point of vertex {}",
+                "concave tier {} placement {}: the tool cuts away a point where three or more \
+                 facets meet",
                 tier + 1,
                 placement + 1,
-                vertex + 1
             ),
-            Self::ToolsOverlap { a, b } => write!(
-                f,
-                "concave tools {} and {} remove overlapping volume",
-                a + 1,
-                b + 1
-            ),
-            Self::ConcaveSliver { facet } => write!(
-                f,
-                "facet {} is left a sliver by the concave cuts",
-                facet + 1
-            ),
+            Self::ToolsOverlap { .. } => {
+                write!(f, "two concave tools remove overlapping volume")
+            }
+            Self::ConcaveSliver { .. } => {
+                write!(
+                    f,
+                    "the concave cuts leave a facet or a tool surface as a sliver"
+                )
+            }
             Self::ToolRemovesHullVertex { tier, placement } => write!(
                 f,
                 "concave tier {} placement {}: the tool cuts away a vertex that sets the \

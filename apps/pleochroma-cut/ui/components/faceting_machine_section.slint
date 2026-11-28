@@ -136,7 +136,7 @@ export component FacetingMachineSection inherits VerticalLayout {
         spacing: 4px;
         SegmentPill {
             text: "Arm Points at the Lap Center";
-            hint: "The dop arm lines up with the lap centre, so the scratches run parallel to the girdle (plus the Arm Offset). The usual choice for a plain machine.";
+            hint: "The dop arm lines up with the lap center, so the scratches run parallel to the girdle (plus the Arm Offset). The usual choice for a plain machine.";
             selected: root.centred;
             picked => {
                 FacetingMachineModel.mast_distance_mm = 0.0;
@@ -145,7 +145,7 @@ export component FacetingMachineSection inherits VerticalLayout {
         }
         SegmentPill {
             text: "Mast to the Side";
-            hint: "The mast stands off to one side of the lap centre, as on a mast machine on a side slide. The scratch angle then changes along the sweep, so they fan out.";
+            hint: "The mast stands off to one side of the lap center, as on a mast machine on a side slide. The scratch angle then changes along the sweep, so they fan out.";
             selected: !root.centred;
             picked => {
                 if root.centred {
@@ -168,9 +168,9 @@ export component FacetingMachineSection inherits VerticalLayout {
     }
     MachineSlider {
         label: "Lap Radius";
-        hint: "The radius of your lap in millimetres.";
+        hint: "The radius of your lap in millimeters.";
         value_text: Math.round(FacetingMachineModel.lap_radius_mm) + " mm";
-        accessible: "Lap Radius in Millimetres";
+        accessible: "Lap Radius in Millimeters";
         minimum: 50.0;
         maximum: 200.0;
         value <=> FacetingMachineModel.lap_radius_mm;
@@ -178,9 +178,9 @@ export component FacetingMachineSection inherits VerticalLayout {
     }
     if !root.centred: MachineSlider {
         label: "Mast Position";
-        hint: "How far the line of the dop arm runs from the lap centre, in millimetres. Negative puts the mast on the other side of the centre.";
+        hint: "How far the line of the dop arm runs from the lap center, in millimeters. Negative puts the mast on the other side of the center.";
         value_text: Math.round(FacetingMachineModel.mast_distance_mm) + " mm";
-        accessible: "Mast Position in Millimetres";
+        accessible: "Mast Position in Millimeters";
         minimum: -150.0;
         maximum: 150.0;
         value <=> FacetingMachineModel.mast_distance_mm;
@@ -225,9 +225,9 @@ export component FacetingMachineSection inherits VerticalLayout {
         spacing: 6px;
         MachineSlider {
             label: "Inner Radius";
-            hint: "The smallest radius of the lap the stone reaches, in millimetres.";
+            hint: "The smallest radius of the lap the stone reaches, in millimeters.";
             value_text: Math.round(FacetingMachineModel.sweep_inner_mm) + " mm";
-            accessible: "Sweep Inner Radius in Millimetres";
+            accessible: "Sweep Inner Radius in Millimeters";
             minimum: 0.0;
             maximum: FacetingMachineModel.lap_radius_mm;
             value <=> FacetingMachineModel.sweep_inner_mm;
@@ -235,9 +235,9 @@ export component FacetingMachineSection inherits VerticalLayout {
         }
         MachineSlider {
             label: "Outer Radius";
-            hint: "The largest radius of the lap the stone reaches, in millimetres.";
+            hint: "The largest radius of the lap the stone reaches, in millimeters.";
             value_text: Math.round(FacetingMachineModel.sweep_outer_mm) + " mm";
-            accessible: "Sweep Outer Radius in Millimetres";
+            accessible: "Sweep Outer Radius in Millimeters";
             minimum: 0.0;
             maximum: FacetingMachineModel.lap_radius_mm;
             value <=> FacetingMachineModel.sweep_outer_mm;
@@ -249,7 +249,7 @@ export component FacetingMachineSection inherits VerticalLayout {
         alignment: start;
         TipButton {
             text: "Reset to the Plain Machine";
-            hint: "Put the arm back at the lap centre with no offset, a 100 mm lap and the typical sweep.";
+            hint: "Put the arm back at the lap center with no offset, a 100 mm lap and the typical sweep.";
             clicked => { FacetingMachineModel.reset_requested(); }
         }
     }

@@ -40,8 +40,8 @@ use pleochroma_cut_core::{
         Axis, BarCut, CutOrder, CutPlan, PlacedStone, PlanSettings, RoughLayout, RoughModel,
         SlabCut,
         colour_fit::solve::{
-            ChoiceReason, ColourFit, LovoEntry, LovoReport, ModelComparison, ModelFit, ModelKind,
-            ModelScore, ZonePrediction,
+            ChoiceReason, ColourFit, FIT_VERSION, LovoEntry, LovoReport, ModelComparison, ModelFit,
+            ModelKind, ModelScore, ZonePrediction,
         },
         fit::StonePose,
         import_mesh,
@@ -223,8 +223,7 @@ fn pick_designs(database: &Database) -> Result<Designs, String> {
             let shape = extents
                 .get(&entry_id)
                 .and_then(|row| row.extents)
-                .map(|found| design_shape(&found))
-                .unwrap_or_default();
+                .map_or_default(|found| design_shape(&found));
             SavedDesignDto {
                 entry_id,
                 title: titles
@@ -412,7 +411,7 @@ fn fixed_fit(zoned: &ZonedAbsorption) -> ColourFit {
         predictions,
     };
     ColourFit {
-        version: 1,
+        version: FIT_VERSION,
         n_zones: 2,
         fits: vec![model_fit],
         chosen_index: 0,

@@ -5,7 +5,10 @@
 
 use pleochroma::renderer::gpu::{GpuContext, estimator_check, transport_check};
 
-use crate::common::{report_image_comparison_material, report_transport_ulp_check};
+use crate::{
+    common::{report_image_comparison_material, report_transport_ulp_check},
+    summary::record_check,
+};
 
 // ---------------------------------------------------------------------------------
 // Uniaxial birefringence.
@@ -16,7 +19,12 @@ use crate::common::{report_image_comparison_material, report_transport_ulp_check
 /// does not fit `report_transport_ulp_check`'s generic shape.
 fn report_narrow_compat(result: &transport_check::NarrowCompatResult) -> bool {
     print!("[Tier 2] narrow_compat (P6 exit-event spectral splitting) ... ");
-    if result.passed() {
+    let recorded = record_check(
+        "narrow_compat (P6 exit-event spectral splitting)",
+        result.total_cases,
+        result.passed(),
+    );
+    if recorded {
         println!(
             "PASS ({} cases, 0 mismatches, exact u32 equality)",
             result.total_cases
@@ -42,13 +50,8 @@ pub fn run_phase3_checks(ctx: &GpuContext) -> bool {
         "extraordinary_poynting_dir",
         &transport_check::run_walk_off(ctx),
     );
-    let per_mode_index_passed = report_transport_ulp_check(
-        "per_channel_uniaxial_indices",
-        &transport_check::run_per_mode_index(ctx),
-    );
     // Assigned-mode absorption, uniaxial branch: the interior path's anisotropic branch
-    // uses it in place of `pleochroic_channel_alpha`. See
-    // `transport_check::absorption_pleochroism::run_assigned_mode_alpha_uniaxial`.
+    // uses it. See `transport_check::absorption_pleochroism::run_assigned_mode_alpha_uniaxial`.
     let assigned_mode_alpha_uniaxial_passed = report_transport_ulp_check(
         "assigned_mode_alpha (uniaxial, P1)",
         &transport_check::run_assigned_mode_alpha_uniaxial(ctx),
@@ -110,7 +113,6 @@ pub fn run_phase3_checks(ctx: &GpuContext) -> bool {
 
     theta_c_passed
         && walk_off_passed
-        && per_mode_index_passed
         && assigned_mode_alpha_uniaxial_passed
         && entry_solve_pair_passed
         && internal_solve_passed

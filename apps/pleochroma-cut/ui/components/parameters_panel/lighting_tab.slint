@@ -1,6 +1,8 @@
 import { Theme } from "../../theme.slint";
 import { SettingsModel } from "../../models/settings.slint";
 import { ViewportModel } from "../../models/viewport.slint";
+import { GuideModel } from "../../models/guide.slint";
+import { AdvancedNote } from "../advanced_note.slint";
 import { EnvironmentMapSection } from "../settings_dialog/environment_map_section.slint";
 import { LightingPresetsSection } from "../settings_dialog/lighting_presets_section.slint";
 import { DesignLightingSection } from "../settings_dialog/design_lighting_section.slint";
@@ -135,7 +137,7 @@ component PoseAngleRow inherits HorizontalLayout {
     }
 }
 
-// The Parameters dock's Lighting tab. It is where the lighting of the picture is set, in the
+// The Design panel's Lighting tab. It is where the lighting of the picture is set, in the
 // order you would think about it: which lighting rig (a card; "Change" opens the rig gallery,
 // which the panel draws over the tab), where the main light is (a dome, or the HDR map's rotation
 // dial), how bright the picture is, what surrounds the stone (the backdrop, the Stone Shadow, the
@@ -147,8 +149,9 @@ component PoseAngleRow inherits HorizontalLayout {
 // lighting a design remembers, a saved lighting and the render jobs carry the same fields, so
 // "Use this lighting for this design" and "Save" keep everything on this tab. The controls read and
 // write `SettingsModel` / `ViewportModel`; Rust mirrors them into the render context and the
-// settings file. The tab is mounted in both views, so the Edit view's Path-traced and Both modes
-// reach it too.
+// settings file. The tab belongs to the Design panel, so every render mode of the picture reaches
+// it. Simple (`GuideModel.shows_advanced()` false) hides the Viewer block and the three Stone Pose
+// angle rows; a hidden setting keeps its value, and the tab says so when one is off its default.
 export component LightingTab inherits VerticalLayout {
     // The rig gallery is open. The panel owns the popover (it must not scroll with this tab), so it
     // binds this both ways.
@@ -183,6 +186,17 @@ export component LightingTab inherits VerticalLayout {
         : SettingsModel.backdrop_index == 0 ? "needs a backdrop"
         : !ViewportModel.lighting_supports_stone_shadow[ViewportModel.selected_lighting_index] ? "not with this light" : "";
     property <int> tray_reflection_shown: Math.round(SettingsModel.tray_reflection_pct);
+    // Simple hides the Viewer block and the three pose rows, which keep their values and still
+    // apply. These are true while one of them is off the default its reset uses (glare 100 %, head
+    // shadow 16°, tilt, turn and spin 0); a glare or head shadow that has no effect under the
+    // current light (HDR map, studio rig) does not count, as for the reset links.
+    property <bool> viewer_off_default: (root.surface_glare_shown < 100 && root.surface_glare_enabled)
+        || (root.head_shadow_shown != 16 && root.head_shadow_enabled);
+    property <bool> pose_off_default: Math.abs(SettingsModel.stone_tilt_deg) > 0.5
+        || (Math.abs(SettingsModel.stone_turn_deg) > 0.5 && Math.abs(SettingsModel.stone_turn_deg - 360.0) > 0.5)
+        || (Math.abs(SettingsModel.stone_spin_deg) > 0.5 && Math.abs(SettingsModel.stone_spin_deg - 360.0) > 0.5);
+    property <bool> viewer_note_visible: !GuideModel.shows_advanced() && root.viewer_off_default;
+    property <bool> pose_note_visible: !GuideModel.shows_advanced() && root.pose_off_default;
     // Open from the start while a value is off its default, so a reset link is never hidden.
     property <bool> viewer_open: false;
     init => {
@@ -374,11 +388,11 @@ export component LightingTab inherits VerticalLayout {
                     }
                 }
                 BackdropSeg {
-                    text: "Grey";
+                    text: "Gray";
                     dot: Colors.gray;
                     hint: SettingsModel.env_map_loaded
                         ? "Not used while an HDR map is loaded: the map is the world."
-                        : "An 18 % grey card.";
+                        : "An 18 % gray card.";
                     enabled: !SettingsModel.env_map_loaded;
                     on: SettingsModel.backdrop_index == 1;
                     picked => {
@@ -437,8 +451,10 @@ export component LightingTab inherits VerticalLayout {
         }
 
         // Stone Pose: the stone stands on the tray at an angle other than the one it was designed
-        // at, in the Live Render view and the exports. Tilt 0 is the stone as designed. Rust
-        // clamps the angles and applies the pose (`gui::render::stone_pose`).
+        // at, in Design and in the exports. Tilt 0 is the stone as designed. Rust clamps the angles
+        // and applies the pose (`gui::render::stone_pose`). Simple keeps the heading, Reset and the
+        // two buttons; the three angle rows are Advanced, and the note stands in their place while
+        // the pose is off its default.
         VerticalLayout {
             spacing: 6px;
             HorizontalLayout {
@@ -461,7 +477,8 @@ export component LightingTab inherits VerticalLayout {
                     clicked => { SettingsModel.stone_pose_reset(); }
                 }
             }
-            PoseAngleRow {
+            if root.pose_note_visible: AdvancedNote { }
+            if GuideModel.shows_advanced(): PoseAngleRow {
                 label: "Tilt";
                 hint: "Tilt: how far the stone leans from lying table up, from 0 to 180 degrees.\n90 stands the table upright, 180 lays the stone on its table. Dragging in\nthe viewport with Alt, or Ctrl and Shift, held tilts it too.";
                 maximum: 180.0;
@@ -476,7 +493,7 @@ export component LightingTab inherits VerticalLayout {
                     SettingsModel.stone_pose_changed(v, SettingsModel.stone_turn_deg, SettingsModel.stone_spin_deg, false);
                 }
             }
-            PoseAngleRow {
+            if GuideModel.shows_advanced(): PoseAngleRow {
                 label: "Turn";
                 hint: "Turn: the direction the tilted stone leans towards, as an angle around\nthe vertical (0 to 360 degrees). Dragging sideways in the viewport with\nAlt, or Ctrl and Shift, held turns it too.";
                 value <=> SettingsModel.stone_turn_deg;
@@ -490,7 +507,7 @@ export component LightingTab inherits VerticalLayout {
                     SettingsModel.stone_pose_changed(SettingsModel.stone_tilt_deg, v, SettingsModel.stone_spin_deg, false);
                 }
             }
-            PoseAngleRow {
+            if GuideModel.shows_advanced(): PoseAngleRow {
                 label: "Spin";
                 hint: "Spin: turns the stone about its own table normal before it is tilted (0 to\n360 degrees). It decides which side of an oval, pear or emerald cut ends up\non the tray.";
                 value <=> SettingsModel.stone_spin_deg;
@@ -521,7 +538,7 @@ export component LightingTab inherits VerticalLayout {
                 }
             }
             Text {
-                text: "The stone rests on the tray at its lowest point; the shadow and the reflection follow. Tilt views, metrics and the Edit view show the stone as designed.";
+                text: "The stone rests on the tray at its lowest point; the shadow and the reflection follow. Design shows the posed stone too; the design, the Diagram, the metrics and the Tilt views stay as designed.";
                 font-size: 10px;
                 color: Theme.text-muted;
                 wrap: word-wrap;
@@ -534,7 +551,10 @@ export component LightingTab inherits VerticalLayout {
     }
 
     // --- Viewer ------------------------------------------------------------------------
-    KitFoldCard {
+    // Simple hides the block; the note stands where it is while one of its settings is off its
+    // default, because it still applies.
+    if root.viewer_note_visible: AdvancedNote { }
+    if GuideModel.shows_advanced(): KitFoldCard {
         icon: KitIcons.eye;
         label: "Viewer";
         summary: "Glare " + root.surface_glare_shown + " % · head shadow " + root.head_shadow_shown + "°";

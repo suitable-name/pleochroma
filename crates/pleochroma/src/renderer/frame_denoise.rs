@@ -27,10 +27,21 @@ pub fn denoise_and_tonemap_frame(
     frame: FirstHitSnapshot<'_>,
     scratch: &mut DenoiseScratch<'_>,
 ) -> Vec<u8> {
-    let mut rgba = vec![0u8; frame.width as usize * frame.height as usize * 4];
+    let bytes = frame_pixel_count(frame.width, frame.height)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .unwrap_or(0);
+    let mut rgba = vec![0u8; bytes];
     denoise_and_tonemap_frame_into(frame, scratch, &mut rgba);
     rgba
 }
+
+/// `width * height`, or `None` when the product overflows `usize` (a 32-bit target).
+const fn frame_pixel_count(width: u32, height: u32) -> Option<usize> {
+    (width as usize).checked_mul(height as usize)
+}
+
+/// Fewest pixels a scoped tone-map thread is given; smaller frames convert inline.
+const MIN_PIXELS_PER_THREAD: usize = 4096;
 
 /// Denoises and tone-maps one frame into the caller's `width * height * 4` RGBA buffer.
 ///
@@ -95,9 +106,10 @@ pub fn denoise_and_tonemap_frame_with_params_into_cancellable(
     }
     if frame.current_sample_count == 0 {
         scratch.filtered_buf.clear();
-        scratch
-            .filtered_buf
-            .resize(frame.width as usize * frame.height as usize, Vec3::ZERO);
+        scratch.filtered_buf.resize(
+            frame_pixel_count(frame.width, frame.height).unwrap_or(0),
+            Vec3::ZERO,
+        );
         return tonemap_cancellable(scratch.filtered_buf, rgba, cancel);
     }
 
@@ -141,7 +153,7 @@ fn tonemap_cancellable(colors: &[Vec3], rgba: &mut [u8], cancel: &AtomicBool) ->
         return !cancel.load(Ordering::Relaxed);
     }
     let threads = effective_thread_count(0).max(1);
-    let per_thread = count.div_ceil(threads);
+    let per_thread = count.div_ceil(threads).max(MIN_PIXELS_PER_THREAD);
     let convert = |colors: &[Vec3], rgba: &mut [u8]| {
         for (pixels, bytes) in colors.chunks(1024).zip(rgba.chunks_mut(4096)) {
             if cancel.load(Ordering::Relaxed) {
@@ -443,9 +455,11 @@ mod tests {
         );
 
         // Ground truth: tone-map the raw accumulation average with no denoiser.
+        // The running average is formed with the reciprocal, as production does.
+        let inv_samples = 1.0 / HIGH_SAMPLE_COUNT as f32;
         let mut expected_bytes = vec![0u8; pixel_count * 4];
         for (i, xyz) in accum_buffer.iter().enumerate() {
-            let rgba = xyz_to_srgb_gamma(*xyz / HIGH_SAMPLE_COUNT as f32);
+            let rgba = xyz_to_srgb_gamma(*xyz * inv_samples);
             expected_bytes[i * 4..i * 4 + 4].copy_from_slice(&rgba);
         }
 

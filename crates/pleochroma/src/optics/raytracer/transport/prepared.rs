@@ -60,9 +60,9 @@ pub struct PreparedMaterial<'a> {
 }
 
 impl<'a> PreparedMaterial<'a> {
-    /// Builds the zone kernels of `material` (once), or nothing when it has no zones, the
-    /// optics lookup tables when the process default switches them on, and takes the process
-    /// default estimator.
+    /// Builds the zone kernels of `material` (once), or nothing when it has no zones or its
+    /// zoning is invalid (the traces then run it unzoned), the optics lookup tables when the
+    /// process default switches them on, and takes the process default estimator.
     #[must_use]
     pub fn new(material: &'a GemMaterial) -> Self {
         Self {
@@ -70,7 +70,7 @@ impl<'a> PreparedMaterial<'a> {
             zone_kernels: material
                 .zoning
                 .as_ref()
-                .map(|zoned| Arc::new(PreparedZoneKernels::new(zoned))),
+                .and_then(|zoned| PreparedZoneKernels::new(zoned).ok().map(Arc::new)),
             optics_tables: None,
             estimator: default_estimator(),
         }
@@ -262,4 +262,46 @@ pub fn trace_spectral_ray_attributed_prepared(
     );
     events.terminated(termination.1);
     (xyz, events)
+}
+
+/// [`trace_spectral_ray_prepared`] with the direction-match rule `direction_match`, for tests.
+///
+/// It runs the branching estimator whatever the prepared material asks for. For measurements of
+/// the direction-match bound only.
+#[cfg(test)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "see trace_spectral_ray_prepared's own reason, plus the direction match"
+)]
+#[must_use]
+pub fn trace_spectral_ray_prepared_with_direction_match(
+    initial_ray: Ray,
+    geom: StoneGeometry<'_>,
+    plane_soa: &crate::simd::PlanesSoA32,
+    facet_finishes: &[FacetFinish],
+    prepared: &PreparedMaterial<'_>,
+    fluorescence: &Fluorescence,
+    max_bounces: u32,
+    environment: EnvironmentSource<'_>,
+    ids: (u32, f32),
+    surface: SurfaceScene<'_>,
+    direction_match: super::super::refraction::DirectionMatch,
+) -> Vec3 {
+    inner::trace_spectral_ray_inner_direction_match_prepared(
+        initial_ray,
+        geom,
+        plane_soa,
+        facet_finishes,
+        prepared.material,
+        fluorescence,
+        max_bounces,
+        environment,
+        ids,
+        (
+            surface,
+            prepared.zone_kernels.as_ref(),
+            prepared.optics_tables.as_ref(),
+        ),
+        direction_match,
+    )
 }

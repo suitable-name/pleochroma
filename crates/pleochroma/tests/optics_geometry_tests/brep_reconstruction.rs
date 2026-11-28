@@ -264,8 +264,8 @@ fn brep_rejects_ill_conditioned_near_parallel_triple() {
 fn standard_gem_cut_generators_always_satisfy_from_planes_d_negative_precondition() {
     // `from_planes` requires every plane's d < 0 (so the origin lies strictly inside
     // every half-space). Verify this actually holds for both hand-built reference
-    // cuts and for from_database_angles()'s full angle range (5..88 degrees, where it
-    // uses a taper formula rather than a hardcoded offset).
+    // cuts and for from_database_angles() over the taper range (5..88 degrees), the flat
+    // branches (below 5 and from 88 degrees up) and the negative (pavilion) angles of each.
     for p in StandardGemCuts::standard_round_brilliant() {
         assert!(
             p.d < 0.0,
@@ -289,8 +289,14 @@ fn standard_gem_cut_generators_always_satisfy_from_planes_d_negative_preconditio
         reason = "the step count is a small positive ceiling (about 23)"
     )]
     let steps = ((88.0f32 - 5.5) / 3.7).ceil() as u32;
-    for step in 0..steps {
-        let angle_deg = 3.7f32.mul_add(step as f32, 5.5);
+    let mut sweep: Vec<f32> = (0..steps)
+        .map(|step| 3.7f32.mul_add(step as f32, 5.5))
+        .collect();
+    let negated: Vec<f32> = sweep.iter().map(|a| -a).collect();
+    sweep.extend(negated);
+    // The flat branches (below 5 degrees, 88 degrees and up) and the girdle rows, both signs.
+    sweep.extend([0.0, 2.0, -2.0, 4.9, -4.9, 88.0, -88.0, 90.0, -90.0, 120.0]);
+    for angle_deg in sweep {
         for (facet_prefix, notes) in [("C1", ""), ("P1", "")] {
             let angles = vec![FacetSpec {
                 facet: facet_prefix.into(),
@@ -299,8 +305,9 @@ fn standard_gem_cut_generators_always_satisfy_from_planes_d_negative_preconditio
                 notes: notes.into(),
             }];
             // from_database_angles() bails out to standard_round_brilliant() below 4
-            // planes, which would defeat the point of this check -- pad with filler
-            // rows classified oppositely so the row under test survives unchanged.
+            // planes, which would defeat the point of this check -- pad with three filler
+            // rows of three indices each (classified by position) so the row under test
+            // survives unchanged.
             let mut rows = angles;
             rows.extend((0..3).map(|i| FacetSpec {
                 facet: format!("filler{i}"),
@@ -309,10 +316,12 @@ fn standard_gem_cut_generators_always_satisfy_from_planes_d_negative_preconditio
                 notes: String::new(),
             }));
             let planes = StandardGemCuts::from_database_angles(&rows, 96);
-            assert_ne!(
-                planes,
-                Vec::new(),
-                "from_database_angles() at angle {angle_deg} deg produced no planes"
+            // One plane for the row under test and nine for the fillers; a silent fallback
+            // to the round brilliant would have a different count.
+            assert_eq!(
+                planes.len(),
+                10,
+                "from_database_angles() at angle {angle_deg} deg gave the wrong plane count"
             );
             for p in &planes {
                 assert!(
@@ -340,7 +349,9 @@ fn reconstruct_validated_brep_falls_back_to_srb_on_empty_schedule() {
 #[test]
 fn reconstruct_validated_brep_falls_back_to_srb_on_mostly_unparseable_schedule() {
     let srb_hull = GemPolyhedron::from_planes(StandardGemCuts::standard_round_brilliant()).unwrap();
-    let angles = vec![
+    // 3 of 8 rows are garbage; the 5 good rows alone would give 10 planes, above the
+    // 4-plane floor, so only the unparseable-fraction rule yields the fallback.
+    let mut angles = vec![
         FacetSpec {
             facet: "1".into(),
             angle: "not-a-number".into(),
@@ -359,17 +370,16 @@ fn reconstruct_validated_brep_falls_back_to_srb_on_mostly_unparseable_schedule()
             index: "30".into(),
             notes: String::new(),
         },
-        FacetSpec {
-            facet: "4".into(),
-            angle: "40.00\u{b0}".into(),
-            index: "40".into(),
-            notes: String::new(),
-        },
     ];
+    angles.extend((4..9).map(|i| FacetSpec {
+        facet: format!("{i}"),
+        angle: "40.00\u{b0}".into(),
+        index: "10-20".into(),
+        notes: String::new(),
+    }));
     let hull = StandardGemCuts::reconstruct_validated_brep(&angles, 96);
     assert_eq!(
-        hull.facet_planes.len(),
-        srb_hull.facet_planes.len(),
+        hull.facet_planes, srb_hull.facet_planes,
         "mostly-garbage schedule should fall back to standard_round_brilliant()"
     );
     assert_euler_formula(&hull);

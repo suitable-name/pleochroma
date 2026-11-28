@@ -14,6 +14,18 @@ use crate::design::ScheduleMeta;
 /// (teeth are always >= 1 apart), so distinct teeth are never conflated.
 pub const INDEX_TOLERANCE: f64 = 1e-3;
 
+/// How close two residues (positions modulo the orbit step) must lie to belong to one cluster
+/// or one mirror-folded unit: four times [`INDEX_TOLERANCE`]. A residue is one position's
+/// remainder, snapped to 0 within one tolerance; two residues of the same orbit can each be a
+/// tolerance off the exact one, and the mirror fold (`step - residue`) carries that offset
+/// across once more, so the comparison allows the sum of those four.
+///
+/// This is wider than the rule that tells two index-wheel positions of a tier apart
+/// (`1e-6` on the gear ring, used by the edit builders in this module and by
+/// [`crate::design::TierFrosting::covers_on_gear`]): grouping positions into orbits forgives the noise of
+/// hand-typed fractional positions, while naming one facet does not.
+const CLUSTER_TOLERANCE: f64 = INDEX_TOLERANCE * 4.0;
+
 /// Distance between `a` and `b` on a ring of circumference `ring` -- the
 /// shorter of the two arcs between them, so a value pinned at
 /// `ring - epsilon` and one at `0` compare as adjacent instead of as
@@ -99,8 +111,8 @@ impl OrbitUnit {
 }
 
 fn is_axis_residue(residue: f64, step: f64) -> bool {
-    ring_distance(residue, 0.0, step) < INDEX_TOLERANCE * 4.0
-        || ring_distance(residue, step / 2.0, step) < INDEX_TOLERANCE * 4.0
+    ring_distance(residue, 0.0, step) < CLUSTER_TOLERANCE
+        || ring_distance(residue, step / 2.0, step) < CLUSTER_TOLERANCE
 }
 
 /// Groups `indices` into their orbit units under `meta`'s
@@ -138,7 +150,7 @@ pub fn orbit_units(indices: &[f64], meta: &ScheduleMeta) -> Vec<OrbitUnit> {
         }
         match clusters
             .iter_mut()
-            .find(|(r, _)| ring_distance(*r, residue, step) < INDEX_TOLERANCE * 4.0)
+            .find(|(r, _)| ring_distance(*r, residue, step) < CLUSTER_TOLERANCE)
         {
             Some((_, members)) => members.push(idx),
             None => clusters.push((residue, vec![idx])),
@@ -156,7 +168,7 @@ pub fn orbit_units(indices: &[f64], meta: &ScheduleMeta) -> Vec<OrbitUnit> {
         };
         match units
             .iter_mut()
-            .find(|(k, _, _)| ring_distance(*k, key, step) < INDEX_TOLERANCE * 4.0)
+            .find(|(k, _, _)| ring_distance(*k, key, step) < CLUSTER_TOLERANCE)
         {
             Some((_, existing, _)) => existing.extend(members),
             None => units.push((key, members, expected_len)),

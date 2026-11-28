@@ -55,7 +55,7 @@ fn wt_floor_escape(stack: ptr<function, WtStack>, sum: ptr<function, vec3<f32>>,
 }
 fn wt_emit(stack: ptr<function, WtStack>, sum: ptr<function, vec3<f32>>, leaf: WtBranch,
     observer: vec3<f32>) {
-    if (wt.counts.y == 0u || (*stack).count >= 3u) {
+    if (wt.counts.y == 0u || (*stack).count >= 3u || leaf.depth > wt.modes.z) {
         if (!wt_floor_escape(stack, sum, leaf, observer)) {
             (*sum) = (*sum) + leaf.weight * wt_leaf_at(leaf.origin, leaf.dir, observer);
         }

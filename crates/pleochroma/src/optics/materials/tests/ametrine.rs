@@ -262,6 +262,10 @@ fn a_body_colour_drops_the_zones() {
     let banded = GemMaterial::ametrine().with_body_color_bands(&[[550.0, 30.0, 0.2]], 1.0);
     assert!(banded.zoning.is_none());
     assert_eq!(banded.absorption_unit, AbsorptionUnit::PerMm);
+
+    let physics = GemMaterial::ametrine().with_chromophore_absorption(quartz_tensor(40.0, &[]));
+    assert!(physics.zoning.is_none());
+    assert_eq!(physics.absorption_unit, AbsorptionUnit::PerMm);
 }
 
 /// Ametrine has the quartz targets of its Citrine and Amethyst built-ins: `n_d` 1.544 and a

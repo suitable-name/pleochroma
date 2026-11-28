@@ -84,7 +84,7 @@ fn ew_arm_uni_entry(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     if (ew_uni_entry_reflect(&s, &h, rc, ew.bounce, seed0)) {
         // The transmit branch: nothing was changed, `ew_arm_uni_entry_transmit` takes the ray.
-        ray_core[i].ray_meta.z = TAG_UNI_ENTRY_TRANSMIT;
+        ew_set_tag(i, TAG_UNI_ENTRY_TRANSMIT);
         return;
     }
     surface_finish_event(&s, &h, rc, ew.bounce, seed0);
@@ -94,8 +94,8 @@ fn ew_arm_uni_entry(@builtin(global_invocation_id) gid: vec3<u32>) {
     // The reflect branch ends the bounce step like the original arm's `PHASE_NEXT`; the exit-split
     // mask is always empty here, but the routing is the other arms' routing.
     if (h.split_mask != 0u) {
-        ray_core[i].ray_meta.z = TAG_SPLIT;
+        ew_set_tag(i, TAG_SPLIT);
     } else {
-        ray_core[i].ray_meta.z = TAG_TAIL;
+        ew_set_tag(i, TAG_TAIL);
     }
 }

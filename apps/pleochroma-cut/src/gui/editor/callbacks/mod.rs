@@ -6,8 +6,11 @@
 //! `EditorState::apply`.
 //!
 //! [`tier_actions`] holds the everyday tier and history editing. [`solve_actions`] holds
-//! the off-thread, cancellable actions: Deep Solve, Optimize and Adopt.
+//! the off-thread, cancellable actions: Deep Solve, Optimize and Adopt. `adoption_notice` is
+//! the toast both groups show after an Adopt: how far the adopted meets land from the pinned
+//! depths.
 
+mod adoption_notice;
 mod retarget_actions;
 mod solve_actions;
 mod tier_actions;
@@ -29,11 +32,9 @@ pub(in crate::gui::editor) use solve_actions::{
 pub(in crate::gui::editor) use tier_actions::{
     FIXED_CYLINDER_PREFORM_SIDES, letterbox_margin, logical_to_pick_pixels,
 };
-// A stone the Rough Planner hands to the editor (`gui::editor::planned_stone`).
-pub(in crate::gui) use tier_actions::planned_stone;
 pub(in crate::gui::editor) use tier_actions::{
     HistoryMove, clear_selected_facet, map_to_pick_coordinates, pick_margin,
-    pick_pixels_to_logical, publish_selected_tier, refresh_after_history_move,
+    pick_pixels_to_logical, publish_selected_tier, refresh_after_history_move, refresh_after_jump,
     refresh_after_renumbering_move, resubmit_facet_overlay, selected_facet_id,
     setup_anchor_explainer_dismiss_callback, setup_angle_live_preview_callback,
     setup_apply_cheater_offset_callback, setup_apply_design_material_callback,
@@ -51,3 +52,7 @@ pub(in crate::gui::editor) use tier_actions::{
     setup_tier_filter_callback, setup_toggle_detach_callback, setup_toggle_multi_select_callback,
     setup_undo_callback,
 };
+// The library asks the editor whether it holds a row (`editor_holds_row`) and opens a clicked row
+// (`open_selection_if_safe`); the Rough Planner hands the editor a stone (`planned_stone`, reached
+// as `gui::editor::planned_stone`).
+pub(in crate::gui) use tier_actions::{editor_holds_row, open_selection_if_safe, planned_stone};

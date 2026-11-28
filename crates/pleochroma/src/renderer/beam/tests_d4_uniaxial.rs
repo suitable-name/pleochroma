@@ -7,7 +7,11 @@
 //!
 //! Statistical rows: branch-filtered equivalence of sapphire and tourmaline on the cube and the
 //! brilliant under the studio rig on the CPU, with the optic-axis guard share printed and asserted.
-//! The thresholds are named constants; numbers only a run can give are printed with `eprintln!`.
+//! The cube rows compare fully covered interior pixels; the brilliant rows compare the fully
+//! covered pixels a kept boundary crosses, because double refraction fills the faceted stone with
+//! so many leaves that no covered pixel is free of one. The rows draw their reference samples in
+//! stages (`ROW_STAGE_FACTORS`). The thresholds are named constants; numbers only a run can give
+//! are printed with `eprintln!`.
 
 use std::sync::atomic::AtomicBool;
 
@@ -32,7 +36,7 @@ use super::{
     retrace::{RetraceKit, camera_direction, exact_ray_at},
     stats::{BeamStats, DropReason},
     stone::BeamStone,
-    tests_support::{BeamRig, MAX_BOUNCES, diamond, glass, sapphire},
+    tests_support::{BeamRig, MAX_BOUNCES, diamond, glass, sapphire, staged_row_zs},
 };
 use crate::{
     geometry::tool::StoneGeometry,
@@ -56,7 +60,7 @@ use crate::{
             bounce::{EventKind, Expansion, ExplicitHit, PathState, expand_at},
             build::HeroContext,
         },
-        test_stats::{assert_z_stats, compare_streams, draw},
+        test_stats::{assert_z_stats, draw},
     },
 };
 
@@ -92,29 +96,32 @@ impl Size {
     }
 }
 
-/// The full rows: 2048 samples, 16 pixels, 48 nodes. Their tests are `#[ignore]`d.
+/// The full rows: 2048 samples, 16 pixels, 48 nodes. Their tests are `#[ignore]`d. A row whose
+/// scores fail its rule draws 4 and then 16 times as many fresh samples before it asserts.
 const FULL: Size = Size {
     samples: 2048,
     max_pixels: 16,
     nodes: N_LAMBDA,
 };
 
-/// The small row that stays in a default run: 256 samples, 8 pixels, 16 nodes (two groups, still
-/// dispersive). The z-statistics are normalised by the estimated spread, so `Z_LIMIT` holds
+/// The small row, which `scripts/run_beam_tests.sh` runs in its steps (the tests are `#[ignore]`d):
+/// 256 samples, 8 pixels, 16 nodes (two groups, still dispersive). The z-statistics are normalised by the estimated spread, so `Z_LIMIT` holds
 /// unchanged at the smaller sample count; the row only guards against gross breakage. The
-/// 32 pixel frame stays because the faceted stone's kept regions leave few interior pixels in a
-/// smaller one.
+/// 32 pixel frame stays because the faceted stone's kept regions leave few uncrossed pixels in a
+/// smaller one. The 256 samples are the first stage of a row (`ROW_STAGE_FACTORS`).
 const SMALL: Size = Size {
     samples: 256,
     max_pixels: 8,
     nodes: 16,
 };
-/// The fewest fully covered interior pixels a case must offer.
+/// The fewest fully covered pixels of the compared kind (interior or boundary) a case must offer.
 const MIN_PIXELS: usize = 4;
 /// Samples per candidate pixel for the "every sample hits the stone" screen.
 const SCREEN_SAMPLES: u32 = 64;
 /// The largest |z| allowed on interior pixels.
 const Z_LIMIT: f64 = 5.0;
+/// The largest |z| allowed on boundary pixels (the `2 ε_chord` over-count is added to the noise).
+const BOUNDARY_Z_LIMIT: f64 = 8.0;
 /// The tolerance of a pixel counting as fully covered, in square pixels.
 const COVERAGE_EPS: f64 = 1.0e-9;
 /// A piece covering less than one pixel by more than this marks a boundary pixel.
@@ -197,11 +204,11 @@ fn internal_waves() -> Vec<Vec3> {
 }
 
 #[test]
-fn relabelled_reflected_children_share_one_poynting_direction() {
+fn relabelled_reflected_children_follow_their_own_mode() {
     let rig = BeamRig::cube(sapphire());
     let prepared = PreparedMaterial::new(&rig.material);
     let hero = hero(&prepared);
-    let mut pairs = 0_usize;
+    let (mut pairs, mut walking) = (0_usize, 0_usize);
     for k in internal_waves() {
         for is_ext in [false, true] {
             let expansion = internal_expansion(&hero, &rig, k, is_ext);
@@ -212,19 +219,31 @@ fn relabelled_reflected_children_share_one_poynting_direction() {
                 .collect();
             if let [first, second] = reflected.as_slice() {
                 assert_ne!(first.state.is_ext, second.state.is_ext);
-                assert_eq!(
-                    bits3(first.s),
-                    bits3(second.s),
-                    "k {k:?}, parent ext {is_ext}: the relabelled children must share the \
-                     pre-relabel Poynting direction"
-                );
                 assert_eq!(bits3(first.state.k), bits3(second.state.k));
+                // The o-ray's energy direction is the wave normal; the e-ray's is not.
+                let (ordinary, extraordinary) = if first.state.is_ext {
+                    (second, first)
+                } else {
+                    (first, second)
+                };
+                assert_eq!(
+                    bits3(ordinary.s),
+                    bits3(ordinary.state.k),
+                    "k {k:?}, parent ext {is_ext}: the o child's S is k'"
+                );
+                if bits3(extraordinary.s) != bits3(ordinary.s) {
+                    walking += 1;
+                }
                 pairs += 1;
             }
         }
     }
-    eprintln!("shared-s pin: {pairs} relabelled pairs checked");
+    eprintln!("own-mode pin: {pairs} relabelled pairs checked, {walking} with walk-off");
     assert!(pairs > 0, "no direction produced a relabelled pair");
+    assert!(
+        walking > 0,
+        "the e child must carry its own walk-off, not the o child's direction"
+    );
 }
 
 #[test]
@@ -672,9 +691,12 @@ fn isotropic_stones_count_no_birefringent_events() {
 
 /// The studio environment of the rows, with the grey tray under it.
 fn environment() -> EnvironmentSource<'static> {
-    LightingPreset::Daylight
-        .studio(1.0, 0.4, 0.35)
-        .with_backdrop(BACKDROP_GREY)
+    environment_of(LightingPreset::Daylight)
+}
+
+/// The studio environment of `preset` with the grey backdrop.
+fn environment_of(preset: LightingPreset) -> EnvironmentSource<'static> {
+    preset.studio(1.0, 0.4, 0.35).with_backdrop(BACKDROP_GREY)
 }
 
 /// The reference tracer on the pixels of a rig.
@@ -829,13 +851,39 @@ fn screened(
         .collect()
 }
 
-/// The guard share, the counters and the branch-filtered z-test of one uniaxial scene (§16.2).
+/// Which pixels a row compares.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pixels {
+    /// Fully covered pixels away from every kept boundary.
+    Interior,
+    /// Fully covered pixels crossed by a kept boundary.
+    Boundary,
+}
+
+/// The guard share, the counters and the branch-filtered z-test of one uniaxial scene on its
+/// interior pixels (§16.2).
 fn check_uniaxial(rig: &BeamRig, label: &str, size: Size) {
+    check_uniaxial_under(rig, LightingPreset::Daylight, label, size, Pixels::Interior);
+}
+
+/// [`check_uniaxial`] on the boundary pixels, with the boundary row's limit.
+fn check_uniaxial_boundary(rig: &BeamRig, label: &str, size: Size) {
+    check_uniaxial_under(rig, LightingPreset::Daylight, label, size, Pixels::Boundary);
+}
+
+/// [`check_uniaxial`] under the studio `preset`, on the `pixels` given.
+fn check_uniaxial_under(
+    rig: &BeamRig,
+    preset: LightingPreset,
+    label: &str,
+    size: Size,
+    pixels: Pixels,
+) {
     assert!(
         is_uniaxial(&rig.material),
         "{label}: not a uniaxial material"
     );
-    let env = environment();
+    let env = environment_of(preset);
     let image = render(rig, env, label, size);
     let stats = &image.stats;
     assert!(stats.leaves > 0, "{label}: no leaves");
@@ -854,7 +902,7 @@ fn check_uniaxial(rig: &BeamRig, label: &str, size: Size) {
     let edges = boundary_pixels(&image);
     let candidates: Vec<(u32, u32)> = covered
         .into_iter()
-        .filter(|pixel| edges.binary_search(pixel).is_err())
+        .filter(|pixel| edges.binary_search(pixel).is_ok() == (pixels == Pixels::Boundary))
         .collect();
     let reference = Reference {
         rig,
@@ -862,21 +910,28 @@ fn check_uniaxial(rig: &BeamRig, label: &str, size: Size) {
         environment: env,
         n_lambda: node_count(&size.settings()),
     };
+    let (kind, z_limit) = match pixels {
+        Pixels::Interior => ("interior", Z_LIMIT),
+        Pixels::Boundary => ("boundary", BOUNDARY_Z_LIMIT),
+    };
     let pixels = screened(&reference, candidates, size.max_pixels);
-    eprintln!("{label}: {} interior pixels compared", pixels.len());
+    eprintln!("{label}: {} {kind} pixels compared", pixels.len());
     assert!(
         pixels.len() >= MIN_PIXELS,
-        "{label}: only {} fully covered interior pixels",
+        "{label}: only {} fully covered {kind} pixels",
         pixels.len()
     );
     let beam_value = |pixel: (u32, u32)| image.xyz[(pixel.1 * FRAME + pixel.0) as usize];
-    let zs = compare_streams(
+    let zs = staged_row_zs(
         pixels.len(),
-        (size.samples, 2),
+        size.samples,
+        Some(z_limit),
+        label,
         |k, i| reference.kept_branches(pixels[k], i, index_of(&image, pixels[k])),
-        |k, _| beam_value(pixels[k]),
+        |k| beam_value(pixels[k]),
+        |_, _| {},
     );
-    assert_z_stats(&zs, Z_LIMIT, label);
+    assert_z_stats(&zs, z_limit, label);
     let total: f64 = pixels
         .iter()
         .map(|&p| f64::from(beam_value(p).element_sum()))
@@ -901,8 +956,37 @@ fn sapphire_cube_branches_match_the_reference_under_the_studio_rig() {
 
 #[test]
 #[ignore = "beam equivalence: long; scripts/run_beam_tests.sh --with-long (step 09) runs it"]
+fn sapphire_cube_branches_match_the_reference_under_daylight_sun() {
+    check_uniaxial_under(
+        &BeamRig::cube(named("Sapphire")),
+        LightingPreset::DaylightSun,
+        "cube sapphire daylight sun (small)",
+        SMALL,
+        Pixels::Interior,
+    );
+}
+
+#[test]
+#[ignore = "beam equivalence: long; scripts/run_beam_tests.sh --with-long (step 09) runs it"]
+fn sapphire_cube_branches_match_the_reference_under_the_light_tent() {
+    check_uniaxial_under(
+        &BeamRig::cube(named("Sapphire")),
+        LightingPreset::LightTent,
+        "cube sapphire light tent (small)",
+        SMALL,
+        Pixels::Interior,
+    );
+}
+
+// A birefringent brilliant has no interior row: double refraction doubles the branches at every
+// interaction, so its leaves are so dense that a kept boundary crosses almost every fully covered
+// pixel of the 32 pixel frame. Its rows compare the boundary pixels instead, with the boundary
+// row's limit.
+
+#[test]
+#[ignore = "beam equivalence: long; scripts/run_beam_tests.sh --with-long (step 09) runs it"]
 fn sapphire_brilliant_branches_match_the_reference_under_the_studio_rig() {
-    check_uniaxial(
+    check_uniaxial_boundary(
         &BeamRig::brilliant(named("Sapphire")),
         "brilliant sapphire studio",
         FULL,
@@ -912,7 +996,7 @@ fn sapphire_brilliant_branches_match_the_reference_under_the_studio_rig() {
 #[test]
 #[ignore = "beam equivalence: faceted-stone smoke, over 60 s; scripts/run_beam_tests.sh step 03b runs it"]
 fn sapphire_brilliant_branches_match_the_reference_under_the_studio_rig_smoke() {
-    check_uniaxial(
+    check_uniaxial_boundary(
         &BeamRig::brilliant(named("Sapphire")),
         "brilliant sapphire studio (small)",
         SMALL,
@@ -932,7 +1016,7 @@ fn tourmaline_cube_branches_match_the_reference_under_the_studio_rig() {
 #[test]
 #[ignore = "beam equivalence: long; scripts/run_beam_tests.sh --with-long (step 09) runs it"]
 fn tourmaline_brilliant_branches_match_the_reference_under_the_studio_rig() {
-    check_uniaxial(
+    check_uniaxial_boundary(
         &BeamRig::brilliant(named("Tourmaline")),
         "brilliant tourmaline studio",
         FULL,

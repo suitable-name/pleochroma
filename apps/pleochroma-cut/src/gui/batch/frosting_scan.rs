@@ -3,16 +3,16 @@
 //! A cached preview or tilt-curve set is stored under a fingerprint that names the design's
 //! frosting (`bridge::preview_render::FingerprintMaterial::frosting`), so a frosted design
 //! never reuses an unfrosted picture. The vault's scans
-//! (`Database::entry_ids_missing_previews` / `entry_ids_missing_tilt_curves`) hand their
-//! fingerprint function only the persisted material state, not the entry, and the frosting
-//! lives in a side table (`Database::diagram_frosting`). So the scan is run once for the
-//! polished fingerprint and once for each distinct frosting a stored design has, and each
-//! design is judged by the run that matches its own frosting.
+//! (`Database::entry_ids_missing_previews_with` / `entry_ids_missing_tilt_curves_with`) hand
+//! their fingerprint function the entry id beside the persisted material state, and the
+//! frosting lives in a side table (`Database::diagram_frosting`). So the side tables are read
+//! once, and the scan runs once: its fingerprint function looks a design's own frosting, axis
+//! and effects up by the entry id.
 
 use crate::bridge::preview_render::{AxisKey, EffectsKey, frosting_hash, zones_hash};
 use pleochroma::optics::raytracer::surface::FacetingMachine;
 use pleochroma_vault::{db::sqlite::Database, model::preview::PreviewMaterialState};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// The [`frosting_hash`] of `entry_id`'s stored frosting; `0` for a polished design and for
 /// a failed read.
@@ -133,22 +133,19 @@ pub fn effective_axis_key(
 /// frosting hash, its own crystal axis and the key of its stored surface finish.
 type DesignState = (u64, Option<AxisKey>, EffectsKey);
 
-/// The grouping key of a design state: the frosting hash, the axis bits and the effects key.
-type StateKey = (u64, Option<(u32, u32, Option<u32>)>, EffectsKey);
-
 /// The entry ids whose stored picture is outdated, with frosting and the design's own
 /// crystal axis taken into account.
 ///
-/// `query` runs one of the vault's scans with the fingerprint function it is given;
-/// `fingerprint` builds a row's current fingerprint from its persisted material state, the
-/// [`frosting_hash`] of its design (`0` for none) and the crystal axis the design's own file
-/// sets (`None` for none; the caller falls back to the material's stored default). A design
-/// with neither is outdated when the plain run lists it; any other design when the run for
-/// its own frosting and axis does. A scan that fails lists nothing, as the scans did before.
+/// `query` runs one of the vault's scans, once, with the fingerprint function it is given (the
+/// `_with` forms, whose function gets the entry id: `entry_ids_missing_previews_with`,
+/// `entry_ids_missing_tilt_curves_with`); `fingerprint` builds a row's current fingerprint from
+/// its persisted material state, the [`frosting_hash`] of its design (`0` for none) and the
+/// crystal axis the design's own file sets (`None` for none; the caller falls back to the
+/// material's stored default). A scan that fails lists nothing, as the scans did before.
 pub fn outdated_ids(
     db: &Database,
     fingerprint: impl Fn(&PreviewMaterialState, u64, Option<AxisKey>) -> String,
-    query: impl Fn(&Database, &dyn Fn(&PreviewMaterialState) -> String) -> anyhow::Result<Vec<i64>>,
+    query: impl Fn(&Database, &dyn Fn(i64, &PreviewMaterialState) -> String) -> anyhow::Result<Vec<i64>>,
 ) -> Vec<i64> {
     outdated_ids_with_effects(
         db,
@@ -169,14 +166,11 @@ pub fn outdated_ids_with_effects(
     db: &Database,
     machine: Option<&FacetingMachine>,
     fingerprint: impl Fn(&PreviewMaterialState, u64, Option<AxisKey>, EffectsKey) -> String,
-    query: impl Fn(&Database, &dyn Fn(&PreviewMaterialState) -> String) -> anyhow::Result<Vec<i64>>,
+    query: impl Fn(&Database, &dyn Fn(i64, &PreviewMaterialState) -> String) -> anyhow::Result<Vec<i64>>,
 ) -> Vec<i64> {
-    let polished_run =
-        query(db, &|state| fingerprint(state, 0, None, EffectsKey::NONE)).unwrap_or_default();
-
-    // One query each for every frosted design and every design with an axis of its own (an
-    // entry the scans skip is simply never listed by a run, so it needs no filtering here).
-    // A failed read lists nothing.
+    // One query each for every frosted design and every design with an axis of its own, read
+    // before the scan; a failed read lists nothing. The scan then runs once, and the fingerprint
+    // function it is given looks the design's state up by the entry id.
     let mut special: BTreeMap<i64, DesignState> = BTreeMap::new();
     for (entry_id, rows) in db.all_diagram_frosting().unwrap_or_default() {
         let hash = frosting_hash(&rows);
@@ -200,29 +194,11 @@ pub fn outdated_ids_with_effects(
             *slot = slot.with_stored_inclusions(Some(&text));
         }
     }
-    if special.is_empty() {
-        return polished_run;
-    }
-
-    let mut by_state: BTreeMap<StateKey, (DesignState, BTreeSet<i64>)> = BTreeMap::new();
-    for (entry_id, state) in &special {
-        by_state
-            .entry((state.0, state.1.map(AxisKey::bits), state.2))
-            .or_insert_with(|| (*state, BTreeSet::new()))
-            .1
-            .insert(*entry_id);
-    }
-
-    let mut outdated: BTreeSet<i64> = polished_run
-        .into_iter()
-        .filter(|id| !special.contains_key(id))
-        .collect();
-    for ((hash, axis, effects), ids) in by_state.values() {
-        let run =
-            query(db, &|state| fingerprint(state, *hash, *axis, *effects)).unwrap_or_default();
-        outdated.extend(run.into_iter().filter(|id| ids.contains(id)));
-    }
-    outdated.into_iter().collect()
+    query(db, &|entry_id, state| {
+        let (hash, axis, effects) = special.get(&entry_id).copied().unwrap_or_default();
+        fingerprint(state, hash, axis, effects)
+    })
+    .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -281,7 +257,7 @@ mod tests {
                         .with_axis(design_axis),
                 )
             },
-            |db, fingerprint| db.entry_ids_missing_previews(fingerprint),
+            |db, fingerprint| db.entry_ids_missing_previews_with(fingerprint),
         )
     }
 

@@ -10,9 +10,13 @@ use glam::DVec3;
 
 use super::{
     CUT_SHIFT_FRACTION, ClippedSurface, RoughMesh, SurfaceCap,
-    geometry::{area_vector, clip_halfspace},
+    geometry::{area_vector, clip_halfspace, walk_with},
     triangulate::triangulate,
 };
+
+/// How far from a cut plane a BVH node still counts as straddling it, as a fraction of the
+/// mesh's size: ten times [`CUT_SHIFT_FRACTION`].
+const PRUNE_SLACK_FRACTION: f64 = 1e-9;
 
 /// What a cut plane is in the frame of a volume computation.
 #[derive(Debug, Clone, Copy)]
@@ -55,58 +59,50 @@ impl RoughMesh {
     ///
     /// The BVH is walked once: a node wholly outside some cut is dropped, and one wholly
     /// inside every cut is kept as it is (no clipping, which would copy its triangles
-    /// unchanged). A node within [`CUT_SHIFT_FRACTION`]-sized slack of a plane counts as
-    /// neither, so rounding can never change an outcome; the surviving triangles are clipped
-    /// exactly as the full scan clips them and in the same order, so the volume is
-    /// bit-identical. With `prune` false every triangle is returned to be clipped.
-    fn clip_candidates(&self, origin: DVec3, cuts: &[Cut], prune: bool) -> Vec<(u32, bool)> {
-        if !prune || self.bvh.is_empty() {
-            return (0..super::geometry::index_u32(self.tris.len()))
-                .map(|t| (t, true))
-                .collect();
-        }
-        let slack = 1e-9 * (self.hi - self.lo).max_element();
+    /// unchanged). A node within [`PRUNE_SLACK_FRACTION`] of the mesh's size of a plane (ten
+    /// times the cut shift) counts as neither, so rounding can never change an outcome; the
+    /// surviving triangles are clipped exactly as the full scan clips them and in the same
+    /// order, so the volume is bit-identical.
+    fn clip_candidates(&self, origin: DVec3, cuts: &[Cut]) -> Vec<(u32, bool)> {
+        let slack = PRUNE_SLACK_FRACTION * (self.hi - self.lo).max_element();
         let mut found: Vec<(u32, bool)> = Vec::new();
-        let mut pending: Vec<(u32, bool)> = vec![(0, false)];
-        while let Some((index, inside)) = pending.pop() {
-            let node = &self.bvh[index as usize];
-            let mut inside = inside;
-            if !inside {
+        // The state of a node is whether it lies wholly inside every cut (so does all it holds).
+        walk_with(
+            &self.bvh,
+            &self.order,
+            false,
+            |node, inside| {
+                if inside {
+                    return Some(true);
+                }
                 let (lo, hi) = (node.min - origin, node.max - origin);
-                let mut beyond = false;
-                inside = true;
+                let mut wholly_inside = true;
                 for cut in cuts {
                     let positive = cut.n.cmpge(DVec3::ZERO);
                     let least = cut.n.dot(DVec3::select(positive, lo, hi));
                     let most = cut.n.dot(DVec3::select(positive, hi, lo));
                     if least > cut.m + slack {
-                        beyond = true;
-                        break;
+                        return None;
                     }
-                    inside &= most <= cut.m - slack;
+                    wholly_inside &= most <= cut.m - slack;
                 }
-                if beyond {
-                    continue;
-                }
-            }
-            if node.count > 0 {
-                let leaf = &self.order[node.first as usize..(node.first + node.count) as usize];
-                found.extend(leaf.iter().map(|&t| (t, !inside)));
-            } else {
-                pending.push((node.first, inside));
-                pending.push((node.first + 1, inside));
-            }
-        }
+                Some(wholly_inside)
+            },
+            |t, inside| {
+                found.push((t, !inside));
+                true
+            },
+        );
         found.sort_unstable();
         found
     }
 
-    /// The triangles of the mesh clipped by `cuts`, in the frame centred on `origin`.
-    fn clipped_polygons(&self, origin: DVec3, cuts: &[Cut], prune: bool) -> Vec<Vec<DVec3>> {
-        let mut polygons = Vec::new();
+    /// Calls `each` with every triangle of the mesh that `cuts` leave something of, clipped, in
+    /// the frame centred on `origin`, in ascending triangle order.
+    fn for_each_clipped(&self, origin: DVec3, cuts: &[Cut], mut each: impl FnMut(&[DVec3])) {
         let mut current: Vec<DVec3> = Vec::with_capacity(8);
         let mut next: Vec<DVec3> = Vec::with_capacity(8);
-        for (t, clip) in self.clip_candidates(origin, cuts, prune) {
+        for (t, clip) in self.clip_candidates(origin, cuts) {
             current.clear();
             current.extend(self.corners(t).map(|p| p - origin));
             if clip {
@@ -119,20 +115,16 @@ impl RoughMesh {
                 }
             }
             if current.len() >= 3 {
-                polygons.push(current.clone());
+                each(&current);
             }
         }
-        polygons
     }
 
     /// The triangles (ascending) that can have vertices on both sides of `cut`'s plane: the
     /// BVH discards every node wholly on one side, with the slack of
-    /// [`clip_candidates`](Self::clip_candidates). With `prune` false, all of them.
-    fn crossing_triangles(&self, origin: DVec3, cut: &Cut, prune: bool) -> Vec<u32> {
-        if !prune || self.bvh.is_empty() {
-            return (0..super::geometry::index_u32(self.tris.len())).collect();
-        }
-        let slack = 1e-9 * (self.hi - self.lo).max_element();
+    /// [`clip_candidates`](Self::clip_candidates).
+    fn crossing_triangles(&self, origin: DVec3, cut: &Cut) -> Vec<u32> {
+        let slack = PRUNE_SLACK_FRACTION * (self.hi - self.lo).max_element();
         let positive = cut.n.cmpge(DVec3::ZERO);
         let mut found = Vec::new();
         self.walk(
@@ -164,17 +156,11 @@ impl RoughMesh {
         clippy::many_single_char_names,
         reason = "entry and exit crossings, loop and vertex names are short by convention"
     )]
-    fn cap_polygons(
-        &self,
-        origin: DVec3,
-        cuts: &[Cut],
-        which: usize,
-        prune: bool,
-    ) -> Vec<Vec<DVec3>> {
+    fn cap_polygons(&self, origin: DVec3, cuts: &[Cut], which: usize) -> Vec<Vec<DVec3>> {
         let cut = cuts[which];
         let mut next: BTreeMap<(u32, u32), (u32, u32)> = BTreeMap::new();
         let mut points: BTreeMap<(u32, u32), DVec3> = BTreeMap::new();
-        for t in self.crossing_triangles(origin, &cut, prune) {
+        for t in self.crossing_triangles(origin, &cut) {
             let tri = &self.tris[t as usize];
             let v = tri.map(|k| self.verts[k as usize] - origin);
             let s = v.map(|p| cut.n.dot(p) - cut.m);
@@ -249,27 +235,21 @@ impl RoughMesh {
     /// along a face of the mesh gives the correct volume too.
     #[must_use]
     pub fn volume_within(&self, cuts: &[(DVec3, f64)]) -> f64 {
-        self.volume_within_pruned(cuts, true)
-    }
-
-    /// [`volume_within`](Self::volume_within), with the BVH pruning of the triangles
-    /// switched by `prune`: the result is bit-identical either way, only the work differs.
-    pub(super) fn volume_within_pruned(&self, cuts: &[(DVec3, f64)], prune: bool) -> f64 {
         if cuts.is_empty() {
             return self.volume;
         }
         let origin = (self.lo + self.hi) * 0.5;
         let cuts = self.effective_cuts(cuts, origin);
         let mut total = 0.0;
-        for polygon in self.clipped_polygons(origin, &cuts, prune) {
+        self.for_each_clipped(origin, &cuts, |polygon| {
             let first = polygon[0];
             for pair in polygon[1..].windows(2) {
                 total += first.dot(pair[0].cross(pair[1])) / 6.0;
             }
-        }
+        });
         for (which, cut) in cuts.iter().enumerate() {
             let area: f64 = self
-                .cap_polygons(origin, &cuts, which, prune)
+                .cap_polygons(origin, &cuts, which)
                 .iter()
                 .map(|outline| cut.n.dot(area_vector(outline)))
                 .sum();
@@ -288,7 +268,7 @@ impl RoughMesh {
         let cuts = self.effective_cuts(cuts, origin);
         let min_area = 1e-12 * (self.hi - self.lo).length_squared();
         let mut triangles = Vec::new();
-        for polygon in self.clipped_polygons(origin, &cuts, true) {
+        self.for_each_clipped(origin, &cuts, |polygon| {
             let first = polygon[0];
             for pair in polygon[1..].windows(2) {
                 let area2 = (pair[0] - first).cross(pair[1] - first).length();
@@ -296,10 +276,10 @@ impl RoughMesh {
                     triangles.push([first + origin, pair[0] + origin, pair[1] + origin]);
                 }
             }
-        }
+        });
         let mut caps = Vec::new();
         for (which, cut) in cuts.iter().enumerate() {
-            let loops = self.cap_polygons(origin, &cuts, which, true);
+            let loops = self.cap_polygons(origin, &cuts, which);
             let cap_triangles = triangulate(&loops, cut.n, min_area);
             if !cap_triangles.is_empty() {
                 caps.push(SurfaceCap {

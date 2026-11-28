@@ -33,47 +33,7 @@ const RBC_445: &str = "GemCad 5.0\ng 96 0.0\ny 3 y\nI 1.54\n\
 /// file stated no explicit anchor of its own.
 fn design_with_real_meet_structure(text: &str) -> Design {
     let schedule = pleochroma_formats::asc::parse_asc(text).expect("fixture must parse");
-    let mut inputs = pleochroma::geometry::meet_solver::meet_tier_inputs_from_asc(&schedule);
-    let blocks = classify_blocks(&inputs);
-    for block in [Block::Crown, Block::Pavilion, Block::Girdle] {
-        let anchored = inputs
-            .iter()
-            .zip(&blocks)
-            .any(|(t, &b)| b == block && is_scale_reference(&t.constraint));
-        if anchored {
-            continue;
-        }
-        if let Some(i) = (0..inputs.len()).find(|&i| blocks[i] == block) {
-            inputs[i].constraint = MeetConstraint::ScaleReference(schedule.tiers[i].mast);
-        }
-    }
-    let tiers = inputs
-        .into_iter()
-        .zip(&schedule.tiers)
-        .map(|(input, original)| ConstraintTier {
-            angle_deg: input.angle_deg,
-            name: original.name.clone(),
-            indices: input.indices,
-            constraint: input.constraint,
-            imported_meet: None,
-            original_notes: None,
-            detached: Vec::new(),
-        })
-        .collect();
-    Design::new(
-        PreformSpec::block(2.0, 1.0, 2.0),
-        ScheduleMeta {
-            gemcad_version: schedule.gemcad_version.clone(),
-            gear_teeth: schedule.gear_teeth,
-            gear_reference_angle: schedule.gear_reference_angle,
-            symmetry_order: schedule.symmetry_order,
-            mirror: schedule.mirror,
-            refractive_index: schedule.refractive_index,
-            headers: schedule.headers.clone(),
-            footnotes: schedule.footnotes,
-        },
-        tiers,
-    )
+    Design::from_asc_schedule_with_meets(PreformSpec::block(2.0, 1.0, 2.0), &schedule)
 }
 
 fn rbc_445() -> Design {
@@ -445,7 +405,7 @@ fn build_proposal_returns_the_plans_rows_when_nothing_moves() {
     .expect("a retarget that changes nothing keeps every meet");
     assert_eq!(
         proposal,
-        build_plan(&design, &same, CrownShift::default(), &[]).proposal()
+        build_shift_plan(&design, &same, CrownShift::default(), &[]).proposal()
     );
     assert_ne!(proposal.rows, Vec::new());
     for row in &proposal.rows {

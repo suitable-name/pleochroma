@@ -583,8 +583,7 @@ fn refresh_armed(ui: &MainWindow, ctx: &Shared) {
             .pick
             .mode
             .as_ref()
-            .map(|m| m.names.clone())
-            .unwrap_or_default()
+            .map_or_default(|m| m.names.clone())
     });
     let rings = project(ctx, &corners, &names, current.as_ref()).unwrap_or_default();
     let first_count = SESSION.with(|cell| {
@@ -709,8 +708,7 @@ fn sync_lit(ui: &MainWindow, ctx: &Shared) {
     let wanted = lit
         .and_then(|i| rings.get(i))
         .filter(|ring| ring.pickable())
-        .map(|ring| facets_at(ctx, ring))
-        .unwrap_or_default();
+        .map_or_default(|ring| facets_at(ctx, ring));
     if wanted != outlined {
         let ids = wanted.clone();
         resubmit_facet_overlay(&ctx.preview_state, move |overlay| {
@@ -974,8 +972,7 @@ pub(in crate::gui::editor) fn publish_row(ui: &MainWindow, st: &EditorState) {
     manipulate.set_pick_available(blocked.is_none());
     manipulate.set_pick_blocked_reason(
         blocked
-            .map(|block| meet_pick_blocked_text(&st.design, index, block))
-            .unwrap_or_default()
+            .map_or_default(|block| meet_pick_blocked_text(&st.design, index, block))
             .into(),
     );
 }

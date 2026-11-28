@@ -377,7 +377,8 @@ pub(crate) fn nee_contribution_ground(
     let common = eval.weight * eval.pdf * mis_weight / sample.pdf;
     for k in 0..NUM_CHANNELS {
         let env_k = sample.radiance(lambdas[k]);
-        radiance[k] = (stokes[k].intensity() * common * env_k).mul_add(1.0, radiance[k]);
+        let contribution = stokes[k].intensity() * common * env_k;
+        radiance[k] += contribution;
     }
 }
 
@@ -449,7 +450,8 @@ pub(crate) fn apply_ground_bounce(
         // polished entry.
         unit_draw(rng_seed, bounce, BIREFRINGENT_SPLIT_STREAM) < 0.5
     });
-    let pending = (nee.enabled && exterior && sample.valid).then_some(sample.pdf);
+    let pending =
+        (nee.enabled && exterior && sample.valid && sample.pdf > 0.0).then_some(sample.pdf);
     (
         sample.dir,
         inside_gem != sample.crossed,

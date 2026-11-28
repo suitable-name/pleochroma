@@ -673,7 +673,7 @@ fn the_csv_has_a_header_fixed_precision_and_quotes_where_needed() {
     assert_eq!(
         lines[0],
         "tier,angle_deg,current,valid,brilliance_pct,windowing_pct,extinction_pct,\
-         fire_index,scintillation_pct,yield_pct,facet_warnings,notes,contrast,aset_red_pct,\
+         fire_index,scintillation_pct,yield_pct,problem_facets,notes,contrast,aset_red_pct,\
          aset_green_pct,aset_blue_pct,aset_dark_pct,aset_leak_pct,aset_lost_pct"
     );
     let tier = "\"Pavilion \"\"main\"\", 1\"";
@@ -777,7 +777,7 @@ fn the_csv_writes_contrast_and_the_zone_shares_after_the_notes() {
     let header: Vec<&str> = lines[0].split(',').collect();
     assert_eq!(
         header[header.len() - 9..header.len() - 7],
-        ["facet_warnings", "notes"]
+        ["problem_facets", "notes"]
     );
     assert_eq!(
         header[header.len() - 7..],

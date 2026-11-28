@@ -37,8 +37,8 @@ about 1.54) at the same angle, because quartz's critical angle is larger.
 
 ## The Built-In Material List
 
-The renderer ships built-in materials (including the zoned Ametrine), used both by the Live Render
-viewport and as starting templates in the Material Editor. Full dispersion
+The renderer ships built-in materials (including the zoned Ametrine), used both by the picture
+in the Design place and as starting templates in the Material Editor. Full dispersion
 and color detail for every one is in Appendix C; the figures that matter
 for cutting -- refractive index, birefringence, and whether the material
 has real absorption bands modelled (which mostly affects render color, not
@@ -108,7 +108,7 @@ Every built-in material carries, besides its optics, a short record of how the s
 
 ### Gem Data on the Stone Tab
 
-The Stone tab (Chapter 2) shows the short version on its identity card, at the top, because it describes the material and not an effect. There is no separate fold card any more. The facts are:
+The Stone tab (Chapter 2) shows the short version on its identity card, at the top, because it describes the material and not an effect. The facts are:
 
 - **Chips** after RI, Critical and Dispersion, in this order: **SG** (specific gravity, for example `SG 3.60`), **Mohs** (hardness, for example `Mohs 7.5–8`) and the **toughness** grade (for example `Toughness Poor` for a topaz, or `Toughness Fair–good` where the grade is a range). Pointing at a chip says what the figure is, for example "Mohs is an order of scratch hardness, not a measure."
 - **The cleavage line**, "Cleavage: ..." under the chips, for example `Cleavage: Perfect basal {001}` for a topaz or `Cleavage: None` for a material without any. It is muted text when the cleavage is no risk. When it is one (perfect, good or distinct), the line turns amber and carries a warning mark, so a cutter sees it before choosing a design.
@@ -126,7 +126,7 @@ The web app and the Android app show the same facts on their material cards, fro
 
 The **Dispersion** chip on the identity card shows the **B–G dispersion**, the figure every gemological reference prints. A diamond reads `Dispersion 0.044`. It is the difference between the index of refraction in violet light (the Fraunhofer G line, 430.8 nm) and in red light (the B line, 686.7 nm), and it measures how widely the stone spreads white light into colored flashes, its fire.
 
-Two conventions exist for the same property. **F–C dispersion** takes the spread between 486.1 nm (blue-green) and 656.3 nm (red). It is a narrower interval, so its figure is smaller: for a diamond 0.026 against 0.044, in general about 0.58 times the B–G figure. Optical glass catalogues and the **Abbe number** (Appendix A) are built on F–C, and so is the Material Editor: its **Dispersion (Fire ΔnF-C)** slider and its coefficient readout take and show F–C (Chapter 29). The chip's tooltip names the convention and gives the other figure.
+Two conventions exist for the same property. **F–C dispersion** takes the spread between 486.1 nm (blue-green) and 656.3 nm (red). It is a narrower interval, so its figure is smaller: for a diamond 0.026 against 0.044, in general about 0.58 times the B–G figure. Optical glass catalogs and the **Abbe number** (Appendix A) are built on F–C, and so is the Material Editor: its **Dispersion (Fire ΔnF-C)** slider and its coefficient readout take and show F–C (Chapter 29). The chip's tooltip names the convention and gives the other figure.
 
 The program never shows a bare number without a way to tell which convention it is. Wherever a figure is read-only, it is B–G: the chip, the Material Reference table and details page, and the command line. Wherever you type or fit a curve, it is F–C. Both figures are computed from the same index curve of the material, so a custom material's B–G comes from the curve you gave it.
 
@@ -189,7 +189,7 @@ The program names a primary source for every value and keeps a second one as a n
 
 The command line has the same data. `pleochroma-cli info DESIGN` prints, under the design's **Material** line, a Gem Data block: Mohs, toughness, cleavage and fracture on one line, then **SG** with its range, **Care** and **Sources** (and a **Note** line where sources differ). With `--json`, `material.gem_data` holds every field and each source with its address. `pleochroma-cli materials` prints the table of this window (`--sort`, `--desc`, `--filter natural|synthetic|glass|custom` and `--dispersion bg|fc` work as the window's controls do); `pleochroma-cli materials NAME` prints one material's details, with `--bands` adding the absorption bands and `--curves FILE.csv` writing the refractive index of every direction against wavelength. The CLI's own README lists every option.
 
-## The Single Material Catalogue
+## The Single Material Catalog
 
 Every material picker in the app -- the Stone tab's Material and Preview as
 combos, the New Design dialog's Starting Material combo, the Retarget target,
@@ -202,16 +202,16 @@ the same materials in the same relative order (built-ins first, then your own).
 ## Where the Stone's Material Lives: The Stone Tab
 
 The design's material, refractive-index override and body color are set in one place,
-the **Stone** tab of the Parameters dock (Chapter 2), reachable from the Live Render
-view and the Edit view alike (the View menu, the Parameters rail at the side of the
-viewport, or Ctrl+Alt+1). Each change is an edit of the design and one undo step. The Edit view's
-Design Settings panel keeps the geometry and the metadata (gear, symmetry, mirror,
+the **Stone** tab of the side panel (Chapter 2), reachable from the Design place
+whatever tab is open (the panel's tab row, its rail when it is folded, the View menu, or Ctrl+Alt+1).
+Each change is an edit of the design and one undo step. The
+Design Settings panel of the Tiers tab keeps the geometry and the metadata (gear, symmetry, mirror,
 title, header lines, footnotes, reference angle, printed proportions) and shows the
 material as a compact read-only chip -- material, color swatch and refractive index --
 with an **Edit in Stone Tab** link.
 
 To see the stone in another material without changing it, use **Preview As...** in the
-Stone tab (next section). Nothing can leave
+Stone tab (Advanced interface; next section). Nothing can leave
 the picture on a different material from the design's without a visible amber badge.
 
 ## The Crystal Axis of a Material
@@ -231,7 +231,7 @@ Building a material of your own, in the Material Editor, has a chapter of its ow
 
 ## RI Override vs. Material
 
-The Stone tab (Parameters dock; the Design Settings panel above the tier list shows
+The Stone tab (the Design Settings panel above the tier list shows
 the same material as a read-only chip with an **Edit in Stone Tab** link) holds:
 
 - **Material** -- the combo described above: `(none)`, every built-in, your
@@ -245,7 +245,7 @@ the same material as a read-only chip with an **Edit in Stone Tab** link) holds:
 - The **RI** and **Critical** chips on the identity card -- read-only (announced as
   Effective Refractive Index and Critical Angle). The effective RI resolves
   in this order: your typed override, else the selected material's own real
-  RI (built-in **or custom catalogue material**), else the schedule's
+  RI (built-in **or custom catalog material**), else the schedule's
   legacy recorded value. Critical Angle is `arcsin(1 / effective RI)` in
   degrees.
 - The **Dispersion** chip on the same card -- read-only, the material's B–G dispersion
@@ -267,7 +267,7 @@ the same material as a read-only chip with an **Edit in Stone Tab** link) holds:
   Axis: Green"). The variants and what they mean are the subject of "Color
   Variants and Pleochroism" below. Choosing **Custom** opens the color
   editor under the tiles with three sliders: **Tone** (how light or dark, 0 black
-  to 100 white), **Saturation** (how rich, 0 grey) and **Hue** (the basic color
+  to 100 white), **Saturation** (how rich, 0 gray) and **Hue** (the basic color
   in degrees around the color wheel). For a stone whose crystal shows a
   different color in different directions, the editor has one such color for each
   direction (see below). **Use Picker...** offers the
@@ -279,7 +279,7 @@ the same material as a read-only chip with an **Edit in Stone Tab** link) holds:
   larger stone. The editor therefore shows the color you chose as four swatches,
   at 3 mm, 5 mm, 10 mm and **This stone** (the design's own size: its girdle
   width times 1.5, or 5 mm while no girdle diameter is set). The design keeps
-  the color as an absorption spectrum per millimetre, so a larger stone in the
+  the color as an absorption spectrum per millimeter, so a larger stone in the
   same design is rendered deeper and a smaller one lighter.
   Under the swatches a badge says **Reachable** with the color difference
   (Delta E) from what you asked for, or, in amber, that the color is **not fully
@@ -328,8 +328,8 @@ needs. The direction rows are seeded from the stone's current color, so a small
 change of hue keeps the stone's dichroism. Which direction you see face-up
 depends on the stone's Crystal Axis (Chapter 25).
 
-**The list.** The Stone tab's **Color** tiles and the Live Render **Color**
-list (Chapter 9) offer the same entries, in this order:
+**The list.** The Stone tab's **Color** tiles and the **Color**
+control's list (Chapter 9) offer the same entries, in this order:
 
 1. **Material Default**, the material's own color.
 2. The built-in variants of the material.
@@ -343,7 +343,7 @@ refractive index) lists no variants, because a variant belongs to a named materi
 choosing the row the design already sits on changes nothing. A pleochroic material
 never offers the generic presets, because a preset is one
 color in every direction and would flatten the stone. For a pleochroic entry the
-line under the box (and the tooltip of the row in the Live Render list) names the
+line under the box (and the tooltip of the row in the Color control's list) names the
 color of each direction. A stone with an old single color on such a material is
 described under "Old Designs" below.
 
@@ -402,8 +402,7 @@ color is its zones.
 
 **The Color control.** The Color control, a pill with a color dot that sits in the Stone tab
 (for a library row and while previewing another material), offers the same list and shows
-the variant's own name and swatch (Chapter 9). It is no longer in the Live Render toolbar.
-
+the variant's own name and swatch (Chapter 9).
 **Simple and Advanced.** The Simple interface (Chapter 17) leaves out the Stone tab's
 RI Override (which shows its own "Some advanced settings are in use" note when it holds
 a value) and the Design Settings panel's Symmetry Order, Mirror and Apply Symmetry controls, the Extra Header
@@ -416,17 +415,17 @@ panel's header opens this section.
 
 **Export agrees with the on-screen figure.** Export Edited .asc, Save,
 and the cutting-sheet export all resolve the design's Material the
-same catalogue-aware way the RI chip does -- so a custom
+same catalog-aware way the RI chip does -- so a custom
 material's own refractive index reaches the exported `I` line and matches
 what you see on screen, with no separate "which RI did the export actually
 use" question.
 
-**Limitation.** One small estimate does not resolve custom catalogue materials:
+**Limitation.** One small estimate does not resolve custom catalog materials:
 the live margin bar that appears under an angle field while you type in it. It
-is measured against the built-in materials only. For a design whose Material is a custom catalogue material with no
+is measured against the built-in materials only. For a design whose Material is a custom catalog material with no
 explicit RI Override, that bar can differ a little from the margin mark on the tier row until
 you commit the angle. The Solid-view windowing-risk hatch, the margin mark on the tier row,
-Live Render, the exports and the cutting sheet all use the custom material's
+the traced pictures, the exports and the cutting sheet all use the custom material's
 own index. Setting an explicit RI Override matching the custom material's
 value keeps even the typing estimate in agreement.
 
@@ -461,7 +460,7 @@ not change.
 
 The Stone tab's chip then reads "RI 1.58 and up (estimate)". Its hover begins "Pleochroma
 estimate: traced at this design's angles, table up and tilted by 10°", then lists the
-eight catalogue materials nearest above the lower end and "and N more". A click on the
+eight catalog materials nearest above the lower end and "and N more". A click on the
 chip opens the RI chart. The command-line report `pleochroma-cli metrics --ri-range`
 prints the same trace as a table (index, windowing table up, windowing at 10°,
 brilliance at 10°, extinction at 10°) with both ends, and `--json` and `--csv` carry it
@@ -469,7 +468,7 @@ too.
 
 ### The RI Range Field
 
-A cutting sheet can state a range. In the Edit view, the Design Settings panel's
+A cutting sheet can state a range. In the Tiers tab, the Design Settings panel's
 MATERIAL section has an **RI range** field under the material chip row. Its choices:
 
 - **Off** (the default when the file states no range): the sheet shows the design's own
@@ -501,14 +500,18 @@ design **Works in** and the ones it is **Outside**. While the upper end is not
 checked, it is drawn as a dashed line marked "uncalibrated". The footer holds
 **Queue Material Check Set**.
 
-### Your Designs That Work Here
+### Designs That Work Here
 
-The Material Reference window (above) has a section **Your designs that work here**
-for the selected material. It lists your own designs, the **Mine** entries of the
-library, whose stored range contains the material's index, each labelled
-"(estimate)", at most 12 with "and N more"; a click opens the design. The ranges are
+The Material Reference window (above) has a section **Designs that work here**
+for the selected material. It lists the designs of the whole library, your own
+**Mine** designs first and then the catalog, whose stored range contains the
+material's index, each labelled "(estimate)", at most 50 with "and N more"; a click
+opens the design. The ranges are
 stored when the editor computes the range of a library design, and in one go by
-**Compute RI Ranges...** in the library's batch menu, which shows its progress, can be
+**Compute RI Ranges...** in the library's batch menu. The batch goes through every
+design that is not hidden, your own designs first, then the catalog; with thousands
+of designs it takes hours; a remote worker, when one is set up and Live Compute
+allows it, traces designs beside this computer, as in the tilt-curve batch. It shows its progress, can be
 cancelled and carries on from where it stopped; a range is computed again when the
 design's angles have changed. While none are stored, the section reads "No RI ranges
 computed yet" with a **Compute RI Ranges...** button.
@@ -537,7 +540,7 @@ recorded fact:
 
 You'll see this badge in three places, always the same wording: the Stone
 tab (under the Material combo), the inspector's Preform tab
-(next to the Eff. RI line), and the catalogue detail card for a design with
+(next to the Eff. RI line), and the catalog detail card for a design with
 no material name of its own. The printed cutting sheet's header shows the
 same guess text in its "Material" row for an unnamed design, so a printed
 sheet never states a species as fact that the app itself is only guessing
@@ -588,13 +591,13 @@ are about to apply shows red, with its margin and a one-line reason,
 
 The picture always shows the design's own material. When you want to see the same
 stone in another material (a sapphire as a ruby, say) without changing the design, use
-**Preview As...** in the Stone tab. It works in three ways:
+**Preview As...** in the Stone tab (Advanced interface). It works in three ways:
 
 - **It is explicit.** A preview starts only when you pick a material in **Preview As...**.
   Choosing a material in the Stone tab's Material combo, the Design Settings panel or
   anywhere else edits the design (one undo step) and never leaves a hidden preview behind.
 - **It is visible.** While it is on, an amber badge, **Previewing <material>: not the
-  design's material**, shows in the Stone tab, in the Live Render and Edit toolbars, in
+  design's material**, shows in the Stone tab, on the picture, in
   the Design Settings panel and in the Export and Tilt Video dialogs (which also state
   which material they will use). The picture, exports and tilt videos use the preview
   material; the tier list and the optimizer keep using the design's own material.
@@ -607,7 +610,7 @@ stone in another material (a sapphire as a ruby, say) without changing the desig
 A **library row** you are only browsing has no design material to preview against. The
 Stone tab shows **Library design: shown as <material>** with a view-only **Material** and
 **Color**; the choice is remembered as the app's preference for library rows and is
-never saved with the catalogue entry. The row starts out in the material its design file
+never saved with the catalog entry. The row starts out in the material its design file
 names, when it names one (with the file's refractive index and body color), else in the
 material its previews were drawn in, else in the one its refractive index points to.
 
@@ -615,18 +618,18 @@ material its previews were drawn in, else in the one its refractive index points
 
 | Consumer | RI source |
 |---|---|
-| Design Settings' Effective RI / Critical Angle chips | Catalogue-aware (built-in, custom, or override) |
-| Export Edited .asc / Save / cutting sheet | Catalogue-aware (see above) |
-| Tier list's margin marks | Catalogue-aware |
-| Optimize | Catalogue-aware |
-| Tilt curve | Catalogue-aware |
-| Live Render viewport | Catalogue-aware |
-| Retarget dialog | Catalogue-aware |
-| Solid-view facet-map hatch overlay | Catalogue-aware (built-in, custom, or override) |
+| Design Settings' Effective RI / Critical Angle chips | Catalog-aware (built-in, custom, or override) |
+| Export Edited .asc / Save / cutting sheet | Catalog-aware (see above) |
+| Tier list's margin marks | Catalog-aware |
+| Optimize | Catalog-aware |
+| Tilt curve | Catalog-aware |
+| The picture (every view mode) | Catalog-aware |
+| Retarget dialog | Catalog-aware |
+| Solid-view facet-map hatch overlay | Catalog-aware (built-in, custom, or override) |
 
 ## Loading a Design: The Material Suggestion
 
-Loading a catalogue design never changes the schedule's own recorded RI on
+Loading a catalog design never changes the schedule's own recorded RI on
 its own. If the schedule's RI is within 0.01 of a built-in preset's own n_D,
 the status strip's Details (Chapter 5) offers **"Set material to X (RI ...)?"**
 -- accepting it sets the design's material to that preset (for the
@@ -650,9 +653,11 @@ material, for you to review before anything is applied.
   angle.
 - **Stage** -- a two-button choice, **1. Shift** and **2. Optimize**; the next
   section explains the two in plain words.
-  - **1. Shift** (the default) -- a deterministic move that keeps every
-    pavilion tier's own margin over the critical angle fixed at what it
-    already was. Always available, and instant.
+  - **1. Shift** (the default) -- a deterministic move that makes the
+    pavilion just steep enough to stay safe in the target material: every
+    pavilion tier ends with 2 degrees of margin over the critical angle, or
+    the margin it had if that was less. A material with a higher index needs
+    no angle to move. Always available, and instant.
   - **2. Optimize** -- starts from the Shift result and searches every crown and
     pavilion angle, inside a range you choose, for the best score in the
     target material. It runs only when you press **Search**, in the
@@ -682,21 +687,40 @@ option is selected; the right asks you to select a candidate. An invalid Shift i
 labeled with its verdict, or an explicit unavailable message if it has no geometry.
 Optimize can still try to repair it. The original design stays unchanged until Apply.
 
-**Shift** is a formula. Every pavilion facet moves by the change in the
-critical angle between the two materials, and the crown follows the pavilion's
-stretch unless you choose another rule in Crown Handling. It is instant, it always gives the same answer, and it shows
-you what "keep the same margin" means for this stone. Its limit is that it
-looks at one facet at a time: for a large change of material, or a stone with
-little room to spare, the result can be **Not valid** (the girdle disappears,
-a facet is lost). The dialog then adds one line to the verdict: **Shift alone
-is not valid here. Use Optimize.**
+**Shift** is a formula that looks after safety and nothing else. A pavilion
+facet is safe while it is steeper than the material's critical angle; what it
+has over that angle is its margin. When the target material has a larger
+critical angle (a lower refractive index), every pavilion facet gets steeper by
+the same amount: just enough that each of them has 2 degrees of margin again,
+or the margin it had before if that was less. That is never more than the
+change in the critical angle between the two materials, and usually less. The
+crown follows the pavilion's stretch unless you choose another rule in Crown
+Handling. A note at the end of the dialog says how far the pavilion moves, and
+why no further.
+
+When the target material has a smaller critical angle (a higher refractive
+index), every margin only grows, so no angle has to move. The table then shows
+the same angle under Old and New in every row, a note says **No angle has to
+move**, and Apply changes the material and nothing else (the history entry
+reads "Set material to" and its name). More margin than safety asks for is a
+question of brilliance, and that is what Optimize looks for.
+
+Shift is instant and always gives the same answer. Its limit is that it does
+not look at what the new angles do to the stone: for a large change of
+material, or a stone with little room to spare, the result can be **Not
+valid** (the girdle disappears, a facet is lost). The dialog then adds one line
+to the verdict: **Shift alone is not valid here. Use Optimize.** Corners of the
+design that are closer together than 0.03 % of the stone's size (0.003 mm on a
+10 mm stone) count as one meet: no cutter can cut or see an edge that short, so
+a result need not keep it.
 
 **Optimize** starts from the Shift result and then lets every crown and
 pavilion angle move on its own, looking for the best score in the target
 material. It can do two things Shift cannot: find a valid stone when the
-formula's result is not valid, and give you a better stone than the formula
-does, because the angles Shift leaves to a rule (the crown most of all) can be
-adjusted too.
+formula's result is not valid, and give you a more brilliant stone than the
+formula does, because it traces what the angles do to the light, where Shift
+only keeps the pavilion safe. When Shift has no angle to move, the search
+starts from the design as it is.
 
 *What Optimize may change.* Every crown and pavilion angle, inside the **Range**
 you pick (3, 6, 10 or 15 degrees either side of its Shift angle; 6 is the
@@ -709,15 +733,30 @@ relation" below). It also keeps at least half the girdle thickness the design
 has now. The table and culet heights are refitted on every option, as Shift
 does, so they keep their size. A pavilion angle never drops below the target's
 critical angle plus the margin the design has now (at most 2 degrees of it), so
-the search cannot buy brilliance with a window.
+the search cannot buy brilliance with a window. It is the same floor Shift
+moves the pavilion up to.
 
 *Keep the Design's Look.* In Advanced mode the Optimize settings have a switch,
-on by default. While it is on, every option (and the Shift start it is compared
-with) is scored with a penalty for drifting from the table size and the
-crown-to-pavilion ratio the design has now, so the search prefers options that
-look like your stone; the verdict quotes the stone's depth and the
-crown-to-pavilion ratio next to the old ones. Switch it off and the options are
-ranked by the optical score and the yield alone.
+on by default. While it is on, the search only accepts stones that look like
+yours: every facet row keeps its share of the crown, the pavilion or the girdle
+within a fifth of what it is now, and the rows keep their order of steepness.
+Every option (and the Shift start it is compared with) is also scored with a
+penalty for drifting from the table size and the crown-to-pavilion ratio the
+design has now; the verdict quotes the stone's depth and the crown-to-pavilion
+ratio next to the old ones. When the Shift result itself changes the look and
+the search finds no stone that keeps it, the search starts again from the
+largest part of the Shift change that keeps the look; the first note says so
+and, when a listed option that changes the look scores higher, quotes the score
+of the first option next to the best score among those that change it, so you
+see what keeping the look costs; the Shift result is listed after the options that keep the look. When no
+valid option keeps the look even then, the search runs once more without the
+first limit and a note says so. So a search takes its steps once when all goes
+well and up to three times when it does not. An option that
+changes the look is marked **Look changed** in the list and comes after the
+ones that keep it; pick it and its details name the largest change. The Shift
+result is read the same way, so a Shift that changes the look says so in its
+details too. Switch it off and the options are ranked by the optical score and
+the yield alone; a changed look is still marked.
 
 *Allow a thicker girdle.* In Advanced mode the dialog has a switch, **Allow a
 Thicker Girdle (up to +10 %)**, on by default. When the new angles would pinch
@@ -751,15 +790,19 @@ that is left. **Cancel** stops the search without closing the dialog. The
 search is seeded, not random: the same design, settings and target give the
 same options every time.
 
-*The options.* When the search ends, up to three options are listed, best
-score first (higher is better, 100 is best). Each shows its score, windowing, brilliance,
+*The options.* When the search ends, up to three options are listed. With
+**Keep the Design's Look** on, the ones that keep the look come first and the
+ones marked **Look changed** after them; each group is listed best score first
+(higher is better, 100 is best). Each shows its score, windowing, brilliance,
 extinction, the share of the rough the finished stone gives up (**Yield
 Loss**), and **Valid**. Only valid options are listed: every result of the
 search goes through the same checks as a Shift result (see "The verdict"
 below) against the design as it is now, and a result that fails is dropped. A
 note under the summary says how many were dropped and why. If the Shift result
 itself was not valid, the search starts from the largest part of the Shift
-change that is valid and the first note says so. If the search finds nothing
+change that is valid and the first note says so. If Shift has no angle to move,
+the search starts from the design as it is, the first note says so, and only
+stones that score higher than it are listed. If the search finds nothing
 better than where it started, the note says that too, and what to try (a wider
 range, another objective, more steps).
 
@@ -773,7 +816,7 @@ until an option is picked**, and then commits that option as one undo step.
 - **The table and the culet never change.** A flat facet has no slope, so
   there is nothing for a critical angle to say about it; tilting one is
   what would push the table through zero and onto the pavilion side.
-  Both are still listed, greyed out and marked **Not changed**, so you can
+  Both are still listed, grayed out and marked **Not changed**, so you can
   see that they stay put. Their height may still be adjusted (see below),
   but never their angle.
 - **The girdle is not listed at all.** Its facets are vertical and
@@ -807,9 +850,18 @@ allowance had to thicken it, see above). Where one facet
 sits next to another that also moves (a main next to a break facet), it
 follows its neighbour's new position. The table and the culet then get a new
 height so they keep their size even though the facets around them tilted.
-The line under the verdict says how the heights were chosen. Only the
-heights change this way; every angle is exactly the one in the table you
-reviewed.
+The line under the verdict says how the heights were chosen.
+
+Putting the stone back on the corners it met can turn a facet a little away
+from the angle the formula gave it, usually by a few thousandths of a degree.
+A pavilion facet that Shift puts exactly 2 degrees over the critical angle
+could then end just under it and read Marginal. So when the check finds a
+pavilion facet under the margin Shift guards, it asks for that facet again,
+that much steeper, until the checked stone holds the margin (or the steeper
+request is no longer valid, in which case the last valid stone stands). When
+the check has finished, the table at the Shift stage shows the angles, margins
+and risks of the checked stone, which is exactly what Apply commits, and a note
+says so whenever the check turned a facet by more than the table's last digit.
 
 ### The Verdict: Valid or Not Valid
 
@@ -898,7 +950,8 @@ is nothing to **Adopt** first.
 Click **Apply** to commit the whole proposal as **one** undoable edit --
 the new angles, the adjusted facet heights and the material change
 together, so a single Undo reverts all of it at once (the history entry
-reads "Retarget for" and the material's name). At the Optimize stage that is the
+reads "Retarget for" and the material's name). A Shift that has no angle to
+move commits the material change alone. At the Optimize stage that is the
 option you picked. Applying re-solves the design; check the status strip
 afterward the same as any other edit. The comparison is inline: it sits beside
 the proposal in the dialog, and **Apply** is the only button that commits it.
@@ -909,7 +962,7 @@ with a message. Hover the dimmed **Apply** to read why.
 Chapter 14 covers two related tools that live in the same part of the
 command bar: **Set Baseline** / **Compare to Baseline**, for diffing
 your current angles against an earlier point in the same session, and the
-tilt-curve persistence rule for a design that is not yet in your catalogue.
+tilt-curve persistence rule for a design that is not yet in your catalog.
 
 ## Doing It by Hand
 
@@ -930,7 +983,7 @@ mark on each tier row is what you would watch either way:
    mark reads green again, then press Enter.
 5. Click **Solve** (Chapter 5) and check the status strip still reads
    "Closed solid."
-6. The Live Render viewport already shows your
+6. The picture already shows your
    target material (unless you are in a Preview As... session; press Back to Design) -- check the **windowing** and **extinction** readouts
    (Chapter 2) at a range of tilt angles using the tilt-performance graph.
    Iterate on the crown and pavilion angles until performance looks right.
@@ -938,7 +991,7 @@ mark on each tier row is what you would watch either way:
    than a pinned scale reference (see Adopt, Chapter 8), run **Optimize** to
    fine-tune angles for windowing/extinction/tilt-brilliance under the
    design's own material -- Optimize resolves the SAME material (built-ins,
-   custom catalogue materials, and any RI override) the viewport and tilt
+   custom catalog materials, and any RI override) the viewport and tilt
    curve use, so there is no separate "which material did Optimize actually
    score against" question.
 

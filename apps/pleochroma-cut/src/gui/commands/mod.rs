@@ -11,8 +11,9 @@
 //! - [`rules`] and [`state`] -- when a command is available, as pure checks over a plain
 //!   snapshot of the window. A command the worked-example guide has locked is disabled with
 //!   the reason "Locked by the guide".
-//! - [`context`] -- which commands the palette offers on the page on screen: designing
-//!   commands on the Edit view, the Live Render's modes on the Live Render, and so on. A
+//! - [`context`] -- which commands the palette offers on the page on screen: the designing
+//!   commands (greyed while the picture is not the editor's design) and the picture's controls
+//!   on the Design place, the instructions on the Cutting Instructions tab, and so on. A
 //!   command that belongs to another page is not listed at all.
 //! - [`search`] and [`recents`] -- the fuzzy ranking and the session's recent commands.
 //! - [`run`] -- what the commands do beyond calling one Slint callback.
@@ -34,15 +35,13 @@ mod table;
 pub(in crate::gui) use palette::setup_command_palette;
 // What the guide's Next button does on an unfinished step goes through the same functions the
 // buttons and the palette use.
-pub(in crate::gui) use run::{
-    add_tier, enter_live_render_view, set_solid_view_mode, show_edit_view, show_inspector_tab,
-};
+pub(in crate::gui) use run::{add_tier, set_solid_view_mode, show_edit_view, show_inspector_tab};
 // The navigation helpers, for the commit points of actions outside the palette (a tier shown
 // from the Cutting Instructions, "Show Me Where", Edit as Text, the Optimize landing), so
 // every "show this area" goes through one implementation.
 pub(in crate::gui) use run::{
-    PANE_TIER_EDITOR, TAB_3D, TAB_FILES, edit_view_showing, request_pane, show_live_render_view,
-    show_optimize_search_view, show_tab, show_tier,
+    PANE_3D, PANE_TIER_EDITOR, TAB_3D, TAB_FILES, edit_view_showing, request_pane,
+    show_design_picture, show_optimize_search_view, show_tab, show_tier,
 };
 // Reveals at the commit points of the library import and the Material Editor's save.
 pub(in crate::gui) use run::{open_stone_properties, show_library_panel};

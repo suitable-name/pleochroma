@@ -401,7 +401,10 @@ mod tests {
         assert_eq!(listed[0].role, PeerRole::Viewer);
         assert_eq!(listed[0].peer, peer);
         assert_eq!(table.for_fingerprint(&[1; 32]).len(), 1);
-        assert!(table.for_fingerprint(&[2; 32]).is_empty());
+        assert_eq!(
+            table.for_fingerprint(&[2; 32]),
+            [] as [super::ConnectionInfo; 0]
+        );
         assert!(matches!(
             events.try_recv().unwrap(),
             CoordinatorEvent::DeviceConnected { name, role: PeerRole::Viewer, .. } if name == "S23"

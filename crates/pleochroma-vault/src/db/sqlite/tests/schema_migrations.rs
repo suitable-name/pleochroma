@@ -296,12 +296,13 @@ fn migrating_an_old_database_creates_the_saved_rough_plans_table_idempotently() 
     let _ = std::fs::remove_file(&path);
 }
 
-const RI_RANGES_COLUMNS: [&str; 5] = [
+const RI_RANGES_COLUMNS: [&str; 6] = [
     "entry_id",
     "planes_hash",
     "threshold_version",
     "n_low",
     "n_high",
+    "n0_e4",
 ];
 
 #[test]
@@ -346,10 +347,57 @@ fn migrating_an_old_database_creates_the_ri_ranges_table_idempotently() {
         threshold_version: 1,
         n_low: Some(1.5),
         n_high: None,
+        n0_e4: Some(15000),
     };
     db.put_ri_range(&range).unwrap();
     db.migrate_ri_ranges_table().expect("re-run migration");
     assert_eq!(db.ri_range(1).unwrap(), Some(range));
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A database whose `ri_ranges` table predates the `n0_e4` column gets the column, its rows
+/// keep every other value and read back with `n0_e4` unset (matching no index), and a re-run of
+/// the migration changes nothing.
+#[test]
+fn migrating_an_ri_ranges_table_without_the_index_column_adds_it() {
+    let path = temp_db_path("migrate_ri_ranges_n0");
+    seed_pre_migration_db(&path, &[("A", "local://a", None, None, None, None, None)]);
+    // The earlier shape, written by hand beside the oldest catalogue tables: the same table
+    // without the column, holding one stored range.
+    {
+        let conn = Connection::open(&path).expect("open raw connection");
+        conn.execute_batch(
+            "CREATE TABLE ri_ranges (
+                 entry_id INTEGER PRIMARY KEY,
+                 planes_hash INTEGER NOT NULL,
+                 threshold_version INTEGER NOT NULL,
+                 n_low REAL,
+                 n_high REAL,
+                 FOREIGN KEY (entry_id) REFERENCES diagram_entries (id) ON DELETE CASCADE
+             );
+             INSERT INTO ri_ranges VALUES (1, 7, 1, 1.5, 2.1);",
+        )
+        .expect("write the earlier table");
+    }
+
+    // `Database::new` runs the migration that adds the column.
+    let db = Database::new(Some(path.to_str().unwrap())).expect("open + migrate");
+    assert!(Database::column_exists(&db.conn, "ri_ranges", "n0_e4").unwrap());
+    let kept = db.ri_range(1).unwrap().expect("the row survives");
+    assert_eq!(
+        (
+            kept.planes_hash,
+            kept.threshold_version,
+            kept.n_low,
+            kept.n_high
+        ),
+        (7, 1, Some(1.5), Some(2.1))
+    );
+    assert_eq!(kept.n0_e4, None, "an old row matches no index");
+
+    db.migrate_ri_ranges_table().expect("re-run migration");
+    assert_eq!(db.ri_range(1).unwrap(), Some(kept));
     drop(db);
     let _ = std::fs::remove_file(&path);
 }
@@ -621,6 +669,8 @@ fn ignored_migration_backfills_not_ignored_and_is_idempotent_across_two_opens() 
             "created_at",
             "derived_from_entry_id",
             "design_id",
+            "file_fields",
+            "hand_edits",
             "id",
             "ignored",
             "source_id",

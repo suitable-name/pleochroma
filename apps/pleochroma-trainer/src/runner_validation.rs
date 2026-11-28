@@ -1,7 +1,6 @@
 //! Fixed-cohort evaluation and cached validation references.
 
-use super::eval::OracleKey;
-use super::*;
+use super::{eval::OracleKey, *};
 use std::path::Path;
 
 impl TrainingRunner {

@@ -29,6 +29,9 @@ pub struct ImportReport {
     pub updated: usize,
     /// Files the library already held byte for byte.
     pub identical: usize,
+    /// Files that are another design than the one holding their name, stored under a numbered
+    /// name: the file's name and the name it got.
+    pub renamed: Vec<(String, String)>,
     /// Files that could not be imported, with the reason.
     pub failed: Vec<(String, String)>,
     /// Stored designs whose proportions could not be measured here (they come from the file).
@@ -87,6 +90,25 @@ impl ImportReport {
             }
             text.push('.');
             sentences.push(text);
+        }
+        if !self.renamed.is_empty() {
+            let named: Vec<String> = self
+                .renamed
+                .iter()
+                .take(NOTICE_NAMED_FAILURES)
+                .map(|(name, stored)| format!("{} as {}", notice_name(name), notice_name(stored)))
+                .collect();
+            let more = self.renamed.len().saturating_sub(NOTICE_NAMED_FAILURES);
+            let tail = if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            };
+            sentences.push(format!(
+                "{} kept under a numbered name, as another design holds the name: {}{tail}.",
+                counted(self.renamed.len(), "file"),
+                named.join("; ")
+            ));
         }
         if self.identical > 0 {
             sentences.push(format!(

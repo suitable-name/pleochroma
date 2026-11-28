@@ -16,7 +16,8 @@ use pleochroma::{
 /// `samples` spectral samples through the same fixed ray.
 ///
 /// Averaging suppresses Monte Carlo noise, so the comparison isolates the illuminant-driven
-/// shift rather than sampling variance.
+/// shift rather than sampling variance. Callers compare two illuminants with one `seed_salt`,
+/// so the two runs draw the same seeds.
 fn render_chromaticity_under_preset(
     material: &GemMaterial,
     planes: &[GpuFacetPlane],
@@ -76,7 +77,7 @@ fn ruby_shifts_redder_under_incandescent_than_d65() {
         ray,
         LightingPreset::Incandescent,
         SAMPLES,
-        0xA5A5_0002,
+        0xA5A5_0001,
     );
 
     println!(
@@ -99,8 +100,10 @@ fn ruby_shifts_redder_under_incandescent_than_d65() {
 /// face-up view the ray runs down `c_axis`, mixing the alpha and beta principal spectra, and
 /// this test checks that the illuminant dependence survives.
 ///
-/// The margin over the +0.003 floor was last measured at dx = +0.0104 for the trichroic data,
-/// before the GRR 874 entry change. That margin has not been re-measured since.
+/// Both illuminants are traced with the same seeds, so the sampling noise of the two runs is
+/// correlated and mostly cancels in dx. The margin over the +0.003 floor was last measured at
+/// dx = +0.0104 for the trichroic data with unpaired seeds, before the GRR 874 entry change. It
+/// has not been re-measured since.
 #[test]
 fn alexandrite_shifts_redder_under_incandescent_than_d65() {
     const SAMPLES: u32 = 192;
@@ -127,7 +130,7 @@ fn alexandrite_shifts_redder_under_incandescent_than_d65() {
         ray,
         LightingPreset::Incandescent,
         SAMPLES,
-        0xA5A5_0004,
+        0xA5A5_0003,
     );
 
     println!(

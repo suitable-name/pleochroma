@@ -51,11 +51,17 @@ fn counted(count: usize, one: &str, many: &str) -> String {
 
 /// The toast after an import: "Imported 3 designs, 1 duplicate".
 pub(super) fn import_message(report: &ImportReport) -> String {
+    use std::fmt::Write as _;
+
     let mut text = if report.added > 0 {
         format!("Imported {}", counted(report.added, "design", "designs"))
     } else {
         "Nothing imported".to_owned()
     };
+    if report.renamed > 0 {
+        // Writing to a `String` cannot fail.
+        let _ = write!(text, ", {} stored under a new name", report.renamed);
+    }
     if report.duplicates > 0 {
         text.push_str(", ");
         text.push_str(&counted(report.duplicates, "duplicate", "duplicates"));
@@ -170,12 +176,14 @@ mod tests {
     fn import_message_counts_each_outcome() {
         let report = ImportReport {
             added: 3,
+            renamed: 0,
             duplicates: 1,
             failed: Vec::new(),
         };
         assert_eq!(import_message(&report), "Imported 3 designs, 1 duplicate");
         let report = ImportReport {
             added: 1,
+            renamed: 0,
             duplicates: 0,
             failed: vec![("a.asc".to_owned(), "bad".to_owned())],
         };
@@ -183,10 +191,20 @@ mod tests {
         assert_eq!(
             import_message(&ImportReport {
                 added: 0,
+                renamed: 0,
                 duplicates: 2,
                 failed: Vec::new(),
             }),
             "Nothing imported, 2 duplicates"
+        );
+        assert_eq!(
+            import_message(&ImportReport {
+                added: 2,
+                renamed: 1,
+                duplicates: 0,
+                failed: Vec::new(),
+            }),
+            "Imported 2 designs, 1 stored under a new name"
         );
     }
 
@@ -194,6 +212,7 @@ mod tests {
     fn failure_details_lists_and_truncates() {
         let report = ImportReport {
             added: 0,
+            renamed: 0,
             duplicates: 0,
             failed: (0..7)
                 .map(|i| (format!("f{i}.asc"), "Not a design.".to_owned()))

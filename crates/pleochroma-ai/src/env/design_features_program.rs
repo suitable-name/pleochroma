@@ -43,9 +43,12 @@ pub(super) fn frosting(design: &Design, index: usize) -> Vec<f32> {
     if indices.is_empty() {
         return vec![super::flag(matches!(finish, Some(TierFrosting::Tier)))];
     }
+    let gear = f64::from(design.meta.gear_teeth_abs().max(1));
     indices
         .iter()
-        .map(|&position| super::flag(finish.is_some_and(|frosting| frosting.covers(position))))
+        .map(|&position| {
+            super::flag(finish.is_some_and(|frosting| frosting.covers_on_gear(position, gear)))
+        })
         .collect()
 }
 

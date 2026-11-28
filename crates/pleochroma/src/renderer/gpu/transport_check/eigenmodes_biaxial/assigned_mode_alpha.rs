@@ -1,27 +1,29 @@
 //! Assigned-mode absorption, biaxial branch.
 //!
 //! Checks `optics::birefringence::{assigned_mode_alpha, BiaxialIndicatrix::assigned_mode_e_field}`
-//! against `AbsorptionTensor3::biaxial`. This is the biaxial counterpart of
-//! `absorption_pleochroism::run_assigned_mode_alpha_uniaxial`. `run_biaxial_pleochroic` stays a
-//! separate check.
+//! against `AbsorptionTensor3::biaxial_oriented`. This is the biaxial counterpart of
+//! `absorption_pleochroism::run_assigned_mode_alpha_uniaxial`.
 //!
 //! `c_axis` is fed the same value as the indicatrix's gamma axis (column 2 of
-//! `BiaxialIndicatrix::axes`). `GemMaterial::biaxial_indicatrix` builds the indicatrix with
-//! `from_gamma_axis(.., self.c_axis)`, and the megakernel passes that same `material.c_axis`
-//! as the tensor frame in `spectral_transport.wgsl`. Varying the two independently would
-//! test a combination the pipeline never produces.
+//! `BiaxialIndicatrix::axes`). Each case runs in a frame: the gamma-only completion, or alpha
+//! turned about gamma. The CPU tensor is built in the case's own frame (the alpha axis is kept
+//! beside the case, not in the uploaded struct), as the indicatrix and the megakernel's tensor
+//! frame are. Varying the frames independently would test a combination the pipeline never
+//! produces.
 
 use glam::{Mat3, Vec3};
 
 use crate::{
-    optics::birefringence::{AbsorptionTensor3, BiaxialIndicatrix, assigned_mode_alpha},
+    optics::birefringence::{
+        AbsorptionTensor3, BiaxialIndicatrix, alpha_axis_from_turn, assigned_mode_alpha,
+    },
     renderer::gpu::{
         compute,
         transport_check::{SHADER_SRC, UlpAccumulator, UlpCheckResult},
     },
 };
 
-use super::{biaxial_test_directions, biaxial_test_indicatrices};
+use super::{biaxial_test_directions_filtered, biaxial_test_indicatrices};
 
 /// One input case for the assigned mode alpha biaxial check.
 #[repr(C)]
@@ -57,8 +59,12 @@ pub struct AssignedModeAlphaBiaxialCase {
 const ASSIGNED_MODE_ALPHA_BIAXIAL_ULP_BUDGET: u32 = 1600;
 const ASSIGNED_MODE_ALPHA_BIAXIAL_ABS_FLOOR: f32 = 1e-5;
 
-fn build_assigned_mode_alpha_biaxial_cases() -> Vec<AssignedModeAlphaBiaxialCase> {
+/// The cases and, beside each, the alpha axis of the frame it was built in (`None` for the
+/// gamma-only completion).
+fn build_assigned_mode_alpha_biaxial_cases()
+-> (Vec<AssignedModeAlphaBiaxialCase>, Vec<Option<Vec3>>) {
     let mut cases = Vec::new();
+    let mut frame_axes = Vec::new();
     let alpha_triples = [
         (0.0f32, 0.0f32, 0.0f32),
         (1.0, 1.0, 1.0),
@@ -66,35 +72,50 @@ fn build_assigned_mode_alpha_biaxial_cases() -> Vec<AssignedModeAlphaBiaxialCase
         (3.0, 0.2, 1.7),
     ];
     for (_, n_alpha, n_beta, n_gamma, gamma_axis) in biaxial_test_indicatrices() {
-        let ind = BiaxialIndicatrix::from_gamma_axis(n_alpha, n_beta, n_gamma, gamma_axis);
-        for k in biaxial_test_directions(n_alpha, n_beta, n_gamma, gamma_axis) {
-            for &(alpha_o, alpha_beta, alpha_e) in &alpha_triples {
-                for is_extraordinary in [false, true] {
-                    cases.push(AssignedModeAlphaBiaxialCase {
-                        alpha_o,
-                        alpha_beta,
-                        alpha_e,
-                        is_extraordinary: u32::from(is_extraordinary),
-                        n_alpha,
-                        n_beta,
-                        n_gamma,
-                        _pad0: 0.0,
-                        ax0: ind.axes.x_axis.to_array(),
-                        _pad1: 0.0,
-                        ax1: ind.axes.y_axis.to_array(),
-                        _pad2: 0.0,
-                        ax2: ind.axes.z_axis.to_array(),
-                        _pad3: 0.0,
-                        c_axis: gamma_axis.to_array(),
-                        _pad4: 0.0,
-                        k: k.to_array(),
-                        _pad5: 0.0,
-                    });
+        // The gamma-only completion, then alpha turned about gamma (the framed constructor
+        // `BiaxialIndicatrix::from_oriented_frame`, as `GemMaterial::alpha_axis` sets it). The
+        // directions are filtered in the frame they are evaluated in.
+        let frames = [
+            None,
+            Some(alpha_axis_from_turn(gamma_axis, 37.0)),
+            Some(alpha_axis_from_turn(gamma_axis, 90.0)),
+        ];
+        for alpha_axis in frames {
+            let ind = BiaxialIndicatrix::from_oriented_frame(
+                n_alpha, n_beta, n_gamma, gamma_axis, alpha_axis,
+            );
+            for k in biaxial_test_directions_filtered(
+                n_alpha, n_beta, n_gamma, gamma_axis, alpha_axis, 1e-4,
+            ) {
+                for &(alpha_o, alpha_beta, alpha_e) in &alpha_triples {
+                    for is_extraordinary in [false, true] {
+                        cases.push(AssignedModeAlphaBiaxialCase {
+                            alpha_o,
+                            alpha_beta,
+                            alpha_e,
+                            is_extraordinary: u32::from(is_extraordinary),
+                            n_alpha,
+                            n_beta,
+                            n_gamma,
+                            _pad0: 0.0,
+                            ax0: ind.axes.x_axis.to_array(),
+                            _pad1: 0.0,
+                            ax1: ind.axes.y_axis.to_array(),
+                            _pad2: 0.0,
+                            ax2: ind.axes.z_axis.to_array(),
+                            _pad3: 0.0,
+                            c_axis: gamma_axis.to_array(),
+                            _pad4: 0.0,
+                            k: k.to_array(),
+                            _pad5: 0.0,
+                        });
+                        frame_axes.push(alpha_axis);
+                    }
                 }
             }
         }
     }
-    cases
+    (cases, frame_axes)
 }
 
 /// Runs the assigned mode alpha biaxial check against the CPU reference.
@@ -106,7 +127,7 @@ fn build_assigned_mode_alpha_biaxial_cases() -> Vec<AssignedModeAlphaBiaxialCase
 pub fn run_assigned_mode_alpha_biaxial(
     ctx: &crate::renderer::gpu::GpuContext,
 ) -> UlpCheckResult<AssignedModeAlphaBiaxialCase> {
-    let cases = build_assigned_mode_alpha_biaxial_cases();
+    let (cases, frame_axes) = build_assigned_mode_alpha_biaxial_cases();
     let total = cases.len();
     let in_buf = compute::upload(
         &ctx.device,
@@ -149,7 +170,7 @@ pub fn run_assigned_mode_alpha_biaxial(
         ASSIGNED_MODE_ALPHA_BIAXIAL_ULP_BUDGET,
         ASSIGNED_MODE_ALPHA_BIAXIAL_ABS_FLOOR,
     );
-    for (idx, case) in cases.iter().enumerate() {
+    for (idx, (case, alpha_axis)) in cases.iter().zip(&frame_axes).enumerate() {
         let indicatrix = BiaxialIndicatrix::new(
             case.n_alpha,
             case.n_beta,
@@ -162,11 +183,12 @@ pub fn run_assigned_mode_alpha_biaxial(
         );
         let e_hat =
             indicatrix.assigned_mode_e_field(Vec3::from_array(case.k), case.is_extraordinary != 0);
-        let tensor = AbsorptionTensor3::biaxial(
+        let tensor = AbsorptionTensor3::biaxial_oriented(
             case.alpha_o,
             case.alpha_beta,
             case.alpha_e,
             Vec3::from_array(case.c_axis),
+            *alpha_axis,
         );
         let cpu = assigned_mode_alpha(&tensor, e_hat);
         acc.record(case, "alpha", cpu, gpu_out[idx]);

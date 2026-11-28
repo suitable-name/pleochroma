@@ -79,8 +79,8 @@ fn structure_on(sc: &Sc<'_, '_>) -> Result<(), String> {
     Ok(())
 }
 
-/// The Stone tab of a library design in `material`, prepared by `prepare`, scrolled to the section
-/// `component`, cropped to the Parameters panel.
+/// The Stone tab of a design in `material`, prepared by `prepare`, scrolled to the section
+/// `component`, cropped to the side panel.
 fn stone_group(
     sc: &Sc<'_, '_>,
     material: &str,
@@ -88,8 +88,8 @@ fn stone_group(
     prepare: fn(&Sc<'_, '_>) -> Result<(), String>,
 ) -> Result<Shot, String> {
     sc.select_design(STUDIO)?;
+    sc.show_design();
     sc.choose_material(material)?;
-    sc.show_live_view();
     // The Stone tab's folding cards (Crystal Axis, Girdle & Edges, Clarity, Play-of-Color) are read
     // when the tab mounts: open them all, then mount the tab again through another one.
     let ui = sc.ui();
@@ -103,9 +103,7 @@ fn stone_group(
     pump(1000);
     let panel = section_into_view(sc, component)?;
     let shot = sc.snap_main()?;
-    let view = sc.view();
-    let area = rect_of(&view, "ParametersDock").unwrap_or(panel);
-    Ok(area.crop(&shot))
+    Ok(panel.crop(&shot))
 }
 
 /// `physics_stone_inclusions.png`: the Stone tab of a sapphire with its first inclusion preset on.
@@ -201,7 +199,7 @@ pub fn surface_inspector(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     Ok(Rect::of(&section).crop(&shot))
 }
 
-/// `physics_surface_overlay.png`: the Edit view in Solid shading with Show Surface Finish on.
+/// `physics_surface_overlay.png`: the Design place in Solid shading with Show Surface Finish on.
 ///
 /// # Errors
 ///
@@ -220,9 +218,7 @@ pub fn surface_overlay(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     }
     pump(1500);
     let shot = sc.snap_main()?;
-    let view = sc.view();
-    let viewport =
-        rect_of(&view, "SolidViewportView").or_else(|_| rect_of(&view, "GemViewportView"))?;
+    let viewport = rect_of(&sc.view(), "SolidViewportView")?;
     Ok(viewport.crop(&shot))
 }
 

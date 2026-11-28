@@ -1,5 +1,5 @@
-//! "Your designs that work here": the "Mine" designs whose stored RI range holds the shown
-//! material's index.
+//! "Designs that work here": the designs of the whole library ("Mine" first, then the catalog)
+//! whose stored RI range holds the shown material's index.
 //!
 //! The ranges come from the vault's `ri_ranges` table, filled by the editor's worker for the open
 //! design and by the Compute RI Ranges batch (`gui::batch::ri_range`). A design is judged by the
@@ -20,7 +20,7 @@ use std::{
 use tracing::warn;
 
 /// How many designs the section lists before it says "and N more".
-const MAX_ROWS: usize = 12;
+const MAX_ROWS: usize = 50;
 
 /// Slack for comparing indices that went through floating-point arithmetic.
 const EPS: f64 = 1e-9;
@@ -115,8 +115,8 @@ fn range_line(stored: &StoredRiRange, low: f64, calibrated: bool) -> String {
     format!("RI {} (estimate)", range_text(&statement))
 }
 
-/// The designs of `ranges` ("Mine" designs with a stored range, in the order given) that work in
-/// a material of index `n`.
+/// The designs of `ranges` (library designs with a stored range, in the order given: "Mine"
+/// first, then the catalog) that work in a material of index `n`.
 pub(super) fn designs_for(
     ranges: &[(i64, String, StoredRiRange)],
     n: f64,
@@ -164,7 +164,7 @@ fn stored_ranges() -> Vec<(i64, String, StoredRiRange)> {
     };
     let guard = db.lock().unwrap_or_else(PoisonError::into_inner);
     let ranges = guard
-        .mine_ri_ranges(i64::from(THRESHOLD_VERSION))
+        .library_ri_ranges(i64::from(THRESHOLD_VERSION))
         .unwrap_or_else(|error| {
             warn!("Could not read the stored RI ranges: {error}");
             Vec::new()
@@ -211,6 +211,7 @@ mod tests {
             threshold_version: i64::from(THRESHOLD_VERSION),
             n_low,
             n_high,
+            n0_e4: None,
         }
     }
 
@@ -230,7 +231,7 @@ mod tests {
     fn without_ranges_the_section_offers_the_batch() {
         let list = designs_for(&[], 1.768, false);
         assert_eq!(list.state, State::NoneComputed);
-        assert!(list.entries.is_empty());
+        assert_eq!(list.entries, [] as [Entry; 0]);
     }
 
     /// Uncalibrated, the low bound alone decides, and every row says estimate.
@@ -274,14 +275,15 @@ mod tests {
         assert_eq!(designs_for(&all, 1.768, false).state, State::NoneWork);
     }
 
-    /// At most 12 are listed, and the rest are counted.
+    /// At most `MAX_ROWS` are listed, the rest are counted, and the given order is kept.
     #[test]
-    fn the_list_stops_at_twelve_and_counts_the_rest() {
-        let all = ranges(&[(Some(1.5), None); 15]);
+    fn the_list_stops_at_the_row_limit_and_counts_the_rest() {
+        let all = ranges(&[(Some(1.5), None); MAX_ROWS + 3]);
         let list = designs_for(&all, 1.768, false);
         assert_eq!(list.entries.len(), MAX_ROWS);
         assert_eq!(list.more, 3);
-        let exactly = designs_for(&ranges(&[(Some(1.5), None); 12]), 1.768, false);
+        assert_eq!(list.entries[0].id, 1, "the order of the vault is kept");
+        let exactly = designs_for(&ranges(&[(Some(1.5), None); MAX_ROWS]), 1.768, false);
         assert_eq!(exactly.more, 0);
     }
 

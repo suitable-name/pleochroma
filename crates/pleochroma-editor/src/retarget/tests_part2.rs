@@ -55,16 +55,22 @@ fn the_table_is_listed_but_no_crown_policy_ever_moves_it() {
             legacy
                 .rows
                 .iter()
-                .all(|row| !is_horizontal_angle_deg(row.old_angle))
+                .all(|row| !is_horizontal_angle(row.old_angle))
         };
-        // Quartz: when the gate lets it through, the older entry point lists the plan's rows
-        // and no flat tier; when it refuses (`None`), the plan's rows above are the check.
+        // Quartz: when the gate lets it through, the older entry point lists the rows of the
+        // Shift's own plan (the pavilion moved only as far as safety asks) and no flat tier;
+        // when it refuses (`None`), the plan's rows above are the check.
         if let Some(legacy) = legacy_shift_proposal(&design, &target, crown) {
             assert!(
                 flat_free(&legacy),
                 "the older entry point must not list flat tiers either"
             );
-            assert_eq!(legacy.rows, proposal.rows);
+            assert_eq!(
+                legacy.rows,
+                build_shift_plan(&design, &target, crown, &[])
+                    .proposal()
+                    .rows
+            );
         }
         // Diamond to Diamond changes no angle, so the gate always passes: this comparison runs.
         let same = diamond_resolved();
@@ -76,7 +82,9 @@ fn the_table_is_listed_but_no_crown_policy_ever_moves_it() {
         );
         assert_eq!(
             legacy.rows,
-            build_plan(&design, &same, crown, &[]).proposal().rows
+            build_shift_plan(&design, &same, crown, &[])
+                .proposal()
+                .rows
         );
     }
 }
@@ -407,13 +415,15 @@ fn the_older_proposal_is_the_plans_moving_rows() {
     let target = quartz();
     let same = diamond_resolved();
     for crown in crown_policies() {
-        let plan = build_plan(&design, &target, crown, &[]);
+        // The older entry point is the Shift: its plan moves the pavilion only as far as safety
+        // asks (`build_shift_plan`), not by the whole change of the critical angle.
+        let plan = build_shift_plan(&design, &target, crown, &[]);
         // Quartz: equal when the meet gate lets the change through; a refusal is the gate's.
         if let Some(proposal) = legacy_shift_proposal(&design, &target, crown) {
             assert_eq!(proposal, plan.proposal(), "{crown:?}");
         }
         // Diamond to Diamond changes no angle, so the gate always passes: this one always runs.
-        let plan = build_plan(&design, &same, crown, &[]);
+        let plan = build_shift_plan(&design, &same, crown, &[]);
         let proposal = legacy_shift_proposal(&design, &same, crown)
             .expect("an unchanged retarget keeps every meet");
         assert_eq!(proposal, plan.proposal(), "{crown:?}");

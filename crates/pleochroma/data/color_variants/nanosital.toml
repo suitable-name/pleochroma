@@ -199,9 +199,9 @@ key = "nanosital.colorless"
 label = "Colorless"
 unit = "per_mm"
 reference_path_mm = 7.0
-estimated = false
+estimated = true
 sources = [
-  "Colorless: no chromophore.",
+  "Colorless: no absorption assumed; the base glass carries no chromophore.",
   "The colorless optical glass OG-02 (RI 1.600, SG 2.89) shows that the base glass carries no color of its own; white glass-ceramics are colored by scatter, not absorption (Gems & Gemology 62(2), 2026, table 2 and the discussion)",
 ]
 fit_record = "docs/chromophores/calibration-records.md#nanosital"

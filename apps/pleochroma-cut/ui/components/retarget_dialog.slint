@@ -22,8 +22,9 @@ import { VerdictBlock, OpticalComparison } from "retarget_dialog/verdict_section
 export { RetargetRowItem }
 
 // "Retarget for material": reviews a proposal before it is applied as ONE undoable edit.
-// Shift moves every crown and pavilion angle by a formula; Optimize searches for better ones
-// inside a range. The same modal shell also carries the "Compare to Baseline" panel.
+// Shift makes the pavilion just steep enough to stay safe in the new material, by a formula,
+// and the crown follows; Optimize searches for better angles inside a range. The same modal
+// shell also carries the "Compare to Baseline" panel.
 //
 // Simple and Advanced (`GuideModel.shows_advanced()`): Simple keeps the target material, the
 // Stage switch, Search, the options, the table, the verdict and Apply. Crown Handling and the
@@ -239,7 +240,7 @@ export component RetargetDialog inherits Rectangle {
                                 spacing: 4px;
                                 FieldCaption {
                                     text: "Stage";
-                                    hint: "Shift moves every crown and pavilion angle by a formula: deterministic, always available, but it can leave a stone that is not valid. Optimize starts from the Shift result and searches every crown and pavilion angle inside a range you pick for the best score in the target material. The girdle, the table and the culet stay, and every option it offers is valid.";
+                                    hint: "Shift makes the pavilion just steep enough to stay safe in the target material, by a formula, and the crown follows. A material with a higher index needs no angle to move. It is instant and always gives the same answer, but it can leave a stone that is not valid. Optimize starts from the Shift result and searches every crown and pavilion angle inside a range you pick for the best score in the target material. The girdle, the table and the culet stay, and every option it offers is valid.";
                                 }
 
                                 HorizontalLayout {
@@ -247,7 +248,7 @@ export component RetargetDialog inherits Rectangle {
 
                                     SegmentPill {
                                         text: "1. Shift";
-                                        hint: "Move every crown and pavilion angle by a formula. It is quick and always available, but the result may not be a valid stone.";
+                                        hint: "Make the pavilion just steep enough to stay safe in the target material, by a formula; the crown follows. It is quick and always available, but the result may not be a valid stone.";
                                         selected: RetargetModel.mode_index == 0;
                                         enabled: !RetargetModel.is_busy;
                                         picked => { RetargetModel.mode_index = 0; RetargetModel.proposal_changed(); }

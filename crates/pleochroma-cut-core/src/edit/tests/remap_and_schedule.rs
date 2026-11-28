@@ -31,6 +31,43 @@ fn set_schedule_then_undo_restores_the_old_gear_symmetry_mirror() {
     assert_eq!(design, before);
 }
 
+/// A gear or symmetry order beyond what the file formats accept is refused, by either edit
+/// that sets them, and the design stays as it was; the bound itself is accepted.
+#[test]
+fn a_schedule_beyond_the_formats_bound_is_refused() {
+    use crate::edit::ScheduleState;
+    let mut design = fresh_design();
+    let before = design.clone();
+    for (gear_teeth, symmetry_order) in [(96, 721), (721, 4), (-721, 4), (96, u32::MAX)] {
+        assert!(
+            design
+                .apply_edit(Edit::SetSchedule {
+                    gear_teeth,
+                    symmetry_order,
+                    mirror: false,
+                })
+                .is_err(),
+            "{gear_teeth} {symmetry_order}"
+        );
+        let mut state = ScheduleState::of(&design);
+        state.meta.gear_teeth = gear_teeth;
+        state.meta.symmetry_order = symmetry_order;
+        assert!(
+            design
+                .apply_edit(Edit::ReplaceSchedule(Box::new(state)))
+                .is_err()
+        );
+        assert_eq!(design, before);
+    }
+    design
+        .apply_edit(Edit::SetSchedule {
+            gear_teeth: 720,
+            symmetry_order: 720,
+            mirror: false,
+        })
+        .expect("the bound itself is a schedule");
+}
+
 // --- RemapIndices / RestoreIndices ---
 
 /// A 96 -> 80 remap has a non-integer ratio (5/6), so it is lossy: undo must restore the

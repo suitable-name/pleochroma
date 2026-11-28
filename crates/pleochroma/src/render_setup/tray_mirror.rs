@@ -59,7 +59,8 @@ pub fn tray_mirror_for(
     else {
         return Err(TrayMirrorOff::NeedsStudioBackdrop);
     };
-    if preset == LightingPreset::Aset || preset.is_uv_lamp() || backdrop <= 0.0 {
+    if preset == LightingPreset::Aset || preset.is_uv_lamp() || backdrop.is_nan() || backdrop <= 0.0
+    {
         return Err(TrayMirrorOff::NeedsStudioBackdrop);
     }
     let plane_y = tray_plane_y(geom).ok_or(TrayMirrorOff::DegenerateStone)?;

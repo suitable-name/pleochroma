@@ -47,15 +47,37 @@ impl PlaneBasis {
     /// Builds the frame of `plane`.
     ///
     /// A zero or non-finite normal falls back to the unit `z` axis with the origin at the world
-    /// origin, so the result is always finite.
+    /// origin, so the result is always finite. A very short or very long normal, whose squared
+    /// length is subnormal or overflows, is scaled by its largest component before the length is
+    /// taken, so the foot of the perpendicular stays correct.
     #[must_use]
     pub fn new(plane: Plane) -> Self {
         let (normal, offset) = plane;
         let len = normal.length();
-        let (unit, origin) = if len.is_finite() && len > 0.0 && offset.is_finite() {
-            (normal / len, normal * (offset / (len * len)))
+        let squared = len * len;
+        let (unit, origin) = if len.is_finite()
+            && len > 0.0
+            && offset.is_finite()
+            && squared.is_normal()
+            && (offset / squared).is_finite()
+        {
+            (normal / len, normal * (offset / squared))
+        } else if normal.is_finite() && offset.is_finite() && normal != DVec3::ZERO {
+            // `length()` squares the components: for a very short or very long normal the
+            // square underflows or overflows. Scaling by the largest component first keeps
+            // the length between 1 and sqrt 3.
+            let m = normal.abs().max_element();
+            let scaled = normal / m;
+            let scaled_len = scaled.length();
+            let unit = scaled / scaled_len;
+            (unit, unit * ((offset / m) / scaled_len))
         } else {
             (DVec3::Z, DVec3::ZERO)
+        };
+        let origin = if origin.is_finite() {
+            origin
+        } else {
+            DVec3::ZERO
         };
         let a = unit.abs();
         let helper = if a.x <= a.y && a.x <= a.z {
@@ -185,21 +207,40 @@ pub fn central_projection(apex: DVec3, from: Plane, to: Plane) -> DMat3 {
 #[must_use]
 pub fn apply(h: DMat3, p: DVec2) -> Option<DVec2> {
     let r = h * p.extend(1.0);
-    if r.is_finite() && r.z.abs() > f64::MIN_POSITIVE {
-        Some(DVec2::new(r.x / r.z, r.y / r.z))
-    } else {
-        None
+    if !r.is_finite() || r.z == 0.0 {
+        return None;
     }
+    let q = DVec2::new(r.x / r.z, r.y / r.z);
+    q.is_finite().then_some(q)
 }
 
 /// The inverse of the homography `h`, or `None` when it is singular or not finite.
+///
+/// A homography is scale free, so singular means that the determinant of `h` divided by its
+/// largest entry is at most `f64::EPSILON` in magnitude (a condition number of about `4.5e15`),
+/// whatever the scale of `h`.
 #[must_use]
 pub fn inverse(h: DMat3) -> Option<DMat3> {
-    let det = h.determinant();
-    if !det.is_finite() || det.abs() <= f64::MIN_POSITIVE {
+    let scale = h
+        .x_axis
+        .abs()
+        .max(h.y_axis.abs())
+        .max(h.z_axis.abs())
+        .max_element();
+    if !(scale.is_finite() && scale > 0.0) {
         return None;
     }
-    let inv = h.inverse();
+    let unit = h * scale.recip();
+    let det = unit.determinant();
+    if !det.is_finite() || det.abs() <= f64::EPSILON {
+        return None;
+    }
+    if h.determinant().is_normal() {
+        let inv = h.inverse();
+        return inv.is_finite().then_some(inv);
+    }
+    // The determinant of `h` itself under- or overflows; the unit-scale matrix still inverts.
+    let inv = unit.inverse() * scale.recip();
     inv.is_finite().then_some(inv)
 }
 

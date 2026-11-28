@@ -11,6 +11,7 @@ use super::{
     dp_capped::solve_order_capped,
     grid::ShapedGrid,
     tests::corner_cut_model,
+    tests_common::{Brute, TEST_PIECE_CAP},
     tests_dp::grid_with_cells,
     tests_plan::clipped_for,
     tree::layout_from_tree_shaped,
@@ -19,9 +20,10 @@ use super::{
 use crate::rough_plan::{
     Axis, BoxFace, CandidateDesign, CutOrder, DesignHull, NEG, PlanInput, PlanProgress,
     PlanSettings, RoughBase, RoughCut, RoughLayout, RoughModel, pareto_front, plan,
+    plan_with_piece_cap,
     shape::mesh_fixture::box_hull,
     tests::{Lcg, box_design, close, random_designs, settings_with},
-    tests_brute::{ByCount, at_most, compositions, fold_parts, merge_counts},
+    tests_brute::at_most,
 };
 
 /// A 30 x 6 x 6 mm bar with its long top-front edge chamfered by 2 mm: a cube design fits about
@@ -70,72 +72,6 @@ fn cube_and_bar() -> [CandidateDesign; 2] {
         orientation: None,
     };
     [box_design(1), bar]
-}
-
-/// The cells `start..end` of each run of `runs`, in position order.
-fn spans(runs: &[usize]) -> Vec<(usize, usize)> {
-    let mut start = 0;
-    runs.iter()
-        .map(|&len| {
-            let span = (start, start + len);
-            start += len;
-            span
-        })
-        .collect()
-}
-
-/// Explicit enumeration of every positional staged layout of one cut order, by exact piece
-/// count: every composition of every axis, every piece read from the clipped table (the sums
-/// are those of `rough_plan::tests_brute`).
-struct Brute<'a> {
-    grid: &'a ShapedGrid,
-    table: &'a ClippedTable,
-    ord: [usize; 3],
-}
-
-impl Brute<'_> {
-    /// The table value of the piece over the ranges `a`, `b`, `c` of the three stages.
-    fn piece(&self, a: (usize, usize), b: (usize, usize), c: (usize, usize)) -> f64 {
-        let ord = self.ord;
-        let mut range = [0; 3];
-        range[ord[0]] = self.grid.range_index(ord[0], a.0, a.1);
-        range[ord[1]] = self.grid.range_index(ord[1], b.0, b.1);
-        range[ord[2]] = self.grid.range_index(ord[2], c.0, c.1);
-        self.table.value(range[0], range[1], range[2])
-    }
-
-    /// The bar over the stage-A range `a` and stage-B range `b`, by piece count.
-    fn bar(&self, a: (usize, usize), b: (usize, usize)) -> ByCount {
-        let mut best = ByCount::new();
-        for runs in compositions(self.grid.cells[self.ord[2]]) {
-            let pieces: Vec<ByCount> = spans(&runs)
-                .into_iter()
-                .map(|c| vec![NEG, self.piece(a, b, c)])
-                .collect();
-            merge_counts(&mut best, &fold_parts(&pieces));
-        }
-        best
-    }
-
-    /// The slab over the stage-A range `a`, by piece count.
-    fn slab(&self, a: (usize, usize)) -> ByCount {
-        let mut best = ByCount::new();
-        for runs in compositions(self.grid.cells[self.ord[1]]) {
-            let bars: Vec<ByCount> = spans(&runs).into_iter().map(|b| self.bar(a, b)).collect();
-            merge_counts(&mut best, &fold_parts(&bars));
-        }
-        best
-    }
-
-    /// The whole layout, by piece count.
-    fn root(&self) -> ByCount {
-        let mut best = ByCount::new();
-        for runs in compositions(self.grid.cells[self.ord[0]]) {
-            let slabs: Vec<ByCount> = spans(&runs).into_iter().map(|a| self.slab(a)).collect();
-            merge_counts(&mut best, &fold_parts(&slabs));
-        }
-        best
-    }
 }
 
 /// One grid of one rough: what the capped DP and the layout built from it are checked with.
@@ -241,6 +177,47 @@ fn the_capped_shaped_dp_equals_brute_force_on_cut_roughs() {
         "no cap bound: the cases exercise nothing capped"
     );
     assert!(partial > 0, "the cuts must leave partial pieces");
+}
+
+#[test]
+fn a_capped_order_never_returns_less_than_the_count_dp_builds() {
+    let settings = settings_with(3, 0.3, 0.2, 0.5);
+    let designs = random_designs(&mut Lcg(21), 3);
+    let front = pareto_front(&designs);
+    let model = corner_cut_model();
+    let ctx = ShapedCtx::new(&model, &settings).expect("ctx");
+    let grid = grid_with_cells(&ctx, &settings, [3, 3, 3]);
+    let table = clipped_for(&ctx, &grid, &front, &settings);
+    let best = |layouts: &[RoughLayout]| {
+        layouts
+            .iter()
+            .map(|layout| layout.total_volume_mm3)
+            .fold(0.0, f64::max)
+    };
+    let mut checked = 0;
+    for order in CutOrder::ALL {
+        for cap in 1..=4_usize {
+            let capped = PlanSettings {
+                max_stones: u8::try_from(cap).expect("a small cap"),
+                ..settings
+            };
+            let layouts =
+                plan_shaped_for_order(&grid, &table, &ctx, &front, order, &capped, &mut |_| true)
+                    .expect("not cancelled");
+            let by_count = solve_order_capped(&grid, &table, order, cap, &mut || true)
+                .expect("dp")
+                .candidates(&grid, &table, &ctx, &capped, &front);
+            assert!(
+                best(&layouts) >= best(&by_count) - 1e-9,
+                "{order} cap {cap}: {} against {}",
+                best(&layouts),
+                best(&by_count)
+            );
+            assert!(layouts.iter().all(|l| l.stone_count() <= cap));
+            checked += 1;
+        }
+    }
+    assert!(checked > 0);
 }
 
 #[test]
@@ -384,6 +361,8 @@ fn a_stone_cap_bounds_every_shaped_layout_and_a_loose_cap_changes_nothing() {
     let model = chamfered_bar();
     let designs = [box_design(1)];
     let hulls: Vec<DesignHull> = Vec::new();
+    // What a cap does to the list of layouts does not depend on the resolution: the plans run
+    // on a small table.
     let run = |max_stones: u8| {
         let settings = PlanSettings {
             max_stones,
@@ -395,7 +374,7 @@ fn a_stone_cap_bounds_every_shaped_layout_and_a_loose_cap_changes_nothing() {
             designs: &designs,
             hulls: &hulls,
         };
-        plan(&input, &mut |_| true).expect("not cancelled")
+        plan_with_piece_cap(&input, TEST_PIECE_CAP, &mut |_| true).expect("not cancelled")
     };
 
     // The free plan holds more than two cubes in its best layout.
@@ -480,6 +459,8 @@ fn the_best_capped_shaped_layout_beats_a_truncated_uncapped_one() {
     let model = chamfered_bar();
     let designs = cube_and_bar();
     let hulls: Vec<DesignHull> = Vec::new();
+    // The one-stone answer (the bar design over a piece 10 mm or longer) is worth the same
+    // whatever the grid, so the plans run on a small table.
     let run = |max_stones: u8| {
         let settings = PlanSettings {
             max_stones,
@@ -491,7 +472,7 @@ fn the_best_capped_shaped_layout_beats_a_truncated_uncapped_one() {
             designs: &designs,
             hulls: &hulls,
         };
-        plan(&input, &mut |_| true).expect("not cancelled")
+        plan_with_piece_cap(&input, TEST_PIECE_CAP, &mut |_| true).expect("not cancelled")
     };
 
     let free = run(0);
@@ -546,6 +527,9 @@ fn both_caps_on_a_shaped_rough() {
         plan(&input, &mut |_| true).expect("not cancelled")
     };
 
+    // This test plans on the default grid: which layout wins (three cubes, or a cube and a
+    // bar) depends on how the cuts line up with the cells, so a small table could change the
+    // answer it asserts.
     // Each cap alone is a real limit: the best layout under the stone cap mixes two designs,
     // and the best under the design cap holds three stones.
     let only_stones = run(2, 2);
@@ -577,7 +561,6 @@ fn both_caps_on_a_shaped_rough() {
 }
 
 #[test]
-#[ignore = "slow rough-planner test (over 60 s); run with --ignored"]
 fn a_stone_cap_bounds_every_layout_of_a_cylinder() {
     let model = RoughModel::new(
         RoughBase::Cylinder {
@@ -599,7 +582,9 @@ fn a_stone_cap_bounds_every_layout_of_a_cylinder() {
         designs: &designs,
         hulls: &hulls,
     };
-    let planned = plan(&input, &mut |_| true).expect("not cancelled");
+    // The bound holds on any grid: a small table plans the cylinder quickly.
+    let planned =
+        plan_with_piece_cap(&input, TEST_PIECE_CAP, &mut |_| true).expect("not cancelled");
     assert_ne!(planned.len(), 0);
     assert!(planned.iter().all(|l| l.stone_count() <= 2));
 }

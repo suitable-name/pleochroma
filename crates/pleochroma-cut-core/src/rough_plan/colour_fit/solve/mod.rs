@@ -8,7 +8,18 @@
 //! * [`fit_colour`]: the whole pipeline. Traces the rig through [`forward`](super::forward), runs
 //!   the optional skin roughness search and alignment refinement, then [`fit_records`].
 //! * [`fit_records`]: fits records that are already traced. Fits every available model, compares
-//!   them, cross-validates and scores the residual of the chosen one.
+//!   them, cross-validates and scores the residual of the chosen one. The metamer search runs for
+//!   the chosen model only.
+//! * [`fit_records_without_spread`]: the same without the metamer search, for a caller that
+//!   reads only the residuals.
+//! * [`fit_records_with`]: both of the above with an optional warm start per model ([`FitStarts`])
+//!   and the solutions of the fitted models given back. [`fit_colour`] hands its final fit the
+//!   solution of the roughness search (or of the alignment refinement's fit) as the start;
+//!   `zones::refine_zone_geometry` starts each candidate geometry from the solution of its base
+//!   geometry. A start is used only for the model of its own kind with the length
+//!   `n_params + views`; a warm fit that did not converge is checked against a cold fit and the
+//!   lower objective is kept (the cold one on equal objectives), so a start never gives a worse
+//!   result. Without a start the fit is the cold multi-start.
 //! * [`ColourFit`]: the result, serialisable and versioned ([`FIT_VERSION`]).
 //!
 //! # Model
@@ -26,7 +37,7 @@
 //!
 //! Two spectral models, one parameter block per zone of the records:
 //!
-//! * [`ChromophoreModel`] (A): log-amounts of the host's catalogue chromophores, through the
+//! * `ChromophoreModel` (A): log-amounts of the host's catalogue chromophores, through the
 //!   catalogue resolver.
 //! * [`SmoothBasisModel`] (B): fourteen log-amplitudes on [`FIT_BASIS_NM`], with a
 //!   Gaussian-process smoothness prior on the amplitudes and an exponential magnitude prior (see
@@ -87,6 +98,7 @@
     reason = "index-parallel normal equations and small dense matrices read better as written"
 )]
 
+mod basis_table;
 mod diagnostics;
 mod extremes;
 mod fitter;
@@ -98,6 +110,9 @@ mod output;
 mod par;
 mod predict;
 mod problem;
+mod resolver_notes;
+#[cfg(test)]
+mod seam;
 mod select;
 #[cfg(test)]
 mod tests;
@@ -106,25 +121,22 @@ use std::fmt;
 
 use pleochroma::color::body_color::Illuminant;
 
-pub use diagnostics::{ObjectiveAt, SUGGEST_MORAN, SUGGEST_RMS, objective_at};
-pub use fitter::fit_records;
-pub use models::{
-    CHROMOPHORE_FD_STEP, CHROMOPHORE_FLOOR_FRACTION, ChromophoreModel, FIT_BASIS_NM,
-    SmoothBasisModel,
-};
+pub use diagnostics::{ObjectiveAt, objective_at};
+pub use fitter::{FitStarts, fit_records, fit_records_with, fit_records_without_spread};
+pub use models::{FIT_BASIS_NM, SmoothBasisModel};
 pub use outer::fit_colour;
 pub use output::{
     AlignmentReport, BIRGE_THRESHOLD, ChoiceReason, ColourFit, FIT_VERSION, FitWarning,
     LikelihoodRatio, LovoEntry, LovoReport, ModelComparison, ModelFit, ModelKind, ModelScore,
     ResidualMap, RoughnessReport, WarningKind, ZonePrediction,
 };
-pub use predict::{METAMER_DIRECTIONS, METAMER_STEP_CAP};
 pub use problem::ObservedView;
 
 use super::forward::{ForwardError, ForwardInput, SurfaceMap};
 
 /// Why a fit could not run.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FitError {
     /// The cancel flag was raised.
     Cancelled,
@@ -151,7 +163,7 @@ impl fmt::Display for FitError {
         match self {
             Self::Cancelled => write!(f, "the fit was cancelled"),
             Self::Forward(e) => write!(f, "{e}"),
-            Self::UnknownHost(h) => write!(f, "the chromophore catalogue has no host '{h}'"),
+            Self::UnknownHost(h) => write!(f, "the chromophore catalog has no host '{h}'"),
             Self::NoChromophores(h) => write!(f, "the host '{h}' offers no element to fit"),
             Self::MissingObservation(v) => write!(f, "no photo was given for view {}", v + 1),
             Self::ObservationSize(v) => write!(
@@ -254,9 +266,6 @@ pub struct PredictionConfig {
     pub reference_mm: f64,
     /// The caller's stone width, mm (default 12); not reported when not positive.
     pub caller_mm: f64,
-    /// The girdle width of the design in model units: the face-up path is
-    /// `MODEL_UNIT_FACE_UP_PATH * width / model_width_units` (default 1).
-    pub model_width_units: f64,
     /// The illuminants, default D65 and A (`Planckian(2856)`).
     pub illuminants: Vec<Illuminant>,
 }
@@ -266,7 +275,6 @@ impl Default for PredictionConfig {
         Self {
             reference_mm: 7.0,
             caller_mm: 12.0,
-            model_width_units: 1.0,
             illuminants: vec![Illuminant::D65, Illuminant::Planckian(2856.0)],
         }
     }
@@ -284,11 +292,15 @@ impl PredictionConfig {
 }
 
 /// Default sigma of the per-view deviation of the log-gains from their mean.
-pub const GAIN_DEVIATION_SIGMA: f64 = 0.03;
+const GAIN_DEVIATION_SIGMA: f64 = 0.03;
 /// Default sigma of the mean log-gain (the common mode).
-pub const GAIN_MEAN_SIGMA: f64 = 0.02;
+const GAIN_MEAN_SIGMA: f64 = 0.02;
 /// The sigma the common mode gets when [`FitConfig::fix_common_gain`] is set: a numerical pin.
-pub const GAIN_FIXED_SIGMA: f64 = 1e-4;
+const GAIN_FIXED_SIGMA: f64 = 1e-4;
+
+/// The smallest [`FitConfig::variance_floor`]: the weight `1 / sigma` of a pixel is stored as
+/// `f32`, which a variance below about 1e-77 overflows.
+const MIN_VARIANCE_FLOOR: f64 = 1e-30;
 
 /// The settings of a fit.
 #[derive(Debug, Clone, PartialEq)]
@@ -300,15 +312,15 @@ pub struct FitConfig {
     /// The user's choice of model; `None` follows the default rule.
     pub preferred_model: Option<ModelKind>,
     /// Sigma of the deviation of a view's log-gain from the mean log-gain of the views
-    /// ([`GAIN_DEVIATION_SIGMA`], 0.03). The photo pipeline normalises every photo to its own
+    /// (0.03 by default). The photo pipeline normalises every photo to its own
     /// white frame, so a gain only models exposure drift between the stone and white frames.
     pub gain_sigma: f64,
     /// Sigma of the prior on the common mode of the log-gains, their mean over the views
-    /// ([`GAIN_MEAN_SIGMA`], 0.02). The common gain is degenerate with a wavelength-flat
+    /// (0.02 by default). The common gain is degenerate with a wavelength-flat
     /// absorption whenever the path length hardly varies across the pixels (a cube), so it is
     /// pinned near 1 by the white-frame calibration.
     pub gain_mean_sigma: f64,
-    /// Pins the common mode of the log-gains at 0 (sigma [`GAIN_FIXED_SIGMA`]). Default `true`.
+    /// Pins the common mode of the log-gains at 0 (sigma 1e-4). Default `true`.
     /// The photo pipeline divides every photo by its own white frame, so the common exposure
     /// factor is 1 by construction. On a cube a free common gain is exactly degenerate with a
     /// flat absorption, and its prior alone would leave 0.8 to 1.9 L* of uncertainty at 7 to
@@ -415,6 +427,11 @@ impl FitConfig {
                  magnitude_scale and variance_floor must be positive",
             ));
         }
+        if self.variance_floor < MIN_VARIANCE_FLOOR {
+            return Err(bad(
+                "variance_floor is so small that the inverse sigma of a pixel overflows",
+            ));
+        }
         if models::smoothness_factor(self.smoothness_sigma, self.smoothness_length_nm).is_none() {
             return Err(bad(
                 "smoothness_length_nm is so long that the smoothness prior is singular",
@@ -449,11 +466,11 @@ impl FitConfig {
         {
             return Err(bad("the alignment steps must be positive"));
         }
-        if !(positive(self.prediction.reference_mm) && positive(self.prediction.model_width_units))
-        {
-            return Err(bad(
-                "the prediction widths and the model width must be positive",
-            ));
+        if !positive(self.prediction.reference_mm) {
+            return Err(bad("the reference prediction width must be positive"));
+        }
+        if !self.prediction.caller_mm.is_finite() {
+            return Err(bad("the caller's prediction width must be finite"));
         }
         Ok(())
     }

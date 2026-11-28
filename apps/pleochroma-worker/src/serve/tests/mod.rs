@@ -33,6 +33,7 @@ mod live_pass;
 #[cfg(all(feature = "worker", not(feature = "adaptive-sampling")))]
 mod live_pass_off;
 mod render_roundtrip;
+mod ri_range;
 mod streaming;
 mod tilt_curves;
 mod v14;

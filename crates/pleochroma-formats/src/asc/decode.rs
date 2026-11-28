@@ -12,7 +12,9 @@ use std::borrow::Cow;
 
 /// Decodes raw `.asc` file bytes into text.
 ///
-/// In order:
+/// A file that starts with a UTF-16 byte-order mark (Notepad's "Unicode" and "Unicode
+/// big endian") is read as UTF-16 of that byte order, an unpaired surrogate becoming
+/// U+FFFD, and then goes through step 4. Any other file, in order:
 /// 1. a leading UTF-8 byte-order mark is stripped;
 /// 2. the rest is read as UTF-8 when it is valid UTF-8 (borrowed, no copy);
 /// 3. otherwise every byte is read as Windows-1252, the code page `GemCAD` for
@@ -26,7 +28,33 @@ use std::borrow::Cow;
 /// Never fails: every byte sequence has a Windows-1252 reading.
 #[must_use]
 pub fn decode_asc_bytes(bytes: &[u8]) -> Cow<'_, str> {
+    if let Some(text) = decode_utf16_with_bom(bytes) {
+        return normalize_lone_carriage_returns(Cow::Owned(text));
+    }
     normalize_lone_carriage_returns(decode_windows_1252_or_utf8(bytes))
+}
+
+/// `bytes` as UTF-16 when they start with a UTF-16 byte-order mark (`FF FE` little
+/// endian, `FE FF` big endian), without the mark; `None` for any other start. A trailing
+/// odd byte is dropped.
+fn decode_utf16_with_bom(bytes: &[u8]) -> Option<String> {
+    let (body, little_endian) = if let Some(body) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        (body, true)
+    } else {
+        (bytes.strip_prefix(&[0xFE, 0xFF])?, false)
+    };
+    let units = body.as_chunks::<2>().0.iter().map(|&pair| {
+        if little_endian {
+            u16::from_le_bytes(pair)
+        } else {
+            u16::from_be_bytes(pair)
+        }
+    });
+    Some(
+        char::decode_utf16(units)
+            .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect(),
+    )
 }
 
 /// Decodes raw `.asc` file bytes with [`decode_asc_bytes`], then parses the text

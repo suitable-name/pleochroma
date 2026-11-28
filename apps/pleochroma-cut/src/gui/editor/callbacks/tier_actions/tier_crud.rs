@@ -463,11 +463,17 @@ fn setup_complete_orbit_callback(
                 return;
             };
             let mut st = state.borrow_mut();
+            // A symmetry order that does not divide the gear puts the added facets between
+            // the teeth of the index wheel; the sentence follows the edit.
+            let step_warning = st.orbit_step_warning();
             // One `add_orbit_member` edit per incomplete unit, through the shared
             // session -- see `pleochroma_editor::EditorSession::complete_orbit`.
             match st.complete_orbit(index) {
                 Ok(false) => {}
                 Ok(true) => {
+                    if let Some(sentence) = step_warning {
+                        show_toast(&ui, sentence, "warning");
+                    }
                     refresh_editor_panel_stale(&ui, &render_ctx, &st, &BTreeSet::from([index]));
                     submit_preview_replan(
                         &ui,

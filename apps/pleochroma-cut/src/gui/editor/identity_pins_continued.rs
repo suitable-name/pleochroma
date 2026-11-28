@@ -13,7 +13,7 @@ fn form_parsing_is_pinned() {
         got,
         (
             1_545_794_316_997_941_305,
-            3_954_546_335_237_923_982,
+            16_076_060_227_415_599_034,
             12_801_622_518_707_986_904
         )
     );
@@ -153,14 +153,12 @@ fn cutting_sheet_and_diagram_bytes_are_pinned() {
     // sheets of fixtures 1 and 2 are the same bytes on both platforms.
     #[cfg(windows)]
     let fixture_0: [(usize, u64); 2] = [
-        (606_562, 11_736_902_947_696_155_507),
-        (141_288, 11_413_831_736_985_919_569),
+        (582_671, 1_066_203_034_695_387_376),
+        (132_123, 13_435_930_313_947_140_356),
     ];
-    // TODO: re-pin the `cfg(windows)` fixture-0 pair from a Windows run (it predates the
-    // meet-point changes).
     #[cfg(not(windows))]
     let fixture_0: [(usize, u64); 2] = [
-        (582_647, 16_733_543_605_631_979_729),
+        (582_671, 17_256_055_613_837_762_887),
         (132_123, 10_401_093_412_681_418_834),
     ];
     assert_eq!(
@@ -168,9 +166,9 @@ fn cutting_sheet_and_diagram_bytes_are_pinned() {
         [
             fixture_0[0],
             fixture_0[1],
-            (579_656, 4_642_195_192_289_503_140),
+            (579_680, 13_153_332_885_576_143_598),
             (129_953, 9_602_304_345_387_847_692),
-            (596_089, 4_230_517_347_391_912_512),
+            (596_113, 15_123_787_085_996_955_710),
             (134_764, 4_111_638_237_344_875_132),
         ]
     );
@@ -290,16 +288,16 @@ fn without_zoning_field(dump: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(dump.replace(", zoning: None", ""))
 }
 
-/// The hashes of `retarget_output_is_pinned` (through [`without_zoning_field`]).
-///
-/// The hashes of `retarget_output_is_pinned`, one per fixture (not per target).
+/// The hashes of `retarget_output_is_pinned` (through [`without_zoning_field`]), one per
+/// fixture (not per target).
 ///
 /// The middle one is fixture 1 (template 1, girdle 6.5 mm, on the custom "My Garnet"). Dumped
-/// materials end with `, inclusions: None }`, after [`without_zoning_field`] has run.
+/// materials end with `, inclusions: None }`, after [`without_zoning_field`] has run. Pinned on
+/// Windows after the Shift rule (the pavilion moves only to the target's safety floor).
 const RETARGET_DUMP_HASHES: [u64; 3] = [
-    5_470_440_730_861_629_630,
-    6_320_538_651_456_192_433,
-    16_840_339_363_415_434_246,
+    9_281_386_728_622_139_922,
+    3_452_471_552_161_412_234,
+    6_430_979_983_748_938_082,
 ];
 
 fn sample_outcome(cancelled: bool, polish: usize) -> OptimizeOutcome {
@@ -381,5 +379,5 @@ fn optimize_views_are_pinned() {
     // `optimize_change_rows` shows both angles as magnitudes and the change as the difference
     // of the two magnitudes. The preview is a `Result`: uncertified sample changes are
     // rejected.
-    assert_eq!(fnv1a(dump.as_bytes()), 2_818_803_981_942_378_801);
+    assert_eq!(fnv1a(dump.as_bytes()), 11_855_971_684_323_405_185);
 }

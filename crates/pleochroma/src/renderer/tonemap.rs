@@ -59,6 +59,11 @@ pub fn effective_thread_count(threads: usize) -> usize {
     }
 }
 
+/// Fewest pixels a scoped tone-map thread is given; a buffer that fits in one chunk of this
+/// size is converted inline. Each pixel is a pure function of its own input, so the chunking
+/// never changes the output.
+const MIN_PIXELS_PER_CHUNK: usize = 4096;
+
 /// Tone-maps one pixel (`xyz` first multiplied by `scale`) to sRGB RGBA8.
 ///
 /// The per-pixel step every sRGB function in this module runs; the adaptive-sampling error
@@ -122,7 +127,7 @@ pub fn tonemap_to_rgba_with_threads_into(
     }
 
     let num_threads = effective_thread_count(threads).max(1);
-    let chunk_len = pixels.div_ceil(num_threads).max(1);
+    let chunk_len = pixels.div_ceil(num_threads).max(MIN_PIXELS_PER_CHUNK);
 
     if chunk_len >= pixels {
         // Whole buffer fits in one chunk (small image, or threads == 1): skip the
@@ -196,7 +201,7 @@ pub fn tonemap_wide_gamut_with_threads(
         return out;
     }
     let num_threads = effective_thread_count(threads).max(1);
-    let chunk_len = colors.len().div_ceil(num_threads).max(1);
+    let chunk_len = colors.len().div_ceil(num_threads).max(MIN_PIXELS_PER_CHUNK);
     if chunk_len >= colors.len() {
         tonemap_chunk_in(colors, &mut out, scale, color_space);
         return out;
@@ -218,6 +223,10 @@ pub fn tonemap_wide_gamut_with_threads(
 /// module doc comment). `ColorSpace::Srgb` takes [`tonemap_to_rgba`] (the live viewport's own
 /// `xyz_to_srgb_gamma` path, so an sRGB export matches the screen); every other space
 /// takes [`tonemap_wide_gamut_with_threads`].
+///
+/// `samples_per_pixel == 0`, or an `accum` that is not `width * height` long, gives a black
+/// frame of `width * height` pixels (empty when that product overflows `usize`), the same
+/// as the live frame path for a frame with no samples.
 #[must_use]
 pub fn tonemap_accumulation(
     width: u32,
@@ -226,16 +235,22 @@ pub fn tonemap_accumulation(
     accum: &[Vec3],
     color_space: ColorSpace,
 ) -> Vec<u8> {
-    debug_assert_eq!(
-        accum.len(),
-        (width as usize) * (height as usize),
-        "accum must hold exactly width*height pixels"
-    );
-    let inv_samples = 1.0 / samples_per_pixel as f32;
-    if color_space == ColorSpace::Srgb {
-        tonemap_to_rgba(accum, inv_samples)
+    let pixels = (width as usize).checked_mul(height as usize);
+    let (colors, inv_samples) = if samples_per_pixel != 0 && pixels == Some(accum.len()) {
+        (
+            std::borrow::Cow::Borrowed(accum),
+            1.0 / samples_per_pixel as f32,
+        )
     } else {
-        tonemap_wide_gamut_with_threads(accum, inv_samples, color_space, 0)
+        (
+            std::borrow::Cow::Owned(vec![Vec3::ZERO; pixels.unwrap_or(0)]),
+            1.0,
+        )
+    };
+    if color_space == ColorSpace::Srgb {
+        tonemap_to_rgba(&colors, inv_samples)
+    } else {
+        tonemap_wide_gamut_with_threads(&colors, inv_samples, color_space, 0)
     }
 }
 
@@ -321,6 +336,24 @@ mod tests {
     fn empty_input_does_not_panic() {
         let colors: Vec<Vec3> = Vec::new();
         assert_eq!(tonemap_to_rgba(&colors, 1.0), Vec::<u8>::new());
+    }
+
+    /// Zero samples per pixel, or an accumulation of the wrong length, is a black frame of the
+    /// stated size in every color space, never NaN-derived pixels.
+    #[test]
+    fn tonemap_accumulation_degenerate_input_is_a_black_frame() {
+        let black = tonemap_to_rgba(&[Vec3::ZERO; 6], 1.0);
+        for color_space in [ColorSpace::Srgb, ColorSpace::DisplayP3] {
+            let accum = irregular_colors(6, 7);
+            let no_samples = tonemap_accumulation(3, 2, 0, &accum, color_space);
+            let wrong_length = tonemap_accumulation(3, 2, 4, &accum[..5], color_space);
+            assert_eq!(no_samples.len(), 6 * 4);
+            assert_eq!(wrong_length.len(), 6 * 4);
+            if color_space == ColorSpace::Srgb {
+                assert_eq!(no_samples, black);
+                assert_eq!(wrong_length, black);
+            }
+        }
     }
 
     #[test]

@@ -49,6 +49,8 @@ export component OptimizeTab inherits VerticalLayout {
         CheckBox { enabled: !root.busy; text: "Polish"; checked <=> OptimizeModel.polish-enabled; }
         CheckBox { enabled: !root.busy; text: "Only Selected Tiers"; checked <=> OptimizeModel.only-selected; }
     }
+    CheckBox { enabled: !root.busy; text: "Keep the Design's Look"; checked <=> OptimizeModel.keep-look; }
+    FieldLabel { text: "Fine-tunes the angles only. Every facet keeps its place and its size within a fifth, the rows keep their order, and the table, crown and pavilion stay close to the design. Turn this off to let Optimize reshape the design."; wrap: word-wrap; }
 
     HorizontalLayout {
         spacing: 6px;
@@ -90,6 +92,12 @@ export component OptimizeTab inherits VerticalLayout {
                 text: OptimizeModel.status;
                 font-size: 10px;
                 color: root.status-color;
+                wrap: word-wrap;
+            }
+            if !OptimizeModel.running && OptimizeModel.look-note != "": Text {
+                text: OptimizeModel.look-note;
+                font-size: 10px;
+                color: Theme.text-secondary;
                 wrap: word-wrap;
             }
             if OptimizeModel.running && OptimizeModel.progress >= 0: Rectangle {

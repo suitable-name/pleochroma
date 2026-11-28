@@ -46,14 +46,14 @@ fn ew_select_arm(
     // material that is not anisotropic.
     var n_eff_hero = n_o_hero;
     if (is_anisotropic) {
-        let theta_c = theta_c_for_bounce(normal, wave_dir_at_bounce, cos_i, (*s).inside_gem, is_anisotropic, c_axis, n_o_hero_seed, n_e_hero_seed);
-        var n_e_hero_raw: f32;
+        let sin_cos_theta_c = theta_c_for_bounce(normal, wave_dir_at_bounce, cos_i, (*s).inside_gem, is_anisotropic, c_axis, n_o_hero_seed, n_e_hero_seed);
+        var n_e_hero_raw: f32 = 0.0;
         if (EXTRAORDINARY_DISPERSION && material.has_extraordinary_dispersion != 0u) {
             n_e_hero_raw = extraordinary_dispersion_evaluate(material.extraordinary_model_type, material.extraordinary_param_a, material.extraordinary_param_b, (*s).lambdas[0]);
         } else {
             n_e_hero_raw = n_o_hero + birefringence_delta;
         }
-        n_eff_hero = effective_extraordinary_index(n_o_hero, n_e_hero_raw, theta_c);
+        n_eff_hero = effective_extraordinary_index_sc(n_o_hero, n_e_hero_raw, sin_cos_theta_c.x, sin_cos_theta_c.y);
     }
 
     // `uniaxial_nondegenerate` of `bounce_index_setup`.
@@ -97,8 +97,8 @@ fn ew_select_arm(
 
     // The medium index this ray is currently in (`n_medium_hero`), then `sin2_t` of the hero.
     let use_mode_a_medium = is_anisotropic && (*s).inside_gem && !(*s).is_extraordinary;
-    var mode_a_hero: f32;
-    var mode_b_hero: f32;
+    var mode_a_hero: f32 = 0.0;
+    var mode_b_hero: f32 = 0.0;
     if (is_biaxial) {
         mode_a_hero = n_biax_a_hero;
         mode_b_hero = n_biax_b_hero;
@@ -177,7 +177,7 @@ fn ew_surface_event(
     // Plane-of-incidence frame rotation (signed psi via atan2).
     let cpn_raw = cross(wave_dir_at_bounce, normal);
     let cpn_len2 = dot(cpn_raw, cpn_raw);
-    var current_plane_normal: vec3<f32>;
+    var current_plane_normal: vec3<f32> = vec3<f32>(0.0, 0.0, 0.0);
     if (cpn_len2 > 0.0) {
         current_plane_normal = cpn_raw / sqrt(cpn_len2);
     } else {
@@ -207,13 +207,15 @@ fn ew_surface_event(
             } else {
                 // Assigned-mode absorption, as `optics::raytracer::absorption::
                 // channel_absorption_alphas_assigned`, evaluated at the current wave normal.
-                var alphas_interior: array<f32, 8>;
+                var alphas_interior: array<f32, 8> = array<f32, 8>();
                 for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
                     alphas_interior[k] = 0.0;
                 }
                 if (is_anisotropic) {
                     for (var k: u32 = 0u; k < NUM_CHANNELS; k = k + 1u) {
-                        if (is_biaxial && material.has_beta_ray != 0u) {
+                        // A biaxial stone takes the biaxial mode field; without a beta band set
+                        // `alpha_beta_hoisted` holds the ordinary coefficient.
+                        if (is_biaxial) {
                             alphas_interior[k] = assigned_mode_alpha_biaxial(
                                 alpha_o_hoisted[k], alpha_beta_hoisted[k], alpha_e_hoisted[k],
                                 n_alpha_hero, n_beta_hero, n_gamma_hero, biax_ax0, biax_ax1, biax_ax2,
@@ -285,5 +287,5 @@ fn ew_surface(
     ew_store(i, s);
     ew_hit_store(i, h);
 
-    ray_core[i].ray_meta.z = select(TAG_ARM_BASE + h.arm, TAG_ZONE_ABSORB, zone_absorb_pending);
+    ew_set_tag(i, select(TAG_ARM_BASE + h.arm, TAG_ZONE_ABSORB, zone_absorb_pending));
 }

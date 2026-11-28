@@ -20,5 +20,5 @@ fn ew_split_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     ew_store(i, s);
     ew_hit_store(i, h);
 
-    ray_core[i].ray_meta.z = TAG_TAIL;
+    ew_set_tag(i, TAG_TAIL);
 }

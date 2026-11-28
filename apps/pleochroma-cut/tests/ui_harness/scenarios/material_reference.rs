@@ -135,15 +135,12 @@ fn row_name(model: &MaterialReferenceModel<'_>, index: usize) -> String {
     model
         .get_rows()
         .row_data(index)
-        .map(|row| row.name.to_string())
-        .unwrap_or_default()
+        .map_or_default(|row| row.name.to_string())
 }
 
 /// The name of the selected row, empty when none is selected.
 fn selected_name(model: &MaterialReferenceModel<'_>) -> String {
-    usize::try_from(model.get_selected())
-        .map(|index| row_name(model, index))
-        .unwrap_or_default()
+    usize::try_from(model.get_selected()).map_or_default(|index| row_name(model, index))
 }
 
 /// The count the filter chip `index` shows.
@@ -189,7 +186,7 @@ fn close_with_escape(ctx: &mut Ctx<'_>, window: &MaterialReferenceWindow, check:
     closed
 }
 
-/// A template design with the Parameters dock open on the Stone tab, every fold card closed. The
+/// A template design with the side panel open on the Stone tab, every fold card closed. The
 /// tab reads `ParametersModel.stone_folds` when it mounts, so the bits are set first and the tab is
 /// mounted again through another one.
 fn open_stone_tab(ctx: &mut Ctx<'_>) -> bool {
@@ -333,13 +330,11 @@ fn stone_card(ctx: &mut Ctx<'_>) {
         "gem-card-details-click",
         format!("the {DETAILS_BUTTON:?} button was not found"),
     );
-    if pressed {
-        coverage::record_callback("EditorModel.open_material_reference");
-    } else {
+    if !pressed {
         // GAP: the button is not reachable by label; the callback it fires is driven.
         editor.invoke_open_material_reference("".into());
-        coverage::record_callback("EditorModel.open_material_reference");
     }
+    coverage::record_callback("EditorModel.open_material_reference");
     let opened = ctx.wait_for(
         "Material Details... opens the window",
         Duration::from_secs(10),
@@ -529,11 +524,8 @@ fn check_filters(ctx: &mut Ctx<'_>, window: &MaterialReferenceWindow) {
             );
             // GAP: the chip is not reachable by label; the callback it fires is driven.
             model.invoke_filter_chosen(index);
-            coverage::record_callback("MaterialReferenceModel.filter_chosen");
-        } else {
-            // The chip's press reached the handler: the filter is the chip's.
-            coverage::record_callback("MaterialReferenceModel.filter_chosen");
         }
+        coverage::record_callback("MaterialReferenceModel.filter_chosen");
         pump(200);
         let expected = filter_count(&model, index);
         ctx.expect(
@@ -628,11 +620,8 @@ fn check_scale(ctx: &mut Ctx<'_>, window: &MaterialReferenceWindow) {
             );
             // GAP: the segment is not reachable by label; the callback it fires is driven.
             model.invoke_scale_chosen(bg);
-            coverage::record_callback("MaterialReferenceModel.scale_chosen");
-        } else {
-            // The segment's press reached the handler: the dispersion figure is the segment's.
-            coverage::record_callback("MaterialReferenceModel.scale_chosen");
         }
+        coverage::record_callback("MaterialReferenceModel.scale_chosen");
         pump(200);
     }
     ctx.check_health("Material Reference dispersion switch");
@@ -684,11 +673,8 @@ fn check_details(ctx: &mut Ctx<'_>, window: &MaterialReferenceWindow) {
     if !pressed || model.get_page() != 1 {
         // GAP: the button is not reachable by label; the callback it fires is driven.
         model.invoke_row_opened(model.get_selected());
-        coverage::record_callback("MaterialReferenceModel.row_opened");
-    } else {
-        // The button's press reached the handler: the details page is showing.
-        coverage::record_callback("MaterialReferenceModel.row_opened");
     }
+    coverage::record_callback("MaterialReferenceModel.row_opened");
     pump(400);
     ctx.expect(
         model.get_page() == 1,
@@ -752,11 +738,8 @@ fn check_details(ctx: &mut Ctx<'_>, window: &MaterialReferenceWindow) {
         );
         // GAP: the button is not reachable by label; the callback it fires is driven.
         model.invoke_back();
-        coverage::record_callback("MaterialReferenceModel.back");
-    } else {
-        // The button's press reached the handler: the table page is showing again.
-        coverage::record_callback("MaterialReferenceModel.back");
     }
+    coverage::record_callback("MaterialReferenceModel.back");
     pump(300);
     ctx.expect(
         selected_name(&model) == selected,

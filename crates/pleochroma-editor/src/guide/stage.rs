@@ -7,14 +7,15 @@ use super::{
     perform::{Perform, TierEntry},
 };
 
-/// The main application view.
+/// What the Design place shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StageView {
-    /// The Edit sub-tab (solid viewport and editor layout).
-    Edit,
-    /// The Live Render view (path-traced viewport).
-    LiveRender,
-    /// Either view; keeps the previous step's view.
+    /// The Design place with the Tiers tab of the side panel and the editor's own design on the
+    /// picture.
+    Tiers,
+    /// The Design place with a look tab of the side panel (Stone unless the step names another).
+    Look,
+    /// Either; keeps the previous step's view.
     Either,
 }
 
@@ -64,7 +65,7 @@ impl CameraFocus {
 /// The UI staging required for a tutorial step.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stage {
-    /// View mode (Edit, `LiveRender`, Either).
+    /// What the Design place shows (Tiers, Look, Either).
     pub view: StageView,
     /// Whether the library list should be shown, hidden, or kept.
     pub library: LibraryPanel,
@@ -74,7 +75,7 @@ pub struct Stage {
     pub expand_tier_table: bool,
     /// Whether the design settings section in the inspector should be expanded.
     pub expand_settings: bool,
-    /// Parameters dock tab (`stone`, `lighting`, `render_output`).
+    /// Look tab of the side panel (`stone`, `lighting`, `render_output`).
     pub parameters_tab: Option<&'static str>,
     /// Solid preview view mode (0 Solid, 1 Path, 2 Solid+Path, 3 Diagram, 4 Ray, 5 Solid+Ray).
     pub solid_view_mode: Option<i32>,
@@ -169,9 +170,10 @@ const fn ov_library(l: LibraryPanel) -> StageOverride {
 /// Order: specific step title overrides first, then guide-wide (`None`) overrides.
 #[rustfmt::skip]
 pub const OVERRIDES: &[(&str, Option<&str>, StageOverride)] = &[
-    // Taught in the Edit view, with the library kept open so the File command bar stays visible.
-    ("library-import", Some("Make a file to import"), ov_both(StageView::Edit, LibraryPanel::Shown)),
-    ("library-load-design", Some("Load it"), ov_both(StageView::Edit, LibraryPanel::Shown)),
+    // Taught with the Tiers tab, with the library kept open: the File command bar of the export
+    // step stays visible, and the opened design's tiers show in the Tiers tab beside the list.
+    ("library-import", Some("Make a file to import"), ov_both(StageView::Tiers, LibraryPanel::Shown)),
+    ("library-load-design", Some("Open a design"), ov_both(StageView::Tiers, LibraryPanel::Shown)),
     // library-* guides show the library open throughout.
     ("library-import", None, ov_both(StageView::Either, LibraryPanel::Shown)),
     ("library-search", None, ov_both(StageView::Either, LibraryPanel::Shown)),
@@ -185,27 +187,15 @@ pub const OVERRIDES: &[(&str, Option<&str>, StageOverride)] = &[
     ("library-rough-color-wizard", None, ov_both(StageView::Either, LibraryPanel::Shown)),
     ("library-rough-color-in-planner", None, ov_both(StageView::Either, LibraryPanel::Shown)),
     ("planning-override-orientation", None, ov_both(StageView::Either, LibraryPanel::Shown)),
-    // viewing-live-render step 1 switches to Live Render, so it starts in Edit.
-    ("viewing-live-render", Some("Open Live Render"), ov_view(StageView::Edit)),
-    // viewing-live-render steps 2 to 5 take place in Live Render.
-    ("viewing-live-render", Some("Turn the stone and move the light"), ov_view(StageView::LiveRender)),
-    ("viewing-live-render", Some("Choose a lighting rig"), ov_view(StageView::LiveRender)),
-    ("viewing-live-render", Some("The Parameters dock"), ov_view(StageView::LiveRender)),
-    ("viewing-live-render", Some("The stone's material"), ov_view(StageView::LiveRender)),
-    // viewing-design-lighting step 1 switches to Live Render, so it starts in Edit.
-    ("viewing-design-lighting", Some("Open Live Render"), ov_view(StageView::Edit)),
-    // viewing-design-lighting steps 2 to 5 take place in Live Render.
-    ("viewing-design-lighting", Some("Choose the lighting"), ov_view(StageView::LiveRender)),
-    ("viewing-design-lighting", Some("Save it for this design"), ov_view(StageView::LiveRender)),
-    ("viewing-design-lighting", Some("Forget it again"), ov_view(StageView::LiveRender)),
-    ("viewing-design-lighting", Some("Where a design's lighting applies"), ov_view(StageView::LiveRender)),
-    // The render jobs lessons start in Edit, where the first step clicks the Live Render pill;
-    // the export dialog and the Render Jobs window are used from Live Render.
-    ("output-render-jobs", Some("Render now or render later"), ov_view(StageView::Edit)),
-    ("output-render-jobs", Some("Open Live Render"), ov_view(StageView::Edit)),
-    ("output-render-jobs", None, ov_view(StageView::LiveRender)),
-    ("output-render-jobs-queue", Some("Queue a picture"), ov_view(StageView::Edit)),
-    ("output-render-jobs-queue", None, ov_view(StageView::LiveRender)),
+    // The last step of the traced-picture lesson sends the learner back to the Tiers tab; every
+    // other step of the lesson shows a look tab.
+    ("viewing-live-render", Some("Back to the Tiers tab"), ov_view(StageView::Tiers)),
+    ("viewing-live-render", None, ov_view(StageView::Look)),
+    // The lighting lesson takes place in the Lighting tab.
+    ("viewing-design-lighting", None, ov_view(StageView::Look)),
+    // The render jobs lessons use the picture's Export menu and the Render Jobs window.
+    ("output-render-jobs", None, ov_view(StageView::Look)),
+    ("output-render-jobs-queue", None, ov_view(StageView::Look)),
     // Preference and dialog guides keep the library panel as it is and pin no view: a step's
     // highlight target still sets the view for the control it names.
     ("prefs-interface-mode", None, ov_library(LibraryPanel::Keep)),
@@ -306,7 +296,7 @@ pub fn stage_for(guide: &Guide, index: usize) -> Stage {
     // Rule 5: Defaults.
     let resolved_view = view.unwrap_or(StageView::Either);
     let resolved_library = library.unwrap_or(match resolved_view {
-        StageView::Edit | StageView::LiveRender => LibraryPanel::Hidden,
+        StageView::Tiers | StageView::Look => LibraryPanel::Hidden,
         StageView::Either => LibraryPanel::Keep,
     });
 
@@ -322,30 +312,20 @@ pub fn stage_for(guide: &Guide, index: usize) -> Stage {
     }
 }
 
-/// The stage that must be in place before the video's first frame (= `stage_for(guide, 0)`,
-/// except Live Render guides whose first step asks to open Live Render: those start in Edit).
+/// The stage that must be in place before the video's first frame (= `stage_for(guide, 0)`; a
+/// first step without a view takes the view of the first step that has one).
 #[must_use]
 pub fn opening_stage(guide: &Guide) -> Stage {
     let mut stage = stage_for(guide, 0);
 
-    // Live Render guides whose first step asks to open Live Render start in Edit.
-    if let Some(first_step) = guide.steps.first()
-        && (first_step.title == "Open Live Render"
-            || first_step.highlight_target == "live_render_tab"
-            || matches!(&first_step.goal, Goal::Event(e) if e == "live_render_opened"))
-    {
-        stage.view = StageView::Edit;
-        stage.library = LibraryPanel::Hidden;
-    }
-
-    // If still Either, look ahead to the first step with a concrete view, else Live Render.
+    // If still Either, look ahead to the first step with a concrete view, else Look.
     if stage.view == StageView::Either {
         stage.view = (1..guide.steps.len())
             .find_map(|i| {
                 let v = stage_for(guide, i).view;
                 (v != StageView::Either).then_some(v)
             })
-            .unwrap_or(StageView::LiveRender);
+            .unwrap_or(StageView::Look);
     }
 
     stage
@@ -408,27 +388,27 @@ fn apply_highlight_target(
 ) {
     match target {
         "inspector_tier" => {
-            let _ = view.get_or_insert(StageView::Edit);
+            let _ = view.get_or_insert(StageView::Tiers);
             let _ = inspector_tab.get_or_insert(Some(0));
         }
         "preform_tab" => {
-            let _ = view.get_or_insert(StageView::Edit);
+            let _ = view.get_or_insert(StageView::Tiers);
             let _ = inspector_tab.get_or_insert(Some(1));
         }
         "optimize_tab" | "tune_accept_button" => {
-            let _ = view.get_or_insert(StageView::Edit);
+            let _ = view.get_or_insert(StageView::Tiers);
             let _ = inspector_tab.get_or_insert(Some(2));
         }
         "history_tab" => {
-            let _ = view.get_or_insert(StageView::Edit);
+            let _ = view.get_or_insert(StageView::Tiers);
             let _ = inspector_tab.get_or_insert(Some(4));
         }
         "tier_table" => {
-            let _ = view.get_or_insert(StageView::Edit);
+            let _ = view.get_or_insert(StageView::Tiers);
             let _ = expand_tier_table.get_or_insert(true);
         }
         "design_settings" => {
-            let _ = view.get_or_insert(StageView::Edit);
+            let _ = view.get_or_insert(StageView::Tiers);
             let _ = expand_settings.get_or_insert(true);
         }
         "solve_button"
@@ -452,11 +432,9 @@ fn apply_highlight_target(
         | "snap_pill"
         | "slice_pill"
         | "crystal_axis_toggle"
+        | "tiers_tab"
         | "new_design_dialog" => {
-            let _ = view.get_or_insert(StageView::Edit);
-        }
-        "lighting_combo" => {
-            let _ = view.get_or_insert(StageView::LiveRender);
+            let _ = view.get_or_insert(StageView::Tiers);
         }
         "stone_tab" | "pattern_add_button" => {
             let _ = parameters_tab.get_or_insert(Some("stone"));
@@ -470,7 +448,7 @@ fn apply_highlight_target(
             let _ = parameters_tab.get_or_insert(Some("render_output"));
             let _ = view.get_or_insert(StageView::Either);
         }
-        "live_render_tab" | "mode_switch" => {
+        "design_tab" | "mode_switch" => {
             let _ = view.get_or_insert(StageView::Either);
         }
         "library_search" | "library_filters" | "library_import" => {
@@ -501,12 +479,12 @@ fn apply_goal(
         | Goal::YieldApplied
         | Goal::Material(_) => {
             if view.is_none() {
-                *view = Some(StageView::Edit);
+                *view = Some(StageView::Tiers);
             }
         }
         Goal::InspectorTab(t) => {
             if view.is_none() {
-                *view = Some(StageView::Edit);
+                *view = Some(StageView::Tiers);
             }
             // If the step's recipe is Perform::InspectorTab, the stage leaves the tab alone
             // and the director films the switch. Otherwise, stage starts at the tab before t.
@@ -520,7 +498,7 @@ fn apply_goal(
         }
         Goal::ViewMode(_) => {
             if view.is_none() {
-                *view = Some(StageView::Edit);
+                *view = Some(StageView::Tiers);
             }
             if solid_view_mode.is_none() {
                 *solid_view_mode = Some(None);
@@ -556,7 +534,7 @@ fn apply_recipe(
         | Perform::TierNote { .. }
         | Perform::CheaterOffset { .. } => {
             if view.is_none() {
-                *view = Some(StageView::Edit);
+                *view = Some(StageView::Tiers);
             }
             if inspector_tab.is_none() {
                 *inspector_tab = Some(Some(0));
@@ -567,7 +545,7 @@ fn apply_recipe(
         }
         Perform::Yield { .. } => {
             if view.is_none() {
-                *view = Some(StageView::Edit);
+                *view = Some(StageView::Tiers);
             }
             if inspector_tab.is_none() {
                 *inspector_tab = Some(Some(1));
@@ -579,12 +557,10 @@ fn apply_recipe(
             }
         }
         Perform::Command(id) => {
-            if id.starts_with("solve.") || id.starts_with("tiers.") || id == "edit.undo" {
-                if view.is_none() {
-                    *view = Some(StageView::Edit);
-                }
-            } else if id == "view.live_render" {
-                // Command switches view, leave view untouched so transition happens during step.
+            if (id.starts_with("solve.") || id.starts_with("tiers.") || id == "edit.undo")
+                && view.is_none()
+            {
+                *view = Some(StageView::Tiers);
             }
         }
         Perform::Sequence(parts) => {
@@ -593,7 +569,7 @@ fn apply_recipe(
             }
         }
         Perform::NewDesign { .. } if view.is_none() => {
-            *view = Some(StageView::Edit);
+            *view = Some(StageView::Tiers);
         }
         _ => {}
     }

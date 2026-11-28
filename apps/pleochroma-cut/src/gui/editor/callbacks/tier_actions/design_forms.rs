@@ -112,10 +112,13 @@ pub(in crate::gui::editor) fn setup_apply_preform_callback(
                 &depth,
                 FIXED_CYLINDER_PREFORM_SIDES,
             ) {
-                // `SetPreform` never fails (it names no tier index), so the only
-                // `Err` path here is this function's own parse failure, already reported.
+                // `SetPreform` refuses a rough whose sizes are not usable; the form's own parse
+                // already rejects those, so a refusal here is reported and nothing is redrawn.
                 Ok(preform) => {
-                    let _ = st.apply(Edit::SetPreform { preform });
+                    if let Err(e) = st.apply(Edit::SetPreform { preform }) {
+                        show_toast(&ui, &e.to_string(), "error");
+                        return;
+                    }
                     // The preform reshapes the bounding planes but never moves a
                     // tier's own mast -- no tier is dirty.
                     refresh_editor_panel_stale(&ui, &render_ctx, &st, &BTreeSet::new());
@@ -199,7 +202,7 @@ pub(in crate::gui::editor) fn setup_apply_yield_inputs_callback(
 /// "Apply Y-Offset". `Edit::SetPreformYOffset` is a mast-preserving edit. The field is typed in
 /// millimetres, the cutter's own measurement, not model units (see
 /// `EditorModel.preform_y_offset_mm` in `ui/models/editor.slint`). It is converted through the
-/// design's mm-per-unit factor (`Design::yield_report(&solved).mm_per_unit`, as
+/// design's mm-per-unit factor (`Design::mm_per_unit_from_solved`, as
 /// `state::preform_mm_texts` reads it). It toasts instead of applying when the field does not
 /// parse, or when no girdle diameter or solve has set that factor yet.
 pub(in crate::gui::editor) fn setup_apply_preform_y_offset_callback(
@@ -246,11 +249,11 @@ pub(in crate::gui::editor) fn setup_apply_preform_y_offset_callback(
                     show_toast(&ui, "Solve first, then set a Y-offset.", "error");
                     return;
                 };
-                let Some(mm_per_unit) = st.design.yield_report(&solved).mm_per_unit else {
+                let Some(mm_per_unit) = st.design.mm_per_unit_from_solved(&solved) else {
                     show_toast(
                         &ui,
                         "Set the stone width (Stone tab, or Yield in the Preform tab) before setting a Y-offset in \
-                     millimetres.",
+                     millimeters.",
                         "error",
                     );
                     return;

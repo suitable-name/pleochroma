@@ -1,7 +1,9 @@
 use pleochroma_ai::env::{TeacherLabel, TierSensitivity, flat_len};
 
-use super::super::imitation::{LabelledSample, LabelledStates};
-use super::*;
+use super::{
+    super::imitation::{LabelledSample, LabelledStates},
+    *,
+};
 
 fn sample(marker: f32) -> LabelledSample {
     let mut state = vec![0.0; flat_len(4)];

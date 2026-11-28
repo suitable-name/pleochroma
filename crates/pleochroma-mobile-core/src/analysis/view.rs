@@ -113,8 +113,7 @@ pub(super) fn metrics_view(state: &AppState) -> MetricsView {
     let rows = slots
         .result
         .as_ref()
-        .map(|(reading, _)| metric_rows(reading))
-        .unwrap_or_default();
+        .map_or_default(|(reading, _)| metric_rows(reading));
     let under_hdr = slots
         .result
         .as_ref()
@@ -170,7 +169,7 @@ pub(super) fn tilt_view(state: &AppState) -> TiltView {
         status,
         message,
         progress: progress.as_ref().map(|(fraction, _)| *fraction),
-        stage: progress.map(|(_, stage)| stage).unwrap_or_default(),
+        stage: progress.map_or_default(|(_, stage)| stage),
         curves,
     }
 }

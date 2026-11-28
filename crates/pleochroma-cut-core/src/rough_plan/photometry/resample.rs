@@ -110,15 +110,20 @@ pub struct ResampleOptions {
     /// Source pixels carrying any of these flags do not enter the average.
     pub exclude: u8,
     /// A working pixel whose valid share of the footprint is below this is flagged with the
-    /// flags of the excluded pixels under it (default 0.5).
+    /// flags of the excluded pixels under it (default [`DEFAULT_MIN_COVERAGE`]). The forward
+    /// model samples the whole footprint, so a working pixel that is mostly excluded compares two
+    /// averages over different areas.
     pub min_coverage: f32,
 }
+
+/// The default [`ResampleOptions::min_coverage`]: three quarters of the footprint must be valid.
+pub const DEFAULT_MIN_COVERAGE: f32 = 0.75;
 
 impl Default for ResampleOptions {
     fn default() -> Self {
         Self {
             exclude: flag::SATURATED | flag::BELOW_NOISE | flag::USER,
-            min_coverage: 0.5,
+            min_coverage: DEFAULT_MIN_COVERAGE,
         }
     }
 }

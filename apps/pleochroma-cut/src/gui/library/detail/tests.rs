@@ -19,7 +19,7 @@ use crate::{
 use pleochroma::{geometry::plane::GpuFacetPlane, optics::materials::GemMaterial};
 use pleochroma_cut_core::{
     material::MaterialSelection,
-    native::{CustomMaterialSnapshot, gem_material_from_custom_snapshot},
+    native::{CustomMaterialSnapshot, try_gem_material_from_custom_snapshot},
 };
 use pleochroma_solid::preview::StoneGeometryBuf;
 use slint::{ModelRc, VecModel};
@@ -623,7 +623,7 @@ fn a_file_naming_a_custom_material_uses_the_contexts_one_or_its_own_snapshot() {
     assert_eq!(name.as_deref(), Some("Lost Garnet"));
     assert_eq!(
         ctx.material_override,
-        Some(gem_material_from_custom_snapshot("Lost Garnet", &snapshot))
+        try_gem_material_from_custom_snapshot("Lost Garnet", &snapshot).ok()
     );
 }
 

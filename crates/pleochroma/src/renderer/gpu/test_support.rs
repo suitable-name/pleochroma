@@ -69,7 +69,44 @@ pub(in crate::renderer::gpu) fn gate_switched_off() -> bool {
     switched_off(GATE_ENV)
 }
 
+/// Whether the environment demands a real adapter: `PLEOCHROMA_REQUIRE_GPU` is `1`.
+#[must_use]
+pub fn gpu_required() -> bool {
+    std::env::var("PLEOCHROMA_REQUIRE_GPU").is_ok_and(|value| value == "1")
+}
+
+/// A fresh [`GpuContext::acquire`] for a test that needs real hardware, or `None` (the test skips,
+/// with a printed note) when no adapter is available.
+///
+/// This is the one skip rule for the adapter-dependent unit tests: with
+/// `PLEOCHROMA_REQUIRE_GPU=1` a missing adapter fails the test instead.
+///
+/// # Panics
+///
+/// Panics when `PLEOCHROMA_REQUIRE_GPU=1` is set and no adapter can be acquired.
+#[must_use]
+pub fn context_or_skip(test_name: &str) -> Option<GpuContext> {
+    match GpuContext::acquire() {
+        Ok(ctx) => Some(ctx),
+        Err(error) => {
+            assert!(
+                !gpu_required(),
+                "{test_name}: PLEOCHROMA_REQUIRE_GPU=1 but no usable GPU adapter: {error}"
+            );
+            println!("skipping {test_name}: no GPU adapter");
+            None
+        }
+    }
+}
+
 /// The shared GPU context, or `None` (the test skips) when no adapter is available.
+///
+/// The device is the Ray-Traced one of [`super::whitted::context`]: `max_storage_buffers_per_shader_stage`
+/// is 4 and the limits are the downlevel ones, so it runs the small Whitted kernel and nothing
+/// larger. A test of the megakernel, the wavefront kernels or the beam kernels needs
+/// [`GpuContext::acquire`] instead; against this device their pipelines record a validation
+/// error and leave zeros, which [`GpuContext::failure`] reports. Its failure handlers are the
+/// shared ones of `GpuContext::acquire`.
 ///
 /// # Panics
 ///
@@ -87,7 +124,7 @@ pub fn require_gpu() -> Option<GpuContext> {
         Ok(context) => Some(context.clone()),
         Err(error) => {
             assert!(
-                !std::env::var("PLEOCHROMA_REQUIRE_GPU").is_ok_and(|value| value == "1"),
+                !gpu_required(),
                 "PLEOCHROMA_REQUIRE_GPU=1, but no GPU is available: {error}"
             );
             eprintln!("GPU tests skipped: {error}");

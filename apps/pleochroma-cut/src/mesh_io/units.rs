@@ -65,14 +65,14 @@ impl MeshUnit {
         }
     }
 
-    /// The unit written out, in the plural ("metres").
+    /// The unit written out, in the plural ("meters").
     pub const fn plural(self) -> &'static str {
         match self {
-            Self::Millimetre => "millimetres",
-            Self::Centimetre => "centimetres",
-            Self::Metre => "metres",
+            Self::Millimetre => "millimeters",
+            Self::Centimetre => "centimeters",
+            Self::Metre => "meters",
             Self::Inch => "inches",
-            Self::Micrometre => "micrometres",
+            Self::Micrometre => "micrometers",
         }
     }
 

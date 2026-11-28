@@ -38,12 +38,7 @@ pub fn content_hash(bytes: &[u8]) -> ContentHash {
 /// name or log line, so a peer-chosen value can never smuggle a path separator.
 #[must_use]
 pub fn hash_hex(hash: &ContentHash) -> String {
-    use std::fmt::Write as _;
-    hash.iter()
-        .fold(String::with_capacity(64), |mut out, byte| {
-            let _ = write!(out, "{byte:02x}");
-            out
-        })
+    crate::hex::encode(hash)
 }
 
 /// The header of an `-> ASSET` message: which asset follows and how long it is. The
@@ -95,7 +90,14 @@ impl std::fmt::Display for AssetError {
     }
 }
 
-impl std::error::Error for AssetError {}
+impl std::error::Error for AssetError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Framing(e) => Some(e),
+            Self::TooLarge { .. } | Self::LengthMismatch { .. } | Self::HashMismatch => None,
+        }
+    }
+}
 
 /// Reads the raw payload frame that follows an [`AssetHeader`] and verifies it.
 ///
@@ -168,6 +170,24 @@ pub fn write_asset_message<W: std::io::Write>(
     writer: &mut W,
     bytes: &[u8],
 ) -> Result<(), super::NetError> {
+    write_asset_message_with_hash(writer, bytes, &content_hash(bytes))
+}
+
+/// [`write_asset_message`] for a caller that already holds the asset's [`ContentHash`] (it
+/// is the name the asset is cached under), so the bytes are not hashed a second time.
+///
+/// `hash` must be `content_hash(bytes)`: the receiver verifies it and refuses the asset
+/// with [`AssetError::HashMismatch`] otherwise.
+///
+/// # Errors
+///
+/// As [`write_asset_message`].
+#[cfg(feature = "render")]
+pub fn write_asset_message_with_hash<W: std::io::Write>(
+    writer: &mut W,
+    bytes: &[u8],
+    hash: &ContentHash,
+) -> Result<(), super::NetError> {
     let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
     if len > MAX_ASSET_LEN {
         return Err(framing::FramingError::FrameTooLarge {
@@ -177,7 +197,7 @@ pub fn write_asset_message<W: std::io::Write>(
         .into());
     }
     let header = AssetHeader {
-        content_hash: content_hash(bytes),
+        content_hash: *hash,
         len,
     };
     super::write_message(writer, &super::ClientMessage::Asset(header))?;

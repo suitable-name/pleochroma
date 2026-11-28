@@ -559,9 +559,9 @@ fn build_request(
     // The capture is taken for the video's own engine, so the render physics follow it and not
     // the engine the view shows.
     let mut scene = SceneSnapshot::capture_finished_for_engine(render_ctx, finished, engine)?;
-    // A tilt video shows the stone as designed, whatever the Live Render pose.
+    // A tilt video shows the stone as designed, whatever the Stone Pose.
     scene.clear_stone_pose();
-    // The stone shadow and the tray reflection of the Live Render, only when the section's
+    // The stone shadow and the tray reflection of the live picture, only when the section's
     // switches ask for them. The one rule for a direct video and a queued job alike: the job
     // freezes this scene.
     frames::apply_tray_effects(

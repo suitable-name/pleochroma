@@ -25,13 +25,14 @@ use crate::{
                 push_proportion_verdicts_from_solved, submit_preview_replan_for,
             },
         },
-        render::{camera_lighting::view_mode_index, fit_view},
+        render::{camera_lighting::view_mode_index, fit_view, pose_camera::solid_camera},
         show_toast,
-        solid_preview::{cut_slider, preview_state::CameraPose},
+        solid_preview::cut_slider,
     },
 };
 use pleochroma::geometry::{GpuFacetPlane, ToolPrimitive, meet_solver::SolvedTier};
 use pleochroma_cut_core::Design;
+use pleochroma_editor::view_model::rows::WarningCounts;
 use pleochroma_solid::preview::StoneGeometryBuf;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::{
@@ -52,6 +53,8 @@ pub(super) struct BackgroundSolveResult {
     pub(super) status_is_problem: bool,
     /// `(tier index, warning text)` pairs, so the warnings can be tied to their rows.
     pub(super) warnings: Vec<(usize, String)>,
+    /// The counts of the same pass, for the status strip.
+    pub(super) warning_counts: WarningCounts,
     pub(super) yield_texts: (String, String, String, String),
     pub(super) planes: Vec<GpuFacetPlane>,
     /// The frosted planes among `planes`; empty when the design has no frosting.
@@ -102,6 +105,10 @@ impl BackgroundSolveResult {
             status_text: String::new(),
             status_is_problem: false,
             warnings: Vec::new(),
+            warning_counts: WarningCounts {
+                findings: 0,
+                problem_facets: 0,
+            },
             yield_texts: (String::new(), String::new(), String::new(), String::new()),
             planes: Vec::new(),
             frosted: Vec::new(),
@@ -245,12 +252,13 @@ pub(super) fn apply_background_solve_result(
     // The worked-example guide's "Solve and check" step may complete here. The
     // generation check above confirms `result.design` is still on screen.
     crate::gui::editor::guide::check_design_progress(ui, &result.design);
+    crate::gui::editor::view::push_warning_counts(ui, result.warning_counts);
     // `result.warnings` is `(tier index, text)` pairs -- see
     // `PanelInputs::warnings`'s own doc comment.
     let warning_tiers: Vec<i32> = result
         .warnings
         .iter()
-        .map(|(index, _)| i32::try_from(*index).unwrap_or(i32::MAX))
+        .map(|(index, _)| pleochroma_editor::view_model::rows::log_row_index(*index))
         .collect();
     ui.global::<EditorModel>()
         .set_manufacturability_warnings(ModelRc::new(VecModel::from(
@@ -360,15 +368,10 @@ fn push_viewport_after_background_solve(
     super::scheduling::clear_frame_pending();
     ctx.dirty = true;
     let design_gear = ctx.design_gear;
-    // Live Render shows a "Cut: ..." pill only while the picture is the editor's design.
+    // The Design picture shows a "Cut: ..." pill only while the picture is the editor's design.
     crate::gui::editor::push_viewport_owner(ui, ctx.planes_owner);
-    let camera = CameraPose {
-        roll: ctx.camera_roll,
-        yaw: ctx.yaw,
-        pitch: ctx.pitch,
-        distance: ctx.distance,
-        pan: ctx.camera_pan,
-    };
+    // The camera the Solid raster draws with: a Stone Pose turns it (`pose_camera`).
+    let camera = solid_camera(&ctx);
     let render_size = (ctx.width, ctx.height);
     drop(ctx);
     let redraw_stone = StoneGeometryBuf {
@@ -477,8 +480,7 @@ fn push_solve_dependent_background_fields(ui: &MainWindow, result: &BackgroundSo
         .set_preform_half_width_mm_text(preform_half_width_mm.into());
     ui.global::<EditorModel>()
         .set_preform_depth_mm_text(preform_depth_mm.into());
-    let mm_per_unit =
-        solved_slice.and_then(|solved| result.design.yield_report(solved).mm_per_unit);
+    let mm_per_unit = solved_slice.and_then(|solved| result.design.mm_per_unit_from_solved(solved));
     ui.global::<EditorModel>().set_preform_y_offset_mm(
         preform_y_offset_mm_text(result.design.preform_y_offset, mm_per_unit).into(),
     );

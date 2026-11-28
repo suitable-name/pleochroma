@@ -288,7 +288,7 @@ pub fn scatter_live(
     half_b: &mut [Vec3],
 ) -> bool {
     let width = live.width() as usize;
-    let frame = width * live.height() as usize;
+    let frame = width.saturating_mul(live.height() as usize);
     if usize::try_from(live.pixel_count()).ok() != Some(pixels.len())
         || sum.len() != frame
         || half_b.len() != frame
@@ -366,41 +366,7 @@ mod tests {
     };
 
     fn scene(width: u32, height: u32) -> SceneState {
-        use pleochroma::{
-            geometry::cuts::StandardGemCuts,
-            optics::{materials::GemMaterial, raytracer::LightingPreset},
-        };
-        SceneState {
-            engine: pleochroma::renderer::engine::EngineSpec::default(),
-            width,
-            height,
-            yaw: 0.4,
-            camera_roll: 0.0,
-            stone_shadow: false,
-            tray_reflection: 0.0,
-            hdr_orientation: pleochroma::renderer::env_map::HdrOrientation::default(),
-            estimator: pleochroma::optics::raytracer::Estimator::Branching,
-            pitch: 0.3,
-            distance: 3.0,
-            light_yaw: 0.85,
-            light_pitch: 0.95,
-            exposure: 1.0,
-            max_bounces: 4,
-            lighting_preset: LightingPreset::Daylight,
-            material: GemMaterial::diamond(),
-            planes: StandardGemCuts::standard_round_brilliant(),
-            girdle_frosted: false,
-            backdrop: 0.0,
-            environment: crate::scene::SceneEnvironment::Studio,
-            surface_glare: 1.0,
-            tools: Vec::new(),
-            fluorescence: pleochroma::optics::fluorescence::Fluorescence::default(),
-            head_shadow_deg: 16.0,
-            frosted_planes: Vec::new(),
-            effects: crate::scene::effects::SceneEffects::default(),
-            camera_pan: [0.0, 0.0],
-            stone_pose: [0.0, 0.0, 0.0],
-        }
+        crate::messages::test_scene::scene(width, height)
     }
 
     fn request(width: u32, height: u32, tiles: Vec<u32>) -> LivePassRequest {
@@ -560,6 +526,11 @@ mod tests {
             crate::messages::read_stream_event(&mut std::io::Cursor::new(buf)).unwrap();
         assert_eq!(decoded, event);
         assert_eq!(body.as_deref(), Some(payload.as_slice()));
+        // The reader's bound is the payload of the largest legal request.
+        assert_eq!(
+            event.max_payload_len().map(u64::from),
+            Some(MAX_LIVE_PASS_PIXELS * LIVE_PIXEL_BYTES as u64)
+        );
     }
 
     fn sample_pixels() -> Vec<(Vec3, Vec3)> {

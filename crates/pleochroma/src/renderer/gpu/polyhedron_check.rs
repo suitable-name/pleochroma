@@ -38,7 +38,8 @@ const TIE_EPS: f32 = 1e-4;
 ///
 /// CPU and GPU run the same dot-product and division sequence over up to 57 planes, so a
 /// difference beyond this budget points at the arithmetic, not at which facet won a tie. The
-/// budget absorbs the rounding accumulated over those planes, and stays far below the change a
+/// winning `t` is one dot product and one division, but a `t` near zero (an origin on a plane)
+/// has little relative precision and the budget absorbs that; it stays far below the change a
 /// wrong epsilon or a dropped branch makes (geometry-scale changes of `t`).
 pub const HIT_ULP_BUDGET: u32 = 512;
 
@@ -172,7 +173,8 @@ pub enum CaseOutcome {
     /// [`HIT_ULP_BUDGET`].
     Agree,
     /// Both hit, but a different facet, with `t` values within [`TIE_EPS`] of each
-    /// other -- a legitimate grazing tie, not a bug.
+    /// other, and the GPU's facet holds the hit point with its own normal -- a legitimate
+    /// grazing tie, not a bug.
     WhitelistedTie,
     /// A genuine disagreement: hit-status differed, or `t`/`normal` differed by more
     /// than [`HIT_ULP_BUDGET`], or facet indices differed with `t` values more than
@@ -213,19 +215,24 @@ pub struct PolyhedronCheckResult {
 }
 
 impl PolyhedronCheckResult {
-    /// Whether every compared value stayed within its budget.
+    /// Whether every compared value stayed within its budget and the whitelisted ties stay at
+    /// or below [`MAX_TIE_PERCENT`] percent of the cases.
     #[must_use]
     pub const fn passed(&self) -> bool {
         self.mismatches.is_empty()
+            && self.whitelisted_ties <= self.total_cases * MAX_TIE_PERCENT / 100
     }
 }
+
+/// Largest share of the cases, in percent, that may be whitelisted grazing ties.
+const MAX_TIE_PERCENT: usize = 1;
 
 /// Runs the `intersect_polyhedron` case-bank self-test against a live GPU.
 ///
 /// # Panics
 ///
-/// Panics on `wgpu` API misuse (see [`crate::renderer::gpu::layout_check::run`]'s doc
-/// comment for the same rationale).
+/// Panics if the context recorded a GPU failure, and on `wgpu` API misuse (see
+/// [`crate::renderer::gpu::layout_check::run`]'s doc comment for the same rationale).
 #[must_use]
 pub fn run(ctx: &crate::renderer::gpu::GpuContext) -> PolyhedronCheckResult {
     let planes: Vec<GpuFacetPlane> = StandardGemCuts::standard_round_brilliant();
@@ -275,6 +282,7 @@ pub fn run(ctx: &crate::renderer::gpu::GpuContext) -> PolyhedronCheckResult {
     );
 
     let gpu_hits: Vec<GpuHitRecord> = compute::readback(&ctx.device, &ctx.queue, &out_buf, total);
+    ctx.assert_no_failure("polyhedron_check::run");
 
     let mut whitelisted_ties = 0usize;
     let mut total_mismatches = 0usize;
@@ -286,7 +294,7 @@ pub fn run(ctx: &crate::renderer::gpu::GpuContext) -> PolyhedronCheckResult {
             dir: case.dir,
         };
         let cpu_hit = intersect_polyhedron(ray, &planes);
-        let (outcome, cpu_summary, gpu_summary) = classify_case(cpu_hit, gpu_hit);
+        let (outcome, cpu_summary, gpu_summary) = classify_case(cpu_hit, gpu_hit, ray, &planes);
 
         match outcome {
             CaseOutcome::Agree => {}
@@ -324,6 +332,8 @@ pub fn run(ctx: &crate::renderer::gpu::GpuContext) -> PolyhedronCheckResult {
 fn classify_case(
     cpu_hit: Option<crate::optics::raytracer::HitRecord>,
     gpu_hit: &GpuHitRecord,
+    ray: Ray,
+    planes: &[GpuFacetPlane],
 ) -> (CaseOutcome, HitSummary, HitSummary) {
     let cpu_summary = cpu_hit.map(|h| {
         (
@@ -356,7 +366,9 @@ fn classify_case(
                 } else {
                     CaseOutcome::Mismatch
                 }
-            } else if (cpu.t - gpu_hit.t).abs() < TIE_EPS {
+            } else if (cpu.t - gpu_hit.t).abs() < TIE_EPS
+                && gpu_facet_is_consistent(gpu_hit, ray, planes)
+            {
                 CaseOutcome::WhitelistedTie
             } else {
                 CaseOutcome::Mismatch
@@ -365,4 +377,83 @@ fn classify_case(
     };
 
     (outcome, cpu_summary, gpu_summary)
+}
+
+/// Whether the facet the GPU reported for a grazing tie is a real alternative: its index names a
+/// plane, the reported normal is that plane's normal, and the reported `t` puts the hit point on
+/// that plane (within [`TIE_EPS`]). A GPU that returns the wrong facet with the right `t` fails
+/// the normal or the plane-distance test.
+fn gpu_facet_is_consistent(gpu_hit: &GpuHitRecord, ray: Ray, planes: &[GpuFacetPlane]) -> bool {
+    let Some(plane) = usize::try_from(gpu_hit.facet_idx)
+        .ok()
+        .and_then(|idx| planes.get(idx))
+    else {
+        return false;
+    };
+    let normal_matches = plane
+        .normal
+        .iter()
+        .zip(gpu_hit.normal)
+        .all(|(&expected, got)| ulp_distance(expected, got) <= HIT_ULP_BUDGET);
+    let hit_point = ray.origin + ray.dir * gpu_hit.t;
+    let distance = Vec3::from_array(plane.normal).dot(hit_point) + plane.d;
+    normal_matches && distance.abs() < TIE_EPS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gpu_hit(t: f32, facet_idx: i32, normal: [f32; 3]) -> GpuHitRecord {
+        let mut record: GpuHitRecord = bytemuck::Zeroable::zeroed();
+        record.hit = 1;
+        record.t = t;
+        record.facet_idx = facet_idx;
+        record.normal = normal;
+        record
+    }
+
+    /// A tie on `t` is accepted only when the GPU's facet really holds the hit point and the
+    /// reported normal is that facet's.
+    #[test]
+    fn a_tie_needs_a_facet_that_holds_the_hit_point() {
+        let planes = StandardGemCuts::standard_round_brilliant();
+        let ray = Ray {
+            origin: Vec3::new(0.0, 5.0, 0.0),
+            dir: -Vec3::Y,
+        };
+        let cpu = intersect_polyhedron(ray, &planes).expect("a ray down the axis hits the table");
+        let other = (0..planes.len())
+            .find(|&idx| idx != cpu.facet_idx)
+            .expect("the cut has more than one facet");
+        let other_normal = planes[other].normal;
+        let wrong = gpu_hit(
+            cpu.t,
+            i32::try_from(other).expect("a facet index fits i32"),
+            other_normal,
+        );
+        let (outcome, ..) = classify_case(Some(cpu), &wrong, ray, &planes);
+        assert_eq!(outcome, CaseOutcome::Mismatch);
+
+        let out_of_range = gpu_hit(cpu.t, 10_000, cpu.normal.to_array());
+        let (outcome, ..) = classify_case(Some(cpu), &out_of_range, ray, &planes);
+        assert_eq!(outcome, CaseOutcome::Mismatch);
+    }
+
+    /// The tie allowance is a small share of the case bank.
+    #[test]
+    fn the_tie_allowance_is_one_percent_of_the_cases() {
+        let result = PolyhedronCheckResult {
+            total_cases: 2_000,
+            whitelisted_ties: 20,
+            total_mismatches: 0,
+            mismatches: Vec::new(),
+        };
+        assert!(result.passed());
+        let result = PolyhedronCheckResult {
+            whitelisted_ties: 21,
+            ..result
+        };
+        assert!(!result.passed());
+    }
 }

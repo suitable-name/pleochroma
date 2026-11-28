@@ -1,4 +1,4 @@
-//! The "Some advanced settings are in use" note of the Parameters panel's Render & Output tab.
+//! The "Some advanced settings are in use" note of the Render tab.
 //!
 //! Simple mode hides the render settings most designs never touch: the catalogue preview size
 //! and samples, the motion-preview scale, the live and local compute choices, the switch that

@@ -32,7 +32,7 @@
 //! - `PLEOCHROMA_SCREENS_REMOTE`: a `settings.toml` (the owner's own) whose `[settings.remote]`
 //!   the live renders use, with Live Compute on Local + Remote. Only that table is copied, under
 //!   the neutral label "Render Server"; the owner's label and the remote's host join the private
-//!   words. The shots that show the remote choices themselves (`parameters_render`,
+//!   words. The shots that show the remote choices themselves (`parameters_render`, `design_render`,
 //!   `emerald_export_settings_4k`, `tilt_performance_export`, `remote_coordinator`) stay local.
 //!   An unusable file, or a remote that does not accept a connection within three seconds, is
 //!   said once and the run renders locally.
@@ -44,6 +44,12 @@
 //! `target/ui-screens/report.md`.
 //!
 //! The shots are the entries of `SHOTS` below, one PNG each, named by the file stem.
+//!
+//! There is one place for the stone, the Design place, with one side panel of four tabs (Tiers,
+//! Stone, Lighting, Render). A click on a library row opens that design for editing after a
+//! short rest, so a shot of a selected library design shows it as the editor's design;
+//! `nav::Sc::show_view_only` makes the picture show a library row instead (the open design holds
+//! it back with unsaved changes).
 //!
 //! Not reproducible by the harness (left alone): `web_ui.png`, `web_ui_mobile.png` (the web app),
 //! `hybrid_remote_rendering.png` (several machines), the cutting sheet's Orientation block (the
@@ -65,6 +71,7 @@
 mod axis_shots;
 mod color_shots;
 mod config;
+mod design_shots;
 mod dialog_shots;
 mod editor_shots;
 mod job_shots;
@@ -102,7 +109,7 @@ type SharedApp = Rc<RefCell<HarnessApp>>;
 type ShotFn = fn(&mut Sc<'_, '_>) -> Result<Shot, String>;
 
 /// Every shot, in the order it is taken: the file stem and the function that makes it.
-const SHOTS: [(&str, ShotFn); 105] = [
+const SHOTS: [(&str, ShotFn); 111] = [
     ("main", library_shots::main_window),
     ("solid_rendering", library_shots::solid_rendering),
     ("cutting_instructions", library_shots::cutting_instructions),
@@ -144,6 +151,12 @@ const SHOTS: [(&str, ShotFn); 105] = [
     ("parameters_stone", library_shots::parameters_stone),
     ("parameters_lighting", library_shots::parameters_lighting),
     ("parameters_render", library_shots::parameters_render),
+    ("design_tiers", design_shots::tiers),
+    ("design_stone", design_shots::stone),
+    ("design_lighting", design_shots::lighting),
+    ("design_render", design_shots::render),
+    ("design_panel_folded", design_shots::folded),
+    ("design_view_only", design_shots::view_only),
     ("new_design_dialog", dialog_shots::new_design_dialog),
     ("material_editor", dialog_shots::material_editor),
     ("material_zones", dialog_shots::material_zones),

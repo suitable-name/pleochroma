@@ -368,16 +368,12 @@ fn apply_loaded_ui_mirrors(
     // Restore the library panel's collapsed/expanded state.
     ui.global::<LibraryModel>()
         .set_panel_collapsed(s.library_panel_collapsed);
-    // The Solid viewport always starts in Solid mode (0), whatever
+    // The picture always starts in Solid mode (0), whatever
     // `AppSettings::solid_view_mode` remembers. The stored value is kept and still follows
     // the user's in-session choice; it is only not applied at startup. 0 is also the
     // property's default, so this normally fires no `changed` handler.
     ui.global::<SolidPreviewModel>().set_view_mode(0);
-    // The Live Render tab, where the app opens, also starts in Solid mode (0), whatever
-    // `AppSettings::live_view_mode` remembers. The stored value is kept, as above, and no
-    // `live_view_mode_changed` handler is connected yet at this point in startup.
-    ui.global::<ViewportModel>().set_live_view_mode(0);
-    // The "Edit" sub-tab's auto-solve budget (`gui::editor::auto_solve`).
+    // The editor's auto-solve budget (`gui::editor::auto_solve`).
     ui.global::<EditorModel>()
         .set_auto_solve_budget_ms(i32::try_from(s.editor_auto_solve_budget_ms).unwrap_or(i32::MAX));
     ui.global::<ViewportModel>()
@@ -422,7 +418,7 @@ fn apply_loaded_ui_mirrors(
     crate::gui::preferences::apply_loaded(ui, s);
 }
 
-/// The Parameters panel's "Loaded: <file> (`WxH`)" status line for a decoded
+/// The Lighting tab's "Loaded: <file> (`WxH`)" status line for a decoded
 /// [`pleochroma::renderer::env_map::EnvironmentMap`] -- shared by the startup
 /// reload in `apply_loaded_settings` and the user-initiated load in
 /// `setup_environment_map_callbacks` so both report the map identically. Shows the
@@ -442,7 +438,7 @@ pub(in crate::gui) fn env_map_status_text(
 /// `material` -- `false` for an isotropic material (Diamond, Spinel, Cubic Zirconia,
 /// and any custom material with `birefringence_delta == 0.0`), whose optic axis is
 /// physically meaningless: there is no birefringence to orient. Drives
-/// `MainWindow.c_axis_override_available`, which the Parameters panel uses to grey
+/// `MainWindow.c_axis_override_available`, which the side panel uses to grey
 /// out the control and explain why, rather than silently letting the user drag a
 /// slider that does nothing.
 pub(in crate::gui) fn is_c_axis_override_available(material: &GemMaterial) -> bool {
@@ -546,7 +542,7 @@ const fn resolution_index(width: u32, height: u32) -> i32 {
     }
 }
 
-/// Reverse of the mapping baked into the Parameters panel's "Motion Preview
+/// Reverse of the mapping baked into the Render tab's "Motion Preview
 /// Resolution" pill selector (Off/Half/Quarter at indices 0-2) -- same fixed-list
 /// treatment as `resolution_index` above, used to seed the pill at startup from a
 /// persisted `LocalPreviewScale`.
@@ -569,7 +565,7 @@ pub(in crate::gui) const fn local_preview_scale_from_index(index: i32) -> LocalP
     }
 }
 
-/// Reverse of the mapping baked into the Parameters panel's "Local Compute" pill
+/// Reverse of the mapping baked into the Render tab's "Local Compute" pill
 /// selector (CPU/CPU+GPU/GPU only at indices 0-2) -- same fixed-list treatment as
 /// `local_preview_scale_index` above, used to seed the pill at startup from a
 /// persisted `LocalComputeTarget`.
@@ -612,7 +608,7 @@ pub(in crate::gui) fn find_option_index(
 
 /// Rebuilds the `MainWindow.lighting_presets` model from the settings store's current
 /// preset list. Called after startup load and after every create/rename/delete so the
-/// Parameters panel's preset rows stay in sync with what's actually persisted.
+/// Lighting tab's preset rows stay in sync with what's actually persisted.
 pub(in crate::gui) fn refresh_lighting_preset_options(
     ui: &MainWindow,
     presets: &[SavedLightingPreset],
@@ -625,7 +621,7 @@ pub(in crate::gui) fn refresh_lighting_preset_options(
             export_usable: p.export_usable,
             has_env_map: p.env_map_path.is_some(),
             // Not export-dialog state -- see `LightingPresetItem.selected`'s own doc
-            // comment; this list is the Parameters panel's, which never reads it.
+            // comment; this list is the Lighting tab's, which never reads it.
             selected: false,
         })
         .collect();

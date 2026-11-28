@@ -2,7 +2,7 @@
 //!
 //! Titanite (`CaTiSiO5`) is monoclinic and biaxial positive, with a fire above diamond's and a
 //! birefringence of about 0.12 that doubles every facet edge seen through the stone. That is far
-//! beyond the other biaxial built-ins (Zircon's 0.059 is the next largest), so
+//! beyond the other biaxial built-ins (Peridot's 0.036 is the next largest), so
 //! `tests/titanite.rs` checks refraction into it at this magnitude.
 
 use super::{AbsorptionUnit, CrystalSystem, GemMaterial, OpticalCharacter};

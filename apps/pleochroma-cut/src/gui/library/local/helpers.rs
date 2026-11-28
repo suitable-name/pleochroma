@@ -248,14 +248,14 @@ mod tests {
     /// because that file is not in the repository. Run it with
     /// `cargo test -p pleochroma-cut -- --ignored perf_probe --nocapture`.
     #[test]
-    #[ignore = "manual perf probe against the real local catalogue, not for CI"]
+    #[ignore = "manual perf probe against the real local catalog, not for CI"]
     fn perf_probe_refresh_after_library_change_cost() {
         let real_db_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../facet_diagrams.sqlite");
         if !Path::new(real_db_path).is_file() {
             eprintln!("skipping: {real_db_path} not found on this machine");
             return;
         }
-        let db = Database::open_read_only(real_db_path).expect("open real catalogue read-only");
+        let db = Database::open_read_only(real_db_path).expect("open real catalog read-only");
 
         let t0 = std::time::Instant::now();
         let ranges = db.get_attribute_ranges().expect("get_attribute_ranges");
@@ -264,7 +264,7 @@ mod tests {
         let range = pleochroma_vault::model::filter::RangeFilter::default();
         let t1 = std::time::Instant::now();
         let items = db
-            .search_diagrams("", "All", "All", &range)
+            .search_diagrams("", None, None, &range)
             .expect("search_diagrams");
         let search_elapsed = t1.elapsed();
 

@@ -76,7 +76,10 @@ fn a_design_without_picks_hands_the_solver_none() {
     let design = brilliant();
     assert!(design.meet_tier_inputs().iter().all(|t| t.pick.is_none()));
     let solved = design.solve().expect("every tier is pinned");
-    assert!(design.meet_pick_states(&solved).is_empty());
+    assert_eq!(
+        design.meet_pick_states(&solved),
+        [] as [(usize, MeetPickState); 0]
+    );
     assert!(design.tier_meet_pick(LOWER_GIRDLE).is_none());
 }
 
@@ -97,6 +100,56 @@ fn a_picked_tier_hands_its_corner_to_the_solver() {
         assert_eq!(plane.index, facet.index);
         assert!(plane.tier == GIRDLE || plane.tier == PAVILION_MAIN);
     }
+}
+
+/// A cheater offset turns every position of the tier the solver reads, not only the ones a pick
+/// names, and no other tier's.
+#[test]
+fn the_tier_inputs_carry_the_cheater_turned_indices() {
+    let (mut design, _, _) = picked();
+    let plain = design.meet_tier_inputs();
+    design.cheater_offsets_deg.insert(PAVILION_MAIN, 0.5);
+    let turned = design.meet_tier_inputs();
+    let turn = 0.5 / 360.0 * f64::from(design.meta.gear_teeth_abs());
+    for (tier, (before, after)) in plain.iter().zip(&turned).enumerate() {
+        assert_eq!(before.indices.len(), after.indices.len());
+        for (a, b) in before.indices.iter().zip(&after.indices) {
+            let expected = if tier == PAVILION_MAIN { a + turn } else { *a };
+            assert!((b - expected).abs() < 1e-9, "tier {tier}: {a} -> {b}");
+        }
+    }
+}
+
+/// A cheater offset on a picked tier turns that tier's planes, so the solver is given the turned
+/// positions: the lower girdle still ends on the corner the rotated planes form.
+#[test]
+fn a_pick_on_a_tier_with_a_cheater_offset_is_still_met() {
+    let (mut design, _, _) = picked();
+    design.cheater_offsets_deg.insert(PAVILION_MAIN, 0.5);
+    let solved = design.solve().expect("the offset design solves");
+    let inputs = design.meet_tier_inputs();
+    let pick = inputs[LOWER_GIRDLE]
+        .pick
+        .expect("the lower girdle is picked");
+    let stored_pick = design
+        .tier_meet_pick(LOWER_GIRDLE)
+        .expect("the tier is picked");
+    // The corner of two tiers has two facets of one of them, so the planes are matched to the
+    // stored facets by position, as the solver's pick is built from them.
+    for (plane, stored) in pick.planes.iter().zip(&stored_pick.facets) {
+        assert_eq!(Some(plane.tier), design.index_of_tier_id(stored.tier));
+        let turn = if plane.tier == PAVILION_MAIN {
+            0.5 / 360.0 * f64::from(design.meta.gear_teeth_abs())
+        } else {
+            0.0
+        };
+        assert!((plane.index - stored.index - turn).abs() < 1e-9);
+    }
+    assert_eq!(
+        state_of(&design, &solved),
+        Some(MeetPickState::Met),
+        "the tier was solved on the rotated planes it is checked against"
+    );
 }
 
 /// The pick names tiers by id, so moving a tier changes its positions in the solver's input
@@ -188,10 +241,10 @@ fn pick_corners_are_the_corners_of_the_stone_cut_before() {
     let corners = design
         .pick_corners(&solved, LOWER_GIRDLE)
         .expect("the stone closes");
-    assert!(!corners.is_empty());
+    assert_ne!(corners, [] as [PickCorner; 0]);
     let normals = tier_instance_normals(design.meta.gear_teeth_abs(), &design.meet_tier_inputs());
     for corner in &corners {
-        assert!(!corner.tiers.is_empty());
+        assert_ne!(corner.tiers, [] as [usize; 0]);
         assert!(
             corner
                 .tiers

@@ -3,13 +3,20 @@
 use super::super::{
     super::{
         NUM_CHANNELS,
-        camera::Ray,
+        camera::{FacetFinish, Ray},
         environment::{EnvironmentSource, LightingPreset},
         intersect::build_plane_soa,
+        refraction::{
+            BounceRefractionGeometry, DirectionMatch, ExitSplitCtx, RayMaterialContext,
+            RayWavelengthCache, build_ray_wavelength_cache, compute_bounce_refraction_geometry,
+            context::ExitCollect, poynting_dir_for_mode,
+        },
         sampling::hash_u32,
+        scattering::NeeContext,
+        surface::GroundParams,
         uniaxial_fresnel::{self, UniaxialFrame},
     },
-    bounce::apply_internal_mode_coupling,
+    bounce::{apply_internal_mode_coupling, dispatch_bounce},
     inner::{build_ray_material_context, trace_spectral_ray_inner},
 };
 use crate::{
@@ -214,8 +221,8 @@ fn sum_with_and_without_mode_coupling(
     (sum_with, sum_without)
 }
 
-/// The decisive measurement: render the same real Zircon material (the largest
-/// `birefringence_delta` in the built-in catalogue) at the same ray and seeds,
+/// The decisive measurement: render the same real Zircon material (strongly birefringent:
+/// `birefringence_delta` above 0.01) at the same ray and seeds,
 /// averaged over many samples, with internal mode coupling forced on vs. off. Any
 /// nonzero, reproducible difference is caused by exactly one thing: whether the
 /// eigenmode governing internal TIR/reflect bounces is re-rolled after entry.
@@ -259,5 +266,161 @@ fn internal_mode_coupling_changes_zircon_render() {
         sum_with_diamond, sum_without_diamond,
         "Diamond (cubic, is_anisotropic == false) must be bit-identical with the flag \
          either way -- the mechanism must not leak into isotropic materials"
+    );
+}
+
+/// Runs one internal-reflection bounce per seed in `0..trials` from the wave normal `k_in` and
+/// checks that each leaves the ray along the Poynting direction of the reflected wave normal.
+/// Returns whether any seed relabeled the extraordinary mode as ordinary, and how many seeds left
+/// the mode extraordinary.
+fn run_recoupling_trials(
+    ctx: &RayMaterialContext<'_>,
+    cache: &RayWavelengthCache,
+    geo: &BounceRefractionGeometry,
+    normal: Vec3,
+    k_in: Vec3,
+    lambdas: &[f32; NUM_CHANNELS],
+    trials: u32,
+) -> (bool, u32) {
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let plane_soa = build_plane_soa(&planes);
+    let env = LightingPreset::RingLights.studio(1.0, 0.85, 0.95);
+    let mut split_radiance = [0.0f32; NUM_CHANNELS];
+    let mut exit_ctx = ExitSplitCtx {
+        plane_soa: &plane_soa,
+        tools: &[],
+        environment: env,
+        studio_rig: None,
+        observer: Vec3::ZERO,
+        split_radiance: &mut split_radiance,
+        enabled: false,
+        compat: [u8::MAX; NUM_CHANNELS],
+        split_mis_weight: 1.0,
+        direction_match: DirectionMatch::default(),
+    };
+    let nee = NeeContext {
+        environment: env,
+        plane_soa: &plane_soa,
+        tools: &[],
+        enabled: false,
+        edge_band: None,
+    };
+    let mut collected = [0.0f32; NUM_CHANNELS];
+    let mut saw_relabel = false;
+    let mut extraordinary_after = 0u32;
+    for seed in 0..trials {
+        let mut stokes = [StokesVector::unpolarized(1.0); NUM_CHANNELS];
+        let mut path_pdf = [1.0f32; NUM_CHANNELS];
+        let mut radiance = [0.0f32; NUM_CHANNELS];
+        let mut current_ray = Ray {
+            origin: Vec3::ZERO,
+            dir: k_in,
+        };
+        let mut current_k = k_in;
+        let mut inside_gem = true;
+        let mut is_extraordinary = true;
+        let mut collect = ExitCollect {
+            active: false,
+            credit: true,
+            entry_leaf_scale: 1.0,
+            collected: &mut collected,
+        };
+        dispatch_bounce(
+            ctx,
+            cache,
+            geo,
+            Vec3::ZERO,
+            normal,
+            k_in.cross(normal).normalize(),
+            (FacetFinish::Polished, GroundParams::DEFAULT),
+            seed,
+            0,
+            &mut stokes,
+            &mut path_pdf,
+            &mut exit_ctx,
+            &mut current_ray,
+            &mut current_k,
+            &mut inside_gem,
+            &mut is_extraordinary,
+            nee,
+            lambdas,
+            &mut radiance,
+            None,
+            &mut collect,
+        );
+        let expected = poynting_dir_for_mode(ctx, geo, current_k, true, is_extraordinary);
+        assert!(
+            (current_ray.dir - expected).length() < 1e-6,
+            "seed {seed}: S' {:?} must be the Poynting direction of k' {current_k:?} for \
+             is_extraordinary={is_extraordinary} ({expected:?})",
+            current_ray.dir
+        );
+        saw_relabel |= !is_extraordinary;
+        extraordinary_after += u32::from(is_extraordinary);
+    }
+    (saw_relabel, extraordinary_after)
+}
+
+/// After a total internal reflection the ray travels along the Poynting direction of the
+/// reflected wave normal `k'` for the mode the re-coupling left, not the mode the bounce began
+/// with. A seed that relabels the extraordinary mode as ordinary must leave `S' == k'`; one that
+/// keeps it extraordinary must leave the walked-off direction.
+///
+/// The same bounces also show that the bounce passes the closed-form share to the re-coupling: over
+/// the seeds the fraction left extraordinary is `1 - p_o`, with `p_o = R_o / (R_o + R_e)` of the
+/// hero's own `internal_solve` at this geometry.
+#[test]
+fn internal_reflection_energy_direction_follows_the_recoupled_mode() {
+    let mut zircon = GemMaterial::by_name("Zircon").expect("Zircon must be a built-in material");
+    zircon.c_axis = Vec3::new(0.3, 0.8, 0.5).normalize();
+    let lambdas = [589.3f32; NUM_CHANNELS];
+    let ctx = build_ray_material_context(&zircon, lambdas, 0, true);
+    let cache = build_ray_wavelength_cache(&ctx);
+
+    // A wave normal 60 degrees off the facet normal, past both modes' critical angle.
+    let normal = Vec3::NEG_Y;
+    let k_in = Vec3::new(0.75, 0.5, 0.433_013).normalize();
+    let geo = compute_bounce_refraction_geometry(&ctx, &cache, normal, k_in, true, true);
+    assert!(
+        geo.sin2_t > 1.0,
+        "test premise: the hero is in total internal reflection"
+    );
+
+    let trials = 20_000u32;
+    // The hero's share of the ordinary mode, as `apply_tir_bounce` forms it for an extraordinary
+    // incident mode (`internal_solve` takes the incident mode as `!is_extraordinary`).
+    let frame = geo
+        .uniaxial_frame
+        .expect("test premise: Zircon is uniaxial, so the closed-form frame exists");
+    let hero = ctx.hero_idx;
+    let sol = uniaxial_fresnel::internal_solve(
+        geo.n1_ch[hero],
+        geo.n_o_ch[hero],
+        geo.n_e_ch[hero],
+        ctx.c_axis,
+        &frame,
+        false,
+    );
+    let ord_pow = sol.r_o.norm_sqr() * sol.flux_ro;
+    let ext_pow = sol.r_e.norm_sqr() * sol.flux_re;
+    let p_o_exact = ord_pow / (ord_pow + ext_pow).max(1e-12);
+    let (saw_relabel, extraordinary_after) =
+        run_recoupling_trials(&ctx, &cache, &geo, normal, k_in, &lambdas, trials);
+    assert!(
+        saw_relabel,
+        "test premise: some seed must relabel the extraordinary mode as ordinary"
+    );
+
+    let frac = f64::from(extraordinary_after) / f64::from(trials);
+    let expected = f64::from(1.0 - p_o_exact);
+    // 4-sigma binomial tolerance plus a floor for f32-vs-f64 conversion noise.
+    let tol = 4.0f64.mul_add(
+        (expected * (1.0 - expected) / f64::from(trials)).sqrt(),
+        0.005,
+    );
+    assert!(
+        (frac - expected).abs() < tol,
+        "the bounce must draw the re-coupled mode from the closed-form share p_o={p_o_exact} \
+         (expected extraordinary frac={expected}), got {frac} over {trials} trials (tol={tol})"
     );
 }

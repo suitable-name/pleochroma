@@ -42,8 +42,9 @@
 // A companion channel fails chromatic termination when its direction does not match the stored
 // hero-driven direction (`final_refr_dir`, `final_dir_k`). Those stored values are compared, not
 // recomputed, because a recomputation can miss the match by a few ULP.
-// For biaxial materials the optional third band set (`beta_ray`) enters through
-// `pleochroic_channel_alpha_biaxial`.
+// For biaxial materials the middle absorption coefficient is the optional third band set
+// (`beta_ray`), or the ordinary one when the absorption has none; it enters through
+// `assigned_mode_alpha_biaxial`.
 //
 // Stochastic decisions use one locally computed probability for both the branch test and the
 // division by it, so float differences between threads cannot change the outcome. Precision is

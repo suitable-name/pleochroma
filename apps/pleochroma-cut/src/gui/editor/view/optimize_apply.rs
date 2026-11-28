@@ -17,10 +17,8 @@ use crate::{
                 SolveHandle, SolveKind, SolveOutcome, SolveRequest, SolveResult, SolveService,
             },
         },
-        solid_preview::{
-            cut_slider,
-            preview_state::{CameraPose, SolidPreviewState},
-        },
+        render::pose_camera::solid_camera,
+        solid_preview::{cut_slider, preview_state::SolidPreviewState},
     },
 };
 use pleochroma::geometry::meet_solver::SolvedTier;
@@ -255,7 +253,7 @@ fn apply_ghost_result(ui: &MainWindow, result: SolveResult) {
     }
 }
 
-/// Redraws the solid viewport with `pending`'s design at the CURRENT camera pose, cut
+/// Redraws the solid viewport with `pending`'s design at the CURRENT Solid camera, cut
 /// back to wherever the Cut slider stands: a candidate previewed with the slider on the
 /// rough or on step three shows the candidate's rough or first three tiers, not its
 /// finished stone. The candidate's concave tools ride along.
@@ -266,13 +264,8 @@ fn draw_ghost(ui: &MainWindow, pending: &PendingGhost, solved: &[SolvedTier]) {
         .render_ctx
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let camera = CameraPose {
-        roll: ctx.camera_roll,
-        yaw: ctx.yaw,
-        pitch: ctx.pitch,
-        distance: ctx.distance,
-        pan: ctx.camera_pan,
-    };
+    // The camera the Solid raster draws with: a Stone Pose turns it (`pose_camera`).
+    let camera = solid_camera(&ctx);
     let design_gear = ctx.design_gear;
     let view_mode = crate::gui::render::camera_lighting::view_mode_index(
         ui.global::<crate::SolidPreviewModel>().get_view_mode(),

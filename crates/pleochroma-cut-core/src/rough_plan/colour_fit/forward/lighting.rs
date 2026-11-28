@@ -9,13 +9,28 @@
 //! level, and are flagged. The levels are kept per colour channel: an edge-lit panel is bluer at
 //! its edges, and the ratio of an exit ray is taken channel by channel, as the transmittance
 //! images divide.
+//!
+//! # What the white frame is taken to be
+//!
+//! The level image is the empty-rig photo, so it is the panel's radiance times the lens
+//! vignetting at the pixel where the panel point is seen. The ratio `level(q') / level(p)` of an
+//! exit ray cancels the vignetting at the camera ray's own pixel `p`, but not the one at the pixel
+//! `q'` where the camera sees the panel point the exit ray reaches. The model treats the level
+//! image as the panel's radiance. That is exact where `q'` lies near `p` (a polished stone sends
+//! exits about 20 pixels from the entry) and wrong by the vignetting difference between the two
+//! pixels where a frosted stone scatters exits across the frame (several percent for a lens
+//! that is not stopped down). Divide the frame by a vignetting model before building the
+//! [`WhiteFrame`] when that matters.
+//!
+//! The holder blocks the camera ray and every leg outside the stone, as well as the exit rays: a
+//! path that meets it is dark.
 
 use glam::{DVec2, DVec3};
 
 use super::ForwardError;
 use crate::rough_plan::{
-    locate::{RigProfile, ViewPose},
-    photometry::{CalibrationFrames, LinearImage},
+    locate::{CameraBasis, Projection, RigProfile, ViewPose},
+    photometry::{LinearImage, ViewCalibration},
     shape::RoughMesh,
 };
 
@@ -62,25 +77,112 @@ impl PanelGeom {
             && self.size_mm.iter().all(|s| s.is_finite() && *s > 0.0)
     }
 
+    /// The axes and centre, ready for repeated ray tests; `None` for a zero normal.
+    fn prepared(&self) -> Option<PanelAxes> {
+        let (across, up, normal) = self.axes()?;
+        Some(PanelAxes {
+            across,
+            up,
+            normal,
+            centre: DVec3::from_array(self.centre),
+            size_mm: self.size_mm,
+        })
+    }
+
     /// Where the ray `origin + t dir` meets the panel's front face: `(t, point)`. `None` when
     /// it travels away from the panel, parallel to it, or misses the rectangle.
     #[must_use]
     pub fn hit(&self, origin: DVec3, dir: DVec3) -> Option<(f64, DVec3)> {
-        let (across, up, normal) = self.axes()?;
-        let denom = dir.dot(normal);
+        self.prepared()?.hit(origin, dir)
+    }
+}
+
+/// A panel's unit axes and centre, built once per view for the many rays of a trace.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PanelAxes {
+    across: DVec3,
+    up: DVec3,
+    normal: DVec3,
+    centre: DVec3,
+    size_mm: [f64; 2],
+}
+
+impl PanelAxes {
+    /// As [`PanelGeom::hit`].
+    fn hit(&self, origin: DVec3, dir: DVec3) -> Option<(f64, DVec3)> {
+        let denom = dir.dot(self.normal);
         if denom >= -1e-12 {
             return None;
         }
-        let centre = DVec3::from_array(self.centre);
-        let t = (centre - origin).dot(normal) / denom;
+        let t = (self.centre - origin).dot(self.normal) / denom;
         if t <= 1e-9 {
             return None;
         }
         let point = origin + dir * t;
-        let rel = point - centre;
-        (rel.dot(across).abs() <= 0.5 * self.size_mm[0]
-            && rel.dot(up).abs() <= 0.5 * self.size_mm[1])
+        let rel = point - self.centre;
+        (rel.dot(self.across).abs() <= 0.5 * self.size_mm[0]
+            && rel.dot(self.up).abs() <= 0.5 * self.size_mm[1])
             .then_some((t, point))
+    }
+}
+
+/// The constants of one rig view that every path of the trace needs: the camera basis and
+/// the panel axes. Built once per view, with the same arithmetic as [`ViewPose::pixel_ray`] and
+/// [`ViewPose::project`], which rebuild the basis at every call.
+#[derive(Debug, Clone, Copy)]
+pub struct ViewFrame {
+    basis: CameraBasis,
+    position: DVec3,
+    principal: DVec2,
+    projection: Projection,
+    panel: Option<PanelAxes>,
+}
+
+impl ViewFrame {
+    /// The frame of view `view`, `None` when the rig has no such view.
+    pub(super) fn new(rig: &RigProfile, lighting: &RigLighting, view: usize) -> Option<Self> {
+        let pose = rig.views.get(view)?;
+        let panel = match &lighting.model {
+            LightModel::Backlight { per_view, .. } => {
+                per_view.get(view).and_then(PanelGeom::prepared)
+            }
+            LightModel::UniformSurround => None,
+        };
+        Some(Self {
+            basis: pose.basis(),
+            position: pose.position_vec(),
+            principal: DVec2::from_array(pose.principal_point),
+            projection: pose.projection,
+            panel,
+        })
+    }
+
+    /// The ray through `pixel` in the rig frame (as [`ViewPose::pixel_ray`]).
+    pub(super) fn pixel_ray(&self, pixel: DVec2) -> (DVec3, DVec3) {
+        let offset = pixel - self.principal;
+        let lateral = self.basis.right * offset.x + self.basis.down * offset.y;
+        match self.projection {
+            Projection::Pinhole { focal_px } => (
+                self.position,
+                (lateral + self.basis.forward * focal_px).normalize(),
+            ),
+            Projection::Orthographic { px_per_mm } => {
+                (self.position + lateral / px_per_mm, self.basis.forward)
+            }
+        }
+    }
+
+    /// The pixel a rig-frame point lands on (as [`ViewPose::project`]).
+    fn project(&self, point: DVec3) -> Option<DVec2> {
+        let rel = point - self.position;
+        let lateral = DVec2::new(rel.dot(self.basis.right), rel.dot(self.basis.down));
+        match self.projection {
+            Projection::Pinhole { focal_px } => {
+                let depth = rel.dot(self.basis.forward);
+                (depth > 1e-9).then(|| self.principal + lateral * (focal_px / depth))
+            }
+            Projection::Orthographic { px_per_mm } => Some(self.principal + lateral * px_per_mm),
+        }
     }
 }
 
@@ -165,6 +267,23 @@ impl WhiteFrame {
         reference_rgb: [f64; 3],
         max_side: usize,
     ) -> Result<Self, ForwardError> {
+        Self::from_corrected_pixels(
+            corrected.width,
+            corrected.height,
+            &corrected.pixels,
+            reference_rgb,
+            max_side,
+        )
+    }
+
+    /// [`from_corrected`](Self::from_corrected) for the pixels of the corrected image alone.
+    fn from_corrected_pixels(
+        w: usize,
+        h: usize,
+        pixels: &[[f32; 3]],
+        reference_rgb: [f64; 3],
+        max_side: usize,
+    ) -> Result<Self, ForwardError> {
         if !reference_rgb.iter().all(|r| r.is_finite() && *r > 0.0) {
             return Err(ForwardError::BadLighting(
                 "white frame: the reference RGB must be positive".to_owned(),
@@ -175,8 +294,7 @@ impl WhiteFrame {
                 "white frame: max_side must be at least 1".to_owned(),
             ));
         }
-        let (w, h) = (corrected.width, corrected.height);
-        if w == 0 || h == 0 || corrected.pixels.len() != w * h {
+        if w == 0 || h == 0 || pixels.len() != w * h {
             return Err(ForwardError::BadLighting(
                 "white frame: empty or inconsistent image".to_owned(),
             ));
@@ -187,7 +305,7 @@ impl WhiteFrame {
         let mut count = vec![0_u32; nw * nh];
         for y in 0..h {
             for x in 0..w {
-                let p = corrected.pixels[y * w + x];
+                let p = pixels[y * w + x];
                 let cell = (y / factor) * nw + x / factor;
                 for c in 0..3 {
                     sum[cell][c] += f64::from(p[c].max(0.0)) / reference_rgb[c];
@@ -215,25 +333,31 @@ impl WhiteFrame {
     ///
     /// # Errors
     ///
-    /// [`ForwardError::Photometry`] when the frames are missing or differ in size, else as
+    /// [`ForwardError::Photometry`] when the mean white and dark frames differ in size, else as
     /// [`from_corrected`](Self::from_corrected).
     pub fn from_calibration(
-        frames: &CalibrationFrames,
+        calibration: &ViewCalibration,
         reference_rgb: [f64; 3],
         max_side: usize,
     ) -> Result<Self, ForwardError> {
-        let photometry = |e: crate::rough_plan::photometry::PhotometryError| {
-            ForwardError::Photometry(format!("{e:?}"))
-        };
-        let (mut white, _) = frames.mean_white().map_err(photometry)?;
-        let (dark, _) = frames.mean_dark().map_err(photometry)?;
-        white.require_same_size(&dark).map_err(photometry)?;
-        for (w, d) in white.pixels.iter_mut().zip(&dark.pixels) {
-            for c in 0..3 {
-                w[c] = (w[c] - d[c]).max(0.0);
-            }
-        }
-        Self::from_corrected(&white, reference_rgb, max_side)
+        let (white, _) = calibration.mean_white();
+        let (dark, _) = calibration.mean_dark();
+        white
+            .require_same_size(dark)
+            .map_err(ForwardError::Photometry)?;
+        let corrected: Vec<[f32; 3]> = white
+            .pixels
+            .iter()
+            .zip(&dark.pixels)
+            .map(|(w, d)| [0, 1, 2].map(|c| (w[c] - d[c]).max(0.0)))
+            .collect();
+        Self::from_corrected_pixels(
+            white.width,
+            white.height,
+            &corrected,
+            reference_rgb,
+            max_side,
+        )
     }
 
     /// The mean level over the frame, per channel.
@@ -364,7 +488,8 @@ impl RigLighting {
         self
     }
 
-    /// Checks the panels and the white frames.
+    /// Checks the panels. The white frames are checked against the camera images of the views
+    /// that are traced by [`validate_white_frames`](Self::validate_white_frames).
     ///
     /// # Errors
     ///
@@ -402,8 +527,8 @@ impl RigLighting {
         }
     }
 
-    /// Whether the holder blocks the ray before distance `max_t`.
-    fn blocked(&self, origin: DVec3, dir: DVec3, max_t: f64) -> bool {
+    /// Whether the holder blocks the ray before distance `max_t` (rig frame).
+    pub(super) fn blocked(&self, origin: DVec3, dir: DVec3, max_t: f64) -> bool {
         self.holder.as_ref().is_some_and(|holder| {
             let (lo, hi) = holder.bounds();
             holder
@@ -412,14 +537,63 @@ impl RigLighting {
         })
     }
 
+    /// Checks that every white frame of the requested views describes a photo of the size of
+    /// that view's camera image: the level image is read at the camera's pixel coordinates, so a
+    /// frame of another size would be shifted or flagged at the far edge without any message.
+    ///
+    /// # Errors
+    ///
+    /// [`ForwardError::BadLighting`] for a view whose white frame has another photo size than
+    /// the view's `image_size`.
+    pub fn validate_white_frames(
+        &self,
+        rig: &RigProfile,
+        views: &[usize],
+    ) -> Result<(), ForwardError> {
+        let LightModel::Backlight { white, .. } = &self.model else {
+            return Ok(());
+        };
+        for &view in views {
+            let (Some(pose), Some(Some(frame))) = (rig.views.get(view), white.get(view)) else {
+                continue;
+            };
+            let size = [pose.image_size[0] as usize, pose.image_size[1] as usize];
+            if frame.full_size != size {
+                return Err(ForwardError::BadLighting(format!(
+                    "the white frame of view {} is of a {}x{} photo, the camera image is {}x{}",
+                    view + 1,
+                    frame.full_size[0],
+                    frame.full_size[1],
+                    size[0],
+                    size[1]
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// The light of an exit ray of view `view`, from `origin` along the unit `dir` (rig frame),
     /// relative, channel by channel, to the level `own_level` at the camera ray's own pixel.
     ///
     /// A pixel whose own level is zero in any channel has no defined transmittance in that
     /// channel (the white frame is black there), so its light is dark.
+    #[cfg(test)]
     pub(super) fn exit_light(
         &self,
         rig: &RigProfile,
+        view: usize,
+        origin: DVec3,
+        dir: DVec3,
+        own_level: [f64; 3],
+    ) -> ExitLight {
+        let view_frame = ViewFrame::new(rig, self, view);
+        self.exit_light_in(view_frame.as_ref(), view, origin, dir, own_level)
+    }
+
+    /// [`exit_light`](Self::exit_light) for a view whose constants are already built.
+    pub(super) fn exit_light_in(
+        &self,
+        view_frame: Option<&ViewFrame>,
         view: usize,
         origin: DVec3,
         dir: DVec3,
@@ -433,26 +607,27 @@ impl RigLighting {
                     ExitLight::GREY
                 }
             }
-            LightModel::Backlight { per_view, white } => {
-                let Some((t, point)) = per_view.get(view).and_then(|p| p.hit(origin, dir)) else {
+            LightModel::Backlight { white, .. } => {
+                let Some((t, point)) = view_frame
+                    .and_then(|f| f.panel.as_ref())
+                    .and_then(|panel| panel.hit(origin, dir))
+                else {
                     return ExitLight::DARK;
                 };
                 if self.blocked(origin, dir, t) {
                     return ExitLight::DARK;
                 }
-                let Some(frame) = white.get(view).and_then(Option::as_ref) else {
+                let Some(white_frame) = white.get(view).and_then(Option::as_ref) else {
                     return ExitLight::GREY;
                 };
                 if own_level.iter().any(|&level| level <= 1e-12) {
                     return ExitLight::DARK;
                 }
-                let seen = rig
-                    .views
-                    .get(view)
-                    .and_then(|pose| pose.project(point))
-                    .and_then(|px| frame.level_at(px.x, px.y));
+                let seen = view_frame
+                    .and_then(|v| v.project(point))
+                    .and_then(|px| white_frame.level_at(px.x, px.y));
                 let flagged = seen.is_none();
-                let level = seen.unwrap_or_else(|| frame.mean.map(f64::from));
+                let level = seen.unwrap_or_else(|| white_frame.mean.map(f64::from));
                 ExitLight {
                     ratio: [
                         level[0] / own_level[0],

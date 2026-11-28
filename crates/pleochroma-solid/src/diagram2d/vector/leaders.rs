@@ -164,17 +164,29 @@ impl TextBox {
 }
 
 /// `a . b`.
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "runs per label in the browser, where wasm32 has no fused multiply-add and `mul_add` is a library call; a fused form would also move the coordinates in the last bit"
+)]
 const fn dot(a: (f32, f32), b: (f32, f32)) -> f32 {
     a.0 * b.0 + a.1 * b.1
 }
 
 /// Twice the signed area of the triangle `origin`, `a`, `b`: positive when `b` lies to the left
 /// of `origin -> a` in the drawing's own axes.
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "runs per label in the browser, where wasm32 has no fused multiply-add and `mul_add` is a library call; a fused form would also move the coordinates in the last bit"
+)]
 const fn orientation(origin: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
     (a.0 - origin.0) * (b.1 - origin.1) - (a.1 - origin.1) * (b.0 - origin.0)
 }
 
 /// The point `distance` along the unit `direction` from `origin`.
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "runs per label in the browser, where wasm32 has no fused multiply-add and `mul_add` is a library call; a fused form would also move the coordinates in the last bit"
+)]
 const fn along_ray(origin: (f32, f32), direction: (f32, f32), distance: f32) -> (f32, f32) {
     (
         origin.0 + direction.0 * distance,
@@ -238,6 +250,10 @@ const fn reach_fraction(reach: f32, along: f32) -> f32 {
 
 /// The leader from `anchor` to a label centred on `centre` (`half` its box's half size), stopping
 /// `gap` short of the box. `None` when `anchor` lies within that.
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "runs per label in the browser, where wasm32 has no fused multiply-add and `mul_add` is a library call; a fused form would also move the coordinates in the last bit"
+)]
 const fn leader_ends(
     anchor: (f32, f32),
     centre: (f32, f32),

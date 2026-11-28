@@ -9,7 +9,7 @@
 //! where to stop.
 //!
 //! [`Design::girdle_level`] reads it off the finished stone. The girdle faces are the facets of
-//! the girdle tiers (`|angle| = 90`). A corner of a girdle face that lies on a crown facet is on
+//! the girdle tiers ([`is_girdle_angle`]). A corner of a girdle face that lies on a crown facet is on
 //! the girdle's top edge, one that lies on a pavilion facet on its bottom edge. Heights are
 //! measured along the stone's axis, `y` (the line `x = z = 0`).
 //!
@@ -38,16 +38,25 @@
 //! girdle, and so does a pavilion tier through a bottom line corner that far above the lowest one.
 //! The girdle is level when no tier does: every top line corner lies within the tolerance of the
 //! highest, and every bottom line corner within it of the lowest.
+//!
+//! # Thickness
+//!
+//! A girdle is as thick at a corner as that corner's top line height over its bottom line
+//! height, both read at the same place round the girdle (the same position seen from above,
+//! within [`corner_resolution`]). [`GirdleLevel::thickness`] is the thinnest and the thickest of
+//! those. The lowest top line corner over the highest bottom line corner
+//! ([`GirdleLevel::thickness_range`]) pairs corners that may stand on opposite sides of the
+//! stone: it is a bound, not a thickness anyone can measure.
 
 use super::{
-    ConstraintTier, Design, cutting_order::flat_cutting_order, girdle_band::corner_resolution,
-    hinge::tier_plane_ranges,
+    Design, cutting_order::flat_cutting_order, girdle_band::corner_resolution,
+    hinge::tier_plane_ranges, is_girdle_angle,
 };
 use glam::DVec3;
 use pleochroma::geometry::{
     meet_solver::SolvedTier,
     plane::tier_is_crown_side,
-    stone_metrics::{SolidStatus, build_solid_mesh_and_measure},
+    stone_metrics::{SolidMesh, SolidMetrics, SolidStatus, build_solid_mesh_and_measure},
 };
 use std::collections::BTreeSet;
 
@@ -76,6 +85,11 @@ pub struct GirdleLevel {
     /// The lowest and the highest line corner of the girdle's bottom edge (where pavilion facets
     /// meet the girdle faces), as heights along the stone's axis, in design units.
     pub bottom: (f64, f64),
+    /// The thinnest and the thickest girdle at a line corner, in design units: the top line
+    /// height over the bottom line height at the same place round the girdle, over every
+    /// place where both stand on a line corner (see the module docs, "Thickness"). When no
+    /// place has both, [`Self::thickness_range`], which bounds every such pair.
+    pub thickness: (f64, f64),
     /// The stone's width, in design units: the
     /// [`pleochroma::geometry::stone_metrics::SolidMetrics::width_axis`] the proportions (and
     /// the millimetre scale, `crate::yield_metrics::mm_per_unit`) are read against.
@@ -88,9 +102,13 @@ pub struct GirdleLevel {
 }
 
 impl GirdleLevel {
-    /// The range the girdle band's thickness lies in at its line corners: from the lowest top line
-    /// corner over the highest bottom one to the highest top line corner over the lowest bottom
-    /// one. Both ends are the same on a level girdle cut to one exact line above and below.
+    /// The bounds of the girdle band's thickness at its line corners: the lowest top line
+    /// corner over the highest bottom one, and the highest top line corner over the lowest
+    /// bottom one. Both are the same on a level girdle cut to one exact line above and below.
+    ///
+    /// The ends pair corners that need not be the same place round the girdle, so the lower
+    /// bound can read thinner than any corner is. [`Self::thickness`] is the thickness a
+    /// corner has; this is the bound around it.
     #[must_use]
     pub const fn thickness_range(&self) -> (f64, f64) {
         (self.top.0 - self.bottom.1, self.top.1 - self.bottom.0)
@@ -118,8 +136,8 @@ type Plane = (DVec3, f64);
 /// One crown or pavilion facet plane: the tier that cut it, and the plane.
 type FacetPlane = (usize, Plane);
 
-/// One line corner of a girdle edge: its height and the tiers whose facets pass through it.
-type EdgeCorner = (f64, Vec<usize>);
+/// One line corner of a girdle edge: the corner and the tiers whose facets pass through it.
+type EdgeCorner = (DVec3, Vec<usize>);
 
 /// The planes of a stone sorted by what they are, for the girdle: its girdle faces (with their
 /// index into the stone's planes), its crown facets and its pavilion facets.
@@ -143,7 +161,7 @@ impl Design {
     /// pavilion facet (there is no girdle line to judge then).
     #[must_use]
     pub fn girdle_level(&self, solved: &[SolvedTier]) -> Option<GirdleLevel> {
-        if solved.len() != self.tiers.len() || !self.tiers.iter().any(ConstraintTier::is_girdle) {
+        if !self.has_girdle_to_read(solved) {
             return None;
         }
         let planes = self.planes_from_solved(solved);
@@ -151,14 +169,42 @@ impl Design {
         else {
             return None;
         };
+        self.girdle_level_in(solved, &planes, &mesh, &metrics)
+    }
+
+    /// Whether `solved` is aligned with the tiers and one of them is a girdle tier.
+    fn has_girdle_to_read(&self, solved: &[SolvedTier]) -> bool {
+        solved.len() == self.tiers.len()
+            && self
+                .tiers
+                .iter()
+                .any(|tier| is_girdle_angle(tier.angle_deg))
+    }
+
+    /// [`Self::girdle_level`] over a stone the caller has already built: `planes` is this
+    /// design's [`Self::planes_from_solved`] of `solved`, `mesh` the closed solid they bound
+    /// and `metrics` its measures (`build_solid_mesh_and_measure`). Nothing is built again.
+    ///
+    /// `None` as [`Self::girdle_level`] gives it, except that the stone is closed.
+    #[must_use]
+    pub fn girdle_level_in(
+        &self,
+        solved: &[SolvedTier],
+        planes: &[(DVec3, f64)],
+        mesh: &SolidMesh,
+        metrics: &SolidMetrics,
+    ) -> Option<GirdleLevel> {
+        if !self.has_girdle_to_read(solved) {
+            return None;
+        }
         let width = metrics.width_axis;
         if !(width.is_finite() && width > 0.0) {
             return None;
         }
         // The planes go through `f32`, so a corner where four planes meet lies on the fourth only
         // to within the mesh's resolution.
-        let resolution = corner_resolution(&planes);
-        let sorted = self.girdle_planes(solved, &planes);
+        let resolution = corner_resolution(planes);
+        let sorted = self.girdle_planes(solved, planes);
 
         let mut top: Vec<EdgeCorner> = Vec::new();
         let mut bottom: Vec<EdgeCorner> = Vec::new();
@@ -169,26 +215,28 @@ impl Design {
             for corner in line_corners(ring, *plane, wall, &sorted, resolution) {
                 let on_crown = tiers_through(&sorted.crown, corner, resolution);
                 if !on_crown.is_empty() {
-                    top.push((corner.y, on_crown));
+                    top.push((corner, on_crown));
                 }
                 let on_pavilion = tiers_through(&sorted.pavilion, corner, resolution);
                 if !on_pavilion.is_empty() {
-                    bottom.push((corner.y, on_pavilion));
+                    bottom.push((corner, on_pavilion));
                 }
             }
         }
         let top_range = height_range(&top)?;
         let bottom_range = height_range(&bottom)?;
+        let thickness = corner_thickness(&top, &bottom, resolution)
+            .unwrap_or((top_range.0 - bottom_range.1, top_range.1 - bottom_range.0));
 
         let tolerance = GIRDLE_LEVEL_TOLERANCE_FRACTION * width;
         let mut cutting: BTreeSet<usize> = BTreeSet::new();
-        for (height, tiers) in &top {
-            if *height < top_range.1 - tolerance {
+        for (corner, tiers) in &top {
+            if corner.y < top_range.1 - tolerance {
                 cutting.extend(tiers.iter().copied());
             }
         }
-        for (height, tiers) in &bottom {
-            if *height > bottom_range.0 + tolerance {
+        for (corner, tiers) in &bottom {
+            if corner.y > bottom_range.0 + tolerance {
                 cutting.extend(tiers.iter().copied());
             }
         }
@@ -199,6 +247,7 @@ impl Design {
         Some(GirdleLevel {
             top: top_range,
             bottom: bottom_range,
+            thickness,
             width,
             cut_in,
         })
@@ -219,7 +268,7 @@ impl Design {
                 let Some(&plane) = planes.get(index) else {
                     continue;
                 };
-                if tier.is_girdle() {
+                if is_girdle_angle(tier.angle_deg) {
                     sorted.walls.push((index, plane));
                 } else if tier_is_crown_side(tier.angle_deg) {
                     sorted.crown.push((tier_index, plane));
@@ -310,11 +359,32 @@ fn tiers_through(facets: &[FacetPlane], corner: DVec3, resolution: f64) -> Vec<u
 fn height_range(corners: &[EdgeCorner]) -> Option<(f64, f64)> {
     let low = corners
         .iter()
-        .map(|&(height, _)| height)
+        .map(|(corner, _)| corner.y)
         .fold(f64::INFINITY, f64::min);
     let high = corners
         .iter()
-        .map(|&(height, _)| height)
+        .map(|(corner, _)| corner.y)
         .fold(f64::NEG_INFINITY, f64::max);
     (low <= high).then_some((low, high))
+}
+
+/// The thinnest and the thickest girdle at a corner: the height of each `top` line corner
+/// over the height of every `bottom` line corner at the same place seen from above (within
+/// `resolution`). `None` when no top corner has a bottom corner under it.
+fn corner_thickness(
+    top: &[EdgeCorner],
+    bottom: &[EdgeCorner],
+    resolution: f64,
+) -> Option<(f64, f64)> {
+    let mut range: Option<(f64, f64)> = None;
+    for (upper, _) in top {
+        for (lower, _) in bottom {
+            if (upper.x - lower.x).hypot(upper.z - lower.z) <= resolution {
+                let gap = upper.y - lower.y;
+                range =
+                    Some(range.map_or((gap, gap), |(thin, thick)| (thin.min(gap), thick.max(gap))));
+            }
+        }
+    }
+    range
 }

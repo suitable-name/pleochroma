@@ -1,8 +1,32 @@
 use super::{
-    GpuFacetPlane, PLANE_REPUBLISH_EPSILON, frame_files_masts, frame_is_superseded,
-    planes_equal_within,
+    GpuFacetPlane, PLANE_REPUBLISH_EPSILON, cache_accepts, frame_files_masts, frame_is_superseded,
+    planes_equal_within, store_solved,
 };
 use glam::Vec3;
+use std::sync::{Arc, Mutex};
+
+/// The cache never moves backwards: a late frame of generation 8 must not overwrite the masts a
+/// finish-only edit re-stamped to generation 9, while a newer or equal generation is filed.
+#[test]
+fn a_late_frame_never_moves_the_cache_generation_backwards() {
+    assert!(cache_accepts(None, 0));
+    assert!(cache_accepts(Some(8), 9));
+    assert!(cache_accepts(Some(9), 9));
+    assert!(!cache_accepts(Some(9), 8));
+
+    let cache = Arc::new(Mutex::new(Some((9_u64, Vec::new()))));
+    let stamp = || {
+        cache
+            .lock()
+            .expect("the cache locks")
+            .as_ref()
+            .map(|(generation, _)| *generation)
+    };
+    store_solved(true, 8, Vec::new(), &cache);
+    assert_eq!(stamp(), Some(9));
+    store_solved(true, 10, Vec::new(), &cache);
+    assert_eq!(stamp(), Some(10));
+}
 
 /// A few dozen planes with unit normals spread over yaw/pitch angles.
 fn sample_planes() -> Vec<GpuFacetPlane> {

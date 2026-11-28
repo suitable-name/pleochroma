@@ -58,7 +58,7 @@ pub(super) fn integrate_rgb(mut spectrum: impl FnMut(f32) -> f32) -> Vec3 {
         let wavelength = f32::from(step).mul_add(5.0, 380.0);
         xyz += Vec3::from_array(cie_1931_cmf(wavelength)) * spectrum(wavelength) * 5.0;
     }
-    ColorSpace::Srgb.xyz_to_linear(xyz / 106.856)
+    ColorSpace::Srgb.xyz_to_linear(xyz / crate::color::cie1931::CIE_1931_Y_INTEGRAL_5NM)
 }
 
 pub(super) fn illuminant(environment: EnvironmentSource<'_>, wavelength: f32) -> f32 {
@@ -197,7 +197,9 @@ pub fn bin_weights(environment: EnvironmentSource<'_>) -> [Vec3; ABSORPTION_BINS
         xyz[bin_of(step)] +=
             Vec3::from_array(cie_1931_cmf(wavelength)) * illuminant(environment, wavelength) * 5.0;
     }
-    let rgb = xyz.map(|bin| ColorSpace::Srgb.xyz_to_linear(bin / 106.856));
+    let rgb = xyz.map(|bin| {
+        ColorSpace::Srgb.xyz_to_linear(bin / crate::color::cie1931::CIE_1931_Y_INTEGRAL_5NM)
+    });
     let white = rgb.iter().copied().sum::<Vec3>();
     let share = |value: f32, total: f32| if total > 1.0e-6 { value / total } else { 0.0 };
     rgb.map(|bin| {

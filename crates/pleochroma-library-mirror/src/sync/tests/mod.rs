@@ -199,8 +199,8 @@ fn a_new_design_is_saved_with_its_attachment() {
     let full = guard
         .search_diagrams(
             "",
-            "All",
-            "All",
+            None,
+            None,
             &pleochroma_vault::model::filter::RangeFilter::default(),
         )
         .unwrap();
@@ -241,8 +241,8 @@ fn a_synced_designs_citation_and_shape_category_fields_are_saved_locally() {
     let items = guard
         .search_diagrams(
             "",
-            "All",
-            "All",
+            None,
+            None,
             &pleochroma_vault::model::filter::RangeFilter::default(),
         )
         .unwrap();
@@ -254,6 +254,53 @@ fn a_synced_designs_citation_and_shape_category_fields_are_saved_locally() {
     assert_eq!(full.pdf_file.as_deref(), Some("2002SSCMasters.pdf"));
     assert_eq!(full.gem_file.as_deref(), Some("USFG-SSC-2020-Novice-1.gem"));
     assert_eq!(full.shape_category.as_deref(), Some("5"));
+    drop(guard);
+    std::fs::remove_file(&path).ok();
+}
+
+/// The tool of a concave row and the concave counts come from the record, not from the summary,
+/// the tool line or the row's index text.
+#[test]
+fn a_synced_concave_designs_tool_and_counts_are_read_from_the_record() {
+    let (db, path) = temp_db();
+    let mut record = design_record(1, "Dimpled Round", "https://example.test/1", "v1");
+    record.angle_settings[0].tool = Some("Ball 6mm".to_string());
+    record.angle_settings[0].tool_line = Some("Ball 6 mm, stroke 2 mm".to_string());
+    record.concave_tiers = 1;
+    record.concave_facets = 4;
+    // The summary of a planar design (its count of concave tiers is 0): the sync must not use it.
+    let summary = design_summary(1, "Dimpled Round", "https://example.test/1", "v1");
+    let transport = FakeTransport::new(vec![summary], vec![record]);
+
+    let outcome = run_mirror_sync(
+        &db,
+        &transport,
+        "remote-library:w",
+        MirrorOptions::default(),
+        &AtomicBool::new(false),
+        |_| {},
+    );
+    assert!(matches!(outcome, MirrorOutcome::Completed(c) if c.new_count == 1));
+
+    let guard = db.lock().unwrap();
+    let concave = guard
+        .search_diagrams(
+            "",
+            None,
+            None,
+            &pleochroma_vault::model::filter::RangeFilter {
+                has_concave: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(concave.len(), 1, "the design is stored as a concave one");
+    let full = guard.get_diagram_full(concave[0].id).unwrap().unwrap();
+    assert_eq!(
+        full.angle_settings[0].tool.as_deref(),
+        Some("Ball 6mm"),
+        "the whole tool name, not the first word of the tool line"
+    );
     drop(guard);
     std::fs::remove_file(&path).ok();
 }
@@ -315,8 +362,9 @@ fn a_changed_design_is_refetched_and_updated_in_place() {
     );
 
     // The remote design's L/W ratio changed, so the summary hash moves (see `design_summary`).
-    let summary_v2 = design_summary(1, "Round Brilliant", "https://example.test/1", "v2-updated");
-    let record_v2 = design_record(1, "Round Brilliant", "https://example.test/1", "v2-updated");
+    // The ratio is a number: the catalogue's REAL column stores text that is not one as NULL.
+    let summary_v2 = design_summary(1, "Round Brilliant", "https://example.test/1", "1.35");
+    let record_v2 = design_record(1, "Round Brilliant", "https://example.test/1", "1.35");
     let transport_v2 = FakeTransport::new(vec![summary_v2], vec![record_v2]);
 
     let outcome = run_mirror_sync(
@@ -337,8 +385,8 @@ fn a_changed_design_is_refetched_and_updated_in_place() {
     let items = guard
         .search_diagrams(
             "",
-            "All",
-            "All",
+            None,
+            None,
             &pleochroma_vault::model::filter::RangeFilter::default(),
         )
         .unwrap();
@@ -347,7 +395,7 @@ fn a_changed_design_is_refetched_and_updated_in_place() {
         1,
         "must update the existing row, not add a second one"
     );
-    assert_eq!(items[0].lw_ratio.as_deref(), Some("v2-updated"));
+    assert_eq!(items[0].lw_ratio.as_deref(), Some("1.35"));
     drop(guard);
     std::fs::remove_file(&path).ok();
 }
@@ -452,8 +500,8 @@ fn an_oversized_attachment_is_skipped_but_the_design_is_still_saved() {
     let items = guard
         .search_diagrams(
             "",
-            "All",
-            "All",
+            None,
+            None,
             &pleochroma_vault::model::filter::RangeFilter::default(),
         )
         .unwrap();
@@ -548,8 +596,8 @@ fn a_design_whose_connection_could_not_be_recovered_is_skipped_but_the_rest_of_t
     let items = guard
         .search_diagrams(
             "",
-            "All",
-            "All",
+            None,
+            None,
             &pleochroma_vault::model::filter::RangeFilter::default(),
         )
         .unwrap();
@@ -616,8 +664,8 @@ fn a_multi_page_mirror_reaches_designs_beyond_the_first_page() {
     let items = guard
         .search_diagrams(
             "",
-            "All",
-            "All",
+            None,
+            None,
             &pleochroma_vault::model::filter::RangeFilter::default(),
         )
         .unwrap();

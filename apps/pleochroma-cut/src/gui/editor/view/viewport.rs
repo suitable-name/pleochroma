@@ -12,7 +12,7 @@ use super::{
     state::EditorState,
 };
 use crate::{
-    CuttingModeModel, EditorModel, MainWindow, SolidPreviewModel, TiltModel,
+    EditorModel, MainWindow, SolidPreviewModel, TiltModel,
     bridge::{
         render_effects::surface_table,
         render_thread::{PlanesOwner, RenderContext},
@@ -22,12 +22,10 @@ use crate::{
         render::{
             camera_lighting::{contained_request_size, device_pixels, view_mode_index},
             fit_view::{self, auto_frame_distance},
+            pose_camera::solid_camera,
         },
         render_jobs::view::session::{EndReason, end},
-        solid_preview::{
-            cut_slider,
-            preview_state::{CameraPose, SolidPreviewState},
-        },
+        solid_preview::{cut_slider, preview_state::SolidPreviewState},
         tutorial_events::raise,
     },
 };
@@ -68,37 +66,17 @@ fn scaled_viewport_size(ui: &MainWindow) -> (u32, u32) {
     )
 }
 
-/// The Live Render tab's viewport size in PHYSICAL pixels, from
-/// `SolidPreviewModel.live_viewport_width`/`live_viewport_height` (pushed by
-/// `gem_viewport.slint`), scaled as in [`scaled_viewport_size`].
-fn scaled_live_viewport_size(ui: &MainWindow) -> (u32, u32) {
-    let scale = ui.window().scale_factor();
-    (
-        device_pixels(ui.global::<SolidPreviewModel>().get_live_viewport_width() * scale),
-        device_pixels(ui.global::<SolidPreviewModel>().get_live_viewport_height() * scale),
-    )
-}
-
 /// The size, in physical pixels, a planned or redrawn solid frame is requested at.
 ///
-/// The frame lands in the ONE shared `SolidPreviewModel.image`, which both the Edit
-/// viewport and the Live Render tab show (`image-fit: contain`). While the Live tab is up
-/// (`render_view_tab == 0`) the Edit viewport is not mounted, so its size is stale. A frame
-/// sized from it would be scaled up into the Live tab, and its straight edges would cut the
-/// gem. The Live tab therefore requests its own size, un-letterboxed: it always shows the
-/// flat Solid raster, never the traced image. Cutting mode is the exception, since its
-/// full-window screen sizes the render through the Edit properties whatever tab is below.
-///
-/// Same rule as the Live branch of `camera_lighting::resubmit_at_current_pose`. Edit-tab
-/// callers get [`contained_request_size`] over the Edit viewport.
+/// The frame lands in the one `SolidPreviewModel.image` the design viewport shows
+/// (`image-fit: contain`), so it is sized from that viewport's one size, letterboxed to the
+/// render size's aspect ratio in the traced modes ([`contained_request_size`]). Same rule as
+/// `camera_lighting::resubmit_at_current_pose`.
 pub(in crate::gui::editor) fn planned_frame_size(
     ui: &MainWindow,
     view_mode: u8,
     render_size: (u32, u32),
 ) -> (u32, u32) {
-    if ui.get_render_view_tab() == 0 && !ui.global::<CuttingModeModel>().get_open() {
-        return scaled_live_viewport_size(ui);
-    }
     contained_request_size(view_mode, scaled_viewport_size(ui), render_size)
 }
 
@@ -200,7 +178,7 @@ fn refresh_viewport(
     }
     ctx.dirty = true;
     let design_gear = ctx.design_gear;
-    // Live Render shows a "Cut: ..." pill only while the picture is the editor's design.
+    // The picture shows a "Cut: ..." pill only while the picture is the editor's design.
     crate::gui::editor::push_viewport_owner(ui, ctx.planes_owner);
     let stone = StoneGeometryBuf {
         planes: ctx.active_planes.as_ref().clone(),
@@ -213,19 +191,8 @@ fn refresh_viewport(
     // `camera_lighting::resubmit_at_current_pose` does for camera drags and view-mode
     // switches (see `contained_request_size`).
     let size = planned_frame_size(ui, view_mode, (ctx.width, ctx.height));
-    preview_state.request_redraw_geometry(
-        stone,
-        CameraPose {
-            roll: ctx.camera_roll,
-            yaw: ctx.yaw,
-            pitch: ctx.pitch,
-            distance: ctx.distance,
-            pan: ctx.camera_pan,
-        },
-        size,
-        view_mode,
-        design_gear,
-    );
+    // The camera the Solid raster draws with: a Stone Pose turns it (`pose_camera`).
+    preview_state.request_redraw_geometry(stone, solid_camera(&ctx), size, view_mode, design_gear);
     drop(ctx);
 
     // Cache this solve's masts, so the next edit's `submit_preview_replan` can chain a
@@ -345,17 +312,21 @@ pub(in crate::gui::editor) fn refresh_all_now(
     });
 }
 
-/// Gives the shared viewport back to the editor's design when the Edit sub-tab is entered
-/// while a Library selection or a job view owns it (see
+/// Gives the shared viewport back to the editor's design when the cutter asks for it
+/// (`edit_view_entered`) while a Library selection or a job view owns it (see
 /// [`RenderContext::may_claim_active_planes`]).
-/// Does nothing when the editor already owns the viewport or has no design. Otherwise it
-/// runs the same refresh as a "Solve" click, which also restores the editor's material and
-/// panel.
+/// Does nothing without a design. With the Library row or the job on the picture it runs the
+/// same refresh as a "Solve" click, which also restores the editor's material and panel.
+///
+/// When the editor's design is on the picture already, a clicked row may still be held back
+/// (`ViewportModel.view_only_reason`) with its planes on their way: the reason is cleared, and
+/// those planes are turned down so they do not take the picture when they land
+/// (`gui::library::detail::decline_picture_of`).
 ///
 /// One case needs no refresh: a design that has just landed (New, Open, Load Selected) and
 /// whose first solve is still on its way. That solve claims the viewport itself, so a refresh
-/// here would only solve the same design a second time. The Edit view is shown for every
-/// landing, which is when this case comes up (`gui::editor::landing`).
+/// here would only solve the same design a second time. The Design place is shown for every
+/// landing that shows it, which is when this case comes up (`gui::editor::landing`).
 pub(in crate::gui::editor) fn reclaim_viewport_for_editor(
     ui: &MainWindow,
     render_ctx: &Arc<Mutex<crate::bridge::render_thread::RenderContext>>,
@@ -363,23 +334,43 @@ pub(in crate::gui::editor) fn reclaim_viewport_for_editor(
     solid_last_solved: &SolidLastSolved,
     state: &EditorState,
 ) {
-    // Entering the Edit view while a job's view shows ends that view (it restores the cutter's
+    // Handing the picture back to the editor while a job's view shows ends that view (it restores the cutter's
     // own stone first, so what is reclaimed below is what the editor left).
     end(ui, EndReason::EditorEdit);
     let generation = state.generation.load(AtomicOrdering::Relaxed);
-    let (catalogue_owns, library_took_over) = {
+    // The planes of the selected library row may still be on their way (they are built in the
+    // background). The cutter asked for the editor's design, so they must not take the picture
+    // once they land.
+    let selected_row = i64::from(ui.global::<crate::LibraryModel>().get_selected_entry_id());
+    if state.has_design && selected_row >= 0 {
+        crate::gui::library::detail::decline_picture_of(selected_row);
+    }
+    let (catalogue_owns, library_took_over, owner) = {
         let mut ctx = RenderContext::lock(render_ctx);
+        let owner = ctx.planes_owner;
         let owns = matches!(
-            ctx.planes_owner,
+            owner,
             PlanesOwner::Catalogue { .. } | PlanesOwner::Job { .. }
         );
+        let took_over = ctx.library_took_over_since(generation);
         if owns && state.has_design {
             // Restored at once, not when a (possibly background) solve claims the planes, so
             // a Library row without a material does not leave tracing suspended.
             ctx.restore_editor_material();
+            // The cutter asked for the editor's design: the take-over mark of the row or job
+            // ends here. A background solve the refresh below starts carries the present
+            // generation, and the mark would hold it off the picture.
+            ctx.catalogue_over_generation = None;
+            drop(ctx);
         }
-        (owns, ctx.library_took_over_since(generation))
+        (owns, took_over, owner)
     };
+    if state.has_design && matches!(owner, PlanesOwner::Editor { .. }) {
+        // The picture is the editor's design already: a library row was clicked and held back,
+        // and its planes had not landed yet. Nothing is held back any more, so the line that
+        // said why goes (`push_viewport_owner` clears it for the editor's design).
+        crate::gui::editor::push_viewport_owner(ui, owner);
+    }
     if catalogue_owns && state.has_design {
         // A design that has just landed claims the viewport with its own first solve (see
         // this function's doc comment); every other case is refreshed here.

@@ -197,7 +197,7 @@ fn every_event_of_an_offered_lesson_is_raised_by_the_browser() {
     let (events, _) = offered_hooks();
     assert!(
         events.len() > 1,
-        "the offered lessons wait for no events at all: the catalogue read went wrong"
+        "the offered lessons wait for no events at all: the catalog read went wrong"
     );
     let missing: Vec<String> = events
         .iter()
@@ -222,7 +222,7 @@ fn every_target_of_an_offered_lesson_is_drawn_by_the_browser() {
     let (_, targets) = offered_hooks();
     assert!(
         targets.len() > 1,
-        "the offered lessons outline no targets at all: the catalogue read went wrong"
+        "the offered lessons outline no targets at all: the catalog read went wrong"
     );
     let missing: Vec<String> = targets
         .iter()
@@ -246,7 +246,7 @@ fn every_target_of_an_offered_lesson_is_one_the_catalogue_knows() {
         assert!(
             HIGHLIGHT_TARGETS.contains(&target.as_str())
                 || WEB_ONLY_TARGETS.contains(&target.as_str()),
-            "{lesson} outlines {target}, which is neither a catalogue target nor a web-only one"
+            "{lesson} outlines {target}, which is neither a catalog target nor a web-only one"
         );
         assert_ne!(
             target, "stone_tab",
@@ -260,7 +260,7 @@ fn a_text_only_target_is_one_the_catalogue_knows() {
     for target in WEB_TEXT_ONLY_TARGETS {
         assert!(
             HIGHLIGHT_TARGETS.contains(target),
-            "{target} is a text-only web target but not a catalogue target"
+            "{target} is a text-only web target but not a catalog target"
         );
     }
 }

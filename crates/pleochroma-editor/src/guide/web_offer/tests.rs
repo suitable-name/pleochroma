@@ -185,7 +185,7 @@ fn every_part_of_every_overlay_still_matches_the_catalogue() {
     for overlay in all_overlays() {
         let guide = catalogue
             .get(&overlay.guide)
-            .unwrap_or_else(|| panic!("the catalogue has no lesson {}", overlay.guide));
+            .unwrap_or_else(|| panic!("the catalog has no lesson {}", overlay.guide));
         let (_, unmatched) = web_adapt(guide);
         assert!(
             unmatched.is_empty(),
@@ -210,7 +210,7 @@ fn the_desktop_view_of_every_guide_is_the_catalogue_guide() {
     assert_eq!(
         format!("{desktop:?}"),
         format!("{:?}", catalogue.all()),
-        "the desktop's guides are not the catalogue's"
+        "the desktop's guides are not the catalog's"
     );
 }
 
@@ -265,7 +265,7 @@ fn no_offered_lesson_names_a_desktop_only_place_on_the_web() {
     {
         let guide = catalogue
             .guide_for(lesson.id, Platform::Web)
-            .unwrap_or_else(|| panic!("the catalogue has no lesson {}", lesson.id));
+            .unwrap_or_else(|| panic!("the catalog has no lesson {}", lesson.id));
         let problems = web_text_problems(&guide, lesson.needs == Some(WebFeature::Library));
         assert!(problems.is_empty(), "{problems:#?}");
     }

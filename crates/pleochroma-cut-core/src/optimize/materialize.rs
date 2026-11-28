@@ -10,6 +10,7 @@ use pleochroma::geometry::meet_solver::MeetConstraint;
 /// A materialization failure with its diagnostic. Callers that need only a tier index
 /// convert it to an [`EditError`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum MaterializeError {
     /// An editable parameter was stale or invalid.
     Edit(EditError),
@@ -35,14 +36,15 @@ impl std::fmt::Display for MaterializeError {
     }
 }
 impl std::error::Error for MaterializeError {}
-impl From<MaterializeError> for EditError {
-    fn from(error: MaterializeError) -> Self {
-        match error {
-            MaterializeError::Edit(e) => e,
-            MaterializeError::Preservation(_) => Self {
-                index: 0,
-                tier_count: 0,
-            },
+impl MaterializeError {
+    /// This error as the [`EditError`] of an apply into a design of `tier_count` tiers: the
+    /// edit error itself, or, for a geometry refusal that names no tier, one about the whole
+    /// design.
+    #[must_use]
+    pub fn into_edit_error(self, tier_count: usize) -> EditError {
+        match self {
+            Self::Edit(e) => e,
+            Self::Preservation(_) => EditError::whole_design(tier_count),
         }
     }
 }
@@ -80,12 +82,22 @@ pub(super) fn materialize_from_source(
     policy: PreservationPolicy,
 ) -> Result<(Design, Edit, usize), MaterializeError> {
     preflight(design, angles, masts)?;
-    let error = |index| {
-        MaterializeError::Edit(EditError {
-            index,
-            tier_count: design.tiers.len(),
-        })
-    };
+    materialize_preflighted(design, angles, masts, baseline, policy)
+}
+
+/// [`materialize_from_source`] for changes the caller has already passed through
+/// [`preflight`] against `design`.
+///
+/// Each change is still checked against the trial it is applied to, so a tier that appears in
+/// two changes is refused: the second no longer starts from the angle or mast the design had.
+pub(super) fn materialize_preflighted(
+    design: &Design,
+    angles: &[AngleChange],
+    masts: &[MastChange],
+    baseline: Option<&MeetPreservationBaseline>,
+    policy: PreservationPolicy,
+) -> Result<(Design, Edit, usize), MaterializeError> {
+    let error = |index| MaterializeError::Edit(EditError::at(index, design.tiers.len()));
     let captured;
     let baseline = if let Some(baseline) = baseline {
         baseline
@@ -157,12 +169,7 @@ pub(super) fn preflight(
     angles: &[AngleChange],
     masts: &[MastChange],
 ) -> Result<(), MaterializeError> {
-    let error = |index| {
-        MaterializeError::Edit(EditError {
-            index,
-            tier_count: design.tiers.len(),
-        })
-    };
+    let error = |index| MaterializeError::Edit(EditError::at(index, design.tiers.len()));
     for change in angles {
         let tier = design
             .tiers

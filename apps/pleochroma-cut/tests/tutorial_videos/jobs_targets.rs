@@ -10,7 +10,7 @@ pub const TABLE: &[Entry] = &[
     Entry {
         name: "render_export_button",
         queries: &[Query::Label("Export")],
-        source: "components/gem_viewport/toolbar_actions.slint (Export)",
+        source: "components/gem_viewport/toolbar_actions.slint (ExportButton; opens the Export menu)",
     },
     Entry {
         name: "add_to_queue_button",

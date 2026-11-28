@@ -50,12 +50,13 @@ pub use girdle_finish::{encode_facet_finishes, encode_facet_surfaces, facet_fini
 pub use inclusions::{
     GpuInclusionBlock, STRUCTURE_ROWS, family_kind, structure_lattice, structure_rows,
 };
+pub(crate) use material::is_anisotropic;
 pub use material::{
     DispersionParams, GpuAbsorptionBand, GpuBiaxialCurves, GpuGemMaterial, MAX_ABSORPTION_BANDS,
     band_shape, crystal_system, dispersion_model_type, optical_character,
 };
 pub use surface_upload::GpuSurfaceScene;
-#[cfg(feature = "gpu")]
+#[cfg(all(feature = "gpu", any(test, feature = "gpu-self-test")))]
 pub(crate) use surface_upload::machine_sweep;
 pub use transport::{GpuTransportParams, studio_model, transport_env_mode};
 pub use wavefront::GpuWavefrontParams;

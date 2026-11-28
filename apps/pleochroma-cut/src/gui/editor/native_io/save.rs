@@ -38,7 +38,7 @@ use pleochroma::{
 };
 use pleochroma_cut_core::{
     Design,
-    native::{CatalogueAsc, DesignExtras, SaveExtras},
+    native::{CatalogueAsc, DesignExtras},
 };
 use pleochroma_vault::db::sqlite::Database;
 use slint::ComponentHandle;
@@ -268,25 +268,21 @@ fn prepare_native_save(input: SavePrepInput) -> Result<PreparedNativeSave, Strin
     } = input;
     // See `custom_material_snapshot_for_save`'s own doc comment.
     let custom_material = custom_material_snapshot_for_save(&design, &db);
-    let extras = SaveExtras {
-        custom_material: custom_material.as_ref(),
-        history_entries: &history_entries,
-        custom_catalogue: &custom_materials,
-    };
     // The `[meta]` table and attachments: the design's loaded ones overlaid with its
     // library row. Oversize attachments end the save here with a message.
     let prepared_extras = prepare_design_extras(&db, source_entry_id, &file_extras)?;
     let design_extras = DesignExtras {
+        custom_material: custom_material.as_ref(),
+        history_entries: &history_entries,
         metadata: Some(&prepared_extras.metadata),
         attachments: &prepared_extras.attachments,
-        ..DesignExtras::from(&extras)
     };
     let asc = catalogue_asc_reusing_solve(
         &design,
         solved.as_deref(),
         original_asc_text.as_deref(),
         placeholder_note,
-        &extras,
+        &custom_materials,
     )
     .map_err(|e| e.to_string())?;
     let design_text = design_file_text(
@@ -444,8 +440,7 @@ fn start_native_write_thread(
         let outcome = write_result.map(|()| {
             let design_filename = native_path
                 .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
+                .map_or_default(|n| n.to_string_lossy().into_owned());
             // The file is written first. A catalogue failure is reported with the outcome
             // and never undoes the file write.
             let catalogue = write_back_to_catalogue(
@@ -553,7 +548,7 @@ impl SavedState {
             printed_proportions: st.printed_proportions,
             source_entry_id: st.source_entry_id,
             used_placeholder: st.used_placeholder,
-            // Written into every native save (see `SaveExtras::history_entries`).
+            // Written into every native save (see `DesignExtras::history_entries`).
             history_entries: st.history.description_log().to_vec(),
             // The `[meta]` states the design's RI range choice, so a Save after an Undo writes
             // the reverted one.

@@ -66,30 +66,11 @@ use super::{
 /// Relative tolerance for comparisons that differ only in f32 summation order.
 const FOLD_ORDER_TOLERANCE: f32 = 1e-5;
 
-/// Environment variable that turns a missing GPU adapter from a clean skip into a test
-/// failure, for machines that are supposed to have one (`PLEOCHROMA_REQUIRE_GPU=1`).
-const REQUIRE_GPU_ENV: &str = "PLEOCHROMA_REQUIRE_GPU";
-
-/// Whether the environment demands a real adapter ([`REQUIRE_GPU_ENV`] set to `1`).
-fn gpu_required() -> bool {
-    std::env::var(REQUIRE_GPU_ENV).is_ok_and(|value| value == "1")
-}
-
-/// Acquires a [`super::GpuContext`] for a test that needs real hardware, with
-/// [`renderer_or_skip`]'s skip rule.
-pub(super) fn context_or_skip(test_name: &str) -> Option<super::GpuContext> {
-    match super::GpuContext::acquire() {
-        Ok(ctx) => Some(ctx),
-        Err(error) => {
-            assert!(
-                !gpu_required(),
-                "{test_name}: {REQUIRE_GPU_ENV}=1 but no usable GPU adapter: {error}"
-            );
-            println!("skipping {test_name}: no GPU adapter");
-            None
-        }
-    }
-}
+// The context helper with the skip rule `renderer_or_skip` follows: `PLEOCHROMA_REQUIRE_GPU=1` makes
+// a missing adapter a failure. It lives in `test_support`; the tests that reach it through this
+// module keep their path.
+pub(super) use super::test_support::context_or_skip;
+use super::test_support::gpu_required;
 
 /// Acquires a [`GpuFrameRenderer`] for a test that needs real hardware.
 ///
@@ -104,7 +85,7 @@ pub(super) fn renderer_or_skip(test_name: &str) -> Option<GpuFrameRenderer> {
         Err(error) => {
             assert!(
                 !gpu_required(),
-                "{test_name}: {REQUIRE_GPU_ENV}=1 but no usable GPU adapter: {error}"
+                "{test_name}: PLEOCHROMA_REQUIRE_GPU=1 but no usable GPU adapter: {error}"
             );
             println!("skipping {test_name}: no GPU adapter");
             None

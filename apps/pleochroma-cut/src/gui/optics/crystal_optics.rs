@@ -178,12 +178,13 @@ pub fn stored_default_orientation_of(
     design: &pleochroma_cut_core::Design,
 ) -> Option<pleochroma_cut_core::CrystalOrientation> {
     let name = design.material.name.as_deref()?;
-    let rows = db
+    let row = db
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get_custom_materials()
-        .unwrap_or_default();
-    stored_default_orientation(&rows, name)
+        .get_custom_material(name)
+        .ok()
+        .flatten()?;
+    library_material(&row).default_orientation()
 }
 
 /// Test-only form of [`save_gem_material_fields`] without a dispersion model or render-physics
@@ -306,11 +307,9 @@ pub fn save_gem_material_fields(
     fields: &MaterialSaveFields<'_>,
 ) -> anyhow::Result<()> {
     // The row being replaced, for the columns this save may leave alone. A read that fails
-    // behaves like a row that is not there.
-    let stored = db
-        .get_custom_materials()
-        .ok()
-        .and_then(|rows| rows.into_iter().find(|row| row.name == material.name));
+    // behaves like a row that is not there. Found without regard to letter case, as the vault
+    // finds the row this save rewrites.
+    let stored = db.get_custom_material(&material.name).ok().flatten();
     db.save_custom_material(&CustomMaterialParams {
         name: &material.name,
         refractive_index: fields.ri,

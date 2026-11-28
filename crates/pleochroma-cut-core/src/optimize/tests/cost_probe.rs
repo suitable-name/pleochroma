@@ -1,5 +1,5 @@
 //! Cost probe: ignored by default, run explicitly --
-//! `cargo test -p pleochroma-cut-core --release --ignored --nocapture cost_probe`
+//! `cargo test -p pleochroma-cut-core --release --lib cost_probe -- --ignored --nocapture`
 //!
 //! Times one full objective evaluation (`Design::solve` + `evaluate_objective`) at both
 //! fidelities, on RBC-445 (12 tiers) and CrackOtto-Step (103 tiers). The figures are
@@ -24,7 +24,8 @@ use pleochroma::{
 };
 use std::time::Instant;
 
-const CRACKOTTO_STEP: &str = include_str!("../../optimize_cost_probe_crackotto_step.asc");
+const CRACKOTTO_STEP: &str =
+    include_str!("../../../tests/data/optimize_cost_probe_crackotto_step.asc");
 
 fn report(name: &str, design: &Design) {
     let material = GemMaterial::diamond();

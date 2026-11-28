@@ -7,7 +7,7 @@
 //!   orientation mean for a pleochroic host, since the rig does not know the crystal axis). The
 //!   resolver is not linear in the amounts (pair laws, valence splits, the 8 band budget), so the
 //!   derivative is a central difference in the log-amount with a fixed step
-//!   ([`CHROMOPHORE_FD_STEP`]), clamped at the bounds. Resolution is cached per parameter vector.
+//!   ([`CHROMOPHORE_FD_STEP`](chromophore::CHROMOPHORE_FD_STEP)), clamped at the bounds. Resolution is cached per parameter vector.
 //! * [`SmoothBasisModel`] (B): per zone, the log-amplitudes of the fourteen bands of
 //!   [`FIT_BASIS_NM`]; the derivative is analytic. The fitted spectrum is exported to the
 //!   renderer (and the GPU, which carries at most eight bands per material) by a least-squares
@@ -53,24 +53,20 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use pleochroma::optics::{
-    absorption::{AbsorptionTensor, BODY_COLOR_BASIS_NM, body_color_bands},
-    chromophore::{ChromophoreCatalogue, ColorRecipe, resolve},
-    zoning::ZoneAbsorption,
-};
+use pleochroma::optics::absorption::{AbsorptionTensor, BODY_COLOR_BASIS_NM, body_color_bands};
 
 use super::{
     FitConfig, FitError, ModelKind,
+    basis_table::basis_row,
     linalg::{cholesky, inverse_spd, solve_spd},
 };
 use crate::rough_plan::colour_fit::forward::SpectralModel;
 
-/// The step in the log-amount of the central difference of [`ChromophoreModel`].
-pub const CHROMOPHORE_FD_STEP: f64 = 0.02;
+mod amplitude;
+mod chromophore;
 
-/// The smallest amount of a chromophore element, relative to its catalogue maximum. The
-/// log-amount is bounded below by this, so "absent" is a tiny positive amount.
-pub const CHROMOPHORE_FLOOR_FRACTION: f64 = 1e-4;
+use amplitude::AmplitudeModel;
+pub(super) use chromophore::ChromophoreModel;
 
 /// Bounds of a basis log-amplitude of the smooth model: 1e-6 to 30 per mm.
 const BASIS_LOG_MIN: f64 = -13.815_510_557_964_274;
@@ -117,7 +113,7 @@ pub const FIT_BASIS_NM: [(f32, f32); 14] = [
 ];
 
 /// The value of band `k` of `basis` at `lambda_nm` (unit peak), Gaussian in wavenumber.
-fn basis_value(basis: &[(f32, f32)], k: usize, lambda_nm: f64) -> f64 {
+pub(super) fn basis_value(basis: &[(f32, f32)], k: usize, lambda_nm: f64) -> f64 {
     let (centre, width) = basis[k];
     let sigma_nu = f64::from(width) * 1.0e7 / (f64::from(centre) * f64::from(centre));
     let delta_nm = f64::from(centre) - lambda_nm;
@@ -204,7 +200,22 @@ pub(super) trait FitModel: SpectralModel {
     /// The `index`-th deterministic start.
     fn seed(&self, index: usize) -> Vec<f64>;
     /// Appends the prior residual rows at `params`.
-    fn prior_rows(&self, params: &[f64], ctx: &PriorContext<'_>, out: &mut Vec<PriorRow>);
+    ///
+    /// # Errors
+    ///
+    /// [`FitError::Numerical`] when a prior of the model cannot be built (`FitConfig::validate`
+    /// refuses the configurations that would do that, so a running fit never meets it).
+    fn prior_rows(
+        &self,
+        params: &[f64],
+        ctx: &PriorContext<'_>,
+        out: &mut Vec<PriorRow>,
+    ) -> Result<(), FitError>;
+    /// What the model's catalogue resolver did not apply as given at `params`, one sentence each
+    /// and without repeats. Empty for a model without a resolver.
+    fn resolver_notes(&self, _params: &[f64]) -> Vec<String> {
+        Vec::new()
+    }
     /// The reweighted L1 weights for the next round (all 1 for a model without L1).
     fn l1_weights(&self, params: &[f64]) -> Vec<f64>;
     /// The band sets of every zone at `params`.
@@ -330,10 +341,12 @@ impl SmoothBasisModel {
         factor
     }
 
-    /// The value of basis band `k` at `lambda_nm` (unit peak).
+    /// The value of basis band `k` at `lambda_nm` (unit peak). At a whole number of nanometers
+    /// from 380 to 780 (the wavelengths of the body-color integral) the value is read from a table
+    /// that holds exactly what the formula gives.
     #[must_use]
     pub fn basis(k: usize, lambda_nm: f64) -> f64 {
-        basis_value(&FIT_BASIS_NM, k, lambda_nm)
+        basis_row(lambda_nm).map_or_else(|| basis_value(&FIT_BASIS_NM, k, lambda_nm), |row| row[k])
     }
 }
 
@@ -400,12 +413,19 @@ impl FitModel for SmoothBasisModel {
         // 540 nm, so it means the same on any basis.
         const LEVELS: [f64; 4] = [0.05, 0.2, 0.01, 0.5];
         const TILTS: [f64; 4] = [0.6, -0.6, 0.3, -0.3];
+        // The eight kinds repeat every eight starts; a later round shifts the levels and steepens
+        // the tilts so that a start beyond the eighth is a new one (round 0 is unchanged).
+        let round = (index / 8) as f64;
+        let level_shift = 0.4 * round;
+        let tilt_factor = 0.25_f64.mul_add(round, 1.0);
         let mut block = [0.0_f64; Self::BANDS];
         for (k, value) in block.iter_mut().enumerate() {
             *value = if index % 8 < 4 {
-                LEVELS[index % 4].ln()
+                LEVELS[index % 4].ln() + level_shift
             } else {
-                SEED_LOG_LEVEL + TILTS[index % 4] * (f64::from(FIT_BASIS_NM[k].0) - 540.0) / 40.0
+                SEED_LOG_LEVEL
+                    + level_shift
+                    + TILTS[index % 4] * tilt_factor * (f64::from(FIT_BASIS_NM[k].0) - 540.0) / 40.0
             };
         }
         let mut out = Vec::with_capacity(self.n_params());
@@ -419,34 +439,40 @@ impl FitModel for SmoothBasisModel {
     /// Gaussian-process smoothness prior on the amplitudes `a = exp(theta)`, the rows
     /// `sqrt(2 a_k / b)` of the exponential magnitude prior (`b = magnitude_scale`), plus the
     /// optional zone pull.
-    fn prior_rows(&self, params: &[f64], ctx: &PriorContext<'_>, out: &mut Vec<PriorRow>) {
+    fn prior_rows(
+        &self,
+        params: &[f64],
+        ctx: &PriorContext<'_>,
+        out: &mut Vec<PriorRow>,
+    ) -> Result<(), FitError> {
         if !ctx.model_priors {
-            return;
+            return Ok(());
         }
         let n = Self::BANDS;
-        // `FitConfig::validate` has checked that the factor exists.
-        let factor = self
-            .cached_smoothness_factor(ctx.config.smoothness_sigma, ctx.config.smoothness_length_nm);
-        debug_assert!(factor.is_some(), "FitConfig::validate admits this prior");
+        // `FitConfig::validate` has checked that the factor exists; a configuration that skipped
+        // it fails here instead of running without the smoothness prior.
+        let l = self
+            .cached_smoothness_factor(ctx.config.smoothness_sigma, ctx.config.smoothness_length_nm)
+            .ok_or(FitError::Numerical(
+                "the smoothness prior of the smooth basis cannot be built",
+            ))?;
         let scale = ctx.config.magnitude_scale;
         for z in 0..self.zones {
             let base = z * n;
             let amplitude: Vec<f64> = (0..n).map(|k| params[base + k].exp()).collect();
-            if let Some(l) = &factor {
-                for i in 0..n {
-                    let mut value = 0.0;
-                    let mut entries = Vec::with_capacity(n - i);
-                    for k in i..n {
-                        let coefficient = l[k * n + i];
-                        value += coefficient * amplitude[k];
-                        entries.push((base + k, coefficient * amplitude[k]));
-                    }
-                    out.push(PriorRow {
-                        value,
-                        entries,
-                        tag: PriorTag::Smoothness,
-                    });
+            for i in 0..n {
+                let mut value = 0.0;
+                let mut entries = Vec::with_capacity(n - i);
+                for k in i..n {
+                    let coefficient = l[k * n + i];
+                    value += coefficient * amplitude[k];
+                    entries.push((base + k, coefficient * amplitude[k]));
                 }
+                out.push(PriorRow {
+                    value,
+                    entries,
+                    tag: PriorTag::Smoothness,
+                });
             }
             for k in 0..n {
                 let value = (2.0 * amplitude[k] / scale).sqrt();
@@ -464,6 +490,7 @@ impl FitModel for SmoothBasisModel {
             ctx.config.zone_pull_sigma,
             out,
         );
+        Ok(())
     }
 
     fn l1_weights(&self, params: &[f64]) -> Vec<f64> {
@@ -561,98 +588,6 @@ impl FitModel for SmoothBasisModel {
             .iter()
             .map(|a| a.max(0.0).ln().clamp(BASIS_LOG_MIN, BASIS_LOG_MAX))
             .collect()
-    }
-}
-
-/// Model B with the amplitudes `a_k` (per mm, `0..=30`) as its parameters, no priors: the search
-/// space of the constrained colour search (see [`FitModel::search_space`]).
-#[derive(Debug, Clone)]
-struct AmplitudeModel {
-    zones: usize,
-}
-
-impl SpectralModel for AmplitudeModel {
-    fn n_params(&self) -> usize {
-        self.zones * SmoothBasisModel::BANDS
-    }
-
-    fn alpha(&self, zone: usize, lambda_nm: f64, params: &[f64]) -> f64 {
-        let n = SmoothBasisModel::BANDS;
-        let block = &params[zone * n..(zone + 1) * n];
-        let mut sum = 0.0;
-        for (k, a) in block.iter().enumerate() {
-            sum += a * SmoothBasisModel::basis(k, lambda_nm);
-        }
-        sum
-    }
-
-    fn dalpha(&self, zone: usize, lambda_nm: f64, _params: &[f64], out: &mut [f64]) {
-        out.fill(0.0);
-        for k in 0..SmoothBasisModel::BANDS {
-            out[zone * SmoothBasisModel::BANDS + k] = SmoothBasisModel::basis(k, lambda_nm);
-        }
-    }
-}
-
-impl FitModel for AmplitudeModel {
-    fn as_spectral(&self) -> &dyn SpectralModel {
-        self
-    }
-
-    fn kind(&self) -> ModelKind {
-        ModelKind::SmoothBasis
-    }
-
-    fn zone_count(&self) -> usize {
-        self.zones
-    }
-
-    fn per_zone(&self) -> usize {
-        SmoothBasisModel::BANDS
-    }
-
-    fn param_names(&self) -> Vec<String> {
-        let mut names = Vec::with_capacity(self.n_params());
-        for z in 0..self.zones {
-            for &(centre, _) in &FIT_BASIS_NM {
-                names.push(format!("zone {z} amplitude {centre:.0} nm"));
-            }
-        }
-        names
-    }
-
-    fn bounds(&self) -> (Vec<f64>, Vec<f64>) {
-        (
-            vec![0.0; self.n_params()],
-            vec![AMPLITUDE_MAX; self.n_params()],
-        )
-    }
-
-    fn seed(&self, _index: usize) -> Vec<f64> {
-        vec![0.05; self.n_params()]
-    }
-
-    fn prior_rows(&self, _params: &[f64], _ctx: &PriorContext<'_>, _out: &mut Vec<PriorRow>) {}
-
-    fn l1_weights(&self, params: &[f64]) -> Vec<f64> {
-        vec![1.0; params.len()]
-    }
-
-    fn tensors(&self, params: &[f64]) -> Vec<AbsorptionTensor> {
-        let theta: Vec<f64> = params
-            .iter()
-            .map(|a| a.max(0.0).ln().clamp(BASIS_LOG_MIN, BASIS_LOG_MAX))
-            .collect();
-        SmoothBasisModel::new(self.zones).tensors(&theta)
-    }
-
-    /// The step of the finite difference of a colour in an amplitude, per mm.
-    fn fd_step(&self) -> f64 {
-        2e-4
-    }
-
-    fn duplicate(&self) -> Box<dyn FitModel> {
-        Box::new(self.clone())
     }
 }
 
@@ -772,352 +707,4 @@ fn project_onto(
         out.extend_from_slice(&theta);
     }
     (out, worst)
-}
-
-// ---------------------------------------------------------------------------------------------
-// A: the chromophore recipe
-// ---------------------------------------------------------------------------------------------
-
-/// The central-difference partner tensors of one parameter.
-struct Derivative {
-    high: ZoneAbsorption,
-    low: ZoneAbsorption,
-    span: f64,
-}
-
-/// The resolved tensors for one parameter vector.
-#[derive(Default)]
-struct ResolveCache {
-    key: Vec<u64>,
-    base: Vec<Option<ZoneAbsorption>>,
-    derivatives: Vec<Option<Vec<Derivative>>>,
-}
-
-/// Model A: log-amounts of the selectable elements of a catalogue host, per zone.
-pub struct ChromophoreModel {
-    catalogue: &'static ChromophoreCatalogue,
-    host_id: String,
-    elements: Vec<String>,
-    max_amount: Vec<f64>,
-    end_member: Vec<bool>,
-    treatments: Vec<String>,
-    zones: usize,
-    cache: Mutex<ResolveCache>,
-}
-
-impl ChromophoreModel {
-    /// A model for `host_id` (`"tourmaline"`, `"quartz"`, ...) with `zones` zones. `treatments`
-    /// are catalogue treatment ids applied to every zone and not fitted.
-    ///
-    /// # Errors
-    ///
-    /// [`FitError::UnknownHost`] when the catalogue has no such host, and
-    /// [`FitError::NoChromophores`] when it offers no fittable element.
-    pub fn new(host_id: &str, treatments: &[String], zones: usize) -> Result<Self, FitError> {
-        let catalogue = ChromophoreCatalogue::global();
-        let host = catalogue
-            .host(host_id)
-            .ok_or_else(|| FitError::UnknownHost(host_id.to_owned()))?;
-        let mut elements = Vec::new();
-        let mut max_amount = Vec::new();
-        let mut end_member = Vec::new();
-        // The fit's box bounds follow the fixed treatments, every selectable element presumed
-        // present; the resolver still caps the sums of multi-element chromophores.
-        let ids = catalogue.selectable_elements(host_id);
-        let split = host.treated_split(treatments, &|x| ids.iter().any(|i| i == x));
-        for id in ids {
-            let max = host.element_conc_max_split(&id, &split);
-            if max.is_finite() && max > 0.0 {
-                end_member.push(host.end_members.iter().any(|m| m.id == id));
-                max_amount.push(max);
-                elements.push(id);
-            }
-        }
-        if elements.is_empty() {
-            return Err(FitError::NoChromophores(host_id.to_owned()));
-        }
-        Ok(Self {
-            catalogue,
-            host_id: host_id.to_owned(),
-            elements,
-            max_amount,
-            end_member,
-            treatments: treatments.to_vec(),
-            zones: zones.max(1),
-            cache: Mutex::new(ResolveCache::default()),
-        })
-    }
-
-    /// The fitted element ids of one zone, in parameter order.
-    #[must_use]
-    pub fn elements(&self) -> &[String] {
-        &self.elements
-    }
-
-    /// The upper bound of each element's amount (the catalogue's `conc_max` under the fixed
-    /// treatments), in the element's input unit.
-    #[must_use]
-    pub fn max_amounts(&self) -> &[f64] {
-        &self.max_amount
-    }
-
-    /// The amount (input unit) that log-parameter `theta` stands for element `i`.
-    #[must_use]
-    pub fn amount(&self, i: usize, theta: f64) -> f64 {
-        theta.exp().min(self.max_amount[i])
-    }
-
-    /// The log-parameter of `amount` of element `i`, clamped to the bounds.
-    #[must_use]
-    pub fn log_amount(&self, i: usize, amount: f64) -> f64 {
-        let lo = (self.max_amount[i] * CHROMOPHORE_FLOOR_FRACTION).ln();
-        let hi = self.max_amount[i].ln();
-        amount.max(f64::MIN_POSITIVE).ln().clamp(lo, hi)
-    }
-
-    fn zone_params<'a>(&self, params: &'a [f64], zone: usize) -> &'a [f64] {
-        let n = self.elements.len();
-        &params[zone * n..(zone + 1) * n]
-    }
-
-    /// The recipe of one zone's log-amounts. End-member amounts are scaled to sum to at most 1
-    /// (the resolver refuses more).
-    fn recipe(&self, zone_params: &[f64]) -> ColorRecipe {
-        let mut recipe = ColorRecipe::new(self.host_id.clone(), self.catalogue.data_version);
-        let mut amounts: Vec<f64> = (0..self.elements.len())
-            .map(|i| self.amount(i, zone_params[i]))
-            .collect();
-        let end_sum: f64 = amounts
-            .iter()
-            .zip(&self.end_member)
-            .filter(|(_, e)| **e)
-            .map(|(a, _)| *a)
-            .sum();
-        if end_sum > 1.0 {
-            let scale = (1.0 - 1e-9) / end_sum;
-            for (a, e) in amounts.iter_mut().zip(&self.end_member) {
-                if *e {
-                    *a *= scale;
-                }
-            }
-        }
-        for (id, amount) in self.elements.iter().zip(&amounts) {
-            recipe.set_amount(id, *amount);
-        }
-        recipe.treatments.clone_from(&self.treatments);
-        recipe
-    }
-
-    fn resolve_zone(&self, zone_params: &[f64]) -> ZoneAbsorption {
-        let recipe = self.recipe(zone_params);
-        match resolve(&recipe, self.catalogue) {
-            Ok((tensor, _)) => ZoneAbsorption::per_mm(tensor),
-            Err(_) => ZoneAbsorption::per_mm(AbsorptionTensor::isotropic(Vec::new())),
-        }
-    }
-
-    /// The cache entry for `params`, reset when the vector differs from the cached one.
-    fn locked(&self, params: &[f64]) -> std::sync::MutexGuard<'_, ResolveCache> {
-        let mut guard = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        let same = guard.key.len() == params.len()
-            && guard.key.iter().zip(params).all(|(k, p)| *k == p.to_bits());
-        if !same {
-            guard.key = params.iter().map(|p| p.to_bits()).collect();
-            guard.base = vec![None; self.zones];
-            guard.derivatives = (0..self.zones).map(|_| None).collect();
-        }
-        guard
-    }
-
-    fn zone_bounds(&self) -> (Vec<f64>, Vec<f64>) {
-        let lo = (0..self.elements.len())
-            .map(|i| (self.max_amount[i] * CHROMOPHORE_FLOOR_FRACTION).ln())
-            .collect();
-        let hi = (0..self.elements.len())
-            .map(|i| self.max_amount[i].ln())
-            .collect();
-        (lo, hi)
-    }
-}
-
-impl SpectralModel for ChromophoreModel {
-    fn n_params(&self) -> usize {
-        self.zones * self.elements.len()
-    }
-
-    fn alpha(&self, zone: usize, lambda_nm: f64, params: &[f64]) -> f64 {
-        let mut guard = self.locked(params);
-        if guard.base[zone].is_none() {
-            let resolved = self.resolve_zone(self.zone_params(params, zone));
-            guard.base[zone] = Some(resolved);
-        }
-        guard.base[zone]
-            .as_ref()
-            .map_or(0.0, |za| za.alpha(lambda_nm, None))
-    }
-
-    fn dalpha(&self, zone: usize, lambda_nm: f64, params: &[f64], out: &mut [f64]) {
-        out.fill(0.0);
-        let n = self.elements.len();
-        let mut guard = self.locked(params);
-        if guard.derivatives[zone].is_none() {
-            let zp = self.zone_params(params, zone);
-            let (lo, hi) = self.zone_bounds();
-            let mut list = Vec::with_capacity(n);
-            let mut moved = zp.to_vec();
-            for i in 0..n {
-                let up = (zp[i] + CHROMOPHORE_FD_STEP).min(hi[i]);
-                let down = (zp[i] - CHROMOPHORE_FD_STEP).max(lo[i]);
-                moved[i] = up;
-                let high = self.resolve_zone(&moved);
-                moved[i] = down;
-                let low = self.resolve_zone(&moved);
-                moved[i] = zp[i];
-                list.push(Derivative {
-                    high,
-                    low,
-                    span: up - down,
-                });
-            }
-            guard.derivatives[zone] = Some(list);
-        }
-        if let Some(list) = &guard.derivatives[zone] {
-            for (i, d) in list.iter().enumerate() {
-                if d.span > 1e-12 {
-                    out[zone * n + i] =
-                        (d.high.alpha(lambda_nm, None) - d.low.alpha(lambda_nm, None)) / d.span;
-                }
-            }
-        }
-    }
-}
-
-/// The radical inverse of `n` in `base` (the Halton sequence).
-fn radical_inverse(mut n: u64, base: u64) -> f64 {
-    let (mut factor, mut result) = (1.0, 0.0);
-    while n > 0 {
-        factor /= base as f64;
-        result += factor * (n % base) as f64;
-        n /= base;
-    }
-    result
-}
-
-/// Primes for the Halton starts, one per element (cycled).
-const HALTON_BASES: [u64; 12] = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37];
-
-impl FitModel for ChromophoreModel {
-    fn as_spectral(&self) -> &dyn SpectralModel {
-        self
-    }
-
-    fn kind(&self) -> ModelKind {
-        ModelKind::Chromophore
-    }
-
-    fn zone_count(&self) -> usize {
-        self.zones
-    }
-
-    fn per_zone(&self) -> usize {
-        self.elements.len()
-    }
-
-    fn param_names(&self) -> Vec<String> {
-        let mut names = Vec::with_capacity(self.n_params());
-        for z in 0..self.zones {
-            for id in &self.elements {
-                names.push(format!("zone {z} {id}"));
-            }
-        }
-        names
-    }
-
-    fn bounds(&self) -> (Vec<f64>, Vec<f64>) {
-        let (lo, hi) = self.zone_bounds();
-        (
-            (0..self.zones).flat_map(|_| lo.clone()).collect(),
-            (0..self.zones).flat_map(|_| hi.clone()).collect(),
-        )
-    }
-
-    /// The `index`-th start places every element at a Halton fraction of its log range
-    /// `[ln(1e-4 max), ln(max)]`. The recipe solver
-    /// (`pleochroma::optics::chromophore::solver`) seeds from a coarse log grid over
-    /// `[1e-3 max, max]`; its helpers are private, so this replicates the rule with a
-    /// low-discrepancy sequence, which gives the same coverage for any number of starts.
-    fn seed(&self, index: usize) -> Vec<f64> {
-        let (lo, hi) = self.zone_bounds();
-        let mut zone = Vec::with_capacity(self.elements.len());
-        for i in 0..self.elements.len() {
-            let u = radical_inverse(index as u64 + 1, HALTON_BASES[i % HALTON_BASES.len()]);
-            zone.push(lo[i] + u * (hi[i] - lo[i]));
-        }
-        (0..self.zones).flat_map(|_| zone.clone()).collect()
-    }
-
-    fn prior_rows(&self, params: &[f64], ctx: &PriorContext<'_>, out: &mut Vec<PriorRow>) {
-        if !ctx.model_priors {
-            return;
-        }
-        let l1 = ctx.config.l1_weight;
-        if l1 > 0.0 && l1.is_finite() {
-            for (p, &theta) in params.iter().enumerate() {
-                let i = p % self.elements.len();
-                let x = self.amount(i, theta) / self.max_amount[i];
-                let scale = (l1 * ctx.l1_weights[p]).sqrt();
-                out.push(PriorRow {
-                    value: scale * x,
-                    entries: vec![(p, scale * x)],
-                    tag: PriorTag::L1,
-                });
-            }
-        }
-        zone_pull_rows(
-            self.elements.len(),
-            self.zones,
-            params,
-            ctx.config.zone_pull_sigma,
-            out,
-        );
-    }
-
-    fn l1_weights(&self, params: &[f64]) -> Vec<f64> {
-        params
-            .iter()
-            .enumerate()
-            .map(|(p, &theta)| {
-                let i = p % self.elements.len();
-                let x = self.amount(i, theta) / self.max_amount[i];
-                1.0 / (x + 1e-3)
-            })
-            .collect()
-    }
-
-    fn tensors(&self, params: &[f64]) -> Vec<AbsorptionTensor> {
-        (0..self.zones)
-            .map(|z| self.resolve_zone(self.zone_params(params, z)).tensor)
-            .collect()
-    }
-
-    fn fd_step(&self) -> f64 {
-        CHROMOPHORE_FD_STEP
-    }
-
-    fn host(&self) -> Option<&str> {
-        Some(&self.host_id)
-    }
-
-    fn duplicate(&self) -> Box<dyn FitModel> {
-        Box::new(Self {
-            catalogue: self.catalogue,
-            host_id: self.host_id.clone(),
-            elements: self.elements.clone(),
-            max_amount: self.max_amount.clone(),
-            end_member: self.end_member.clone(),
-            treatments: self.treatments.clone(),
-            zones: self.zones,
-            cache: Mutex::new(ResolveCache::default()),
-        })
-    }
 }

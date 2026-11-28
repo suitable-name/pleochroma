@@ -3,7 +3,13 @@
 
 use pleochroma::renderer::gpu::{GpuContext, estimator_check, transport_check};
 
-use crate::common::{report_image_comparison_material, report_transport_ulp_check};
+use crate::{
+    common::{
+        furnace_has_samples, report_furnace_components, report_image_comparison_material,
+        report_transport_ulp_check,
+    },
+    summary::record_check,
+};
 
 // ---------------------------------------------------------------------------------
 // GPU port: inclusion/subsurface scattering (homogeneous
@@ -21,7 +27,7 @@ fn report_furnace_scattering(ctx: &GpuContext) -> bool {
          still energy-conserving) ... "
     );
     let result = estimator_check::run_furnace_scattering(ctx);
-    let passed = result.passed_scattering();
+    let passed = result.passed_scattering() && furnace_has_samples(&result);
     println!("{}", if passed { "PASS" } else { "FAIL" });
     println!(
         "  analytic target XYZ = {:?}",
@@ -47,6 +53,7 @@ fn report_furnace_scattering(ctx: &GpuContext) -> bool {
         "  CPU-vs-GPU pooled z-score (X,Y,Z) = ({:.3}, {:.3}, {:.3})",
         result.cpu_gpu_z[0], result.cpu_gpu_z[1], result.cpu_gpu_z[2]
     );
+    report_furnace_components("scattering", &result, passed);
     passed
 }
 
@@ -198,8 +205,13 @@ pub fn run_zoning_checks(ctx: &GpuContext) -> bool {
     println!("== Zoned absorption ==");
     print!("[Tier 1] zone-table struct-layout echo test (GpuZoneTable) ... ");
     let layout = layout_check::run_zone_table(ctx);
-    let mut all_passed = layout.passed();
-    if layout.passed() {
+    let layout_passed = record_check(
+        "layout echo: GpuZoneTable",
+        layout.output_bytes.len(),
+        layout.passed(),
+    );
+    let mut all_passed = layout_passed;
+    if layout_passed {
         println!("PASS");
     } else {
         println!(

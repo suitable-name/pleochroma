@@ -11,13 +11,30 @@
 # recipe resolves to different bands (the copper-ruby colloid and the prasiolite Fe2+ now exist only
 # after their treatment). No band centre, width, coefficient or weight changed.
 #
+# data_version 6 (2026-11-19) = the rose-quartz pair follows the minimum law on the iron and titanium of
+# the recipe, the diamond H3 / H4 coefficients are per centre, the diamond C-centre continuum is the
+# canary spectrum per ppm, the blue-topaz centre follows the GRR 1632 polarization, the smoky-quartz,
+# chrome-tourmaline e weights and the YAG Cr3+ 605 nm centre follow their fits, and the zircon blue-centre
+# treatment requires uranium: a stored recipe of these hosts resolves to different bands. Also in
+# version 6: the benitoite pair is linear in Fe2+ with titanium saturated and takes the centre,
+# width and weights of the measured benitoite fit, the beryl Fe2+-Fe3+ pair follows the clustered
+# law, the heliodor, andalusite V/Cr and andradite bands take the centres, widths and weights of the
+# measured fits of their variants, the polarization weights of the smoky-quartz Al centre and of
+# the corundum Fe2+-Fe3+ 800 nm band are written with the largest weight 1 (peak scaled to match),
+# and the almandine specific gravity and the forsterite index changed. Also in version 6: diamond
+# nitrogen is aggregated by default (type Ia) and isolated only in the isolated_nitrogen_type_ib
+# state; a stored diamond nitrogen recipe resolves to the Cape bands without the C-centre continuum.
+#
 # Bounds: conc_typical / conc_max are the amounts of the chromophore's driving element(s) in conc_unit
 # as an analysis reports them (element totals), for the stones whose color the chromophore causes. A
 # valence species receives the share of the host's valence_split (after the recipe's treatments). A
 # chromophore with several elements bounds their SUM (the loader scales the elements down together).
 # An element's recipe bound is the largest conc_max of the chromophores it can feed under the recipe's
 # treatments (a species with fraction 0 contributes none).
-data_version = 5
+# data_version 7 (2026-11-27): corundum gets the Fermi-level charge-state model ([host.fermi]) and
+# the charge-state chromophores Cr4+/Fe4+ (GIA hole pairs), Ni3+, Ni2+, Co2+, Co3+, Mn3+, Mn4+,
+# Cu3+, V2+, V4+, Mo3+, Ru2+, Pd2+, [Mg]0 and [Be]0 (scripts/chromophores/estimate_bands.py).
+data_version = 7
 
 [[host]]
 id = "andalusite"
@@ -40,29 +57,36 @@ total_atom_density_cm3 = 9.364884e+22
   site = "Al1 octahedral"
   conc_unit = "wt_pct_oxide:V2O3"
   conc_typical = [0.01, 0.15]  # estimate (bounds panel 2026-10-12): V/Cr andalusite (Carlson and Rossman 1988, recalled) trace to a few tenths wt% V2O3 + Cr2O3 (Cr2O3 counts as V2O3, molar masses within 2 %); gem stones <= 0.2
-  conc_max = 0.5  # estimate: ~3x the upper end of ordinary stones; alpha 565 nm A = 3.0 over 10 mm, darker than any real V/Cr andalusite. The bound is on V + Cr together (both are entered in wt% V2O3; the loader scales them down together when their sum exceeds it)
+  conc_max = 0.5  # estimate: ~3x the upper end of ordinary stones; alpha 418.6 nm A = 2.6 over 10 mm, darker than any real V/Cr andalusite. The bound is on V + Cr together (both are entered in wt% V2O3; the loader scales them down together when their sum exceeds it)
   requires = []
   excludes = []
   quenched_by = []
   confidence = "secondary"
 
     [[host.chromophore.band]]
-    centre_nm = 420.0
-    fwhm_cm1 = 3200.0
+    # Centre, width and weights follow the fit of the measured Llano andalusite variant
+    # (andalusite.vanadian, Caltech GRR 3467, alpha 418.6 nm, sigma 2131.1 cm^-1; beta and gamma
+    # 0.05351 / 0.5166 and 0.02102 / 0.5166 of alpha). The coefficient is the Report's 12.0; the
+    # Report had centre 420 nm, FWHM 3200, b = g = 0.3.
+    centre_nm = 418.6
+    fwhm_cm1 = 5018.4
     shape = "gaussian_energy"
     peak_coeff = 12.0
-    pol = { a = 1.0, b = 0.3, g = 0.3 }
+    pol = { a = 1.0, b = 0.1036, g = 0.0407 }
     confidence = "secondary"
-    source = "Report p.25 (Andalusite table, V3+/Cr3+ row, 420 nm)"
+    source = "Report p.25 (Andalusite table, V3+/Cr3+ row, 12.0 cm^-1/wt% V2O3); centre, width and polarisation from the measured Llano spectrum (Caltech GRR 3467, fit of the andalusite.vanadian variant)"
 
     [[host.chromophore.band]]
-    centre_nm = 565.0
-    fwhm_cm1 = 2800.0
+    # Same fit: alpha 563.5 nm, sigma 1343.9 cm^-1; its alpha peak is 0.125 / 0.5166 of the 418.6 nm
+    # band's, so the coefficient is 12.0 x 0.125 / 0.5166 = 2.904 (the Report had 14.0 at 565 nm,
+    # FWHM 2800, b = g = 0.3); beta and gamma are 0.01929 / 0.125 and 0.009746 / 0.125 of alpha.
+    centre_nm = 563.5
+    fwhm_cm1 = 3164.6
     shape = "gaussian_energy"
-    peak_coeff = 14.0
-    pol = { a = 1.0, b = 0.3, g = 0.3 }
+    peak_coeff = 2.904
+    pol = { a = 1.0, b = 0.1543, g = 0.078 }
     confidence = "secondary"
-    source = "Report p.25 (Andalusite table, V3+/Cr3+ row, 565 nm)"
+    source = "Report p.25 (Andalusite table, V3+/Cr3+ row); centre, width, polarisation and the ratio to the 418.6 nm band from the measured Llano spectrum (Caltech GRR 3467, fit of the andalusite.vanadian variant)"
 
     [[host.chromophore.fluorescence]]
     uv = { lw = "inert", sw = "inert" }
@@ -162,12 +186,13 @@ total_atom_density_cm3 = 7.441934e+22
   [[host.chromophore]]
   id = "Fe2+-Ti4+ IVCT"
   kind = "ivct_pair"
-  elements = ["Fe", "Ti"]
+  # Titanium is a constituent of BaTiSi3O9, so every Fe2+ finds a Ti4+ neighbour: the pair count is
+  # the Fe2+ amount (law "linear_first_partner") and only iron is a recipe input.
+  elements = ["Fe"]
   site = "edge-shared Fe2+ / Ti4+ octahedra; Ti is essential"
   conc_unit = "wt_pct_oxide:FeO"
   partners = ["Fe2+", "Ti4+"]
-  pairing = "random"
-  pair_z = 6.0
+  pairing = "linear_first_partner"
   pairing_confidence = "estimate"
   conc_typical = [0.0, 0.3]
   conc_max = 1.0
@@ -177,13 +202,17 @@ total_atom_density_cm3 = 7.441934e+22
   confidence = "secondary"
 
     [[host.chromophore.band]]
-    centre_nm = 635.0
-    fwhm_cm1 = 4500.0
+    # Centre, width and weights follow the fit of the measured benitoite variant (benitoite.light_blue,
+    # GRR 561-D4): e-ray band at 697.87 nm, sigma 2848.6 cm^-1 (FWHM 6707.9), ordinary weight
+    # 0.0012 / 0.1237 of the e-ray peak. The coefficient is the Report's 45.0 cm^-1 per wt% FeO (the
+    # variant's own strength is an estimate); the Report had centre 635 nm, FWHM 4500, o = 0.05.
+    centre_nm = 697.87
+    fwhm_cm1 = 6707.9
     shape = "gaussian_energy"
     peak_coeff = 45.0
-    pol = { o = 0.05, e = 1.0 }
+    pol = { o = 0.0097, e = 1.0 }
     confidence = "secondary"
-    source = "Report p.20-21 (centre 635 nm, FWHM 4500, 45.0 cm^-1/wt% FeO, {0.05, 1.0}); prior polarisation S12 secondary - same"
+    source = "Report p.20-21 (45.0 cm^-1/wt% FeO); centre, width and polarisation from the measured benitoite spectrum (Caltech GRR 561-D4, fit of the benitoite.light_blue variant)"
 
     [[host.chromophore.fluorescence]]
     emission_nm = []
@@ -436,8 +465,11 @@ total_atom_density_cm3 = 8.772719e+22
   site = "Fe2+ and Fe3+ in adjacent octahedral / channel sites (exact pair debated)"
   conc_unit = "wt_pct_oxide:FeO"
   partners = ["Fe2+", "Fe3+"]
-  pairing = "random"
-  pair_z = 6.0
+  # Clustered law as the corundum pair has: the pair count is the scarcer partner, min(Fe2+, Fe3+),
+  # linear in the iron amount (0.3 of it with the 0.7 / 0.3 split), so 0.1 to 0.7 wt% iron oxide gives
+  # a visible blue: the e-ray 680 nm peak is 0.32 / 2.3 cm^-1 at 0.1 / 0.7 wt% (the random product
+  # law gave 0.005 / 0.22 cm^-1).
+  pairing = "clustered_min"
   pairing_confidence = "estimate"
   conc_typical = [0.1, 1.5]
   conc_max = 3.0
@@ -482,22 +514,29 @@ total_atom_density_cm3 = 8.772719e+22
   confidence = "secondary"
 
     [[host.chromophore.band]]
-    centre_nm = 370.0
-    fwhm_cm1 = 800.0
-    shape = "lorentzian"
+    # Centre, width and weights follow the fit of the measured heliodor variant (emerald.heliodor,
+    # Caltech GRR 309): the ultraviolet edge of the ordinary ray, 295.5 nm, sigma 4533.9 cm^-1
+    # (FWHM 10676.5), extraordinary weight 2.043 / 4.593. The coefficient is the Report's 15.0
+    # (the variant's own strength is a chosen face-up color); the Report had a 370 nm line of
+    # FWHM 800 and equal weights.
+    centre_nm = 295.5
+    fwhm_cm1 = 10676.5
+    shape = "gaussian_energy"
     peak_coeff = 15.0
-    pol = { o = 1.0, e = 1.0 }
+    pol = { o = 1.0, e = 0.4448 }
     confidence = "secondary"
-    source = "Report p.22 (Beryl table, Heliodor Fe3+ row, 370 nm)"
+    source = "Report p.22 (Beryl table, Heliodor Fe3+ row, 15.0 cm^-1/wt% Fe2O3); centre, width and polarisation from the measured heliodor spectrum (Caltech GRR 309, fit of the emerald.heliodor variant)"
 
     [[host.chromophore.band]]
-    centre_nm = 426.0
-    fwhm_cm1 = 600.0
-    shape = "lorentzian"
+    # The 404 nm line of the same fit (sigma 1400.4 cm^-1, FWHM 3297.7) appears in the
+    # extraordinary ray only; the Report had a 426 nm line of FWHM 600 and equal weights.
+    centre_nm = 403.9
+    fwhm_cm1 = 3297.7
+    shape = "gaussian_energy"
     peak_coeff = 8.0
-    pol = { o = 1.0, e = 1.0 }
+    pol = { o = 0.0, e = 1.0 }
     confidence = "secondary"
-    source = "Report p.22 (Beryl table, Heliodor Fe3+ row, 426 nm)"
+    source = "Report p.22 (Beryl table, Heliodor Fe3+ row, 8.0 cm^-1/wt% Fe2O3); centre, width and polarisation from the measured heliodor spectrum (Caltech GRR 309, fit of the emerald.heliodor variant)"
 
     [[host.chromophore.fluorescence]]
     uv = { lw = "inert", sw = "inert" }
@@ -509,7 +548,7 @@ total_atom_density_cm3 = 8.772719e+22
   site = "Al octahedral, Jahn-Teller elongated (report: severely distorted)"
   conc_unit = "wt_pct_oxide:MnO"
   conc_typical = [0.1, 0.35]  # secondary (bounds panel 2026-10-12): MnO of the stone as analysed (the host's valence split assigns half of it to Mn3+): Utah red beryl ~2000 ppm Mn = 0.26 wt% MnO (Shigley and Foord 1984), 2586 ppm = 0.33 wt% (G&G 2022 EDXRF)
-  conc_max = 0.5  # secondary: the stone's MnO, headroom over the highest analysed stone; after the split 11 cm-1 at 560 nm, darker than real stones
+  conc_max = 0.5  # secondary: the stone's MnO, headroom over the highest analysed stone; after the split 11 cm-1 at 560 nm (Mn3+) and 6.25 cm-1 at 567 nm (the morganite band, which takes the other half of the same Mn), darker than real stones
   valence = "Mn3+"
   requires = []
   excludes = ["Fe2+-Fe3+ IVCT (high Fe absent in red beryl)"]
@@ -760,6 +799,7 @@ total_atom_density_cm3 = 1.245028e+23
     pol = { a = 0.8, b = 1.0, g = 0.6 }
     transition_class = "spin_forbidden"
     confidence = "secondary"
+    source = "no primary source on file"
 
     [[host.chromophore.band]]
     centre_nm = 375.0
@@ -769,6 +809,7 @@ total_atom_density_cm3 = 1.245028e+23
     pol = { a = 0.8, b = 1.0, g = 0.6 }
     transition_class = "charge_transfer"
     confidence = "secondary"
+    source = "no primary source on file"
 
   [[host.chromophore]]
   id = "V3+"
@@ -791,6 +832,7 @@ total_atom_density_cm3 = 1.245028e+23
     pol = { a = 0.7, b = 1.0, g = 0.5 }
     transition_class = "spin_allowed"
     confidence = "secondary"
+    source = "no primary source on file"
 
     [[host.chromophore.band]]
     centre_nm = 425.0
@@ -800,6 +842,7 @@ total_atom_density_cm3 = 1.245028e+23
     pol = { a = 0.7, b = 1.0, g = 0.5 }
     transition_class = "spin_allowed"
     confidence = "secondary"
+    source = "no primary source on file"
 
 
 # Cordierite (iolite) is not a host yet: the Report has no cordierite data
@@ -829,8 +872,8 @@ formula = "Al2O3"
 optical = "uniaxial"
 uv_edge_nm = 310.0
 materials = ["Ruby", "Sapphire"]
-valence_split = { Fe = { "Fe2+" = 0.85, "Fe3+" = 0.15 }, Ti = { "Ti3+" = 0.0, "Ti4+" = 1.0 } }  # default redox state of the blue-sapphire recipes (research-2026-10 §2: S-Met needs Fe2+/Fe >= 0.35 and the plan blue recipe Fe 1000 + Ti 100 needs >= 0.82 for h_ab <= 270); the Fe3+ coefficients are fitted at Fe3+ = 0.15 Fe; Ti is Ti4+ (colorless) unless reduced
-element_units = { Fe = "ppm_site", Ti = "ppm_site", V = "ppm_site", Mg = "ppm_site" }  # recipe amounts of these elements are ppm of Al sites; Cr stays wt% Cr2O3. Mg (selectable) binds Ti4+ into inactive Mg-Ti (compensator of the Fe2+-Ti4+ pair). Si (GIA 2020 pp. 18-19: [Ti]_avail = Ti - max(0, Mg - Si), Si pairs with Mg first) is not a selectable element: enter Mg - Si as Mg (see docs/chromophores/research-2026-10-validation.md, open items)
+valence_split = { Fe = { "Fe2+" = 0.85, "Fe3+" = 0.15, "Fe4+" = 0.0 }, Ti = { "Ti3+" = 0.0, "Ti4+" = 1.0 }, Cr = { "Cr2+" = 0.0, "Cr3+" = 1.0, "Cr4+" = 0.0 }, V = { "V2+" = 0.0, "V3+" = 1.0, "V4+" = 0.0 } }  # default redox state of the blue-sapphire recipes (research-2026-10 §2: S-Met needs Fe2+/Fe >= 0.35 and the plan blue recipe Fe 1000 + Ti 100 needs >= 0.82 for h_ab <= 270); the Fe3+ coefficients are fitted at Fe3+ = 0.15 Fe; Ti is Ti4+ (colorless) unless reduced
+element_units = { Fe = "ppm_site", Ti = "ppm_site", V = "ppm_site", Mg = "ppm_site", Be = "ppma_all", Si = "ppma_all", Ge = "ppma_all", Mn = "ppma_all", Co = "ppma_all", Ni = "ppma_all", Cu = "ppma_all", Mo = "ppma_all", Ru = "ppma_all", Pd = "ppma_all" }  # recipe amounts of these elements are ppm of Al sites; Cr stays wt% Cr2O3. Mg (selectable) binds Ti4+ into inactive Mg-Ti (compensator of the Fe2+-Ti4+ pair). Si (GIA 2020 pp. 18-19: [Ti]_avail = Ti - max(0, Mg - Si), Si pairs with Mg first) is not a selectable element: enter Mg - Si as Mg (see docs/chromophores/research-2026-10-validation.md, open items)
 density_g_cm3 = 3.98
 formula_weight_g_mol = 101.96
 sites_per_fu = 2.0
@@ -842,6 +885,7 @@ total_atom_density_cm3 = 1.175369e+23
   name = "Reducing anneal (H2, 1400°C)"
   conditions = "1400°C, reducing (H2)"
   requires = ["Fe", "Ti"]
+  fermi = { atmosphere = "reducing", temperature_k = 1673.15 }  # growth chemistry: the charge states re-settle at 1400 C in H2 (the effects below apply only without it)
     [[host.treatment.effect]]
     type = "valence_shift"
     element = "Fe"
@@ -854,6 +898,7 @@ total_atom_density_cm3 = 1.175369e+23
   name = "Oxidizing anneal (O2, 1600°C)"
   conditions = "1600°C, oxidizing (O2), Mg/Be > Ti"
   requires = ["Fe"]
+  fermi = { atmosphere = "strongly_oxidizing", temperature_k = 1873.15 }  # growth chemistry: the charge states re-settle at 1600 C in O2
     [[host.treatment.effect]]
     type = "valence_shift"
     element = "Fe"
@@ -866,12 +911,20 @@ total_atom_density_cm3 = 1.175369e+23
     from = "Fe"
     fraction = 0.01  # estimate: ~1 % of the Fe becomes hole centres (golden color from 1.5 ppma); the centre itself is suspect and hidden
 
+  [[host.treatment]]
+  id = "beryllium_diffusion"
+  name = "Beryllium diffusion (O2, 1800°C)"
+  conditions = "1780-1800°C, oxidizing (O2), 33 h with a Be source (Emmett et al. 2003, G&G 39(2); GIA 2023)"
+  requires = ["Be"]
+  fermi = { atmosphere = "strongly_oxidizing", temperature_k = 2063.15 }  # only acts with growth chemistry: Be is an acceptor, its holes go to Cr3+ and Fe3+
+
   [[host.chromophore]]
   id = "Cr3+"
   kind = "ion"
   elements = ["Cr"]
   site = "Octahedral Al (C3)"
   conc_unit = "wt_pct_oxide:Cr2O3"
+  valence = "Cr3+"
   conc_typical = [0.05, 0.5]
   conc_max = 2.0
   requires = []
@@ -890,7 +943,7 @@ total_atom_density_cm3 = 1.175369e+23
     fit_residual_de00 = 2.51
     transition_class = "charge_transfer"
     confidence = "measured"
-    source = "research-2026-10-primary-data §1/§2.1: GIA Dubinsky 2020 sample 1110 Cr3+ cross-section (UV charge-transfer edge (330-380 nm tail, sets the 365 nm excitation of the glow) E-perp-c); sigma 5.128e-21 cm2 x 3.1539e+20 Cr/cm3 per wt% Cr2O3; fitted to the reflection-corrected sigma (color-weighted spectral residual, no CIELAB target)"
+    source = "research-2026-10-primary-data §1/§2.1: GIA Dubinsky 2020 sample 1110 Cr3+ cross-section (UV charge-transfer edge (330-380 nm tail) E-perp-c); sigma 5.128e-21 cm2 x 3.1539e+20 Cr/cm3 per wt% Cr2O3; fitted to the reflection-corrected sigma (color-weighted spectral residual, no CIELAB target)"
 
     [[host.chromophore.band]]
     centre_nm = 404.36
@@ -938,7 +991,7 @@ total_atom_density_cm3 = 1.175369e+23
     fit_residual_de00 = 2.51
     transition_class = "charge_transfer"
     confidence = "measured"
-    source = "research-2026-10-primary-data §1/§2.1: GIA Dubinsky 2020 sample 1110 Cr3+ cross-section (UV charge-transfer edge (330-380 nm tail, sets the 365 nm excitation of the glow) E-par-c); sigma 3.373e-21 cm2 x 3.1539e+20 Cr/cm3 per wt% Cr2O3; fitted to the reflection-corrected sigma (color-weighted spectral residual, no CIELAB target)"
+    source = "research-2026-10-primary-data §1/§2.1: GIA Dubinsky 2020 sample 1110 Cr3+ cross-section (UV charge-transfer edge (330-380 nm tail) E-par-c); sigma 3.373e-21 cm2 x 3.1539e+20 Cr/cm3 per wt% Cr2O3; fitted to the reflection-corrected sigma (color-weighted spectral residual, no CIELAB target)"
 
     [[host.chromophore.band]]
     centre_nm = 400.44
@@ -992,7 +1045,7 @@ total_atom_density_cm3 = 1.175369e+23
     quench = [{ by = "Fe", unit = "wt_pct_oxide:FeO", c_half = 0.2, n = 2.0 }]
     uv = { lw = "strong", sw = "weak" }
     confidence = "estimate"
-    source = "Report p.7-8, p.31 (R1 694.3 nm, Phi 0.90, Fe quench threshold); R2 692.9 nm, sideband share and the quench law are estimates"
+    source = "Report p.7-8, p.31 (R1 694.3 nm, Phi 0.90, Fe quench threshold); R2 692.9 nm (the GIA absorption sample resolves 692.8 nm), sideband share and the quench law are estimates"
 
   [[host.chromophore]]
   id = "Fe2+-Ti4+"
@@ -1148,11 +1201,14 @@ total_atom_density_cm3 = 1.175369e+23
     centre_nm = 800.00
     fwhm_cm1 = 5200.0
     shape = "gaussian_energy"
-    peak_coeff = 0.25112
-    pol = { o = 1.0, e = 3.0 }
+    # Estimate: the centre (800 nm) and the extraordinary weight sit on the bounds of the fit, while the
+    # source places the IVCT band at 880 nm. The weights follow the file's rule (largest weight 1): the
+    # peak is 3 x the fitted 0.25112 and the ordinary weight 1/3, the same absorption in both rays.
+    peak_coeff = 0.75336
+    pol = { o = 0.3333333333333333, e = 1.0 }
     transition_class = "ivct"
-    confidence = "secondary"
-    source = "research-2026-10 §2, fitted to sapphire_s_met/s_bas fixtures; Fe2+-Fe3+ IVCT 880 nm (11360 cm-1) as 2 energy Gaussians"
+    confidence = "estimate"
+    source = "research-2026-10 §2, fitted to sapphire_s_met/s_bas fixtures; Fe2+-Fe3+ IVCT 880 nm (11360 cm-1) as 2 energy Gaussians; estimate: the fit rests on its bounds"
     fit_residual_de00 = 7.57
 
     [[host.chromophore.band]]
@@ -1189,6 +1245,7 @@ total_atom_density_cm3 = 1.175369e+23
     sigma_cm2 = 6.000000e-17
     transition_class = "centre"
     confidence = "secondary"
+    source = "no primary source on file"
     suspect = "10x too strong in Report"
 
   [[host.chromophore]]
@@ -1197,6 +1254,7 @@ total_atom_density_cm3 = 1.175369e+23
   elements = ["V"]
   site = "Octahedral Al (C3)"
   conc_unit = "ppma_all"
+  valence = "V3+"
   # Unit basis: per ppma of ALL atoms (1 ppma_all = 2.5 ppm of Al sites = 1.175e17 cm-3). data_version 4: the bands are the GIA 2020 V3+ cross-section sigma per ion (xlsx; the paper text quotes 1.0e-19 cm2 at 580 nm but the xlsx gives 3.4e-20 cm2, the xlsx is used, docs/chromophores/research-2026-10-validation.md "Primary data batch 1"). The data_version 3 bands were fitted at 305 ppma to the report-1 table, which the GIA sigma contradicts (~2x for the 575 nm band).
   conc_typical = [20.0, 200.0]
   conc_max = 800.0
@@ -1303,6 +1361,7 @@ total_atom_density_cm3 = 1.175369e+23
     sigma_cm2 = 4.000000e-20
     transition_class = "spin_allowed"
     confidence = "secondary"
+    source = "no primary source on file"
 
     [[host.chromophore.band]]
     centre_nm = 540.0
@@ -1313,10 +1372,1016 @@ total_atom_density_cm3 = 1.175369e+23
     sigma_cm2 = 2.000000e-20
     transition_class = "spin_allowed"
     confidence = "secondary"
+    source = "no primary source on file"
 
     [[host.chromophore.fluorescence]]
     emission_nm = 780.0
     uv = { lw = "weak", sw = "inert" }
+
+  [[host.chromophore]]
+  id = "Cr4+ (h•-Cr3+)"
+  kind = "color_centre"
+  elements = ["Cr"]
+  site = "Hole trapped on oxygen next to the ion (an acceptor excess, Mg or Be, under oxidizing conditions)"
+  conc_unit = "ppma_all"
+  valence = "Cr4+"
+  conc_typical = [1.0, 10.0]
+  conc_max = 200.0
+  requires = []
+  excludes = []
+  quenched_by = []
+  confidence = "measured"
+  # data_version 7 (Fermi model): The Fermi model gives the hole to the ion when the Fermi level lies below its Cr4+/3+ level (Dorenbos 2025). GIA 2020: orange; holes go to Cr3+ before Fe3+.
+
+    [[host.chromophore.band]]
+    centre_nm = 355.89
+    fwhm_cm1 = 9842.7
+    shape = "gaussian_energy"
+    peak_coeff = 1.15096
+    pol = { o = 1.0 }
+    sigma_cm2 = 9.7923e-18
+    transition_class = "centre"
+    confidence = "measured"
+    source = "GIA Dubinsky 2020 cross-section sheet (sigma_hCr_E_perp_c_cm2), fitted energy Gaussians, rms 0.009 of the peak (scripts/chromophores/estimate_bands.py)"
+
+    [[host.chromophore.band]]
+    centre_nm = 441.07
+    fwhm_cm1 = 4810.3
+    shape = "gaussian_energy"
+    peak_coeff = 0.734822
+    pol = { o = 1.0 }
+    sigma_cm2 = 6.2518e-18
+    transition_class = "centre"
+    confidence = "measured"
+    source = "GIA Dubinsky 2020 cross-section sheet (sigma_hCr_E_perp_c_cm2), fitted energy Gaussians, rms 0.009 of the peak (scripts/chromophores/estimate_bands.py)"
+
+    [[host.chromophore.band]]
+    centre_nm = 490.42
+    fwhm_cm1 = 3457.1
+    shape = "gaussian_energy"
+    peak_coeff = 0.815559
+    pol = { o = 1.0 }
+    sigma_cm2 = 6.9387e-18
+    transition_class = "centre"
+    confidence = "measured"
+    source = "GIA Dubinsky 2020 cross-section sheet (sigma_hCr_E_perp_c_cm2), fitted energy Gaussians, rms 0.009 of the peak (scripts/chromophores/estimate_bands.py)"
+
+    [[host.chromophore.band]]
+    centre_nm = 347.73
+    fwhm_cm1 = 11547.3
+    shape = "gaussian_energy"
+    peak_coeff = 1.13683
+    pol = { e = 1.0 }
+    sigma_cm2 = 9.6721e-18
+    transition_class = "centre"
+    confidence = "measured"
+    source = "GIA Dubinsky 2020 cross-section sheet (sigma_hCr_E_par_c_cm2), fitted energy Gaussians, rms 0.011 of the peak (scripts/chromophores/estimate_bands.py)"
+
+    [[host.chromophore.band]]
+    centre_nm = 461.01
+    fwhm_cm1 = 4064.3
+    shape = "gaussian_energy"
+    peak_coeff = 0.479933
+    pol = { e = 1.0 }
+    sigma_cm2 = 4.0833e-18
+    transition_class = "centre"
+    confidence = "measured"
+    source = "GIA Dubinsky 2020 cross-section sheet (sigma_hCr_E_par_c_cm2), fitted energy Gaussians, rms 0.011 of the peak (scripts/chromophores/estimate_bands.py)"
+
+    [[host.chromophore.band]]
+    centre_nm = 505.93
+    fwhm_cm1 = 2888.3
+    shape = "gaussian_energy"
+    peak_coeff = 0.254542
+    pol = { e = 1.0 }
+    sigma_cm2 = 2.1656e-18
+    transition_class = "centre"
+    confidence = "measured"
+    source = "GIA Dubinsky 2020 cross-section sheet (sigma_hCr_E_par_c_cm2), fitted energy Gaussians, rms 0.011 of the peak (scripts/chromophores/estimate_bands.py)"
+
+  [[host.chromophore]]
+  id = "Fe4+ (h•-Fe3+)"
+  kind = "color_centre"
+  elements = ["Fe"]
+  site = "Hole trapped on oxygen next to the ion (an acceptor excess, Mg or Be, under oxidizing conditions)"
+  conc_unit = "ppma_all"
+  valence = "Fe4+"
+  conc_typical = [1.0, 10.0]
+  conc_max = 200.0
+  requires = []
+  excludes = []
+  quenched_by = []
+  confidence = "measured"
+  # data_version 7 (Fermi model): The Fermi model gives the hole to the ion when the Fermi level lies below its Fe4+/3+ level (Dorenbos 2025). GIA 2020: golden yellow; holes go to Cr3+ before Fe3+.
+
+    [[host.chromophore.band]]
+    centre_nm = 330.31
+    fwhm_cm1 = 5876.0
+    shape = "gaussian_energy"
+    peak_coeff = 3.15436
+    pol = { o = 1.0 }
+    sigma_cm2 = 2.6837e-17
+    transition_class = "centre"
+    confidence = "measured"
+    source = "GIA Dubinsky 2020 cross-section sheet (sigma_hFe_E_perp_c_cm2), fitted energy Gaussians, rms 0.004 of the peak (scripts/chromophores/estimate_bands.py)"
+
+    [[host.chromophore.band]]
+    centre_nm = 379.11
+    fwhm_cm1 = 3499.5
+    shape = "gaussian_energy"
+    peak_coeff = 1.01528
+    pol = { o = 1.0 }
+    sigma_cm2 = 8.6380e-18
+    transition_class = "centre"
+    confidence = "measured"
+    source = "GIA Dubinsky 2020 cross-section sheet (sigma_hFe_E_perp_c_cm2), fitted energy Gaussians, rms 0.004 of the peak (scripts/chromophores/estimate_bands.py)"
+
+    [[host.chromophore.band]]
+    centre_nm = 444.30
+    fwhm_cm1 = 5593.2
+    shape = "gaussian_energy"
+    peak_coeff = 1.03616
+    pol = { o = 1.0 }
+    sigma_cm2 = 8.8156e-18
+    transition_class = "centre"
+    confidence = "measured"
+    source = "GIA Dubinsky 2020 cross-section sheet (sigma_hFe_E_perp_c_cm2), fitted energy Gaussians, rms 0.004 of the peak (scripts/chromophores/estimate_bands.py)"
+
+    [[host.chromophore.band]]
+    centre_nm = 328.66
+    fwhm_cm1 = 6386.1
+    shape = "gaussian_energy"
+    peak_coeff = 3.30344
+    pol = { e = 1.0 }
+    sigma_cm2 = 2.8106e-17
+    transition_class = "centre"
+    confidence = "measured"
+    source = "GIA Dubinsky 2020 cross-section sheet (sigma_hFe_E_par_c_cm2), fitted energy Gaussians, rms 0.002 of the peak (scripts/chromophores/estimate_bands.py)"
+
+    [[host.chromophore.band]]
+    centre_nm = 378.46
+    fwhm_cm1 = 3803.9
+    shape = "gaussian_energy"
+    peak_coeff = 0.704463
+    pol = { e = 1.0 }
+    sigma_cm2 = 5.9935e-18
+    transition_class = "centre"
+    confidence = "measured"
+    source = "GIA Dubinsky 2020 cross-section sheet (sigma_hFe_E_par_c_cm2), fitted energy Gaussians, rms 0.002 of the peak (scripts/chromophores/estimate_bands.py)"
+
+    [[host.chromophore.band]]
+    centre_nm = 437.02
+    fwhm_cm1 = 5675.8
+    shape = "gaussian_energy"
+    peak_coeff = 0.740642
+    pol = { e = 1.0 }
+    sigma_cm2 = 6.3014e-18
+    transition_class = "centre"
+    confidence = "measured"
+    source = "GIA Dubinsky 2020 cross-section sheet (sigma_hFe_E_par_c_cm2), fitted energy Gaussians, rms 0.002 of the peak (scripts/chromophores/estimate_bands.py)"
+
+  [[host.chromophore]]
+  id = "Ni3+"
+  kind = "ion"
+  elements = ["Ni"]
+  site = "Octahedral Al (C3), low spin"
+  conc_unit = "ppma_all"
+  valence = "Ni3+"
+  conc_typical = [1.0, 10.0]
+  conc_max = 3000.0
+  requires = []
+  excludes = []
+  quenched_by = []
+  confidence = "measured"
+  # data_version 7 (Fermi model): O->Ni3+ charge transfer (Tippins 1970): extremely strong yellow; a few ppma color.
+
+    [[host.chromophore.band]]
+    centre_nm = 332.58
+    fwhm_cm1 = 9386.1
+    shape = "gaussian_energy"
+    peak_coeff = 2.33234
+    pol = { o = 1.0 }
+    sigma_cm2 = 1.9843e-17
+    transition_class = "charge_transfer"
+    confidence = "measured"
+    source = "GIA Emmett et al. 2023 Fig. 30 (sigma_Ni3_E_perp_c_cm2, O2-annealed, all Ni as Ni3+), digitized, fitted energy Gaussians, rms 0.008 of the peak"
+
+    [[host.chromophore.band]]
+    centre_nm = 414.93
+    fwhm_cm1 = 4026.1
+    shape = "gaussian_energy"
+    peak_coeff = 1.36203
+    pol = { o = 1.0 }
+    sigma_cm2 = 1.1588e-17
+    transition_class = "charge_transfer"
+    confidence = "measured"
+    source = "GIA Emmett et al. 2023 Fig. 30 (sigma_Ni3_E_perp_c_cm2, O2-annealed, all Ni as Ni3+), digitized, fitted energy Gaussians, rms 0.008 of the peak"
+
+    [[host.chromophore.band]]
+    centre_nm = 560.25
+    fwhm_cm1 = 12841.2
+    shape = "gaussian_energy"
+    peak_coeff = 0.187308
+    pol = { o = 1.0 }
+    sigma_cm2 = 1.5936e-18
+    transition_class = "charge_transfer"
+    confidence = "measured"
+    source = "GIA Emmett et al. 2023 Fig. 30 (sigma_Ni3_E_perp_c_cm2, O2-annealed, all Ni as Ni3+), digitized, fitted energy Gaussians, rms 0.008 of the peak"
+
+    [[host.chromophore.band]]
+    centre_nm = 328.88
+    fwhm_cm1 = 8960.6
+    shape = "gaussian_energy"
+    peak_coeff = 2.29986
+    pol = { e = 1.0 }
+    sigma_cm2 = 1.9567e-17
+    transition_class = "charge_transfer"
+    confidence = "measured"
+    source = "GIA Emmett et al. 2023 Fig. 30 (sigma_Ni3_E_par_c_cm2, O2-annealed, all Ni as Ni3+), digitized, fitted energy Gaussians, rms 0.008 of the peak"
+
+    [[host.chromophore.band]]
+    centre_nm = 411.88
+    fwhm_cm1 = 3959.2
+    shape = "gaussian_energy"
+    peak_coeff = 1.68387
+    pol = { e = 1.0 }
+    sigma_cm2 = 1.4326e-17
+    transition_class = "charge_transfer"
+    confidence = "measured"
+    source = "GIA Emmett et al. 2023 Fig. 30 (sigma_Ni3_E_par_c_cm2, O2-annealed, all Ni as Ni3+), digitized, fitted energy Gaussians, rms 0.008 of the peak"
+
+    [[host.chromophore.band]]
+    centre_nm = 538.95
+    fwhm_cm1 = 13613.8
+    shape = "gaussian_energy"
+    peak_coeff = 0.161408
+    pol = { e = 1.0 }
+    sigma_cm2 = 1.3733e-18
+    transition_class = "charge_transfer"
+    confidence = "measured"
+    source = "GIA Emmett et al. 2023 Fig. 30 (sigma_Ni3_E_par_c_cm2, O2-annealed, all Ni as Ni3+), digitized, fitted energy Gaussians, rms 0.008 of the peak"
+
+  [[host.chromophore]]
+  id = "Ni2+"
+  kind = "ion"
+  elements = ["Ni"]
+  site = "Octahedral Al (C3)"
+  conc_unit = "ppma_all"
+  valence = "Ni2+"
+  conc_typical = [1.0, 100.0]
+  conc_max = 3000.0
+  requires = []
+  excludes = []
+  quenched_by = []
+  confidence = "derived"
+  # data_version 7 (Fermi model): Reduced nickel (Fermi level above 3.1 eV): weak d-d bands, pale.
+
+    [[host.chromophore.band]]
+    centre_nm = 934.58
+    fwhm_cm1 = 3000.0
+    shape = "gaussian_energy"
+    peak_coeff = 0.0117537
+    pol = { o = 1.0, e = 1.0 }
+    sigma_cm2 = 1.0000e-19
+    transition_class = "spin_allowed"
+    confidence = "derived"
+    source = "Mueller & Guenthard 1966, J. Chem. Phys. 44, 365 (Ni2+: Delta 10700 cm-1, B 970), Tanabe-Sugano; strength from the spin-allowed d-d anchor"
+
+    [[host.chromophore.band]]
+    centre_nm = 573.98
+    fwhm_cm1 = 3000.0
+    shape = "gaussian_energy"
+    peak_coeff = 0.0117537
+    pol = { o = 1.0, e = 1.0 }
+    sigma_cm2 = 1.0000e-19
+    transition_class = "spin_allowed"
+    confidence = "derived"
+    source = "Mueller & Guenthard 1966, J. Chem. Phys. 44, 365 (Ni2+: Delta 10700 cm-1, B 970), Tanabe-Sugano; strength from the spin-allowed d-d anchor"
+
+    [[host.chromophore.band]]
+    centre_nm = 342.14
+    fwhm_cm1 = 3000.0
+    shape = "gaussian_energy"
+    peak_coeff = 0.0117537
+    pol = { o = 1.0, e = 1.0 }
+    sigma_cm2 = 1.0000e-19
+    transition_class = "spin_allowed"
+    confidence = "derived"
+    source = "Mueller & Guenthard 1966, J. Chem. Phys. 44, 365 (Ni2+: Delta 10700 cm-1, B 970), Tanabe-Sugano; strength from the spin-allowed d-d anchor"
+
+  [[host.chromophore]]
+  id = "Co2+"
+  kind = "ion"
+  elements = ["Co"]
+  site = "Octahedral Al (C3)"
+  conc_unit = "ppma_all"
+  valence = "Co2+"
+  conc_typical = [1.0, 100.0]
+  conc_max = 3000.0
+  requires = []
+  excludes = []
+  quenched_by = []
+  confidence = "derived"
+  # data_version 7 (Fermi model): Octahedral Co2+ (Fermi level above 3.72 eV); GIA 2025: lattice Co2+ in corundum is uncertain.
+
+    [[host.chromophore.band]]
+    centre_nm = 914.86
+    fwhm_cm1 = 3000.0
+    shape = "gaussian_energy"
+    peak_coeff = 0.0117537
+    pol = { o = 1.0, e = 1.0 }
+    sigma_cm2 = 1.0000e-19
+    transition_class = "spin_allowed"
+    confidence = "derived"
+    source = "Mueller & Guenthard 1966, J. Chem. Phys. 44, 365 (Co2+: Delta 12300 cm-1, B 915), Tanabe-Sugano; strength from the spin-allowed d-d anchor"
+
+    [[host.chromophore.band]]
+    centre_nm = 429.44
+    fwhm_cm1 = 3000.0
+    shape = "gaussian_energy"
+    peak_coeff = 0.0117537
+    pol = { o = 1.0, e = 1.0 }
+    sigma_cm2 = 1.0000e-19
+    transition_class = "spin_allowed"
+    confidence = "derived"
+    source = "Mueller & Guenthard 1966, J. Chem. Phys. 44, 365 (Co2+: Delta 12300 cm-1, B 915), Tanabe-Sugano; strength from the spin-allowed d-d anchor"
+
+  [[host.chromophore]]
+  id = "Co3+"
+  kind = "ion"
+  elements = ["Co"]
+  site = "Octahedral Al (C3)"
+  conc_unit = "ppma_all"
+  valence = "Co3+"
+  conc_typical = [1.0, 100.0]
+  conc_max = 3000.0
+  requires = []
+  excludes = []
+  quenched_by = []
+  confidence = "derived"
+  # data_version 7 (Fermi model): Low-spin Co3+, green to teal in grown cobalt sapphire.
+
+    [[host.chromophore.band]]
+    centre_nm = 645.00
+    fwhm_cm1 = 3000.0
+    shape = "gaussian_energy"
+    peak_coeff = 0.0117537
+    pol = { o = 1.0, e = 1.0 }
+    sigma_cm2 = 1.0000e-19
+    transition_class = "spin_allowed"
+    confidence = "derived"
+    source = "Zhu et al. 2024 J. Lumin. (10.1016/j.jlumin.2023.120354) and GIA 2020 GemNews bicolor synthetic: bands near 440 and 645 nm"
+
+    [[host.chromophore.band]]
+    centre_nm = 440.00
+    fwhm_cm1 = 3000.0
+    shape = "gaussian_energy"
+    peak_coeff = 0.0117537
+    pol = { o = 1.0, e = 1.0 }
+    sigma_cm2 = 1.0000e-19
+    transition_class = "spin_allowed"
+    confidence = "derived"
+    source = "Zhu et al. 2024 J. Lumin. (10.1016/j.jlumin.2023.120354) and GIA 2020 GemNews bicolor synthetic: bands near 440 and 645 nm"
+
+    [[host.chromophore.band]]
+    centre_nm = 333.29
+    fwhm_cm1 = 5650.0
+    shape = "gaussian_energy"
+    peak_coeff = 2.35074
+    pol = { o = 1.0, e = 1.0 }
+    sigma_cm2 = 2.0000e-17
+    transition_class = "charge_transfer"
+    confidence = "derived"
+    source = "Dorenbos 2025 Opt. Mater. 164 117007 Fig. 26 (charge-transition level 3.72 eV above the VBM = VB->metal charge-transfer energy)"
+
+  [[host.chromophore]]
+  id = "Mn4+"
+  kind = "ion"
+  elements = ["Mn"]
+  site = "Octahedral Al (C3)"
+  conc_unit = "ppma_all"
+  valence = "Mn4+"
+  conc_typical = [1.0, 100.0]
+  conc_max = 3000.0
+  requires = []
+  excludes = []
+  quenched_by = []
+  confidence = "derived"
+  # data_version 7 (Fermi model): Mn4+ (Fermi level below 4.0 eV), compensated by Mg; red 678 nm emission is known.
+
+    [[host.chromophore.band]]
+    centre_nm = 526.87
+    fwhm_cm1 = 3000.0
+    shape = "gaussian_energy"
+    peak_coeff = 0.0117537
+    pol = { o = 1.0, e = 1.0 }
+    sigma_cm2 = 1.0000e-19
+    transition_class = "spin_allowed"
+    confidence = "derived"
+    source = "Khomenko et al. 2022 (PMC9863017): Dq 1898 cm-1, Dq/B 2.77 in Al2O3, Tanabe-Sugano; strength from the d3 anchor (Cr3+)"
+
+    [[host.chromophore.band]]
+    centre_nm = 384.69
+    fwhm_cm1 = 3000.0
+    shape = "gaussian_energy"
+    peak_coeff = 0.0117537
+    pol = { o = 1.0, e = 1.0 }
+    sigma_cm2 = 1.0000e-19
+    transition_class = "spin_allowed"
+    confidence = "derived"
+    source = "Khomenko et al. 2022 (PMC9863017): Dq 1898 cm-1, Dq/B 2.77 in Al2O3, Tanabe-Sugano; strength from the d3 anchor (Cr3+)"
+
+    [[host.chromophore.band]]
+    centre_nm = 309.96
+    fwhm_cm1 = 5650.0
+    shape = "gaussian_energy"
+    peak_coeff = 2.35074
+    pol = { o = 1.0, e = 1.0 }
+    sigma_cm2 = 2.0000e-17
+    transition_class = "charge_transfer"
+    confidence = "derived"
+    source = "Dorenbos 2025 Opt. Mater. 164 117007 Fig. 27 (charge-transition level 4.0 eV above the VBM = VB->metal charge-transfer energy)"
+
+  [[host.chromophore]]
+  id = "Cu3+"
+  kind = "ion"
+  elements = ["Cu"]
+  site = "Octahedral Al (C3)"
+  conc_unit = "ppma_all"
+  valence = "Cu3+"
+  conc_typical = [1.0, 100.0]
+  conc_max = 3000.0
+  requires = []
+  excludes = []
+  quenched_by = []
+  confidence = "derived"
+  # data_version 7 (Fermi model): Cu3+ (Fermi level below 4.27 eV).
+
+    [[host.chromophore.band]]
+    centre_nm = 590.00
+    fwhm_cm1 = 3000.0
+    shape = "gaussian_energy"
+    peak_coeff = 0.0117537
+    pol = { o = 1.0, e = 1.0 }
+    sigma_cm2 = 1.0000e-19
+    transition_class = "spin_allowed"
+    confidence = "derived"
+    source = "Blumberg, Eisinger & Geschwind 1963 Phys. Rev. (Cu3+ in corundum: 590, 470, 330 nm, positions only)"
+
+    [[host.chromophore.band]]
+    centre_nm = 470.00
+    fwhm_cm1 = 3000.0
+    shape = "gaussian_energy"
+    peak_coeff = 0.0117537
+    pol = { o = 1.0, e = 1.0 }
+    sigma_cm2 = 1.0000e-19
+    transition_class = "spin_allowed"
+    confidence = "derived"
+    source = "Blumberg, Eisinger & Geschwind 1963 Phys. Rev. (Cu3+ in corundum: 590, 470, 330 nm, positions only)"
+
+    [[host.chromophore.band]]
+    centre_nm = 330.00
+    fwhm_cm1 = 3000.0
+    shape = "gaussian_energy"
+    peak_coeff = 0.0117537
+    pol = { o = 1.0, e = 1.0 }
+    sigma_cm2 = 1.0000e-19
+    transition_class = "spin_allowed"
+    confidence = "derived"
+    source = "Blumberg, Eisinger & Geschwind 1963 Phys. Rev. (Cu3+ in corundum: 590, 470, 330 nm, positions only)"
+
+    [[host.chromophore.band]]
+    centre_nm = 290.36
+    fwhm_cm1 = 5650.0
+    shape = "gaussian_energy"
+    peak_coeff = 2.35074
+    pol = { o = 1.0, e = 1.0 }
+    sigma_cm2 = 2.0000e-17
+    transition_class = "charge_transfer"
+    confidence = "derived"
+    source = "Dorenbos 2025 Opt. Mater. 164 117007 Fig. 26 (charge-transition level 4.27 eV above the VBM = VB->metal charge-transfer energy)"
+
+  [[host.chromophore]]
+  id = "Mn3+"
+  kind = "ion"
+  elements = ["Mn"]
+  site = "Octahedral Al (C3)"
+  conc_unit = "ppma_all"
+  valence = "Mn3+"
+  conc_typical = [1.0, 100.0]
+  conc_max = 3000.0
+  requires = []
+  excludes = []
+  quenched_by = []
+  confidence = "transferred"
+  # data_version 7 (Fermi model): Mn3+ is stable only between 4.0 and 4.7 eV.
+
+    [[host.chromophore.band]]
+    centre_nm = 588.24
+    fwhm_cm1 = 3000.0
+    shape = "gaussian_energy"
+    peak_coeff = 0.0117537
+    pol = { o = 1.0, e = 1.0 }
+    sigma_cm2 = 1.0000e-19
+    transition_class = "spin_allowed"
+    confidence = "transferred"
+    source = "transferred estimate: high-spin d4 Jahn-Teller pair around 10Dq 19000 cm-1 (borate Dq 1785, beryl Mn3+), d-d anchor"
+
+    [[host.chromophore.band]]
+    centre_nm = 476.19
+    fwhm_cm1 = 3000.0
+    shape = "gaussian_energy"
+    peak_coeff = 0.0117537
+    pol = { o = 1.0, e = 1.0 }
+    sigma_cm2 = 1.0000e-19
+    transition_class = "spin_allowed"
+    confidence = "transferred"
+    source = "transferred estimate: high-spin d4 Jahn-Teller pair around 10Dq 19000 cm-1 (borate Dq 1785, beryl Mn3+), d-d anchor"
+
+    [[host.chromophore.band]]
+    centre_nm = 263.80
+    fwhm_cm1 = 5650.0
+    shape = "gaussian_energy"
+    peak_coeff = 2.35074
+    pol = { o = 1.0, e = 1.0 }
+    sigma_cm2 = 2.0000e-17
+    transition_class = "charge_transfer"
+    confidence = "derived"
+    source = "Dorenbos 2025 Opt. Mater. 164 117007 Fig. 26 (charge-transition level 4.7 eV above the VBM = VB->metal charge-transfer energy)"
+
+  [[host.chromophore]]
+  id = "V2+"
+  kind = "ion"
+  elements = ["V"]
+  site = "Octahedral Al (C3)"
+  conc_unit = "ppma_all"
+  valence = "V2+"
+  conc_typical = [1.0, 100.0]
+  conc_max = 3000.0
+  requires = []
+  excludes = []
+  quenched_by = []
+  confidence = "transferred"
+  # data_version 7 (Fermi model): Reduced vanadium (Fermi level above 5.75 eV).
+
+    [[host.chromophore.band]]
+    centre_nm = 778.21
+    fwhm_cm1 = 3000.0
+    shape = "gaussian_energy"
+    peak_coeff = 0.0117537
+    pol = { o = 1.0, e = 1.0 }
+    sigma_cm2 = 1.0000e-19
+    transition_class = "spin_allowed"
+    confidence = "transferred"
+    source = "transferred estimate: d3 like Cr3+ with 10Dq x 0.71 (V2+/Cr3+ aqua ratio) = 12850 cm-1 and B 575 cm-1, Tanabe-Sugano"
+
+    [[host.chromophore.band]]
+    centre_nm = 542.68
+    fwhm_cm1 = 3000.0
+    shape = "gaussian_energy"
+    peak_coeff = 0.0117537
+    pol = { o = 1.0, e = 1.0 }
+    sigma_cm2 = 1.0000e-19
+    transition_class = "spin_allowed"
+    confidence = "transferred"
+    source = "transferred estimate: d3 like Cr3+ with 10Dq x 0.71 (V2+/Cr3+ aqua ratio) = 12850 cm-1 and B 575 cm-1, Tanabe-Sugano"
+
+    [[host.chromophore.band]]
+    centre_nm = 347.85
+    fwhm_cm1 = 3000.0
+    shape = "gaussian_energy"
+    peak_coeff = 0.0117537
+    pol = { o = 1.0, e = 1.0 }
+    sigma_cm2 = 1.0000e-19
+    transition_class = "spin_allowed"
+    confidence = "transferred"
+    source = "transferred estimate: d3 like Cr3+ with 10Dq x 0.71 (V2+/Cr3+ aqua ratio) = 12850 cm-1 and B 575 cm-1, Tanabe-Sugano"
+
+  [[host.chromophore]]
+  id = "V4+"
+  kind = "ion"
+  elements = ["V"]
+  site = "Octahedral Al (C3)"
+  conc_unit = "ppma_all"
+  valence = "V4+"
+  conc_typical = [1.0, 100.0]
+  conc_max = 3000.0
+  requires = []
+  excludes = []
+  quenched_by = []
+  confidence = "transferred"
+  # data_version 7 (Fermi model): Oxidized vanadium (Fermi level below 3.76 eV): yellow from the charge-transfer tail.
+
+    [[host.chromophore.band]]
+    centre_nm = 448.43
+    fwhm_cm1 = 3000.0
+    shape = "gaussian_energy"
+    peak_coeff = 0.00587684
+    pol = { o = 1.0, e = 1.0 }
+    sigma_cm2 = 5.0000e-20
+    transition_class = "spin_allowed"
+    confidence = "transferred"
+    source = "transferred estimate: d1 like Ti3+ in corundum with 10Dq x 4/3 (Jahn-Teller pair)"
+
+    [[host.chromophore.band]]
+    centre_nm = 395.26
+    fwhm_cm1 = 3000.0
+    shape = "gaussian_energy"
+    peak_coeff = 0.00587684
+    pol = { o = 1.0, e = 1.0 }
+    sigma_cm2 = 5.0000e-20
+    transition_class = "spin_allowed"
+    confidence = "transferred"
+    source = "transferred estimate: d1 like Ti3+ in corundum with 10Dq x 4/3 (Jahn-Teller pair)"
+
+    [[host.chromophore.band]]
+    centre_nm = 329.75
+    fwhm_cm1 = 5650.0
+    shape = "gaussian_energy"
+    peak_coeff = 2.35074
+    pol = { o = 1.0, e = 1.0 }
+    sigma_cm2 = 2.0000e-17
+    transition_class = "charge_transfer"
+    confidence = "derived"
+    source = "Dorenbos 2025 Opt. Mater. 164 117007 Fig. 27 (charge-transition level 3.76 eV above the VBM = VB->metal charge-transfer energy)"
+
+  [[host.chromophore]]
+  id = "Mo3+"
+  kind = "ion"
+  elements = ["Mo"]
+  site = "Octahedral Al (C3)"
+  conc_unit = "ppma_all"
+  valence = "Mo3+"
+  conc_typical = [1.0, 100.0]
+  conc_max = 3000.0
+  requires = []
+  excludes = []
+  quenched_by = []
+  confidence = "transferred"
+  # data_version 7 (Fermi model): Mo3+ needs a Fermi level between 5.6 and 6.8 eV (levels estimated from the 3d trend).
+
+    [[host.chromophore.band]]
+    centre_nm = 395.26
+    fwhm_cm1 = 3000.0
+    shape = "gaussian_energy"
+    peak_coeff = 0.0352611
+    pol = { o = 1.0, e = 1.0 }
+    sigma_cm2 = 3.0000e-19
+    transition_class = "spin_allowed"
+    confidence = "transferred"
+    source = "transferred estimate: 4d3: Cr3+ pattern with 10Dq x 1.4 and B 400 cm-1, 4d d-d anchor"
+
+    [[host.chromophore.band]]
+    centre_nm = 335.15
+    fwhm_cm1 = 3000.0
+    shape = "gaussian_energy"
+    peak_coeff = 0.0352611
+    pol = { o = 1.0, e = 1.0 }
+    sigma_cm2 = 3.0000e-19
+    transition_class = "spin_allowed"
+    confidence = "transferred"
+    source = "transferred estimate: 4d3: Cr3+ pattern with 10Dq x 1.4 and B 400 cm-1, 4d d-d anchor"
+
+  [[host.chromophore]]
+  id = "Ru2+"
+  kind = "ion"
+  elements = ["Ru"]
+  site = "Octahedral Al (C3)"
+  conc_unit = "ppma_all"
+  valence = "Ru2+"
+  conc_typical = [1.0, 100.0]
+  conc_max = 3000.0
+  requires = []
+  excludes = []
+  quenched_by = []
+  confidence = "described"
+  # data_version 7 (Fermi model): Ru2+ needs a Fermi level above 6.3 eV (levels estimated from the 3d trend).
+
+    [[host.chromophore.band]]
+    centre_nm = 430.00
+    fwhm_cm1 = 7000.0
+    shape = "gaussian_energy"
+    peak_coeff = 0.00470148
+    pol = { o = 1.0, e = 1.0 }
+    sigma_cm2 = 4.0000e-20
+    transition_class = "unknown"
+    confidence = "described"
+    source = "described: no spectrum of Ru2+ in any oxide host was found; band placed on the hue of a lab grower's description ('weak brown-orange') with the weak anchor"
+
+    [[host.chromophore.band]]
+    centre_nm = 520.00
+    fwhm_cm1 = 6000.0
+    shape = "gaussian_energy"
+    peak_coeff = 0.00188059
+    pol = { o = 1.0, e = 1.0 }
+    sigma_cm2 = 1.6000e-20
+    transition_class = "unknown"
+    confidence = "described"
+    source = "described: no spectrum of Ru2+ in any oxide host was found; band placed on the hue of a lab grower's description ('weak brown-orange') with the weak anchor"
+
+  [[host.chromophore]]
+  id = "Pd2+"
+  kind = "ion"
+  elements = ["Pd"]
+  site = "Octahedral Al (C3)"
+  conc_unit = "ppma_all"
+  valence = "Pd2+"
+  conc_typical = [1.0, 100.0]
+  conc_max = 3000.0
+  requires = []
+  excludes = []
+  quenched_by = []
+  confidence = "described"
+  # data_version 7 (Fermi model): Pd2+ needs a Fermi level above 4.75 eV (levels estimated from the 3d trend).
+
+    [[host.chromophore.band]]
+    centre_nm = 400.00
+    fwhm_cm1 = 6000.0
+    shape = "gaussian_energy"
+    peak_coeff = 0.00470148
+    pol = { o = 1.0, e = 1.0 }
+    sigma_cm2 = 4.0000e-20
+    transition_class = "unknown"
+    confidence = "described"
+    source = "described: no spectrum of Pd2+ in any oxide host was found; band placed on the hue of a lab grower's description ('weak yellow') with the weak anchor"
+
+  [[host.chromophore]]
+  id = "[Mg]0"
+  kind = "color_centre"
+  elements = ["Mg"]
+  site = "Octahedral Al (C3)"
+  conc_unit = "ppma_all"
+  valence = "[Mg]0"
+  conc_typical = [0.1, 5.0]
+  conc_max = 50.0
+  requires = []
+  excludes = []
+  quenched_by = []
+  confidence = "transferred"
+  # data_version 7 (Fermi model): A hole left on oxygen next to Mg when no Cr3+ or Fe3+ takes it (Fermi level below 0.5 eV).
+
+    [[host.chromophore.band]]
+    centre_nm = 485.00
+    fwhm_cm1 = 5650.0
+    shape = "gaussian_energy"
+    peak_coeff = 0.587685
+    pol = { o = 1.0, e = 1.0 }
+    sigma_cm2 = 5.0000e-18
+    transition_class = "centre"
+    confidence = "transferred"
+    source = "transferred estimate: [Mg]0 hole band at 2.56 eV (Al2O3:Mg, arXiv cond-mat/0012037 snippet), width 0.7 eV, strength 1/4 of the GIA hole-ion pairs"
+
+  [[host.chromophore]]
+  id = "[Be]0"
+  kind = "color_centre"
+  elements = ["Be"]
+  site = "Octahedral Al (C3)"
+  conc_unit = "ppma_all"
+  valence = "[Be]0"
+  conc_typical = [0.1, 5.0]
+  conc_max = 50.0
+  requires = []
+  excludes = []
+  quenched_by = []
+  confidence = "transferred"
+  # data_version 7 (Fermi model): A hole left on oxygen next to Be when no Cr3+ or Fe3+ takes it (Fermi level below 0.5 eV).
+
+    [[host.chromophore.band]]
+    centre_nm = 485.00
+    fwhm_cm1 = 5650.0
+    shape = "gaussian_energy"
+    peak_coeff = 0.587685
+    pol = { o = 1.0, e = 1.0 }
+    sigma_cm2 = 5.0000e-18
+    transition_class = "centre"
+    confidence = "transferred"
+    source = "transferred estimate: [Mg]0 hole band at 2.56 eV (Al2O3:Mg, arXiv cond-mat/0012037 snippet), width 0.7 eV, strength 1/4 of the GIA hole-ion pairs"
+
+  # ---------------------------------------------------------------------------------------------
+  # data_version 7: Fermi-level charge-state model (crates/pleochroma/src/optics/chromophore/fermi).
+  # A recipe with growth chemistry takes every dopant's charge state from the Fermi level; one
+  # without it keeps the fixed valence_split above. Energies in eV above the valence-band maximum.
+  # Plan: C:/temp/mcp2/plan_sapphire_dopants_2026-11-27.md; sources downloaded 2026-11-27.
+  # ---------------------------------------------------------------------------------------------
+  [host.fermi]
+  band_gap_ev = 9.31
+  reference_ef_ev = 3.8
+  reference_ef_source = "lab grower's statement for undoped sapphire (3.8 eV); Chen, Foulkes, Heuer & Finnis 2022, Phys. Rev. Materials 6, 063404, Table I: 3.69 eV undoped in air at 1400 C (Futazuka 2020 hybrid-DFT energies)"
+  melt_temperature_k = 2300.0
+  flux_temperature_k = 1500.0
+  oxygen = { ref_ev = -2.02, ref_temperature_k = 1673.15, ref_po2_atm = 0.21, slope_ev_per_k = -0.00122, min_ev = -5.52, source = "Delta mu_O of air at 1400 C (standard O2 potential, slope about -1.22 meV/K); the lower bound is the Al/Al2O3 equilibrium, 3.5 eV below air at 1400 C (Chen et al. 2022 Fig. 1a vs 1b)" }
+  carriers = { nc_300k_cm3 = 6.3e18, nv_300k_cm3 = 2.0e20 }
+  check = { vacancy_fail_ppma = 300.0, vacancy_risk_ppma = 100.0, total_dopant_risk_ppma = 500.0, radius_mismatch = 0.30, radius_min_ppma = 50.0, metal_reduction_ef_ev = 6.0, host_radius_angstrom = 0.535, ef_tolerance_ev = 0.05, source = "plan section 5: vacancy and total-dopant limits from GIA 2017 (Emmett et al., G&G 53(1), charge pairing breaks down above a few hundred ppma); radii Shannon 1976 Acta Cryst. A32 751; metal precipitation of Cu under reduction (arXiv 1709.06776), the other metals by analogy" }
+
+    [[host.fermi.atmosphere]]
+    id = "reducing"
+    po2_atm = 1e-12
+
+    [[host.fermi.atmosphere]]
+    id = "neutral"
+    po2_atm = 1e-6
+
+    [[host.fermi.atmosphere]]
+    id = "oxidizing"
+    po2_atm = 0.21
+
+    [[host.fermi.atmosphere]]
+    id = "strongly_oxidizing"
+    po2_atm = 1.0
+
+    [[host.fermi.native]]
+    id = "V_O"
+    name = "Oxygen vacancy"
+    sites_cm3 = 7.052214e22
+    charges = [0, 1, 2]
+    levels_ev = [4.7, 4.4]
+    anchor_charge = 2
+    anchor_ev = -3.5
+    mu_o_factor = 1.0
+    source = "formation energies and levels read from Chen et al. 2022 Fig. 1a (Futazuka 2020 energies, air, 1400 C): V_O2+ -3.5 eV at E_F = 0, neutral V_O flat at 5.6 eV, so the two levels sum to 9.1 eV; they must agree with the anchor, so the Choi et al. 2013 HSE levels (3.2 and 4.1 eV, a different calculation) are not used. Check: Chen Fig. 1b puts neutral V_O at about 2 eV at the Al/Al2O3 limit, as here"
+
+    [[host.fermi.native]]
+    id = "V_Al"
+    name = "Aluminium vacancy"
+    sites_cm3 = 4.701475e22
+    charges = [-3, -2, -1, 0]
+    levels_ev = [2.6, 1.7, 1.4]
+    anchor_charge = -3
+    anchor_ev = 15.0
+    mu_o_factor = -1.5
+    source = "levels: Choi et al. 2013 (HSE, via Wilhelmer 2025 Table I); formation energy of V_Al3- read from Chen et al. 2022 Fig. 1a (air, 1400 C); the two anchors put undoped sapphire in air at 1400 C at 3.7 eV, as Chen Table I"
+
+    [[host.fermi.element]]
+    element = "Mg"
+    species = ["Mg2+", "[Mg]0"]
+    charges = [-1, 0]
+    levels_ev = [0.5]
+    level_tiers = ["estimated"]
+    level_source = "estimate: Mg_Al is a shallow acceptor in the Futazuka 2020 energies (Chen et al. 2022 Fig. 1), a deep polaronic hole in Dicks & Shluger 2017; placed below the Fe and Cr hole levels so holes go to them first (GIA 2020)"
+    max_ppma = 2000.0
+    co_dopant = true
+    solubility = [[1993.15, 30.0], [2153.15, 70.0]]
+    second_phase = "MgAl2O4 spinel"
+    solubility_source = "Greskovich & Brewer 2001, J. Am. Ceram. Soc. 84, 420: about 75 and 175 ppm Mg per Al at 1720 and 1880 C (x 0.4 for ppma of all atoms)"
+    radius_angstrom = 0.72
+
+    [[host.fermi.element]]
+    element = "Be"
+    species = ["Be2+", "[Be]0"]
+    charges = [-1, 0]
+    levels_ev = [0.5]
+    level_tiers = ["estimated"]
+    level_source = "estimate: like Mg (GIA 2020: Be2+ needs a trapped hole like Mg2+; Emmett et al. 2003 G&G 39(2) beryllium diffusion)"
+    max_ppma = 1000.0
+    co_dopant = true
+    radius_angstrom = 0.45
+
+    [[host.fermi.element]]
+    element = "Si"
+    species = ["[Si]0", "Si4+"]
+    charges = [0, 1]
+    levels_ev = [8.8]
+    level_tiers = ["estimated"]
+    level_source = "estimate: a donor about 0.5 eV below the conduction band (no corundum value found; Futazuka 2020 has one, not read); GIA 2017: Si pairs with Mg before Ti and Fe"
+    max_ppma = 2000.0
+    co_dopant = true
+    radius_angstrom = 0.40
+
+    [[host.fermi.element]]
+    element = "Ge"
+    species = ["[Ge]0", "Ge4+"]
+    charges = [0, 1]
+    levels_ev = [8.6]
+    level_tiers = ["estimated"]
+    level_source = "estimate: a donor below the conduction band, like Si (no corundum value found)"
+    max_ppma = 2000.0
+    co_dopant = true
+    radius_angstrom = 0.53
+
+    [[host.fermi.element]]
+    element = "Ti"
+    species = ["Ti2+", "Ti3+", "Ti4+"]
+    charges = [-1, 0, 1]
+    levels_ev = [7.0, 4.75]
+    level_tiers = ["measured", "measured"]
+    level_source = "Dorenbos 2025, Opt. Mater. 164, 117007, Figs. 26 and 27 (VB->Ti3+ charge transfer 7.0 eV; Ti4+/3+ 4.9 eV from charge transfer and 4.6 eV from photo-ionization, mean used)"
+    max_ppma = 3000.0
+    risk_ppma = 1200.0
+    risk_note = "bubbles grow larger and rutile silk can form (Ti:sapphire growth, US 5,285,460: 0.01-0.3 atom% Ti)"
+    solubility_source = "Ti:sapphire laser-crystal growth (US 5,285,460; CrystEngComm 2026 bubble study)"
+    radius_angstrom = 0.605
+
+    [[host.fermi.element]]
+    element = "V"
+    species = ["V2+", "V3+", "V4+"]
+    charges = [-1, 0, 1]
+    levels_ev = [5.75, 3.76]
+    level_tiers = ["measured", "measured"]
+    level_source = "Dorenbos 2025 Figs. 26 and 27 (VB->V3+ 5.75 eV, VB->V4+ 3.76 eV charge transfer)"
+    max_ppma = 3000.0
+    radius_angstrom = 0.64
+
+    [[host.fermi.element]]
+    element = "Cr"
+    species = ["Cr2+", "Cr3+", "Cr4+"]
+    charges = [-1, 0, 1]
+    levels_ev = [6.92, 2.47]
+    level_tiers = ["measured", "derived"]
+    level_source = "Dorenbos 2025 Figs. 26 and 27 (VB->Cr3+ 6.92 eV measured; Cr4+/3+ 2.47 eV from the reconstructed curve). Cr4+ here is GIA's h-Cr3+ hole pair"
+    max_ppma = 6000.0
+    radius_angstrom = 0.615
+
+    [[host.fermi.element]]
+    element = "Mn"
+    species = ["Mn2+", "Mn3+", "Mn4+"]
+    charges = [-1, 0, 1]
+    levels_ev = [4.7, 4.0]
+    level_tiers = ["measured", "measured"]
+    level_source = "Dorenbos 2025 Figs. 26 and 27 (VB->Mn3+ 4.7 +-0.2 eV estimate from McClure's onset; VB->Mn4+ 4.0 eV)"
+    max_ppma = 3000.0
+    radius_angstrom = 0.645
+
+    [[host.fermi.element]]
+    element = "Fe"
+    species = ["Fe2+", "Fe3+", "Fe4+"]
+    charges = [-1, 0, 1]
+    levels_ev = [4.6, 1.97]
+    level_tiers = ["measured", "derived"]
+    level_source = "Dorenbos 2025 Figs. 26 and 27 (VB->Fe3+ 4.6 eV measured; Fe4+/3+ 1.97 eV from the reconstructed curve). Fe4+ here is GIA's h-Fe3+ hole pair"
+    max_ppma = 10000.0
+    solubility = [[1273.15, 16000.0], [1473.15, 37200.0]]
+    second_phase = "an iron-rich oxide (hematite or FeAl2O4)"
+    solubility_source = "Fe2O3-Al2O3 corundum-side solvus: under 4 mol% Fe2O3 at 1000 C, 9.3 mol% at 1200 C (J. Petrology 2005, via search; x 0.4 for ppma of all atoms)"
+    radius_angstrom = 0.645
+
+    [[host.fermi.element]]
+    element = "Co"
+    species = ["Co2+", "Co3+", "Co4+"]
+    charges = [-1, 0, 1]
+    levels_ev = [3.72, 1.82]
+    level_tiers = ["measured", "derived"]
+    level_source = "Dorenbos 2025 Figs. 26 and 27 (VB->Co3+ 3.72 eV measured; Co4+/3+ 1.82 eV reconstructed)"
+    max_ppma = 3000.0
+    second_phase = "CoAl2O4 spinel"
+    radius_angstrom = 0.545
+
+    [[host.fermi.element]]
+    element = "Ni"
+    species = ["Ni2+", "Ni3+", "Ni4+"]
+    charges = [-1, 0, 1]
+    levels_ev = [3.1, 0.52]
+    level_tiers = ["measured", "derived"]
+    level_source = "Dorenbos 2025 Figs. 26 and 27 (VB->Ni3+ 3.1 eV = GIA 2023's 400 nm band; Ni4+/3+ 0.52 eV reconstructed). Chen & Kroeger 1985 J. Mater. Sci. 20, 3191: thermal acceptor level 2.46 eV"
+    max_ppma = 3000.0
+    solubility = [[1273.15, 4000.0], [2193.15, 6000.0]]
+    second_phase = "NiAl2O4 spinel"
+    solubility_source = "Elrefaie & Smeltzer 1981, Oxid. Met. 15, 495: about 2 mol% NiO at 1000 C and 3 mol% at 1920 C"
+    risks = ["metal_reduction"]
+    radius_angstrom = 0.56
+
+    [[host.fermi.element]]
+    element = "Cu"
+    species = ["Cu2+", "Cu3+"]
+    charges = [-1, 0]
+    levels_ev = [4.27]
+    level_tiers = ["derived"]
+    level_source = "Dorenbos 2025 Fig. 26 (Cu3+/2+ 4.27 eV from the reconstructed curve)"
+    max_ppma = 3000.0
+    risks = ["metal_reduction", "volatile"]
+    radius_angstrom = 0.73
+
+    [[host.fermi.element]]
+    element = "Mo"
+    species = ["Mo2+", "Mo3+", "Mo4+"]
+    charges = [-1, 0, 1]
+    levels_ev = [6.82, 5.59]
+    level_tiers = ["estimated", "estimated"]
+    level_source = "estimated from the 3d trend: level = a - b I_q fitted on the Dorenbos 2025 corundum levels against NIST ionization energies (3+/2+: 16.49 - 0.3565 I_3, rms 0.83 eV; 4+/3+: 17.19 - 0.2874 I_4, rms 0.77 eV); Mo I_3 27.13, I_4 40.33 eV"
+    max_ppma = 3000.0
+    risks = ["metal_reduction", "volatile"]
+    radius_angstrom = 0.69
+
+    [[host.fermi.element]]
+    element = "Ru"
+    species = ["Ru2+", "Ru3+", "Ru4+"]
+    charges = [-1, 0, 1]
+    levels_ev = [6.34, 4.25]
+    level_tiers = ["estimated", "estimated"]
+    level_source = "estimated from the 3d trend (see Mo); Ru I_3 28.47, I_4 45.0 eV (NIST)"
+    max_ppma = 3000.0
+    risks = ["metal_reduction", "volatile"]
+    radius_angstrom = 0.68
+
+    [[host.fermi.element]]
+    element = "Pd"
+    species = ["Pd2+", "Pd3+", "Pd4+"]
+    charges = [-1, 0, 1]
+    levels_ev = [4.75, 3.96]
+    level_tiers = ["estimated", "estimated"]
+    level_source = "estimated from the 3d trend (see Mo); Pd I_3 32.93, I_4 46.0 eV (NIST)"
+    max_ppma = 3000.0
+    risks = ["metal_reduction"]
+    radius_angstrom = 0.86
 
 
 [[host]]
@@ -1500,7 +2565,7 @@ total_atom_density_cm3 = 8.503916e+22
     peak_coeff = 6.0
     pol = { o = 1.0, e = 1.0 }
     confidence = "secondary"
-    source = "Report p.11 (Pr3+/Pr4+ row, edge, onset 450 nm)"
+    source = "Report p.11 (Pr3+/Pr4+ row, edge; the Report gives an onset of 450 nm, centre_nm 400 is the wavelength at which peak_coeff is reached)"
 
     [[host.chromophore.fluorescence]]
     uv = { lw = "inert", sw = "inert" }
@@ -1624,7 +2689,7 @@ total_atom_density_cm3 = 8.503916e+22
     uv = { lw = "inert", sw = "inert" }
 
   [[host.chromophore]]
-  id = "Cu, V, Ti, Mn, Ni dopants (commercial, unverified)"
+  id = "Cu, V, Ti dopants (commercial, unverified)"
   kind = "ion"
   elements = ["Cu", "V", "Ti"]
   site = "Zr4+ site"
@@ -1643,12 +2708,31 @@ formula = "C"
 optical = "isotropic"
 uv_edge_nm = 225.0
 materials = ["Diamond"]
-valence_split = { N = { Ns0 = 0.8, A_aggregate = 0.2 } }  # estimate: nitrogen species; N-V-N (H3/H4) and NV need irradiation + anneal (the irradiation_anneal_* treatments) so they stay unpopulated otherwise
+valence_split = { N = { Ns0 = 0.0, A_aggregate = 1.0 } }  # the natural (type Ia) state: the nitrogen an analysis reports is aggregated, none is isolated; the isolated_nitrogen_type_ib state below moves it all to isolated atoms. N-V-N (H3/H4) and NV need irradiation + anneal (the irradiation_anneal_* treatments) so they stay unpopulated otherwise
 density_g_cm3 = 3.52
 formula_weight_g_mol = 12.011
 sites_per_fu = 1.0
 cation_site_density_cm3 = 1.764877e+23
 total_atom_density_cm3 = 1.764877e+23
+
+  # The nitrogen state of the stone, not a process applied to it. A diamond holds its nitrogen
+  # either aggregated (type Ia, nearly every natural stone: the Cape bands and the blue N3 glow,
+  # total nitrogen up to thousands of ppm) or as isolated atoms (type Ib: HPHT-grown stones and the
+  # rare natural canary, the C-centre continuum, a few to a few hundred ppm). The two never share
+  # one total by a fixed ratio, so the host's split is the aggregated state and this entry is the
+  # isolated one: the whole nitrogen amount becomes C centres, and the Cape bands and the N3 glow
+  # go with the aggregates. The element's bound follows (the C centre's conc_max).
+  [[host.treatment]]
+  id = "isolated_nitrogen_type_ib"
+  name = "Isolated nitrogen (type Ib, canary yellow)"
+  conditions = "nitrogen that has not aggregated: HPHT-grown stones and the rare natural type Ib"
+  requires = ["N"]
+    [[host.treatment.effect]]
+    type = "valence_shift"
+    element = "N"
+    from = "A_aggregate"
+    to = "Ns0"
+    fraction = 1.0
 
   # Irradiation creates vacancies; annealing at ~800 C lets them migrate and bind to nitrogen
   # (Report p.3-5). Both treatments convert a fraction of the recipe's nitrogen into the centre
@@ -1657,7 +2741,7 @@ total_atom_density_cm3 = 1.764877e+23
   [[host.treatment]]
   id = "irradiation_anneal_h3"
   name = "Irradiation + anneal (H3/H4, green-yellow)"
-  conditions = "electron/neutron irradiation, then ~800 C vacuum anneal (vacancies bind to A aggregates)"
+  conditions = "electron or neutron irradiation, then a vacuum anneal at about 800°C (vacancies bind to A aggregates)"
   requires = ["N"]
     [[host.treatment.effect]]
     type = "create_centre"
@@ -1668,7 +2752,7 @@ total_atom_density_cm3 = 1.764877e+23
   [[host.treatment]]
   id = "irradiation_anneal_nv"
   name = "Irradiation + anneal (NV, pink to red)"
-  conditions = "electron irradiation, then ~800 C vacuum anneal (vacancies bind to isolated nitrogen)"
+  conditions = "electron irradiation, then a vacuum anneal at about 800°C (vacancies bind to isolated nitrogen)"
   requires = ["N"]
     [[host.treatment.effect]]
     type = "create_centre"
@@ -1691,21 +2775,54 @@ total_atom_density_cm3 = 1.764877e+23
   confidence = "secondary"
 
     [[host.chromophore.band]]
+    # The 270 nm band and the visible continuum are the values of the diamond.canary variant per
+    # ppm of Ns0: 4.51 cm-1/ppm at 270 nm (Luo 2022; the Report's 0.18 cm-1/ppm is 25 times
+    # lower), width sigma 2743 cm-1 (FWHM 6459 cm-1), and the four Gaussians of the exponential
+    # continuum, alpha(425 nm) about a tenth of alpha(270 nm), each peak 10 / 9.5 ppm times the
+    # variant's per-mm peak.
     centre_nm = 270.0
-    fwhm_cm1 = 5500.0
+    fwhm_cm1 = 6459.0
     shape = "gaussian_energy"
-    peak_coeff = 0.18
+    peak_coeff = 4.51
     pol = { o = 1.0, e = 1.0 }
     confidence = "secondary"
-    source = "Report p.3 (C-Centre row, alpha = 0.18 cm-1/ppm); also Dyer 1965 / Kiflawi 1994 recalled"
+    source = "Luo et al., Appl. Phys. Lett. 121, 064002 (2022): 270 nm Ns0 band, 4.51 cm-1 per ppm; Report p.3 (C-Centre row)"
+
+    [[host.chromophore.band]]
+    centre_nm = 340.0
+    fwhm_cm1 = 5887.0
+    shape = "gaussian_energy"
+    peak_coeff = 1.871
+    pol = { o = 1.0, e = 1.0 }
+    confidence = "estimate"
+    source = "Ns0 visible continuum, Gaussian 1 of 4 (Breeding et al., Gems & Gemology Summer 2020; Element Six patent US7910083B2: alpha(425 nm) / alpha(270 nm) about 0.1); fitted continuum, strength estimated"
 
     [[host.chromophore.band]]
     centre_nm = 400.0
-    shape = "edge"
-    peak_coeff = 0.0015
+    fwhm_cm1 = 4239.0
+    shape = "gaussian_energy"
+    peak_coeff = 0.4217
     pol = { o = 1.0, e = 1.0 }
     confidence = "estimate"
-    source = "onset 560 nm from Report p.2-3 (C-Centre continuum); coefficient tuned to yellow Ib appearance; Collins 1980 continuum coefficient not retrieved"
+    source = "Ns0 visible continuum, Gaussian 2 of 4 (Breeding et al., Gems & Gemology Summer 2020; Element Six patent US7910083B2); fitted continuum, strength estimated"
+
+    [[host.chromophore.band]]
+    centre_nm = 460.0
+    fwhm_cm1 = 3532.0
+    shape = "gaussian_energy"
+    peak_coeff = 0.09287
+    pol = { o = 1.0, e = 1.0 }
+    confidence = "estimate"
+    source = "Ns0 visible continuum, Gaussian 3 of 4 (Breeding et al., Gems & Gemology Summer 2020; Element Six patent US7910083B2); fitted continuum, strength estimated"
+
+    [[host.chromophore.band]]
+    centre_nm = 530.0
+    fwhm_cm1 = 2826.0
+    shape = "gaussian_energy"
+    peak_coeff = 0.0346
+    pol = { o = 1.0, e = 1.0 }
+    confidence = "estimate"
+    source = "Ns0 visible continuum, Gaussian 4 of 4 (Breeding et al., Gems & Gemology Summer 2020; Element Six patent US7910083B2); fitted continuum, strength estimated"
 
     [[host.chromophore.fluorescence]]
     emission_nm = [575.0, 637.0]
@@ -1732,7 +2849,7 @@ total_atom_density_cm3 = 1.764877e+23
     peak_coeff = 0.0008
     pol = { o = 1.0, e = 1.0 }
     confidence = "secondary"
-    source = "Report p.3-4 (N3 / N2 row); a Gaussian centred on the ZPL is physically doubtful, see D21"
+    source = "Report p.3-4 (N3 / N2 row); a Gaussian centred on the zero-phonon line is physically doubtful"
 
     [[host.chromophore.band]]
     centre_nm = 350.0
@@ -1741,7 +2858,7 @@ total_atom_density_cm3 = 1.764877e+23
     peak_coeff = 0.0008
     pol = { o = 1.0, e = 1.0 }
     confidence = "estimate"
-    source = "ESTIMATE: the N3 vibronic absorption region 350-410 nm (N3 absorbs well below its 415.2 nm zero-phonon line); same strength as the 415 nm band. It is the excitation of the N3 glow under the 365 nm lamp; its tail adds about 10 % to the 400 nm absorption of Cape diamonds"
+    source = "ESTIMATE: the N3 vibronic absorption region 350-410 nm (N3 absorbs well below its 415.2 nm zero-phonon line); same strength as the 415 nm band; its tail adds about 10 % to the 400 nm absorption of Cape diamonds"
 
     [[host.chromophore.band]]
     centre_nm = 478.0
@@ -1783,7 +2900,9 @@ total_atom_density_cm3 = 1.764877e+23
     centre_nm = 503.2
     fwhm_cm1 = 1800.0
     shape = "gaussian_energy"
-    peak_coeff = 0.0006
+    # Per centre (ppma of H3 / H4), the unit the treatment creates: the Report's per-ppm-of-nitrogen
+    # 0.0006 divided by the 2 % conversion of irradiation_anneal_h3 (0.0006 / 0.02).
+    peak_coeff = 0.03
     pol = { o = 1.0, e = 1.0 }
     confidence = "secondary"
     source = "Report p.4 (H3 / H4 row, H3 503.2 nm)"
@@ -1792,16 +2911,18 @@ total_atom_density_cm3 = 1.764877e+23
     centre_nm = 440.0
     fwhm_cm1 = 6000.0
     shape = "gaussian_energy"
-    peak_coeff = 0.0006
+    # Per centre, as the 503.2 nm band (0.0006 per ppm of nitrogen / 0.02 conversion).
+    peak_coeff = 0.03
     pol = { o = 1.0, e = 1.0 }
     confidence = "estimate"
-    source = "ESTIMATE: the broad blue-violet vibronic absorption of H3 below its 503.2 nm zero-phonon line; the excitation of the H3 glow under the 365 and 395 nm lamps. H3 only exists after the irradiation + anneal treatment, so no untreated recipe changes"
+    source = "ESTIMATE: the broad blue-violet vibronic absorption of H3 below its 503.2 nm zero-phonon line. H3 only exists after the irradiation + anneal treatment, so no untreated recipe changes"
 
     [[host.chromophore.band]]
     centre_nm = 496.0
     fwhm_cm1 = 2000.0
     shape = "gaussian_energy"
-    peak_coeff = 0.0003
+    # Per centre (0.0003 per ppm of nitrogen / 0.02 conversion).
+    peak_coeff = 0.015
     pol = { o = 1.0, e = 1.0 }
     confidence = "secondary"
     source = "Report p.4 (H3 / H4 row, H4 496.0 nm)"
@@ -1836,7 +2957,7 @@ total_atom_density_cm3 = 1.764877e+23
     peak_coeff = 1.76
     pol = { o = 1.0, e = 1.0 }
     confidence = "secondary"
-    source = "Report p.4 (Boron row, sigma ~ 1.0e-17 cm2, 700 nm onset); onset_nm = Report; conversion to cm-1/ppm is mine"
+    source = "Report p.4 (Boron row, sigma ~ 1.0e-17 cm2, 700 nm onset); converted to cm-1/ppm with the atom density of diamond"
 
     [[host.chromophore.fluorescence]]
     emission_nm = [500.0, 660.0]
@@ -1865,7 +2986,7 @@ total_atom_density_cm3 = 1.764877e+23
     sigma_cm2 = 3.400000e-17
     confidence = "secondary"
     suspect = "sigma vs alpha inconsistent by 10x"
-    source = "Report p.4 (GR1 row, alpha = 0.60 cm-1/ppm; sigma = 3.4e-17 cm2 inconsistent by 10x)"
+    source = "Report p.4 (GR1 row, alpha = 0.60 cm-1 per unit of intensity; sigma = 3.4e-17 cm2 inconsistent by 10x)"
 
     [[host.chromophore.fluorescence]]
     emission_nm = [741.2]
@@ -1892,7 +3013,7 @@ total_atom_density_cm3 = 1.764877e+23
     peak_coeff = 5.3
     pol = { o = 1.0, e = 1.0 }
     confidence = "secondary"
-    source = "Report p.4-5 (NV0 / NV- row, first sigma); conversion to cm-1/ppm is mine"
+    source = "Report p.4-5 (NV0 / NV- row, first sigma); converted to cm-1/ppm with the atom density of diamond"
 
     [[host.chromophore.band]]
     centre_nm = 420.0
@@ -1901,7 +3022,7 @@ total_atom_density_cm3 = 1.764877e+23
     peak_coeff = 0.6
     pol = { o = 1.0, e = 1.0 }
     confidence = "estimate"
-    source = "ESTIMATE: the broad blue-UV absorption of the NV centres (about a tenth of the 575 nm peak), the excitation of the NV glow under the UV lamps. NV only exists after the irradiation + anneal treatment, so no untreated recipe changes"
+    source = "ESTIMATE: the broad blue-UV absorption of the NV centres (about a tenth of the 575 nm peak). NV only exists after the irradiation + anneal treatment, so no untreated recipe changes"
 
     [[host.chromophore.band]]
     centre_nm = 560.0
@@ -1910,7 +3031,7 @@ total_atom_density_cm3 = 1.764877e+23
     peak_coeff = 3.5
     pol = { o = 1.0, e = 1.0 }
     confidence = "secondary"
-    source = "Report p.4-5 (NV0 / NV- row, second sigma) and p.3 prose (560 nm); conversion to cm-1/ppm is mine"
+    source = "Report p.4-5 (NV0 / NV- row, second sigma) and p.3 prose (560 nm); converted to cm-1/ppm with the atom density of diamond"
 
     # NV0 (575 nm) and NV- (637 nm) zero-phonon lines with the NV- vibronic sideband to 750 nm:
     # orange to red. Phi_0 = 0.7 and the shares are ESTIMATES; the primary abstracts found give
@@ -1998,7 +3119,7 @@ formula_weight_g_mol = 508.18
 sites_per_fu = 2.0
 cation_site_density_cm3 = 9.148516e+21
 total_atom_density_cm3 = 9.148516e+22
-rules = ["site_sum: x_And + x_Grs (+ pyralspite components) <= 1.0 (Report p.14)", "end_member concentration: C = n_site * x * rho / M_fu with n_site = 2 for Y; Fe3+ 15.2 mol/L at x_And = 1 (Report p.14, p.16)", "Cr3+ substitutes Fe3+ (up to 0.15 apfu ~ 2.2 wt% Cr2O3, Report p.16); no Cr/V color change in andradite (EST: Fe3+ edge dominates)", "demantoid non-luminescent: concentration quenching across the Fe3+ sublattice (Report p.16, p.39)"]
+rules = ["site_sum: x_And + x_Grs (+ pyralspite components) <= 1.0 (Report p.14)", "end_member concentration: C = n_site * x * rho / M_fu with n_site = 2 for Y; Fe3+ 15.2 mol/L at x_And = 1 (Report p.14, p.16)", "Cr3+ substitutes Fe3+ (up to 0.15 apfu ~ 2.2 wt% Cr2O3, Report p.16); no Cr/V color change in andradite (EST: Fe3+ edge dominates)"]
 
   [[host.end_member]]
   id = "grossular"
@@ -2028,31 +3149,83 @@ rules = ["site_sum: x_And + x_Grs (+ pyralspite components) <= 1.0 (Report p.14)
   confidence = "secondary"
 
     [[host.chromophore.band]]
-    centre_nm = 440.0
-    fwhm_cm1 = 1300.0
+    # The eight bands of the fit of the measured topazolite variant (andradite_garnet__demantoid_.topazolite,
+    # Caltech GRR 48, 99 mol% andradite): the O to Fe3+ edge and the 441 nm 6A1 -> 4A1,4E(G) group. The
+    # variant holds 0.35 of the sample's iron per mm, so each coefficient is 10 x peak per mm / (0.35 x
+    # 0.99) cm^-1 per mole fraction; centres and widths (FWHM = 2.35482 x sigma) are the variant's. The
+    # Report's bands were 440 nm (FWHM 1300, 60.0), 861 nm (FWHM 2500, 25.0) and a 380 nm Gaussian
+    # stand-in for the edge (FWHM 5000, 400.0). The 861 nm band is outside the fitted range and is not
+    # modelled. The grossular host's andradite component holds the same eight bands.
+    centre_nm = 383.45
+    fwhm_cm1 = 1424.0
     shape = "gaussian_energy"
-    peak_coeff = 60.0
+    peak_coeff = 38.268
     pol = { o = 1.0 }
     confidence = "secondary"
-    source = "Report p.17 (Andradite Fe3+ (Topazolite) row, 440 nm); prior: verified centre (S8), FWHM/coefficient estimate - same numbers"
+    source = "Caltech GRR 48 andradite (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57), fit of the andradite_garnet__demantoid_.topazolite variant at 0.35 of the sample's iron"
 
     [[host.chromophore.band]]
-    centre_nm = 861.0
-    fwhm_cm1 = 2500.0
+    centre_nm = 406.15
+    fwhm_cm1 = 625.9
     shape = "gaussian_energy"
-    peak_coeff = 25.0
+    peak_coeff = 2.174
     pol = { o = 1.0 }
     confidence = "secondary"
-    source = "Report p.17 (861 nm, 6A1g -> 4T1g); its tail enters 780 nm only; prior: verified centre (S8)"
+    source = "Caltech GRR 48 andradite (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57), fit of the andradite_garnet__demantoid_.topazolite variant at 0.35 of the sample's iron"
 
     [[host.chromophore.band]]
-    centre_nm = 380.0
-    fwhm_cm1 = 5000.0
+    centre_nm = 424.14
+    fwhm_cm1 = 1932.6
     shape = "gaussian_energy"
-    peak_coeff = 400.0
+    peak_coeff = 8.973
     pol = { o = 1.0 }
     confidence = "secondary"
-    source = "Report p.17 (Andradite row '380.0 (CT)', FWHM 5000, 400.0 cm^-1/x); the report calls it a charge-transfer edge, so the Gaussian is a stand-in (prior: estimate - same numbers)"
+    source = "Caltech GRR 48 andradite (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57), fit of the andradite_garnet__demantoid_.topazolite variant at 0.35 of the sample's iron"
+
+    [[host.chromophore.band]]
+    centre_nm = 429.59
+    fwhm_cm1 = 6767.0
+    shape = "gaussian_energy"
+    peak_coeff = 5.062
+    pol = { o = 1.0 }
+    confidence = "secondary"
+    source = "Caltech GRR 48 andradite (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57), fit of the andradite_garnet__demantoid_.topazolite variant at 0.35 of the sample's iron"
+
+    [[host.chromophore.band]]
+    centre_nm = 436.74
+    fwhm_cm1 = 652.3
+    shape = "gaussian_energy"
+    peak_coeff = 16.104
+    pol = { o = 1.0 }
+    confidence = "secondary"
+    source = "Caltech GRR 48 andradite (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57), fit of the andradite_garnet__demantoid_.topazolite variant at 0.35 of the sample's iron"
+
+    [[host.chromophore.band]]
+    centre_nm = 441.18
+    fwhm_cm1 = 154.7
+    shape = "gaussian_energy"
+    peak_coeff = 15.556
+    pol = { o = 1.0 }
+    confidence = "secondary"
+    source = "Caltech GRR 48 andradite (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57), fit of the andradite_garnet__demantoid_.topazolite variant at 0.35 of the sample's iron"
+
+    [[host.chromophore.band]]
+    centre_nm = 582.95
+    fwhm_cm1 = 2851.9
+    shape = "gaussian_energy"
+    peak_coeff = 1.621
+    pol = { o = 1.0 }
+    confidence = "secondary"
+    source = "Caltech GRR 48 andradite (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57), fit of the andradite_garnet__demantoid_.topazolite variant at 0.35 of the sample's iron"
+
+    [[host.chromophore.band]]
+    centre_nm = 638.21
+    fwhm_cm1 = 1383.0
+    shape = "gaussian_energy"
+    peak_coeff = 0.475
+    pol = { o = 1.0 }
+    confidence = "secondary"
+    source = "Caltech GRR 48 andradite (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57), fit of the andradite_garnet__demantoid_.topazolite variant at 0.35 of the sample's iron"
 
     [[host.chromophore.fluorescence]]
     emission_nm = []
@@ -2115,7 +3288,7 @@ rules = ["site_sum: x_And + x_Grs (+ pyralspite components) <= 1.0 (Report p.14)
     peak_coeff = 12.0
     pol = { o = 1.0 }
     confidence = "estimate"
-    source = "no V3+ band positions in andradite in the report or S8: value copied from grossular with a +10 nm shift guess"
+    source = "no V3+ band positions in andradite in the report or S8: value taken from grossular (13.0) and set to 12.0, with a +10 nm shift guess"
 
     [[host.chromophore.fluorescence]]
     emission_nm = []
@@ -2236,21 +3409,80 @@ rules = ["site_sum: x_Grs + x_And (+ pyralspite components) <= 1.0; X site is Ca
   confidence = "secondary"
 
     [[host.chromophore.band]]
-    centre_nm = 440.0
-    fwhm_cm1 = 1300.0
+    # The same eight bands as the andradite host's Fe3+ (andradite), from the fit of the measured
+    # topazolite variant (Caltech GRR 48, 0.35 of the sample's iron per mm, 99 mol% andradite): each
+    # coefficient is 10 x peak per mm / (0.35 x 0.99) cm^-1 per mole fraction. The Report's bands were
+    # 440 nm (FWHM 1300, 60.0) and a 400 nm edge (250.0).
+    centre_nm = 383.45
+    fwhm_cm1 = 1424.0
     shape = "gaussian_energy"
-    peak_coeff = 60.0
+    peak_coeff = 38.268
     pol = { o = 1.0 }
     confidence = "secondary"
-    source = "Report p.16-17 (Grossular Fe3+ (Hessonite) row, 440 nm); prior: estimate - same numbers"
+    source = "Caltech GRR 48 andradite (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57), fit of the andradite_garnet__demantoid_.topazolite variant at 0.35 of the sample's iron"
 
     [[host.chromophore.band]]
-    centre_nm = 400.0
-    shape = "edge"
-    peak_coeff = 250.0
+    centre_nm = 406.15
+    fwhm_cm1 = 625.9
+    shape = "gaussian_energy"
+    peak_coeff = 2.174
     pol = { o = 1.0 }
     confidence = "secondary"
-    source = "Report p.16-17 (Grossular Fe3+ (Hessonite) row: '440.0 Edge tail / 25,000 / Edge / 250.0 cm^-1/x_And'); NEW band (prior file had none); prose says the edge rises below 480 nm, table says 400 nm - see Discrepancies"
+    source = "Caltech GRR 48 andradite (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57), fit of the andradite_garnet__demantoid_.topazolite variant at 0.35 of the sample's iron"
+
+    [[host.chromophore.band]]
+    centre_nm = 424.14
+    fwhm_cm1 = 1932.6
+    shape = "gaussian_energy"
+    peak_coeff = 8.973
+    pol = { o = 1.0 }
+    confidence = "secondary"
+    source = "Caltech GRR 48 andradite (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57), fit of the andradite_garnet__demantoid_.topazolite variant at 0.35 of the sample's iron"
+
+    [[host.chromophore.band]]
+    centre_nm = 429.59
+    fwhm_cm1 = 6767.0
+    shape = "gaussian_energy"
+    peak_coeff = 5.062
+    pol = { o = 1.0 }
+    confidence = "secondary"
+    source = "Caltech GRR 48 andradite (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57), fit of the andradite_garnet__demantoid_.topazolite variant at 0.35 of the sample's iron"
+
+    [[host.chromophore.band]]
+    centre_nm = 436.74
+    fwhm_cm1 = 652.3
+    shape = "gaussian_energy"
+    peak_coeff = 16.104
+    pol = { o = 1.0 }
+    confidence = "secondary"
+    source = "Caltech GRR 48 andradite (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57), fit of the andradite_garnet__demantoid_.topazolite variant at 0.35 of the sample's iron"
+
+    [[host.chromophore.band]]
+    centre_nm = 441.18
+    fwhm_cm1 = 154.7
+    shape = "gaussian_energy"
+    peak_coeff = 15.556
+    pol = { o = 1.0 }
+    confidence = "secondary"
+    source = "Caltech GRR 48 andradite (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57), fit of the andradite_garnet__demantoid_.topazolite variant at 0.35 of the sample's iron"
+
+    [[host.chromophore.band]]
+    centre_nm = 582.95
+    fwhm_cm1 = 2851.9
+    shape = "gaussian_energy"
+    peak_coeff = 1.621
+    pol = { o = 1.0 }
+    confidence = "secondary"
+    source = "Caltech GRR 48 andradite (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57), fit of the andradite_garnet__demantoid_.topazolite variant at 0.35 of the sample's iron"
+
+    [[host.chromophore.band]]
+    centre_nm = 638.21
+    fwhm_cm1 = 1383.0
+    shape = "gaussian_energy"
+    peak_coeff = 0.475
+    pol = { o = 1.0 }
+    confidence = "secondary"
+    source = "Caltech GRR 48 andradite (G. R. Rossman, CC BY-NC 4.0, DOI 10.7907/jywr-qq57), fit of the andradite_garnet__demantoid_.topazolite variant at 0.35 of the sample's iron"
 
     [[host.chromophore.fluorescence]]
     emission_nm = []
@@ -2309,7 +3541,7 @@ rules = ["site_sum: x_Prp + x_Alm + x_Sps (+ x_Grs + x_And + minor Kno) <= 1.0; 
   id = "almandine"
   name = "Almandine Fe3Al2Si3O12"
   ri = 1.830
-  sg = 4.19
+  sg = 4.32  # pure end member, Mindat 4.318
 
   [[host.end_member]]
   id = "spessartine"
@@ -2377,7 +3609,7 @@ rules = ["site_sum: x_Prp + x_Alm + x_Sps (+ x_Grs + x_And + minor Kno) <= 1.0; 
   conc_typical = [0.0, 0.05]
   conc_max = 1.0
   requires = ["Fe2+ (almandine)"]
-  excludes = ["Cr3+ (pyrope)"]
+  excludes = ["Cr3+"]  # exact chromophore id, listed on both sides
   quenched_by = []
   confidence = "secondary"
 
@@ -2442,7 +3674,7 @@ rules = ["site_sum: x_Prp + x_Alm + x_Sps (+ x_Grs + x_And + minor Kno) <= 1.0; 
   conc_typical = [0.0, 1.5]
   conc_max = 5.0
   requires = []
-  excludes = ["Fe2+ (almandine) when x_Alm > 0.10 for color change"]
+  excludes = ["Fe2+ (almandine) when x_Alm > 0.10 for color change", "Fe2+-Fe3+ IVCT"]  # the second entry is an exact chromophore id, listed on both sides
   quenched_by = []
   confidence = "secondary"
 
@@ -2539,6 +3771,7 @@ total_atom_density_cm3 = 8.423074e+22
     pol = { o = 1.0 }
     transition_class = "spin_allowed"
     confidence = "secondary"
+    source = "no primary source on file"
 
     [[host.chromophore.band]]
     centre_nm = 450.0
@@ -2548,6 +3781,7 @@ total_atom_density_cm3 = 8.423074e+22
     pol = { o = 1.0 }
     transition_class = "spin_allowed"
     confidence = "secondary"
+    source = "no primary source on file"
 
   [[host.chromophore]]
   id = "Nd3+"
@@ -2570,6 +3804,7 @@ total_atom_density_cm3 = 8.423074e+22
     pol = { o = 1.0 }
     transition_class = "spin_forbidden"
     confidence = "secondary"
+    source = "no primary source on file"
 
 
 [[host]]
@@ -2589,7 +3824,7 @@ total_atom_density_cm3 = 7.527676e+22
   [[host.treatment]]
   id = "reducing_strike"
   name = "Reducing melt + strike (copper ruby)"
-  conditions = "reducing melt (SnO2 -> Sn2+ as reducing agent), then strike at ~550-600 C: Cu2+ -> Cu+ -> Cu0 nanoparticles (Report p.29; the digest's rule that Au/Ag/Cu colloids need a reducing agent and striking heat)"
+  conditions = "reducing melt (SnO2 -> Sn2+ as reducing agent), then strike at about 550-600°C: Cu2+ -> Cu+ -> Cu0 nanoparticles (colloids of Au, Ag and Cu need a reducing agent and striking heat)"
   requires = ["Cu"]
     [[host.treatment.effect]]
     type = "valence_shift"
@@ -2651,7 +3886,7 @@ total_atom_density_cm3 = 7.527676e+22
   conc_typical = [0.1, 3.0]
   conc_max = 8.0
   requires = []
-  excludes = ["Cu colloid (copper ruby)"]  # sure: the two are alternative redox states of the same copper; the reducing_strike treatment moves Cu2+ to Cu0, so both are never active together
+  excludes = ["Cu colloid (copper ruby)", "Au colloid (gold ruby)", "Ag colloid (yellow stain)"]  # exact chromophore ids, listed on both sides; sure (copper): the two are alternative redox states of the same copper; the reducing_strike treatment moves Cu2+ to Cu0, so both are never active together
   quenched_by = ["reducing melt (-> Cu+, Cu0)"]
   confidence = "secondary"
 
@@ -2710,7 +3945,7 @@ total_atom_density_cm3 = 7.527676e+22
   conc_typical = [0.01, 1.0]
   conc_max = 3.0
   requires = []
-  excludes = []
+  excludes = ["Mn3+ (purple)", "Se / CdSe-CdS (pink, selenium ruby)"]  # exact chromophore ids, listed on both sides
   quenched_by = []
   confidence = "secondary"
 
@@ -2729,7 +3964,7 @@ total_atom_density_cm3 = 7.527676e+22
     peak_coeff = 8.0
     pol = { o = 1.0, e = 1.0 }
     confidence = "secondary"
-    source = "Report p.29 (Fe2+/Fe3+ row, CT edge onset 450 nm)"
+    source = "Report p.29 (Fe2+/Fe3+ row, CT edge; the Report gives an onset of 450 nm, centre_nm 380 is the wavelength at which peak_coeff is reached)"
 
     [[host.chromophore.fluorescence]]
     uv = { lw = "inert", sw = "inert" }
@@ -2743,7 +3978,7 @@ total_atom_density_cm3 = 7.527676e+22
   conc_typical = [0.05, 1.0]
   conc_max = 3.0
   requires = []
-  excludes = ["Fe2+/Fe3+ (green-blue / yellow-brown)"]
+  excludes = ["Fe2+/Fe3+ (green-blue / yellow-brown)", "Au colloid (gold ruby)", "Uranyl UO2 2+ (uranium yellow-green)"]  # exact chromophore ids, listed on both sides
   quenched_by = ["reducing melt (-> colorless Mn2+; Report p.28)", "solarisation (Mn2+ -> Mn3+ under UV; Fe3+ yellow decolorised)"]
   confidence = "secondary"
 
@@ -2977,7 +4212,7 @@ total_atom_density_cm3 = 7.527676e+22
     peak_coeff = 0.02
     pol = { o = 1.0, e = 1.0 }
     confidence = "secondary"
-    source = "Report p.30 (CdS(1-x)Se(x) edge row, onset 580 nm)"
+    source = "Report p.30 (CdS(1-x)Se(x) edge row; the Report gives an onset of 580 nm, centre_nm 550 is the wavelength at which peak_coeff is reached)"
 
     [[host.chromophore.fluorescence]]
     uv = { lw = "inert", sw = "inert" }
@@ -3028,7 +4263,7 @@ density_g_cm3 = 2.1
 formula_weight_g_mol = 65.0
 sites_per_fu = 1.0
 cation_site_density_cm3 = 1.945615e+22
-total_atom_density_cm3 = 6.420529e+22
+total_atom_density_cm3 = 7.412795e+22  # 3.81 atoms per formula unit: SiO2 + 0.27 H2O (65 g/mol)
 
   [[host.chromophore]]
   id = "Fe3+ / Fe-oxide nanoinclusions (fire opal)"
@@ -3133,14 +4368,14 @@ rules = ["alpha scales linearly with x_Fa (Report p.46); peak_coeff given per x_
   [[host.end_member]]
   id = "forsterite"
   name = "Forsterite Mg2SiO4 (colorless remainder)"
-  ri = 1.636
+  ri = 1.651  # n_beta of forsterite (standard mineral data), the convention of the fayalite entry below
   sg = 3.22
   colorless = true
 
   [[host.end_member]]
   id = "fayalite"
   name = "Fayalite Fe2SiO4"
-  ri = 1.864
+  ri = 1.864  # n_beta of fayalite (standard mineral data, about 1.864)
   sg = 4.39
 
   [[host.chromophore]]
@@ -3402,7 +4637,7 @@ total_atom_density_cm3 = 7.968712e+22
   [[host.treatment]]
   id = "thermal_anneal_550"
   name = "Thermal anneal (550°C, prasiolite)"
-  conditions = "~550°C: destroys the [FeO4]0 amethyst centre and leaves interstitial Fe2+ (Report p.26-27: heating amethyst of suitable origin, e.g. Montezuma, gives the 720 nm Fe2+ band; natural prasiolite is the same state); > ~700 C turns it citrine/brown (unverified)"
+  conditions = "about 550°C: destroys the [FeO4]0 amethyst centre and leaves interstitial Fe2+ (heating amethyst of suitable origin, e.g. Montezuma, gives the 720 nm Fe2+ band; natural prasiolite is the same state); above about 700°C it turns citrine or brown"
   requires = ["Fe"]
     [[host.treatment.effect]]
     type = "remove_centre"
@@ -3424,7 +4659,7 @@ total_atom_density_cm3 = 7.968712e+22
   conc_typical = [0.5, 20.0]
   conc_max = 50.0
   requires = ["Fe3+ (interstitial Fe precursor)"]
-  excludes = ["Fe3+ (citrine, heated amethyst)"]
+  excludes = ["Fe3+ (citrine, heated amethyst)", "Fe2+ (prasiolite)"]  # exact chromophore ids, listed on both sides
   quenched_by = ["heating > ~400 C (Report p.27: bleaches at 400 C; p.26: 400-500 C)"]
   confidence = "secondary"
 
@@ -3529,10 +4764,14 @@ total_atom_density_cm3 = 7.968712e+22
     centre_nm = 470.0
     fwhm_cm1 = 6500.0
     shape = "gaussian_energy"
-    peak_coeff = 0.05
-    pol = { o = 1.0, e = 0.8 }
+    # The measured smoky spectra (Caltech smoky quartz fit of the quartz.smoky variant) absorb 1.6
+    # times more along the c axis than across it (measured 1.5-1.75); the Report's 0.8 is the
+    # opposite. The weights follow the file's rule (largest weight 1): the peak is 1.6 x the
+    # Report's 0.05 and the ordinary weight 0.625.
+    peak_coeff = 0.08
+    pol = { o = 0.625, e = 1.0 }
     confidence = "secondary"
-    source = "Report p.27 (Smoky, [AlO4/h+]0 row)"
+    source = "Report p.27 (Smoky, [AlO4/h+]0 row); polarization weight from the measured smoky quartz spectra (Caltech Mineral Spectroscopy Server, G. R. Rossman)"
 
     [[host.chromophore.fluorescence]]
     uv = { lw = "inert", sw = "inert" }
@@ -3543,9 +4782,12 @@ total_atom_density_cm3 = 7.968712e+22
   elements = ["Fe", "Ti"]
   site = "dumortierite inclusions (Al7BSi3O18), not in quartz lattice"
   conc_unit = "ppma_all"
-  partners = ["Fe2+", "Ti4+"]
-  pairing = "random"
-  pair_z = 6.0
+  # The pair sits in dumortierite inclusions, so its iron is not the lattice Fe2+ that the host
+  # split sets to zero. Both partners are tied to the Fe and Ti of the recipe through the
+  # minimum law: the weaker of the two gives the number of pairs. The Fe3+ label picks the
+  # whole iron of the host split; the Fe2+-Ti4+ charge transfer is the physics of the band.
+  partners = ["Fe3+", "Ti4+"]
+  pairing = "clustered_min"
   pairing_confidence = "estimate"
   conc_typical = [10.0, 200.0]
   conc_max = 500.0
@@ -3689,6 +4931,7 @@ total_atom_density_cm3 = 1.066690e+23
     pol = { o = 1.0 }
     transition_class = "spin_allowed"
     confidence = "secondary"
+    source = "no primary source on file"
 
     [[host.chromophore.band]]
     centre_nm = 390.0
@@ -3698,6 +4941,7 @@ total_atom_density_cm3 = 1.066690e+23
     pol = { o = 1.0 }
     transition_class = "spin_allowed"
     confidence = "secondary"
+    source = "no primary source on file"
 
     # Spinel Cr3+ lines are broader (1-2 nm) with a strong vibronic sideband (estimate: 35 %).
     # Phi_0 = 0.9 and the Fe threshold are Report p.31 ("ruby and spinel"); the law is the corundum
@@ -3733,6 +4977,7 @@ total_atom_density_cm3 = 1.066690e+23
     pol = { o = 1.0 }
     transition_class = "spin_allowed"
     confidence = "secondary"
+    source = "no primary source on file"
 
     [[host.chromophore.band]]
     centre_nm = 625.0
@@ -3742,6 +4987,7 @@ total_atom_density_cm3 = 1.066690e+23
     pol = { o = 1.0 }
     transition_class = "spin_allowed"
     confidence = "secondary"
+    source = "no primary source on file"
 
     [[host.chromophore.band]]
     centre_nm = 540.0
@@ -3751,6 +4997,7 @@ total_atom_density_cm3 = 1.066690e+23
     pol = { o = 1.0 }
     transition_class = "spin_allowed"
     confidence = "secondary"
+    source = "no primary source on file"
 
   [[host.chromophore]]
   id = "Fe2+"
@@ -3796,6 +5043,7 @@ total_atom_density_cm3 = 1.066690e+23
     pol = { o = 1.0 }
     transition_class = "spin_allowed"
     confidence = "secondary"
+    source = "no primary source on file"
 
     [[host.chromophore.band]]
     centre_nm = 415.0
@@ -3805,6 +5053,7 @@ total_atom_density_cm3 = 1.066690e+23
     pol = { o = 1.0 }
     transition_class = "spin_allowed"
     confidence = "secondary"
+    source = "no primary source on file"
 
   [[host.chromophore]]
   id = "Mn2+"
@@ -3827,6 +5076,7 @@ total_atom_density_cm3 = 1.066690e+23
     pol = { o = 1.0 }
     transition_class = "spin_forbidden"
     confidence = "secondary"
+    source = "no primary source on file"
 
     # Tetrahedral Mn2+ green band. Phi_0 is an ESTIMATE (the Report gives no yield); the data's only
     # absorption band (spin-forbidden 450 nm) is weak, so the glow under the UV lamps is faint.
@@ -4246,10 +5496,12 @@ total_atom_density_cm3 = 1.039519e+23
     centre_nm = 620.0
     fwhm_cm1 = 3500.0
     shape = "gaussian_energy"
+    # Weights from the GRR 1632 fit of topaz.london (per-ray 620 nm peaks 0.9402 alpha : 0.1926
+    # gamma : 0.04272 beta), the blue absorbs most along alpha.
     peak_coeff = 5.0
-    pol = { a = 0.5, b = 1.0, g = 0.5 }
+    pol = { a = 1.0, b = 0.05, g = 0.2 }
     confidence = "secondary"
-    source = "Report p.23 (Topaz table, [O-] Polaron row, 620 nm)"
+    source = "Report p.23 (Topaz table, [O-] Polaron row, 620 nm); polarization weights from the GRR 1632 three-ray fit (Caltech Mineral Spectroscopy Server, G. R. Rossman)"
 
     [[host.chromophore.fluorescence]]
     uv = { lw = "inert", sw = "inert" }
@@ -4290,7 +5542,7 @@ density_g_cm3 = 3.05
 formula_weight_g_mol = 960.0
 sites_per_fu = 9.0
 cation_site_density_cm3 = 1.721956e+22
-total_atom_density_cm3 = 1.090572e+23
+total_atom_density_cm3 = 1.033173e+23
 
   [[host.chromophore]]
   id = "Cu2+"
@@ -4444,18 +5696,18 @@ total_atom_density_cm3 = 1.090572e+23
     fwhm_cm1 = 2800.0
     shape = "gaussian_energy"
     peak_coeff = 20.0
-    pol = { o = 1.0, e = 0.3 }
+    pol = { o = 1.0, e = 0.4 }
     confidence = "secondary"
-    source = "Report p.24 (Tourmaline table, Chrome Cr3+/V3+ row, 600 nm)"
+    source = "Report p.24 (Tourmaline table, Chrome Cr3+/V3+ row, 600 nm); e weight 0.4 as in the tourmaline.chrome variant (Amstall tourmaline Cr epsilon 39.7 / 15.9)"
 
     [[host.chromophore.band]]
     centre_nm = 420.0
     fwhm_cm1 = 3200.0
     shape = "gaussian_energy"
     peak_coeff = 18.0
-    pol = { o = 1.0, e = 0.3 }
+    pol = { o = 1.0, e = 0.4 }
     confidence = "secondary"
-    source = "Report p.24 (Tourmaline table, Chrome Cr3+/V3+ row, 420 nm)"
+    source = "Report p.24 (Tourmaline table, Chrome Cr3+/V3+ row, 420 nm); e weight 0.4 as in the tourmaline.chrome variant (Amstall tourmaline Cr epsilon 39.7 / 15.9)"
 
     [[host.chromophore.fluorescence]]
     uv = { lw = "inert", sw = "inert" }
@@ -4488,13 +5740,14 @@ total_atom_density_cm3 = 9.252034e+22
   confidence = "secondary"
 
     [[host.chromophore.band]]
-    centre_nm = 590.0
+    centre_nm = 605.0
     fwhm_cm1 = 2800.0
     shape = "gaussian_energy"
     peak_coeff = 0.0008
     pol = { o = 1.0 }
     transition_class = "spin_allowed"
     confidence = "secondary"
+    source = "Cr3+ 4A2-4T2 near 605 nm: Dong et al., Optical Materials 14 (2000) 109-113 (the YAG Cr Green variant uses 605 nm); width and 8.0e-4 cm-1 per ppm from the Report (secondary)"
 
     [[host.chromophore.band]]
     centre_nm = 430.0
@@ -4504,6 +5757,7 @@ total_atom_density_cm3 = 9.252034e+22
     pol = { o = 1.0 }
     transition_class = "spin_allowed"
     confidence = "secondary"
+    source = "Cr3+ 4A2-4T1 near 430 nm: Dong et al., Optical Materials 14 (2000) 109-113; width and 8.0e-4 cm-1 per ppm from the Report (secondary)"
 
   [[host.chromophore]]
   id = "Nd3+"
@@ -4526,6 +5780,7 @@ total_atom_density_cm3 = 9.252034e+22
     pol = { o = 1.0 }
     transition_class = "spin_forbidden"
     confidence = "secondary"
+    source = "no primary source on file"
 
     [[host.chromophore.band]]
     centre_nm = 746.0
@@ -4535,6 +5790,7 @@ total_atom_density_cm3 = 9.252034e+22
     pol = { o = 1.0 }
     transition_class = "spin_forbidden"
     confidence = "secondary"
+    source = "no primary source on file"
 
     [[host.chromophore.band]]
     centre_nm = 530.0
@@ -4544,6 +5800,7 @@ total_atom_density_cm3 = 9.252034e+22
     pol = { o = 1.0 }
     transition_class = "spin_forbidden"
     confidence = "secondary"
+    source = "no primary source on file"
 
   [[host.chromophore]]
   id = "Ce3+"
@@ -4566,6 +5823,7 @@ total_atom_density_cm3 = 9.252034e+22
     pol = { o = 1.0 }
     transition_class = "spin_allowed"
     confidence = "secondary"
+    source = "no primary source on file"
 
     [[host.chromophore.band]]
     centre_nm = 340.0
@@ -4575,6 +5833,7 @@ total_atom_density_cm3 = 9.252034e+22
     pol = { o = 1.0 }
     transition_class = "spin_allowed"
     confidence = "secondary"
+    source = "no primary source on file"
 
     [[host.chromophore.fluorescence]]
     emission_nm = 540.0
@@ -4605,6 +5864,7 @@ total_atom_density_cm3 = 9.252034e+22
     pol = { o = 1.0 }
     transition_class = "spin_forbidden"
     confidence = "secondary"
+    source = "no primary source on file"
 
     [[host.chromophore.band]]
     centre_nm = 652.0
@@ -4614,6 +5874,7 @@ total_atom_density_cm3 = 9.252034e+22
     pol = { o = 1.0 }
     transition_class = "spin_forbidden"
     confidence = "secondary"
+    source = "no primary source on file"
 
   [[host.chromophore]]
   id = "Ho3+"
@@ -4636,6 +5897,7 @@ total_atom_density_cm3 = 9.252034e+22
     pol = { o = 1.0 }
     transition_class = "spin_forbidden"
     confidence = "secondary"
+    source = "no primary source on file"
 
     [[host.chromophore.band]]
     centre_nm = 538.0
@@ -4645,6 +5907,7 @@ total_atom_density_cm3 = 9.252034e+22
     pol = { o = 1.0 }
     transition_class = "spin_forbidden"
     confidence = "secondary"
+    source = "no primary source on file"
 
 
 [[host]]
@@ -4664,7 +5927,7 @@ total_atom_density_cm3 = 9.205193e+22
   id = "reducing_anneal_900"
   name = "Reducing anneal (900-1000°C)"
   conditions = "900-1000°C, reducing"
-  requires = []
+  requires = ["U"]
     [[host.treatment.effect]]
     type = "create_centre"
     centre_id = "blue centre (heat-treated)"
@@ -4814,7 +6077,7 @@ total_atom_density_cm3 = 9.205193e+22
     shape = "lorentzian"
     pol = { o = 1.0, e = 1.0 }
     confidence = "secondary"
-    source = "Report p.20 (Dy3+ row: 580 nm, 17,241 cm^-1, FWHM 30, Lorentzian, 'Trace', {1.0, 1.0}); attribution to Dy3+ doubtful, see Discrepancies"
+    source = "Report p.20 (Dy3+ row: 580 nm, 17,241 cm^-1, FWHM 30, Lorentzian, 'Trace', {1.0, 1.0}); attribution to Dy3+ doubtful"
 
     [[host.chromophore.fluorescence]]
     emission_nm = [480.0, 575.0]

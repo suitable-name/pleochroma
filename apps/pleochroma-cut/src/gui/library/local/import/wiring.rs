@@ -26,7 +26,7 @@ use std::{
 };
 
 /// Whether a finished import unfolds the library list, where the imported designs are: at
-/// least one design arrived, and the cutter is not at work on a design in the Edit view.
+/// least one design arrived, and the cutter is not at work on a design in the editor.
 /// Unfolding the list there would push the editor into its narrow layout in the middle of an
 /// edit; the toast names what was imported, and the list is one click away.
 const fn import_shows_library(imported: usize, editing_a_design: bool) -> bool {

@@ -9,10 +9,22 @@
 //! store in their settings (asked or not, enabled, last check, skipped version), and
 //! [`UpdatePreferences::is_due`] / [`UpdatePreferences::should_notify`] are the rules. Every rule
 //! is a pure function; only [`fetch_latest`] touches the network.
+//!
+//! Command-line tools use [`start_cli_check`]: a small state file ([`CliCheckState`]) holds the
+//! time of the last check and the last seen tag, the notice is printed from that cache, and the
+//! request (at most once a day) runs on its own thread so the tool never waits on the network.
+//!
+//! The check talks HTTPS only and trusts the bundled webpki root certificates. A network with TLS
+//! inspection (a company proxy with its own root certificate) therefore makes every check fail
+//! with [`CheckError::Network`].
 
-use std::time::Duration;
+use std::{
+    path::{Path, PathBuf},
+    sync::mpsc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
-use semver::Version;
+use semver::{BuildMetadata, Version};
 use serde::{Deserialize, Serialize};
 
 /// The GitHub repository the releases are published in (`owner/name`).
@@ -28,7 +40,8 @@ pub const CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 pub const GUI_TIMEOUT: Duration = Duration::from_secs(5);
 /// Timeout of the check a command-line tool makes before its first line (it waits for it).
 pub const CLI_TIMEOUT: Duration = Duration::from_secs(2);
-/// The largest response body read (the release JSON is a few kB without assets).
+/// The largest response body read (the release JSON carries the notes and the assets array; it
+/// stays far below this).
 const MAX_BODY_BYTES: u64 = 512 * 1024;
 
 /// A published release newer than the running app.
@@ -36,14 +49,16 @@ const MAX_BODY_BYTES: u64 = 512 * 1024;
 pub struct Release {
     /// The version the tag names (`0.7.3` for `v0.7.3`).
     pub version: Version,
-    /// The tag as published (`v0.7.3`).
+    /// The tag as published, trimmed (`v0.7.3`).
     pub tag: String,
-    /// The release page, always under [`RELEASE_PAGE_PREFIX`].
+    /// The release page, always under [`RELEASE_PAGE_PREFIX`]; built from the tag, never taken
+    /// from the response.
     pub url: String,
 }
 
 /// Why a check gave no answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CheckError {
     /// No connection, a timeout, a TLS or proxy failure.
     Network(String),
@@ -51,8 +66,11 @@ pub enum CheckError {
     RateLimited,
     /// No published release, or the repository is not public.
     NoRelease,
-    /// The answer was not a release with a `v<version>` tag and a release-page link.
+    /// The answer was not a release with a `v<version>` tag (or was refused, too large or not
+    /// UTF-8 text).
     BadResponse(String),
+    /// The running app's own version is not a semantic version (a build-configuration error).
+    OwnVersion(String),
 }
 
 impl std::fmt::Display for CheckError {
@@ -62,6 +80,12 @@ impl std::fmt::Display for CheckError {
             Self::RateLimited => write!(f, "GitHub's request limit is used up; try again later"),
             Self::NoRelease => write!(f, "no published release was found on GitHub"),
             Self::BadResponse(reason) => write!(f, "GitHub's answer was not understood: {reason}"),
+            Self::OwnVersion(version) => {
+                write!(
+                    f,
+                    "this app's version '{version}' is not a semantic version"
+                )
+            }
         }
     }
 }
@@ -91,19 +115,43 @@ impl UpdatePreferences {
     /// [`CHECK_INTERVAL_SECS`] since the last one (a clock set back counts as due).
     #[must_use]
     pub const fn is_due(&self, now_unix: u64) -> bool {
-        matches!(self.enabled, Some(true))
-            && (now_unix < self.last_check_unix
-                || now_unix - self.last_check_unix >= CHECK_INTERVAL_SECS)
+        matches!(self.enabled, Some(true)) && interval_elapsed(self.last_check_unix, now_unix)
     }
 
-    /// Whether `release` should be announced (it is not the skipped version).
+    /// Whether `release` should be announced (it is not the skipped version; build metadata is
+    /// ignored).
     #[must_use]
     pub fn should_notify(&self, release: &Release) -> bool {
         self.skipped_version
             .as_deref()
             .and_then(parse_version)
-            .is_none_or(|skipped| skipped != release.version)
+            .is_none_or(|skipped| without_build(&skipped) != without_build(&release.version))
     }
+}
+
+/// Whether [`CHECK_INTERVAL_SECS`] have passed since `last_check_unix` (a clock set back counts
+/// as passed).
+const fn interval_elapsed(last_check_unix: u64, now_unix: u64) -> bool {
+    now_unix < last_check_unix || now_unix - last_check_unix >= CHECK_INTERVAL_SECS
+}
+
+/// `version` without its build metadata (`0.7.3+b1` -> `0.7.3`); versions are compared without it.
+fn without_build(version: &Version) -> Version {
+    let mut plain = version.clone();
+    plain.build = BuildMetadata::EMPTY;
+    plain
+}
+
+/// The release a tag names: `None` unless the trimmed tag is `v<version>`. The page link is built
+/// here from the tag (a semantic version, so its characters are safe in a link and a terminal).
+fn release_from_tag(tag: &str) -> Option<Release> {
+    let tag = tag.trim();
+    let version = parse_version(tag)?;
+    Some(Release {
+        version,
+        tag: tag.to_owned(),
+        url: format!("{RELEASE_PAGE_PREFIX}tag/{tag}"),
+    })
 }
 
 /// The version a release tag names: `v0.7.3` / `V0.7.3` / `0.7.3` -> `0.7.3`; `None` for anything
@@ -119,17 +167,17 @@ pub fn parse_version(tag: &str) -> Option<Version> {
 }
 
 /// `latest` when it is newer than `current` and not a pre-release; a running pre-release is
-/// offered the final release of the same version.
+/// offered the final release of the same version. Build metadata (`+b1`) is ignored.
 #[must_use]
 pub fn newer(current: &Version, latest: Release) -> Option<Release> {
-    (latest.version.pre.is_empty() && latest.version > *current).then_some(latest)
+    (latest.version.pre.is_empty() && without_build(&latest.version) > without_build(current))
+        .then_some(latest)
 }
 
-/// The fields of GitHub's release JSON the check reads.
+/// The fields of GitHub's release JSON the check reads (the page link in the answer is not used).
 #[derive(Deserialize)]
 struct ReleaseJson {
     tag_name: String,
-    html_url: String,
     #[serde(default)]
     draft: bool,
     #[serde(default)]
@@ -141,7 +189,7 @@ struct ReleaseJson {
 /// # Errors
 ///
 /// [`CheckError::BadResponse`] for invalid JSON, a draft or pre-release, a tag that is not
-/// `v<version>`, or a page link outside [`RELEASE_PAGE_PREFIX`].
+/// `v<version>`. The page link is built from the tag under [`RELEASE_PAGE_PREFIX`].
 pub fn parse_release(json: &str) -> Result<Release, CheckError> {
     let release: ReleaseJson =
         serde_json::from_str(json).map_err(|e| CheckError::BadResponse(e.to_string()))?;
@@ -150,20 +198,27 @@ pub fn parse_release(json: &str) -> Result<Release, CheckError> {
             "the latest release is a draft or a pre-release".to_owned(),
         ));
     }
-    let version = parse_version(&release.tag_name).ok_or_else(|| {
-        CheckError::BadResponse(format!("tag '{}' is not v<version>", release.tag_name))
-    })?;
-    if !release.html_url.starts_with(RELEASE_PAGE_PREFIX) {
-        return Err(CheckError::BadResponse(format!(
-            "unexpected release page '{}'",
-            release.html_url
-        )));
-    }
-    Ok(Release {
-        version,
-        tag: release.tag_name,
-        url: release.html_url,
+    release_from_tag(&release.tag_name).ok_or_else(|| {
+        CheckError::BadResponse(format!(
+            "tag '{}' is not v<version>",
+            release.tag_name.escape_debug()
+        ))
     })
+}
+
+/// The error for a non-success HTTP status. GitHub answers 403 both for the rate limit and for
+/// other refusals (a blocked agent, abuse rules); only a 429, a 403 with no requests remaining
+/// (`remaining` is the `x-ratelimit-remaining` header) or a 403 with a `retry-after` header is the
+/// limit.
+fn classify_status(status: u16, remaining: Option<&str>, has_retry_after: bool) -> CheckError {
+    match status {
+        404 => CheckError::NoRelease,
+        429 => CheckError::RateLimited,
+        403 if has_retry_after || remaining.is_some_and(|value| value.trim() == "0") => {
+            CheckError::RateLimited
+        }
+        other => CheckError::BadResponse(format!("HTTP status {other}")),
+    }
 }
 
 /// Asks GitHub for the latest published release. `app` names the asking app and its version for
@@ -176,6 +231,8 @@ pub fn fetch_latest(app: &str, timeout: Duration) -> Result<Release, CheckError>
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
         .user_agent(app)
+        .https_only(true)
+        .http_status_as_error(false)
         .build();
     let agent = ureq::Agent::from(config);
     let mut response = agent
@@ -183,18 +240,31 @@ pub fn fetch_latest(app: &str, timeout: Duration) -> Result<Release, CheckError>
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .call()
-        .map_err(|error| match error {
-            ureq::Error::StatusCode(404) => CheckError::NoRelease,
-            ureq::Error::StatusCode(403 | 429) => CheckError::RateLimited,
-            ureq::Error::StatusCode(code) => CheckError::BadResponse(format!("HTTP status {code}")),
-            other => CheckError::Network(other.to_string()),
-        })?;
+        .map_err(|error| CheckError::Network(error.to_string()))?;
+    if !response.status().is_success() {
+        let headers = response.headers();
+        return Err(classify_status(
+            response.status().as_u16(),
+            headers
+                .get("x-ratelimit-remaining")
+                .and_then(|value| value.to_str().ok()),
+            headers.contains_key("retry-after"),
+        ));
+    }
     let body = response
         .body_mut()
         .with_config()
         .limit(MAX_BODY_BYTES)
         .read_to_string()
-        .map_err(|e| CheckError::Network(e.to_string()))?;
+        .map_err(|error| match error {
+            ureq::Error::BodyExceedsLimit(_) => {
+                CheckError::BadResponse("the answer is too large".to_owned())
+            }
+            ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::InvalidData => {
+                CheckError::BadResponse("the answer is not UTF-8 text".to_owned())
+            }
+            other => CheckError::Network(other.to_string()),
+        })?;
     parse_release(&body)
 }
 
@@ -203,16 +273,15 @@ pub fn fetch_latest(app: &str, timeout: Duration) -> Result<Release, CheckError>
 ///
 /// # Errors
 ///
-/// See [`CheckError`]; also [`CheckError::BadResponse`] when `current_version` itself does not
+/// See [`CheckError`]; also [`CheckError::OwnVersion`] when `current_version` itself does not
 /// parse (a build-configuration error, reported rather than hidden).
 pub fn check(
     app_name: &str,
     current_version: &str,
     timeout: Duration,
 ) -> Result<Option<Release>, CheckError> {
-    let current = parse_version(current_version).ok_or_else(|| {
-        CheckError::BadResponse(format!("own version '{current_version}' is not semantic"))
-    })?;
+    let current = parse_version(current_version)
+        .ok_or_else(|| CheckError::OwnVersion(current_version.to_owned()))?;
     let latest = fetch_latest(&format!("{app_name}/{current_version}"), timeout)?;
     Ok(newer(&current, latest))
 }
@@ -234,8 +303,9 @@ pub fn take_update_check(args: &mut Vec<String>, env_value: Option<&std::ffi::Os
 
 /// For a command-line tool: the notice line when a newer release exists.
 ///
-/// Asks with [`CLI_TIMEOUT`]; `None` when up to date or when GitHub cannot be asked (the
-/// tool then prints nothing). `app_name` is the tool's name, `current_version` its
+/// Asks with [`CLI_TIMEOUT`] and waits for the answer, with no daily rule; `None` when up to
+/// date or when GitHub cannot be asked (the tool then prints nothing). Call it from a thread of
+/// its own, or use [`start_cli_check`]. `app_name` is the tool's name, `current_version` its
 /// `CARGO_PKG_VERSION`.
 #[must_use]
 pub fn cli_notice(app_name: &str, current_version: &str) -> Option<String> {
@@ -243,6 +313,160 @@ pub fn cli_notice(app_name: &str, current_version: &str) -> Option<String> {
         .ok()
         .flatten()
         .map(|release| notice_line(&release, current_version))
+}
+
+/// What a command-line tool remembers between runs: when it last asked GitHub and which tag it
+/// saw, so the notice is printed from this record and the request is made once a day.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CliCheckState {
+    /// Unix seconds of the last request (successful or not); 0 = never.
+    pub last_check_unix: u64,
+    /// The tag of the latest release the last successful request saw (`v0.7.3`).
+    pub last_seen_tag: Option<String>,
+}
+
+impl CliCheckState {
+    /// Whether a request is due at `now_unix`: at least [`CHECK_INTERVAL_SECS`] since the last
+    /// one (a clock set back counts as due).
+    #[must_use]
+    pub const fn is_due(&self, now_unix: u64) -> bool {
+        interval_elapsed(self.last_check_unix, now_unix)
+    }
+
+    /// The remembered release when it is newer than `current`; no request is made.
+    #[must_use]
+    pub fn cached_release(&self, current: &Version) -> Option<Release> {
+        let release = release_from_tag(self.last_seen_tag.as_deref()?)?;
+        newer(current, release)
+    }
+
+    /// Reads the record at `path`; a missing or unreadable file gives the empty record (check
+    /// due, nothing seen).
+    #[must_use]
+    pub fn load(path: &Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    /// Writes the record to `path` (through a temporary file next to it); failures are ignored,
+    /// the check then simply runs again next time.
+    pub fn save(&self, path: &Path) {
+        let Ok(text) = serde_json::to_string(self) else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let temporary = path.with_extension("tmp");
+        if std::fs::write(&temporary, text).is_ok() && std::fs::rename(&temporary, path).is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+    }
+}
+
+/// The default place of a command-line tool's [`CliCheckState`].
+///
+/// That is `%LOCALAPPDATA%` on Windows,
+/// `$XDG_STATE_HOME` or `~/.local/state` elsewhere, then `pleochroma/update-check.json`. `None`
+/// when the base folder cannot be found.
+#[must_use]
+pub fn default_state_path() -> Option<PathBuf> {
+    let base = if cfg!(windows) {
+        PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+    } else if let Some(state) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        PathBuf::from(state)
+    } else {
+        PathBuf::from(std::env::var_os("HOME")?).join(".local/state")
+    };
+    Some(base.join("pleochroma").join("update-check.json"))
+}
+
+/// The seconds since the Unix epoch (0 for a clock before it).
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// A command-line tool's update check in flight; see [`start_cli_check`].
+#[derive(Debug)]
+pub struct CliCheck {
+    /// The notice from the remembered record.
+    cached: Option<String>,
+    /// The answer of the request thread, when one was started.
+    receiver: Option<mpsc::Receiver<Option<String>>>,
+}
+
+impl CliCheck {
+    /// The notice line to print at exit: the answer of this run's request if it has already
+    /// arrived, else the notice from the remembered record. Never waits.
+    #[must_use]
+    pub fn finish(self) -> Option<String> {
+        match self.receiver.and_then(|receiver| receiver.try_recv().ok()) {
+            Some(fresh) => fresh,
+            None => self.cached,
+        }
+    }
+}
+
+/// For a command-line tool: starts the daily check without waiting on the network.
+///
+/// The record at `state_path` (see [`default_state_path`]) gives the cached notice at once. When a
+/// request is due (once every [`CHECK_INTERVAL_SECS`]) it runs on a thread of its own with
+/// [`CLI_TIMEOUT`], updates the record and is not joined; the tool calls [`CliCheck::finish`] when
+/// it is done and prints the line, if any. With `state_path` `None` nothing is remembered and
+/// nothing is requested.
+#[must_use]
+pub fn start_cli_check(
+    app_name: &str,
+    current_version: &str,
+    state_path: Option<&Path>,
+) -> CliCheck {
+    let none = CliCheck {
+        cached: None,
+        receiver: None,
+    };
+    let (Some(path), Some(current)) = (state_path, parse_version(current_version)) else {
+        return none;
+    };
+    let state = CliCheckState::load(path);
+    let cached = state
+        .cached_release(&current)
+        .map(|release| notice_line(&release, current_version));
+    if !state.is_due(now_unix()) {
+        return CliCheck {
+            cached,
+            receiver: None,
+        };
+    }
+    let (sender, receiver) = mpsc::channel();
+    let agent = format!("{app_name}/{current_version}");
+    let current_text = current_version.to_owned();
+    let path = path.to_path_buf();
+    std::thread::spawn(move || {
+        let fetched = fetch_latest(&agent, CLI_TIMEOUT);
+        let mut record = CliCheckState::load(&path);
+        record.last_check_unix = now_unix();
+        // A failed request keeps the remembered tag, still counts as a check and sends nothing, so
+        // the tool falls back to the cached notice.
+        let line = fetched.ok().map(|release| {
+            record.last_seen_tag = Some(release.tag.clone());
+            newer(&current, release).map(|release| notice_line(&release, &current_text))
+        });
+        record.save(&path);
+        if let Some(line) = line {
+            // The tool may have exited already; nobody is left to read the answer then.
+            let _ = sender.send(line);
+        }
+    });
+    CliCheck {
+        cached,
+        receiver: Some(receiver),
+    }
 }
 
 /// The one-line notice of a newer release, the same in every app:

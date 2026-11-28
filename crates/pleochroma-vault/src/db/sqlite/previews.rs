@@ -8,36 +8,21 @@
 
 use super::Database;
 use crate::model::{
-    material_match::{RiPresetCandidate, pick_ri_preset_by, uniform_index},
+    material_match::{RiPresetCandidate, pick_ri_preset_by},
     preview::PreviewImages,
 };
 use anyhow::{Context, Result};
 use rusqlite::{OptionalExtension, params};
 
 impl Database {
-    /// Returns `entry_id`'s persisted `preview_material` if one is already on file,
-    /// without consulting `candidates`/`tolerance`/`random_unit` at all. Otherwise picks
-    /// one via `crate::model::material_match::pick_ri_preset`, persists it, and returns
-    /// it. Returns `Ok(None)` only when `candidates` is empty.
-    ///
-    /// # The "rolled once, reused forever" contract
-    ///
-    /// [`pick_ri_preset`] itself has no memory -- called twice it can answer
-    /// differently. This method makes `preview_material` stable for a design's whole
-    /// lifetime: the existing-value check runs first and returns immediately without
-    /// calling `random_unit` if found, so a second call is a cheap read, never a second
-    /// roll. `ON CONFLICT ... DO UPDATE SET preview_material = COALESCE(...)` makes the
-    /// write race-safe (the existing value wins), and the read-back returns what actually
-    /// persisted, so concurrent callers for one `entry_id` cannot disagree.
-    ///
-    /// `target_ri` is the design's own refractive index, evaluated by the caller (see
-    /// `crate::model::material_match`'s module doc for why evaluating a `GemMaterial`'s
-    /// dispersion curve at the sodium D line is the caller's job, not this crate's).
+    /// [`Self::ensure_preview_material_by`] with the tie between equally fitting candidates
+    /// broken by a random draw from `random_unit`.
     ///
     /// # Errors
     ///
     /// Returns an error if the underlying `SELECT`/`INSERT ... ON CONFLICT` fails.
-    pub fn ensure_preview_material(
+    #[cfg(test)]
+    pub(super) fn ensure_preview_material(
         &self,
         entry_id: i64,
         target_ri: f64,
@@ -46,14 +31,30 @@ impl Database {
         random_unit: &mut dyn FnMut() -> f64,
     ) -> Result<Option<String>> {
         self.ensure_preview_material_by(entry_id, target_ri, candidates, tolerance, &mut |s| {
-            uniform_index(s.len(), random_unit)
+            crate::model::material_match::uniform_index(s.len(), random_unit)
         })
     }
 
-    /// [`Self::ensure_preview_material`] with the tie between equally fitting candidates
-    /// broken by `choose` (index into the shortlist it is given) instead of a random
-    /// draw. Same "rolled once, reused forever" persistence; `choose` is not called when
-    /// a material is already stored or the shortlist has at most one entry.
+    /// Returns `entry_id`'s persisted `preview_material` if one is already on file,
+    /// without consulting `candidates`/`tolerance`/`choose` at all. Otherwise picks one via
+    /// `crate::model::material_match::pick_ri_preset_by`, with the tie between equally
+    /// fitting candidates broken by `choose` (index into the shortlist it is given),
+    /// persists it, and returns it. Returns `Ok(None)` only when `candidates` is empty.
+    ///
+    /// # The "rolled once, reused forever" contract
+    ///
+    /// The pick itself has no memory -- called twice it can answer differently. This method
+    /// makes `preview_material` stable for a design's whole lifetime: the existing-value
+    /// check runs first and returns immediately without calling `choose` if found, so a
+    /// second call is a cheap read, never a second roll. `choose` is not called either when
+    /// the shortlist has at most one entry. `ON CONFLICT ... DO UPDATE SET preview_material
+    /// = COALESCE(...)` makes the write race-safe (the existing value wins), and the
+    /// read-back returns what actually persisted, so concurrent callers for one `entry_id`
+    /// cannot disagree.
+    ///
+    /// `target_ri` is the design's own refractive index, evaluated by the caller (see
+    /// `crate::model::material_match`'s module doc for why evaluating a `GemMaterial`'s
+    /// dispersion curve at the sodium D line is the caller's job, not this crate's).
     ///
     /// # Errors
     ///
@@ -89,7 +90,7 @@ impl Database {
     }
 
     /// `entry_id`'s persisted `preview_material`, without consulting
-    /// [`Self::ensure_preview_material`]'s RNG/candidate machinery at all -- a plain
+    /// [`Self::ensure_preview_material_by`]'s candidate machinery at all -- a plain
     /// read for a caller (e.g. a batch preview scan) that only wants to know what's
     /// already on file.
     ///
@@ -117,7 +118,7 @@ impl Database {
     /// four columns if it does -- `preview_material`, if already set on an existing row,
     /// is left completely untouched (this statement's `ON CONFLICT` clause never mentions
     /// it), so calling this after
-    /// [`Self::ensure_preview_material`](Database::ensure_preview_material) can never
+    /// [`Self::ensure_preview_material_by`](Database::ensure_preview_material_by) can never
     /// clobber the material that call picked.
     ///
     /// # Compare-and-swap on the design's revision
@@ -129,7 +130,10 @@ impl Database {
     /// `diagram_entries.updated_at` the caller read together with the record it rendered
     /// ([`Self::entry_updated_at`]); the write happens only while the row still carries
     /// exactly that value (`None` matching a `NULL` stamp). The check and the upsert are
-    /// one SQL statement, so nothing can slip between them.
+    /// one SQL statement, so nothing can slip between them. The compare sees a change made
+    /// through any connection of the file, which is why a picture uses it: the design row is
+    /// the one thing every change to the design advances. The solid extents guard their write
+    /// with an in-memory counter instead ([`Self::solid_extents_epoch`]).
     ///
     /// Returns `Ok(true)` when the images were stored, and `Ok(false)` -- nothing written
     /// -- when the design changed since `expected_updated_at` was read or no longer
@@ -176,7 +180,7 @@ impl Database {
 
     /// Loads `entry_id`'s cached preview state. A design with no `diagram_previews` row
     /// at all (preview generation never attempted, and
-    /// [`Self::ensure_preview_material`](Database::ensure_preview_material) never
+    /// [`Self::ensure_preview_material_by`](Database::ensure_preview_material_by) never
     /// called either) returns [`PreviewImages::default`] -- every field `None` -- not
     /// an error; "no previews yet" is an ordinary, expected state for the large
     /// majority of a freshly-migrated real catalogue, not a failure.
@@ -252,488 +256,46 @@ impl Database {
             .with_context(|| format!("Failed to delete preview images for entry_id: {entry_id}"))?;
         Ok(())
     }
+
+    /// Removes everything cached from design `entry_id`'s geometry, in ONE transaction: the
+    /// preview images (and the stored material choice and fingerprint of their row), the tilt
+    /// curves, the solid extents and the hull. Whoever replaces a design's geometry or
+    /// renderer-relevant metadata calls this afterwards, instead of the three deletes
+    /// ([`Self::delete_preview_images`], [`Self::delete_tilt_curves`],
+    /// [`Self::delete_solid_extents`]) one by one.
+    ///
+    /// Like [`Self::delete_solid_extents`] it moves [`Self::solid_extents_epoch`] first, so a
+    /// measurement that read the old geometry earlier cannot be stored over this invalidation;
+    /// a render in flight is covered by [`Self::save_preview_images`]. A design with nothing
+    /// cached is not an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the transaction cannot start or commit, or a `DELETE` fails; nothing
+    /// is removed then.
+    pub fn invalidate_design_caches(&self, entry_id: i64) -> Result<()> {
+        self.extents_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let tx = self.conn.unchecked_transaction().with_context(|| {
+            format!("Failed to start the cache invalidation for entry_id: {entry_id}")
+        })?;
+        for table in [
+            "diagram_previews",
+            "diagram_tilt_curves",
+            "diagram_solid_extents",
+            "diagram_solid_hull",
+        ] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE entry_id = ?1"),
+                params![entry_id],
+            )
+            .with_context(|| format!("Failed to delete {table} for entry_id: {entry_id}"))?;
+        }
+        tx.commit().with_context(|| {
+            format!("Failed to commit the cache invalidation for entry_id: {entry_id}")
+        })
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::model::{entry::FacetingDiagramEntry, material_match::RiPresetCandidate};
-
-    fn temp_db_with_one_entry() -> (Database, i64, std::path::PathBuf) {
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "pleochroma-vault-previews-test-{}-{n}.sqlite",
-            std::process::id()
-        ));
-        let db = Database::new(Some(path.to_str().unwrap())).unwrap();
-        let entry_id = db
-            .save_diagram_entry(
-                &FacetingDiagramEntry {
-                    title: "Preview Test".to_string(),
-                    url: "local://preview-test.asc".to_string(),
-                    design_id: String::new(),
-                },
-                "local-import",
-            )
-            .unwrap();
-        (db, entry_id, path)
-    }
-
-    /// The fingerprint every test render is stored with.
-    const FINGERPRINT: &str = "test-fingerprint";
-
-    /// Saves a render made from the design's CURRENT revision, as a render that raced
-    /// with no other writer would.
-    fn save_current(
-        db: &Database,
-        entry_id: i64,
-        front: Option<&[u8]>,
-        top: Option<&[u8]>,
-        generated_at: i64,
-    ) {
-        let revision = db.entry_updated_at(entry_id).unwrap();
-        assert!(
-            db.save_preview_images(entry_id, front, top, generated_at, FINGERPRINT, revision)
-                .unwrap(),
-            "a write at the current revision must be stored"
-        );
-    }
-
-    /// Advances `entry_id`'s revision stamp, as a re-import or metadata edit does.
-    fn bump_revision(db: &Database, entry_id: i64) {
-        db.conn
-            .execute(
-                "UPDATE diagram_entries SET updated_at = COALESCE(updated_at, 0) + 1 WHERE id = ?1",
-                params![entry_id],
-            )
-            .unwrap();
-    }
-
-    #[test]
-    fn get_preview_images_on_a_design_with_no_row_returns_all_none() {
-        let (db, entry_id, path) = temp_db_with_one_entry();
-        assert_eq!(
-            db.get_preview_images(entry_id).unwrap(),
-            crate::model::preview::PreviewImages::default()
-        );
-        drop(db);
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn get_front_preview_returns_only_the_front_bytes() {
-        let (db, entry_id, path) = temp_db_with_one_entry();
-        assert_eq!(db.get_front_preview(entry_id).unwrap(), None, "no row yet");
-        assert_eq!(db.get_front_preview(entry_id + 99).unwrap(), None);
-
-        save_current(&db, entry_id, Some(&[1, 2, 3]), Some(&[4, 5]), 7);
-        assert_eq!(db.get_front_preview(entry_id).unwrap(), Some(vec![1, 2, 3]));
-
-        // A row whose front render failed has no front bytes, whatever the top holds.
-        save_current(&db, entry_id, None, Some(&[4, 5]), 8);
-        assert_eq!(db.get_front_preview(entry_id).unwrap(), None);
-
-        drop(db);
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn ensure_preview_material_with_a_single_match_persists_it_without_the_rng() {
-        let (db, entry_id, path) = temp_db_with_one_entry();
-        let candidates = [RiPresetCandidate {
-            name: "Quartz".to_string(),
-            refractive_index: 1.545,
-        }];
-        let mut rng = || -> f64 { panic!("must not be called for a single match") };
-        let picked = db
-            .ensure_preview_material(entry_id, 1.544, &candidates, 0.01, &mut rng)
-            .unwrap();
-        assert_eq!(picked.as_deref(), Some("Quartz"));
-        assert_eq!(
-            db.get_preview_images(entry_id).unwrap().material.as_deref(),
-            Some("Quartz")
-        );
-        drop(db);
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn ensure_preview_material_never_re_rolls_once_persisted() {
-        let (db, entry_id, path) = temp_db_with_one_entry();
-        let first_round = [
-            RiPresetCandidate {
-                name: "A".to_string(),
-                refractive_index: 1.540,
-            },
-            RiPresetCandidate {
-                name: "B".to_string(),
-                refractive_index: 1.541,
-            },
-        ];
-        let mut rng_low = || -> f64 { 0.0 };
-        let first = db
-            .ensure_preview_material(entry_id, 1.5405, &first_round, 0.01, &mut rng_low)
-            .unwrap();
-        assert_eq!(first.as_deref(), Some("A"));
-
-        // Same design, a DIFFERENT candidate list and an RNG that would pick
-        // differently if consulted -- the already-persisted value must win untouched,
-        // and the RNG must never even be called.
-        let second_round = [RiPresetCandidate {
-            name: "Should Never Be Picked".to_string(),
-            refractive_index: 1.5405,
-        }];
-        let mut rng_panics = || -> f64 { panic!("must not be called: material already on file") };
-        let second = db
-            .ensure_preview_material(entry_id, 1.5405, &second_round, 0.01, &mut rng_panics)
-            .unwrap();
-        assert_eq!(second.as_deref(), Some("A"));
-
-        drop(db);
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn ensure_preview_material_with_no_candidates_returns_none_and_persists_nothing() {
-        let (db, entry_id, path) = temp_db_with_one_entry();
-        let mut rng = || -> f64 { panic!("must not be called: nothing to pick from") };
-        let picked = db
-            .ensure_preview_material(entry_id, 1.54, &[], 0.01, &mut rng)
-            .unwrap();
-        assert_eq!(picked, None);
-        assert_eq!(db.get_preview_images(entry_id).unwrap().material, None);
-        drop(db);
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn save_preview_images_round_trips_and_leaves_material_untouched() {
-        let (db, entry_id, path) = temp_db_with_one_entry();
-        let candidates = [RiPresetCandidate {
-            name: "Sapphire".to_string(),
-            refractive_index: 1.762,
-        }];
-        let mut rng = || -> f64 { panic!("single match, must not be called") };
-        db.ensure_preview_material(entry_id, 1.762, &candidates, 0.01, &mut rng)
-            .unwrap();
-
-        let front = vec![1u8, 2, 3, 4];
-        let top = vec![5u8, 6, 7, 8];
-        save_current(&db, entry_id, Some(&front), Some(&top), 1_700_000_000);
-
-        let loaded = db.get_preview_images(entry_id).unwrap();
-        assert_eq!(loaded.front, Some(front));
-        assert_eq!(loaded.top, Some(top));
-        assert_eq!(loaded.generated_at, Some(1_700_000_000));
-        // The material picked before this call must survive it untouched.
-        assert_eq!(loaded.material.as_deref(), Some("Sapphire"));
-
-        drop(db);
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn save_preview_images_allows_one_view_to_be_none_when_its_render_failed() {
-        let (db, entry_id, path) = temp_db_with_one_entry();
-        let front = vec![9u8, 9, 9];
-        save_current(&db, entry_id, Some(&front), None, 1_700_000_001);
-
-        let loaded = db.get_preview_images(entry_id).unwrap();
-        assert_eq!(loaded.front, Some(front));
-        assert_eq!(loaded.top, None);
-        // "attempted" is still recorded even though one view failed -- this is exactly
-        // the distinction PreviewImages::generated_at exists to preserve.
-        assert_eq!(loaded.generated_at, Some(1_700_000_001));
-
-        drop(db);
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn entry_ids_missing_previews_excludes_generated_and_ignored_entries() {
-        let (db, entry_id, path) = temp_db_with_one_entry();
-        // A second entry with a generated preview -- must not appear.
-        let generated_entry = db
-            .save_diagram_entry(
-                &FacetingDiagramEntry {
-                    title: "Has Preview".to_string(),
-                    url: "local://has-preview.asc".to_string(),
-                    design_id: String::new(),
-                },
-                "local-import",
-            )
-            .unwrap();
-        save_current(&db, generated_entry, Some(&[1]), Some(&[2]), 1);
-        // A third, ignored entry with no preview -- must not appear either.
-        let ignored_entry = db
-            .save_diagram_entry(
-                &FacetingDiagramEntry {
-                    title: "Ignored".to_string(),
-                    url: "local://ignored.asc".to_string(),
-                    design_id: String::new(),
-                },
-                "local-import",
-            )
-            .unwrap();
-        db.set_diagram_ignored(ignored_entry, true).unwrap();
-
-        let missing = db
-            .entry_ids_missing_previews(|_| FINGERPRINT.to_string())
-            .unwrap();
-        assert_eq!(missing, vec![entry_id]);
-
-        drop(db);
-        std::fs::remove_file(&path).ok();
-    }
-
-    /// A render made with other parameters (or before fingerprints existed) is listed
-    /// as missing; one made with the current parameters is not.
-    #[test]
-    fn entry_ids_missing_previews_lists_a_row_whose_fingerprint_differs() {
-        let (db, entry_id, path) = temp_db_with_one_entry();
-        save_current(&db, entry_id, Some(&[1]), Some(&[2]), 1);
-
-        let current = db
-            .entry_ids_missing_previews(|_| FINGERPRINT.to_string())
-            .unwrap();
-        assert!(current.is_empty(), "same parameters: nothing to redo");
-
-        let other_parameters = db
-            .entry_ids_missing_previews(|_| "other-fingerprint".to_string())
-            .unwrap();
-        assert_eq!(other_parameters, vec![entry_id]);
-
-        // A row from before fingerprints existed stores NULL, which never matches.
-        db.conn
-            .execute(
-                "UPDATE diagram_previews SET params_fingerprint = NULL WHERE entry_id = ?1",
-                params![entry_id],
-            )
-            .unwrap();
-        let legacy = db
-            .entry_ids_missing_previews(|_| FINGERPRINT.to_string())
-            .unwrap();
-        assert_eq!(legacy, vec![entry_id]);
-
-        drop(db);
-        std::fs::remove_file(&path).ok();
-    }
-
-    /// A row with only one of its two views is listed (the attempt stamp is set, but the
-    /// design still needs a render); re-saving both views clears it again.
-    #[test]
-    fn entry_ids_missing_previews_lists_a_row_with_either_view_missing() {
-        let (db, entry_id, path) = temp_db_with_one_entry();
-
-        save_current(&db, entry_id, Some(&[1]), None, 1);
-        assert_eq!(
-            db.entry_ids_missing_previews(|_| FINGERPRINT.to_string())
-                .unwrap(),
-            vec![entry_id],
-            "front only"
-        );
-
-        save_current(&db, entry_id, None, Some(&[2]), 2);
-        assert_eq!(
-            db.entry_ids_missing_previews(|_| FINGERPRINT.to_string())
-                .unwrap(),
-            vec![entry_id],
-            "top only"
-        );
-
-        save_current(&db, entry_id, Some(&[1]), Some(&[2]), 3);
-        assert!(
-            db.entry_ids_missing_previews(|_| FINGERPRINT.to_string())
-                .unwrap()
-                .is_empty(),
-            "both views present: current again"
-        );
-
-        drop(db);
-        std::fs::remove_file(&path).ok();
-    }
-
-    /// The caller's fingerprint function sees the row's persisted material, so a
-    /// fingerprint that names it can tell two designs with different materials apart.
-    #[test]
-    fn entry_ids_missing_previews_hands_the_persisted_material_to_the_fingerprint_function() {
-        let (db, entry_id, path) = temp_db_with_one_entry();
-        let candidates = [RiPresetCandidate {
-            name: "Sapphire".to_string(),
-            refractive_index: 1.762,
-        }];
-        let mut rng = || -> f64 { panic!("single match, must not be called") };
-        db.ensure_preview_material(entry_id, 1.762, &candidates, 0.01, &mut rng)
-            .unwrap();
-        let revision = db.entry_updated_at(entry_id).unwrap();
-        db.save_preview_images(
-            entry_id,
-            Some(&[1]),
-            Some(&[2]),
-            1,
-            "material=Sapphire",
-            revision,
-        )
-        .unwrap();
-
-        assert_eq!(
-            db.entry_ids_missing_previews(|state| {
-                format!("material={}", state.name.as_deref().unwrap_or("none"))
-            })
-            .unwrap(),
-            Vec::<i64>::new()
-        );
-
-        drop(db);
-        std::fs::remove_file(&path).ok();
-    }
-
-    /// The refuse path: a render whose design changed while it was being made must not
-    /// overwrite anything.
-    #[test]
-    fn save_preview_images_refuses_a_write_after_the_design_changed() {
-        let (db, entry_id, path) = temp_db_with_one_entry();
-        save_current(&db, entry_id, Some(&[1, 1]), Some(&[2, 2]), 10);
-
-        let read_before_render = db.entry_updated_at(entry_id).unwrap();
-        bump_revision(&db, entry_id);
-        let stored = db
-            .save_preview_images(
-                entry_id,
-                Some(&[9]),
-                Some(&[9]),
-                20,
-                FINGERPRINT,
-                read_before_render,
-            )
-            .unwrap();
-        assert!(!stored, "the stale render must be refused");
-
-        let loaded = db.get_preview_images(entry_id).unwrap();
-        assert_eq!(loaded.front, Some(vec![1, 1]), "the old images stay");
-        assert_eq!(loaded.top, Some(vec![2, 2]));
-        assert_eq!(loaded.generated_at, Some(10));
-
-        // Reading the revision again and rendering afresh is accepted.
-        save_current(&db, entry_id, Some(&[3]), Some(&[4]), 30);
-        assert_eq!(
-            db.get_preview_images(entry_id).unwrap().front,
-            Some(vec![3])
-        );
-
-        drop(db);
-        std::fs::remove_file(&path).ok();
-    }
-
-    /// A refused first write leaves no row behind, so the design still counts as
-    /// missing its previews.
-    #[test]
-    fn a_refused_first_write_creates_no_row() {
-        let (db, entry_id, path) = temp_db_with_one_entry();
-        let read_before_render = db.entry_updated_at(entry_id).unwrap();
-        bump_revision(&db, entry_id);
-
-        assert!(
-            !db.save_preview_images(
-                entry_id,
-                Some(&[1]),
-                None,
-                5,
-                FINGERPRINT,
-                read_before_render
-            )
-            .unwrap()
-        );
-        assert_eq!(
-            db.get_preview_images(entry_id).unwrap(),
-            crate::model::preview::PreviewImages::default()
-        );
-        assert_eq!(
-            db.entry_ids_missing_previews(|_| FINGERPRINT.to_string())
-                .unwrap(),
-            vec![entry_id]
-        );
-
-        drop(db);
-        std::fs::remove_file(&path).ok();
-    }
-
-    /// `None` is the legacy "never stamped" revision: it matches a `NULL`
-    /// `updated_at` and nothing else.
-    #[test]
-    fn a_null_revision_matches_only_an_expected_none() {
-        let (db, entry_id, path) = temp_db_with_one_entry();
-        db.conn
-            .execute(
-                "UPDATE diagram_entries SET updated_at = NULL WHERE id = ?1",
-                params![entry_id],
-            )
-            .unwrap();
-        assert_eq!(db.entry_updated_at(entry_id).unwrap(), None);
-
-        assert!(
-            !db.save_preview_images(entry_id, Some(&[1]), None, 1, FINGERPRINT, Some(7))
-                .unwrap()
-        );
-        assert!(
-            db.save_preview_images(entry_id, Some(&[1]), None, 1, FINGERPRINT, None)
-                .unwrap()
-        );
-
-        drop(db);
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn save_preview_images_for_a_deleted_entry_writes_nothing() {
-        let (db, entry_id, path) = temp_db_with_one_entry();
-        let revision = db.entry_updated_at(entry_id).unwrap();
-        db.delete_diagram_entry(entry_id).unwrap();
-
-        assert!(
-            !db.save_preview_images(entry_id, Some(&[1]), None, 1, FINGERPRINT, revision)
-                .unwrap()
-        );
-        assert!(db.entry_updated_at(entry_id).is_err());
-
-        drop(db);
-        std::fs::remove_file(&path).ok();
-    }
-
-    /// Deleting the owning `diagram_entries` row cascades to `diagram_previews`, while a
-    /// `diagram_details` re-sync leaves it alone (see
-    /// `Database::migrate_diagram_previews_table`'s doc comment for why it is keyed by
-    /// `entry_id`).
-    #[test]
-    fn preview_row_survives_a_diagram_details_re_sync_but_not_entry_deletion() {
-        let (db, entry_id, path) = temp_db_with_one_entry();
-        // A first import: writes diagram_details for the first time.
-        db.save_diagram_detail(
-            &crate::model::detail::FacetingDiagramDetail::default(),
-            entry_id,
-        )
-        .unwrap();
-        save_current(&db, entry_id, Some(&[1, 2, 3]), Some(&[4, 5, 6]), 42);
-
-        // A re-sync deletes and reinserts the diagram_details row under a new id. The
-        // preview row is keyed by entry_id, so it must survive that.
-        db.save_diagram_detail(
-            &crate::model::detail::FacetingDiagramDetail::default(),
-            entry_id,
-        )
-        .unwrap();
-        let after_resync = db.get_preview_images(entry_id).unwrap();
-        assert_eq!(after_resync.front, Some(vec![1, 2, 3]));
-
-        db.delete_diagram_entry(entry_id).unwrap();
-        let after_delete = db.get_preview_images(entry_id).unwrap();
-        assert_eq!(
-            after_delete,
-            crate::model::preview::PreviewImages::default()
-        );
-
-        drop(db);
-        std::fs::remove_file(&path).ok();
-    }
-}
+mod tests;

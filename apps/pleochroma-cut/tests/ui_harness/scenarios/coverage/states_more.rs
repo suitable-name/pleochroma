@@ -344,7 +344,7 @@ fn panel_states_first() -> Vec<State> {
             },
         ),
         state(
-            "Edit view, out-of-date results",
+            "Design place, out-of-date results",
             Base::Design,
             None,
             DENY_STALE,

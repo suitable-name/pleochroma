@@ -1,13 +1,12 @@
 //! Birefringent eigenmodes: uniaxial. `ordinary_eigen_polarization` /
 //! `extraordinary_eigen_polarization`, `theta_c_for_bounce`,
-//! `extraordinary_poynting_dir` (walk-off), and `per_channel_uniaxial_indices`.
+//! and `extraordinary_poynting_dir` (walk-off).
 
 use crate::{
     optics::{
         birefringence::BirefringenceParams,
-        dispersion::DispersionModel,
         materials::GemMaterial,
-        raytracer::{RayMaterialContext, per_channel_uniaxial_indices, theta_c_for_bounce},
+        raytracer::{RayMaterialContext, theta_c_for_bounce},
     },
     renderer::gpu::compute,
 };
@@ -245,10 +244,86 @@ fn build_theta_c_cases() -> Vec<ThetaCCase> {
         }
     }
 
-    // Adversarial: wave normal near-parallel to c_axis (theta_c near 0, where the
-    // extraordinary index is nearly degenerate with the ordinary one) and near
-    // perpendicular (theta_c near pi/2, the maximum-birefringence direction). These are
-    // the iteration's near-degenerate ends.
+    // Normal incidence (`cos_i = 1`): the ray runs along the inward normal, which the dense sweep
+    // above never reaches exactly.
+    for &normal in &dirs {
+        for &c_axis in &c_axes {
+            for &birefringence_delta in &deltas {
+                for inside_gem in [false, true] {
+                    cases.push(ThetaCCase {
+                        normal: normal.to_array(),
+                        _pad0: 0.0,
+                        ray_dir: (-normal).to_array(),
+                        _pad1: 0.0,
+                        c_axis: c_axis.to_array(),
+                        _pad2: 0.0,
+                        cos_i: 1.0,
+                        inside_gem: u32::from(inside_gem),
+                        is_anisotropic: 1,
+                        n_o_hero_seed: n_seeds[0],
+                        birefringence_delta,
+                        _pad3: 0.0,
+                        _pad4: 0.0,
+                        _pad5: 0.0,
+                    });
+                }
+            }
+        }
+    }
+
+    push_grazing_theta_c_cases(&mut cases, &c_axes, &n_seeds, &deltas);
+    push_adversarial_theta_c_cases(&mut cases, &n_seeds, &deltas);
+    cases
+}
+
+/// Appends the grazing incidences the dense sweep leaves out (`cos_i` below `1e-3`, down to
+/// exactly 0): the ray runs along the surface, and the wave normal of the first refraction
+/// iteration is almost the tangent. Both sides take `atan2` of the same sine and cosine.
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "the ray direction is compared with the shader's, which uses this exact arithmetic"
+)]
+fn push_grazing_theta_c_cases(
+    cases: &mut Vec<ThetaCCase>,
+    c_axes: &[Vec3],
+    n_seeds: &[f32],
+    deltas: &[f32],
+) {
+    for normal in [Vec3::Y, Vec3::new(0.3, 0.9, 0.1).normalize()] {
+        let tangent = normal.any_orthonormal_vector();
+        for cos_i in [0.0f32, 1e-4, 5e-4] {
+            let ray_dir = tangent * (1.0 - cos_i * cos_i).sqrt() - normal * cos_i;
+            for &c_axis in c_axes {
+                for &n_o_hero_seed in n_seeds {
+                    for &birefringence_delta in deltas {
+                        cases.push(ThetaCCase {
+                            normal: normal.to_array(),
+                            _pad0: 0.0,
+                            ray_dir: ray_dir.to_array(),
+                            _pad1: 0.0,
+                            c_axis: c_axis.to_array(),
+                            _pad2: 0.0,
+                            cos_i,
+                            inside_gem: 0,
+                            is_anisotropic: 1,
+                            n_o_hero_seed,
+                            birefringence_delta,
+                            _pad3: 0.0,
+                            _pad4: 0.0,
+                            _pad5: 0.0,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Appends the cases with the wave normal near-parallel to `c_axis` (`theta_c` near 0, where the
+/// extraordinary index is nearly degenerate with the ordinary one) and near perpendicular
+/// (`theta_c` near pi/2, the maximum-birefringence direction). These are the iteration's
+/// near-degenerate ends.
+fn push_adversarial_theta_c_cases(cases: &mut Vec<ThetaCCase>, n_seeds: &[f32], deltas: &[f32]) {
     for &c_axis in &[Vec3::Y, Vec3::X] {
         let near_parallel = Vec3::new(c_axis.x + 1e-4, c_axis.y + 1e-4, c_axis.z).normalize();
         let near_perp = c_axis.cross(Vec3::new(0.3, 0.4, 0.5)).normalize_or_zero();
@@ -258,8 +333,8 @@ fn build_theta_c_cases() -> Vec<ThetaCCase> {
             if cos_i < 1e-3 {
                 continue;
             }
-            for &n_o_hero_seed in &n_seeds {
-                for &birefringence_delta in &deltas {
+            for &n_o_hero_seed in n_seeds {
+                for &birefringence_delta in deltas {
                     cases.push(ThetaCCase {
                         normal: normal.to_array(),
                         _pad0: 0.0,
@@ -280,7 +355,6 @@ fn build_theta_c_cases() -> Vec<ThetaCCase> {
             }
         }
     }
-    cases
 }
 
 fn cpu_theta_c(c: &ThetaCCase) -> f32 {
@@ -294,15 +368,16 @@ fn cpu_theta_c(c: &ThetaCCase) -> f32 {
         is_anisotropic: c.is_anisotropic != 0,
         enable_internal_mode_coupling: true,
     };
-    theta_c_for_bounce(
+    let (sin_t, cos_t) = theta_c_for_bounce(
         &mat_ctx,
         Vec3::from_array(c.normal),
         Vec3::from_array(c.ray_dir),
         c.cos_i,
         c.inside_gem != 0,
-        false, // is_biaxial: always false -- biaxial materials never reach the GPU.
+        false, // is_biaxial: this bank is uniaxial; the kernel has no `is_biaxial` parameter.
         c.n_o_hero_seed,
-    )
+    );
+    sin_t.atan2(cos_t)
 }
 
 /// Runs the theta c check against the CPU reference.
@@ -373,7 +448,7 @@ pub struct WalkOffCase {
     _pad3: f32,
 }
 
-/// Walk-off is a few trig calls and a `normalize`, so it gets the same budget as
+/// Walk-off is a few multiplies, a square root and a `normalize`, so it gets the same budget as
 /// `EIGEN_POLARIZATION_ULP_BUDGET`. The measured worst case is 0 ULP.
 const WALK_OFF_ULP_BUDGET: u32 = 32;
 const WALK_OFF_ABS_FLOOR: f32 = 1e-5;
@@ -395,10 +470,13 @@ fn build_walk_off_cases() -> Vec<WalkOffCase> {
     // (n_o, n_e) pairs: Zircon (n_o(D)=1.925, delta=+0.0590 -> n_e=1.984) and Tourmaline
     // (n_o(D)=1.624, delta=-0.0210 -> n_e=1.603), plus a strongly dichroic synthetic pair
     // for a wide walk-off-angle sweep.
+    // The last pair has `n_o == n_e`, where the walk-off is exactly zero (the early return of
+    // `walk_off_tan` for indices closer than 1e-5).
     let pairs = [
         (1.925f32, 1.925 + 0.0590),
         (1.624f32, 1.624 - 0.0210),
         (1.5f32, 1.7f32),
+        (1.6f32, 1.6f32),
     ];
 
     for &wave_normal in &dirs {
@@ -419,7 +497,7 @@ fn build_walk_off_cases() -> Vec<WalkOffCase> {
     }
 
     // Adversarial: wave normal exactly along / near-parallel to c_axis (walk-off should
-    // collapse to exactly zero -- the `delta.abs() < 1e-5` early-out) and roughly the
+    // collapse to exactly zero -- the early return for a tangent below 1e-5) and roughly the
     // angle of maximum walk-off for these indices.
     for &c_axis in &[Vec3::Y, Vec3::X] {
         let near_parallel = Vec3::new(c_axis.x + 1e-5, c_axis.y, c_axis.z).normalize();
@@ -503,183 +581,6 @@ pub fn run_walk_off(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<Wa
         for (c_idx, comp) in ["x", "y", "z"].iter().enumerate() {
             acc.record(case, comp, cpu.to_array()[c_idx], gpu_out[idx * 3 + c_idx]);
         }
-    }
-    acc.finish()
-}
-
-// ---------------------------------------------------------------------------------
-// optics::raytracer::per_channel_uniaxial_indices (per-mode index evaluation -- the
-// ordinary and effective-extraordinary index pair one channel's wavelength resolves to,
-// feeding the existing refraction/transport machinery). Uses Zircon's and Tourmaline's
-// own real Cauchy dispersion fits, not a synthetic curve.
-// ---------------------------------------------------------------------------------
-
-/// One input case for the per mode index check.
-#[repr(C)]
-#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct PerModeIndexCase {
-    model_type: u32,
-    is_anisotropic: u32,
-    _pad0: u32,
-    _pad1: u32,
-    param_a: [f32; 4],
-    param_b: [f32; 4],
-    lambda_nm: f32,
-    birefringence_delta: f32,
-    theta_c: f32,
-    _pad2: f32,
-}
-
-/// Wraps `DispersionModel::evaluate` (budget 24) and adds one `effective_extraordinary_index`
-/// call, so it gets a slightly larger budget. The measured worst case is 0 ULP.
-const PER_MODE_INDEX_ULP_BUDGET: u32 = 32;
-const PER_MODE_INDEX_ABS_FLOOR: f32 = 1e-6;
-
-fn build_per_mode_index_cases() -> Vec<(PerModeIndexCase, DispersionModel)> {
-    // Zircon (largest birefringence in the material set) and Tourmaline (strongly
-    // negative), the same two the Tier 3 checks use.
-    let materials = [
-        (
-            DispersionModel::Cauchy {
-                a: 1.890_963,
-                b: 0.011_820,
-                c: 0.0,
-            },
-            0.0590f32,
-        ),
-        (
-            DispersionModel::Cauchy {
-                a: 1.624_481,
-                b: 0.005_183,
-                c: 0.0,
-            },
-            -0.0210f32,
-        ),
-    ];
-    let lambdas: Vec<f32> = (0..=20)
-        .map(|i| (i as f32 / 20.0).mul_add(400.0, 380.0))
-        .collect();
-    let theta_cs: Vec<f32> = (0..=8)
-        .map(|i| (i as f32 / 8.0) * std::f32::consts::FRAC_PI_2)
-        .collect();
-
-    let mut out = Vec::new();
-    for &(model, delta) in &materials {
-        let (model_type, param_a, param_b) = match model {
-            DispersionModel::Sellmeier1 { b1, c1 } => {
-                (0u32, [b1, 0.0, 0.0, 0.0], [c1, 0.0, 0.0, 0.0])
-            }
-            DispersionModel::Sellmeier3 { b, c } => {
-                (1u32, [b[0], b[1], b[2], 0.0], [c[0], c[1], c[2], 0.0])
-            }
-            DispersionModel::Cauchy { a, b, c } => (2u32, [a, b, c, 0.0], [0.0; 4]),
-        };
-        for &lambda_nm in &lambdas {
-            for &theta_c in &theta_cs {
-                for is_anisotropic in [true, false] {
-                    out.push((
-                        PerModeIndexCase {
-                            model_type,
-                            is_anisotropic: u32::from(is_anisotropic),
-                            _pad0: 0,
-                            _pad1: 0,
-                            param_a,
-                            param_b,
-                            lambda_nm,
-                            birefringence_delta: delta,
-                            theta_c,
-                            _pad2: 0.0,
-                        },
-                        model,
-                    ));
-                }
-            }
-        }
-    }
-    out
-}
-
-fn cpu_per_mode_index(case: &PerModeIndexCase, model: DispersionModel) -> (f32, f32) {
-    let base = GemMaterial::new_custom(
-        "per_mode_index test",
-        1.8,
-        0.02,
-        case.birefringence_delta,
-        [0.0; 3],
-    );
-    let material = GemMaterial {
-        dispersion: model,
-        ..base
-    };
-    let mat_ctx = RayMaterialContext {
-        material: &material,
-        lambdas: [case.lambda_nm; 8],
-        hero_idx: 0,
-        c_axis: Vec3::Y,
-        is_anisotropic: case.is_anisotropic != 0,
-        enable_internal_mode_coupling: true,
-    };
-    let (n_o_ch, n_eff_ch) = per_channel_uniaxial_indices(&mat_ctx, case.theta_c);
-    (n_o_ch[0], n_eff_ch[0])
-}
-
-/// Runs the per mode index check against the CPU reference.
-///
-/// # Panics
-///
-/// Panics if the number of cases does not fit in `u32`, which the fixed case table never reaches.
-#[must_use]
-pub fn run_per_mode_index(
-    ctx: &crate::renderer::gpu::GpuContext,
-) -> UlpCheckResult<PerModeIndexCase> {
-    let with_models = build_per_mode_index_cases();
-    let cases: Vec<PerModeIndexCase> = with_models.iter().map(|(c, _)| *c).collect();
-    let total = cases.len();
-    let in_buf = compute::upload(
-        &ctx.device,
-        "per mode index in",
-        &cases,
-        wgpu::BufferUsages::STORAGE,
-    );
-    let out_buf = compute::zeroed_buffer::<f32>(
-        &ctx.device,
-        "per mode index out",
-        total * 2,
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-    );
-    let pipeline = compute::create_compute_pipeline(
-        &ctx.device,
-        "per_mode_index_main",
-        SHADER_SRC,
-        "per_mode_index_main",
-    );
-    let bind_group = compute::bind_buffers(
-        &ctx.device,
-        "per mode index bind group",
-        &pipeline,
-        &[(24, &in_buf), (25, &out_buf)],
-    );
-    let workgroups = u32::try_from(total)
-        .expect("the dispatched case count fits in u32")
-        .div_ceil(64);
-    compute::dispatch_and_wait(
-        &ctx.device,
-        &ctx.queue,
-        &pipeline,
-        &bind_group,
-        (workgroups, 1, 1),
-    );
-    let gpu_out: Vec<f32> = compute::readback(&ctx.device, &ctx.queue, &out_buf, total * 2);
-
-    let mut acc = UlpAccumulator::new(
-        "per_channel_uniaxial_indices",
-        PER_MODE_INDEX_ULP_BUDGET,
-        PER_MODE_INDEX_ABS_FLOOR,
-    );
-    for (idx, (case, model)) in with_models.iter().enumerate() {
-        let (cpu_n_o, cpu_n_eff) = cpu_per_mode_index(case, *model);
-        acc.record(case, "n_o", cpu_n_o, gpu_out[idx * 2]);
-        acc.record(case, "n_eff", cpu_n_eff, gpu_out[idx * 2 + 1]);
     }
     acc.finish()
 }

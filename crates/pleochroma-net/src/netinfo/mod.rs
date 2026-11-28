@@ -77,7 +77,11 @@ pub fn classify_virtual(name: &str) -> bool {
 
 /// Whether an address is usable as a LAN address: not loopback, not link-local, not
 /// unspecified, not multicast or broadcast.
-const fn usable(addr: Ipv4Addr) -> bool {
+///
+/// The one rule for "a usable address": [`order_addresses`] and discovery's reader of a
+/// resolved service both apply it.
+#[must_use]
+pub const fn usable(addr: Ipv4Addr) -> bool {
     !(addr.is_loopback()
         || addr.is_link_local()
         || addr.is_unspecified()
@@ -131,15 +135,18 @@ fn system_entries() -> Vec<InterfaceEntry> {
     };
     interfaces
         .into_iter()
-        .filter_map(|iface| match iface.ip() {
-            std::net::IpAddr::V4(addr) => Some(InterfaceEntry {
-                name: iface.name,
-                addr,
-                // `if-addrs` lists only addresses of interfaces the system reports as
-                // usable; there is no separate down flag to read.
-                up: true,
-            }),
-            std::net::IpAddr::V6(_) => None,
+        .filter_map(|iface| {
+            // `if-addrs` lists every interface whatever its state; an unplugged adapter that
+            // keeps a static address is not up.
+            let up = iface.is_oper_up();
+            match iface.ip() {
+                std::net::IpAddr::V4(addr) => Some(InterfaceEntry {
+                    name: iface.name,
+                    addr,
+                    up,
+                }),
+                std::net::IpAddr::V6(_) => None,
+            }
         })
         .collect()
 }
@@ -274,7 +281,10 @@ mod tests {
 
     #[test]
     fn empty_list_gives_empty_result() {
-        assert!(order_addresses(&[], None).is_empty());
-        assert!(order_addresses(&[], Some(Ipv4Addr::new(192, 168, 1, 7))).is_empty());
+        assert_eq!(order_addresses(&[], None), [] as [LanAddress; 0]);
+        assert_eq!(
+            order_addresses(&[], Some(Ipv4Addr::new(192, 168, 1, 7))),
+            [] as [LanAddress; 0]
+        );
     }
 }

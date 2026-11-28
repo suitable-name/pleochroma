@@ -589,7 +589,7 @@ fn hdr_subdivision_depth_is_bounded_by_half_a_texel() {
         c,
         &[(-2.0, -2.0), (2.0, -2.0), (2.0, 2.0), (-2.0, 2.0)],
     ));
-    for (map, must_split) in [(&uniform, true), (&checker, false)] {
+    for map in [&uniform, &checker] {
         let scene = scene(EnvironmentSource::hdr(map), &cam, COARSE);
         let (_, work) = integrate_fragment_counted(
             &scene,
@@ -606,12 +606,11 @@ fn hdr_subdivision_depth_is_bounded_by_half_a_texel() {
             levels + 2
         );
         assert!(work.deepest <= scene.max_levels);
-        if must_split {
-            assert!(
-                work.deepest >= 1,
-                "a fragment wider than a half texel is split"
-            );
-        }
+        // An HDR piece wider than a half texel is split whatever the map holds.
+        assert!(
+            work.deepest >= 1,
+            "a fragment wider than a half texel is split"
+        );
     }
 }
 

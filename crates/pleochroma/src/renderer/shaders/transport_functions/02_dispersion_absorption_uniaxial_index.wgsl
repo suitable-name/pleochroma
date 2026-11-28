@@ -58,11 +58,12 @@ fn absorption_main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // ---------------------------------------------------------------------------------
-// optics::birefringence::pleochroic_channel_alpha (end to end: electric_field_direction,
-// ordinary/extraordinary eigen polarization inputs supplied directly, AbsorptionTensor3
-// quadratic form, effective_pleochroic_alpha combination).
+// Isotropic-material absorption, `isotropic_channel_alpha`: the midpoint of the two eigenmode
+// quadratic forms (optics::raytracer::absorption::channel_absorption_alphas_assigned's
+// isotropic branch), with the eigen polarization inputs supplied directly.
 // ---------------------------------------------------------------------------------
 
+// The `stokes` field is not read by the kernel; it keeps the record layout of the host case.
 struct PleochroicCase {
     alpha_o: f32,
     alpha_e: f32,
@@ -84,21 +85,6 @@ struct PleochroicCase {
 @group(0) @binding(16) var<storage, read> pleochroic_cases: array<PleochroicCase>;
 @group(0) @binding(17) var<storage, read_write> pleochroic_out: array<f32>;
 
-@compute @workgroup_size(64)
-fn pleochroic_main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
-    if (idx >= arrayLength(&pleochroic_cases)) {
-        return;
-    }
-    let cs = pleochroic_cases[idx];
-    pleochroic_out[idx] = pleochroic_channel_alpha(
-        cs.alpha_o, cs.alpha_e, cs.c_axis, cs.s_axis, cs.propagation_dir, cs.eigen_a, cs.eigen_b, cs.stokes,
-    );
-}
-
-// Isotropic-material absorption: the midpoint of the two eigenmode quadratic forms
-// (optics::raytracer::absorption::channel_absorption_alphas_assigned's isotropic branch).
-// Shares `PleochroicCase` and its bindings; the Stokes inputs are ignored.
 @compute @workgroup_size(64)
 fn isotropic_alpha_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
@@ -145,7 +131,8 @@ fn eigen_polarization_main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // ---------------------------------------------------------------------------------
 // optics::raytracer::theta_c_for_bounce (the theta_c fixed-point iteration). `is_biaxial`
-// is not passed: GPU materials are never biaxial here (see `transport_physics.wgsl`).
+// is not passed: the case bank is uniaxial. For a biaxial material the megakernel computes
+// the result but never reads it (see `01_prelude_polarization.wgsl`).
 // ---------------------------------------------------------------------------------
 
 struct ThetaCCase {
@@ -178,12 +165,14 @@ fn theta_c_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // `theta_c_for_bounce` takes the precomputed hero e-index. This case bank has no
     // independent extraordinary-ray curve, so the constant-offset seed used here matches
     // `GemMaterial::extraordinary_index_at`'s fallback. Curve-carrying cases are covered
-    // by the `per_mode_index` and `dispersion` checks.
+    // by the `dispersion` check.
     let n_e_hero_seed_case = c.n_o_hero_seed + c.birefringence_delta;
-    theta_c_out[idx] = theta_c_for_bounce(
+    let sin_cos_theta = theta_c_for_bounce(
         c.normal, c.ray_dir, c.cos_i, c.inside_gem != 0u, c.is_anisotropic != 0u, c.c_axis,
         c.n_o_hero_seed, n_e_hero_seed_case,
     );
+    // The check bank compares the angle itself.
+    theta_c_out[idx] = atan2(sin_cos_theta.x, sin_cos_theta.y);
 }
 
 // ---------------------------------------------------------------------------------
@@ -216,40 +205,5 @@ fn walk_off_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     walk_off_out[idx * 3u + 0u] = dir.x;
     walk_off_out[idx * 3u + 1u] = dir.y;
     walk_off_out[idx * 3u + 2u] = dir.z;
-}
-
-// ---------------------------------------------------------------------------------
-// optics::raytracer::per_channel_uniaxial_indices: one channel's per-mode (n_o, n_eff)
-// pair via `per_channel_uniaxial_index`. The per-channel loop stays with the caller.
-// ---------------------------------------------------------------------------------
-
-struct PerModeIndexCase {
-    model_type: u32,
-    is_anisotropic: u32,
-    _pad0: u32,
-    _pad1: u32,
-    param_a: vec4<f32>,
-    param_b: vec4<f32>,
-    lambda_nm: f32,
-    birefringence_delta: f32,
-    theta_c: f32,
-    _pad2: f32,
-}
-
-@group(0) @binding(24) var<storage, read> per_mode_index_cases: array<PerModeIndexCase>;
-@group(0) @binding(25) var<storage, read_write> per_mode_index_out: array<f32>;
-
-@compute @workgroup_size(64)
-fn per_mode_index_main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
-    if (idx >= arrayLength(&per_mode_index_cases)) {
-        return;
-    }
-    let c = per_mode_index_cases[idx];
-    let pair = per_channel_uniaxial_index(
-        c.model_type, c.param_a, c.param_b, c.lambda_nm, c.birefringence_delta, c.is_anisotropic != 0u, c.theta_c,
-    );
-    per_mode_index_out[idx * 2u + 0u] = pair.x;
-    per_mode_index_out[idx * 2u + 1u] = pair.y;
 }
 

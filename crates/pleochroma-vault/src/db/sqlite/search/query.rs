@@ -9,12 +9,13 @@ use super::{
     types::{DisplayFilters, DisplayPage, SEARCH_RESULT_CAP},
 };
 use crate::model::filter::RangeFilter;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use tracing::warn;
 
 impl Database {
     /// Searches diagram entries by free-text `query` (matched against title, designer,
-    /// and design ID) with optional exact `shape_filter`/`gear_filter` and optional
+    /// and design ID) with optional exact `shape_filter`/`gear_filter` (`None` is no filter; a
+    /// caller that holds a front end's text passes [`super::filter_text`] of it) and optional
     /// min/max bounds on refractive index, L/W ratio, volume, and facet count (`range`;
     /// any bound left `None` is unconstrained -- see [`RangeFilter`]). Capped at
     /// [`SEARCH_RESULT_CAP`] results ordered by entry ID.
@@ -37,8 +38,8 @@ impl Database {
     pub fn search_diagrams(
         &self,
         query: &str,
-        shape_filter: &str,
-        gear_filter: &str,
+        shape_filter: Option<&str>,
+        gear_filter: Option<&str>,
         range: &RangeFilter,
     ) -> Result<Vec<crate::model::entry::DiagramListItem>> {
         self.search_diagrams_page(
@@ -85,8 +86,8 @@ impl Database {
     pub fn search_diagrams_page(
         &self,
         query: &str,
-        shape_filter: &str,
-        gear_filter: &str,
+        shape_filter: Option<&str>,
+        gear_filter: Option<&str>,
         range: &RangeFilter,
         after_id: Option<i64>,
         limit: i64,
@@ -148,8 +149,8 @@ impl Database {
     fn search_diagrams_page_raw(
         &self,
         query: &str,
-        shape_filter: &str,
-        gear_filter: &str,
+        shape_filter: Option<&str>,
+        gear_filter: Option<&str>,
         range: &RangeFilter,
         after_id: Option<i64>,
         limit: i64,
@@ -173,32 +174,31 @@ impl Database {
         self.query_diagram_list_items(&sql, &params)
     }
 
-    /// Ordered, offset-paginated counterpart of [`Self::search_diagrams_page_raw`] --
-    /// backs [`super::display`]'s display/count queries, never
-    /// the exhaustive keyset walk a mirror sync needs.
+    /// Ordered, capped counterpart of [`Self::search_diagrams_page_raw`] -- backs
+    /// [`super::display`]'s display page, never the exhaustive keyset walk a mirror sync
+    /// needs.
     ///
-    /// `offset`/`limit` rather than `after_id`'s keyset cursor: unlike
-    /// `search_diagrams_page_raw` (whose id-ASC order and "no skip/dup on concurrent
-    /// insert" guarantee an exhaustive background walk depends on), a caller here is a
-    /// single foreground display fetch over an arbitrary
-    /// [`super::types::SortOrder`], for which no single column is guaranteed both
-    /// unique and monotonic across every order. The catalogue this ships against tops
-    /// out in the low thousands of rows, so the `OFFSET` cost is negligible.
+    /// Returns the first `page.limit` rows in `page.order`, one statement. A caller here is
+    /// a single foreground display fetch over an arbitrary [`super::types::SortOrder`],
+    /// for which no single column is guaranteed both unique and monotonic across every
+    /// order, so there is no cursor; the exhaustive walks in [`super::display`] stream one
+    /// unbounded statement instead of paging.
     ///
     /// `local_only` restricts the predicate to `diagram_entries.url` values written by
     /// [`crate::local::LOCAL_SOURCE_ID`] imports (`local://...`, see
     /// [`build_search_predicate`]'s doc comment) -- the cutter's own designs, as
     /// opposed to the wider scraped catalogue.
     ///
+    /// A row that fails to decode is skipped and logged, see [`DamagedRow::Skip`].
+    ///
     /// # Errors
     ///
-    /// Returns an error if preparing or running the assembled `SELECT` query fails, or
-    /// if a row fails to decode into a `DiagramListItem`.
+    /// Returns an error if preparing or running the assembled `SELECT` query fails.
     pub(super) fn search_diagrams_page_raw_ordered(
         &self,
         query: &str,
-        shape_filter: &str,
-        gear_filter: &str,
+        shape_filter: Option<&str>,
+        gear_filter: Option<&str>,
         range: &RangeFilter,
         page: DisplayPage<'_>,
     ) -> Result<Vec<crate::model::entry::DiagramListItem>> {
@@ -216,11 +216,15 @@ impl Database {
             },
         );
         sql.push_str(page.order.order_by_sql());
-        sql.push_str(" LIMIT ? OFFSET ? ");
+        sql.push_str(" LIMIT ? ");
         params.push(Box::new(page.limit));
-        params.push(Box::new(page.offset));
 
-        self.query_diagram_list_items(&sql, &params)
+        let mut items = Vec::new();
+        self.visit_diagram_list_items(&sql, &params, DamagedRow::Skip, |item| {
+            items.push(item);
+            Ok(true)
+        })?;
+        Ok(items)
     }
 
     /// Runs `sql` (a full `SELECT` over `diagram_entries`/`diagram_details`/
@@ -239,35 +243,65 @@ impl Database {
         sql: &str,
         params: &[Box<dyn rusqlite::ToSql>],
     ) -> Result<Vec<crate::model::entry::DiagramListItem>> {
-        let mut stmt = self.conn.prepare(sql)?;
+        let mut items = Vec::new();
+        self.visit_diagram_list_items(sql, params, DamagedRow::Fail, |item| {
+            items.push(item);
+            Ok(true)
+        })?;
+        Ok(items)
+    }
+
+    /// Streams the rows of `sql` (see [`Self::query_diagram_list_items`] for its shape) to
+    /// `visit` in statement order, as one statement, so every row is read from the same
+    /// snapshot. `visit` returns `Ok(true)` to ask for the next row and `Ok(false)` to stop
+    /// early; an `Err` from it stops the walk and is returned.
+    ///
+    /// `visit` may run other queries on this connection, such as the per-design tilt-curve
+    /// check.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if preparing or running `sql` fails, if `visit` fails, or, under
+    /// [`DamagedRow::Fail`], if a row fails to decode.
+    pub(super) fn visit_diagram_list_items(
+        &self,
+        sql: &str,
+        params: &[Box<dyn rusqlite::ToSql>],
+        damaged: DamagedRow,
+        mut visit: impl FnMut(crate::model::entry::DiagramListItem) -> Result<bool>,
+    ) -> Result<()> {
+        let mut stmt = self.conn.prepare_cached(sql)?;
         let bound: Vec<&dyn rusqlite::ToSql> =
             params.iter().map(std::convert::AsRef::as_ref).collect();
 
-        let rows = stmt.query_map(bound.as_slice(), |row| {
-            Ok(crate::model::entry::DiagramListItem {
-                id: row.get(0)?,
-                title: row.get(1)?,
-                url: row.get(2)?,
-                design_id: row.get(3)?,
-                shape: row.get(4)?,
-                index_gear: row.get(5)?,
-                facets_count: row.get(6)?,
-                designer_info: row.get(7)?,
-                lw_ratio: row.get(8)?,
-                refractive_index: row.get(9)?,
-                volume: row.get(10)?,
-                competition_diagram: row.get(11)?,
-                ignored: row.get(12)?,
-            })
-        })?;
-
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .context("Failed to decode a row while running a diagram-list query")
+        let mut rows = stmt.query(bound.as_slice())?;
+        while let Some(row) = rows.next()? {
+            let item = match decode_list_item(row) {
+                Ok(item) => item,
+                Err(e) => match damaged {
+                    DamagedRow::Fail => {
+                        return Err(anyhow::Error::new(e)
+                            .context("Failed to decode a row while running a diagram-list query"));
+                    }
+                    DamagedRow::Skip => {
+                        warn!(
+                            "skipping a row of a diagram-list query that failed to decode ({e}); \
+                             the library file may be damaged"
+                        );
+                        continue;
+                    }
+                },
+            };
+            if !visit(item)? {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// The exact, per-design half of the two-stage performance-filter design (see
-    /// [`build_search_predicate`]): loads `entry_id`'s tilt curves and tests every
-    /// filter in `filters` against them, `true` only if all pass.
+    /// [`build_search_predicate`]): tests every filter in `filters` against `entry_id`'s
+    /// stored tilt curves ([`Self::tilt_curves_match`]), `true` only if all pass.
     ///
     /// A design with no stored curves, or whose curve BLOB fails to decode (e.g. a length
     /// mismatch, see [`crate::model::tilt_curves::TiltPerformanceCurves::from_bytes`]),
@@ -278,17 +312,47 @@ impl Database {
         entry_id: i64,
         filters: &[crate::model::performance::PerformanceFilter],
     ) -> bool {
-        let curves = match self.get_tilt_curves(entry_id) {
-            Ok(Some(curves)) => curves,
-            Ok(None) => return false,
+        match self.tilt_curves_match(entry_id, filters) {
+            Ok(Some(all_pass)) => all_pass,
+            Ok(None) => false,
             Err(e) => {
                 warn!(
                     "entry_id {entry_id}: failed to load/decode stored tilt curves ({e:#}); \
                      treating as having no curves rather than failing the whole search"
                 );
-                return false;
+                false
             }
-        };
-        filters.iter().all(|f| curves.matches_performance_filter(f))
+        }
     }
+}
+
+/// What [`Database::visit_diagram_list_items`] does with a row that fails to decode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DamagedRow {
+    /// Stop with an error. For the keyset page a mirror walks: a page shorter than its
+    /// limit means "no more rows", so dropping a row would end that walk early.
+    Fail,
+    /// Log the row and go on, so one damaged row does not abort the whole search.
+    Skip,
+}
+
+/// Decodes one row of [`build_search_predicate`]'s fixed column list.
+fn decode_list_item(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<crate::model::entry::DiagramListItem> {
+    Ok(crate::model::entry::DiagramListItem {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        url: row.get(2)?,
+        design_id: row.get(3)?,
+        shape: row.get(4)?,
+        index_gear: row.get(5)?,
+        facets_count: row.get(6)?,
+        designer_info: row.get(7)?,
+        lw_ratio: row.get(8)?,
+        refractive_index: row.get(9)?,
+        volume: row.get(10)?,
+        competition_diagram: row.get(11)?,
+        ignored: row.get(12)?,
+    })
 }

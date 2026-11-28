@@ -296,6 +296,33 @@ fn a_failed_replay_leaves_the_design_at_the_last_good_step() {
     assert!(error.to_string().contains("step 2"), "{error}");
 }
 
+/// A refused undo or redo hands the step back as it was: the same edit, words and revision,
+/// on the same side of the history, so a failed replay loses nothing and a retry sees the same
+/// step.
+#[test]
+fn a_refused_undo_or_redo_keeps_the_step_exactly_as_it_was() {
+    let (mut design, mut history, _, _) = three_steps();
+    design.tiers.truncate(1);
+    // Undoing the re-pin (step 3, edits tier 0) works; undoing the pavilion add (step 2,
+    // removes tier 1) does not.
+    assert!(history.undo(&mut design).unwrap());
+    let kept_edit = history.peek_undo().cloned().expect("a step is left");
+    let before = history.clone();
+    history
+        .undo(&mut design)
+        .expect_err("there is no tier 1 to remove");
+    assert_eq!(history, before, "the step went back untouched");
+    assert_eq!(history.peek_undo(), Some(&kept_edit));
+
+    // The same for a redo: the step on the redo side comes back as it was.
+    design.tiers.clear();
+    let before = history.clone();
+    history
+        .redo(&mut design)
+        .expect_err("there is no tier 0 to re-pin");
+    assert_eq!(history, before, "the redo step went back untouched");
+}
+
 #[test]
 fn design_at_matches_the_design_real_undos_and_redos_reach() {
     let (design, history, _, snapshots) = three_steps();

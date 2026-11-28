@@ -144,7 +144,7 @@ pub(in crate::gui) fn setup_material_and_quality_callbacks(
             settings_store_exp.update(|s| s.settings.exposure = clamped);
         });
 
-    // The Parameters panel's "Some advanced settings are in use" note (Simple mode).
+    // The Render tab's "Some advanced settings are in use" note (Simple mode).
     super::advanced_in_use::setup_advanced_in_use_callback(ui);
 }
 

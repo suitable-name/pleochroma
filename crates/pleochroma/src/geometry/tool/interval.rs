@@ -95,7 +95,12 @@ pub(super) fn frustum_interval(
             clip(t, 1e30, s0, s1)
         };
     }
-    let (lo, hi) = quadratic_roots(qa, qb, qc)?;
+    let Some((lo, hi)) = quadratic_roots(qa, qb, qc) else {
+        // No usable roots. A tangent ray (`qa > 0`) touches the cone only in a
+        // measure-zero set; a ray steeper than the cone (`qa < 0`) never leaves the
+        // double cone, so the whole cap range is inside.
+        return (qa < 0.0).then_some((s0, s1));
+    };
     if qa > 0.0 {
         clip(lo, hi, s0, s1)
     } else {

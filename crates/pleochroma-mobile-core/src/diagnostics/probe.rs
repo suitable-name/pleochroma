@@ -119,8 +119,10 @@ static STATE: Mutex<State> = Mutex::new(State {
     file: None,
     groups: Vec::new(),
 });
+/// A hook that runs once when the probe ends.
+type ProbeHook = Arc<dyn Fn(u32, u32) + Send + Sync>;
 /// The hook that runs once when the probe ends.
-static HOOK: Mutex<Option<Arc<dyn Fn(u32, u32) + Send + Sync>>> = Mutex::new(None);
+static HOOK: Mutex<Option<ProbeHook>> = Mutex::new(None);
 
 /// Runs `f` on the shared state; the lock is held only for `f`.
 fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
@@ -1205,7 +1207,12 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let (first, first_name) = create_probe_file(&dir).expect("first probe file");
         let (second, second_name) = create_probe_file(&dir).expect("second probe file");
-        assert!(first_name.starts_with("probe-") && first_name.ends_with(".log"));
+        assert!(
+            first_name.starts_with("probe-")
+                && std::path::Path::new(&first_name)
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("log"))
+        );
         assert_ne!(first_name, second_name);
         drop((first, second));
         let _ = fs::remove_dir_all(&dir);

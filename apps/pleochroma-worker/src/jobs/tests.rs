@@ -13,7 +13,7 @@ use pleochroma_net::{
     messages::{
         AssetHeader, JobId, JobInfo, JobPhase, WireColorSpace, content_hash,
         envmap_asset::{encode_envmap_asset, envmap_asset_hash},
-        read_job_response, read_job_result,
+        read_job_response, read_job_result_checked,
     },
     scene::{HdrEnvironment, SceneEnvironment},
 };
@@ -224,7 +224,7 @@ fn a_job_is_submitted_rendered_fetched_and_deleted() {
     let JobResponse::Result(info) = read_job_response(&mut cursor).unwrap() else {
         panic!("expected a Result");
     };
-    let png = read_job_result(&mut cursor, &info).unwrap();
+    let png = read_job_result_checked(&mut cursor, &info).unwrap();
     let decoded = image::load_from_memory(&png).unwrap();
     assert_eq!((decoded.width(), decoded.height()), (16, 16));
     assert_eq!(cursor.position(), cursor.get_ref().len() as u64);

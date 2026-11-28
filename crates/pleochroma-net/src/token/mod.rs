@@ -66,29 +66,20 @@ impl std::fmt::Debug for EnrollToken {
 
 /// Why [`decode`] could not produce an [`EnrollToken`] from a string.
 ///
-/// `Debug` is written by hand: `InvalidCharacter` would otherwise print a character of the
-/// token.
-#[derive(PartialEq, Eq)]
+/// The error carries no character of the token: a character of a secret never ends up in a
+/// message, a log or a field.
+#[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TokenError {
     /// Missing or wrong `GW1-` prefix: most likely not a worker enrollment token, or a
     /// truncated one.
     WrongPrefix,
     /// A character outside the Crockford Base32 alphabet (after case-folding).
-    InvalidCharacter(char),
+    InvalidCharacter,
     /// Does not decode to exactly [`PAYLOAD_LEN`] bytes, or the final symbol's padding bits
     /// are not zero. Either way the token is truncated or corrupted, so it is refused
     /// rather than masked.
     WrongLength,
-}
-
-impl std::fmt::Debug for TokenError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::WrongPrefix => f.write_str("WrongPrefix"),
-            Self::InvalidCharacter(_) => f.write_str("InvalidCharacter(<redacted>)"),
-            Self::WrongLength => f.write_str("WrongLength"),
-        }
-    }
 }
 
 impl std::fmt::Display for TokenError {
@@ -99,7 +90,7 @@ impl std::fmt::Display for TokenError {
                 "not a pleochroma-worker enrollment token (missing or wrong {TOKEN_PREFIX:?} prefix)"
             ),
             // The character is part of the secret, so the message says only that one is wrong.
-            Self::InvalidCharacter(_) => {
+            Self::InvalidCharacter => {
                 f.write_str("the token has a character that is not valid Crockford Base32")
             }
             Self::WrongLength => write!(
@@ -157,11 +148,10 @@ pub fn decode(s: &str) -> Result<EnrollToken, TokenError> {
 
     // Every transient copy of the secret (the cleaned symbols, the decoded payload) is
     // zeroized on drop, like the returned `EnrollToken::secret`.
-    let symbols: Zeroizing<String> = Zeroizing::new(
-        rest.chars()
-            .filter(|c| *c != '-' && !c.is_whitespace())
-            .collect(),
-    );
+    // The capacity is reserved up front so the string never reallocates, which would leave
+    // earlier copies of the symbols in freed memory.
+    let mut symbols: Zeroizing<String> = Zeroizing::new(String::with_capacity(rest.len()));
+    symbols.extend(rest.chars().filter(|c| *c != '-' && !c.is_whitespace()));
     let payload = base32_decode(&symbols)?;
 
     let mut secret = Zeroizing::new([0u8; SECRET_LEN]);
@@ -212,7 +202,7 @@ fn base32_decode(symbols: &str) -> Result<Zeroizing<Vec<u8>>, TokenError> {
     let mut out = Zeroizing::new(Vec::with_capacity(PAYLOAD_LEN + 1));
 
     for c in symbols.chars() {
-        let value = crockford_value(c).ok_or(TokenError::InvalidCharacter(c))?;
+        let value = crockford_value(c).ok_or(TokenError::InvalidCharacter)?;
         acc = (acc << 5) | u32::from(value);
         acc_bits += 5;
         if acc_bits >= 8 {
@@ -327,7 +317,7 @@ mod tests {
     fn decode_rejects_invalid_characters() {
         // 'U' is deliberately excluded from the Crockford alphabet.
         let err = decode("GW1-UUUUU").unwrap_err();
-        assert_eq!(err, TokenError::InvalidCharacter('U'));
+        assert_eq!(err, TokenError::InvalidCharacter);
         // Neither the message nor the debug text echoes the character of the token.
         assert!(!err.to_string().contains('U'), "{err}");
         assert!(!format!("{err:?}").contains('U'), "{err:?}");

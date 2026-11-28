@@ -107,7 +107,8 @@ pub fn parse_obj_progress(text: &str, progress: &ReadProgress) -> Result<NotedMe
                 triangle_count += corners.len() - 2;
                 progress.add_triangles(corners.len() - 2);
                 if triangle_count > MAX_MESH_TRIANGLES {
-                    faces = Vec::new();
+                    faces.clear();
+                    faces.shrink_to_fit();
                 } else {
                     faces.push((line_no, corners));
                 }

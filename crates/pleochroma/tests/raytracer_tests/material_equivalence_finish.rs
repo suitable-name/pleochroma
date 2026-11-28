@@ -1,7 +1,7 @@
 //! Sapphire/Ruby o-ray-only bit identity and facet-finish (bruted girdle) tests.
 //!
 //! An all-`Polished` finish matches `trace_spectral_ray` bit for bit. A bruted girdle still
-//! conserves energy under the white furnace and changes face-up appearance measurably.
+//! conserves energy under the white furnace and changes the appearance of a near-profile view measurably.
 
 use glam::Vec3;
 use pleochroma::{
@@ -10,13 +10,22 @@ use pleochroma::{
         materials::GemMaterial,
         raytracer::{
             Camera, EnvironmentSource, FacetFinish, LightingPreset, Ray, hash_u32,
-            trace_spectral_ray, trace_spectral_ray_with_finish,
+            intersect_polyhedron, trace_spectral_ray, trace_spectral_ray_with_finish,
         },
     },
     renderer::env_map::EnvironmentMap,
 };
 
-use crate::fixtures::{bruted_girdle_finishes, furnace_mean_xyz, uniform_furnace_target};
+use crate::fixtures::{
+    MIN_GIRDLE_PIXELS, bruted_girdle_finishes, furnace_stone_run, uniform_furnace_target,
+};
+
+/// Samples per pixel of the frosted-girdle isotropic anchor.
+pub const FROSTED_ISOTROPIC_SAMPLES_PER_PIXEL: u32 = 1024;
+/// Bounce cap of the frosted-girdle isotropic anchor.
+pub const FROSTED_ISOTROPIC_CAP: u32 = 256;
+/// Largest allowed relative error of the frosted-girdle isotropic mean.
+pub const FROSTED_ISOTROPIC_TOLERANCE: f32 = 0.02;
 
 /// Sapphire's and Ruby's face-up render does not depend on their `e_ray` absorption data.
 /// With `c_axis` = `Vec3::Y` and this straight-down ray (parallel to `c_axis`), the
@@ -141,11 +150,14 @@ fn frosted_finish_all_polished_is_bit_identical_to_trace_spectral_ray() {
 #[test]
 fn frosted_girdle_white_furnace_energy_conservation_still_holds() {
     const L0: f32 = 2.5;
-    const SAMPLES_PER_PIXEL: u32 = 96;
-    // Measured by `furnace_noise_floor` at this budget: about 1.35 % truncation loss at cap 12
-    // (paths still inside the gem at the cap are dropped; nothing is lost at cap 256) plus
-    // about 0.15 % noise. A branch mis-weighted by a few percent fails this.
-    const TOLERANCE: f32 = 0.025;
+    const SAMPLES_PER_PIXEL: u32 = FROSTED_ISOTROPIC_SAMPLES_PER_PIXEL;
+    // At cap 256 no path is dropped at the cap, so the mean carries no truncation loss
+    // (measured bias over the stone pixels: -0.0010). Only a few stone pixels enter through
+    // the girdle, so the mean is noisy: about 0.002 to 0.003 measured near this sample count.
+    // The value is the bias plus four times that noise (0.015), with room to 0.02;
+    // `furnace_noise_floor` measures it at these settings. A girdle entry weighted wrong by
+    // half shifts the mean by about 3 percent and fails this.
+    const TOLERANCE: f32 = FROSTED_ISOTROPIC_TOLERANCE;
 
     let planes = StandardGemCuts::standard_round_brilliant();
     let finishes = bruted_girdle_finishes(planes.len());
@@ -154,19 +166,31 @@ fn frosted_girdle_white_furnace_energy_conservation_still_holds() {
     let material = GemMaterial::new_custom("CPU furnace probe", 1.5, 0.0, 0.0, [0.0, 0.0, 0.0]);
     let env_map = EnvironmentMap::uniform(1, 1, [L0, L0, L0]);
 
-    let (mean, count) = furnace_mean_xyz(SAMPLES_PER_PIXEL, 0x4657_5230, |ray, seed, hero| {
-        trace_spectral_ray_with_finish(
-            ray,
-            &planes,
-            &finishes,
-            &material,
-            12,
-            EnvironmentSource::hdr(&env_map),
-            seed,
-            hero,
-            None,
-        )
-    });
+    let run = furnace_stone_run(
+        SAMPLES_PER_PIXEL,
+        0x4657_5230,
+        |ray| intersect_polyhedron(ray, &planes).map(|hit| hit.facet_idx),
+        |ray, seed, hero| {
+            trace_spectral_ray_with_finish(
+                ray,
+                &planes,
+                &finishes,
+                &material,
+                FROSTED_ISOTROPIC_CAP,
+                EnvironmentSource::hdr(&env_map),
+                seed,
+                hero,
+                None,
+            )
+        },
+    );
+    let (mean, count) = (run.mean, run.samples);
+    // The test is about the girdle: enough pixels must enter through it.
+    assert!(
+        run.girdle_pixels >= MIN_GIRDLE_PIXELS,
+        "only {} furnace pixels enter through the frosted girdle, the test would not reach it",
+        run.girdle_pixels
+    );
 
     // Analytic target: EnvironmentMap::uniform's spectral reconstruction of [L0,L0,L0],
     // integrated against the real CIE 1931 CMF over the visible range.
@@ -179,7 +203,8 @@ fn frosted_girdle_white_furnace_energy_conservation_still_holds() {
         rel_err(mean.z, target.z),
     );
     println!(
-        "[frosted-girdle furnace] mean={mean:?} target={target:?} rel_err=({ex:.4}, {ey:.4}, {ez:.4}) over {count} samples"
+        "[frosted-girdle furnace] mean={mean:?} target={target:?} rel_err=({ex:.4}, {ey:.4}, {ez:.4}) over {count} samples, {} stone pixels, {} girdle entries",
+        run.stone_pixels, run.girdle_pixels
     );
     assert!(
         ex <= TOLERANCE && ey <= TOLERANCE && ez <= TOLERANCE,
@@ -188,20 +213,22 @@ fn frosted_girdle_white_furnace_energy_conservation_still_holds() {
     );
 }
 
-/// A bruted girdle must change the face-up appearance, not merely run without crashing.
+/// A bruted girdle must change the appearance of a near-profile view, not merely run without
+/// crashing.
 ///
 /// The effect is a redistribution of light: the girdle feeds a soft bright ring into the
 /// pavilion, where a specular girdle reaches only a narrow delta direction. Total energy is
 /// still conserved (see the furnace test above). Not every viewing angle gets brighter: a
 /// steep near-vertical pose can darken, since a diffuse spread can starve a view that sits in
-/// a specular glint's narrow cone. The standard face-up framing,
+/// a specular glint's narrow cone. The camera below,
 /// `renderer::gpu::estimator_check::test_camera` (`Camera::new(0.35, 0.28, 5.0, 18.0)`),
-/// shows a clear increase, so it is the camera used below.
+/// sits 0.28 rad (16 degrees) above the horizon, a near-profile view, and shows a clear
+/// increase. This test says nothing about the face-up (pitch pi/2) view.
 ///
 /// Averages luminance (Y) over a small grid of pixels and many samples per pixel, for the
 /// SAME material/seeds with only the girdle's finish differing.
 #[test]
-fn frosted_girdle_changes_face_up_appearance_measurably() {
+fn frosted_girdle_changes_profile_view_appearance_measurably() {
     const SAMPLES_PER_PIXEL: u32 = 96;
     const GRID: usize = 16;
 
@@ -252,7 +279,7 @@ fn frosted_girdle_changes_face_up_appearance_measurably() {
     let mean_frosted = sum_frosted / count as f32;
     let delta_y = mean_frosted.y - mean_polished.y;
     println!(
-        "[frosted-girdle face-up] polished Y={:.5} frosted Y={:.5} delta_y={:.5} ({:.2}%) over {count} samples",
+        "[frosted-girdle profile view] polished Y={:.5} frosted Y={:.5} delta_y={:.5} ({:.2}%) over {count} samples",
         mean_polished.y,
         mean_frosted.y,
         delta_y,
@@ -261,7 +288,7 @@ fn frosted_girdle_changes_face_up_appearance_measurably() {
 
     assert!(
         delta_y > 0.0,
-        "a bruted girdle should make face-up brightness (Y) INCREASE, not decrease or stay \
+        "a bruted girdle should make this view's brightness (Y) INCREASE, not decrease or stay \
          flat -- extra diffuse light-gathering paths through the girdle should add energy, \
          not remove it (polished Y={:.5}, frosted Y={:.5})",
         mean_polished.y,

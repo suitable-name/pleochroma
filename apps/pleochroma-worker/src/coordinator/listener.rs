@@ -276,6 +276,7 @@ fn register_worker(
             peer,
             label,
             payload_encoding,
+            source_differs: handshake::source_hashes_differ(&local_hello, &hello),
         },
         Box::new(tls),
         Some(connection_slot),

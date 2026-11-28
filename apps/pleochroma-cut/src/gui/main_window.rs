@@ -11,8 +11,9 @@ use crate::{
     settings::SettingsPersister,
 };
 use callbacks::{
-    setup_editor, setup_library_callbacks, setup_live_view_mode_callbacks, setup_remote_and_batch,
-    setup_render_callbacks, setup_solid_view_mode_callbacks, setup_window_close,
+    setup_auto_solve_budget_callbacks, setup_editor, setup_library_callbacks,
+    setup_remote_and_batch, setup_render_callbacks, setup_solid_view_mode_callbacks,
+    setup_window_close,
 };
 use slint::ComponentHandle;
 use state::{
@@ -21,31 +22,31 @@ use state::{
 };
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// The library file `open_design_library` opened last, so every second (read-only)
-/// connection opens the same file.
+/// The file the open library handle reports (`Database::path`), kept so every second
+/// (read-only) connection opens the file the handle really has open. `None` while no library is
+/// open and for the in-memory fallback library, which has no file to read from.
 static LIBRARY_PATH: Mutex<Option<String>> = Mutex::new(None);
 
-/// The on-disk design library's path, as opened at startup. Background searches and loads
-/// open their own read-only connections to it, hence `pub(in crate::gui)`.
-pub(in crate::gui) fn db_path() -> String {
+/// The file the open design library reads from, as its handle reports it, or `None` for the
+/// in-memory fallback library. Background searches and loads open their own read-only
+/// connections to it (`Database::with_read_connection_for`), hence `pub(in crate::gui)`.
+pub(in crate::gui) fn db_path() -> Option<String> {
     LIBRARY_PATH
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone()
-        .unwrap_or_else(|| {
-            crate::settings::store::default_library_path()
-                .to_string_lossy()
-                .into_owned()
-        })
 }
 
-/// Resolves the library path afresh and remembers it for [`db_path`].
+/// The library file a start opens: the user's own library.
 fn resolve_db_path() -> String {
-    let path = crate::settings::store::default_library_path()
+    crate::settings::store::default_library_path()
         .to_string_lossy()
-        .into_owned();
-    *LIBRARY_PATH.lock().unwrap_or_else(PoisonError::into_inner) = Some(path.clone());
-    path
+        .into_owned()
+}
+
+/// Remembers the path the opened library handle reports, for [`db_path`].
+fn remember_library_path(path: Option<String>) {
+    *LIBRARY_PATH.lock().unwrap_or_else(PoisonError::into_inner) = path;
 }
 
 /// Rebuilds the custom-material list (render context and material picker) from the vault. The
@@ -75,8 +76,8 @@ pub struct MainWindowHandle {
         reason = "RAII guard field -- kept alive, never read; see comment above"
     )]
     render_ctx: Arc<Mutex<RenderContext>>,
-    // Read by `run_gui` (`handle.settings_store.snapshot()`) to check whether the Edit
-    // sub-tab's layout was touched, for `window_sizing::fit_initial_window_size`. It is also
+    // Read by `run_gui` (`handle.settings_store.snapshot()`) to check whether the side
+    // panel's layout was touched, for `window_sizing::fit_initial_window_size`. It is also
     // kept alive so the debounced settings writer runs for the life of the window.
     pub(super) settings_store: Arc<SettingsPersister>,
     #[expect(
@@ -115,7 +116,7 @@ pub fn build_main_window() -> anyhow::Result<MainWindowHandle> {
     ui.global::<SettingsModel>()
         .set_adaptive_sampling_build(cfg!(feature = "adaptive-sampling"));
 
-    // The editor is always built, so `EditorModel.enabled` is `true`. The Edit sub-tab and
+    // The editor is always built, so `EditorModel.enabled` is `true`. The Tiers tab and
     // other components read it as their guard.
     ui.global::<EditorModel>().set_enabled(true);
 
@@ -137,9 +138,9 @@ pub fn build_main_window() -> anyhow::Result<MainWindowHandle> {
     crate::gui::rough_colour::adopt_link::register_render_context(&render_ctx);
     let settings_store = load_settings(&ui, &render_ctx);
 
-    // Live Render visibility: outer tab / sub-tab change wiring -- see
-    // `render_visibility`'s module doc comment.
-    render::render_visibility::setup_live_render_visibility_callbacks(
+    // Render visibility: outer tab change wiring -- see `render_visibility`'s module doc
+    // comment.
+    render::render_visibility::setup_render_visibility_callbacks(
         &ui,
         &render_ctx,
         &solid.preview_state,
@@ -162,7 +163,7 @@ pub fn build_main_window() -> anyhow::Result<MainWindowHandle> {
         &solid.preview_state,
     );
     setup_editor(&ui, &db, &library_source, &render_ctx, &solid);
-    // The lighting a design remembers for itself (Parameters panel buttons + the hook the
+    // The lighting a design remembers for itself (Lighting tab buttons + the hook the
     // editor calls when a design opens, see `render::design_lighting`).
     render::design_lighting::setup_design_lighting_callbacks(
         &ui,
@@ -171,7 +172,7 @@ pub fn build_main_window() -> anyhow::Result<MainWindowHandle> {
         &settings_store,
     );
     setup_solid_view_mode_callbacks(&ui, &render_ctx, &settings_store, &solid.preview_state);
-    setup_live_view_mode_callbacks(&ui, &render_ctx, &settings_store, &solid.preview_state);
+    setup_auto_solve_budget_callbacks(&ui, &settings_store);
     let remote_rendering_timer =
         setup_remote_and_batch(&ui, &db, &library_source, &render_ctx, &settings_store);
     setup_window_close(&ui, &render_ctx, &settings_store);
@@ -183,13 +184,10 @@ pub fn build_main_window() -> anyhow::Result<MainWindowHandle> {
     // one-time question once the GPU adapter is known, and the restart both end in.
     crate::gui::radv_workaround::setup_radv_workaround(&ui, &settings_store);
 
-    // The app opens on the 3D tab's Live Render view in Solid mode, never on the editor: a
-    // design given on the command line shows there too. The Edit view comes up later, when a
-    // design lands in the editor by the cutter's own choice (New, Open, Load Selected, or
-    // accepting the start-up offer to reopen a design; `gui::editor::landing`).
-    // Startup forces both view modes to Solid. It takes the same path as a click on the pill,
-    // and runs after every handler is connected, so the visibility gate sees the real view.
-    crate::gui::commands::enter_live_render_view(&ui);
+    // The app opens on the Design place in Solid mode (the start-up settings push sets the mode).
+    // The announcement runs after every handler is connected, so the visibility gate and the
+    // first redraw see the real view.
+    render::render_visibility::announce_startup(&ui, &render_ctx, &solid.preview_state);
 
     Ok(MainWindowHandle {
         ui,

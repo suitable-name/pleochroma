@@ -1,49 +1,29 @@
 // optics::raytracer::uniaxial_fresnel::EntryIncidenceFrame / entry_incidence_frame. Built once
 // per bounce (`n1 == 1.0` at an air->crystal entry, the same for every channel) and shared by
 // each channel's `entry_solve_pair_with_incidence` call.
+// `k_tan`, `q1` and `q1_over_n2` are the incidence-side numbers of the 2x2 entry system.
 struct EntryIncidenceFrameW {
-    incident_s: array<Cplx, 4>,
-    incident_p: array<Cplx, 4>,
-    reflected_s: array<Cplx, 4>,
-    reflected_p: array<Cplx, 4>,
+    k_tan: f32,
+    q1: f32,
+    q1_over_n2: f32,
 }
 
 fn entry_incidence_frame(n1: f32, frame: UniaxialFrameW) -> EntryIncidenceFrameW {
-    let k_tan = n1 * frame.sin_i;
-    let k_fwd = cvec3_wavevector(frame.that, frame.zhat, k_tan, cplx_re(n1 * frame.cos_i));
-    let k_bwd = cvec3_wavevector(frame.that, frame.zhat, k_tan, cplx_re(-n1 * frame.cos_i));
-    let s_axis_c = cvec3_from_real(frame.s_axis);
-    let es_fwd = s_axis_c;
-    let hs_fwd = cvec3_cross(k_fwd, es_fwd);
-    let ep_bwd = cvec3_scale_real(cvec3_cross(k_bwd, s_axis_c), -1.0 / (n1 * n1));
-    let ep_fwd = cvec3_scale_real(cvec3_cross(k_fwd, s_axis_c), -1.0 / (n1 * n1));
-
-    var inc_s: ModeFieldsW;
-    inc_s.k = k_fwd;
-    inc_s.e = es_fwd;
-    inc_s.h = hs_fwd;
-
-    var inc_p: ModeFieldsW;
-    inc_p.k = k_fwd;
-    inc_p.e = ep_fwd;
-    inc_p.h = cvec3_cross(k_fwd, ep_fwd);
-
-    var refl_s: ModeFieldsW;
-    refl_s.k = k_bwd;
-    refl_s.e = s_axis_c;
-    refl_s.h = cvec3_cross(k_bwd, s_axis_c);
-
-    var refl_p: ModeFieldsW;
-    refl_p.k = k_bwd;
-    refl_p.e = ep_bwd;
-    refl_p.h = cvec3_cross(k_bwd, ep_bwd);
-
-    var result: EntryIncidenceFrameW;
-    result.incident_s = tangential_components(inc_s, frame.that, frame.s_axis);
-    result.incident_p = tangential_components(inc_p, frame.that, frame.s_axis);
-    result.reflected_s = tangential_components(refl_s, frame.that, frame.s_axis);
-    result.reflected_p = tangential_components(refl_p, frame.that, frame.s_axis);
+    var result = EntryIncidenceFrameW();
+    let q1 = n1 * frame.cos_i;
+    result.k_tan = n1 * frame.sin_i;
+    result.q1 = q1;
+    result.q1_over_n2 = q1 / (n1 * n1);
     return result;
+}
+
+// optics::raytracer::uniaxial_fresnel::entry::entry_rows: the two continuity rows of one
+// crystal mode against the incidence side.
+fn entry_rows(m: FrameModeW, q1: f32, q1_over_n2: f32) -> Cplx2W {
+    return Cplx2W(
+        cplx_sub(m.ht, cplx_scale(m.es, q1)),
+        cplx_add(m.et, cplx_scale(m.hs, q1_over_n2)),
+    );
 }
 
 // optics::raytracer::uniaxial_fresnel::EntryPolarizationSolution /
@@ -72,53 +52,51 @@ fn entry_solve_pair_with_incidence(
     c_axis: vec3<f32>,
     frame: UniaxialFrameW,
 ) -> EntryPairResultW {
-    let k_tan = n1 * frame.sin_i;
+    let k_tan = inc.k_tan;
     let roots = uniaxial_q_roots(n_o, n_e, frame, k_tan);
-    let fo = ordinary_mode_fields(n_o, c_axis, frame.that, frame.zhat, k_tan, roots.qo_plus);
-    let fe = extraordinary_mode_fields(n_o, n_e, c_axis, frame.that, frame.zhat, k_tan, roots.qe_plus);
+    let ord_mode = ordinary_frame_mode(n_o, frame, k_tan, roots.qo_plus);
+    let ext_mode = extraordinary_frame_mode(n_o, n_e, frame, k_tan, roots.qe_plus);
 
-    let eo_c = tangential_components(fo, frame.that, frame.s_axis);
-    let ee_c = tangential_components(fe, frame.that, frame.s_axis);
+    let rows_ord = entry_rows(ord_mode, inc.q1, inc.q1_over_n2);
+    let rows_ext = entry_rows(ext_mode, inc.q1, inc.q1_over_n2);
+    let rhs_s = Cplx2W(cplx_re(-2.0 * inc.q1), cplx_zero());
+    let rhs_p = Cplx2W(cplx_zero(), cplx_re(2.0 * inc.q1_over_n2));
+    let amp = solve2_two_rhs(rows_ord.x, rows_ext.x, rows_ord.y, rows_ext.y, rhs_s, rhs_p);
 
-    var a: array<array<Cplx, 4>, 4>;
-    var b_s: array<Cplx, 4>;
-    var b_p: array<Cplx, 4>;
-    for (var i: u32 = 0u; i < 4u; i = i + 1u) {
-        a[i][0] = inc.reflected_s[i];
-        a[i][1] = inc.reflected_p[i];
-        a[i][2] = cplx_sub(cplx_zero(), eo_c[i]);
-        a[i][3] = cplx_sub(cplx_zero(), ee_c[i]);
-        b_s[i] = cplx_sub(cplx_zero(), inc.incident_s[i]);
-        b_p[i] = cplx_sub(cplx_zero(), inc.incident_p[i]);
-    }
-    let sol = solve4_two_rhs(a, b_s, b_p);
+    let flux_o = abs(frame_mode_flux(ord_mode));
+    let flux_e = abs(frame_mode_flux(ext_mode));
+    let o_hat = normalize_or_zero(frame_mode_e_world(ord_mode, frame));
+    let e_hat = normalize_or_zero(frame_mode_e_world(ext_mode, frame));
 
-    let flux_o = abs(poynting_z(fo, cplx_re(1.0), frame.zhat));
-    let flux_e = abs(poynting_z(fe, cplx_re(1.0), frame.zhat));
-    let o_hat = normalize_or_zero(fo.e.re);
-    let e_hat = normalize_or_zero(fe.e.re);
-
-    var s_sol: EntrySolW;
-    s_sol.r_s = sol.b1[0];
-    s_sol.r_p = sol.b1[1];
-    s_sol.t_o = sol.b1[2];
-    s_sol.t_e = sol.b1[3];
+    // Reflected amplitudes: `G_Es - I_Es` and `G_Hs - I_Hs`, with `(I_Es, I_Hs)` equal to
+    // `(1, 0)` for incident s and `(0, 1)` for incident p.
+    var s_sol = EntrySolW();
+    s_sol.r_s = cplx_sub(
+        cplx_add(cplx_mul(amp.first.x, ord_mode.es), cplx_mul(amp.first.y, ext_mode.es)),
+        cplx_re(1.0),
+    );
+    s_sol.r_p = cplx_add(cplx_mul(amp.first.x, ord_mode.hs), cplx_mul(amp.first.y, ext_mode.hs));
+    s_sol.t_o = amp.first.x;
+    s_sol.t_e = amp.first.y;
     s_sol.flux_o = flux_o;
     s_sol.flux_e = flux_e;
     s_sol.o_hat = o_hat;
     s_sol.e_hat = e_hat;
 
-    var p_sol: EntrySolW;
-    p_sol.r_s = sol.b2[0];
-    p_sol.r_p = sol.b2[1];
-    p_sol.t_o = sol.b2[2];
-    p_sol.t_e = sol.b2[3];
+    var p_sol = EntrySolW();
+    p_sol.r_s = cplx_add(cplx_mul(amp.second.x, ord_mode.es), cplx_mul(amp.second.y, ext_mode.es));
+    p_sol.r_p = cplx_sub(
+        cplx_add(cplx_mul(amp.second.x, ord_mode.hs), cplx_mul(amp.second.y, ext_mode.hs)),
+        cplx_re(1.0),
+    );
+    p_sol.t_o = amp.second.x;
+    p_sol.t_e = amp.second.y;
     p_sol.flux_o = flux_o;
     p_sol.flux_e = flux_e;
     p_sol.o_hat = o_hat;
     p_sol.e_hat = e_hat;
 
-    var result: EntryPairResultW;
+    var result = EntryPairResultW();
     result.s_sol = s_sol;
     result.p_sol = p_sol;
     return result;
@@ -147,6 +125,15 @@ struct InternalSolW {
     e_hat: vec3<f32>,
 }
 
+// optics::raytracer::uniaxial_fresnel::internal::exit_rows: the two continuity rows of one
+// crystal mode against the isotropic exit side (`inv_n2_sq` is `1 / n2^2`).
+fn internal_exit_rows(m: FrameModeW, q_t: Cplx, inv_n2_sq: f32) -> Cplx2W {
+    return Cplx2W(
+        cplx_add(m.ht, cplx_mul(q_t, m.es)),
+        cplx_sub(m.et, cplx_scale(cplx_mul(q_t, m.hs), inv_n2_sq)),
+    );
+}
+
 fn internal_solve(
     n_mode_inc: f32,
     n_o: f32,
@@ -158,72 +145,48 @@ fn internal_solve(
     let k_tan = n_mode_inc * frame.sin_i;
     let roots = uniaxial_q_roots(n_o, n_e, frame, k_tan);
 
-    var f_inc: ModeFieldsW;
+    var inc = FrameModeW();
     if (incident_is_ordinary) {
-        f_inc = ordinary_mode_fields(n_o, c_axis, frame.that, frame.zhat, k_tan, roots.qo_plus);
+        inc = ordinary_frame_mode(n_o, frame, k_tan, roots.qo_plus);
     } else {
-        f_inc = extraordinary_mode_fields(n_o, n_e, c_axis, frame.that, frame.zhat, k_tan, roots.qe_plus);
+        inc = extraordinary_frame_mode(n_o, n_e, frame, k_tan, roots.qe_plus);
     }
-    let f_o_bwd = ordinary_mode_fields(n_o, c_axis, frame.that, frame.zhat, k_tan, roots.qo_minus);
-    let f_e_bwd = extraordinary_mode_fields(n_o, n_e, c_axis, frame.that, frame.zhat, k_tan, roots.qe_minus);
+    let ord_bwd = ordinary_frame_mode(n_o, frame, k_tan, roots.qo_minus);
+    let ext_bwd = extraordinary_frame_mode(n_o, n_e, frame, k_tan, roots.qe_minus);
 
     let n2 = 1.0;
     let zeta = k_tan / n2;
-    var cos_t: Cplx;
+    var cos_t = Cplx();
     if (abs(zeta) <= 1.0) {
         cos_t = cplx_re(sqrt(max(fma(zeta, -zeta, 1.0), 0.0)));
     } else {
-        var ct: Cplx;
+        var ct = Cplx();
         ct.re = 0.0;
         ct.im = sqrt(fma(zeta, zeta, -1.0));
         cos_t = ct;
     }
-    let k_iso = cvec3_wavevector(frame.that, frame.zhat, k_tan, cplx_scale(cos_t, n2));
-    let s_axis_c = cvec3_from_real(frame.s_axis);
-    let es_t = s_axis_c;
-    let hs_t = cvec3_cross(k_iso, es_t);
-    let ep_t = cvec3_scale_real(cvec3_cross(k_iso, s_axis_c), -1.0 / (n2 * n2));
-    let hp_t = cvec3_cross(k_iso, ep_t);
+    let q_t = cplx_scale(cos_t, n2);
+    let inv_n2_sq = 1.0 / (n2 * n2);
 
-    var f_s_t: ModeFieldsW;
-    f_s_t.k = k_iso;
-    f_s_t.e = es_t;
-    f_s_t.h = hs_t;
+    let rows_ord = internal_exit_rows(ord_bwd, q_t, inv_n2_sq);
+    let rows_ext = internal_exit_rows(ext_bwd, q_t, inv_n2_sq);
+    let rows_inc = internal_exit_rows(inc, q_t, inv_n2_sq);
+    let rhs = Cplx2W(cplx_sub(cplx_zero(), rows_inc.x), cplx_sub(cplx_zero(), rows_inc.y));
+    let refl = solve2(rows_ord.x, rows_ext.x, rows_ord.y, rows_ext.y, rhs);
+    let flux_exit = 0.5 * abs(q_t.re);
 
-    var f_p_t: ModeFieldsW;
-    f_p_t.k = k_iso;
-    f_p_t.e = ep_t;
-    f_p_t.h = hp_t;
-
-    let inc_c = tangential_components(f_inc, frame.that, frame.s_axis);
-    let eo_c = tangential_components(f_o_bwd, frame.that, frame.s_axis);
-    let ee_c = tangential_components(f_e_bwd, frame.that, frame.s_axis);
-    let es_c = tangential_components(f_s_t, frame.that, frame.s_axis);
-    let ep_c = tangential_components(f_p_t, frame.that, frame.s_axis);
-
-    var a: array<array<Cplx, 4>, 4>;
-    var b: array<Cplx, 4>;
-    for (var i: u32 = 0u; i < 4u; i = i + 1u) {
-        a[i][0] = eo_c[i];
-        a[i][1] = ee_c[i];
-        a[i][2] = cplx_sub(cplx_zero(), es_c[i]);
-        a[i][3] = cplx_sub(cplx_zero(), ep_c[i]);
-        b[i] = cplx_sub(cplx_zero(), inc_c[i]);
-    }
-    let sol = solve4_single(a, b);
-
-    var result: InternalSolW;
-    result.r_o = sol[0];
-    result.r_e = sol[1];
-    result.t_s = sol[2];
-    result.t_p = sol[3];
-    result.flux_ro = abs(poynting_z(f_o_bwd, cplx_re(1.0), frame.zhat));
-    result.flux_re = abs(poynting_z(f_e_bwd, cplx_re(1.0), frame.zhat));
-    result.flux_ts = abs(poynting_z(f_s_t, cplx_re(1.0), frame.zhat));
-    result.flux_tp = abs(poynting_z(f_p_t, cplx_re(1.0), frame.zhat));
-    result.flux_inc = abs(poynting_z(f_inc, cplx_re(1.0), frame.zhat));
-    result.o_hat = normalize_or_zero(f_o_bwd.e.re);
-    result.e_hat = normalize_or_zero(f_e_bwd.e.re);
+    var result = InternalSolW();
+    result.r_o = refl.x;
+    result.r_e = refl.y;
+    result.t_s = cplx_add(cplx_add(inc.es, cplx_mul(refl.x, ord_bwd.es)), cplx_mul(refl.y, ext_bwd.es));
+    result.t_p = cplx_add(cplx_add(inc.hs, cplx_mul(refl.x, ord_bwd.hs)), cplx_mul(refl.y, ext_bwd.hs));
+    result.flux_ro = abs(frame_mode_flux(ord_bwd));
+    result.flux_re = abs(frame_mode_flux(ext_bwd));
+    result.flux_ts = flux_exit;
+    result.flux_tp = flux_exit * inv_n2_sq;
+    result.flux_inc = abs(frame_mode_flux(inc));
+    result.o_hat = normalize_or_zero(frame_mode_e_world(ord_bwd, frame));
+    result.e_hat = normalize_or_zero(frame_mode_e_world(ext_bwd, frame));
     return result;
 }
 

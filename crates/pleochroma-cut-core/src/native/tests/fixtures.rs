@@ -4,7 +4,9 @@
 use crate::{
     design::Design,
     material::MaterialSelection,
-    native::{DesignExtras, LoadedDesign, design_from_str, design_to_string},
+    native::{
+        CustomMaterialSnapshot, DesignExtras, LoadedDesign, design_from_str, design_to_string,
+    },
     preform::PreformSpec,
 };
 use pleochroma::geometry::meet_solver::MeetConstraint;
@@ -38,17 +40,12 @@ pub(super) fn simple_design() -> Design {
     design.girdle_diameter_mm = Some(6.5);
     design.material = MaterialSelection {
         name: Some("Diamond".to_string()),
-        specific_gravity_override: None,
         // `Design::effective_refractive_index` derives RI from a recognized material
         // name when there is no override; pinning this to the fixture's own `I 1.62`
         // keeps the "Diamond" selection (real n_D ~2.417) from changing what
         // `to_asc_schedule` exports for an otherwise-untouched design.
         refractive_index_override: Some(1.62),
-        body_color_override: None,
-        body_color_bands_override: None,
-        absorption_path_scale_override: None,
-        color_pattern_override: None,
-        color_variant_override: None,
+        ..MaterialSelection::none()
     };
     design.tiers[1].constraint = MeetConstraint::MeetExisting;
     design.tiers[1].detached = vec![0.0, 2.0];
@@ -67,14 +64,9 @@ pub(super) fn fully_anchored_design() -> Design {
     design.girdle_diameter_mm = Some(6.5);
     design.material = MaterialSelection {
         name: Some("Diamond".to_string()),
-        specific_gravity_override: None,
         // See `simple_design`'s comment on this field.
         refractive_index_override: Some(1.62),
-        body_color_override: None,
-        body_color_bands_override: None,
-        absorption_path_scale_override: None,
-        color_pattern_override: None,
-        color_variant_override: None,
+        ..MaterialSelection::none()
     };
     design
 }
@@ -105,4 +97,34 @@ pub(super) fn design_text(design: &Design) -> String {
 /// `design` written as a design file and opened again.
 pub(super) fn reopen(design: &Design) -> LoadedDesign {
     design_from_str(&design_text(design)).expect("must open its own output")
+}
+
+/// `design` written as a design file with `snapshot` attached as its custom material, and
+/// opened again: the file text and what the load found.
+pub(super) fn save_and_open(
+    design: &Design,
+    snapshot: &CustomMaterialSnapshot,
+) -> (String, LoadedDesign) {
+    let extras = DesignExtras {
+        custom_material: Some(snapshot),
+        ..DesignExtras::default()
+    };
+    let text = design_to_string(design, None, &extras).expect("must save");
+    let loaded = design_from_str(&text).expect("must load back");
+    (text, loaded)
+}
+
+/// [`simple_design`] named `name`, saved with `snapshot` and opened again: the file text and the
+/// snapshot the load restores.
+pub(super) fn round_trip_snapshot(
+    name: &str,
+    snapshot: &CustomMaterialSnapshot,
+) -> (String, CustomMaterialSnapshot) {
+    let mut design = simple_design();
+    design.material.name = Some(name.to_string());
+    let (text, loaded) = save_and_open(&design, snapshot);
+    let restored = loaded
+        .restorable_custom_material
+        .expect("the snapshot is restorable");
+    (text, restored)
 }

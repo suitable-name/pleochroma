@@ -21,6 +21,7 @@ use super::{
         circle::{sun_disc_preimage, sun_disc_preimage_jacobian},
         polygon::{ConvexPolygon, MAX_VERTICES},
     },
+    interact::to_f32,
 };
 use crate::optics::{
     raytracer::{
@@ -56,8 +57,16 @@ const RADON_A1: f64 = (6.0 - SQRT_15) / 21.0;
 /// The second ring abscissa of the 7-point rule, `(6 + √15) / 21`.
 const RADON_A2: f64 = (6.0 + SQRT_15) / 21.0;
 /// The third barycentric coordinate of the first ring, `1 − 2 a1`.
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "the constant's bits must not move: a plain multiply and subtract, not a fused one"
+)]
 const RADON_B1: f64 = 1.0 - 2.0 * RADON_A1;
 /// The third barycentric coordinate of the second ring, `1 − 2 a2`.
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "the constant's bits must not move: a plain multiply and subtract, not a fused one"
+)]
 const RADON_B2: f64 = 1.0 - 2.0 * RADON_A2;
 /// The weight (fraction of the triangle area) of the centroid point.
 const RADON_W0: f64 = 9.0 / 40.0;
@@ -166,15 +175,6 @@ pub fn tau_omega(environment: &EnvironmentSource<'_>) -> f32 {
     reason = "image sizes and texel counts are far below 2^24, exactly representable"
 )]
 const fn px_f32(v: u32) -> f32 {
-    v as f32
-}
-
-/// An image-space `f64` as `f32` for the tracer's `f32` camera and environment code.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "image coordinates and radii are far inside the f32 range; the tracer works in f32"
-)]
-const fn to_f32(v: f64) -> f32 {
     v as f32
 }
 
@@ -787,6 +787,7 @@ fn to_f32_row(v: &[f64; GROUP], valid: usize) -> [f32; GROUP] {
 ///
 /// It is `Σ over the covered part of the fragment of I · sun radiance`, with `surface_glare`
 /// applied for a glare leaf. [`integrate_fragment`] adds it to the sky.
+#[cfg(any(test, beam_tests))]
 #[must_use]
 pub fn sun_disc_term(scene: &LightingScene<'_>, fragment: &FragmentInput<'_>) -> [f32; 8] {
     Integrator::new(scene, fragment, &NEVER_CANCELLED).map_or([0.0; GROUP], |it| {
@@ -795,7 +796,7 @@ pub fn sun_disc_term(scene: &LightingScene<'_>, fragment: &FragmentInput<'_>) ->
     })
 }
 
-/// [`integrate_fragment`] plus what the integration did (evaluations, deepest level, rule counts).
+/// `integrate_fragment` plus what the integration did (evaluations, deepest level, rule counts).
 #[must_use]
 pub fn integrate_fragment_counted(
     scene: &LightingScene<'_>,
@@ -805,9 +806,9 @@ pub fn integrate_fragment_counted(
         .unwrap_or_else(|| ([0.0; GROUP], FragmentWork::default()))
 }
 
-/// [`integrate_fragment`] that stops when `cancel` is set, or `None` if it did.
+/// `integrate_fragment` that stops when `cancel` is set, or `None` if it did.
 ///
-/// With the token unset the result equals [`integrate_fragment`] bit for bit.
+/// With the token unset the result equals `integrate_fragment` bit for bit.
 #[must_use]
 pub fn integrate_fragment_cancellable(
     scene: &LightingScene<'_>,
@@ -838,6 +839,7 @@ fn integrate_fragment_work(
 /// node are zero.
 ///
 /// The CIE weights are applied by the caller through `color::integrate_nodes_to_xyz`.
+#[cfg(any(test, beam_tests))]
 #[must_use]
 pub fn integrate_fragment(scene: &LightingScene<'_>, fragment: &FragmentInput<'_>) -> [f32; 8] {
     integrate_fragment_counted(scene, fragment).0

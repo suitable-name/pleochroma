@@ -42,16 +42,17 @@ use super::{
     metrics::{MetricColumn, RetargetMetrics, measure_analysis_column},
     plan::RetargetPlan,
     refit::refit_flats,
+    search::pavilion_floor_deg,
     validity::{
         InvalidReason, MIN_GIRDLE_FRACTION, RetargetStrategy, RetargetValidity, StoneAnalysis,
         judge,
     },
 };
 use pleochroma::{
-    geometry::meet_solver::{MeetConstraint, SolveControl},
+    geometry::meet_solver::{Block, MeetConstraint, SolveControl},
     optics::{LightingPreset, materials::GemMaterial},
 };
-use pleochroma_cut_core::{Design, design::RelationError};
+use pleochroma_cut_core::{Design, design::RelationError, optics_hints::MAX_RETARGET_ANGLE_DEG};
 use std::sync::Arc;
 
 /// What analysing the original stone gave: the analysis, or why there is none.
@@ -381,6 +382,8 @@ fn refit_attempt(
 ///
 /// The relation engine's error when the relations cannot be satisfied after the move.
 ///
+/// Moves that change no angle give the design itself, untouched ([`Attempt::unchanged`]).
+///
 /// With a `girdle` allowance and a plain result the gate refuses for a GIRDLE reason (too thin,
 /// thin at its corners, gone), the band is thickened in steps (see [`GirdleAllowance`]) and the
 /// first step that gives a valid stone wins. Any other failure, and a plain result that is
@@ -393,6 +396,16 @@ pub(super) fn best_attempt(
     girdle: Option<GirdleAllowance>,
     should_stop: &dyn Fn() -> bool,
 ) -> Result<Option<Attempt>, RelationError> {
+    // Moves that give every tier the angle it has ask for the design itself (the Shift into a
+    // material with a smaller critical angle): nothing is re-anchored, projected or refitted,
+    // so not one bit of the design changes.
+    if moves.iter().all(|&(index, angle)| {
+        live.tiers
+            .get(index)
+            .is_some_and(|tier| tier.angle_deg.to_bits() == angle.to_bits())
+    }) {
+        return Ok(Some(Attempt::unchanged(live, original)));
+    }
     let Some(plain) = attempt_at(live, moves, original, None, should_stop)? else {
         return Ok(None);
     };
@@ -433,6 +446,112 @@ pub(super) fn best_attempt(
         }
     }
     Ok(Some(plain))
+}
+
+/// How many times [`shift_attempt`] asks again for a stone that holds the pavilion floor.
+///
+/// Each pass closes about half of what the check turned back. Four left 8 of 888 library rows
+/// (census of 2026-11-27, 10:53 server time) up to 0.048 degrees short; eight bring that to a
+/// few thousandths at most. A pass costs only where a facet is still short.
+const FLOOR_PASSES: usize = 8;
+
+/// How far over its floor [`shift_attempt`] asks a facet that ended under it, in degrees, on top
+/// of the shortfall: a millionth of a degree, so the next stone does not land a hair short.
+const FLOOR_ASK_SLACK_DEG: f64 = 1e-6;
+
+/// How far the moving pavilion facets of `checked` lie under their floor ([`pavilion_floor_deg`])
+/// where `plan` puts them on it or over it: `(tier_index, degrees under)` for every such facet.
+///
+/// Only a plan that holds the floor ([`RetargetPlan::holds_floor`]) asks for it; a facet the plan
+/// itself leaves under its floor (held at a limit) is not counted.
+pub(super) fn floor_shortfalls(plan: &RetargetPlan, checked: &Design) -> Vec<(usize, f64)> {
+    if !plan.holds_floor {
+        return Vec::new();
+    }
+    plan.rows
+        .iter()
+        .filter(|row| row.moves && row.block == Block::Pavilion)
+        .filter_map(|row| {
+            let floor = pavilion_floor_deg(row.old_angle, plan.n_from, plan.n_to);
+            if row.new_angle.abs() < floor - 1e-9 {
+                return None;
+            }
+            let short = floor - checked.tiers.get(row.tier_index)?.angle_deg.abs();
+            (short > 0.0).then_some((row.tier_index, short))
+        })
+        .collect()
+}
+
+/// The check's stone for `plan`: [`best_attempt`] for its moving angles, and for a plan that holds
+/// the pavilion floor, asked again while the checked stone leaves a facet under it.
+///
+/// Putting the stone back on its meets can turn a pavilion facet back a little from the angle the
+/// plan gives it, so a facet planned on its floor would end under it and read Marginal. While it
+/// does, the facet is asked for that much more (and [`FLOOR_ASK_SLACK_DEG`]), at most
+/// [`FLOOR_PASSES`] times; a retry that the gate refuses, or whose relations cannot be
+/// satisfied, ends the asking. Of the valid stones the one whose facets are least under the floor
+/// stands (the first of equals). A first stone that is not valid is returned as it is: asking for
+/// more cannot repair it.
+///
+/// # Errors
+///
+/// As [`best_attempt`], for the first attempt.
+pub(super) fn shift_attempt(
+    live: &Design,
+    plan: &RetargetPlan,
+    original: &StoneAnalysis,
+    girdle: Option<GirdleAllowance>,
+    should_stop: &dyn Fn() -> bool,
+) -> Result<Option<Attempt>, RelationError> {
+    let mut moves = plan.moving_angles();
+    let Some(mut current) = best_attempt(live, &moves, original, girdle, should_stop)? else {
+        return Ok(None);
+    };
+    if !current.reasons.is_empty() {
+        return Ok(Some(current));
+    }
+    // The re-ask does not always get closer (one library row ended further under its floor after
+    // eight passes than after four), so the valid stone with the smallest largest shortfall is
+    // kept, not the last one asked for.
+    let mut kept: Option<(f64, Attempt)> = None;
+    for _ in 0..FLOOR_PASSES {
+        let short = floor_shortfalls(plan, &current.design);
+        if short.is_empty() {
+            return Ok(Some(current));
+        }
+        let worst = short
+            .iter()
+            .map(|&(_, shortfall)| shortfall)
+            .fold(0.0, f64::max);
+        for &(index, shortfall) in &short {
+            if let Some(slot) = moves.iter_mut().find(|(moving, _)| *moving == index) {
+                let magnitude =
+                    (slot.1.abs() + shortfall + FLOOR_ASK_SLACK_DEG).min(MAX_RETARGET_ANGLE_DEG);
+                slot.1 = if slot.1.is_sign_negative() {
+                    -magnitude
+                } else {
+                    magnitude
+                };
+            }
+        }
+        let next = match best_attempt(live, &moves, original, girdle, should_stop) {
+            Ok(None) => return Ok(None),
+            Ok(Some(next)) if next.reasons.is_empty() => next,
+            Ok(Some(_)) | Err(_) => break,
+        };
+        let previous = std::mem::replace(&mut current, next);
+        if kept.as_ref().is_none_or(|(least, _)| worst < *least) {
+            kept = Some((worst, previous));
+        }
+    }
+    let final_shortfall = floor_shortfalls(plan, &current.design)
+        .iter()
+        .map(|&(_, shortfall)| shortfall)
+        .fold(0.0, f64::max);
+    Ok(Some(match kept {
+        Some((closest, stone)) if closest < final_shortfall => stone,
+        _ => current,
+    }))
 }
 
 /// `true` for the reasons a thicker girdle can cure with `allowance`.
@@ -535,8 +654,13 @@ fn check_against(
     original: &StoneAnalysis,
     should_stop: &dyn Fn() -> bool,
 ) -> Option<RetargetCheck> {
-    let moves = inputs.plan.moving_angles();
-    let best = match best_attempt(inputs.design, &moves, original, inputs.girdle, should_stop) {
+    let best = match shift_attempt(
+        inputs.design,
+        inputs.plan,
+        original,
+        inputs.girdle,
+        should_stop,
+    ) {
         Ok(Some(best)) => best,
         Ok(None) => return None,
         Err(error) => return Some(relation_failure(inputs, original, &error)),

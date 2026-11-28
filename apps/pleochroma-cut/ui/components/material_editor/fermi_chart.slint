@@ -1,0 +1,187 @@
+import { Theme } from "../../theme.slint";
+import { PhysicsFermiColumn, PhysicsFermiLevel } from "../../models/physics_color.slint";
+
+// The Fermi energy chart of the Growth Chemistry section: a vertical energy axis from the top of
+// the valence band (0 eV) to the bottom of the conduction band (the host's band gap), both bands
+// drawn as shaded strips. One column per element the recipe holds, with its charge-state levels
+// as short horizontal ticks named by the two species they lie between ("Ni3+/Ni2+"), one line
+// across every column at the Fermi level, and under each column the element's main species and
+// its share ("Ni3+ 92 %"). A level that is only an estimate is drawn dashed and dimmed.
+//
+// A view only: everything shown is pushed from Rust (`gui::optics::physics_state`).
+export component FermiChart inherits Rectangle {
+    in property <[PhysicsFermiColumn]> columns;
+    in property <[PhysicsFermiLevel]> levels;
+    // The host's band gap in eV (the energy range of the axis).
+    in property <float> band_gap: 9.31;
+    // The Fermi level in eV above the valence band.
+    in property <float> fermi: 0.0;
+    // What a screen reader says about the chart.
+    in property <string> description;
+
+    property <length> axis_w: 30px;
+    property <length> band_h: 14px;
+    property <length> gap_h: 124px;
+    property <length> plot_h: root.gap_h + 2 * root.band_h;
+    property <length> caption_h: 30px;
+    property <length> plot_w: max(10px, root.width - root.axis_w - 4px);
+    property <int> count: max(1, root.columns.length);
+    property <length> col_w: root.plot_w / root.count;
+
+    height: root.plot_h + root.caption_h + 4px;
+    accessible-role: AccessibleRole.image;
+    accessible-label: root.description;
+
+    // The y position of an energy in eV (0 at the valence band edge, the gap at the conduction band).
+    function y_of(ev: float) -> length {
+        return root.band_h + root.gap_h * (1.0 - max(0.0, min(1.0, ev / max(0.01, root.band_gap))));
+    }
+
+    // The plot area.
+    Rectangle {
+        x: root.axis_w;
+        y: 0px;
+        width: root.plot_w;
+        height: root.plot_h;
+        background: Theme.surface-sunken;
+        border-width: 1px;
+        border-color: Theme.border-dialog;
+        border-radius: Theme.radius-sm;
+    }
+    // The conduction band (top) and the valence band (bottom).
+    Rectangle {
+        x: root.axis_w + 1px;
+        y: 1px;
+        width: root.plot_w - 2px;
+        height: root.band_h - 1px;
+        background: Theme.surface-raised;
+        Text {
+            text: "Conduction band";
+            font-size: 8px;
+            color: Theme.text-muted;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    Rectangle {
+        x: root.axis_w + 1px;
+        y: root.band_h + root.gap_h;
+        width: root.plot_w - 2px;
+        height: root.band_h - 1px;
+        background: Theme.surface-raised;
+        Text {
+            text: "Valence band";
+            font-size: 8px;
+            color: Theme.text-muted;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    // The energy axis: a tick and a number every 2 eV.
+    Text {
+        x: 0px;
+        y: 0px;
+        width: root.axis_w - 4px;
+        text: "eV";
+        font-size: 8px;
+        color: Theme.text-muted;
+        horizontal-alignment: right;
+    }
+    for step in 5 : Text {
+        x: 0px;
+        y: root.y_of(step * 2.0) - 6px;
+        width: root.axis_w - 4px;
+        height: 12px;
+        text: "" + step * 2;
+        font-size: 8px;
+        color: Theme.text-muted;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+    }
+
+    // One column per element: its levels and, under the plot, its main species and share.
+    for col[i] in root.columns : Rectangle {
+        x: root.axis_w + root.col_w * i;
+        y: 0px;
+        width: root.col_w;
+        height: root.plot_h + root.caption_h;
+
+        // Slint has no `for ... : if ...`: every level is placed, only this column's shown.
+        for lv in root.levels : Rectangle {
+            visible: lv.column == i;
+            y: root.y_of(lv.ev) - 7px;
+            height: 14px;
+            Text {
+                y: 0px;
+                width: parent.width;
+                height: 8px;
+                text: lv.label;
+                font-size: 8px;
+                color: lv.estimated ? Theme.text-muted : Theme.text-secondary;
+                horizontal-alignment: center;
+                vertical-alignment: bottom;
+                overflow: elide;
+            }
+            if !lv.estimated : Rectangle {
+                x: (parent.width - 36px) / 2;
+                y: 9px;
+                width: 36px;
+                height: 2px;
+                background: Theme.text-primary;
+            }
+            if lv.estimated : HorizontalLayout {
+                x: (parent.width - 36px) / 2;
+                y: 9px;
+                width: 36px;
+                height: 2px;
+                spacing: 4px;
+                for dash in 3 : Rectangle {
+                    background: Theme.text-muted;
+                    opacity: 0.7;
+                }
+            }
+        }
+
+        Text {
+            y: root.plot_h + 2px;
+            width: parent.width;
+            height: 14px;
+            text: col.element;
+            font-size: 10px;
+            font-weight: 700;
+            color: Theme.text-primary;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        Text {
+            y: root.plot_h + 16px;
+            width: parent.width;
+            height: 12px;
+            text: col.caption;
+            font-size: 9px;
+            color: col.estimated ? Theme.accent-amber : Theme.text-secondary;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    // The Fermi level across every column.
+    Rectangle {
+        x: root.axis_w + 1px;
+        y: root.y_of(root.fermi);
+        width: root.plot_w - 2px;
+        height: 1px;
+        background: Theme.accent-amber;
+    }
+    // At the right edge, clear of the first column's level labels.
+    Text {
+        x: root.axis_w + root.plot_w - self.preferred-width - 4px;
+        y: root.y_of(root.fermi) - 11px;
+        text: "Fermi level";
+        font-size: 8px;
+        font-weight: 600;
+        color: Theme.accent-amber;
+    }
+}

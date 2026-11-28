@@ -7,9 +7,9 @@
 //! - Export `.gcs` (experimental): the same schedule through
 //!   `pleochroma_formats::gcs::to_gcs_string_with_frosting`; concave tiers ride along as
 //!   footnotes. File: the design's name with `.gcs`.
-//! - Save design: `pleochroma_cut_core::native::design_to_file` and
-//!   `pleochroma_formats::native::design::to_string`, writing the opened file's `[meta]`
-//!   table (stamped) and attachments back. File: `<name>.psdd`.
+//! - Save design: `pleochroma_cut_core::native::design_to_string_with_draft`, the checked
+//!   writer, writing the opened file's `[meta]` table (stamped) and attachments back. File:
+//!   `<name>.psdd`.
 //! - Save to library: the same file as Save design, stored in the design library
 //!   (`crate::library`) instead of downloaded. File: `<name>.psdd`.
 //! - Cutting sheet (HTML): `pleochroma_editor::cut_sheet::cutting_sheet_document_with_default`,
@@ -46,7 +46,7 @@ use crate::{
 use pleochroma::geometry::meet_solver::SolvedTier;
 use pleochroma_cut_core::{
     Design,
-    native::{DesignExtras, design_to_file},
+    native::{DesignExtras, design_to_string_with_draft},
 };
 use pleochroma_editor::{
     cut_sheet::{
@@ -62,7 +62,7 @@ use pleochroma_editor::{
     },
     view_model::solid_status::status_text_and_is_problem_from_solved,
 };
-use pleochroma_formats::native::design::{self as design_file, DesignMetadata};
+use pleochroma_formats::native::design::DesignMetadata;
 use pleochroma_web_core::{
     custom_material::stored_default_orientation, open_route::design_file_name_for_asc,
 };
@@ -270,27 +270,26 @@ pub fn build_design_file(
     // The descriptive table and the attachments the file was opened with go
     // back as they were; only the stamp (modified time, a missing id) changes.
     let metadata = stamped_metadata(state);
-    let file = design_to_file(
-        design,
-        state.printed_proportions.as_ref(),
-        &DesignExtras {
-            custom_material: state.custom_snapshot(),
-            history_entries: &history,
-            metadata: Some(&metadata),
-            attachments: &state.attachments,
-        },
-    )
-    .with_draft(draft);
     Some(
-        design_file::to_string(&file)
-            .map(|text| BuiltDesign {
-                text,
-                asc_name: state.save_asc_name(),
-                problem,
-                draft,
-                metadata,
-            })
-            .map_err(|e| e.to_string()),
+        design_to_string_with_draft(
+            design,
+            state.printed_proportions.as_ref(),
+            &DesignExtras {
+                custom_material: state.custom_snapshot(),
+                history_entries: &history,
+                metadata: Some(&metadata),
+                attachments: &state.attachments,
+            },
+            draft,
+        )
+        .map(|text| BuiltDesign {
+            text,
+            asc_name: state.save_asc_name(),
+            problem,
+            draft,
+            metadata,
+        })
+        .map_err(|e| e.to_string()),
     )
 }
 
@@ -384,24 +383,34 @@ pub fn download_cutting_sheet(ctx: &Ctx) {
                 return;
             }
         };
-        let (html, name) = {
+        let built = {
             let app = ctx.state.borrow();
             let Some(state) = &app.design else {
                 return;
             };
             let design = &state.session.design;
-            (
-                // The design's custom material brings its stored default axis (the snapshot the
-                // design carries), so a default of tilt 0 prints the Orientation block too.
-                cutting_sheet_document_with_default(
-                    design,
-                    &solved,
-                    &app.custom_materials,
-                    stored_default_orientation(state.custom_snapshot()),
-                    &SheetDetails::from_design(design),
-                ),
-                cutting_sheet_file_name(&state.save_asc_name()),
+            // The design's custom material brings its stored default axis (the snapshot the
+            // design carries), so a default of tilt 0 prints the Orientation block too.
+            cutting_sheet_document_with_default(
+                design,
+                &solved,
+                &app.custom_materials,
+                stored_default_orientation(state.custom_snapshot()),
+                &SheetDetails::from_design(design),
             )
+            .map(|html| (html, cutting_sheet_file_name(&state.save_asc_name())))
+        };
+        // The state is no longer borrowed, so the message can be shown.
+        let (html, name) = match built {
+            Ok(built) => built,
+            Err(mismatch) => {
+                show_message(
+                    ctx,
+                    MessageKind::Error,
+                    &format!("Cannot build a cutting sheet: {mismatch}."),
+                );
+                return;
+            }
         };
         if deliver(ctx, &name, MIME_HTML, html.as_bytes()) {
             show_message(ctx, MessageKind::Success, &format!("Downloaded {name}."));

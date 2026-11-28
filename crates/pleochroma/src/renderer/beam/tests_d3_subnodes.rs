@@ -309,6 +309,11 @@ fn a_pleochroic_segment_equals_the_tracers_absorption_at_each_sub_node() {
         "pleochroic depth at node 27 sub 0: ordinary {} extraordinary {}",
         per_mode[0], per_mode[1]
     );
+    assert_ne!(
+        per_mode[0].to_bits(),
+        per_mode[1].to_bits(),
+        "a pleochroic band must give the two modes different depths"
+    );
 }
 
 #[test]

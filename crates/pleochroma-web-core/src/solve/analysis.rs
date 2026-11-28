@@ -1,5 +1,6 @@
 //! Optimize and Retarget in the solve Worker: the plain-data request and result types
-//! that cross the Worker boundary, and the handlers that run the desktop's own search.
+//! that cross the Worker boundary (this file), and the handlers that run the desktop's own
+//! search (`handlers.rs`, re-exported here).
 //!
 //! # Same search as the desktop
 //!
@@ -31,31 +32,17 @@
 //! at the flag.
 
 use pleochroma::optics::raytracer::LightingPreset;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
-use pleochroma::{
-    color::metrics::SweepProgress, geometry::meet_solver::Block, optics::materials::GemMaterial,
-};
+use pleochroma::{color::metrics::SweepProgress, geometry::meet_solver::Block};
 use pleochroma_cut_core::{
-    AngleChange, Design, DesignSolveError, MaterialSelection, ObjectiveComponents,
-    ObjectiveWeights, OptimizeConfig, OptimizeOutcome, ResolvedMaterial, Risk, SearchHooks,
-    free_tier_indices,
+    AngleChange, MaterialSelection, ObjectiveComponents, ObjectiveWeights, OptimizeConfig,
+    OptimizeOutcome, ResolvedMaterial, Risk,
     material::VariantChoice,
-    optimize::{OptimizeOptions, SearchStage, inclusive_max_evaluations_for},
+    optimize::{OptimizeOptions, SearchStage},
 };
-use pleochroma_editor::{
-    material_lookup::{EditorMaterialLookup, resolved_gem_material_for_design},
-    optimize_view::default_optimize_material_ri,
-    retarget::{
-        self, AnchorChange, CrownShift, RetargetError, RetargetMode, RetargetProposal, RetargetRow,
-        anchors::angle_differences,
-        check::{CheckInputs, run_check},
-        view::resolved_material_from_selection_for_design,
-    },
-};
+use pleochroma_editor::retarget::{AnchorChange, RetargetProposal, RetargetRow};
 use serde::{Deserialize, Serialize};
-
-use super::SolveResponse;
 
 /// What a running search reports: the stage, and the evaluations spent of the run's
 /// inclusive budget (see `inclusive_max_evaluations_for`).
@@ -109,6 +96,9 @@ pub struct OptimizeParams {
     /// How many starting arrangements the search tries (1 = the single descent; the web
     /// UI sends 1). The Worker runs them one after the other, on its one thread.
     pub starts: u32,
+    /// "Keep the Design's Look": fine-tune angles only (keep-look mode). Appended last, the
+    /// wire format is positional.
+    pub keep_look: bool,
 }
 
 impl Default for OptimizeParams {
@@ -127,6 +117,7 @@ impl Default for OptimizeParams {
             lighting_preset_index: config.lighting.index(),
             // The web keeps the single descent whatever the core's default is.
             starts: 1,
+            keep_look: false,
         }
     }
 }
@@ -267,6 +258,14 @@ pub struct OptimizeResultData {
     pub polish_improvement: f32,
     /// The RI the run scored against when the design named no material.
     pub defaulted_ri: Option<f64>,
+    /// Whether the run searched in keep-look mode. Appended last with the two fields below,
+    /// the wire format is positional.
+    pub keep_look: bool,
+    /// The look badge of the best candidate of a free run ("Look kept" or "Look changed").
+    pub look_label: Option<String>,
+    /// The lines that say what changed in the look, the largest first. Empty when the look
+    /// is kept or not reported.
+    pub look_lines: Vec<String>,
 }
 
 const fn components_array(c: &ObjectiveComponents) -> [f32; 3] {
@@ -307,6 +306,10 @@ impl OptimizeResultData {
             polish_evaluations: u32::try_from(outcome.polish_evaluations).unwrap_or(u32::MAX),
             polish_improvement: outcome.polish_improvement,
             defaulted_ri,
+            // `search` fills the look fields from the run's result.
+            keep_look: false,
+            look_label: None,
+            look_lines: Vec::new(),
         }
     }
 
@@ -535,43 +538,8 @@ impl RetargetResultData {
     }
 }
 
-/// Runs Optimize on `design` -- see the module doc comment. The design must have at least
-/// one free tier; otherwise the answer is [`SolveResponse::AnalysisFailed`] with the
-/// desktop's message.
-#[must_use]
-pub fn run_optimize(
-    design: &Design,
-    params: &OptimizeParams,
-    custom: &[GemMaterial],
-    hooks: &SolveHooks<'_>,
-) -> SolveResponse {
-    // The desktop's up-front refusal: the panel disables the button, so this only guards
-    // a race with a concurrent edit.
-    if free_tier_indices(design).is_empty() {
-        return SolveResponse::AnalysisFailed {
-            message: "Optimize has nothing free to move on this design right now.".to_string(),
-            missing_anchor: false,
-        };
-    }
-    let mut selection = design.material.clone();
-    let defaulted_ri = default_optimize_material_ri(design, &mut selection, custom);
-    let options = optimize_options(params);
-    let free = pleochroma_cut_core::free_tier_indices_with(design, &options).len();
-    let config = params.config();
-    // Scored in the orientation the design gives the stone, as the desktop does.
-    let material = resolved_gem_material_for_design(
-        &selection,
-        &EditorMaterialLookup::new(custom),
-        &design.render_effects,
-    );
-    match search(design, &material, &config, &options, free, hooks) {
-        Ok(outcome) => {
-            SolveResponse::Optimized(OptimizeResultData::from_outcome(&outcome, defaulted_ri))
-        }
-        Err(error) => analysis_failed(&error),
-    }
-}
-
+/// The search options of an Optimize request: the tiers it restricts the search to, and the
+/// keep-look mode.
 fn optimize_options(params: &OptimizeParams) -> OptimizeOptions {
     OptimizeOptions {
         only_tiers: params
@@ -581,200 +549,12 @@ fn optimize_options(params: &OptimizeParams) -> OptimizeOptions {
             .map(|only| only.iter().map(|&i| i as usize).collect()),
         ..Default::default()
     }
+    .with_look_mode(params.keep_look)
 }
 
-/// Constrained optimization with `hooks` translated to the search's own, and progress reports
-/// carrying the run's inclusive budget.
-fn search(
-    design: &Design,
-    material: &GemMaterial,
-    config: &OptimizeConfig,
-    options: &OptimizeOptions,
-    free_tier_count: usize,
-    hooks: &SolveHooks<'_>,
-) -> Result<OptimizeOutcome, DesignSolveError> {
-    // Include screening and polishing for the requested candidate count.
-    let max_evaluations =
-        inclusive_max_evaluations_for(config, options.keep_candidates, free_tier_count);
-    let on_progress = |evaluations: usize, stage: SearchStage| {
-        (hooks.on_progress)(ProgressReport {
-            stage,
-            evaluations,
-            max_evaluations,
-        });
-    };
-    let search_hooks = SearchHooks {
-        cancel: Some(hooks.cancel),
-        on_progress: Some(&on_progress),
-        on_start: None,
-    };
-    pleochroma_cut_core::optimize_design_with(design, material, config, options, &search_hooks)
-        .map(|result| result.outcome)
-}
+mod handlers;
 
-fn analysis_failed(error: &DesignSolveError) -> SolveResponse {
-    SolveResponse::AnalysisFailed {
-        message: error.to_string(),
-        missing_anchor: matches!(error, DesignSolveError::MissingAnchor(_)),
-    }
-}
-
-/// Runs Retarget on `design` -- see the module doc comment.
-#[must_use]
-pub fn run_retarget(
-    design: &Design,
-    params: &RetargetParams,
-    custom: &[GemMaterial],
-    hooks: &SolveHooks<'_>,
-) -> SolveResponse {
-    let selection: MaterialSelection = params.target.clone().into();
-    // The new material keeps the orientation the design already has.
-    let target =
-        resolved_material_from_selection_for_design(&selection, custom, &design.render_effects);
-    let crown = CrownShift {
-        fraction: params.crown_fraction,
-        scale_by_ratio: params.scale_crown_by_ratio,
-        follow_pavilion: params.crown_follows_pavilion,
-    };
-    let result = match params.mode {
-        RetargetModeData::Shift => shift_result(design, &target, crown, custom, hooks),
-        RetargetModeData::Optimize => {
-            optimize_mode_result(design, &target, crown, params, custom, hooks)
-        }
-    };
-    SolveResponse::Retargeted(result)
-}
-
-/// Shift mode: the desktop's check of the plan, as plain data.
-///
-/// The plan's angles are projected onto the original meet network (`retarget::check`), so a
-/// pinned design works: the masts of the facets that turn move with them. A valid check
-/// answers with the checked candidate's angles as rows, the masts it moved, and its verdict;
-/// anything else answers with the verdict as `solve_error` and no rows, so the page can never
-/// offer a change that would detach a meet.
-fn shift_result(
-    design: &Design,
-    target: &ResolvedMaterial,
-    crown: CrownShift,
-    custom: &[GemMaterial],
-    hooks: &SolveHooks<'_>,
-) -> RetargetResultData {
-    let plan = retarget::build_plan(design, target, crown, custom);
-    let inputs = CheckInputs {
-        girdle: None,
-        design,
-        plan: &plan,
-        current_gem: None,
-        lighting: pleochroma_cut_core::CANONICAL_LIGHTING_PRESET,
-    };
-    let stopped = || hooks.cancel.load(Ordering::Relaxed);
-    let Some((_, check)) = run_check(&inputs, None, &stopped) else {
-        return RetargetResultData {
-            solve_error: "The retarget check was cancelled.".to_string(),
-            ..RetargetResultData::default()
-        };
-    };
-    let headline = check.validity.headline();
-    let Some(candidate) = check.candidate.as_ref().filter(|_| check.allows_apply()) else {
-        let mut message = headline.clone();
-        for line in check.validity.detail_lines() {
-            message.push_str("\n- ");
-            message.push_str(&line);
-        }
-        return RetargetResultData {
-            solve_error: message,
-            validity_headline: headline,
-            ..RetargetResultData::default()
-        };
-    };
-    // When the projection left every planned angle where the plan put it, the plan's own rows
-    // and notes are the answer; otherwise the rows carry the checked angles.
-    let planned_angles_kept = plan
-        .moving_angles()
-        .iter()
-        .all(|&(index, angle)| candidate.tiers[index].angle_deg.to_bits() == angle.to_bits());
-    let shown = if planned_angles_kept {
-        plan.proposal()
-    } else {
-        plan.with_angles(design, &angle_differences(design, candidate))
-            .proposal()
-    };
-    RetargetResultData {
-        rows: shown.rows.iter().map(RetargetRowData::from).collect(),
-        notes: shown.notes,
-        anchors: check.anchors.iter().map(AnchorChangeData::from).collect(),
-        validity_headline: headline,
-        ..RetargetResultData::default()
-    }
-}
-
-fn error_result(error: &RetargetError) -> RetargetResultData {
-    match error {
-        RetargetError::AnchoredTiers(tiers) => RetargetResultData {
-            anchored_errors: tiers
-                .iter()
-                .map(|(index, name)| format!("#{index} \"{name}\""))
-                .collect(),
-            ..RetargetResultData::default()
-        },
-        RetargetError::Solve(err) => RetargetResultData {
-            solve_error: err.to_string(),
-            ..RetargetResultData::default()
-        },
-    }
-}
-
-/// Retarget Optimize: refuse pinned tiers, then search from the original geometry against
-/// the target material with the Retarget preservation policy.
-fn optimize_mode_result(
-    design: &Design,
-    target: &ResolvedMaterial,
-    crown: CrownShift,
-    params: &RetargetParams,
-    custom: &[GemMaterial],
-    hooks: &SolveHooks<'_>,
-) -> RetargetResultData {
-    let (scope, blocks) = retarget::retarget_scope(design);
-    let anchored = retarget::anchored_tiers_in(design, &scope);
-    if !anchored.is_empty() {
-        return error_result(&RetargetError::AnchoredTiers(anchored));
-    }
-    let n_from = design.effective_refractive_index_with(custom);
-    let n_to = target.n_d;
-    // The original stone is the immutable reference. This angle-only path cannot carry
-    // projected pinned depths, which is why pinned tiers were refused above.
-    let options = OptimizeOptions {
-        only_tiers: Some(scope.iter().copied().collect()),
-        preservation_policy: pleochroma_cut_core::meet_preservation::PreservationPolicy::RETARGET,
-        ..Default::default()
-    };
-    let config = params.optimize.config();
-    let free = pleochroma_cut_core::free_tier_indices_with(design, &options).len();
-    match search(design, &target.gem, &config, &options, free, hooks) {
-        Ok(outcome) => {
-            let rows = retarget::rows_from_outcome(
-                design,
-                design,
-                &scope,
-                &blocks,
-                n_to,
-                &outcome.changes,
-            );
-            RetargetResultData {
-                rows: rows.iter().map(RetargetRowData::from).collect(),
-                notes: retarget::build_notes(
-                    RetargetMode::Optimize(config),
-                    n_from,
-                    n_to,
-                    crown,
-                    retarget::plan::pavilion_stretch(design, n_from, n_to),
-                ),
-                ..RetargetResultData::default()
-            }
-        }
-        Err(error) => error_result(&RetargetError::Solve(error)),
-    }
-}
+pub use handlers::{run_optimize, run_retarget};
 
 #[cfg(test)]
 mod tests;

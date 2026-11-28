@@ -236,13 +236,15 @@ impl Lifecycle {
         }
         self.request_job_stop();
         #[cfg(feature = "worker")]
-        let warmup = self
-            .warmup
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(warmup) = warmup {
-            warmup.cancel();
+        {
+            let warmup = self
+                .warmup
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(warmup) = warmup {
+                warmup.cancel();
+            }
         }
 
         let mut unfinished = Vec::new();

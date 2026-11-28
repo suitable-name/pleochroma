@@ -82,9 +82,13 @@ impl MaterialInclusions {
     }
 }
 
-/// The ranges `BraggStructure::new` clamps to; a value outside them was not made by it.
+/// The ranges `BraggStructure::new` clamps to, and the rule its decoder (`TryFrom` of the
+/// stored fields) applies: a value outside them was not made by `new`, and the worker would
+/// refuse it when it decodes the message. The lattice normal is zero (a random normal per
+/// domain) or a unit vector within `1e-3` in squared length, exactly as the decoder reads it.
 fn validate_structure(structure: &BraggStructure) -> Result<(), String> {
     let in_range = |value: f32, lo: f32, hi: f32| value.is_finite() && (lo..=hi).contains(&value);
+    let normal_length_squared = structure.normal.length_squared();
     let ok = in_range(structure.cell_size, 0.01, 5.0)
         && in_range(structure.lambda_low_nm, 350.0, 900.0)
         && in_range(structure.lambda_high_nm, 350.0, 900.0)
@@ -94,12 +98,40 @@ fn validate_structure(structure: &BraggStructure) -> Result<(), String> {
         && in_range(structure.peak_reflectance, 0.01, 0.95)
         && in_range(structure.mosaic, 0.0, 0.5)
         && structure.normal.is_finite()
-        && structure.normal.length() <= 1.001;
+        && (normal_length_squared <= 0.0 || (normal_length_squared - 1.0).abs() < 1e-3);
     if ok {
         Ok(())
     } else {
         Err(format!(
             "effects.material_inclusions.structure is implausible: {structure:?}"
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::Vec3;
+
+    fn record(normal: Vec3) -> MaterialInclusions {
+        let structure = BraggStructure::new(1, 0.2, (450.0, 650.0), 0.05, 0.8, 0.5, 0.05, normal);
+        MaterialInclusions {
+            families: Vec::new(),
+            structure: Some(BraggStructure {
+                normal,
+                ..structure
+            }),
+        }
+    }
+
+    /// The lattice normal is held to the decoder's rule: zero or a unit vector. A sender-side
+    /// structure with a half-length normal passed the old bound (`<= 1.001`) and then failed
+    /// the worker's decode.
+    #[test]
+    fn the_lattice_normal_is_zero_or_a_unit_vector() {
+        assert_eq!(record(Vec3::ZERO).validate(), Ok(()));
+        assert_eq!(record(Vec3::Y).validate(), Ok(()));
+        assert!(record(Vec3::new(0.0, 0.5, 0.0)).validate().is_err());
+        assert!(record(Vec3::new(0.0, 1.002, 0.0)).validate().is_err());
     }
 }

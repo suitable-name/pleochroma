@@ -126,6 +126,89 @@ fn in_bounds_hdr_environment_renders() {
     );
 }
 
+/// A frame with no planes after a frame with planes must be declined, not traced against the
+/// previous stone, and must leave the renderer able to render the next real frame.
+#[test]
+fn an_empty_plane_list_is_declined_and_the_renderer_stays_usable() {
+    let Some(mut renderer) =
+        renderer_or_skip("an_empty_plane_list_is_declined_and_the_renderer_stays_usable")
+    else {
+        return;
+    };
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let material = tiny_scene_material();
+    let scene = GpuFrameScene {
+        camera: &camera,
+        width: 8,
+        height: 8,
+        planes: &planes,
+        facet_finishes: &[],
+        material: &material,
+        max_bounces: 4,
+        environment: LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
+    };
+    let mut accum = vec![Vec3::ZERO; 64];
+    renderer
+        .accumulate(&scene, 0, 1, &mut accum)
+        .expect("the stone renders");
+    let empty = GpuFrameScene {
+        planes: &[],
+        ..scene
+    };
+    let mut untouched = vec![Vec3::ZERO; 64];
+    let result = renderer.accumulate(&empty, 0, 1, &mut untouched);
+    assert!(
+        matches!(result, Err(GpuFrameError::InvalidRequest(_))),
+        "expected InvalidRequest, got {result:?}"
+    );
+    assert!(untouched.iter().all(|v| *v == Vec3::ZERO));
+    renderer
+        .accumulate(&scene, 0, 1, &mut accum)
+        .expect("the renderer is not poisoned by the declined frame");
+}
+
+/// Two maps with the same texels but different identities are different uploads: the frame
+/// lit by the second map must not reuse the first map's upload, whatever address it lives at.
+#[test]
+fn a_new_environment_map_is_uploaded_even_when_it_replaces_one_in_place() {
+    let Some(mut renderer) =
+        renderer_or_skip("a_new_environment_map_is_uploaded_even_when_it_replaces_one_in_place")
+    else {
+        return;
+    };
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let material = tiny_scene_material();
+    let mut map = EnvironmentMap::uniform(32, 16, [0.2, 0.2, 0.2]);
+    let render = |renderer: &mut super::GpuFrameRenderer, map: &EnvironmentMap| {
+        let scene = GpuFrameScene {
+            camera: &camera,
+            width: 8,
+            height: 8,
+            planes: &planes,
+            facet_finishes: &[],
+            material: &material,
+            max_bounces: 4,
+            environment: EnvironmentSource::hdr(map),
+        };
+        let mut accum = vec![Vec3::ZERO; 64];
+        renderer
+            .accumulate(&scene, 0, 1, &mut accum)
+            .expect("the map renders");
+        accum
+    };
+    let dim = render(&mut renderer, &map);
+    // Assigned in place: the new map lives at the address the old one had.
+    map = EnvironmentMap::uniform(32, 16, [2.0, 2.0, 2.0]);
+    let bright = render(&mut renderer, &map);
+    let sum = |frame: &[Vec3]| frame.iter().map(|v| v.x + v.y + v.z).sum::<f32>();
+    assert!(
+        sum(&bright) > sum(&dim) * 2.0,
+        "the brighter map must light the frame, not the first map's upload"
+    );
+}
+
 /// The scene exposure reaches the megakernel (`GpuTransportParams::hdr_exposure`): the same
 /// samples of an HDR frame at exposure 2 are twice the frame at exposure 1, through the miss
 /// lookups of a polished stone and the frosted-exterior NEE draws of a frosted one. The GPU
@@ -521,4 +604,74 @@ fn repeated_turns_with_camera_changes_never_poison_the_renderer() {
         result.unwrap_or_else(|e| panic!("turn {turn} failed: {e}"));
         sample_offset += spp;
     }
+}
+
+/// Diagnostic: the energy a sample escapes with per bounce cap, CPU against GPU.
+///
+/// Both sides of this test run the same estimator, so they agree at every cap (within 0.0002
+/// percent on the server's GPU). The two sides of the scattering furnace anchor do not run the
+/// same estimator (see `SCATTERING_FURNACE_MAX_BOUNCES` in `estimator_check/furnace.rs`).
+///
+/// It renders the lossless scattering furnace stone (`sigma_a == 0`, `sigma_s = 1.2`, `g = 0.4`, a
+/// uniform HDR map of radiance 2.5) on the CPU and on the GPU at bounce caps 1 to 12, over the
+/// same sample indices, and prints per cap the mean Y a sample escapes with on each side, the
+/// step from the cap before, and the relative difference of the GPU from the CPU. A cap at which
+/// the two steps part is where the engines count a path differently. The GPU runs the plain
+/// megakernel with the branching estimator; the CPU side follows the process estimator. The test
+/// asserts only that both sides traced light.
+#[cfg(feature = "gpu-self-test")]
+#[test]
+#[ignore = "diagnostic: prints the escaped energy per bounce cap; run on request"]
+fn the_escaped_energy_per_bounce_cap_of_the_scattering_furnace_cpu_against_gpu() {
+    use crate::renderer::gpu::{estimator_check::furnace_material, hybrid::cpu_accumulate};
+
+    let name = "the_escaped_energy_per_bounce_cap_of_the_scattering_furnace_cpu_against_gpu";
+    let Some(mut renderer) = renderer_or_skip(name) else {
+        return;
+    };
+    super::equivalence::pin_plain_megakernel(&mut renderer);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let material = furnace_material().with_scattering(1.2, 0.4);
+    let map = EnvironmentMap::uniform(4, 4, [2.5, 2.5, 2.5]);
+    let (width, height, spp) = (32u32, 32u32, 400u32);
+    let pixels = (width * height) as usize;
+    let samples = f64::from(width * height * spp);
+    let escaped = |frame: &[Vec3]| frame.iter().map(|p| f64::from(p.y)).sum::<f64>() / samples;
+
+    println!("cap    cpu mean Y    gpu mean Y      cpu step      gpu step   gpu vs cpu %");
+    let mut previous: Option<(f64, f64)> = None;
+    for max_bounces in 1..=12u32 {
+        let scene = GpuFrameScene {
+            camera: &camera,
+            width,
+            height,
+            planes: &planes,
+            facet_finishes: &[],
+            material: &material,
+            max_bounces,
+            environment: EnvironmentSource::hdr(&map),
+        };
+        let mut cpu = vec![Vec3::ZERO; pixels];
+        cpu_accumulate(&scene, 0, spp, &mut cpu);
+        let mut gpu = vec![Vec3::ZERO; pixels];
+        renderer
+            .accumulate(&scene, 0, spp, &mut gpu)
+            .expect("the scattering furnace stone is GPU-supported");
+        let (cpu_y, gpu_y) = (escaped(&cpu), escaped(&gpu));
+        let (cpu_step, gpu_step) = previous.map_or((cpu_y, gpu_y), |(cpu_before, gpu_before)| {
+            (cpu_y - cpu_before, gpu_y - gpu_before)
+        });
+        let relative = (gpu_y - cpu_y) / cpu_y * 100.0;
+        println!(
+            "{max_bounces:>3} {cpu_y:>13.6} {gpu_y:>13.6} {cpu_step:>13.6} {gpu_step:>13.6} \
+             {relative:>13.4}"
+        );
+        previous = Some((cpu_y, gpu_y));
+    }
+    let (cpu_y, gpu_y) = previous.expect("the loop ran for twelve caps");
+    assert!(
+        cpu_y > 0.0 && gpu_y > 0.0,
+        "both sides must have traced light: cpu {cpu_y}, gpu {gpu_y}"
+    );
 }

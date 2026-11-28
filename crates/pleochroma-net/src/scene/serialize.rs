@@ -107,6 +107,24 @@ mod tests {
     use crate::scene::effects::EdgeSpec;
     use pleochroma::optics::{materials::GemMaterial, raytracer::LightingPreset};
 
+    // Where each appended field starts, counted in bytes back from the end of the wire form.
+    // The fields are written in declaration order, so each offset is the next one's plus the
+    // field's own width; `tests/scene_roundtrip.rs` names the same widths from the other side.
+    /// Bytes of one `f32`.
+    const F32: usize = size_of::<f32>();
+    /// The stone pose: three `f32`.
+    const POSE_TO_END: usize = 3 * F32;
+    /// The camera pan (two `f32`) and the pose.
+    const PAN_TO_END: usize = POSE_TO_END + 2 * F32;
+    /// The estimator (one varint byte), the pan and the pose.
+    const ESTIMATOR_TO_END: usize = PAN_TO_END + 1;
+    /// The HDR orientation (an `f32` and the follow flag), the estimator, the pan and the pose.
+    const ORIENTATION_TO_END: usize = ESTIMATOR_TO_END + F32 + 1;
+    /// The tray reflection (an `f32`) and everything after it.
+    const REFLECTION_TO_END: usize = ORIENTATION_TO_END + F32;
+    /// The stone shadow flag (one byte) and everything after it.
+    const SHADOW_TO_END: usize = REFLECTION_TO_END + 1;
+
     fn scene(effects: SceneEffects) -> SceneState {
         SceneState {
             width: 8,
@@ -178,7 +196,7 @@ mod tests {
         let bytes = postcard::to_allocvec(&plain).expect("plain wire");
         // The shadow byte sits before the reflection's four bytes, the orientation's five,
         // the estimator's one and the pan's eight and the pose's twelve.
-        assert_eq!(bytes[bytes.len() - 31], 0);
+        assert_eq!(bytes[bytes.len() - SHADOW_TO_END], 0);
         plain.stone_shadow = true;
         let shadowed = serde_json::to_string(&plain).expect("shadow JSON");
         assert!(shadowed.contains("\"stone_shadow\":true"));
@@ -187,10 +205,10 @@ mod tests {
             plain
         );
         let shadow_bytes = postcard::to_allocvec(&plain).expect("shadow wire");
-        assert_eq!(shadow_bytes[shadow_bytes.len() - 31], 1);
+        assert_eq!(shadow_bytes[shadow_bytes.len() - SHADOW_TO_END], 1);
         assert_eq!(
-            &bytes[..bytes.len() - 31],
-            &shadow_bytes[..shadow_bytes.len() - 31]
+            &bytes[..bytes.len() - SHADOW_TO_END],
+            &shadow_bytes[..shadow_bytes.len() - SHADOW_TO_END]
         );
         assert_eq!(
             postcard::from_bytes::<SceneState>(&shadow_bytes).expect("shadow wire"),
@@ -211,7 +229,7 @@ mod tests {
         );
         let bytes = postcard::to_allocvec(&plain).expect("plain wire");
         assert_eq!(
-            &bytes[bytes.len() - 30..bytes.len() - 26],
+            &bytes[bytes.len() - REFLECTION_TO_END..bytes.len() - ORIENTATION_TO_END],
             &0.0_f32.to_le_bytes()
         );
         plain.tray_reflection = 0.25;
@@ -224,12 +242,13 @@ mod tests {
         let mirror_bytes = postcard::to_allocvec(&plain).expect("mirror wire");
         assert_eq!(mirror_bytes.len(), bytes.len(), "same layout");
         assert_eq!(
-            &mirror_bytes[mirror_bytes.len() - 30..mirror_bytes.len() - 26],
+            &mirror_bytes
+                [mirror_bytes.len() - REFLECTION_TO_END..mirror_bytes.len() - ORIENTATION_TO_END],
             &0.25_f32.to_le_bytes()
         );
         assert_eq!(
-            &bytes[..bytes.len() - 30],
-            &mirror_bytes[..mirror_bytes.len() - 30]
+            &bytes[..bytes.len() - REFLECTION_TO_END],
+            &mirror_bytes[..mirror_bytes.len() - REFLECTION_TO_END]
         );
         assert_eq!(
             postcard::from_bytes::<SceneState>(&mirror_bytes).expect("mirror wire"),
@@ -252,7 +271,10 @@ mod tests {
             plain
         );
         let bytes = postcard::to_allocvec(&plain).expect("plain wire");
-        assert_eq!(&bytes[bytes.len() - 26..bytes.len() - 21], &[0, 0, 0, 0, 0]);
+        assert_eq!(
+            &bytes[bytes.len() - ORIENTATION_TO_END..bytes.len() - ESTIMATOR_TO_END],
+            &[0, 0, 0, 0, 0]
+        );
 
         for orientation in [
             HdrOrientation {
@@ -280,12 +302,13 @@ mod tests {
 
             let turned_bytes = postcard::to_allocvec(&plain).expect("turned wire");
             assert_eq!(turned_bytes.len(), bytes.len(), "same layout");
-            let tail = &turned_bytes[turned_bytes.len() - 26..turned_bytes.len() - 21];
+            let tail = &turned_bytes
+                [turned_bytes.len() - ORIENTATION_TO_END..turned_bytes.len() - ESTIMATOR_TO_END];
             assert_eq!(&tail[..4], &orientation.yaw.to_le_bytes());
             assert_eq!(tail[4], u8::from(orientation.follows_camera));
             assert_eq!(
-                &bytes[..bytes.len() - 26],
-                &turned_bytes[..turned_bytes.len() - 26]
+                &bytes[..bytes.len() - ORIENTATION_TO_END],
+                &turned_bytes[..turned_bytes.len() - ORIENTATION_TO_END]
             );
             let wire: SceneState = postcard::from_bytes(&turned_bytes).expect("turned wire");
             assert_eq!(wire, plain);
@@ -341,7 +364,7 @@ mod tests {
     fn postcard_carries_the_estimator_before_the_pan() {
         let mut plain = scene(SceneEffects::default());
         let branching = postcard::to_allocvec(&plain).expect("branching wire");
-        assert_eq!(branching[branching.len() - 21], 0);
+        assert_eq!(branching[branching.len() - ESTIMATOR_TO_END], 0);
         assert_eq!(
             postcard::from_bytes::<SceneState>(&branching).expect("branching wire"),
             plain
@@ -349,10 +372,10 @@ mod tests {
         plain.estimator = Estimator::ExitCollection;
         let collect = postcard::to_allocvec(&plain).expect("collect wire");
         assert_eq!(collect.len(), branching.len(), "same layout");
-        assert_eq!(collect[collect.len() - 21], 1);
+        assert_eq!(collect[collect.len() - ESTIMATOR_TO_END], 1);
         assert_eq!(
-            &branching[..branching.len() - 21],
-            &collect[..collect.len() - 21]
+            &branching[..branching.len() - ESTIMATOR_TO_END],
+            &collect[..collect.len() - ESTIMATOR_TO_END]
         );
         assert_eq!(
             postcard::from_bytes::<SceneState>(&collect).expect("collect wire"),
@@ -372,7 +395,10 @@ mod tests {
             plain
         );
         let bytes = postcard::to_allocvec(&plain).expect("plain wire");
-        assert_eq!(&bytes[bytes.len() - 20..bytes.len() - 12], &[0_u8; 8]);
+        assert_eq!(
+            &bytes[bytes.len() - PAN_TO_END..bytes.len() - POSE_TO_END],
+            &[0_u8; 8]
+        );
 
         plain.camera_pan = [0.5, -0.25];
         let panned = serde_json::to_string(&plain).expect("pan JSON");
@@ -384,16 +410,16 @@ mod tests {
         let pan_bytes = postcard::to_allocvec(&plain).expect("pan wire");
         assert_eq!(pan_bytes.len(), bytes.len(), "same layout");
         assert_eq!(
-            &pan_bytes[pan_bytes.len() - 20..pan_bytes.len() - 16],
+            &pan_bytes[pan_bytes.len() - PAN_TO_END..pan_bytes.len() - (PAN_TO_END - F32)],
             &0.5_f32.to_le_bytes()
         );
         assert_eq!(
-            &pan_bytes[pan_bytes.len() - 16..pan_bytes.len() - 12],
+            &pan_bytes[pan_bytes.len() - (PAN_TO_END - F32)..pan_bytes.len() - POSE_TO_END],
             &(-0.25_f32).to_le_bytes()
         );
         assert_eq!(
-            &bytes[..bytes.len() - 20],
-            &pan_bytes[..pan_bytes.len() - 20]
+            &bytes[..bytes.len() - PAN_TO_END],
+            &pan_bytes[..pan_bytes.len() - PAN_TO_END]
         );
         assert_eq!(
             postcard::from_bytes::<SceneState>(&pan_bytes).expect("pan wire"),
@@ -415,7 +441,7 @@ mod tests {
             [0.0, 0.0, 0.0]
         );
         let bytes = postcard::to_allocvec(&plain).expect("plain wire");
-        assert_eq!(&bytes[bytes.len() - 12..], &[0_u8; 12]);
+        assert_eq!(&bytes[bytes.len() - POSE_TO_END..], &[0_u8; 12]);
 
         plain.stone_pose = [35.0, 120.5, 270.0];
         let posed = serde_json::to_string(&plain).expect("pose JSON");
@@ -430,12 +456,12 @@ mod tests {
         let pose_bytes = postcard::to_allocvec(&plain).expect("pose wire");
         assert_eq!(pose_bytes.len(), bytes.len(), "same layout");
         assert_eq!(
-            &pose_bytes[pose_bytes.len() - 12..pose_bytes.len() - 8],
+            &pose_bytes[pose_bytes.len() - POSE_TO_END..pose_bytes.len() - (POSE_TO_END - F32)],
             &35.0_f32.to_le_bytes()
         );
         assert_eq!(
-            &bytes[..bytes.len() - 12],
-            &pose_bytes[..pose_bytes.len() - 12]
+            &bytes[..bytes.len() - POSE_TO_END],
+            &pose_bytes[..pose_bytes.len() - POSE_TO_END]
         );
         assert_eq!(
             postcard::from_bytes::<SceneState>(&pose_bytes).expect("pose wire"),

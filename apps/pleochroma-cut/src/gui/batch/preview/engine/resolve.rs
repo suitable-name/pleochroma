@@ -102,17 +102,16 @@ pub(in crate::gui::batch::preview) fn resolve_design(
         });
     }
     let target_ri = target_ri_for_design(&full);
-    let chosen = {
-        let guard = ctx.db.lock().unwrap_or_else(PoisonError::into_inner);
-        catalogue_material(
-            &guard,
-            entry_id,
-            &resolved,
-            ctx.custom_materials,
-            ctx.material_candidates,
-            target_ri,
-        )
-    };
+    // The material pick traces rays, so `catalogue_material` takes the database lock itself, only
+    // for its reads and writes.
+    let chosen = catalogue_material(
+        ctx.db,
+        entry_id,
+        &resolved,
+        ctx.custom_materials,
+        ctx.material_candidates,
+        target_ri,
+    );
     let chosen = match chosen {
         Ok(Some(chosen)) => chosen,
         Ok(None) => return None,

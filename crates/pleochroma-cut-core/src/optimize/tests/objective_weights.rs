@@ -1,7 +1,27 @@
 //! Tests for [`super::super::objective`]'s [`ObjectiveWeights::score`] and
 //! [`ObjectiveWeights::score_with_yield`].
 
-use super::super::{ObjectiveComponents, ObjectiveWeights, display_score};
+use super::super::{
+    ObjectiveComponents, ObjectiveFidelity, ObjectiveWeights, display_score, evaluate_objective,
+    evaluate_objective_under,
+};
+use pleochroma::optics::{materials::GemMaterial, raytracer::LightingPreset};
+
+// --- evaluate_objective ---
+
+/// With no planes there is no stone: the tracer's stand-in figures (a poor, unmeasured stone)
+/// are not offered as a measurement at either fidelity.
+#[test]
+fn a_stone_with_no_planes_has_no_objective_figures() {
+    let material = GemMaterial::diamond();
+    for fidelity in [ObjectiveFidelity::Fast, ObjectiveFidelity::Full] {
+        assert_eq!(evaluate_objective(&[], &material, fidelity), None);
+        assert_eq!(
+            evaluate_objective_under(&[], &material, fidelity, LightingPreset::Daylight),
+            None
+        );
+    }
+}
 
 // --- ObjectiveWeights::score ---
 
@@ -63,6 +83,50 @@ fn score_only_depends_on_weight_ratios_not_absolute_scale() {
         ..ObjectiveWeights::default()
     };
     assert!((a.score(&components) - b.score(&components)).abs() < 1e-4);
+}
+
+/// A negative or non-finite weight counts as zero, so the score cannot be rewarded for the
+/// very component it is meant to penalise and stays inside the components' range.
+#[test]
+fn negative_and_non_finite_weights_count_as_zero() {
+    let components = ObjectiveComponents {
+        windowing_pct: 40.0,
+        extinction_pct: 10.0,
+        tilt_brilliance_pct: 50.0, // loss = 50.0
+    };
+    let only_extinction = ObjectiveWeights {
+        windowing: 0.0,
+        extinction: 3.0,
+        tilt_brilliance: 0.0,
+        ..ObjectiveWeights::default()
+    };
+    for bad in [-1.0_f32, f32::NEG_INFINITY, f32::NAN, f32::INFINITY] {
+        let weights = ObjectiveWeights {
+            windowing: bad,
+            ..only_extinction
+        };
+        let score = weights.score(&components);
+        assert_eq!(
+            score.to_bits(),
+            only_extinction.score(&components).to_bits(),
+            "windowing {bad}"
+        );
+        assert!(
+            (0.0..=100.0).contains(&score),
+            "windowing {bad} gave {score}"
+        );
+        let tone = ObjectiveWeights {
+            tone_weight: bad,
+            ..only_extinction
+        };
+        assert_eq!(
+            tone.score_with_tone(&components, 20.0, 90.0).to_bits(),
+            only_extinction
+                .score_with_tone(&components, 20.0, 90.0)
+                .to_bits(),
+            "tone_weight {bad}"
+        );
+    }
 }
 
 // --- display_score ---

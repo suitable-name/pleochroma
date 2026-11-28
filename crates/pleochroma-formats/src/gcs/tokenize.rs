@@ -145,10 +145,20 @@ fn parse_attrs(s: &str, line: usize) -> Result<Vec<(String, String)>, GcsParseEr
             i += 1;
         }
         let key = s[key_start..i].to_string();
-        while i < bytes.len() && bytes[i] != b'"' && bytes[i] != b'\'' {
+        // `key`, optional whitespace, `=`, optional whitespace, then a quote: anything
+        // else (a valueless or unquoted attribute) must not borrow the next
+        // attribute's value.
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
-        let Some(&quote) = bytes.get(i) else {
+        if bytes.get(i) != Some(&b'=') {
+            return Err(GcsParseError::MalformedAttribute { line, key });
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let Some(&quote) = bytes.get(i).filter(|&&b| b == b'"' || b == b'\'') else {
             return Err(GcsParseError::MalformedAttribute { line, key });
         };
         i += 1;

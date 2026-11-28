@@ -113,7 +113,7 @@ pub const ALLOW: &[(&str, &str)] = &[
     ),
     (
         "components/gem_viewport/problem_banner.slint|ProblemBanner|\"Recompute\"",
-        "long job: Recompute on the Live Render banner calls EditorModel.solve for the open design, like the stale badge below; the banner's state denies the label (states_popups::DENY_RECOMPUTE) and EditorModel.solve has a direct-invoke row",
+        "long job: Recompute on the problem banner under the picture's toolbar calls EditorModel.solve for the open design, like the stale badge below; the banner's state denies the label (states_popups::DENY_RECOMPUTE) and EditorModel.solve has a direct-invoke row",
     ),
     (
         "components/filter_panel.slint|FilterPanel|compute_now_touch",

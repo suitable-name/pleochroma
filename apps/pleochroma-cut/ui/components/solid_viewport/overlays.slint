@@ -1,0 +1,71 @@
+import { Theme } from "../../theme.slint";
+import { OpticalModel } from "../../models/optical.slint";
+import { ViewportModel } from "../../models/viewport.slint";
+import { SolidPreviewModel } from "../../models/solid_preview.slint";
+import { SettingsModel } from "../../models/settings.slint";
+import { PhysicscolorModel } from "../../models/physics_color.slint";
+import { InfoChip, PoseChip } from "../gem_viewport/view_parts.slint";
+
+// Small notes the design viewport draws over the picture, each mounted by `SolidViewportView`
+// (`components/solid_viewport.slint`) with explicit geometry.
+
+// The legend strip of the optical diagnostics, above the bottom row: what the layers on the
+// Path-Traced picture mean. The host sets `x`, `y` and `width`; it grows with its wrapped text
+// instead of clipping the second line in a narrow window.
+export component OpticalStrip inherits Rectangle {
+    height: max(64px, optical_strip.preferred-height);
+    background: Theme.surface-dialog;
+    optical_strip := VerticalLayout {
+        padding: 5px;
+        Text { text: OpticalModel.status + " | " + (OpticalModel.windowing ? "Cyan / Windowing; " : "") + (OpticalModel.extinction ? "magenta X Extinction; " : "") + (OpticalModel.brilliance ? "green dots Brilliance; " : "") + (OpticalModel.fire ? "gold Fire = dispersion potential (0-0.1 weighted degrees); " : "") + (OpticalModel.scintillation ? "white diamonds Scintillation = sparkle across views and neighbors" : ""); color: Theme.text-primary; wrap:word-wrap; }
+        Text { text: "Analytical light paths, ten-bounce estimate; absorption/scattering/advanced material effects are not reproduced."; color: Theme.text-primary; wrap:word-wrap; }
+    }
+}
+
+// The chips at the right, under the toolbar rows, each right-aligned: the stone stands in a Stone
+// Pose (one click stands it as designed), the selected custom material's color data is older than
+// this build's, and the Ray-Traced picture is an approximation. None of them in the Diagram, which
+// draws no posed stone. The host sets `x`, `y` and `width`.
+export component ViewportChips inherits VerticalLayout {
+    // The Ray-Traced disclaimer: in the "Approximate" chip's tooltip.
+    property <string> ray_note: "Ray-Traced is an approximation: one index per color chain and averaged color; no polarization, doubling, haze, zoning, edge rounding or diffuse frost light. Energy past the bounce limit is omitted."
+        + (ViewportModel.render_color_zone_swatches.length > 0 ? " This material's color pattern shows in Path-Traced views. Ray-Traced shows the base color." : "");
+
+    spacing: 6px;
+    alignment: start;
+
+    // The stone stands in a Stone Pose: one click stands it as designed.
+    if SettingsModel.stone_pose_chip != "" && SolidPreviewModel.view_mode != 3: HorizontalLayout {
+        alignment: end;
+        PoseChip {
+            text: SettingsModel.stone_pose_chip;
+            hint: "Stand the stone as designed";
+            clicked => { SettingsModel.stone_pose_reset(); }
+        }
+    }
+
+    // "color data updated": the selected custom material's physics recipe was built with older
+    // catalogue data than this build has. It still renders from its stored bands -- nothing is
+    // recolored silently; the Material Editor offers "Update to current data". Only in a build with
+    // the physics color editor (`physical-color`).
+    if PhysicscolorModel.ui_enabled && ViewportModel.selected_material_color_outdated && SolidPreviewModel.view_mode != 3: HorizontalLayout {
+        alignment: end;
+        InfoChip {
+            text: "Color Data Updated";
+            name: "Color data updated. This material's physics color recipe uses older color data.";
+            hint: "This material's physics color recipe uses older color data. It still renders from its stored color; open the Material Editor to update it.";
+            fill: Theme.surface-info;
+            edge: Theme.accent-cyan;
+        }
+    }
+
+    if SolidPreviewModel.ray_selected: HorizontalLayout {
+        alignment: end;
+        InfoChip {
+            text: "Approximate";
+            name: "Ray-Traced is approximate";
+            hint: root.ray_note;
+            edge: Theme.accent-amber;
+        }
+    }
+}

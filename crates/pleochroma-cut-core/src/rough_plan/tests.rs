@@ -25,6 +25,9 @@ impl Lcg {
     }
 }
 
+/// Lane counts below, at and above the work available in the small fixtures.
+pub(super) const LANES: [usize; 3] = [1, 3, 7];
+
 pub(super) fn random_designs(rng: &mut Lcg, n: usize) -> Vec<CandidateDesign> {
     (0..n)
         .map(|i| {
@@ -508,6 +511,25 @@ pub(super) fn assert_layout_geometry(
             }
         }
         volume += a.volume_mm3;
+        // The pose sits in the piece and has a scale: a sawn stone is centred in its piece, a
+        // fitted one lies inside its bounding box.
+        assert!(
+            a.pose.mm_per_unit.is_finite() && a.pose.mm_per_unit > 0.0,
+            "the pose's scale {}",
+            a.pose.mm_per_unit
+        );
+        for axis in 0..3 {
+            let centre = a.pose.center_mm[axis];
+            let (low, size) = (a.piece_origin_mm[axis], a.piece_size_mm[axis]);
+            if layout.exact_fit {
+                assert!(centre >= low - eps && centre <= low + size + eps);
+            } else {
+                assert!(
+                    (centre - 0.5f64.mul_add(size, low)).abs() <= eps * (1.0 + size),
+                    "a sawn stone is centred in its piece"
+                );
+            }
+        }
         for b in &layout.stones[i + 1..] {
             let apart = (0..3).any(|axis| {
                 let a_end = a.piece_origin_mm[axis] + a.piece_size_mm[axis];

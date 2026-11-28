@@ -2,6 +2,7 @@
 //! [`StreamEvent`]. Wire encode/decode for these lives in [`super::wire`].
 
 use crate::{
+    framing::MAX_FRAME_LEN,
     messages::{
         encoding::{DisplayEncoding, PayloadEncoding},
         hello::RenderCapability,
@@ -9,6 +10,18 @@ use crate::{
     radiance::EncodedPayload,
 };
 use serde::{Deserialize, Serialize};
+
+/// The largest payload of a `BATCH_ITEM_DONE`: one finished picture as PNG (256 MiB, half the
+/// frame cap, above the 8-bit RGBA size of any picture a worker renders).
+pub const MAX_BATCH_PICTURE_LEN: u32 = MAX_FRAME_LEN / 2;
+
+/// The largest payload of a `LIVE_PASS`: 4 Mi live pixels of 24 bytes (the most one
+/// `LivePassRequest` may name, see `crate::messages::live_pass`).
+pub const MAX_LIVE_PASS_PAYLOAD_LEN: u32 = 4 * 1024 * 1024 * 24;
+
+/// The largest payload of a `BEAM_TILES`: 4 Mi pixels of 16 bytes (the most one
+/// `BeamTileRequest` may name, see `crate::messages::beam_tiles`).
+pub const MAX_BEAM_TILES_PAYLOAD_LEN: u32 = 4 * 1024 * 1024 * 16;
 
 /// A payload length as the `u32` the stream headers carry. Frames are far below 4 GiB
 /// (the framing layer caps a frame well under that), so a larger payload is a bug.
@@ -46,7 +59,8 @@ const fn payload_len_u32(len: usize) -> u32 {
 /// `payload_len` is the ON-WIRE size of the payload frame that follows (what
 /// `framing::MAX_FRAME_LEN` bounds); `raw_len` is the decoded size, which must equal
 /// `width * height * 12` for the receiver's own frame size -- see
-/// `crate::radiance::payload`.
+/// `crate::radiance::payload`. `width` and `height` state that size: a receiver refuses a
+/// frame whose size differs from the one it accumulates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrameHeader {
     /// The request this delta belongs to.
@@ -62,17 +76,24 @@ pub struct FrameHeader {
     pub encoding: PayloadEncoding,
     /// Size in bytes of the payload once decoded.
     pub raw_len: u32,
+    /// Width in pixels of the picture this delta is a sum for. `raw_len` is `width * height *
+    /// 12`.
+    pub width: u32,
+    /// Height in pixels of the picture this delta is a sum for.
+    pub height: u32,
 }
 
 impl FrameHeader {
     /// Builds a header for a RAW payload whose `payload_len`/`raw_len` are derived from
     /// `xyz_bytes`, so they can never disagree with the payload it's paired with in
-    /// [`super::wire::write_frame_message`].
+    /// [`super::wire::write_stream_event`]. `width` and `height` are the picture size the
+    /// payload is a sum for.
     #[must_use]
-    pub const fn for_payload(
+    pub const fn for_payload_sized(
         request_id: u32,
         first_sample: u32,
         samples: u32,
+        (width, height): (u32, u32),
         xyz_bytes: &[u8],
     ) -> Self {
         Self {
@@ -82,16 +103,19 @@ impl FrameHeader {
             payload_len: payload_len_u32(xyz_bytes.len()),
             encoding: PayloadEncoding::Raw,
             raw_len: payload_len_u32(xyz_bytes.len()),
+            width,
+            height,
         }
     }
 
     /// Builds a header for an already-encoded payload (see
-    /// [`crate::radiance::payload::PayloadEncoder::encode`]).
+    /// [`crate::radiance::payload::PayloadEncoder::encode`]) of a `width x height` picture.
     #[must_use]
-    pub const fn for_encoded(
+    pub const fn for_encoded_sized(
         request_id: u32,
         first_sample: u32,
         samples: u32,
+        (width, height): (u32, u32),
         encoded: &EncodedPayload<'_>,
     ) -> Self {
         Self {
@@ -101,6 +125,8 @@ impl FrameHeader {
             payload_len: payload_len_u32(encoded.bytes.len()),
             encoding: encoded.encoding,
             raw_len: encoded.raw_len,
+            width,
+            height,
         }
     }
 }
@@ -134,7 +160,7 @@ pub struct PreviewHeader {
 impl PreviewHeader {
     /// Builds a header for a RAW payload whose `payload_len`/`raw_len` are derived from
     /// `xyz_bytes`, so they can never disagree with the payload it's paired with in
-    /// [`super::wire::write_preview_message`].
+    /// [`super::wire::write_stream_event`].
     #[must_use]
     pub const fn for_payload(
         request_id: u32,
@@ -155,7 +181,7 @@ impl PreviewHeader {
     }
 
     /// Builds a header for an already-encoded payload, like
-    /// [`FrameHeader::for_encoded`].
+    /// [`FrameHeader::for_encoded_sized`].
     #[must_use]
     pub const fn for_encoded(
         request_id: u32,
@@ -375,7 +401,7 @@ pub struct Cancel {
 ///
 /// See the module doc comment for why variant ORDER here is load-bearing across
 /// differently-`cfg`-feature-flagged builds: every variant after `Library` is
-/// `render`-gated and appended in order (indices 2 to 12).
+/// `render`-gated and appended in order (indices 2 to 13).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ClientMessage {
     /// `-> CANCEL` for one request.
@@ -451,6 +477,11 @@ pub enum ClientMessage {
     /// [`StreamEvent::BeamTiles`]. Boxed like the requests. `render`-feature only (index 12).
     #[cfg(feature = "render")]
     BeamTileRequest(Box<crate::messages::beam_tiles::BeamTileRequest>),
+    /// `-> RI_RANGE`: one design's traced refractive-index range -- see
+    /// [`crate::messages::ri_range`]. The reply is one [`crate::messages::RiRangeResponse`], not a
+    /// [`StreamEvent`]. Boxed like the requests. `render`-feature only (index 13).
+    #[cfg(feature = "render")]
+    RiRangeRequest(Box<crate::messages::ri_range::RiRangeRequest>),
 }
 
 /// Delivery statistics reported on [`Done`].
@@ -471,7 +502,6 @@ pub struct Stats {
     /// Samples of a `FinalImageRequest`'s viewer-reserved range this server
     /// rendered ITSELF because the `CONTRIBUTION` did not arrive in time (or was
     /// invalid). `0` otherwise, and for every `RENDER`.
-    #[serde(default)]
     pub reclaimed_samples: u32,
 }
 
@@ -513,10 +543,8 @@ pub struct ErrorMsg {
     /// Human-readable detail.
     pub message: String,
     /// The request this error concerns, when it concerns exactly one -- see the struct
-    /// doc comment. `#[serde(default)]` is cosmetic here: `postcard` decodes fields
-    /// positionally, and the `HELLO` gate refuses a `protocol_version` mismatch before any
-    /// message shaped by it crosses the wire.
-    #[serde(default)]
+    /// doc comment. `postcard` decodes fields positionally, and the `HELLO` gate refuses a
+    /// `protocol_version` mismatch before any message shaped by it crosses the wire.
     pub request_id: Option<u32>,
 }
 
@@ -527,8 +555,9 @@ pub struct ErrorMsg {
 /// plus the connection-level events (`Pong`, `CapabilityChanged`) and the 8-bit
 /// picture events.
 ///
-/// `Frame`, `Preview`, `DisplayFrame` and `FinalImage` carry only the small header
-/// here; the payload that goes with each follows as a second, separate raw frame -- see
+/// `Frame`, `Preview`, `DisplayFrame`, `FinalImage`, `BatchItemDone`, `LivePass` and
+/// `BeamTiles` carry only the small header here; the payload that goes with each follows as
+/// a second, separate raw frame -- see
 /// [`super::wire::write_stream_event`]/[`super::wire::read_stream_event`], the sole way
 /// these variants are meant to go over the wire, and [`Self::payload_len`]. Variant
 /// order is wire-load-bearing; append only.
@@ -563,7 +592,10 @@ pub enum StreamEvent {
     FinalImage(FinalImageHeader),
     /// `<- CAPABILITY_CHANGED`: the server's render capacity changed since
     /// `WELCOME` (a coordinator gained its first joined worker, or lost its last). Sent
-    /// between requests, never inside one. Not epoch-gated. `render` is what
+    /// between stream requests, never inside one, and only on a connection that has made a
+    /// stream request (`RENDER`, `FINAL_IMAGE_REQUEST`, a batch): a library session or a
+    /// connection used for one-shot requests never receives it, so it can never arrive in
+    /// place of one of their single replies. Not epoch-gated. `render` is what
     /// `WELCOME.render` would say now.
     CapabilityChanged {
         /// The server's current render capability.
@@ -615,6 +647,34 @@ impl StreamEvent {
             Self::BatchItemDone(h) => Some(h.payload_len),
             Self::LivePass(h) => Some(h.payload_len),
             Self::BeamTiles(h) => Some(h.payload_len),
+            Self::Progress(_)
+            | Self::Preparing(_)
+            | Self::Done(_)
+            | Self::Error(_)
+            | Self::Pong { .. }
+            | Self::CapabilityChanged { .. }
+            | Self::NeedAsset { .. }
+            | Self::BatchItemProgress(_)
+            | Self::BatchItemFailed(_)
+            | Self::BatchDone(_) => None,
+        }
+    }
+
+    /// The largest payload frame this variant may declare, or `None` for a variant that
+    /// carries no payload. A reader refuses a header over it before reading the frame.
+    ///
+    /// Radiance and picture payloads may reach [`MAX_FRAME_LEN`]; a batch picture is bounded
+    /// by [`MAX_BATCH_PICTURE_LEN`]; a live pass by [`MAX_LIVE_PASS_PAYLOAD_LEN`] and beam tiles by
+    /// [`MAX_BEAM_TILES_PAYLOAD_LEN`], the sizes of their largest legal requests.
+    #[must_use]
+    pub const fn max_payload_len(&self) -> Option<u32> {
+        match self {
+            Self::Frame(_) | Self::Preview(_) | Self::DisplayFrame(_) | Self::FinalImage(_) => {
+                Some(MAX_FRAME_LEN)
+            }
+            Self::BatchItemDone(_) => Some(MAX_BATCH_PICTURE_LEN),
+            Self::LivePass(_) => Some(MAX_LIVE_PASS_PAYLOAD_LEN),
+            Self::BeamTiles(_) => Some(MAX_BEAM_TILES_PAYLOAD_LEN),
             Self::Progress(_)
             | Self::Preparing(_)
             | Self::Done(_)

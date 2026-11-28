@@ -12,8 +12,8 @@
 //! Only [`ShapeClass::Round`] carries shape-specific windows: the round brilliant
 //! is the only shape with verified, closing templates (see [`crate::templates`]).
 //! Every other [`ShapeClass`] falls back to the same generic "widely published
-//! lapidary rule of thumb" windows that [`MaterialClass::Mid`]/[`MaterialClass::Low`]
-//! use for Round. This crate has no cushion, oval, step or trillion reference data,
+//! lapidary rule of thumb" windows that [`MaterialClass::Mid`] (and [`MaterialClass::Low`],
+//! except for the pavilion angle, which needs a higher window) use for Round. This crate has no cushion, oval, step or trillion reference data,
 //! so those shapes must not be presented as if it did. See each table entry's
 //! `source` field for its citation.
 //!
@@ -21,6 +21,8 @@
 //! inside `[min, max]` is [`Verdict::Within`]; a value within `near_margin` of
 //! either bound (but outside it) is [`Verdict::Near`]; anything further is
 //! [`Verdict::Outside`]. [`classify`] implements exactly that.
+
+use crate::optics_hints::{SAFE_MARGIN_DEG, critical_angle_deg};
 
 /// The faceting style a design's schedule was authored for -- decides which
 /// reference window row [`table_percent_window`] and friends look up.
@@ -64,13 +66,14 @@ pub enum MaterialClass {
 impl MaterialClass {
     /// Classifies `n_d` into a [`MaterialClass`] band. The two boundaries
     /// (1.6, 1.8) match the `Low`/`Mid`/`High` cutoffs documented on
-    /// [`MaterialClass`]'s own variants; `n_d` is read as-is with no domain
-    /// check (the same "every real caller's
-    /// `n` traces back to a resolved material" assumption
-    /// [`crate::optics_hints`] documents).
+    /// [`MaterialClass`]'s own variants. A non-finite `n_d` has no band of its own
+    /// and reads as `Mid`, the generic lapidary band, rather than as `High` (which
+    /// is what two failed comparisons would otherwise give for `NaN`).
     #[must_use]
-    pub fn from_ri(n_d: f64) -> Self {
-        if n_d < 1.6 {
+    pub const fn from_ri(n_d: f64) -> Self {
+        if !n_d.is_finite() {
+            Self::Mid
+        } else if n_d < 1.6 {
             Self::Low
         } else if n_d < 1.8 {
             Self::Mid
@@ -149,16 +152,23 @@ struct Entry {
 /// The reference-window table: a linear `const` slice scanned by [`window_for`]. Kept
 /// out of a `HashMap` so the decision path stays deterministic.
 ///
-/// [`ShapeClass::Round`] carries three material-specific rows per metric
-/// (diamond's own published AGS/GIA "Excellent" round-brilliant ranges for
-/// [`MaterialClass::High`]; the widely published colored-stone lapidary rule
-/// of thumb, 40-43 degrees pavilion / 30-40 degrees crown, for
-/// [`MaterialClass::Low`]/[`MaterialClass::Mid`]). Every other shape class
-/// reuses the SAME lapidary rule-of-thumb rows regardless of material band --
-/// see this module's own top doc comment for why.
+/// [`ShapeClass::Round`] carries material-specific rows per metric: the
+/// diamond round-brilliant windows for [`MaterialClass::High`] (every index of
+/// 1.8 and above, which is why the reasons name "index 1.8 and above" and not only
+/// diamond); the widely published colored-stone lapidary rule of thumb (30-40
+/// degrees crown) for [`MaterialClass::Mid`]; and for [`MaterialClass::Low`] the same
+/// rule of thumb except the pavilion angle, which must clear the higher critical
+/// angle of a low-index stone. Every other shape class reuses the SAME lapidary
+/// rule-of-thumb rows regardless of material band (the `Low` pavilion row for a low
+/// index) -- see this module's own top doc comment for why.
+///
+/// The `High` rows are a working table near the commonly quoted ideal-cut figures for a
+/// round brilliant diamond, not the limits of one grading chart: the pavilion range is the
+/// published GIA round-brilliant "Excellent" pavilion-angle range, and the table and crown
+/// ranges are narrower than the grading ranges.
 const WINDOWS: &[Entry] = &[
-    // --- Round, High RI (diamond): AGS/GIA published "Excellent"/"Ideal"
-    // round-brilliant ranges. ---
+    // --- Round, High RI (diamond and every index of 1.8 and above): commonly quoted
+    // ideal-cut round-brilliant ranges. ---
     Entry {
         shape: ShapeClass::Round,
         material: MaterialClass::High,
@@ -167,8 +177,8 @@ const WINDOWS: &[Entry] = &[
             min: 53.0,
             max: 58.0,
             near_margin: 3.0,
-            reason: "AGS/GIA \"Excellent\" round-brilliant table range for diamond.",
-            source: "AGS/GIA published round-brilliant proportion ranges (diamond).",
+            reason: "Commonly quoted ideal-cut table range for a diamond round brilliant (index 1.8 and above).",
+            source: "Working range near the ideal-cut table figures AGS and GIA publish for a round brilliant diamond; narrower than a grading chart's limits.",
         },
     },
     Entry {
@@ -179,8 +189,8 @@ const WINDOWS: &[Entry] = &[
             min: 34.0,
             max: 35.0,
             near_margin: 2.0,
-            reason: "AGS/GIA \"Excellent\" round-brilliant crown-angle range for diamond.",
-            source: "AGS/GIA published round-brilliant proportion ranges (diamond).",
+            reason: "Commonly quoted ideal-cut crown-angle range for a diamond round brilliant (index 1.8 and above).",
+            source: "Working range near the ideal-cut crown-angle figures AGS and GIA publish for a round brilliant diamond; narrower than a grading chart's limits.",
         },
     },
     Entry {
@@ -191,8 +201,8 @@ const WINDOWS: &[Entry] = &[
             min: 40.6,
             max: 41.8,
             near_margin: 1.5,
-            reason: "AGS/GIA \"Excellent\" round-brilliant pavilion-angle range for diamond.",
-            source: "AGS/GIA published round-brilliant proportion ranges (diamond).",
+            reason: "Published round-brilliant pavilion-angle range for a diamond (index 1.8 and above).",
+            source: "GIA round-brilliant cut-grade pavilion-angle range for the Excellent grade (40.6 to 41.8 degrees).",
         },
     },
     Entry {
@@ -203,8 +213,8 @@ const WINDOWS: &[Entry] = &[
             min: 59.0,
             max: 62.6,
             near_margin: 3.0,
-            reason: "AGS/GIA \"Excellent\" round-brilliant total-depth range for diamond.",
-            source: "AGS/GIA published round-brilliant proportion ranges (diamond).",
+            reason: "Commonly quoted ideal-cut total-depth range for a diamond round brilliant (index 1.8 and above).",
+            source: "Working range near the ideal-cut total-depth figures AGS and GIA publish for a round brilliant diamond; not one grading chart's limits.",
         },
     },
     Entry {
@@ -215,13 +225,28 @@ const WINDOWS: &[Entry] = &[
             min: 1.5,
             max: 4.5,
             near_margin: 2.0,
-            reason: "AGS/GIA thin-to-slightly-thick girdle range for diamond.",
-            source: "AGS/GIA published round-brilliant proportion ranges (diamond).",
+            reason: "Thin-to-slightly-thick girdle range for a diamond round brilliant (index 1.8 and above).",
+            source: "Working range for a thin-to-slightly-thick girdle, as AGS and GIA describe it for a round brilliant diamond; not one grading chart's limits.",
         },
     },
-    // --- Round, Low/Mid RI (colored stones): widely published lapidary rule
-    // of thumb. Both bands share the same numbers -- the rule of thumb does
-    // not distinguish within this range. ---
+    // --- Round, Low RI (quartz, glass, opal, fluorite): the pavilion must clear the
+    // critical angle of these stones (about 40 degrees for quartz, 44 for fluorite), so the
+    // lapidary 40-43 degree rule of the colored stones does not apply to it. The other
+    // metrics use the Mid rows. ---
+    Entry {
+        shape: ShapeClass::Round,
+        material: MaterialClass::Low,
+        metric: Metric::PavilionAngle,
+        window: ProportionWindow {
+            min: 42.5,
+            max: 45.5,
+            near_margin: 2.0,
+            reason: "Pavilion angle above the critical angle of a low-index stone (quartz 40.4, glass 41.8, opal 43.6 degrees) plus a margin.",
+            source: "Critical angle asin(1/n) plus the 2 degree safe margin of optics_hints, for the index range below 1.6; use the index-aware verdict for a specific stone.",
+        },
+    },
+    // --- Round, Mid RI (colored stones): widely published lapidary rule
+    // of thumb. ---
     Entry {
         shape: ShapeClass::Round,
         material: MaterialClass::Mid,
@@ -284,16 +309,20 @@ const WINDOWS: &[Entry] = &[
     },
 ];
 
-/// The reference window for `shape`/`material`/`metric`, or `None` when this
-/// table carries no row for that exact combination.
+/// The reference window for `shape`/`material`/`metric`.
+///
+/// `None` only when the table lacks
+/// the generic [`ShapeClass::Round`]/[`MaterialClass::Mid`] row for `metric` that every
+/// lookup falls back to, which it never does: every metric has one.
 ///
 /// Fallback order (documented, not silent): an exact `(shape, material)` row
-/// first; failing that, [`ShapeClass::Round`]'s own [`MaterialClass::Mid`] row
+/// first; failing that, for [`MaterialClass::Low`] the [`ShapeClass::Round`] `Low` row for the
+/// same metric (the pavilion angle of a low-index stone, which must clear its critical
+/// angle); failing that, [`ShapeClass::Round`]'s own [`MaterialClass::Mid`] row
 /// for the same metric -- the generic lapidary rule of thumb every non-Round
-/// shape and every non-High material uses, per this module's own top doc
-/// comment. [`MaterialClass::Low`] deliberately maps to the SAME `Mid` rows
-/// (the rule of thumb does not distinguish the two bands); only
-/// [`MaterialClass::High`] on [`ShapeClass::Round`] has its own dedicated row.
+/// shape and every other material uses, per this module's own top doc
+/// comment. Only [`MaterialClass::High`] on [`ShapeClass::Round`] has its own dedicated
+/// rows for every metric.
 #[must_use]
 pub fn window_for(
     shape: ShapeClass,
@@ -303,6 +332,14 @@ pub fn window_for(
     WINDOWS
         .iter()
         .find(|e| e.shape == shape && e.material == material && e.metric == metric)
+        .or_else(|| {
+            WINDOWS.iter().find(|e| {
+                material == MaterialClass::Low
+                    && e.shape == ShapeClass::Round
+                    && e.material == MaterialClass::Low
+                    && e.metric == metric
+            })
+        })
         .or_else(|| {
             WINDOWS.iter().find(|e| {
                 e.shape == ShapeClass::Round
@@ -318,6 +355,9 @@ pub fn window_for(
 /// Looks up `metric`'s window for `shape`/`material` (via [`window_for`]) and
 /// classifies `value` against it. `None` only when [`window_for`] finds nothing,
 /// which cannot happen while the `Round`/`Mid` fallback rows exist for every metric.
+///
+/// The band alone cannot know a stone's critical angle: for a pavilion angle use
+/// [`verdict_for_index`], which does.
 #[must_use]
 pub fn verdict_for(
     shape: ShapeClass,
@@ -327,6 +367,37 @@ pub fn verdict_for(
 ) -> Option<(Verdict, &'static ProportionWindow)> {
     let window = window_for(shape, material, metric)?;
     Some((classify(value, window), window))
+}
+
+/// [`verdict_for`] for a stone of refractive index `n_d`: the band is
+/// [`MaterialClass::from_ri`] of it, and a pavilion-angle window is raised above the stone's
+/// own critical angle.
+///
+/// The pavilion window starts at least [`SAFE_MARGIN_DEG`] degrees over `asin(1 / n_d)`: a
+/// window whose lower bound is lower is moved up to that, and its upper bound moves up with
+/// it by the same amount, so a pavilion that windows is never `Within`. The other metrics
+/// are [`verdict_for`]'s. The window is returned by value because it can be this stone's own.
+#[must_use]
+pub fn verdict_for_index(
+    shape: ShapeClass,
+    n_d: f64,
+    metric: Metric,
+    value: f64,
+) -> Option<(Verdict, ProportionWindow)> {
+    let mut window = *window_for(shape, MaterialClass::from_ri(n_d), metric)?;
+    if metric == Metric::PavilionAngle && n_d.is_finite() && n_d > 1.0 {
+        let floor = critical_angle_deg(n_d) + SAFE_MARGIN_DEG;
+        if window.min < floor {
+            let shift = floor - window.min;
+            window = ProportionWindow {
+                min: floor,
+                max: window.max + shift,
+                reason: "Pavilion window raised above the critical angle of this stone's index.",
+                ..window
+            };
+        }
+    }
+    Some((classify(value, &window), window))
 }
 
 #[cfg(test)]
@@ -392,6 +463,67 @@ mod tests {
         let (shallow, _) =
             verdict_for(ShapeClass::Round, material, Metric::PavilionAngle, 38.0).unwrap();
         assert_eq!(shallow, Verdict::Outside);
+    }
+
+    /// A pavilion has to clear the critical angle of its stone: a 41-degree pavilion in
+    /// glass (critical angle 41.8) windows and must not read as `Within`, by the class alone
+    /// or by the stone's own index; quartz at 43 and fluorite at 47 are fine.
+    #[test]
+    fn a_low_index_pavilion_is_judged_against_the_critical_angle() {
+        let low = MaterialClass::from_ri(1.50);
+        assert_eq!(low, MaterialClass::Low);
+        let (by_class, _) = verdict_for(ShapeClass::Round, low, Metric::PavilionAngle, 41.0)
+            .expect("every metric has a window");
+        assert_ne!(by_class, Verdict::Within);
+        let (glass, window) =
+            verdict_for_index(ShapeClass::Round, 1.50, Metric::PavilionAngle, 41.0)
+                .expect("every metric has a window");
+        assert_eq!(glass, Verdict::Outside);
+        assert!(window.min >= critical_angle_deg(1.50) + SAFE_MARGIN_DEG - 1e-9);
+        let (quartz, _) = verdict_for_index(ShapeClass::Round, 1.544, Metric::PavilionAngle, 43.0)
+            .expect("every metric has a window");
+        assert_eq!(quartz, Verdict::Within);
+        let (fluorite_low, _) =
+            verdict_for_index(ShapeClass::Round, 1.434, Metric::PavilionAngle, 45.0)
+                .expect("every metric has a window");
+        assert_eq!(fluorite_low, Verdict::Near);
+        let (fluorite, _) =
+            verdict_for_index(ShapeClass::Round, 1.434, Metric::PavilionAngle, 47.0)
+                .expect("every metric has a window");
+        assert_eq!(fluorite, Verdict::Within);
+        // A non-Round shape uses the same low-index pavilion row.
+        let (cushion, _) = verdict_for(ShapeClass::CushionOval, low, Metric::PavilionAngle, 41.0)
+            .expect("every metric has a window");
+        assert_ne!(cushion, Verdict::Within);
+    }
+
+    /// The index-aware verdict leaves every window the stone clears as it is: diamond and
+    /// sapphire read exactly as the band does, and the other metrics are not touched.
+    #[test]
+    fn the_index_aware_verdict_agrees_with_the_band_where_the_critical_angle_is_cleared() {
+        for (n, value) in [(2.417, 41.2), (1.76, 41.0), (1.76, 38.0)] {
+            let class = MaterialClass::from_ri(n);
+            let (by_class, window) =
+                verdict_for(ShapeClass::Round, class, Metric::PavilionAngle, value).unwrap();
+            let (by_index, own) =
+                verdict_for_index(ShapeClass::Round, n, Metric::PavilionAngle, value).unwrap();
+            assert_eq!(by_class, by_index, "n={n} value={value}");
+            assert!((window.min - own.min).abs() < 1e-12 && (window.max - own.max).abs() < 1e-12);
+        }
+        let (crown, _) =
+            verdict_for_index(ShapeClass::Round, 1.50, Metric::CrownAngle, 34.5).unwrap();
+        assert_eq!(crown, Verdict::Within);
+    }
+
+    /// A non-finite index has no band: it reads as the generic one, not as `High`.
+    #[test]
+    fn a_non_finite_index_reads_as_the_generic_band() {
+        assert_eq!(MaterialClass::from_ri(f64::NAN), MaterialClass::Mid);
+        assert_eq!(MaterialClass::from_ri(f64::INFINITY), MaterialClass::Mid);
+        assert_eq!(
+            MaterialClass::from_ri(f64::NEG_INFINITY),
+            MaterialClass::Mid
+        );
     }
 
     /// Every non-Round shape falls back to the generic Round/Mid lapidary

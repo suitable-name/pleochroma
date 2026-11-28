@@ -43,8 +43,6 @@ pub enum Command {
     Snapshot,
     /// Design > Compare to snapshot.
     Compare,
-    /// The Render tab.
-    LiveRender,
     /// The Solid view's Snap pill.
     Snap,
     /// The Solid view's Slice pill.
@@ -57,7 +55,7 @@ pub enum Command {
 
 impl Command {
     /// Every command, in the order of the desktop's table.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 13] = [
         Self::Solve,
         Self::Undo,
         Self::Duplicate,
@@ -67,7 +65,6 @@ impl Command {
         Self::AdoptAll,
         Self::Snapshot,
         Self::Compare,
-        Self::LiveRender,
         Self::Snap,
         Self::Slice,
         Self::Shortcuts,
@@ -87,7 +84,6 @@ impl Command {
             Self::AdoptAll => CMD_ADOPT_ALL,
             Self::Snapshot => "solve.snapshot",
             Self::Compare => CMD_COMPARE,
-            Self::LiveRender => "view.live_render",
             Self::Snap => "view.snap",
             Self::Slice => "view.slice",
             Self::Shortcuts => "help.shortcuts",
@@ -101,7 +97,7 @@ impl Command {
         Self::ALL.into_iter().find(|command| command.id() == id)
     }
 
-    /// The lesson event the page itself reports once it has done this command, for the three
+    /// The lesson event the page itself reports once it has done this command, for the two
     /// commands that are plain view toggles with nothing to wait for.
     ///
     /// The other commands report from the place their action succeeds (a solve finishing, a
@@ -109,7 +105,6 @@ impl Command {
     #[must_use]
     pub const fn reported_event(self) -> Option<&'static str> {
         match self {
-            Self::LiveRender => Some(viewing_events::LIVE_RENDER_OPENED),
             Self::Snap => Some(viewing_events::SNAP_TOGGLED),
             Self::Slice => Some(viewing_events::SLICE_STARTED),
             _ => None,
@@ -420,10 +415,7 @@ mod tests {
             .into_iter()
             .filter(|command| command.reported_event().is_some())
             .collect();
-        assert_eq!(
-            reporting,
-            [Command::LiveRender, Command::Snap, Command::Slice]
-        );
+        assert_eq!(reporting, [Command::Snap, Command::Slice]);
         for command in reporting {
             let name = command.reported_event().expect("filtered above");
             assert!(EVENTS.contains(&name), "{name} is not a lesson event");

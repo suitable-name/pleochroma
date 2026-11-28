@@ -120,7 +120,7 @@ pub(super) fn label_rows(ticks: &[(f64, usize)]) -> Vec<Option<usize>> {
         .iter()
         .map(|&(x, chars)| {
             let start = x + LABEL_INDENT_PX;
-            let end = start + count_f64(chars) * LABEL_CHAR_PX;
+            let end = count_f64(chars).mul_add(LABEL_CHAR_PX, start);
             let row = last.iter().position(|slot| {
                 slot.is_none_or(|(prev_start, prev_end)| {
                     start >= prev_end + LABEL_GAP_PX && start >= prev_start + MIN_LABEL_START_GAP_PX
@@ -134,7 +134,7 @@ pub(super) fn label_rows(ticks: &[(f64, usize)]) -> Vec<Option<usize>> {
 
 /// The width of a chip with `text`, in pixels (an estimate: the layout wraps by it).
 pub(super) fn chip_width_px(text: &str) -> f64 {
-    count_f64(text.chars().count()) * CHIP_CHAR_PX + CHIP_PAD_PX
+    count_f64(text.chars().count()).mul_add(CHIP_CHAR_PX, CHIP_PAD_PX)
 }
 
 /// A small count as a float (character counts are far below 2^52).
@@ -254,8 +254,9 @@ mod tests {
 
     #[test]
     fn labels_use_the_first_free_row_and_fold_when_every_row_is_taken() {
-        // Five names 10 px apart: four rows, the fifth is folded.
-        let crowded: Vec<(f64, usize)> = (0..5).map(|i| (f64::from(i) * 10.0, 6)).collect();
+        // Five eight-character names (40 px wide) 10 px apart: the first ends at 43 px, so the
+        // fifth, starting at 43 px, needs 49 px in row 0 and is behind every row: it is folded.
+        let crowded: Vec<(f64, usize)> = (0..5).map(|i| (f64::from(i) * 10.0, 8)).collect();
         assert_eq!(
             label_rows(&crowded),
             vec![Some(0), Some(1), Some(2), Some(3), None]
@@ -282,7 +283,7 @@ mod tests {
         assert_eq!(wrap_rows(&widths, 210.0), vec![vec![0, 1], vec![2, 3]]);
         // A chip wider than the row still gets a row.
         assert_eq!(wrap_rows(&[300.0], 100.0), vec![vec![0]]);
-        assert!(wrap_rows(&[], 100.0).is_empty());
+        assert_eq!(wrap_rows(&[], 100.0), [] as [Vec<usize>; 0]);
     }
 
     #[test]

@@ -19,6 +19,16 @@ use crate::optics::{
 };
 use glam::Vec3;
 
+/// The already-resolved eigenmode selection [`super::dispatch::apply_partial_fresnel_bounce`]
+/// passes down into [`apply_refract_bounce`]: which mode this path's transmission event
+/// represents, and (when the caller found a meaningful polarization frame) that mode's
+/// own doubled azimuth for [`apply_refract_channel`]'s eigenmode projection.
+#[derive(Clone, Copy)]
+pub(super) struct RefractSelection {
+    pub(super) use_extraordinary: bool,
+    pub(super) entry_mode_azimuth2: Option<(f32, f32)>,
+}
+
 /// Partial Fresnel Reflection & Refraction via Stokes-Mueller Polarized Wave Transport
 /// -- the reflect half. Which branch is taken (reflect vs. transmit) is decided once,
 /// from the hero's `r_unpol`, driving the single shared geometric path; each channel
@@ -30,7 +40,7 @@ use glam::Vec3;
 /// [`super::geometry::poynting_dir_for_mode`] and sets `current_ray.origin` itself.
 ///
 /// `tables` is the render's optics lookup tables (`None`, the default, computes the reflection
-/// amplitudes by the closed forms, bit for bit as before the tables existed).
+/// amplitudes by the closed forms).
 #[expect(
     clippy::similar_names,
     reason = "r_s_k/r_p_k are the established s/p polarisation Fresnel names"
@@ -111,16 +121,6 @@ pub(super) struct RefractBounceOutcome {
 /// contribution are dropped to exactly 0, not merely down-weighted -- required for
 /// unbiasedness, confirmed by a two-channel Fresnel Monte Carlo cross-check (see
 /// `two_channel_dispersive_termination_monte_carlo_is_unbiased_under_alternating_hero`).
-/// The already-resolved eigenmode selection [`super::dispatch::apply_partial_fresnel_bounce`]
-/// passes down into [`apply_refract_bounce`]: which mode this path's transmission event
-/// represents, and (when the caller found a meaningful polarization frame) that mode's
-/// own doubled azimuth for [`apply_refract_channel`]'s eigenmode projection.
-#[derive(Clone, Copy)]
-pub(super) struct RefractSelection {
-    pub(super) use_extraordinary: bool,
-    pub(super) entry_mode_azimuth2: Option<(f32, f32)>,
-}
-
 pub(super) fn apply_refract_bounce(
     bctx: &BounceContext<'_, '_>,
     r_unpol: f32,
@@ -223,7 +223,13 @@ pub(super) fn apply_refract_bounce(
     // An interior dispersive event (an entry into the gem) narrows every channel's MIS
     // family; the exit event never does -- see `narrow_compat`'s doc comment.
     if exit_event.exit.enabled && !inside_gem {
-        narrow_compat(&mut exit_event.exit.compat, &dirs, ctx.hero_idx, hero_match);
+        narrow_compat(
+            &mut exit_event.exit.compat,
+            &dirs,
+            ctx.hero_idx,
+            hero_match,
+            exit_event.exit.direction_match,
+        );
     }
 
     RefractBounceOutcome {
@@ -271,9 +277,9 @@ fn compute_channel_refraction_geometry(
     let &RefractDecision {
         entering_anisotropic,
         use_extraordinary,
+        final_refr_dir,
         ..
     } = decision;
-    let material = bctx.ctx.material;
     let c_axis = bctx.ctx.c_axis;
 
     let n1k = geo.n1_ch[k];
@@ -317,14 +323,20 @@ fn compute_channel_refraction_geometry(
     let final_dir_k = if let (true, Some(ind_k)) =
         (entering_anisotropic && geo.is_biaxial, cache.biaxial_ch[k])
     {
-        ind_k.mode_poynting_dir(refr_wave_dir_k, use_extraordinary)
+        if k == bctx.ctx.hero_idx {
+            // The hero's own walk-off is the shared hero-driven direction: the same indicatrix
+            // (`cache.hero_indicatrix` is `biaxial_ch[hero_idx]`) at the same wave normal, which
+            // `n_biax_a_ch[hero_idx]`/`n_biax_b_ch[hero_idx]` (the hero values) make bit-identical.
+            final_refr_dir
+        } else {
+            ind_k.mode_poynting_dir(refr_wave_dir_k, use_extraordinary)
+        }
     } else if entering_anisotropic && use_extraordinary {
-        let n_e_k = material.extraordinary_index_at(bctx.ctx.lambdas[k], geo.n_o_ch[k]);
         BirefringenceParams::extraordinary_poynting_dir(
             refr_wave_dir_k,
             c_axis,
             geo.n_o_ch[k],
-            n_e_k,
+            geo.n_e_ch[k],
         )
     } else {
         refr_wave_dir_k
@@ -374,7 +386,7 @@ fn apply_channel_transmission_match(
     } = inputs;
 
     // The four amplitudes come from the optics lookup tables when they serve this interface,
-    // else from the closed forms this function always used (bit for bit).
+    // else from the closed forms.
     let amplitudes = fresnel_amplitudes(tables, n1k, n2k, cos_i, cos_t_k);
     let t_s_k = amplitudes.t_s;
     let t_p_k = amplitudes.t_p;

@@ -44,9 +44,9 @@ The entries marked with `*` are also the Material Editor's base templates.
 | Aquamarine | Uniaxial (−) | 1.577 | −0.0060 | 0.0140 | 70.7 | Pale blue, as most cut aquamarines are (Fe²⁺–Fe³⁺ intervalence band at about 600–680 nm along the c axis, Fe²⁺ at about 830 nm): the e-ray (along c) is a deep violet-blue, the o-ray nearly colorless; fitted to the Caltech spectra of aquamarine GRR 1488, with some Fe³⁺ for the slightly greenish blue of most stones. The stone is oriented with the c axis in the table plane (as for Tourmaline), so the face-up view shows the blue ray |
 | Morganite | Uniaxial (−) | 1.577 | −0.0060 | 0.0140 | 70.7 | Pale salmon pink (Mn³⁺ with some Fe³⁺) |
 | Chrysoberyl (Yellow) | Biaxial (+) | 1.746 | +0.0076 | 0.0171 | 74.2 | Greenish yellow (Fe³⁺ with a trace of Cr³⁺) |
-| Amethyst | Uniaxial (+) | 1.544 | +0.0091 | 0.0133 | 69.7 | Purple/violet (irradiation-induced iron color centre) |
+| Amethyst | Uniaxial (+) | 1.544 | +0.0091 | 0.0133 | 69.7 | Purple/violet (irradiation-induced iron color center) |
 | Citrine | Uniaxial (+) | 1.544 | +0.0091 | 0.0133 | 69.7 | Pale yellow (Fe³⁺ absorption edge rising through the blue) |
-| Ametrine | Uniaxial (+) | 1.544 | +0.0091 | 0.0133 | 69.7 | Bicolor quartz: amethyst purple on one side of a plane through the stone's centre, citrine yellow-orange on the other (Chapter 24) |
+| Ametrine | Uniaxial (+) | 1.544 | +0.0091 | 0.0133 | 69.7 | Bicolor quartz: amethyst purple on one side of a plane through the stone's center, citrine yellow-orange on the other (Chapter 24) |
 | Pyrope Garnet | Isotropic | 1.714 | — | 0.0218 | 56.1 | Medium red (Cr³⁺/Fe²⁺ with some Mn²⁺, measured spectra) |
 | Almandine Garnet | Isotropic | 1.790 | — | 0.0238 | 56.9 | Deep red, slightly orange (Fe²⁺ triplet over a blue edge with some Mn²⁺, measured spectra) |
 | Spessartine Garnet | Isotropic | 1.800 | — | 0.0267 | 51.2 | Light vivid orange (Mn²⁺ lines at 411, 421 and 429 nm plus a charge-transfer edge; fitted to the Caltech spectrum of spessartine GRR 43) |
@@ -64,7 +64,7 @@ The entries marked with `*` are also the Material Editor's base templates.
 | Rutile | Uniaxial (+) | 2.613 | +0.2957 | 0.3123 | 8.5 | Pale straw yellow, as lab-grown rutile is (absorption edge at the violet end of the spectrum); this renderer's most extreme birefringence built-in |
 | Precious Opal (White) | Isotropic | 1.450 | — | 0.0017 | — | milky, translucent cream-white body (its haze is switched on with the material); the play-of-color of its patches is a choice of the design (Chapter 28) |
 | Precious Opal (Black) | Isotropic | 1.450 | — | 0.0017 | — | dark neutral body, which makes the play-of-color stand out (Chapter 28) |
-| Labradorite | Biaxial (+) | 1.5625 (indices 1.559, 1.5625, 1.567) | +0.0080 | 0.012 (by construction) | — | translucent olive-grey body (its light haze is switched on with the material), lamellae parallel to the table by default; the schiller, blue with some green, is a choice of the design, fixed in the crystal (Chapter 28) |
+| Labradorite | Biaxial (+) | 1.5625 (indices 1.559, 1.5625, 1.567) | +0.0080 | 0.012 (by construction) | — | translucent olive-gray body (its light haze is switched on with the material), lamellae parallel to the table by default; the schiller, blue with some green, is a choice of the design, fixed in the crystal (Chapter 28) |
 | Moonstone | Biaxial (−) | 1.523 (indices 1.518, 1.523, 1.526) | −0.0080 | 0.012 (by construction) | — | colorless body; the adularescence is the Adularescence inclusion preset (Chapter 27) |
 | Titanite (Sphene) | Biaxial (+), 2V 27° | 1.894 (indices 1.888, 1.894, 2.011) | +0.1226 | 0.0577 (nβ) | — | yellow-green; trichroic: X nearly colorless, Y yellow-green, Z golden; Z lies in the table |
 | Nanosital | Isotropic | 1.620 | — | 0.0149 | 71.4 | Cobalt blue (Co²⁺ bands at 545, 585 and 625 nm, the positions GIA measured in blue glass-ceramics; widths and strength estimated), a sapphire imitation. A manufactured glass-ceramic, not a mineral. Color Variants: Ni Green, Mn Yellow, Mn Orange, Au Red, Nd-Er Pink, Pr Yellow-Green, Colorless |

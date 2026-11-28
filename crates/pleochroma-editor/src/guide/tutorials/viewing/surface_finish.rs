@@ -98,7 +98,7 @@ fn polish_quality() -> Guide {
             "Haze is another kind of softness, and it comes from inside the stone.",
         )
         .actions([
-            "Open the Stone tab of the Parameters dock (View > Stone Properties, or Ctrl+Alt+1).",
+            "Open the Stone tab of the side panel (View > Stone Properties, or Ctrl+Alt+1).",
             "Drag Inclusion Haze a little to the right.",
         ])
         .check("The whole stone turns a little milky, not only the crown. The facets keep their own halo.")

@@ -114,11 +114,15 @@ mod tests {
     }
 
     /// A waiting export whose continuation records the range it was given.
+    #[expect(
+        clippy::option_option,
+        reason = "the tests tell apart three states: not called, called without a range, called with one"
+    )]
     fn waiting(seen: &Rc<Cell<Option<Option<RiStatement>>>>) -> RefCell<Option<Pending<()>>> {
         let seen = Rc::clone(seen);
         RefCell::new(Some(Pending {
             details: SheetDetails::default(),
-            then: Box::new(move |_, details| seen.set(Some(details.ri_range))),
+            then: Box::new(move |(), details| seen.set(Some(details.ri_range))),
         }))
     }
 

@@ -13,7 +13,9 @@ use crate::{
 };
 use glam::DVec3;
 use pleochroma::{
-    geometry::{GpuFacetPlane, cuts::StandardGemCuts, meet_solver::SolvedTier},
+    geometry::{
+        GpuFacetPlane, cuts::StandardGemCuts, meet_solver::SolvedTier, stone_metrics::measure_solid,
+    },
     optics::materials::GemMaterial,
 };
 
@@ -198,6 +200,81 @@ fn cheater_offset_rotation_matches_the_exported_index_shift() {
     );
 }
 
+/// The baked index shift stays on the wheel: a facet at index 0 moved backwards is written at
+/// the end of the wheel, not as a negative index, and one moved past the last tooth starts again.
+#[test]
+fn the_exported_index_shift_wraps_onto_the_wheel() {
+    let mut design = round_brilliant_design();
+    let solved = design
+        .solve()
+        .expect("every tier is pinned via ScaleReference");
+    let gear = f64::from(design.meta.gear_teeth_abs());
+    assert!(
+        design.tiers[2].indices.contains(&0.0),
+        "the test needs a facet at index 0"
+    );
+    for (offset_deg, expected) in [(-1.875, gear - 0.5), (1.875, 0.5)] {
+        design.cheater_offsets_deg.insert(2, offset_deg);
+        let exported = design.to_asc_schedule_from_solved_with_cheater_offsets(&solved, &[]);
+        assert!(
+            exported.tiers[2]
+                .indices
+                .iter()
+                .all(|&index| (0.0..gear).contains(&index)),
+            "{:?}",
+            exported.tiers[2].indices
+        );
+        assert!(
+            exported.tiers[2]
+                .indices
+                .iter()
+                .any(|&index| (index - expected).abs() < 1e-9),
+            "the facet at 0 moved to {expected}: {:?}",
+            exported.tiers[2].indices
+        );
+    }
+}
+
+/// A facet that repeats an earlier tier's plane is exported with that plane's shift, as the
+/// geometry rotates the one plane that is kept: the file holds the facet the model has.
+#[test]
+fn an_aliased_facet_is_exported_with_the_shift_of_the_plane_it_repeats() {
+    // The second tier has the first one's angle, depth and indices, so every one of its planes
+    // is an alias of the first tier's.
+    let text = "\
+GemCad 5.0
+g 96 0
+y 8 y
+I 1.54
+H Twin
+a 40 1.0 0 n First 12 24 36 48 60 72 84
+a 40 1.0 0 n Second 12 24 36 48 60 72 84
+a 0 0.5 n Table
+";
+    let schedule = pleochroma_formats::asc::parse_asc(text).expect("the fixture parses");
+    // The first index of a tier line stands before the `n`, so the indices are 0, 12 ... 84.
+    assert_eq!(
+        schedule.tiers[0].indices,
+        [0.0, 12.0, 24.0, 36.0, 48.0, 60.0, 72.0, 84.0]
+    );
+    let preform = PreformSpec::cylinder_for_schedule(&schedule, 3.0, 1.0, 3.0);
+    let mut design = Design::from_asc_schedule(preform, &schedule);
+    let solved = design.solve().expect("every tier is pinned");
+    design.cheater_offsets_deg.insert(0, 1.875);
+    design.cheater_offsets_deg.insert(1, 3.75);
+
+    let exported = design.to_asc_schedule_from_solved_with_cheater_offsets(&solved, &[]);
+    assert_eq!(
+        exported.tiers[1].indices, exported.tiers[0].indices,
+        "the second tier's facets are the first tier's rotated planes"
+    );
+    assert!(
+        (exported.tiers[0].indices[1] - 12.5).abs() < 1e-9,
+        "{:?}",
+        exported.tiers[0].indices
+    );
+}
+
 /// A cheater offset of exactly `0.0` (the default: no offset recorded, or one cleared back
 /// to zero) must leave every plane unchanged.
 #[test]
@@ -264,206 +341,6 @@ fn meet_name_is_asc_safe_rejects_leading_or_trailing_punctuation() {
     // is exactly the case this guards: `"Main'"` re-parses as `"Main"`.
     assert!(!meet_name_is_asc_safe("Main'"));
     assert!(!meet_name_is_asc_safe("'Main"));
-}
-
-// --- Design::effective_refractive_index_with ---
-
-fn custom_garnet(n_d: f32) -> GemMaterial {
-    let mut gem = GemMaterial::diamond();
-    gem.name = "My Garnet".to_string();
-    gem.dispersion = pleochroma::optics::dispersion::DispersionModel::Cauchy {
-        a: n_d,
-        b: 0.0,
-        c: 0.0,
-    };
-    gem
-}
-
-/// An explicit RI override still wins even when a same-named custom material is
-/// also present -- the same top-of-precedence rule
-/// `effective_refractive_index` already follows.
-#[test]
-fn effective_refractive_index_with_prefers_the_override_over_a_custom_entry() {
-    let mut design = round_brilliant_design();
-    design.material = MaterialSelection {
-        name: Some("My Garnet".to_string()),
-        specific_gravity_override: None,
-        refractive_index_override: Some(1.70),
-        body_color_override: None,
-        body_color_bands_override: None,
-        absorption_path_scale_override: None,
-        color_pattern_override: None,
-        color_variant_override: None,
-    };
-    let custom = [custom_garnet(1.90)];
-    assert_eq!(design.effective_refractive_index_with(&custom), 1.70);
-}
-
-/// A design named after a CUSTOM catalogue entry (not one of the built-ins) must resolve
-/// to that entry's own `n_D`. `effective_refractive_index` alone cannot do this, since it
-/// only consults the built-in table.
-#[test]
-fn effective_refractive_index_with_resolves_a_custom_material_by_name() {
-    let mut design = round_brilliant_design();
-    design.material = MaterialSelection {
-        name: Some("My Garnet".to_string()),
-        specific_gravity_override: None,
-        refractive_index_override: None,
-        body_color_override: None,
-        body_color_bands_override: None,
-        absorption_path_scale_override: None,
-        color_pattern_override: None,
-        color_variant_override: None,
-    };
-    // The built-ins-only version has no idea what "My Garnet" is and falls all
-    // the way back to the legacy schedule RI.
-    assert_eq!(
-        design.effective_refractive_index(),
-        design.meta.refractive_index
-    );
-    let custom = [custom_garnet(1.90)];
-    assert!((design.effective_refractive_index_with(&custom) - 1.90).abs() < 1e-6);
-}
-
-/// A recognized built-in name still resolves correctly when `custom` has
-/// nothing matching it -- the "no custom catalogue loaded" case must behave
-/// exactly like `effective_refractive_index`.
-#[test]
-fn effective_refractive_index_with_falls_back_to_a_built_in_when_no_custom_entry_matches() {
-    let mut design = round_brilliant_design();
-    design.material = MaterialSelection {
-        name: Some("Quartz".to_string()),
-        specific_gravity_override: None,
-        refractive_index_override: None,
-        body_color_override: None,
-        body_color_bands_override: None,
-        absorption_path_scale_override: None,
-        color_pattern_override: None,
-        color_variant_override: None,
-    };
-    let custom: [GemMaterial; 0] = [];
-    assert_eq!(
-        design.effective_refractive_index_with(&custom),
-        design.effective_refractive_index()
-    );
-}
-
-/// With no material selection and no matching custom entry at all, both
-/// functions must fall back to the same legacy schedule RI.
-#[test]
-fn effective_refractive_index_with_falls_back_to_the_legacy_value_when_nothing_resolves() {
-    let design = round_brilliant_design();
-    let custom: [GemMaterial; 0] = [];
-    assert_eq!(
-        design.effective_refractive_index_with(&custom),
-        design.meta.refractive_index
-    );
-}
-
-// --- to_asc_schedule_with / to_asc_schedule_from_solved_with (custom-material `I` line) ---
-
-/// A design on a CUSTOM catalogue material must export an `I` line matching that
-/// material's own `n_D` through the `_with` entry points. `to_asc_schedule` (built-ins-only)
-/// must still fall back to the legacy schedule RI for the same design, so the two differ
-/// only in whether a custom catalogue was supplied.
-#[test]
-fn to_asc_schedule_with_resolves_a_custom_materials_own_refractive_index() {
-    let mut design = round_brilliant_design();
-    design.material = MaterialSelection {
-        name: Some("My Garnet".to_string()),
-        specific_gravity_override: None,
-        refractive_index_override: None,
-        body_color_override: None,
-        body_color_bands_override: None,
-        absorption_path_scale_override: None,
-        color_pattern_override: None,
-        color_variant_override: None,
-    };
-    let custom = [custom_garnet(1.9)];
-
-    let with_catalogue = design
-        .to_asc_schedule_with(&custom)
-        .expect("every tier is pinned via ScaleReference");
-    assert!((with_catalogue.refractive_index - 1.9).abs() < 1e-6);
-
-    let built_ins_only = design
-        .to_asc_schedule()
-        .expect("every tier is pinned via ScaleReference");
-    assert_eq!(
-        built_ins_only.refractive_index,
-        design.meta.refractive_index
-    );
-}
-
-/// Same check via the already-solved entry points
-/// (`to_asc_schedule_from_solved_with`/`to_asc_schedule_from_solved`), and via
-/// the fallible `try_*_with` sibling.
-#[test]
-fn to_asc_schedule_from_solved_with_resolves_a_custom_materials_own_refractive_index() {
-    let mut design = round_brilliant_design();
-    design.material = MaterialSelection {
-        name: Some("My Garnet".to_string()),
-        specific_gravity_override: None,
-        refractive_index_override: None,
-        body_color_override: None,
-        body_color_bands_override: None,
-        absorption_path_scale_override: None,
-        color_pattern_override: None,
-        color_variant_override: None,
-    };
-    let custom = [custom_garnet(1.9)];
-    let solved = design
-        .solve()
-        .expect("every tier is pinned via ScaleReference");
-
-    let with_catalogue = design.to_asc_schedule_from_solved_with(&solved, &custom);
-    assert!((with_catalogue.refractive_index - 1.9).abs() < 1e-6);
-
-    let via_try = design
-        .try_to_asc_schedule_from_solved_with(&solved, &custom)
-        .expect("solved is aligned with design.tiers");
-    assert!((via_try.refractive_index - 1.9).abs() < 1e-6);
-
-    let built_ins_only = design.to_asc_schedule_from_solved(&solved);
-    assert_eq!(
-        built_ins_only.refractive_index,
-        design.meta.refractive_index
-    );
-}
-
-/// A design on a recognized built-in ("Diamond") must export the exact same `I`
-/// line -- and in fact the exact same full `.asc` text -- through both the old
-/// (built-ins-only) and new (`_with`, `custom` empty or irrelevant) entry
-/// points, matching this crate's own determinism requirement.
-#[test]
-fn to_asc_schedule_with_matches_the_old_entry_point_byte_for_byte_on_a_built_in() {
-    let mut design = round_brilliant_design();
-    design.material = MaterialSelection {
-        name: Some("Diamond".to_string()),
-        specific_gravity_override: None,
-        refractive_index_override: None,
-        body_color_override: None,
-        body_color_bands_override: None,
-        absorption_path_scale_override: None,
-        color_pattern_override: None,
-        color_variant_override: None,
-    };
-    // A custom catalogue with an unrelated entry must not change a design named after a
-    // built-in, since `custom` has no "Diamond" entry to shadow it.
-    let custom = [custom_garnet(1.9)];
-
-    let old = design
-        .to_asc_schedule()
-        .expect("every tier is pinned via ScaleReference");
-    let new = design
-        .to_asc_schedule_with(&custom)
-        .expect("every tier is pinned via ScaleReference");
-    assert!((old.refractive_index - 2.417).abs() < 1e-3);
-    assert_eq!(old.refractive_index, new.refractive_index);
-    assert_eq!(
-        pleochroma_formats::asc::to_asc_string(&old),
-        pleochroma_formats::asc::to_asc_string(&new)
-    );
 }
 
 // --- SolveMismatch (panic-to-error conversion) ---
@@ -538,6 +415,28 @@ fn concave_pair(design: &mut Design) {
             motion: ToolMotion::Plunge,
         },
     ];
+}
+
+/// The carved measure reads the flat stone's metrics from the one measure that sizes the tools;
+/// every figure equals measuring the flat stone on its own and carving it with the same tools.
+#[test]
+fn the_carved_measure_equals_the_flat_measure_carved_by_the_tools() {
+    let mut design = round_brilliant_design();
+    concave_pair(&mut design);
+    let solved = design.solve().expect("solves");
+    let measured = design
+        .measure_from_solved_geom(&solved)
+        .expect("the tiers resolve");
+    let (planes, tools, _) = design
+        .geometry_from_solved(&solved)
+        .expect("the tiers resolve");
+    assert!(!tools.is_empty(), "the design has tools to carve with");
+    let expected = Design::carved_metrics(measure_solid(&planes), &planes, &tools);
+    assert!(expected.is_some(), "the carved stone closes");
+    assert_eq!(
+        measured.map(|m| (m.volume.to_bits(), m.width_axis.to_bits())),
+        expected.map(|m| (m.volume.to_bits(), m.width_axis.to_bits()))
+    );
 }
 
 #[test]
@@ -636,6 +535,20 @@ fn the_footnote_builders_give_the_lines_the_design_export_writes() {
     assert!(schedule.footnotes.iter().all(|line| line.is_ascii()));
 }
 
+/// A generated footnote is ASCII whatever the tier's name or instruction holds.
+#[test]
+fn a_generated_footnote_has_no_non_ascii_character() {
+    let line = super::concave_facet_footnote(
+        "Rinne\u{e9} \u{b0}",
+        "-62.00",
+        "3 11.50",
+        "Cut \u{2013} deep",
+    );
+    assert!(line.is_ascii(), "{line}");
+    assert!(line.contains(" deg"), "{line}");
+    assert!(line.ends_with(super::CONCAVE_FOOTNOTE_MARKER), "{line}");
+}
+
 #[test]
 fn asc_export_then_import_then_export_does_not_duplicate_concave_footnotes() {
     let mut design = round_brilliant_design();
@@ -662,6 +575,8 @@ fn asc_export_then_import_then_export_does_not_duplicate_concave_footnotes() {
 
 #[path = "tests/concave_footnotes.rs"]
 mod concave_footnotes;
+#[path = "tests/refractive.rs"]
+mod refractive;
 
 /// The round brilliant with its lower girdle (tier 6) cut to a corner of the girdle (tier 4) and
 /// the pavilion mains (tier 5), solved.

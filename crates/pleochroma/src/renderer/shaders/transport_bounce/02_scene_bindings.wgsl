@@ -1,6 +1,6 @@
 // ---------------------------------------------------------------------------------
-// Struct layouts: they must match `renderer::buffers` field for field. The layout echo tests check
-// the offsets.
+// Struct layouts: they must match `renderer::buffers` field for field. `renderer::gpu::layout_check`
+// checks the offsets against the echo units `build.rs` generates from these declarations.
 // ---------------------------------------------------------------------------------
 
 struct GpuCameraParams {
@@ -147,9 +147,10 @@ struct FacetPlane {
 @group(0) @binding(5) var<storage, read_write> out_radiance: array<f32>;
 @group(0) @binding(6) var<storage, read_write> out_lambdas: array<f32>;
 @group(0) @binding(7) var<storage, read_write> out_path_pdf: array<f32>;
-// `optics::raytracer::FacetFinish` per `planes[i]`. It is a separate binding, parallel to
-// `planes`, so `FacetPlane` stays unchanged. `facet_finish::FROSTED` (1) sends the bounce through
-// `apply_frosted_bounce`. Any other value, including an out-of-bounds index, is polished (0).
+// The per-facet `surface::FacetSurface` word per `planes[i]` (see the constants below). It is a
+// separate binding, parallel to `planes`, so `FacetPlane` stays unchanged. A ground word
+// (`surf_is_ground`) sends the bounce through the ground arm (`bounce_arm_frosted`). Any other
+// value, including an out-of-bounds index, is polished (0) unless it carries a roughness.
 @group(0) @binding(8) var<storage, read> facet_finishes: array<u32>;
 // `compat[k]` family bitmask per channel and tuple. Written only with the debug flag, like
 // `out_radiance`, `out_lambdas` and `out_path_pdf`.
@@ -165,8 +166,9 @@ struct FacetPlane {
 @group(0) @binding(14) var<uniform> dist_dims: GpuDistDims;
 
 // The per-facet word is `surface::FacetSurface`: bits 0-1 are the kind (0 ideal, 1 frosted,
-// 2 polished with roughness, 3 ground), the rest carry the roughness and scratch parameters. A
-// frosted test must mask the kind first.
+// 2 polished with roughness, 3 ground), the rest carry the roughness and scratch parameters. The
+// kind is always masked first: the shaders test it through `surf_is_ground`, and these constants
+// only name the kind field for the Rust twin (`renderer::buffers::girdle_finish`).
 const FACET_FINISH_KIND_MASK: u32 = 3u;
 const FACET_FINISH_FROSTED: u32 = 1u;
 
@@ -196,7 +198,10 @@ fn plane_at(i: u32, plane_count: u32) -> FacetPlane {
 //
 // `params.num_tools` is a uniform, so every branch on it is uniform control flow.
 fn scene_plane_count() -> u32 {
-    return arrayLength(&planes) - CT_RECORD_VECS * params.num_tools;
+    // The host packs `num_tools` records behind the planes; the `min` keeps a wrong count from
+    // wrapping the subtraction.
+    let total = arrayLength(&planes);
+    return total - min(CT_RECORD_VECS * params.num_tools, total);
 }
 
 // Tool `k`, whose records start at `planes[plane_count + CT_RECORD_VECS * k]`. A record is read

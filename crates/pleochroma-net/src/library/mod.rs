@@ -18,8 +18,10 @@
 //! `SEARCH_RESULT_CAP` (1000 rows) -- fine for an interactive search box, not for listing a
 //! catalogue with more matching rows than that. [`LibraryRequest::SearchPage`]/
 //! [`LibraryResponse::SearchResultsPage`] is the keyset-cursor form a full-catalogue walk
-//! (a mirror sync) uses instead: same filters plus a cursor, walked page by page until a
-//! short page signals the end.
+//! (a mirror sync) uses instead: the same filters (the tag chip included) except the sort
+//! order, plus a cursor, walked page by page until a page without a `next_cursor` signals
+//! the end. The walk checks every page against the rules on
+//! [`LibraryResponse::SearchResultsPage`].
 //!
 //! New operations are added as variants appended at the tail of each enum, so existing
 //! postcard indices stay put. [`DesignSummary::version`] and [`DesignRecord::version`]
@@ -70,10 +72,13 @@
 //! - [`filter`]: wire counterparts of `pleochroma_vault`'s search/filter types.
 //! - [`record`]: the design data types a [`LibraryResponse`] carries.
 //! - [`protocol`]: the request/response envelope, [`LibraryRequest`]/[`LibraryResponse`].
+//! - `limits`: the size limits of a request's texts and filter lists, checked by
+//!   [`LibraryRequest::validate`].
 //!
 //! Every item is re-exported here at its original flat `library::` path.
 
 mod filter;
+mod limits;
 mod protocol;
 mod record;
 #[cfg(test)]
@@ -87,6 +92,7 @@ pub use filter::{
     AttributeRangesWire, PerformanceAggregateWire, PerformanceBoundWire, PerformanceFilterWire,
     PerformanceMetricWire, RangeFilterWire, SortOrderWire,
 };
+pub use limits::{MAX_PERFORMANCE_FILTERS, MAX_REQUEST_TEXT_BYTES};
 pub use protocol::{LibraryRequest, LibraryResponse};
 pub use record::{
     AngleSettingWire, AttachedFileMeta, DesignRecord, DesignSummary, FrostedTierWire,

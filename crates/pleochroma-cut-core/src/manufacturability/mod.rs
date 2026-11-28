@@ -16,7 +16,7 @@
 //! 5. [`authored_checks::check_meet_name_asc_safety`]: a tier's meet target name would not
 //!    survive a plain `.asc` export and re-import, which would lose or mis-target the
 //!    reference.
-//! 6. [`mesh_checks::check_concave_tools`]: only for a design with concave tiers. It
+//! 6. [`concave_checks::check_concave_tools`]: only for a design with concave tiers. It
 //!    reports a tool that misses the stone, lies wholly inside it, breaks through it,
 //!    removes a meet or hull vertex, overlaps another tool, or leaves a sliver. It is the
 //!    costliest check (many plane-arrangement meshes), so a UI thread should run it on a
@@ -42,9 +42,10 @@
 //! [`warning`] is the one [`ManufacturabilityWarning`] type every check reports
 //! through; [`mesh_checks`] is [`check_manufacturability`] itself plus checks 1-2
 //! (the mesh-dependent pair); [`authored_checks`] is checks 3-5 (the mast-free
-//! trio).
+//! trio); [`concave_checks`] is check 6 with its cache.
 
 mod authored_checks;
+mod concave_checks;
 mod mesh_checks;
 #[cfg(test)]
 mod tests;
@@ -55,11 +56,16 @@ use crate::design::Design;
 use pleochroma::geometry::meet_solver::SolvedTier;
 
 pub use authored_checks::{check_cut_order, check_gear_quantization, check_meet_name_asc_safety};
+pub use concave_checks::{check_concave_tools, concave_tool_warnings};
 pub use mesh_checks::{
-    DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2, check_concave_tools, check_manufacturability,
-    check_manufacturability_with_geometry, concave_tool_warnings, degenerate_suspects,
+    DEFAULT_MIN_FACET_AREA_FRACTION_OF_W2, check_manufacturability,
+    check_manufacturability_flat_with_geometry, check_manufacturability_with_geometry,
+    degenerate_suspects,
 };
 pub use warning::ManufacturabilityWarning;
+
+/// The area of a planar polygon given as an ordered ring of vertices.
+pub(crate) use mesh_checks::polygon_area;
 
 /// Cumulative facet-plane count per tier prefix -- see
 /// [`mesh_checks::facet_plane_boundaries`]'s own doc comment. `pub(crate)`

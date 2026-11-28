@@ -176,12 +176,12 @@ fn pose_choices_store_only_non_canonical_poses() {
 #[test]
 fn material_zoning_is_keyed_by_name_ignoring_ascii_case() {
     let db = in_memory_db();
-    db.save_material_zoning(&material("Rough 1 colour", false))
+    db.save_material_zoning(&material("Rough 1 color", false))
         .unwrap();
     db.save_material_zoning(&material("Library Bicolour", true))
         .unwrap();
     let found = db
-        .load_material_zoning("rough 1 COLOUR")
+        .load_material_zoning("rough 1 COLOR")
         .unwrap()
         .expect("case-insensitive");
     assert!(!found.relative_to_stone);
@@ -192,11 +192,11 @@ fn material_zoning_is_keyed_by_name_ignoring_ascii_case() {
             .relative_to_stone
     );
     // The same name in another case replaces, it does not add a row.
-    db.save_material_zoning(&material("ROUGH 1 COLOUR", true))
+    db.save_material_zoning(&material("ROUGH 1 COLOR", true))
         .unwrap();
     assert_eq!(db.all_material_zonings().unwrap().len(), 2);
     assert!(
-        db.load_material_zoning("Rough 1 colour")
+        db.load_material_zoning("Rough 1 color")
             .unwrap()
             .unwrap()
             .relative_to_stone
@@ -360,31 +360,11 @@ fn pruning_removes_only_rows_whose_owner_is_gone() {
             .unwrap();
         db.set_stone_pose_choice(plan, 0, 1, 2).unwrap();
     }
-    db.save_custom_material(&CustomMaterialParams {
-        name: "Kept colour",
-        refractive_index: 1.7,
-        dispersion: 0.02,
-        birefringence: 0.0,
-        absorption_rgb: [0.0; 3],
-        crystal_system: None,
-        optical_character: None,
-        biaxial_delta_beta_alpha: None,
-        per_axis_dispersion_json: None,
-        specific_gravity: None,
-        color_recipe_json: None,
-        dispersion_model_json: None,
-        absorption_bands_json: None,
-        c_axis_tilt_deg: None,
-        c_axis_azimuth_deg: None,
-        c_axis_second_azimuth_deg: None,
-        inclusion_families_json: None,
-        structure_json: None,
-        gem_data_json: None,
-    })
-    .unwrap();
-    db.save_material_zoning(&material("Kept colour", false))
+    db.save_custom_material(&plain_material("Kept color"))
         .unwrap();
-    db.save_material_zoning(&material("Deleted colour", false))
+    db.save_material_zoning(&material("Kept color", false))
+        .unwrap();
+    db.save_material_zoning(&material("Deleted color", false))
         .unwrap();
     db.save_render_job_zoning(404, 1, "{}").unwrap();
 
@@ -398,8 +378,8 @@ fn pruning_removes_only_rows_whose_owner_is_gone() {
     );
     assert_eq!(db.list_rough_colour_photos(kept_plan).unwrap().len(), 1);
     assert_eq!(db.stone_pose_choices(kept_plan).unwrap().len(), 1);
-    assert!(db.load_material_zoning("Kept colour").unwrap().is_some());
-    assert!(db.load_material_zoning("Deleted colour").unwrap().is_none());
+    assert!(db.load_material_zoning("Kept color").unwrap().is_some());
+    assert!(db.load_material_zoning("Deleted color").unwrap().is_none());
     assert_eq!(db.load_render_job_zoning(404).unwrap(), None);
 }
 
@@ -410,12 +390,12 @@ fn a_read_only_connection_reads_what_is_there_and_refuses_writes() {
     {
         let db = Database::new(Some(path_text)).expect("create");
         db.save_rough_colour(&colour(1, "ro")).unwrap();
-        db.save_material_zoning(&material("Ro colour", false))
+        db.save_material_zoning(&material("Ro color", false))
             .unwrap();
     }
     let ro = Database::open_read_only(path_text).expect("open read-only");
     assert_eq!(ro.load_rough_colour(1).unwrap(), Some(colour(1, "ro")));
-    assert!(ro.load_material_zoning("ro colour").unwrap().is_some());
+    assert!(ro.load_material_zoning("ro color").unwrap().is_some());
     assert!(ro.save_rough_colour(&colour(2, "no")).is_err());
     drop(ro);
     let _ = std::fs::remove_file(&path);
@@ -447,34 +427,24 @@ fn plain_material(name: &str) -> CustomMaterialParams<'_> {
     }
 }
 
+/// The zones of `name` as the material tests store them: not relative to the stone.
 fn zoning_of(name: &str) -> MaterialZoningRow {
-    MaterialZoningRow {
-        material_name: name.to_string(),
-        zoned_json: "{\"zones\":1}".to_string(),
-        relative_to_stone: false,
-        version: 1,
-    }
+    material(name, false)
 }
 
 #[test]
 fn a_material_and_its_zones_are_written_together() {
     let db = in_memory_db();
-    db.save_custom_material_with_zoning(
-        &plain_material("Melon colour"),
-        &zoning_of("Melon colour"),
-    )
-    .unwrap();
+    db.save_custom_material_with_zoning(&plain_material("Melon color"), &zoning_of("Melon color"))
+        .unwrap();
     assert_eq!(db.get_custom_materials().unwrap().len(), 1);
     assert_eq!(
-        db.load_material_zoning("Melon colour").unwrap(),
-        Some(zoning_of("Melon colour"))
+        db.load_material_zoning("Melon color").unwrap(),
+        Some(zoning_of("Melon color"))
     );
     // Replacing keeps one row of each.
-    db.save_custom_material_with_zoning(
-        &plain_material("Melon colour"),
-        &zoning_of("Melon colour"),
-    )
-    .unwrap();
+    db.save_custom_material_with_zoning(&plain_material("Melon color"), &zoning_of("Melon color"))
+        .unwrap();
     assert_eq!(db.get_custom_materials().unwrap().len(), 1);
     assert_eq!(db.all_material_zonings().unwrap().len(), 1);
 }
@@ -486,12 +456,9 @@ fn a_refused_zoning_write_leaves_no_material_row_behind() {
         .execute_batch("DROP TABLE material_zoning;")
         .unwrap();
     let error = db
-        .save_custom_material_with_zoning(
-            &plain_material("Melon colour"),
-            &zoning_of("Melon colour"),
-        )
+        .save_custom_material_with_zoning(&plain_material("Melon color"), &zoning_of("Melon color"))
         .unwrap_err();
-    assert!(format!("{error:#}").contains("Melon colour"), "{error:#}");
+    assert!(format!("{error:#}").contains("Melon color"), "{error:#}");
     assert_eq!(
         db.get_custom_materials().unwrap(),
         [] as [crate::model::material::CustomMaterialRow; 0]
@@ -504,6 +471,145 @@ fn a_refused_zoning_write_leaves_no_material_row_behind() {
             .is_err()
     );
     assert_eq!(db.get_custom_materials().unwrap().len(), 0);
+}
+
+/// The zones of a deleted material must not be handed to a later material of the same name,
+/// whatever the letter case of the name.
+#[test]
+fn the_zones_of_a_deleted_material_do_not_reach_a_new_material_of_the_same_name() {
+    let db = in_memory_db();
+    db.save_custom_material_with_zoning(&plain_material("Melon color"), &zoning_of("Melon color"))
+        .unwrap();
+    // Deleting the material alone leaves the zones: the failure this guards against.
+    assert_eq!(db.delete_custom_material("Melon color").unwrap(), 1);
+    assert!(db.load_material_zoning("Melon color").unwrap().is_some());
+
+    // A new plain material of that name (in another case) takes the leftover with it.
+    db.save_custom_material_without_zoning(&plain_material("MELON COLOR"))
+        .unwrap();
+    assert_eq!(db.get_custom_materials().unwrap().len(), 1);
+    assert_eq!(db.load_material_zoning("melon color").unwrap(), None);
+
+    // Deleting with its zones removes both in one step, in any case.
+    db.save_custom_material_with_zoning(&plain_material("Melon color"), &zoning_of("Melon color"))
+        .unwrap();
+    assert_eq!(
+        db.delete_custom_material_with_zoning("melon COLOR")
+            .unwrap(),
+        1
+    );
+    assert_eq!(db.get_custom_materials().unwrap().len(), 0);
+    assert_eq!(db.all_material_zonings().unwrap().len(), 0);
+    // A name that does not exist is not an error.
+    assert_eq!(db.delete_custom_material_with_zoning("nobody").unwrap(), 0);
+}
+
+/// One row with an impossible number leaves the rest of the listing readable.
+#[test]
+fn a_damaged_row_is_left_out_of_a_listing_instead_of_failing_it() {
+    let db = in_memory_db();
+    db.save_material_zoning(&material("Good", false)).unwrap();
+    db.conn
+        .execute(
+            "INSERT INTO material_zoning (material_name, relative_to_stone, version, zoned_json)
+             VALUES ('Damaged', 0, -5, '{}')",
+            [],
+        )
+        .unwrap();
+    let listed = db.all_material_zonings().unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .map(|row| row.material_name.as_str())
+            .collect::<Vec<_>>(),
+        ["Good"]
+    );
+
+    db.conn
+        .execute(
+            "INSERT INTO rough_colour_photo (plan_id, view, kind, width, height, encoding, data_blob)
+             VALUES (1, 7, 'bad', -1, 3, 'f16le', x'01')",
+            [],
+        )
+        .unwrap();
+    db.save_rough_colour_photo(&photo(1, 0, "transmittance", vec![1]))
+        .unwrap();
+    assert_eq!(db.list_rough_colour_photos(1).unwrap().len(), 1);
+}
+
+/// A colour saved on its own removes the photos of the colour before it, and the zones-only
+/// read returns no fit report.
+#[test]
+fn a_colour_saved_alone_drops_the_photos_of_the_earlier_colour() {
+    let db = in_memory_db();
+    db.replace_rough_colour(
+        &colour(1, "old"),
+        &[photo(1, 0, "transmittance", vec![1, 2, 3])],
+    )
+    .unwrap();
+    db.save_rough_colour(&colour(1, "new")).unwrap();
+    assert_eq!(db.load_rough_colour(1).unwrap(), Some(colour(1, "new")));
+    assert_eq!(db.list_rough_colour_photos(1).unwrap().len(), 0);
+
+    let zones = db.load_rough_colour_zones(1).unwrap().expect("stored");
+    assert_eq!(zones.zoned_json, colour(1, "new").zoned_json);
+    assert_eq!(zones.fit_json, "");
+    assert_eq!(zones.version, 1);
+    assert_eq!(db.load_rough_colour_zones(2).unwrap(), None);
+}
+
+/// A text over the limit is refused with nothing written.
+#[test]
+fn a_rough_colour_text_over_the_limit_is_refused() {
+    let db = in_memory_db();
+    let mut big = colour(1, "big");
+    big.fit_json = "x".repeat(16 * 1024 * 1024 + 1);
+    assert!(db.save_rough_colour(&big).is_err());
+    assert_eq!(db.load_rough_colour(1).unwrap(), None);
+    big.fit_json = "x".repeat(16 * 1024 * 1024);
+    assert!(db.save_rough_colour(&big).is_ok());
+}
+
+/// The multi-table writers open their own transaction and say so when the caller holds one.
+#[test]
+fn the_multi_table_writers_fail_inside_a_transaction_of_the_caller() {
+    let db = in_memory_db();
+    db.conn.execute_batch("BEGIN").unwrap();
+    assert!(db.delete_rough_colour(1).is_err());
+    assert!(db.replace_rough_colour(&colour(1, "x"), &[]).is_err());
+    assert!(db.prune_zoning_orphans().is_err());
+    db.conn.execute_batch("ROLLBACK").unwrap();
+    db.delete_rough_colour(1).unwrap();
+}
+
+/// A statement that fails after an earlier one of the same writer went through undoes the earlier
+/// one: the delete and the prune each run in one transaction.
+#[test]
+fn a_failure_in_the_middle_of_a_delete_or_a_prune_undoes_the_earlier_statements() {
+    let db = in_memory_db();
+    db.save_rough_colour(&colour(1, "x")).unwrap();
+    db.set_stone_pose_choice(1, 0, 0, 2).unwrap();
+    // The colour goes first in both writers, the pose rows last; refusing the pose delete fails
+    // each after its first statement. Plan 1 has no saved plan, so the prune finds it an orphan.
+    db.conn
+        .execute_batch(
+            "CREATE TRIGGER refuse_pose_delete BEFORE DELETE ON stone_pose_choice
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+    assert!(db.delete_rough_colour(1).is_err());
+    assert_eq!(
+        db.load_rough_colour(1).unwrap(),
+        Some(colour(1, "x")),
+        "the delete left the colour in place"
+    );
+    assert!(db.prune_zoning_orphans().is_err());
+    assert_eq!(
+        db.load_rough_colour(1).unwrap(),
+        Some(colour(1, "x")),
+        "the prune left the colour in place"
+    );
+    assert_eq!(db.stone_pose_choices(1).unwrap().len(), 1);
 }
 
 #[test]
