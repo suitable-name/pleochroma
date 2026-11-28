@@ -438,6 +438,7 @@ SLOW_CPU=(
     renderer::beam::tests_d6_relight::the_ray_traced_relight_is_close_to_the_whitted_image_in_level
     renderer::beam::tests_d6_relight::the_ray_traced_relight_is_deterministic_and_the_same_for_a_capped_cache
     renderer::beam::tests_d6_relight::the_ray_traced_relight_matches_beams_plus_residual_on_covered_pixels
+    renderer::beam::tests_d6_relight::turning_the_hdr_map_relights_to_the_fresh_render_bit_for_bit
     renderer::beam::tests_d5_hybrid::a_preloaded_render_lends_the_cached_leaves_and_equals_the_copying_render
     renderer::beam::tests_d6_relight::a_refined_leaf_that_dropped_a_piece_is_not_restored_whole
     renderer::beam::tests_d6_relight::a_residual_only_missing_tile_is_not_black_after_a_hybrid_relight

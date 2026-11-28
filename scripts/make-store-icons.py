@@ -15,6 +15,10 @@ Writes:
     msix/assets/StoreListing300.png  (300x300 px -- Partner Center Store listing upload)
     msix/assets/StoreListing500.png  (500x500 px -- Store listing upload)
     msix/assets/StoreListing512.png  (512x512 px -- Store listing upload)
+    msix/assets/WorkerSquare44x44Logo.png, WorkerSquare71x71Logo.png,
+    msix/assets/WorkerSquare150x150Logo.png
+                                     (the same tiles in the worker's green, for the
+                                      package's second Start Menu entry, Pleochroma Worker)
     play/assets/play-icon-512.png    (512x512 px -- Google Play "App icon": full-bleed square,
                                       opaque PNG; Play applies its own rounded mask)
     play/assets/play-feature-graphic-1024x500.png
@@ -33,6 +37,7 @@ FACET_DETAIL_MIN_PX = 32
 
 GROUND = (15, 21, 35, 255)  # #0f1523 -- the app's own darkest surface
 ACCENT_CUT = "#38bdf8"      # pleochroma-cut (viewer, cyan)
+ACCENT_WORKER = "#10b981"   # pleochroma-worker (green), as in scripts/make-icons.py
 
 # MSIX manifest logos and the Store listing icons (300, 500 and 512 px)
 MSIX_ASSETS = {
@@ -43,6 +48,13 @@ MSIX_ASSETS = {
     "StoreListing300.png": 300,
     "StoreListing500.png": 500,
     "StoreListing512.png": 512,
+}
+
+# The worker's tiles in the MSIX (its Application's VisualElements)
+MSIX_WORKER_ASSETS = {
+    "WorkerSquare44x44Logo.png": 44,
+    "WorkerSquare71x71Logo.png": 71,
+    "WorkerSquare150x150Logo.png": 150,
 }
 
 # Google Play listing graphics (Play Console > Main store listing > Graphics)
@@ -181,9 +193,9 @@ def _font(candidates, size):
     return ImageFont.load_default(size=size)
 
 
-def build_msix_assets(out_dir, accent_hex):
+def build_msix_assets(out_dir, accent_hex, assets=MSIX_ASSETS):
     os.makedirs(out_dir, exist_ok=True)
-    for filename, size in MSIX_ASSETS.items():
+    for filename, size in assets.items():
         out_path = os.path.join(out_dir, filename)
         img = draw_gem(size, accent_hex, facets=size >= FACET_DETAIL_MIN_PX)
         img.save(out_path, format="PNG")
@@ -245,6 +257,7 @@ if __name__ == "__main__":
     msix_dir = sys.argv[1] if len(sys.argv) > 1 else os.path.join(".", "msix", "assets")
     play_dir = sys.argv[2] if len(sys.argv) > 2 else os.path.join(".", "play", "assets")
     build_msix_assets(msix_dir, ACCENT_CUT)
+    build_msix_assets(msix_dir, ACCENT_WORKER, MSIX_WORKER_ASSETS)
     os.makedirs(play_dir, exist_ok=True)
     build_play_icon(play_dir, ACCENT_CUT)
     build_play_feature(play_dir, ACCENT_CUT)

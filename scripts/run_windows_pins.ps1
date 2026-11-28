@@ -5,7 +5,7 @@
   Runs the Windows checks: the pins that the companion direction match changes, one GPU build
   of the changed kernels, the staged megakernel's tests and the sorted wavefront's tests, on this
   machine's default adapter (the AMD Radeon integrated GPU on Vulkan; set WGPU_BACKEND=dx12 first
-  to test DX12).
+  to test DX12), and the cut app's pins that hold Windows values.
 
 .DESCRIPTION
   Runs each command from the repo root, keeps going when one fails, and writes:
@@ -19,7 +19,7 @@
 
 .PARAMETER SkipGpu
   Skip the GPU steps (gpu-changed-kernels, staged-megakernel and sorted-wavefront), for a run of
-  the CPU pins only.
+  the CPU pins only (the tracer's and the cut app's).
 #>
 param(
     [string]$Repo = 'C:\Users\ngussek\Dev\Rust\diagram_loader',
@@ -65,6 +65,13 @@ Set-Content -Path $summary -Value @(
 # pipeline cache keeps compiled kernels between runs; under WGPU_BACKEND=dx12 wgpu keeps none and
 # every GPU test compiles its class's kernels). Step 3's --include-ignored also runs the
 # exit-collection twin, which the workspace run ignores (it takes over 60 s).
+#
+# Steps 6 and 7 are the cut app's pins that only a Windows run can check, in its default build
+# (no GPU is used). Step 6: the six pins that hold Windows bits and are ignored off Windows
+# (solid_status_is_pinned, retarget_output_is_pinned and the four pin_*_frame of the solid
+# preview). Step 7: the cutting sheet and diagram byte pins, whose first fixture has a
+# cfg(windows) pair of its own; the workspace run ignores the test (over 60 s), hence
+# --include-ignored. A failed pin prints the values this machine computes.
 $steps = @(
     @{ Name = 'cpu-accumulate-pins'; Gpu = $false
        Display = 'cargo test -p pleochroma --features gpu --lib renderer::gpu::pin_tests -- --nocapture'
@@ -81,6 +88,12 @@ $steps = @(
     @{ Name = 'sorted-wavefront'; Gpu = $true
        Display = 'cargo test -p pleochroma --features gpu --lib -- renderer::gpu::frame::sorted_tests renderer::shader_validation_sorted_tests --include-ignored --nocapture --test-threads 1'
        Command = { cargo test -p pleochroma --features gpu --lib -- renderer::gpu::frame::sorted_tests renderer::shader_validation_sorted_tests --include-ignored --nocapture --test-threads 1 } }
+    @{ Name = 'cut-windows-pins'; Gpu = $false
+       Display = 'cargo test -p pleochroma-cut --lib -- gui::editor::identity_pins::solid_status_is_pinned gui::editor::identity_pins::retarget_output_is_pinned gui::solid_preview::preview_state::tests::pins::pin_ --nocapture'
+       Command = { cargo test -p pleochroma-cut --lib -- gui::editor::identity_pins::solid_status_is_pinned gui::editor::identity_pins::retarget_output_is_pinned gui::solid_preview::preview_state::tests::pins::pin_ --nocapture } }
+    @{ Name = 'cut-sheet-bytes'; Gpu = $false
+       Display = 'cargo test -p pleochroma-cut --lib -- gui::editor::identity_pins::cutting_sheet_and_diagram_bytes_are_pinned --include-ignored --nocapture'
+       Command = { cargo test -p pleochroma-cut --lib -- gui::editor::identity_pins::cutting_sheet_and_diagram_bytes_are_pinned --include-ignored --nocapture } }
 )
 if ($SkipGpu) { $steps = @($steps | Where-Object { -not $_.Gpu }) }
 $total = $steps.Count

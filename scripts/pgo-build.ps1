@@ -79,7 +79,9 @@
        lighting (every preset + a procedural 1024x512 HDR map), brep, solver (synthetic AND
        real designs, CAD-preview mesh extraction), tilt (per-azimuth), guide (path-signature
        prepass at 800x600 and 1080p), denoise_sig (denoiser with a real signature at
-       800x600), tilt_sweep (the apps' all-axes sweep entry points, parallel and stepped);
+       800x600), tilt_sweep (the apps' all-axes sweep entry points, parallel and stepped),
+       then one compact stage per further app path: ray (the Ray-Traced engine), path_cache,
+       zoned, inclusions, tools, ground, nee, tables, image;
        GPU only under the `gpu` tier and only if an adapter exists
     2b. (cut target only) run `pleochroma-cut-core`'s OWN `pgo_train_cutcore` example
        (Design::solve, .asc export, design-file save/load, resolve_after_edit,

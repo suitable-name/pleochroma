@@ -40,7 +40,7 @@ for variant in "${variants[@]}"; do
   log="$out_dir/$name.log"
   echo ">>> $name"
   PLEOCHROMA_WGSL_BISECT="$variant" PLEOCHROMA_REQUIRE_GPU=1 \
-    cargo run --profile probe -p pleochroma --features gpu --example gpu_equivalence_harness \
+    cargo run --profile probe -p pleochroma --features gpu,gpu-self-test --example gpu_equivalence_harness \
     > "$log" 2>&1
   code=$?
   {

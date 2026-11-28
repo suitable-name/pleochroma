@@ -37,7 +37,7 @@ foreach ($variant in $variants) {
     Write-Host ">>> $name"
     $env:PLEOCHROMA_WGSL_BISECT = $variant
     $env:PLEOCHROMA_REQUIRE_GPU = "1"
-    & cargo run --profile probe -p pleochroma --features gpu --example gpu_equivalence_harness *> $log
+    & cargo run --profile probe -p pleochroma --features "gpu,gpu-self-test" --example gpu_equivalence_harness *> $log
     $code = $LASTEXITCODE
     $lines = Get-Content $log
 

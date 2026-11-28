@@ -2,7 +2,7 @@
 # Retest: the stall reproduction in three arms (02s, 02r and 02t), the changed twins (the
 # companion direction match, the exit collection of the event wavefront and the staged kernel),
 # the sorted wavefront (opt-in; steps 02 and 02d), the preview-only path cache, the GPU lifecycle
-# turn, the beam gating (the default build has no beam tracer) and the handshake of version 0.12.1.
+# turn, the beam gating (the default build has no beam tracer) and the handshake of version 0.12.2.
 # Tests that passed in an earlier run and whose code has not changed are left out (list below);
 # the tests that take over 60 s run on request instead
 # (scripts/run_tests_on_request.sh), except the exit-splitting test (02x) and the GPU twin tests of
@@ -113,7 +113,7 @@
 #       and the theme-token guard test (tests/theme_tokens.rs)
 #   04q pleochroma-editor: the tutorial lessons whose texts follow the pattern
 #       window (guide::tutorials)
-#   05a pleochroma-net: the handshake (BUILD_ID of version 0.12.1)
+#   05a pleochroma-net: the handshake (BUILD_ID of version 0.12.2)
 #   05b pleochroma-worker: the serve, coordinator, validate and render_core modules (beam gating
 #       with the default build's refusal of beam tiles, render round trip, cached live pass), the
 #       HDR map's orientation in the asset path, the RADV workaround flag
@@ -792,9 +792,9 @@ done
 # while it compiles). Exit codes: 0 every check passed, 1 a check failed, 2 no GPU adapter or an
 # argument error (the log says which), 3 the JSON could not be written. No check_ran: it is not a
 # test binary. A red check in a group no change touched is older than this run: report it.
-step 02h-build-gpu-harness cargo build --profile probe -p pleochroma --features gpu \
+step 02h-build-gpu-harness cargo build --profile probe -p pleochroma --features gpu,gpu-self-test \
     --example gpu_equivalence_harness
-step 02h-gpu-harness cargo run --profile probe -p pleochroma --features gpu \
+step 02h-gpu-harness cargo run --profile probe -p pleochroma --features gpu,gpu-self-test \
     --example gpu_equivalence_harness -- --json "$OUT_DIR/gpu_harness.json" \
     --date "$(date -u +%Y-%m-%d)"
 
@@ -885,7 +885,7 @@ step 04d-pleochroma-cut-hybrid-export env PLEOCHROMA_REQUIRE_GPU=1 cargo test --
     bridge::export_thread::hybrid_export_tests::a_carried_split_runs_concurrent_batches_and_settles_on_a_valid_share
 check_ran 04d-pleochroma-cut-hybrid-export
 
-# The handshake with the BUILD_ID of version 0.12.1 (two of its tests need `render`).
+# The handshake with the BUILD_ID of version 0.12.2 (two of its tests need `render`).
 step 05a-net-version cargo test --no-fail-fast -p pleochroma-net --features render --lib -- \
     handshake::
 check_ran 05a-net-version
